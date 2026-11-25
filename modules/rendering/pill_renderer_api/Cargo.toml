@@ -41,5 +41,8 @@ miette = { version = "7", features = ["derive"] }
 # (`devops/tests/test_engine_feature_drift.py`).
 raw-window-handle = { version = "0.6", features = ["alloc", "std"] }
 # The gizmo declarations an artifact publishes: collected per artifact, so a
-# reload replaces every pointer of the image that loaded.
-inventory = "0.3.25"
+# reload replaces every pointer of the image that loaded. Any 0.3 release:
+# the workspace patches `inventory` with the vendored 0.3.24 copy
+# (`vendor/inventory/README.pill.md`), so a newer minimum would conflict with
+# the patch.
+inventory = "0.3"

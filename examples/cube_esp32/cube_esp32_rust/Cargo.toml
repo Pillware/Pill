@@ -1,0 +1,15 @@
+[package]
+name = "cube_esp32_rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+# `cdylib` for a hot-reloading build, where the host loads this as a DLL.
+# `rlib` so a shipping build - the ESP32 image included - can link the project
+# straight into the binary; a cdylib cannot be a Rust library dependency.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pill_engine = { path = "../../../modules/engine/pill_engine" }
+
+[workspace]

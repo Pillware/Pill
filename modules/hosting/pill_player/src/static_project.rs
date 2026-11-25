@@ -39,9 +39,8 @@ use std::sync::Arc;
 
 // External crates
 use pill_core::error::{HostError, LibraryError, ModuleError};
-use pill_core::info;
 use pill_core::telemetry::telemetry_target;
-use pill_core::{info, warn};
+use pill_core::info;
 use pill_engine::declarations::DeclarationBaseline;
 use pill_engine::{Engine, SystemOwner};
 

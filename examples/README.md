@@ -10,6 +10,7 @@ can be compared directly.
 | [`cube_no_editor`](cube_no_editor/README.md) | The same cube from one OBJ file and no metadata: no `.meta`, no scene file, no editor layer. |
 | [`pills`](pills/README.md)                   | 200,000 pills drifting through a curl noise field, with an in-game tuning overlay.           |
 | [`headless`](headless/README.md)             | An ECS-only simulation: no module listed, no window, no GPU.                                |
+| [`cube_esp32`](cube_esp32/README.md)         | The cube example's ESP32-C6 build, before it draws: logs `hello` and each frame over serial. Rust only. |
 
 ## Running one
 

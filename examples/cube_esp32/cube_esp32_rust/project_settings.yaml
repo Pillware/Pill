@@ -1,0 +1,12 @@
+# The cube example's ESP32-C6 build, before it draws anything.
+#
+# No module is listed, so no renderer is linked: the image runs the engine's
+# core and this project's one ECS system, and its only output is the log on
+# the board's serial console.
+
+name: "Cube ESP32"
+build_binary_name: "CubeEsp32Rust"
+version: "0.1.0"
+description: "The cube example for the ESP32-C6: for now it only logs hello and the current frame."
+
+modules: {}

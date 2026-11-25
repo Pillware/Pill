@@ -93,8 +93,9 @@ check_commit_message() {
         Merge\ * | Revert\ \"* | fixup!\ * | squash!\ *) return 0 ;;
     esac
 
-    # Step 3: check the shape before reading anything out of it.
-    if ! printf '%s\n' "$first_line" | grep -Eq '^[a-z]+(\([a-z_:]+\))?!?: .+$'; then
+    # Step 3: check the shape before reading anything out of it. A scope may
+    # hold digits, because an extension scope is a folder name.
+    if ! printf '%s\n' "$first_line" | grep -Eq '^[a-z]+(\([a-z0-9_:]+\))?!?: .+$'; then
         refuse_message "the first line does not read <type>(<scope>): <description>" "$first_line"
     fi
 
