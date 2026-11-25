@@ -150,6 +150,28 @@ impl RendererModule {
             Arc::clone(&source_edit_generation),
             None,
         )?;
+        // The renderer compiles the crates it depends on by path into its own
+        // image, so a save in one of them rebuilds and reloads the renderer.
+        // The data crate is left out: the host loads it as a module with a
+        // watcher of its own, and its reload already asks for this one.
+        let data_crate = crate::config::declared_pill_tag(
+            &workspace_root.join(&extension_config.crate_directory),
+            crate::config::RENDERER_DATA_TAG,
+        );
+        let skip_packages: Vec<&str> = data_crate.as_deref().into_iter().collect();
+        for (package, watch_directory) in crate::config::linked_crate_source_directories(
+            workspace_root,
+            &extension_config.crate_directory,
+            &skip_packages,
+        ) {
+            crate::watchers::spawn_source_watcher(
+                workspace_root.to_path_buf(),
+                &package,
+                &watch_directory,
+                Arc::clone(&source_edit_generation),
+                None,
+            )?;
+        }
         let mut module = Self {
             slot: None,
             extension_config: Some(extension_config),
@@ -251,11 +273,6 @@ impl RendererModule {
             FirstLoadFailure::ClearSystemsOnly,
         ) {
             Ok(mut slot) => {
-                // A renderer image leaves state behind that nothing can
-                // release: wgpu's, the graphics driver's, and the `tracing`
-                // callsite registry's. Unloading one hangs the frame loop, so
-                // every generation stays mapped.
-                slot.keep_every_generation();
                 // Mark the source edit this generation was built from as
                 // handled. A save after this point is the next reload.
                 slot.consume_pending_reload(source_edit_generation);
@@ -392,12 +409,16 @@ impl PillRenderer for ModuleRenderer {
         self.module_backend_mut().set_surface_ready(id, ready);
     }
 
-    fn take_pick_results(&mut self) -> Vec<pill_renderer_api::PickResult> {
+    fn take_pick_results(&mut self) -> Vec<pill_renderer_api::editor::PickResult> {
         self.module_backend_mut().take_pick_results()
     }
 
-    fn take_preview_results(&mut self) -> Vec<pill_renderer_api::PreviewImage> {
+    fn take_preview_results(&mut self) -> Vec<pill_renderer_api::editor::PreviewImage> {
         self.module_backend_mut().take_preview_results()
+    }
+
+    fn panel_frame(&self) -> Option<pill_renderer_api::PanelFrame<'_>> {
+        self.module_backend().panel_frame()
     }
 }
 

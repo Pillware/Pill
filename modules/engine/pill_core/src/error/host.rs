@@ -169,6 +169,15 @@ pub enum ConfigError {
     )]
     ProjectSettingsFileParseFailed { path: String, details: String },
 
+    /// A strict run found settings it cannot use.
+    #[message(
+        "project settings file ",
+        name_style(path),
+        " has settings the strict switch refuses: ",
+        value(details)
+    )]
+    InvalidSettings { path: String, details: String },
+
     /// The project's settings file does not declare a `name`.
     #[message(
         "project settings file ",
@@ -275,6 +284,63 @@ pub enum ConfigError {
     )]
     ExtensionDirectoryMissing { name: String },
 
+    /// A renderer crate's manifest does not name the data crate it draws with,
+    /// so nothing can tell which crate to load first.
+    #[message(
+        "renderer ",
+        value(name),
+        " does not name its data crate: add `renderer_data = \"<crate>\"` under [package.metadata.pill]"
+    )]
+    RendererDataTagMissing { name: String },
+
+    /// The project enables two renderers at once.
+    #[message(
+        "the project enables two renderers, ",
+        value(first),
+        " and ",
+        value(second),
+        ": enable one, because a run draws with one device"
+    )]
+    MultipleRenderers { first: String, second: String },
+
+    /// `host.renderer` names a renderer the project does not list and enable.
+    #[message(
+        "host.renderer names ",
+        value(name),
+        ", which the project does not list with `enabled: true`"
+    )]
+    RendererNotEnabled { name: String },
+
+    /// The renderer is enabled but the data crate it draws with is not.
+    #[message(
+        "renderer ",
+        value(name),
+        " draws with ",
+        value(data_crate),
+        ", which the project does not list with `enabled: true`: list it too"
+    )]
+    RendererDataCrateNotEnabled { name: String, data_crate: String },
+
+    /// An editor host needs a renderer, and the project enables none.
+    #[message(
+        "the editor draws every viewport through a renderer, so the project must list ",
+        value(name),
+        " and ",
+        value(data_crate),
+        " with `enabled: true`"
+    )]
+    EditorRendererRequired { name: String, data_crate: String },
+
+    /// A project turns on a build option its module's manifest does not declare.
+    #[message(
+        "module ",
+        value(module),
+        " has no build option ",
+        value(option),
+        ": its manifest declares no such feature under [features] or [package.metadata.pill.settings.build]"
+    )]
+    UnknownModuleFeature { module: String, option: String },
+
     /// The asset pack a shipped build mounts is not a valid pack.
     #[message(
         "the embedded asset pack of ",
@@ -357,6 +423,19 @@ pub enum BuildError {
         #[source]
         source: std::io::Error,
     },
+
+    /// The generated wrapper a module build selects is not on disk.
+    #[message(
+        "the generated wrapper of ",
+        name_style(name),
+        " is missing at ",
+        name_style(path),
+        "; another host of a different posture pruned it, or its folder was deleted"
+    )]
+    #[diagnostic(help(
+        "start the host again: it writes a wrapper for every module it loads into that crate's generated/ folder"
+    ))]
+    WrapperMissing { name: String, path: String },
 
     /// A staged artifact changed after the build that produced it finished.
     #[message(

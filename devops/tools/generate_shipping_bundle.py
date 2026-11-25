@@ -30,7 +30,7 @@
 #
 #   A project with a `res` directory, and any linked module with asset roots,
 #   gets a `build.rs` in the bundle: it packs the project's `res` and every
-#   module's `res` and `shader_sources` with
+#   module's `res` (its shader tree included, under `shaders/`) with
 #   `pill_assets::write_asset_pack_with_roots` at build time, and the bundle
 #   embeds the pack as `StaticProject::asset_pack`, which the runtime mounts in
 #   the engine's asset store. A shipped game then reads its assets - its own
@@ -111,6 +111,11 @@ BUNDLE_DIRECTORY = Path("build") / BUNDLE_CRATE_NAME
 
 # File names the generator reads and writes.
 PROJECT_SETTINGS_FILE_NAME = "project_settings.yaml"
+# The local override beside it: read only when `--local_project_settings` asks,
+# because a shipped artifact must be the one the committed settings describe.
+LOCAL_PROJECT_SETTINGS_FILE_NAME = "project_settings.local.yaml"
+# Set from `--local_project_settings`; every settings reader obeys it.
+INCLUDE_LOCAL_SETTINGS = False
 PROJECT_MANIFEST_FILE_NAME = "Cargo.toml"
 # Where a native project's sources live; the generator scans them for the
 # `register` half of the project's entry point.
@@ -138,24 +143,33 @@ RUNTIME_CRATE_DIRECTORY = Path("modules") / "hosting" / "pill_player"
 CSHARP_BRIDGE_CRATE_DIRECTORY = Path("modules") / "csharp" / "pill_csharp_bridge"
 # The renderer, chosen by the project's `renderer:` setting exactly as the host
 # chooses it (`pill_development_host::config`): absent means the master renderer, `none`
-# means no renderer. Its data crate, `<renderer>_data`, is linked as the first
-# static module in every shipping build, headless included; a windowed build
-# also links the GPU crate `<renderer>` and hands the host its entry points as
+# means no renderer. A renderer names its data crate in its own manifest
+# (`renderer_data` under `[package.metadata.pill]`), and that crate is linked as
+# the first static module in every shipping build, headless included; a windowed
+# build also links the GPU module and hands the host its entry points as
 # `StaticRenderer`.
-DEFAULT_RENDERER = "pill_master_renderer"
+# The `host.renderer` value that selects no renderer at all.
 NO_RENDERER = "none"
-RENDERER_DATA_SUFFIX = "_data"
+# The manifest key, under `[package.metadata.pill]`, through which a renderer
+# names its data crate. Two renderers can share one.
+RENDERER_DATA_TAG = "renderer_data"
+# The manifest key, under `[package.metadata.pill]`, through which a renderer
+# names the build target it serves as a `cfg(...)` predicate. Cargo then picks
+# the arm, so one bundle can carry a display renderer for the device and the
+# GPU renderer everywhere else. A renderer without the tag serves whatever
+# target the tagging ones leave over.
+RENDERER_TARGET_TAG = "renderer_target"
 # The requested feature that makes a shipping build windowed.
 RENDERING_FEATURE = "rendering"
 # The project's asset directory, packed into the binary when it exists, and the
 # crate whose build-time writer packs it.
 ASSETS_DIRECTORY_NAME = "res"
 # The directories a module ships beside its code and declares as its asset
-# roots at runtime (`declare_module_root`): its `res` and the shader tree its
-# build script cooks. A packed build has no module directory to declare, so the
-# pack carries both under the same root-relative names.
-SHADER_SOURCES_DIRECTORY_NAME = "shader_sources"
-MODULE_ROOT_DIRECTORY_NAMES = (ASSETS_DIRECTORY_NAME, SHADER_SOURCES_DIRECTORY_NAME)
+# roots at runtime (`declare_module_root`): its `res`, which also holds the
+# shader tree its build script cooks. A packed build has no module directory
+# to declare, so the pack carries the files under the same root-relative
+# names.
+MODULE_ROOT_DIRECTORY_NAMES = (ASSETS_DIRECTORY_NAME,)
 ASSETS_CRATE_DIRECTORY = Path("modules") / "assets" / "pill_assets"
 ASSET_PACK_FILE_NAME = "assets.pillpack"
 # Where a web bundle's build script packs it: beside the crate, because a
@@ -188,8 +202,6 @@ WORKSPACE_DIRECTORY = Path("modules")
 EXTENSION_MODULES_DIRECTORY = "modules"
 EXTENSION_RUNTIME_DIRECTORY = "runtime"
 EXTENSION_EDITOR_DIRECTORY = "editor"
-# The folder holding the renderers no build uses; the host's index skips it.
-OLD_RENDERERS_DIRECTORY = "rendering"
 
 
 # Returns the package name `directory/Cargo.toml` declares, or None when the
@@ -207,20 +219,31 @@ def declared_package_name(directory: Path):
     return package_name if isinstance(package_name, str) else None
 
 
+# Yields every extension folder under `extensions_root`, in path order: a
+# directory holding a `modules/` folder is an extension folder itself, and any
+# other directory is a group whose children are extension folders. Folders
+# starting with `_` are workspace bookkeeping and skipped at both levels.
+def extension_folders(extensions_root: Path):
+    for folder in sorted(extensions_root.iterdir()):
+        if not folder.is_dir() or folder.name.startswith("_"):
+            continue
+        if (folder / EXTENSION_MODULES_DIRECTORY).is_dir():
+            yield folder
+            continue
+        for child in sorted(folder.iterdir()):
+            if child.is_dir() and not child.name.startswith("_"):
+                yield child
+
+
 # Yields every extension crate directory, the way the host's index finds them:
 # `modules/runtime` (or one crate per child of it, for the master renderer)
-# and `modules/editor` inside every extension folder.
+# and `modules/editor` inside every extension folder, a group folder's children
+# included.
 def extension_crate_directories(root: Path):
     extensions_root = root / EXTENSION_DIRECTORY
     if not extensions_root.is_dir():
         return
-    for folder in sorted(extensions_root.iterdir()):
-        if (
-            folder.name.startswith("_")
-            or folder.name == OLD_RENDERERS_DIRECTORY
-            or not folder.is_dir()
-        ):
-            continue
+    for folder in extension_folders(extensions_root):
         modules_directory = folder / EXTENSION_MODULES_DIRECTORY
         runtime_directory = modules_directory / EXTENSION_RUNTIME_DIRECTORY
         if declared_package_name(runtime_directory) is not None:
@@ -249,6 +272,84 @@ def declared_editor_frontend(directory: Path):
     pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
     editor_frontend = pill_metadata.get("editor_frontend")
     return editor_frontend if isinstance(editor_frontend, str) else None
+
+
+# Returns the data crate `directory/Cargo.toml` names through `renderer_data`
+# under `[package.metadata.pill]`, or None when the directory holds no readable
+# manifest or the manifest carries no tag.
+def declared_renderer_data(directory: Path):
+    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        with manifest_path.open("rb") as handle:
+            manifest = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
+    renderer_data = pill_metadata.get(RENDERER_DATA_TAG)
+    return renderer_data if isinstance(renderer_data, str) else None
+
+
+# Returns the predicate inside a `cfg(...)` expression, or "" when the text is
+# not one. The remaining targets are `not(any(...))` over these predicates, so
+# the wrapper has to come off.
+def cfg_predicate(cfg_expression: str) -> str:
+    text = cfg_expression.strip()
+    if text.startswith("cfg(") and text.endswith(")"):
+        return text[len("cfg(") : -1].strip()
+    return ""
+
+
+# Returns the target `directory/Cargo.toml` tags a renderer as serving through
+# `renderer_target` under `[package.metadata.pill]`, or None when the directory
+# holds no readable manifest, carries no tag, or the tag is no cfg predicate.
+def declared_renderer_target(directory: Path):
+    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        with manifest_path.open("rb") as handle:
+            manifest = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
+    renderer_target = pill_metadata.get(RENDERER_TARGET_TAG)
+    if not isinstance(renderer_target, str) or not cfg_predicate(renderer_target):
+        return None
+    return renderer_target
+
+
+# Pairs each renderer that tags a target with the cfg it serves, and the
+# project's renderer with the targets the tagging ones leave over. One entry
+# per target, so the bundle declares one dependency and one `StaticRenderer`
+# arm per target instead of the generator guessing which one is being built.
+def renderer_target_arms(root: Path, renderer):
+    declared = []
+    selected_is_declared = False
+    for directory in extension_crate_directories(root):
+        renderer_target = declared_renderer_target(directory)
+        package_name = declared_package_name(directory)
+        if renderer_target is None or package_name is None:
+            continue
+        declared.append((renderer_target, package_name))
+        if package_name == renderer:
+            selected_is_declared = True
+    if not renderer:
+        # A build that links no renderer still ships the target-specific ones a
+        # module declares, and every other target must hand over none: without
+        # that arm the generated `static_renderer` has an empty body wherever no
+        # declared target applies, which does not compile.
+        predicates = [cfg_predicate(target) for target, _ in declared]
+        left_over = f"cfg(not(any({', '.join(predicates)})))" if predicates else ""
+        return declared + ([(left_over, None)] if left_over else [])
+    predicates = [cfg_predicate(target) for target, _ in declared]
+    left_over = f"cfg(not(any({', '.join(predicates)})))" if predicates else ""
+    if selected_is_declared:
+        # The project named a renderer that serves one target. The targets it
+        # leaves over get no renderer, rather than one it did not ask for.
+        return declared + ([(left_over, None)] if left_over else [])
+    return declared + [(left_over, renderer)]
 
 
 # Yields the directory of every editor module, in directory name order: each
@@ -298,10 +399,13 @@ def repository_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-def load_module_list(project_root: Path) -> list:
-    """Loads the extension list from the project's settings file.
+def load_settings(project_root: Path) -> dict:
+    """Loads the project's settings file, or raises FileNotFoundError.
 
-    Raises FileNotFoundError when the settings file is missing.
+    One loader serves every key, so a generator that reads three keys parses
+    the file once per key but always agrees with itself about the shape. When
+    [`INCLUDE_LOCAL_SETTINGS`] is set, `project_settings.local.yaml` is merged
+    over it, entry by entry and module by module.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
     if not settings_path.is_file():
@@ -310,20 +414,126 @@ def load_module_list(project_root: Path) -> list:
         )
     with settings_path.open(encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
-    modules = data.get("modules") or []
-    return [str(name) for name in modules]
+    if not isinstance(data, dict):
+        raise ValueError(f"{settings_path}: the top level is not a mapping")
+    local_path = project_root / LOCAL_PROJECT_SETTINGS_FILE_NAME
+    if INCLUDE_LOCAL_SETTINGS and local_path.is_file():
+        with local_path.open(encoding="utf-8") as handle:
+            local = yaml.safe_load(handle) or {}
+        if not isinstance(local, dict):
+            raise ValueError(f"{local_path}: the top level is not a mapping")
+        data = merge_settings(data, local)
+    return data
+
+
+def merge_settings(base: dict, override: dict) -> dict:
+    """Returns `base` with `override` laid over it, table by table."""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_settings(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def settings_section(project_root: Path, entry: str) -> dict:
+    """Returns one entry's settings (`host`, `engine` or `editor`)."""
+    section = load_settings(project_root).get(entry) or {}
+    if not isinstance(section, dict):
+        raise ValueError(
+            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `{entry}:` must be a mapping"
+        )
+    return section
+
+
+def load_module_list(project_root: Path) -> list:
+    """Loads the enabled modules, in the order the file lists them."""
+    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
+    modules = load_settings(project_root).get("modules") or {}
+    if not isinstance(modules, dict):
+        raise ValueError(f"{settings_path}: `modules:` must be a mapping of module entries")
+    enabled = []
+    for name, entry in modules.items():
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"{settings_path}: `modules.{name}` must be a mapping")
+        if entry.get("enabled") is True:
+            enabled.append(str(name))
+    return enabled
 
 
 def load_renderer(project_root: Path):
-    """Returns the renderer the project selects, or None for `renderer: none`.
+    """Returns the renderer the enabled modules select, or None for headless.
 
-    Reads the settings file's `renderer:` key; absent means DEFAULT_RENDERER.
+    A renderer is an enabled module whose manifest names the data crate it
+    draws with (`renderer_data`). `host.renderer: none` selects none; a
+    `host.renderer` name must be an enabled module, and a renderer's data crate
+    must be enabled too.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    with settings_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    name = str(data.get("renderer") or DEFAULT_RENDERER).strip()
-    return None if name == NO_RENDERER else name
+    root = repository_root()
+    enabled = load_module_list(project_root)
+    requested = str(settings_section(project_root, "host").get("renderer") or "").strip()
+    if requested == NO_RENDERER:
+        return None
+    if requested:
+        if requested not in enabled:
+            raise ValueError(
+                f"{settings_path}: `host.renderer` names {requested}, which the project "
+                "does not list with `enabled: true`"
+            )
+        renderer = requested
+    else:
+        renderers = [
+            name
+            for name in enabled
+            if declared_renderer_data(module_crate_directory(root, name)) is not None
+        ]
+        if not renderers:
+            return None
+        if len(renderers) > 1:
+            raise ValueError(
+                f"{settings_path}: the project enables two renderers, "
+                f"{renderers[0]} and {renderers[1]}: enable one"
+            )
+        renderer = renderers[0]
+    data_crate = declared_renderer_data(module_crate_directory(root, renderer))
+    if data_crate is None:
+        raise ValueError(
+            f"renderer {renderer} does not name its data crate: add "
+            f'`{RENDERER_DATA_TAG} = "<crate>"` under [package.metadata.pill] '
+            "in its manifest"
+        )
+    if data_crate not in enabled:
+        raise ValueError(
+            f"{settings_path}: renderer {renderer} draws with {data_crate}, which the "
+            "project does not list with `enabled: true`: list it too"
+        )
+    return renderer
+
+
+def load_renderer_features(project_root: Path) -> list:
+    """Returns the renderer build options the project turns on, by name.
+
+    A build option is a module setting under `modules.<renderer>.build`; the
+    option's name is the cargo feature it turns on. The renderer's manifest
+    declares which features it has, and the host and this generator check the
+    name against it.
+    """
+    renderer = load_renderer(project_root)
+    if renderer is None:
+        return []
+    modules = load_settings(project_root).get("modules") or {}
+    entry = modules.get(renderer) or {}
+    build = entry.get("build") or {}
+    if not isinstance(build, dict):
+        raise ValueError(
+            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `modules.{renderer}.build` "
+            "must be a mapping of option names to true or false"
+        )
+    return [str(name) for name, enabled in build.items() if enabled is True]
 
 
 # The log levels the `logging:` section accepts, as `pill_player::LoggingSettings`
@@ -347,7 +557,7 @@ def check_log_level(settings_path: Path, where: str, level) -> str:
 
 
 def load_logging(project_root: Path):
-    """Loads the `logging:` section as
+    """Loads `host.logging` as
     (level, timestamp, source_location, [(target, level), ...]).
 
     `level`, `timestamp` and `source_location` are None when the section does
@@ -358,11 +568,9 @@ def load_logging(project_root: Path):
     ValueError on an unknown key, level, timestamp format, or target.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    with settings_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    section = data.get("logging") or {}
+    section = settings_section(project_root, "host").get("logging") or {}
     if not isinstance(section, dict):
-        raise ValueError(f"{settings_path}: `logging:` must be a mapping")
+        raise ValueError(f"{settings_path}: `host.logging:` must be a mapping")
     unknown = set(section) - {"level", "timestamp", "source_location", "targets"}
     if unknown:
         raise ValueError(f"{settings_path}: `logging:` has unknown keys {sorted(unknown)}")
@@ -394,35 +602,32 @@ def load_logging(project_root: Path):
 
 
 def load_debug_draw(project_root: Path) -> bool:
-    """Loads the `debug_draw:` key: whether the build starts with debug
-    drawing on. Absent means off. Raises ValueError on anything but a bool.
+    """Loads `engine.debug_draw`: whether the build starts with debug drawing
+    on. Absent means off. Raises ValueError on anything but a bool.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    with settings_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    value = data.get("debug_draw", False)
+    value = settings_section(project_root, "engine").get("debug_draw", False)
     if value is None:
         return False
     if not isinstance(value, bool):
-        raise ValueError(f"{settings_path}: `debug_draw:` is `{value}`; use true or false")
+        raise ValueError(f"{settings_path}: `engine.debug_draw` is `{value}`; use true or false")
     return value
 
 
 def load_startup_scene(project_root: Path) -> str:
-    """Loads the `startup_scene:` key: the `.scene` the build loads before the
+    """Loads `engine.startup_scene`: the `.scene` the build loads before the
     project's `init` seeds anything. Absent means none. Raises ValueError when
     the value is not a relative `.scene` path below the asset directory.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    with settings_path.open(encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    value = data.get("startup_scene")
+    value = settings_section(project_root, "engine").get("startup_scene")
     if value is None:
         return ""
     text = str(value)
     if not text.endswith(".scene") or text.startswith(("/", "\\")) or ".." in text:
         raise ValueError(
-            f"{settings_path}: `startup_scene:` is `{value}`; use a relative path to a .scene file"
+            f"{settings_path}: `engine.startup_scene` is `{value}`; use a relative path "
+            "to a .scene file"
         )
     return text
 
@@ -442,12 +647,27 @@ def build_logging_literal(logging) -> str:
     )
 
 
-def modules_with_renderer_data(renderer, modules: list) -> list:
-    """Puts the renderer's data crate first in the module list, once."""
+def modules_with_renderer_data(root: Path, renderer, modules: list) -> list:
+    """Puts the renderer's data crate first in the module list, once.
+
+    The data crate is the one the renderer's manifest names through
+    `renderer_data`; a renderer that names none is an error rather than a
+    silently different module set. The renderer itself is dropped from the
+    list: a shipped build links it as its own dependency, and the development
+    host loads it only through the renderer module.
+    """
     if renderer is None:
         return list(modules)
-    data = renderer + RENDERER_DATA_SUFFIX
-    return [data] + [name for name in modules if name.strip() != data]
+    data = declared_renderer_data(module_crate_directory(root, renderer))
+    if data is None:
+        raise ValueError(
+            f"renderer {renderer} does not name its data crate: add "
+            f'`{RENDERER_DATA_TAG} = "<crate>"` under [package.metadata.pill] '
+            "in its manifest"
+        )
+    return [data] + [
+        name for name in modules if name.strip() not in (data, renderer)
+    ]
 
 
 def module_asset_roots(root: Path, modules: list) -> list:
@@ -562,8 +782,7 @@ def load_project_features(project_root: Path) -> set:
     """Reads the feature names the project declares in its Cargo.toml [features].
 
     The bundle can enable a project feature only when the project declares it,
-    so the generator filters the requested names against this table. Parsed
-    line-by-line like the package name; no TOML parser is required. A managed
+    so the generator filters the requested names against this table. A managed
     project declares no cargo features, so this is only called for native ones.
     """
     manifest_path = project_root / PROJECT_MANIFEST_FILE_NAME
@@ -571,6 +790,18 @@ def load_project_features(project_root: Path) -> set:
         raise FileNotFoundError(
             f"no {PROJECT_MANIFEST_FILE_NAME} in project root {project_root}"
         )
+    return declared_feature_names(manifest_path)
+
+
+def declared_feature_names(manifest_path: Path) -> set:
+    """Reads the feature names a Cargo manifest declares in its `[features]`.
+
+    Parsed line-by-line like the package name; no TOML parser is required.
+    Only lines that assign a name count, so the entries of a feature whose list
+    spans several lines are not mistaken for features of their own.
+    """
+    if not manifest_path.is_file():
+        return set()
     in_features_table = False
     features = set()
     for line in manifest_path.read_text(encoding="utf-8").splitlines():
@@ -579,10 +810,45 @@ def load_project_features(project_root: Path) -> set:
             in_features_table = stripped == "[features]"
             continue
         if in_features_table and stripped and not stripped.startswith("#"):
+            if "=" not in stripped:
+                continue
             name = stripped.split("=", 1)[0].strip().strip('"').strip("'")
             if name:
                 features.add(name)
     return features
+
+
+def renderer_features_for_arms(root: Path, renderer_arms, requested: list) -> dict:
+    """Returns the features each linked renderer can carry, keyed by crate name.
+
+    A name has to be declared by at least one linked renderer, or the project is
+    asking for something no renderer in this build has - which is reported
+    rather than dropped. A name a target-specific arm does not declare is left
+    off that arm, so a device build never asks its renderer for a desktop-only
+    feature.
+    """
+    declared = {}
+    for _, crate_name in renderer_arms:
+        if not crate_name:
+            continue
+        declared[crate_name] = declared_feature_names(
+            module_crate_directory(root, crate_name) / PROJECT_MANIFEST_FILE_NAME
+        )
+    unknown = [
+        name
+        for name in requested
+        if not any(name in names for names in declared.values())
+    ]
+    if unknown:
+        renderers = ", ".join(sorted(declared)) or "the renderers this build links"
+        raise ValueError(
+            f"`renderer_features:` names {', '.join(unknown)}, which {renderers} "
+            "does not declare"
+        )
+    return {
+        crate_name: [name for name in requested if name in names]
+        for crate_name, names in declared.items()
+    }
 
 
 def find_csproj_manifest(project_root: Path) -> Path:
@@ -627,11 +893,17 @@ def build_cargo_manifest(
     root: Path,
     managed: bool = False,
     renderer=None,
+    renderer_arms=None,
+    renderer_features=None,
     packs_assets: bool = False,
 ) -> str:
     """Builds the generated bundle's Cargo.toml text.
 
     `renderer` is the GPU crate a windowed build links, or None.
+    `renderer_arms` pairs each renderer with the target cfg it serves, from
+    `renderer_target_arms`; it defaults to `renderer` for every target.
+    `renderer_features` maps a renderer crate to the feature names this build
+    turns on in it, from `renderer_features_for_arms`.
     `packs_assets` adds the asset packer the bundle's build script runs.
     """
     lines = [
@@ -683,15 +955,34 @@ def build_cargo_manifest(
         lines.append(
             f'{module} = {{ path = "{relative_path}", default-features = false }}'
         )
-    if renderer:
-        # The renderer, linked statically: the bundle is the only crate that
-        # depends on it for real, and hands the host its two entry points.
-        # Nothing loads this binary as a module, so it carries no wrapper.
+    if renderer_arms is None:
+        renderer_arms = [(None, renderer)] if renderer else []
+    # The renderer, linked statically: the bundle is the only crate that
+    # depends on it for real, and hands the host its two entry points. Nothing
+    # loads this binary as a module, so it carries no wrapper. A renderer that
+    # serves one target is a target-specific dependency, so a build for another
+    # target never links it; the arm serving everything else stays a plain
+    # `[dependencies]` entry, which has to come before any target table.
+    for cfg_expression, crate_name in sorted(
+        renderer_arms, key=lambda arm: arm[0] is not None
+    ):
+        if crate_name is None:
+            continue
+        if cfg_expression:
+            lines += ["", f"[target.'{cfg_expression}'.dependencies]"]
         renderer_path = manifest_relative_path(
-            bundle_directory, module_crate_directory(root, renderer)
+            bundle_directory, module_crate_directory(root, crate_name)
         )
+        # Default features stay off and the project's own choices are named one
+        # by one: a feature reaches a shipped renderer only because a project
+        # asked for it on this edge.
+        enabled = (renderer_features or {}).get(crate_name) or []
+        feature_names = ", ".join(f'"{name}"' for name in sorted(enabled))
+        feature_clause = f", features = [{feature_names}]" if enabled else ""
         lines.append(
-            f'{renderer} = {{ path = "{renderer_path}", default-features = false }}'
+            f'{crate_name} = {{ path = "{renderer_path}", default-features = false'
+            + feature_clause
+            + " }"
         )
     if packs_assets:
         # The build script packs the project's `res` directory with it.
@@ -761,8 +1052,8 @@ def build_build_script(
         "fn main() {",
         "    let manifest_directory = std::path::PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"));",
         f'    let source = manifest_directory.join("{relative_assets}");',
-        "    // The directories a linked module ships beside its code: its `res` and",
-        "    // its shader tree. A packed build has no module directory left to",
+        "    // The directories a linked module ships beside its code: its `res`,",
+        "    // shader tree included. A packed build has no module directory left to",
         "    // declare, so the pack carries them under the same relative names.",
         "    let module_roots: Vec<std::path::PathBuf> = vec![",
     ]
@@ -775,20 +1066,31 @@ def build_build_script(
         "    // The module's build script cooks the same tree; cargo does not order",
         "    // two crates' build scripts, so a clean build cooks here before packing",
         "    // rather than pack a stage file that is not on disk yet.",
+        "    // A root without shaders has nothing to cook.",
         "    for root in &module_roots {",
-        f'        if root.file_name().is_some_and(|name| name == "{SHADER_SOURCES_DIRECTORY_NAME}") {{',
-        "            pill_assets::cook_shader_tree(root).unwrap_or_else(|error| {",
-        '                panic!("cannot cook shaders at {}: {error}", root.display())',
-        "            });",
-        "        }",
+        "        pill_assets::cook_shader_tree(root).unwrap_or_else(|error| {",
+        '            panic!("cannot cook shaders at {}: {error}", root.display())',
+        "        });",
         "    }",
+        "    // A project shader may include a header a module ships, so the",
+        "    // modules' include directories join the project's include path after",
+        "    // its own.",
+        "    let module_include_directories: Vec<std::path::PathBuf> = module_roots",
+        "        .iter()",
+        "        .flat_map(|root| {",
+        "            pill_assets::shader_tree_layout(root)",
+        "                .map(|layout| layout.include_directories)",
+        "                .unwrap_or_default()",
+        "        })",
+        "        .collect();",
         "    // The project's own shader sources have no build script either, and the",
         "    // shader importer reads the cooked file rather than the source: cook",
         "    // them beside themselves so the pack carries the same WGSL a",
         "    // development host cooks.",
-        "    pill_assets::cook_shader_tree(&source).unwrap_or_else(|error| {",
-        '        panic!("cannot cook the project\'s shaders at {}: {error}", source.display())',
-        "    });",
+        "    pill_assets::cook_shader_tree_with_include_directories(&source, &module_include_directories)",
+        "        .unwrap_or_else(|error| {",
+        '            panic!("cannot cook the project\'s shaders at {}: {error}", source.display())',
+        "        });",
         "    let packed = pill_assets::write_asset_pack_with_roots(&source, &module_roots, &output)",
         "        .unwrap_or_else(|error| panic!(\"cannot pack {}: {error}\", source.display()));",
         "    // The directories themselves too, so an added or removed file repacks.",
@@ -815,6 +1117,7 @@ def build_library_source(
     aot: bool = False,
     rid: str = "win-x64",
     renderer=None,
+    renderer_arms=None,
     packs_assets: bool = False,
     logging=(None, None, None, []),
     debug_draw: bool = False,
@@ -824,6 +1127,8 @@ def build_library_source(
     """Builds the generated bundle's src/lib.rs text.
 
     `renderer` is the GPU crate a windowed build links, or None.
+    `renderer_arms` pairs each renderer with the target cfg it serves, from
+    `renderer_target_arms`; it defaults to `renderer` for every target.
     `packs_assets` packs the project's `res` directory with the build script.
     `logging` is the validated `logging:` section, from `load_logging`.
     `debug_draw` is the `debug_draw:` key, from `load_debug_draw`.
@@ -935,18 +1240,30 @@ def build_library_source(
         ]
     lines += [
         "",
-        "/// The renderer this binary links, or `None` for a headless build.",
+        "/// The renderer this binary links for the target being built, or `None`",
+        "/// for a headless build.",
         "pub fn static_renderer() -> Option<StaticRenderer> {",
     ]
-    if renderer:
+    if renderer_arms is None:
+        renderer_arms = [(None, renderer)] if renderer else []
+    # One arm per target: the renderer that serves it, and the one serving the
+    # targets left over. Cargo compiles exactly one, so a bundle built for the
+    # device links no GPU crate and the desktop build links no display one.
+    for cfg_expression, crate_name in renderer_arms:
+        predicate = cfg_predicate(cfg_expression) if cfg_expression else ""
+        if predicate:
+            lines.append(f"    #[cfg({predicate})]")
+        if crate_name is None:
+            lines.append("    return None;")
+            continue
         lines += [
-            "    Some(StaticRenderer {",
-            f"        init: {renderer}::register,",
-            f"        attach: {renderer}::attach,",
-            "    })",
+            "    return Some(StaticRenderer {",
+            f"        init: {crate_name}::register,",
+            f"        attach: {crate_name}::attach,",
+            "    });",
         ]
-    else:
-        lines += ["    None"]
+    if not renderer_arms:
+        lines.append("    None")
     lines += [
         "}",
         "",
@@ -1191,6 +1508,7 @@ def main() -> int:
     web = False
     editor = False
     restore = False
+    include_local = False
     editor_frontend = DEFAULT_EDITOR_FRONTEND
     rid = "win-x64"
     positional = []
@@ -1212,6 +1530,10 @@ def main() -> int:
             restore = True
         elif argument == "--csharp-aot":
             aot = True
+        elif argument == "--local_project_settings":
+            # A build the person runs locally may read the uncommitted override;
+            # the released artifact must not, so this is off unless asked for.
+            include_local = True
         elif argument == "--web":
             # A browser build always draws: it links the renderer.
             web = True
@@ -1238,6 +1560,8 @@ def main() -> int:
         else:
             positional.append(argument)
         index += 1
+    global INCLUDE_LOCAL_SETTINGS
+    INCLUDE_LOCAL_SETTINGS = include_local
     if editor_frontend not in EDITOR_FRONTENDS:
         print(
             "error: --editor-frontend must be one of "
@@ -1290,6 +1614,16 @@ def main() -> int:
     # valid when it is emitted inside generated Rust string literals.
     project_path = os.path.relpath(project_root, root).replace(os.sep, "/")
 
+    # A build that does not read the local override says so once, when there is
+    # one to ignore: silence would look like it had been applied.
+    if not INCLUDE_LOCAL_SETTINGS:
+        local_settings = project_root / LOCAL_PROJECT_SETTINGS_FILE_NAME
+        if local_settings.is_file():
+            print(
+                f"  [INFO] ignoring {LOCAL_PROJECT_SETTINGS_FILE_NAME}: pass "
+                "--local_project_settings to read it"
+            )
+
     # Step 1: read the project's scripting language, module selection, package
     # name, and required display name + artifact binary name. A native project
     # names its crate in Cargo.toml; a managed project names its assembly in
@@ -1297,7 +1631,9 @@ def main() -> int:
     try:
         kind = project_kind(project_root)
         renderer_name = load_renderer(project_root)
-        modules = modules_with_renderer_data(renderer_name, load_module_list(project_root))
+        modules = modules_with_renderer_data(
+            root, renderer_name, load_module_list(project_root)
+        )
         project_name = load_project_name(project_root)
         build_binary_name = load_build_binary_name(project_root)
         if kind == "managed":
@@ -1372,9 +1708,14 @@ def main() -> int:
     linked_renderer = (
         renderer_name if renderer_name and RENDERING_FEATURE in requested_features else None
     )
+    # One arm per target, so a device bundle links the display renderer and a
+    # desktop bundle the GPU one; `renderer: none` links neither.
+    renderer_arms = renderer_target_arms(root, linked_renderer)
     missing_modules = [
         name
-        for name in modules + ([linked_renderer] if linked_renderer else [])
+        for name in modules
+        + ([linked_renderer] if linked_renderer else [])
+        + [crate_name for _, crate_name in renderer_arms if crate_name]
         if not (module_crate_directory(root, name) / PROJECT_MANIFEST_FILE_NAME).is_file()
     ]
     if missing_modules:
@@ -1383,6 +1724,27 @@ def main() -> int:
             f"{', '.join(missing_modules)}",
             file=sys.stderr,
         )
+        return 1
+
+    # Step 2b: forward `renderer_features:` onto the renderer's dependency edge.
+    # A shipped build links the renderer with its default features off, so a
+    # name the project asks for reaches cargo only through that table. The key
+    # needs a renderer to carry it, and the names have to be ones it declares.
+    renderer_features = load_renderer_features(project_root)
+    if renderer_features and not linked_renderer:
+        print(
+            "error: `renderer_features:` names "
+            f"{', '.join(renderer_features)}, but this build links no renderer; "
+            "ship it with --feature rendering",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        arm_features = renderer_features_for_arms(
+            root, renderer_arms, renderer_features
+        )
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
         return 1
 
     # Step 3: keep only the requested project features the project declares, so
@@ -1423,6 +1785,8 @@ def main() -> int:
         root,
         managed=(kind == "managed"),
         renderer=linked_renderer,
+        renderer_arms=renderer_arms,
+        renderer_features=arm_features,
         packs_assets=packs_assets,
     )
     library_source = build_library_source(
@@ -1436,6 +1800,7 @@ def main() -> int:
         aot=aot and kind == "managed",
         rid=rid,
         renderer=linked_renderer,
+        renderer_arms=renderer_arms,
         packs_assets=packs_assets,
         logging=load_logging(project_root),
         debug_draw=load_debug_draw(project_root),

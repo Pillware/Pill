@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use pill_core::error::EngineMessage;
 use pill_engine::component_registry::FieldDecorator;
 use pill_engine::{
-    ComponentId, ComponentTicks, Engine, Entity, RunPhase, SystemAccess, SystemError,
+    ComponentId, ComponentTicks, Engine, Entity, Handle, RunPhase, SystemAccess, SystemError,
     SystemScheduler,
 };
 
@@ -70,7 +70,7 @@ use pill_engine::common_components::TransformComponent;
 // (see `modules/hosting/pill_development_host/Cargo.toml`). Only this module's
 // code names it, to bind the real renderer components and call its asset
 // functions.
-use renderer_data_dependency_graph as pill_master_renderer_data;
+use renderer_data_dependency_graph as pill_rendering;
 use renderer_data_dependency_graph::MeshRendererComponent;
 
 // =============================================================================
@@ -109,8 +109,8 @@ const TEST_WORLD_ENTITY_COUNT: usize = 100;
 /// lives in the project's `TracyLive` namespace.
 fn test_full_name(name: &str) -> String {
     match name {
-        "TransformComponent" => "pill_master_renderer.TransformComponent".to_owned(),
-        "MeshRendererComponent" => "pill_master_renderer.MeshRendererComponent".to_owned(),
+        "TransformComponent" => "pill_engine.TransformComponent".to_owned(),
+        "MeshRendererComponent" => "pill_rendering.MeshRendererComponent".to_owned(),
         other => format!("TracyLive.{other}"),
     }
 }
@@ -128,7 +128,7 @@ fn test_stable_id(name: &str) -> StableComponentId {
 /// bindings. Nothing here names a component type.
 fn shared_component_bindings(engine: &mut Engine) -> ComponentBindings {
     let sequence = engine.world().component_registration_sequence();
-    pill_master_renderer_data::register(engine);
+    pill_rendering::register(engine);
     let registered_names = engine.world().registered_component_names_since(sequence);
     let exposed_components = exposed_components_from_names(engine.world(), &registered_names);
     module_native_bindings(engine, &exposed_components)
@@ -635,10 +635,10 @@ fn a_managed_handle_field_is_recorded_with_its_registered_asset_type() {
     let mut engine = Engine::new();
     engine
         .world_mut()
-        .register_imported_asset::<pill_master_renderer_data::Mesh>();
+        .register_imported_asset::<pill_rendering::Mesh>();
     let shared = shared_component_bindings(&mut engine);
     let stable_id = stable_component_id("Project.MeshReferenceInCSharp");
-    let mesh_path = std::any::type_name::<pill_master_renderer_data::Mesh>();
+    let mesh_path = std::any::type_name::<pill_rendering::Mesh>();
     let manifest = serde_json::json!([{
         "stable_id_low": stable_id.0 as u64,
         "stable_id_high": (stable_id.0 >> 64) as u64,
@@ -661,7 +661,7 @@ fn a_managed_handle_field_is_recorded_with_its_registered_asset_type() {
     let component_id = bindings[&stable_id].component_id();
     assert_eq!(
         engine.world().asset_field_type(component_id, "Mesh"),
-        Some("pill_master_renderer::Mesh"),
+        Some("pill_rendering::Mesh"),
         "the Rust type path is recorded as the registered name"
     );
 
@@ -678,7 +678,7 @@ fn a_managed_handle_field_is_recorded_with_its_registered_asset_type() {
     assert_eq!(
         value,
         pill_engine::component_field::FieldValue::Asset {
-            asset_type: Some("pill_master_renderer::Mesh".to_owned()),
+            asset_type: Some("pill_rendering::Mesh".to_owned()),
             index: 3,
             generation: 1,
         }
@@ -3201,10 +3201,10 @@ fn a_managed_resource_publishes_its_field_layout() {
 
 /// The qualified name that `#[pill_mirror_object]` records for the renderer's
 /// mesh.
-const MESH_TYPE: &str = "pill_master_renderer_data::Mesh";
+const MESH_TYPE: &str = "pill_rendering::Mesh";
 
 /// The qualified name of the renderer's pipeline resource.
-const RENDERING_MANAGER_TYPE: &str = "pill_master_renderer_data::RenderingManager";
+const RENDERING_MANAGER_TYPE: &str = "pill_rendering::RenderingManager";
 
 /// The address of one mirrored function in this binary's own table.
 fn mirrored(type_name: &str, method: &str) -> usize {
@@ -3315,7 +3315,7 @@ fn the_renderer_data_mirrors_reach_the_static_table() {
 #[test]
 fn a_native_resource_needs_a_declared_access() {
     let mut engine = Engine::new();
-    pill_master_renderer_data::register(&mut engine);
+    pill_rendering::register(&mut engine);
     let shared_name = pill_engine::asset::ASSET_MANAGER_SHARED_NAME;
     // Step 1: outside a managed invocation every request is refused.
     assert_eq!(
@@ -3365,7 +3365,7 @@ fn a_native_resource_needs_a_declared_access() {
 #[test]
 fn a_mesh_loads_through_its_mirrored_trampolines() {
     let mut engine = Engine::new();
-    pill_master_renderer_data::register(&mut engine);
+    pill_rendering::register(&mut engine);
     let shared_name = pill_engine::asset::ASSET_MANAGER_SHARED_NAME;
     let declared = [native_resource_write(shared_name)];
     let bindings = ComponentBindings::default();
@@ -3400,7 +3400,7 @@ fn a_mesh_loads_through_its_mirrored_trampolines() {
         .get_resource::<pill_engine::AssetManager>()
         .expect("the engine inserts the store");
     let handle = assets
-        .handle_by_name::<pill_master_renderer_data::Mesh>(name)
+        .handle_by_name::<pill_rendering::Mesh>(name)
         .expect("the mesh is stored under its name");
     assert_eq!((handle.index(), handle.generation()), (index, generation));
 }
@@ -3425,20 +3425,20 @@ fn a_failed_mirrored_call_reports_its_message() {
 }
 
 /// The resource's mirrored `clear` runs against the world's own manager,
-/// returning the renderer to its built-in frame.
+/// clearing the chain the game selected.
 #[test]
 fn the_render_pipeline_clears_through_its_mirrored_method() {
     let mut engine = Engine::new();
-    pill_master_renderer_data::register(&mut engine);
-    let shared_name = "pill_master_renderer::RenderingManager";
-    let manager = engine
-        .world()
-        .get_resource::<pill_master_renderer_data::RenderingManager>()
-        .expect("register inserts the manager");
-    assert!(
-        manager.pipeline().is_some(),
-        "register installs the PBR chain as the default"
-    );
+    pill_rendering::register(&mut engine);
+    let shared_name = "pill_rendering::RenderingManager";
+    // The renderer installs its default chain, and a game sets the one it
+    // wants; this test stands in for that with a handle the manager holds.
+    let selected_pipeline = Handle::from_raw(2, 0);
+    engine
+        .world_mut()
+        .get_resource_mut::<pill_rendering::RenderingManager>()
+        .expect("register inserts the manager")
+        .set_pipeline(selected_pipeline);
     let declared = [native_resource_write(shared_name)];
     let bindings = ComponentBindings::default();
     {
@@ -3455,7 +3455,7 @@ fn the_render_pipeline_clears_through_its_mirrored_method() {
 
     let manager = engine
         .world()
-        .get_resource::<pill_master_renderer_data::RenderingManager>()
+        .get_resource::<pill_rendering::RenderingManager>()
         .expect("register inserts the manager");
     assert!(
         manager.pipeline().is_none(),
@@ -3474,8 +3474,8 @@ fn the_render_pipeline_clears_through_its_mirrored_method() {
 fn a_component_registered_twice_is_exposed_once() {
     let mut engine = Engine::new();
     let sequence = engine.world().component_registration_sequence();
-    pill_master_renderer_data::register(&mut engine);
-    pill_master_renderer_data::register(&mut engine);
+    pill_rendering::register(&mut engine);
+    pill_rendering::register(&mut engine);
     let registered_names = engine.world().registered_component_names_since(sequence);
 
     let exposed_components = exposed_components_from_names(engine.world(), &registered_names);

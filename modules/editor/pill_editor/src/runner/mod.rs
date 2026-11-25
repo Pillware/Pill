@@ -45,8 +45,9 @@ use pill_editor_core::camera::{self, CameraButton, CameraNavigation, Modifiers, 
 use pill_editor_core::clipboard::{self, ClipboardAction, ClipboardRequest, EditorClipboard};
 use pill_editor_core::commands::{
     ensure_command_resources, read_gizmo_settings, write_gizmo_hidden_types,
-    write_gizmo_preferences, CommandRegistry, EditorPreferences, KeybindingsFile, KeymapPreset,
-    PendingEditorCommands, KEYBINDINGS_FILE, PREFERENCES_FILE,
+    write_gizmo_preferences, CommandInbox, CommandInvocation, CommandRegistrations,
+    CommandRegistry, CommandTarget, EditorPreferences, KeybindingsFile, KeymapPreset,
+    PendingEditorCommands, BUILTIN_OWNER, KEYBINDINGS_FILE, PREFERENCES_FILE,
 };
 use pill_editor_core::console::{ConsoleChannel, ConsoleLine, ConsoleState};
 use pill_editor_core::drain::{self, HistoryDirection};
@@ -70,12 +71,14 @@ use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, ProblemRow};
 use pill_editor_core::panels::{
     ModuleLiveness, PanelCommand, PanelCommands, PanelRegistrations, PanelRegistry, PanelRequest,
 };
+use pill_editor_core::placements::CommandDraws;
 use pill_editor_core::preferences::{self, PreferencesView};
 use pill_editor_core::previews;
 use pill_editor_core::problems::{self as problem_parser, Severity};
+use pill_editor_core::project_settings::{ProjectSettingsView, SettingProvenance};
 use pill_editor_core::requests::HistoryRequest;
 use pill_editor_core::scripted::{
-    AssetEdit, Dump, KeyChord, PaletteRequest, ScriptedCommand, ToolbarAction,
+    AssetEdit, Dump, KeyChord, PaletteRequest, ScriptedCommand, ScriptedTarget, ToolbarAction,
 };
 use pill_editor_core::session::EguiShellState;
 use pill_editor_core::state_watch::StateFileWatch;
@@ -84,20 +87,23 @@ use pill_editor_core::style::{
 };
 use pill_editor_core::systems;
 use pill_editor_core::tools;
+use pill_editor_core::unsaved_work::{QuitAnswer, QuitPromptState, UnsavedWork};
 use pill_editor_core::viewport::EditorViewportState;
 use pill_engine_core::common_components::TRANSFORM_SHARED_NAME;
-use pill_engine_core::debug_draw::{DebugDraw, DebugStyle};
-use pill_engine_core::gizmos::{GizmoRegistry, GizmoSelection};
 use pill_engine_core::input::{ButtonState, KeyCode, Modifiers as EngineModifiers, MouseButton};
 use pill_engine_core::Entity;
 use pill_engine_core::FieldValue;
 use pill_engine_core::InputEvent;
 use pill_input::winit_events::translate_window_event;
 use pill_player::{
-    editor_view_surfaces, CameraBinding, CameraComponent, FrameDriver, PickHit, PickRequests,
-    PickResults, SelectionOutlines, SurfaceCameras, SurfaceId, SurfaceOptions, TransformComponent,
-    WindowedFrameDriver,
+    CameraBinding, CameraComponent, FrameDriver, SurfaceCameras, SurfaceId, SurfaceOptions,
+    TransformComponent, WindowedFrameDriver,
 };
+use pill_renderer_api::debug_draw::{DebugDraw, DebugStyle};
+use pill_renderer_api::editor::{
+    editor_view_surfaces, PickHit, PickRequests, PickResults, SelectionOutlines,
+};
+use pill_renderer_api::gizmos::{GizmoRegistry, GizmoSelection};
 use pill_ui_theme::{load_overrides, ThemeOverrides, ThemePathScope};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -157,6 +163,10 @@ pub const DETACHED_SCENE_ENV: &str = "PILL_EDITOR_DETACHED_SCENE";
 /// The shell module's crate name: the editor module under `editor/` that
 /// draws the docked UI.
 const SHELL_MODULE_NAME: &str = "pill_editor_shell";
+
+/// How many frames the quit prompt's save waits for the modules before it
+/// gives up and keeps the editor open (about five seconds at 60 frames).
+const QUIT_SAVE_WAIT_FRAMES: u32 = 300;
 
 /// The window's initial size in logical pixels.
 const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 800.0);
@@ -319,6 +329,10 @@ fn choose_display_backend() {
 /// The overlay that draws the UI above the scene is the normal case and the
 /// window's own surface is the fallback. A refusal is logged once and the
 /// editor keeps running, with the UI on the window surface.
+///
+/// `event_loop` is what the floating overlay is created from, so Windows - whose
+/// overlay is a composition visual - has nothing to do with it.
+#[cfg_attr(windows, allow(unused_variables))]
 fn create_overlay(
     event_loop: &ActiveEventLoop,
     no_overlay: bool,
@@ -563,7 +577,9 @@ impl ApplicationHandler for EditorApplication {
         let redraw_request = matches!(event, WindowEvent::RedrawRequested);
         match event {
             WindowEvent::CloseRequested => {
-                if is_main {
+                // A module's unsaved work holds the close back and opens the
+                // quit prompt; the prompt's answer quits through the frame.
+                if is_main && !editor.hold_quit_for_unsaved_work() {
                     event_loop.exit();
                 }
             }
@@ -717,22 +733,28 @@ impl ApplicationHandler for EditorApplication {
                 // window belongs to that tab and goes no further.
                 for event in translate_window_event(&other) {
                     let event = offset_pointer(event, origin);
+                    // The shell's pointer follows every editor window, so the
+                    // next event knows where the pointer is even when the game's
+                    // window reported the last move.
+                    match &event {
+                        InputEvent::CursorMoved { position } => {
+                            editor.shell_cursor = Some(*position);
+                        }
+                        InputEvent::CursorLeft => editor.shell_cursor = None,
+                        _ => {}
+                    }
+                    // A pointer over the shell's own drawing belongs to the
+                    // shell whichever window reported it: a dialog or an
+                    // overlay chip can sit over the game's window, and the
+                    // window it covers would otherwise take the press.
+                    let over_ui = carries_pointer(&event) && editor.pointer_is_ui();
                     if let Some(tab) = &popout_tab {
                         editor.popout_event(tab, event);
                         continue;
                     }
-                    match route_event(is_game) {
+                    match route_event(is_game, over_ui) {
                         EventRoute::Game => editor.pending_events.push(event),
-                        EventRoute::Shell => {
-                            match &event {
-                                InputEvent::CursorMoved { position } => {
-                                    editor.shell_cursor = Some(*position);
-                                }
-                                InputEvent::CursorLeft => editor.shell_cursor = None,
-                                _ => {}
-                            }
-                            editor.shell_events.push(event);
-                        }
+                        EventRoute::Shell => editor.shell_events.push(event),
                     }
                 }
                 // Input is what wakes a waiting loop: the event asks for the
@@ -1136,6 +1158,31 @@ impl EditorWindow {
         }
     }
 
+    /// Whether the shell's own drawing covers `point`, in the shell's logical
+    /// points.
+    ///
+    /// The regions are what the shell claimed for the UI this frame: overlay
+    /// chips, open menus and the windows it draws over the dock. A press on one
+    /// of them belongs to the UI, never to the scene or the game behind it.
+    fn point_is_ui(&self, point: (f32, f32)) -> bool {
+        self.overlay_regions
+            .iter()
+            .any(|region| region.contains(point.0, point.1))
+    }
+
+    /// Whether the shell's pointer is over the shell's own drawing.
+    ///
+    /// The pointer is kept in the main window's physical pixels, and the
+    /// regions in logical points, so the scale factor converts one into the
+    /// other. A pointer the editor has never seen is over nothing.
+    pub(super) fn pointer_is_ui(&self) -> bool {
+        let Some(cursor) = self.shell_cursor else {
+            return false;
+        };
+        let scale = self.scale_factor;
+        self.point_is_ui((cursor.x / scale, cursor.y / scale))
+    }
+
     /// Whether a scene view's pointer is over the shell's own UI rather than
     /// the viewport: one of the overlay's chips, or the margin the composition
     /// overlay grows the view's window by, where the shell draws the tab bar
@@ -1164,9 +1211,7 @@ impl EditorWindow {
                 }
             }
         }
-        self.overlay_regions
-            .iter()
-            .any(|region| region.contains(logical_x, logical_y))
+        self.point_is_ui((logical_x, logical_y))
     }
 
     /// The scene view whose window holds a main-window physical point, if
@@ -1688,11 +1733,9 @@ impl EditorWindow {
                 CommandAction::PlayToggle => self.scripted_play_toggle(),
             }
         } else {
-            info!(
-                target: telemetry_target::EDITOR,
-                command = command.as_str(),
-                "[editor] shortcut has no action yet"
-            );
+            // The registry only resolves ids something registered, so an id
+            // this executable does not implement belongs to a module.
+            self.invoke_command(CommandInvocation::plain(command));
         }
         true
     }
@@ -1798,6 +1841,113 @@ impl EditorWindow {
             return;
         }
         self.queue_settings_value(path, key, patched);
+    }
+
+    /// Apply the command sets the loaded modules queued.
+    ///
+    /// A set is plain data, but its rows must go with the module that
+    /// registered it: each owner is bound to that module's liveness marker and
+    /// a module-owned set whose marker is gone is forgotten, so a menu never
+    /// offers a command nothing answers.
+    fn sync_commands(&mut self) {
+        // Step 1: register what the modules queued, replacing their old sets.
+        let (registrations, draw_requests) = {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            world
+                .get_resource_mut::<CommandRegistrations>()
+                .map(|registrations| (registrations.drain(), registrations.drain_draws()))
+                .unwrap_or_default()
+        };
+        for registration in registrations {
+            // Holding the marker is what keeps the owner live until the
+            // module unloads; the map's key is the owner's liveness.
+            self.module_markers
+                .entry(registration.owner.clone())
+                .or_default();
+            let count = registration.commands.len();
+            let world = self.host.host_mut().engine_mut().world_mut();
+            let Some(registry) = world.get_resource_mut::<CommandRegistry>() else {
+                continue;
+            };
+            registry.register(&registration.owner, registration.commands);
+            info!(
+                target: telemetry_target::EDITOR,
+                owner = registration.owner.as_str(),
+                commands = count,
+                "[editor] command registered"
+            );
+        }
+        // Step 2: bind the draw functions to the same markers, so a place
+        // never calls into a module that unloaded.
+        for request in draw_requests {
+            let marker = self
+                .module_markers
+                .entry(request.source.to_string())
+                .or_default();
+            let world = self.host.host_mut().engine_mut().world_mut();
+            let Some(draws) = world.get_resource_mut::<CommandDraws>() else {
+                continue;
+            };
+            draws.register(&request, marker);
+            info!(
+                target: telemetry_target::EDITOR,
+                command = request.id,
+                slot = request.slot.name(),
+                source = request.source,
+                "[editor] command draw registered"
+            );
+        }
+        // Step 3: forget the sets whose module is gone. The built-ins belong
+        // to no module and are kept.
+        let live: std::collections::BTreeSet<String> =
+            self.module_markers.keys().cloned().collect();
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(draws) = world.get_resource_mut::<CommandDraws>() {
+            let dropped = draws.prune();
+            if dropped > 0 {
+                info!(
+                    target: telemetry_target::EDITOR,
+                    dropped,
+                    "[editor] command draw dropped"
+                );
+            }
+        }
+        let Some(registry) = world.get_resource_mut::<CommandRegistry>() else {
+            return;
+        };
+        let gone: Vec<String> = registry
+            .owners()
+            .filter(|owner| *owner != BUILTIN_OWNER && !live.contains(*owner))
+            .map(str::to_string)
+            .collect();
+        for owner in gone {
+            registry.forget(&owner);
+            info!(
+                target: telemetry_target::EDITOR,
+                owner = owner.as_str(),
+                "[editor] command owner dropped"
+            );
+        }
+    }
+
+    /// Hands one invocation to the modules and logs it.
+    ///
+    /// The module that owns the id takes it from
+    /// [`pill_editor_core::commands::CommandInbox`] on its next update; one
+    /// nobody takes ages out there.
+    fn invoke_command(&mut self, invocation: CommandInvocation) {
+        let target = command_target_label(&invocation.target);
+        let id = invocation.id.clone();
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(inbox) = world.get_resource_mut::<CommandInbox>() {
+            inbox.push(invocation);
+        }
+        info!(
+            target: telemetry_target::EDITOR,
+            command = id.as_str(),
+            target = target.as_str(),
+            "[editor] command invoked"
+        );
     }
 
     /// Apply the module panels' registration requests.
@@ -2049,6 +2199,23 @@ impl EditorWindow {
                 .map(|queue| queue.drain())
                 .unwrap_or_default()
         };
+        // Clicks no module took within their lifetime are dropped here, once
+        // per frame, so an action whose module unloaded cannot fill the inbox.
+        {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            // The command invocations age the same way: a module that never
+            // takes one (it unloaded, or the row outlived it) leaves nothing.
+            if let Some(inbox) = world.get_resource_mut::<CommandInbox>() {
+                let dropped = inbox.age();
+                if dropped > 0 {
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        dropped,
+                        "[editor] command invocation dropped"
+                    );
+                }
+            }
+        }
         for command in commands {
             match command {
                 PanelCommand::SelectEntity(entity) => {
@@ -2085,6 +2252,14 @@ impl EditorWindow {
                     text = text.as_str(),
                     "[editor] panel log"
                 ),
+                PanelCommand::Notify { warning, text } => {
+                    let level = if warning {
+                        NoticeLevel::Warning
+                    } else {
+                        NoticeLevel::Note
+                    };
+                    self.push_toast(level, text);
+                }
             }
         }
     }
@@ -2209,6 +2384,10 @@ impl EditorWindow {
         let listing_refreshed = self.refresh_asset_listing();
         self.refresh_asset_detail(listing_refreshed);
         // Step 2: Capture this frame's snapshot.
+        // The settings tab's rows, read before the engine borrow below: the
+        // rows come from the host and the engine together, and the host hands
+        // the engine out mutably for the rest of this capture.
+        let project_settings_view = capture_project_settings(self.host.host());
         let engine = self.host.host_mut().engine_mut();
         if engine.world().get_resource::<EditorSnapshot>().is_none() {
             return;
@@ -2242,11 +2421,12 @@ impl EditorWindow {
             &self.preferences_document,
             self.gizmo_project.as_deref(),
         );
+        snapshot.project_settings = project_settings_view;
         // The theme the shell installs. The executable owns the layers, so the
         // merged theme travels on the snapshot together with the generation
         // number that tells the shell whether to install it again.
-        // The project's switch for the Game tab focus, read from
-        // `editor_settings.yaml` and defaulting to on when the file says
+        // The project's switch for the Game tab focus, read from the
+        // settings' `editor:` entry and defaulting to on when it says
         // nothing.
         snapshot.focus_game_on_play = self
             .theme_watch
@@ -2475,7 +2655,7 @@ impl EditorWindow {
             .host_mut()
             .engine_mut()
             .world()
-            .get_resource::<pill_engine_core::gizmos::GizmoRegistry>()
+            .get_resource::<pill_renderer_api::gizmos::GizmoRegistry>()
             .map(|registry| {
                 registry
                     .hidden_types()
@@ -2683,7 +2863,8 @@ impl EditorWindow {
     ///
     /// Two layers sit over the code default: the user's file, named by the
     /// `theme` preference and read from disk, and the project's, named by
-    /// `editor_settings.yaml` and loaded through the project's asset store so
+    /// the settings' `editor.theme` and loaded through the project's
+    /// asset store so
     /// the host's watcher reimports an edited file. Where both name the same
     /// item, the project wins.
     ///
@@ -2733,12 +2914,21 @@ impl EditorWindow {
         let settings_stamp = project_directory
             .as_ref()
             .map(|directory| {
-                FileStamp::of(&directory.join(pill_development_host::EDITOR_SETTINGS_FILE))
+                FileStamp::of(&directory.join(pill_development_host::PROJECT_SETTINGS_FILE))
             })
             .unwrap_or_default();
-        if settings_stamp != self.theme_watch.settings_stamp || self.theme_watch.settings.is_none()
+        let local_settings_stamp = project_directory
+            .as_ref()
+            .map(|directory| {
+                FileStamp::of(&directory.join(pill_development_host::PROJECT_SETTINGS_LOCAL_FILE))
+            })
+            .unwrap_or_default();
+        if settings_stamp != self.theme_watch.settings_stamp
+            || local_settings_stamp != self.theme_watch.local_settings_stamp
+            || self.theme_watch.settings.is_none()
         {
             self.theme_watch.settings_stamp = settings_stamp;
+            self.theme_watch.local_settings_stamp = local_settings_stamp;
             self.theme_watch.settings = Some(match &project_directory {
                 Some(directory) => pill_development_host::read_editor_settings(directory),
                 None => Ok(pill_development_host::EditorSettings::default()),
@@ -3426,6 +3616,15 @@ impl EditorWindow {
                     // functions and its hook callbacks are stale addresses.
                     // Dropping the marker makes both read "not loaded" until
                     // the new generation's requests arrive this same frame.
+                    // The arriving generation reports its unsaved work again
+                    // on its first update; a module that stopped reporting
+                    // leaves nothing behind.
+                    {
+                        let world = self.host.host_mut().engine_mut().world_mut();
+                        if let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() {
+                            unsaved_work.forget(module);
+                        }
+                    }
                     if self.module_markers.remove(module).is_some() {
                         info!(
                             target: telemetry_target::EDITOR,
@@ -3625,12 +3824,120 @@ impl EditorWindow {
         if let Some(index) = requests.problem_open {
             self.open_problem(index);
         }
+        // The commands a place asked a module to run, in click order.
+        for invocation in requests.invocations {
+            self.invoke_command(invocation);
+        }
         if quit_requested {
             info!(
                 target: telemetry_target::EDITOR,
                 "[editor] quit requested"
             );
-            self.request_quit();
+            if !self.hold_quit_for_unsaved_work() {
+                self.request_quit();
+            }
+        }
+    }
+
+    /// Opens the quit prompt instead of quitting while a module reports
+    /// unsaved work. Returns whether the quit was held back.
+    ///
+    /// Only a quit the person asked for comes here - the File menu and the
+    /// main window's close button. The scripted channel and the test deadline
+    /// quit without asking.
+    pub(super) fn hold_quit_for_unsaved_work(&mut self) -> bool {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() else {
+            return false;
+        };
+        if !unsaved_work.has_unsaved() {
+            return false;
+        }
+        if unsaved_work.prompt() == QuitPromptState::Closed {
+            unsaved_work.set_prompt(QuitPromptState::Asking);
+            info!(
+                target: telemetry_target::EDITOR,
+                items = unsaved_work.items().len(),
+                "[editor] quit held for unsaved work"
+            );
+        }
+        true
+    }
+
+    /// Acts on the quit prompt: the answer the shell recorded, and a save the
+    /// prompt started, which quits once no module reports unsaved work.
+    pub(super) fn drive_quit_prompt(&mut self) {
+        let (answer, prompt, has_unsaved, unsaved_labels) = {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() else {
+                return;
+            };
+            let labels: Vec<String> = unsaved_work
+                .items()
+                .iter()
+                .map(|item| item.label.clone())
+                .collect();
+            (
+                unsaved_work.take_answer(),
+                unsaved_work.prompt(),
+                unsaved_work.has_unsaved(),
+                labels,
+            )
+        };
+        // Step 1: the answer the person gave this frame.
+        let next_prompt = match (answer, prompt) {
+            (Some(QuitAnswer::Cancel), _) => {
+                info!(target: telemetry_target::EDITOR, "[editor] quit cancelled");
+                QuitPromptState::Closed
+            }
+            (Some(QuitAnswer::QuitWithoutSaving), _) => {
+                info!(
+                    target: telemetry_target::EDITOR,
+                    items = unsaved_labels.len(),
+                    "[editor] quit without saving"
+                );
+                self.request_quit();
+                QuitPromptState::Closed
+            }
+            (Some(QuitAnswer::SaveAndQuit), _) => {
+                info!(
+                    target: telemetry_target::EDITOR,
+                    items = unsaved_labels.len(),
+                    "[editor] saving before quit"
+                );
+                let world = self.host.host_mut().engine_mut().world_mut();
+                if let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() {
+                    unsaved_work.request_save();
+                }
+                QuitPromptState::Saving { frames_waited: 0 }
+            }
+            // Step 2: a save in progress quits once nothing is unsaved, and
+            // gives up with a toast when the modules do not finish.
+            (None, QuitPromptState::Saving { frames_waited }) => {
+                if !has_unsaved {
+                    info!(target: telemetry_target::EDITOR, "[editor] saved; quitting");
+                    self.request_quit();
+                    QuitPromptState::Closed
+                } else if frames_waited >= QUIT_SAVE_WAIT_FRAMES {
+                    self.push_toast(
+                        NoticeLevel::Warning,
+                        format!(
+                            "Not saved, so the editor stays open: {}",
+                            unsaved_labels.join(", ")
+                        ),
+                    );
+                    QuitPromptState::Closed
+                } else {
+                    QuitPromptState::Saving {
+                        frames_waited: frames_waited + 1,
+                    }
+                }
+            }
+            (None, unchanged) => unchanged,
+        };
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() {
+            unsaved_work.set_prompt(next_prompt);
         }
     }
 
@@ -4151,15 +4458,35 @@ enum EventRoute {
 /// The focus rule in one place: the game's window feeds the game, every
 /// editor window feeds the shell.
 ///
-/// The event is not a parameter because it cannot matter: routing is decided
-/// by the window a click or key came through, and a signature that took the
-/// event would promise otherwise.
-fn route_event(is_game_window: bool) -> EventRoute {
-    if is_game_window {
+/// A pointer over the shell's own drawing is the exception, and it outranks the
+/// window the event came through: the shell draws its dialogs and chips over
+/// the scene and game views, so a press on one of them has to reach egui even
+/// when the window underneath reported it. Keys are never routed this way - a
+/// chord meant for the game must not be taken by a dialog the pointer happens
+/// to rest on.
+fn route_event(is_game_window: bool, pointer_over_ui: bool) -> EventRoute {
+    if pointer_over_ui {
+        EventRoute::Shell
+    } else if is_game_window {
         EventRoute::Game
     } else {
         EventRoute::Shell
     }
+}
+
+/// Whether this event is the pointer's, and so can be claimed by the UI.
+///
+/// Keys, text and modifiers are never claimed: they belong to whichever window
+/// has the focus, which is the focus rule's whole point.
+fn carries_pointer(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::CursorMoved { .. }
+            | InputEvent::CursorLeft
+            | InputEvent::MouseButton { .. }
+            | InputEvent::MouseWheel { .. }
+            | InputEvent::MouseMotion { .. }
+    )
 }
 
 /// Shift a pointer event the scene window reported into the main window's
@@ -4460,6 +4787,19 @@ enum CommandAction {
     PlayToggle,
 }
 
+/// What an invocation is about, as the log line spells it.
+fn command_target_label(target: &CommandTarget) -> String {
+    match target {
+        CommandTarget::None => "none".to_string(),
+        CommandTarget::Entity { entity, component } => match component {
+            Some(component) => format!("entity {entity} ({component})"),
+            None => format!("entity {entity}"),
+        },
+        CommandTarget::Asset(key) => format!("asset {key}"),
+        CommandTarget::View(view) => format!("view {view}"),
+    }
+}
+
 /// Split a command line into a program and its arguments.
 ///
 /// Whitespace separates the parts, except inside one pair of double quotes:
@@ -4636,10 +4976,11 @@ fn gizmo_plane_name(first: usize, second: usize) -> &'static str {
 ///
 /// They are plain debug lines, not gizmo geometry, so they carry no handle id:
 /// a pick never names them and they cannot be grabbed. They are marked as the
-/// editor's chrome, which keeps them off a game surface, where the viewport
+/// editor's own drawing, which keeps them off a game surface, where the viewport
 /// shows the project's frame rather than the editor's drag. The axis guide uses
 /// the handle's own colour; the displacement line stays neutral so it never
-/// reads as a fourth axis.
+/// reads as a fourth axis. Both are dimmed where geometry hides them, so a drag
+/// behind an object still reads.
 fn draw_gizmo_guides(
     debug: &mut DebugDraw,
     kind: HandleKind,
@@ -4650,8 +4991,10 @@ fn draw_gizmo_guides(
 ) {
     let style = |color: [f32; 4]| DebugStyle {
         color,
-        depth_test: false,
-        chrome: true,
+        depth: pill_renderer_api::DebugDepth::Dimmed {
+            hidden: Default::default(),
+        },
+        editor_only: true,
         ..DebugStyle::default()
     };
     if let Some((_, axis)) = kind.axis() {
@@ -4719,6 +5062,96 @@ fn engine_asset_rows(
             },
         )
         .collect()
+}
+
+/// The Project Settings tab's rows: every setting the host, the engine, the
+/// editor and the loaded modules declare, with the value each source holds.
+///
+/// The declarations come from the host (`host`, `engine`, `editor`) and from
+/// the engine's registry (every module that registered a settings surface), and
+/// the values come from three places at once: the two settings documents the
+/// host read, the process environment, and the resolved values the run applies.
+/// A row is built even for an entry the run has not loaded - its declared
+/// default is still worth showing - so the tab lists a module the project
+/// disables too, marked by its `enabled` row.
+fn capture_project_settings(host: &pill_development_host::DevHost) -> ProjectSettingsView {
+    let Some(directory) = host.project_directory() else {
+        return ProjectSettingsView::default();
+    };
+    let Some(settings) = host.project_settings() else {
+        return ProjectSettingsView {
+            directory: Some(directory.display().to_string()),
+            refusal: Some("the project's settings are not readable".to_string()),
+            ..ProjectSettingsView::default()
+        };
+    };
+    let mut schemas: Vec<pill_engine_core::ModuleSettingsSchema> =
+        pill_development_host::declared_settings_schemas().to_vec();
+    for schema in host.engine().module_settings_schemas() {
+        // A module registers its surface once per generation; a reload leaves
+        // one entry, but the same name arriving twice must not double its rows.
+        if schemas.iter().all(|known| known.module != schema.module) {
+            schemas.push(schema);
+        }
+    }
+    let resolved = settings.resolved();
+    let mut rows = Vec::new();
+    for schema in &schemas {
+        for spec in schema.settings {
+            let path = spec.path();
+            let entry = schema.module;
+            let imported = resolved.value(entry, path.as_str());
+            let project_text = settings
+                .project_document()
+                .value_at(entry, path.as_str())
+                .map(pill_editor_core::project_settings::describe_value);
+            let local_text = settings
+                .local_document()
+                .value_at(entry, path.as_str())
+                .map(pill_editor_core::project_settings::describe_value);
+            let variable = spec.environment_variable(entry);
+            let environment = std::env::var(variable.as_str())
+                .ok()
+                .map(|value| format!("{variable}={value}"));
+            rows.push(pill_editor_core::project_settings::ProjectSettingRow {
+                entry: entry.to_string(),
+                group: spec.group.to_string(),
+                path: path.clone(),
+                full_path: spec.full_path(entry),
+                description: spec.description.to_string(),
+                kind: spec.kind(),
+                minimum: spec.minimum,
+                maximum: spec.maximum,
+                timing: spec.timing,
+                default_text: pill_editor_core::project_settings::describe_value(
+                    &spec.default.value(),
+                ),
+                project_text,
+                local_text,
+                environment,
+                effective_text: pill_editor_core::project_settings::describe_value(
+                    &imported
+                        .map(|value| value.value.clone())
+                        .unwrap_or_else(|| spec.default.value()),
+                ),
+                provenance: match imported.map(|value| value.source) {
+                    Some(pill_engine_core::SettingSource::Project) => SettingProvenance::Project,
+                    Some(pill_engine_core::SettingSource::Local) => SettingProvenance::Local,
+                    Some(pill_engine_core::SettingSource::Environment) => {
+                        SettingProvenance::Environment
+                    }
+                    Some(pill_engine_core::SettingSource::Default) | None => {
+                        SettingProvenance::Default
+                    }
+                },
+            });
+        }
+    }
+    ProjectSettingsView {
+        directory: Some(directory.display().to_string()),
+        rows,
+        refusal: None,
+    }
 }
 
 /// Whether the listing already shows the store asset `name` carries.
@@ -4836,13 +5269,13 @@ mod tests {
             guid: guid.map(str::to_string),
         };
         let listing = [
-            row("defaults/pill.pbr.material", None),
+            row("materials/pill.pbr.material", None),
             row("materials/unlit.material", Some("6a1e")),
             row("shaders/pbr_fragment.hlsl", Some("7b2f")),
         ];
 
         assert!(
-            listing_shows_asset(&listing, None, "defaults/pill.pbr.material"),
+            listing_shows_asset(&listing, None, "materials/pill.pbr.material"),
             "the store's own path is the same row"
         );
         assert!(
@@ -4863,8 +5296,42 @@ mod tests {
     /// and one from any editor window is the shell's alone.
     #[test]
     fn only_the_game_window_feeds_the_game() {
-        assert_eq!(route_event(true), EventRoute::Game);
-        assert_eq!(route_event(false), EventRoute::Shell);
+        assert_eq!(route_event(true, false), EventRoute::Game);
+        assert_eq!(route_event(false, false), EventRoute::Shell);
+    }
+
+    /// A pointer over the shell's own drawing belongs to the shell even when
+    /// the game's window reported it: the shell draws its dialog over that
+    /// window, and the window underneath would otherwise take the press.
+    #[test]
+    fn a_pointer_over_the_ui_outranks_the_window_it_came_through() {
+        assert_eq!(route_event(true, true), EventRoute::Shell);
+        assert_eq!(route_event(false, true), EventRoute::Shell);
+    }
+
+    /// Only the pointer's own events can be claimed by the UI; a key keeps the
+    /// focus rule, so a chord meant for the game is never taken by a dialog the
+    /// pointer happens to rest on.
+    #[test]
+    fn only_pointer_events_can_be_claimed_by_the_ui() {
+        let moved = InputEvent::CursorMoved {
+            position: pill_core::math::Vector2f::new(10.0, 20.0),
+        };
+        let pressed = InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+        };
+        let key = InputEvent::Key {
+            key: KeyCode::Escape,
+            state: ButtonState::Pressed,
+        };
+        assert!(carries_pointer(&moved));
+        assert!(carries_pointer(&pressed));
+        assert!(carries_pointer(&InputEvent::CursorLeft));
+        assert!(
+            !carries_pointer(&key),
+            "a key belongs to the focused window, not the pointer"
+        );
     }
 
     /// A rectangle inside the window scales with the display and ends up where

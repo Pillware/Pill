@@ -40,6 +40,18 @@ use crate::layout::EditorTab;
 // The command
 // =============================================================================
 
+/// What a scripted `command` line names as the subject of the invocation,
+/// before the executable resolves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptedTarget {
+    /// No subject: the line ran a command the way a menu row does.
+    None,
+    /// An entity, by the display handle the Entities list shows.
+    Entity(String),
+    /// An asset, by its project-relative key.
+    Asset(String),
+}
+
 /// One parsed scripted line.
 ///
 /// Every variant names a side effect the runner performs; the values are
@@ -59,6 +71,15 @@ pub enum ScriptedCommand {
     ProblemOpen(usize),
     /// `safe_mode retry` - press the safe-mode panel's Retry button.
     SafeModeRetry,
+    /// `command <id> [entity <name> | asset <path>]` - run a command a module
+    /// registered, with the subject the line names. The editor's own ids keep
+    /// their concrete verbs below.
+    Command {
+        /// The id the command registered under.
+        id: String,
+        /// What the command is asked about.
+        target: ScriptedTarget,
+    },
     /// `panel unload <source>` - drop one module's liveness marker (the value
     /// that says the module is loaded), so its panels read "module not
     /// loaded" as they do after an unload.
@@ -235,6 +256,9 @@ pub enum ScriptedCommand {
     SceneSave(Option<String>),
     /// `dialog set name <text>` - type into the open asset dialog's name field.
     DialogSetName(String),
+    /// `dialog set type <type_name>` - choose the open create dialog's asset
+    /// type, as a click on its row does.
+    DialogSetType(String),
     /// `dialog submit` - press the open asset dialog's confirm button.
     DialogSubmit,
     /// `edit asset <action> ...` - queue one recorded asset-file edit.
@@ -308,6 +332,23 @@ pub enum ScriptedCommand {
         key: String,
         /// The new value, written as text.
         value: String,
+    },
+    /// `edit setting <path> <value> [local]` - one project setting, written to
+    /// `project_settings.yaml`, or to the local override when the line ends in
+    /// `local`.
+    EditProjectSetting {
+        /// The setting's full dotted path, entry first.
+        path: String,
+        /// The new value, written as text the file's editor reads as YAML.
+        value: String,
+        /// Whether the write goes to `project_settings.local.yaml`.
+        local: bool,
+    },
+    /// `reset setting <path>` - take one setting out of whichever settings
+    /// files hold it, as the tab's row action does.
+    ResetProjectSetting {
+        /// The setting's full dotted path, entry first.
+        path: String,
     },
     /// `edit add|remove <entity> <component>` - attach or detach a component.
     EditComponent {
@@ -432,6 +473,9 @@ pub enum Dump {
     Elements,
     /// `dump preferences` - the preferences document and the live halves.
     Preferences,
+    /// `dump settings` - every declared project setting with the value it holds
+    /// and where that value comes from.
+    ProjectSettings,
     /// `dump theme` - the theme the editor paints with, the layers it was
     /// merged from, and the generation number that moves when they resolve
     /// again.
@@ -952,11 +996,32 @@ impl ScriptedCommand {
             }
             "dialog" => dialog(&mut cursor),
             "edit" => edit(&mut cursor),
+            "reset" => reset(&mut cursor),
             "pick" => pick(&mut cursor),
             "scene" => scene_action(&mut cursor),
             "command" => command(&mut cursor),
             other => Err(ParseError::new(format!("unknown verb '{other}'"))),
         }
+    }
+}
+
+/// `reset setting <path>`.
+///
+/// # Errors
+///
+/// Returns an error when the target is unknown or the path is missing.
+fn reset(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
+    match cursor.word() {
+        Some("setting") => {
+            let path = cursor
+                .word()
+                .ok_or_else(|| ParseError::new("reset setting needs a dotted path"))?;
+            cursor.finish("reset setting")?;
+            Ok(ScriptedCommand::ResetProjectSetting {
+                path: path.to_string(),
+            })
+        }
+        _ => Err(ParseError::new("unknown reset target")),
     }
 }
 
@@ -1107,6 +1172,7 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         "tools" => Dump::Tools,
         "elements" => Dump::Elements,
         "preferences" => Dump::Preferences,
+        "settings" => Dump::ProjectSettings,
         "theme" => Dump::Theme,
         "console" => Dump::Console,
         "problems" => Dump::Problems,
@@ -1148,6 +1214,10 @@ fn dialog(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
             Some("name") => {
                 let text = cursor.text("dialog set name needs the text")?;
                 Ok(ScriptedCommand::DialogSetName(text))
+            }
+            Some("type") => {
+                let text = cursor.text("dialog set type needs the type name")?;
+                Ok(ScriptedCommand::DialogSetType(text))
             }
             _ => Err(ParseError::new("dialog set needs name or type")),
         },
@@ -1287,6 +1357,22 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
                 value,
             })
         }
+        Some("setting") => {
+            // `edit setting <path> <value>`, with an optional trailing `local`
+            // that sends the write to `project_settings.local.yaml`.
+            let reason = "edit setting needs a dotted path and a value";
+            let path = cursor.word().ok_or_else(|| ParseError::new(reason))?;
+            let value = cursor.text(reason)?;
+            let (value, local) = match value.strip_suffix(" local") {
+                Some(value) => (value.trim_end().to_string(), true),
+                None => (value, false),
+            };
+            Ok(ScriptedCommand::EditProjectSetting {
+                path: path.to_string(),
+                value,
+                local,
+            })
+        }
         Some("resource") => {
             let resource = cursor
                 .word()
@@ -1357,12 +1443,16 @@ fn asset_edit(cursor: &mut Cursor<'_>) -> Result<AssetEdit, ParseError> {
     }
 }
 
-/// `command <id>` - the recorded editor actions the suites drive.
+/// `command <id> [entity <name> | asset <path>]` - the recorded editor actions
+/// the suites drive, and the commands a module registered.
 ///
 /// # Errors
 ///
-/// Returns an error when the id is missing, or names an action this editor
-/// does not run; the reason quotes the id.
+/// Returns an error when the id is missing, when a built-in id carries any
+/// argument, or when the target is neither `entity <name>` nor `asset <path>`.
+/// An id this build does not know is not an error here: the executable rejects
+/// it when nothing has registered it, so a module's command reads the same
+/// whether this parser predates it or not.
 fn command(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     let id = cursor
         .word()
@@ -1387,14 +1477,34 @@ fn command(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
         "editor.paste" => ScriptedCommand::Paste,
         // One more scene view, the Window menu's own row.
         "editor.scene_new_view" => ScriptedCommand::NewSceneView,
-        other => {
-            return Err(ParseError::new(format!(
-                "command '{other}' is not executable in the egui editor"
-            )));
-        }
+        other => ScriptedCommand::Command {
+            id: other.to_string(),
+            target: scripted_target(cursor)?,
+        },
     };
     cursor.finish("command")?;
     Ok(command)
+}
+
+/// The optional subject a scripted `command` line names.
+///
+/// # Errors
+///
+/// Returns an error when the target word is not `entity` or `asset`, or when
+/// the name or path after it is missing.
+fn scripted_target(cursor: &mut Cursor<'_>) -> Result<ScriptedTarget, ParseError> {
+    match cursor.word() {
+        None => Ok(ScriptedTarget::None),
+        Some("entity") => Ok(ScriptedTarget::Entity(
+            cursor.text("command entity needs an entity name")?,
+        )),
+        Some("asset") => Ok(ScriptedTarget::Asset(
+            cursor.text("command asset needs a path")?,
+        )),
+        Some(other) => Err(ParseError::new(format!(
+            "command takes `entity <name>` or `asset <path>`, got '{other}'"
+        ))),
+    }
 }
 
 /// `toolbar <action>`.
@@ -2304,6 +2414,10 @@ mod tests {
                 command: ScriptedCommand::DialogSetName("two words".to_string()),
             },
             Accept {
+                line: "dialog set type pill_rendering::Material",
+                command: ScriptedCommand::DialogSetType("pill_rendering::Material".to_string()),
+            },
+            Accept {
                 line: "dialog submit",
                 command: ScriptedCommand::DialogSubmit,
             },
@@ -2623,8 +2737,20 @@ mod tests {
                 reason: "edit set needs a value",
             },
             Refuse {
-                line: "command editor.explode",
-                reason: "command 'editor.explode' is not executable in the egui editor",
+                line: "command",
+                reason: "command needs an id",
+            },
+            Refuse {
+                line: "command editor.undo entity 3v1",
+                reason: "command takes no more arguments, got 'entity 3v1'",
+            },
+            Refuse {
+                line: "command pill_test.run viewport 2",
+                reason: "command takes `entity <name>` or `asset <path>`, got 'viewport'",
+            },
+            Refuse {
+                line: "command pill_test.run entity",
+                reason: "command entity needs an entity name",
             },
             Refuse {
                 line: "camera spin 1",
@@ -2644,6 +2770,37 @@ mod tests {
                 .expect_err(&format!("{:?} should be refused", case.line));
             assert_eq!(error.reason, case.reason, "refusing {:?}", case.line);
         }
+    }
+
+    #[test]
+    fn a_modules_command_parses_with_its_target() {
+        assert_eq!(
+            ScriptedCommand::parse("command pill_test.run").expect("a plain invocation"),
+            ScriptedCommand::Command {
+                id: "pill_test.run".to_string(),
+                target: ScriptedTarget::None,
+            }
+        );
+        assert_eq!(
+            ScriptedCommand::parse("command pill_test.run entity the mesh").expect("an entity"),
+            ScriptedCommand::Command {
+                id: "pill_test.run".to_string(),
+                target: ScriptedTarget::Entity("the mesh".to_string()),
+            }
+        );
+        assert_eq!(
+            ScriptedCommand::parse("command pill_test.run asset res/a.scene").expect("an asset"),
+            ScriptedCommand::Command {
+                id: "pill_test.run".to_string(),
+                target: ScriptedTarget::Asset("res/a.scene".to_string()),
+            }
+        );
+        // A built-in keeps its own verb, so the executable's own actions do
+        // not turn into an invocation.
+        assert_eq!(
+            ScriptedCommand::parse("command editor.undo").expect("a built-in"),
+            ScriptedCommand::Undo
+        );
     }
 
     #[test]

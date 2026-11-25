@@ -27,7 +27,7 @@
 // Current crate
 use super::*;
 use pill_editor_core::tools;
-use pill_engine_core::gizmos::GizmoRegistry;
+use pill_renderer_api::gizmos::GizmoRegistry;
 
 // =============================================================================
 // Scripted Refusals
@@ -376,7 +376,7 @@ impl EditorWindow {
     /// an editor hid it, and how many entities it drew in the last frame.
     ///
     /// The line also names the surfaces that show the drawing: the frame's
-    /// editor views, which are the surfaces the renderer draws chrome on. A
+    /// editor views, which are the surfaces that draw the editor's own items. A
     /// game's own surface never is one, so the game view never shows a gizmo.
     pub(super) fn dump_gizmos(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
@@ -410,6 +410,24 @@ impl EditorWindow {
             "[test] gizmos"
         );
         for entry in registry.entries() {
+            // Which of the type's drawings is the one on screen: its own
+            // declaration, an override that replaced it, or both when an
+            // override adds to it.
+            let drawing = registry.drawing(&entry.type_name);
+            let (source, source_owner) = match drawing {
+                Some(plan) => match plan.overridden() {
+                    Some(over) => {
+                        let source = if plan.declared().is_some() {
+                            "declared+override"
+                        } else {
+                            "override"
+                        };
+                        (source, over.owner.as_str())
+                    }
+                    None => ("declared", ""),
+                },
+                None => ("hidden", ""),
+            };
             info!(
                 target: telemetry_target::EDITOR,
                 gizmo_type = %entry.type_name,
@@ -417,6 +435,8 @@ impl EditorWindow {
                 when = %entry.when.label(),
                 visible = registry.is_type_visible(&entry.type_name),
                 drew = entry.drew_last_frame(),
+                source,
+                source_owner,
                 "[test] gizmo"
             );
         }
@@ -1175,6 +1195,9 @@ impl EditorWindow {
                 field,
                 value,
             } => reject_on_failure(line, self.scripted_panel_field(&component, &field, &value)),
+            ScriptedCommand::Command { id, target } => {
+                reject_on_failure(line, self.scripted_command_invocation(&id, &target))
+            }
             ScriptedCommand::Reveal(path) => {
                 let world = self.host.host_mut().engine_mut().world_mut();
                 if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
@@ -1255,6 +1278,7 @@ impl EditorWindow {
                 Dump::Tools => self.dump_tools(),
                 Dump::Elements => self.dump_elements(),
                 Dump::Preferences => self.dump_preferences(),
+                Dump::ProjectSettings => self.dump_project_settings(),
                 Dump::Theme => self.dump_theme(),
                 Dump::Console => self.dump_console(),
                 Dump::Problems => self.dump_problems(),
@@ -1316,6 +1340,7 @@ impl EditorWindow {
                 None => self.scripted_scene(EditorCommand::SceneSave),
             },
             ScriptedCommand::DialogSetName(text) => self.scripted_dialog_set_name(&text),
+            ScriptedCommand::DialogSetType(type_name) => self.scripted_dialog_set_type(&type_name),
             ScriptedCommand::DialogSubmit => self.scripted_dialog_submit(),
             ScriptedCommand::EditAsset(edit) => self.scripted_asset_edit(edit),
             ScriptedCommand::PickEntity {
@@ -1358,6 +1383,13 @@ impl EditorWindow {
             }
             ScriptedCommand::EditPreference { key, value } => {
                 self.scripted_edit_preference(&key, &value)
+            }
+            ScriptedCommand::EditProjectSetting { path, value, local } => reject_on_failure(
+                line,
+                self.scripted_edit_project_setting(&path, &value, local),
+            ),
+            ScriptedCommand::ResetProjectSetting { path } => {
+                reject_on_failure(line, self.scripted_reset_project_setting(&path))
             }
             ScriptedCommand::EditComponent {
                 entity,
@@ -1634,6 +1666,35 @@ impl EditorWindow {
         }
     }
 
+    /// Sets the open create dialog's asset type, as a click on its row does.
+    ///
+    /// The type is named by its stable name (`pill_rendering::Material`),
+    /// because that is what the dialog holds and what a file's `asset_type`
+    /// carries. A type the dialog does not offer is refused rather than
+    /// written, so a suite's typo cannot create the wrong kind of file.
+    pub(super) fn scripted_dialog_set_type(&mut self, type_name: &str) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let Some(state) = world.get_resource_mut::<EguiShellState>() else {
+            return;
+        };
+        let Some(AssetDialog::Create {
+            type_name: field, ..
+        }) = state.asset_dialog.as_mut()
+        else {
+            warn!(
+                target: telemetry_target::EDITOR,
+                "[editor] dialog set without an open create dialog"
+            );
+            return;
+        };
+        *field = type_name.to_string();
+        info!(
+            target: telemetry_target::EDITOR,
+            type_name,
+            "[editor] dialog type chosen"
+        );
+    }
+
     /// Runs the open dialog's submit button.
     ///
     /// The dialog is taken out of the session, submitted, and put back,
@@ -1706,6 +1767,69 @@ impl EditorWindow {
         Ok(())
     }
 
+    /// Runs `reset setting <path>`, which queues the same reset the tab's row
+    /// action queues: the key leaves both settings files.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the host was not configured from a project
+    /// directory, so there is no settings file to reset.
+    pub(super) fn scripted_reset_project_setting(&mut self, path: &str) -> Result<(), String> {
+        let Some(directory) = self
+            .host
+            .host()
+            .project_directory()
+            .map(|directory| directory.display().to_string())
+        else {
+            return Err("the editor runs no project, so it has no settings file".to_string());
+        };
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
+            pending.push(vec![EditorCommand::ResetProjectSetting {
+                directory,
+                path: path.to_string(),
+            }]);
+        }
+        info!(
+            target: telemetry_target::EDITOR,
+            setting = path,
+            "[editor] project setting reset queued"
+        );
+        Ok(())
+    }
+
+    /// Logs every declared project setting the way the Project Settings tab
+    /// draws it: the entry, the path, the value in effect and where it comes
+    /// from, one line per setting.
+    ///
+    /// The rows are the tab's own data, so a suite can check a write or a reset
+    /// without reading the tab's pixels.
+    pub(super) fn dump_project_settings(&mut self) {
+        let view = capture_project_settings(self.host.host());
+        info!(
+            target: telemetry_target::EDITOR,
+            directory = view.directory.as_deref().unwrap_or("-"),
+            entries = view.entries().len(),
+            rows = view.rows.len(),
+            refusal = view.refusal.as_deref().unwrap_or("-"),
+            "[test] settings"
+        );
+        for row in &view.rows {
+            info!(
+                target: telemetry_target::EDITOR,
+                entry = row.entry.as_str(),
+                path = row.full_path.as_str(),
+                value = row.effective_text.as_str(),
+                default = row.default_text.as_str(),
+                project = row.project_text.as_deref().unwrap_or("-"),
+                local = row.local_text.as_deref().unwrap_or("-"),
+                source = row.provenance.icon(),
+                timing = row.timing.as_str(),
+                "[test] setting"
+            );
+        }
+    }
+
     /// Runs one scripted preferences row (`edit preference <key> <value...>`):
     /// the same `SetPreferences` batch the tab's Save button queues, holding
     /// just that row. The value is everything after the key, so a text value
@@ -1725,9 +1849,46 @@ impl EditorWindow {
         );
     }
 
-    /// Runs `edit resource <resource> <field> <value>`, which queues one
-    /// recorded `SetResourceField`.
+    /// Runs `edit setting <path> <value> [local]`, which queues the same
+    /// `SetProjectSetting` the tab's buttons queue.
     ///
+    /// # Errors
+    ///
+    /// Returns a message when the host was not configured from a project
+    /// directory, so there is no settings file to write.
+    pub(super) fn scripted_edit_project_setting(
+        &mut self,
+        path: &str,
+        value: &str,
+        local: bool,
+    ) -> Result<(), String> {
+        let Some(directory) = self
+            .host
+            .host()
+            .project_directory()
+            .map(|directory| directory.display().to_string())
+        else {
+            return Err("the editor runs no project, so it has no settings file".to_string());
+        };
+        let world = self.host.host_mut().engine_mut().world_mut();
+        if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
+            pending.push(vec![EditorCommand::SetProjectSetting {
+                directory,
+                path: path.to_string(),
+                value: value.to_string(),
+                local,
+            }]);
+        }
+        info!(
+            target: telemetry_target::EDITOR,
+            setting = path,
+            value,
+            local,
+            "[editor] project setting edit queued"
+        );
+        Ok(())
+    }
+
     /// # Errors
     ///
     /// Returns a message when the resource has no such editable field, or when
@@ -2346,6 +2507,58 @@ impl EditorWindow {
                 );
             }
         }
+    }
+
+    /// Runs `command <id> [entity <name> | asset <path>]` for a command a
+    /// module registered.
+    ///
+    /// The line names its subject the way a person would ("the Mesh"); this
+    /// resolves it to the handle the module reads, so a module never sees a
+    /// name and a suite never sees a handle it cannot predict.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when nothing registers `id`, or when the line names an
+    /// entity that does not exist.
+    pub(super) fn scripted_command_invocation(
+        &mut self,
+        id: &str,
+        target: &ScriptedTarget,
+    ) -> Result<(), String> {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let registered = world
+            .get_resource::<CommandRegistry>()
+            .is_some_and(|registry| registry.command(id).is_some());
+        if !registered {
+            return Err(format!("no command is registered as {id}"));
+        }
+        let resolved = match target {
+            ScriptedTarget::None => CommandTarget::None,
+            ScriptedTarget::Entity(name) => {
+                let Some(entity) = resolve_display_entity(world, name) else {
+                    return Err(format!("no entity named '{name}'"));
+                };
+                CommandTarget::Entity {
+                    entity,
+                    component: None,
+                }
+            }
+            ScriptedTarget::Asset(key) => CommandTarget::Asset(key.clone()),
+        };
+        let Some(inbox) = world.get_resource_mut::<CommandInbox>() else {
+            return Err("the command inbox is missing".to_string());
+        };
+        inbox.push(CommandInvocation {
+            id: id.to_string(),
+            target: resolved.clone(),
+        });
+        info!(
+            target: telemetry_target::EDITOR,
+            command = id,
+            target = command_target_label(&resolved).as_str(),
+            "[editor] command invoked"
+        );
+        Ok(())
     }
 
     /// Queues the component-field write a module panel's own row would queue

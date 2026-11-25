@@ -90,6 +90,10 @@ pub struct AttachedRenderer {
     /// The backend drawing on the primary window; declared first so it drops
     /// first.
     renderer: Box<dyn PillRenderer>,
+    /// The window a processor renderer's pixels are shown in, once the backend
+    /// answers [`PillRenderer::panel_frame`].
+    #[cfg(not(target_arch = "wasm32"))]
+    panel_blit: Option<crate::panel_blit::PanelBlit>,
     /// The primary window, kept in the same record as every extra surface. A
     /// per-surface operation is then one lookup instead of a branch, and a
     /// backend swap repeats the same steps for both. Declared after
@@ -174,6 +178,8 @@ impl AttachedRenderer {
     ) -> Self {
         Self {
             renderer,
+            #[cfg(not(target_arch = "wasm32"))]
+            panel_blit: None,
             primary_surface: SurfaceRecord {
                 window,
                 window_data,
@@ -257,6 +263,11 @@ impl AttachedRenderer {
         let viewport = self.primary_surface.viewport;
         let ready = self.primary_surface.ready;
         self.renderer = renderer;
+        // A new window means the old blit belongs to a window that is going.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.panel_blit = None;
+        }
         self.detached = false;
         self.primary_surface = SurfaceRecord {
             window,
@@ -287,6 +298,12 @@ impl AttachedRenderer {
             "replace_backend over a live backend drops it while its module may be gone; call detach_backend first"
         );
         self.renderer = renderer;
+        // The window did not change, so a blit of the old backend's pixels
+        // must not survive into the new one: it holds that backend's frame.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.panel_blit = None;
+        }
         self.detached = false;
         self.replay_surfaces();
     }
@@ -564,14 +581,39 @@ impl AttachedRenderer {
     pub fn present(&mut self, world: &mut World) -> Result<(), RendererError> {
         // Step 1: Draw the frame the `rendering` system left in the world.
         self.render(world)?;
-        // Step 2: Hand back the picks and previews the GPU finished meanwhile.
+        // Step 2: Show the pixels a processor renderer drew, when it drew them
+        // itself instead of on a surface.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.show_panel_frame();
+        // Step 3: Hand back the picks and previews the GPU finished meanwhile.
         self.deliver_pick_results(world);
         self.deliver_preview_results(world);
         Ok(())
     }
 
+    /// Shows a processor renderer's most recent frame in the primary window.
+    ///
+    /// A renderer that presents through a graphics device answers no panel
+    /// frame, and nothing happens. The frame keeps the panel's resolution and
+    /// is stretched over the window, so a preview shows what a device panel
+    /// will.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_panel_frame(&mut self) {
+        let Some(frame) = self.renderer.panel_frame() else {
+            return;
+        };
+        if self.panel_blit.is_none() {
+            self.panel_blit =
+                crate::panel_blit::PanelBlit::new(self.primary_surface.window_data.window);
+        }
+        let Some(panel_blit) = &mut self.panel_blit else {
+            return;
+        };
+        panel_blit.present(frame, self.primary_surface.size);
+    }
+
     /// Move the picks the renderer has answered since the last call into the
-    /// world's [`pill_renderer_api::PickResults`].
+    /// world's [`pill_renderer_api::editor::PickResults`].
     ///
     /// An answer arrives a few frames after its request, when the GPU
     /// finishes. A world without the resource drops the answers. Callers reach
@@ -581,13 +623,14 @@ impl AttachedRenderer {
         if pick_results.is_empty() {
             return;
         }
-        if let Some(delivered) = world.get_resource_mut::<pill_renderer_api::PickResults>() {
+        if let Some(delivered) = world.get_resource_mut::<pill_renderer_api::editor::PickResults>()
+        {
             delivered.results.extend(pick_results);
         }
     }
 
     /// Move the previews the renderer has read back since the last call into
-    /// the world's [`pill_renderer_api::PreviewResults`].
+    /// the world's [`pill_renderer_api::editor::PreviewResults`].
     ///
     /// Like a pick, a preview is answered a few frames after it was asked. A
     /// world without the resource drops the result.
@@ -596,7 +639,9 @@ impl AttachedRenderer {
         if preview_results.is_empty() {
             return;
         }
-        if let Some(delivered) = world.get_resource_mut::<pill_renderer_api::PreviewResults>() {
+        if let Some(delivered) =
+            world.get_resource_mut::<pill_renderer_api::editor::PreviewResults>()
+        {
             delivered.results.extend(preview_results);
         }
     }
@@ -745,6 +790,17 @@ pub async fn attach_renderer<W: RendererWindow>(
         attach_linked_renderer(renderer, window_data, width, height)
     })
     .await?;
+    // Step 4: the renderer drains the world's debug drawing once a frame, so
+    // the drawings a system made before it attached reach the frame. A build
+    // that never gets here - a headless one - keeps them switched off, which is
+    // what stops them piling up.
+    if let Some(debug_draw) = runtime
+        .engine_mut()
+        .world_mut()
+        .get_resource_mut::<pill_renderer_api::DebugDraw>()
+    {
+        debug_draw.set_enabled(true);
+    }
     Ok(RenderingRuntime {
         runtime,
         attached_renderer,

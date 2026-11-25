@@ -432,9 +432,9 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.3.24"
+version = "0.3.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4f0c30c76f2f4ccee3fe55a2435f691ca00c0e4bd87abe4f4a851b1d4dac39b"
+checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
 dependencies = [
  "rustversion",
 ]
@@ -563,7 +563,8 @@ version = "0.1.0"
 dependencies = [
  "pill_core",
  "pill_engine",
- "pill_master_renderer_data",
+ "pill_renderer_api",
+ "pill_rendering",
  "pill_spline",
  "serde",
  "tracing",
@@ -618,13 +619,6 @@ checksum = "13c45bb4a6ae1280ec0803b1ef9d3455eb50f01efbbe1447ab020f1d54fba9d8"
 [[package]]
 name = "pill_asset_format"
 version = "0.1.0"
-
-[[package]]
-name = "pill_assets"
-version = "0.1.0"
-dependencies = [
- "pill_asset_format",
-]
 
 [[package]]
 name = "pill_core"
@@ -722,31 +716,10 @@ name = "pill_hot_scan"
 version = "0.1.0"
 
 [[package]]
-name = "pill_master_renderer_data"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "half",
- "image",
- "indexmap",
- "miette",
- "pill_assets",
- "pill_core",
- "pill_core_macros",
- "pill_engine",
- "pill_renderer_api",
- "serde",
- "serde_json",
- "thiserror",
- "tobj",
- "trait_type_map",
-]
-
-[[package]]
 name = "pill_renderer_api"
 version = "0.1.0"
 dependencies = [
+ "inventory",
  "miette",
  "pill_core",
  "pill_core_macros",
@@ -758,12 +731,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "pill_rendering"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "half",
+ "image",
+ "indexmap",
+ "pill_core",
+ "pill_core_macros",
+ "pill_engine",
+ "pill_renderer_api",
+ "serde",
+ "serde_json",
+ "tobj",
+ "trait_type_map",
+]
+
+[[package]]
 name = "pill_spline"
 version = "0.1.0"
 dependencies = [
  "pill_core",
  "pill_engine",
  "pill_hot_scan",
+ "pill_renderer_api",
  "serde",
 ]
 

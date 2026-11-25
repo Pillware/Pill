@@ -1851,11 +1851,16 @@ pub fn patch_settings_inserting(
 
 /// Parse an edited text back into the JSON kind `current` already holds.
 ///
+/// An array is a colour or a vector parameter: its text holds the channels,
+/// bracketed and comma separated, and it must have as many numbers as the value
+/// it replaces.
+///
 /// # Errors
 ///
 /// A message saying the text is not a boolean, an integer or a number of the
-/// current kind, that a number is not finite, or that the document's kind has
-/// no editor here.
+/// current kind, that a number is not finite, that an array's text is not a list
+/// of numbers of the same length, or that the document's kind has no editor
+/// here.
 pub fn parse_settings_value(text: &str, current: &JsonValue) -> Result<JsonValue, String> {
     let text = text.trim();
     let parsed = match current {
@@ -1870,6 +1875,22 @@ pub fn parse_settings_value(text: &str, current: &JsonValue) -> Result<JsonValue
             }
         }
         JsonValue::String(_) => JsonValue::String(text.to_string()),
+        JsonValue::Array(channels) => {
+            let parsed: Vec<f64> =
+                serde_json::from_str(text).map_err(|_| "not a list of numbers")?;
+            if parsed.len() != channels.len() {
+                return Err(format!(
+                    "a list of {} numbers, not {}",
+                    channels.len(),
+                    parsed.len()
+                ));
+            }
+            let numbers: Option<Vec<JsonValue>> = parsed
+                .into_iter()
+                .map(|channel| serde_json::Number::from_f64(channel).map(JsonValue::Number))
+                .collect();
+            JsonValue::Array(numbers.ok_or("a channel is not a finite number")?)
+        }
         other => return Err(format!("`{other}` settings are not editable here")),
     };
     Ok(parsed)
@@ -2051,7 +2072,7 @@ mod tests {
         let entity = Entity::from_raw(3, 0);
         let (command, label) = field_edit(
             entity,
-            "pill_master_renderer::TransformComponent",
+            "pill_engine::TransformComponent",
             "speed",
             FieldValue::F32(1.0),
         );
@@ -2059,7 +2080,7 @@ mod tests {
         assert!(matches!(command, EditorCommand::SetField { .. }));
         let (_, label) = element_edit(
             entity,
-            "pill_master_renderer::TransformComponent",
+            "pill_engine::TransformComponent",
             "translation",
             2,
             FieldValue::F32(1.0),
@@ -2255,6 +2276,22 @@ mod tests {
         assert!(parse_settings_value("1", &json!({"a": 1})).is_err());
     }
 
+    /// A colour parameter holds its channels as a list, so its text is a list
+    /// too: the same length, and every channel a finite number.
+    #[test]
+    fn a_colour_parameter_parses_as_its_list_of_channels() {
+        assert_eq!(
+            parse_settings_value("[0.25, 0.5, 1.0]", &json!([1.0, 1.0, 1.0])),
+            Ok(json!([0.25, 0.5, 1.0]))
+        );
+        assert!(
+            parse_settings_value("[1, 0, 0, 1]", &json!([1.0, 1.0, 1.0])).is_err(),
+            "a channel count that differs is refused"
+        );
+        assert!(parse_settings_value("[1, 0]", &json!([1.0, 1.0, 1.0])).is_err());
+        assert!(parse_settings_value("red", &json!([1.0, 1.0, 1.0])).is_err());
+    }
+
     #[test]
     fn settings_edits_label_and_coalesce() {
         let (command, label) = settings_edit(
@@ -2273,7 +2310,7 @@ mod tests {
     #[test]
     fn component_add_and_remove_record_the_native_labels() {
         let entity = Entity::from_raw(3, 0);
-        let (add, add_label) = component_add(entity, "pill_master_renderer::TransformComponent");
+        let (add, add_label) = component_add(entity, "pill_engine::TransformComponent");
         assert_eq!(add_label, "add TransformComponent");
         assert!(matches!(add, EditorCommand::AddComponent { .. }));
         let (remove, remove_label) =
@@ -2681,7 +2718,7 @@ mod tests {
     #[test]
     fn labels_drop_the_component_suffix_and_the_module_path() {
         assert_eq!(
-            component_label("pill_master_renderer::TransformComponent"),
+            component_label("pill_engine::TransformComponent"),
             "Transform"
         );
         assert_eq!(component_label("TransformComponent"), "Transform");
@@ -2805,9 +2842,9 @@ mod tests {
             listing("passes/pbr.render_pass", "demo::RenderPass"),
         ];
         let engine_assets = vec![
-            built("pill.pbr.opaque", "pill_master_renderer::RenderPass"),
-            built("pill.pbr.skybox", "pill_master_renderer::RenderPass"),
-            built("pill.pbr.material", "pill_master_renderer::Material"),
+            built("pill.pbr.opaque", "pill_rendering::RenderPass"),
+            built("pill.pbr.skybox", "pill_rendering::RenderPass"),
+            built("pill.pbr.material", "pill_rendering::Material"),
         ];
         let (files, chosen) = picker_candidates(&assets, &engine_assets, Some("RenderPass"));
         let paths: Vec<&str> = files.iter().map(|row| row.path.as_str()).collect();

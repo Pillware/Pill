@@ -116,6 +116,12 @@ PILL_TEST_RS = MODULES_ROOT / "extensions" / "pill_test" / "modules" / "runtime"
 # Session settings: only the extension list lives in a file now; the
 # project itself is selected by PROJECT_PATH per session.
 #
+# The rendering pair is listed because this project's `init` imports a probe
+# shader whose vertex stage is a file of the renderer module's own `res`; a run
+# without the renderer leaves the project unable to initialize. A renderer
+# module also means a window, which this suite needs only for the project's own
+# render chain to load.
+#
 # `engine::hot_reload` runs at debug so the scenarios can read the layer's own
 # statement of what it dropped (`FORGOTTEN_DROP_TOKEN`). The drop is otherwise
 # invisible whenever the scene re-seeds the witness it removed, and a count
@@ -123,21 +129,33 @@ PILL_TEST_RS = MODULES_ROOT / "extensions" / "pill_test" / "modules" / "runtime"
 SESSION_A_SETTINGS = """\
 name: "Suite Session A"
 build_binary_name: "SuiteSessionA"
-renderer: "none"
 modules:
-  - "pill_spline"
-  - "pill_test"
-logging:
-  targets:
-    engine::hot_reload: debug
+  pill_rendering:
+    enabled: true
+  pill_renderer:
+    enabled: true
+  pill_spline:
+    enabled: true
+  pill_test:
+    enabled: true
+host:
+  logging:
+    targets:
+      engine::hot_reload: debug
 """
 
 SESSION_B_SETTINGS = """\
 name: "Suite Session B"
 build_binary_name: "SuiteSessionB"
 modules:
-  - "pill_spline"
-  - "pill_test"
+  pill_rendering:
+    enabled: true
+  pill_renderer:
+    enabled: true
+  pill_spline:
+    enabled: true
+  pill_test:
+    enabled: true
 """
 
 # --- Suite-specific output tokens --------------------------------------------
@@ -204,7 +222,7 @@ def last_probe_midpoint(output: str) -> Tuple[float, float]:
 # This suite measures the plain reload transaction, so it pins the reload-only
 # posture to keep the patch fast path out of the host it drives. `rendering`
 # stays ON because session B drives `devops/tests/projects/native`, which links
-# `pill_master_renderer`: a host without it resolves `pill_core` differently
+# `pill_rendering`: a host without it resolves `pill_core` differently
 # from that project and the project DLL fails to load with "The specified
 # procedure could not be found" (os error 127).
 HOST_POSTURE = HOST_DEV_RENDERING
@@ -219,7 +237,7 @@ def launch_host(project_path: str):
     # installing a patch, which is what the scenarios wait for (`hot reload
     # complete`, "crates rebuilt by cargo"). `test_hot_patch_coverage.py` is
     # where the patch route is asserted.
-    environment["PILL_FUNCTION_HOT_PATCHING"] = "0"
+    environment["PILL__HOST__FUNCTION_HOT_PATCHING"] = "0"
     return launch_process([str(HOST_EXE)], MODULES_ROOT, environment)
 
 # The scenario model and runner are shared: `core/scenario.py`.
@@ -586,7 +604,12 @@ SESSION_A_SCENARIOS = [
                 # is where a column is actually removed.
             )
         ],
-        restore_after=[SPLINE_LIB_RS],
+        # Both files this scenario edits: the derive lives in `component.rs`,
+        # and a restore that named only `pill_spline.rs` left the module
+        # declaring no component for the rest of the run - invisible while the
+        # project's own copy still registered the shared type, and fatal at the
+        # clean restart, where the module loads alone.
+        restore_after=[SPLINE_LIB_RS, SPLINE_COMPONENT_RS],
     ),
     Scenario(
         name="module_forgotten_type_drop",
@@ -686,7 +709,7 @@ def session_b_scenarios(monitor: OutputMonitor) -> Optional[Sequence[Scenario]]:
             name="cascade_reload",
             phases=[
                 ScenarioPhase(
-                    edits=[(SPLINE_LIB_RS, CASCADE_OFFSET_EDIT.replacements)],
+                    edits=[(SPLINE_COMPONENT_RS, CASCADE_OFFSET_EDIT.replacements)],
                     wait_token=RELOAD_MODULE_TOKEN,
                     # `1 spline(s)` pins module<->project coexistence: `Spline` is
                     # `#[pill(shared)]`, so the module DLL's copy and the project's
@@ -726,7 +749,7 @@ def session_b_scenarios(monitor: OutputMonitor) -> Optional[Sequence[Scenario]]:
                     ],
                 )
             ],
-            restore_after=[SPLINE_LIB_RS],
+            restore_after=[SPLINE_COMPONENT_RS],
         ),
     ]
 

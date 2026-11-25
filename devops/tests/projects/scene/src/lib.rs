@@ -27,7 +27,7 @@ use pill_engine::{
     component, pill_project, script, tracing, CreateInfo, DestroyInfo, Engine, Entity,
     ScriptComponent, ScriptContext, StartInfo, StopInfo, World,
 };
-use pill_master_renderer_data::TransformComponent;
+use pill_rendering::TransformComponent;
 use serde::{Deserialize, Serialize};
 
 mod asset_loading;
@@ -95,6 +95,11 @@ pub struct ShowcaseReferenceComponent {
 /// The colour the reference line is drawn in.
 const REFERENCE_GIZMO_COLOR: [f32; 4] = [0.35, 0.8, 1.0, 1.0];
 
+/// The order the append-pass fixture runs at. Orders from 1000 up belong to the
+/// test fixtures, so this pass always runs after anything an engine, host or
+/// project pass appends.
+const APPEND_PASS_ORDER: i32 = 1000;
+
 /// Draws the reference as a line from this entity to the one it names, with
 /// the weight on a label.
 ///
@@ -104,8 +109,8 @@ const REFERENCE_GIZMO_COLOR: [f32; 4] = [0.35, 0.8, 1.0, 1.0];
 /// shows as empty is visible in the scene too.
 pub fn draw_showcase_reference_gizmo(
     reference: &ShowcaseReferenceComponent,
-    context: &pill_engine::GizmoContext<'_>,
-    draw: &mut pill_engine::GizmoDraw,
+    context: &pill_rendering::GizmoContext<'_>,
+    draw: &mut pill_rendering::GizmoDraw,
 ) {
     let origin = context.translation();
     let followed = context
@@ -219,7 +224,7 @@ pub fn init(engine: &mut Engine) -> u32 {
     // standalone frontend then draw the same frame through the same chain,
     // and the pick buffer the editor reads is written by a pass that actually
     // draws.
-    pill_master_renderer_data::register(engine);
+    pill_rendering::register(engine);
     __pill_register_TagAlphaComponent(engine.world_mut());
     __pill_register_ShowcaseComponent(engine.world_mut());
     __pill_register_ShowcaseReferenceComponent(engine.world_mut());
@@ -236,6 +241,29 @@ pub fn init(engine: &mut Engine) -> u32 {
     if let Err(error) = scene::create(engine.world_mut(), assets) {
         pill_engine::tracing::error!(target: "project", error = %error, "[project] scene creation failed");
         return 1;
+    }
+
+    // The append-pass fixture: a fullscreen pass that samples the depth the
+    // chain left on the surface, appended with `EditorViews` surfaces and a
+    // fixture order. The editor's scene views draw it and the game's own
+    // surface never does, which is what the scene view suite reads.
+    match asset_loading::load_append_pipeline(engine.world_mut()) {
+        Ok(pipeline) => {
+            if let Some(manager) = engine
+                .world_mut()
+                .get_resource_mut::<pill_rendering::RenderingManager>()
+            {
+                manager.set_append_pipeline(
+                    env!("CARGO_PKG_NAME"),
+                    pipeline,
+                    pill_rendering::PassSurfaces::EditorViews,
+                    APPEND_PASS_ORDER,
+                );
+            }
+        }
+        Err(error) => {
+            pill_engine::tracing::warn!(target: "project", error = %error, "[project] append pass fixture skipped");
+        }
     }
 
     // The game's UI layer: the egui context, the theme resource and the frame
@@ -260,14 +288,14 @@ mod tests {
     use super::*;
     use crate::asset_loading::SceneAssets;
     use pill_engine::{Handle, Query};
-    use pill_master_renderer_data::{CameraComponent, MeshRendererComponent};
+    use pill_rendering::{CameraComponent, MeshRendererComponent};
 
     /// The builder places one camera and three rotating models, and a second
     /// pass adds nothing.
     ///
     /// The builder is driven directly rather than through [`init`]: the host
     /// compiles this project as a generated workspace member, which builds
-    /// `pill_master_renderer_data` with `default-features = false`, so the
+    /// `pill_rendering` with `default-features = false`, so the
     /// asset loaders `init` needs are not in that build and it correctly
     /// reports a failed load. The handles are never resolved by the builder, so
     /// invalid ones exercise exactly the shape and the early return that the
@@ -278,7 +306,7 @@ mod tests {
         // What `init` does before it loads anything: the renderer's data crate
         // owns the standard components, the three project ones are registered
         // by the generated glue.
-        pill_master_renderer_data::register(&mut engine);
+        pill_rendering::register(&mut engine);
         __pill_register_TagAlphaComponent(engine.world_mut());
         __pill_register_ShowcaseComponent(engine.world_mut());
         __pill_register_ShowcaseReferenceComponent(engine.world_mut());

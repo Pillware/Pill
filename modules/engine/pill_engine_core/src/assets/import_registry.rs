@@ -36,7 +36,7 @@
 //!   image is still mapped, which ends the registration.
 //!
 //! Several binaries can register one type: a project calls
-//! `pill_master_renderer_data::register` in its own `init`, and so does the data
+//! `pill_rendering::register` in its own `init`, and so does the data
 //! crate's own module. Each keeps its own registration, and the newest live one
 //! is used. A project that stops registering a type therefore falls back to the
 //! module's registration instead of losing the type.
@@ -210,6 +210,10 @@ type GuidByPathFunction = fn(&AssetManager, &Path) -> Option<AssetGuid>;
 type LoadedByGuidFunction = fn(&AssetManager, AssetGuid) -> Option<(String, u32, u32)>;
 /// The handle the store holds an asset under a name, as its raw parts.
 type LoadedByNameFunction = fn(&AssetManager, &str) -> Option<(u32, u32)>;
+/// The content version of the asset a guid names, which moves whenever its
+/// value is written. An editor asks for it to know when a tile's picture is out
+/// of date, without naming the asset's type.
+type ContentVersionFunction = fn(&AssetManager, AssetGuid) -> Option<u64>;
 /// Every live asset of the type, as its guid and its name.
 type LoadedFunction = fn(&AssetManager) -> Vec<(Option<AssetGuid>, String)>;
 
@@ -241,6 +245,7 @@ struct ImportFunctions {
     guid_by_path: GuidByPathFunction,
     loaded_by_guid: LoadedByGuidFunction,
     loaded_by_name: LoadedByNameFunction,
+    content_version: ContentVersionFunction,
     loaded: LoadedFunction,
     /// `Some` for a standalone type, whose file is the asset; `None` for a
     /// sourced one.
@@ -265,6 +270,7 @@ impl ImportFunctions {
             guid_by_path: guid_by_path::<T>,
             loaded_by_guid: loaded_by_guid_of::<T>,
             loaded_by_name: handle_by_name_of::<T>,
+            content_version: content_version_of::<T>,
             loaded: loaded_assets_of::<T>,
             default_document: None,
             ensure_metadata: Some(AssetManager::ensure_metadata::<T>),
@@ -286,6 +292,7 @@ impl ImportFunctions {
             guid_by_path: guid_by_path::<T>,
             loaded_by_guid: loaded_by_guid_of::<T>,
             loaded_by_name: handle_by_name_of::<T>,
+            content_version: content_version_of::<T>,
             loaded: loaded_assets_of::<T>,
             default_document: Some(default_standalone_document::<T>),
             ensure_metadata: None,
@@ -390,6 +397,13 @@ where
 }
 
 /// The name a `T` with `guid` is loaded under, with the handle's raw parts.
+fn content_version_of<T>(assets: &AssetManager, guid: AssetGuid) -> Option<u64>
+where
+    T: Asset + TraitAccessible<dyn Asset>,
+{
+    assets.content_version(assets.handle_by_guid::<T>(guid)?)
+}
+
 fn loaded_by_guid_of<T>(assets: &AssetManager, guid: AssetGuid) -> Option<(String, u32, u32)>
 where
     T: Asset + TraitAccessible<dyn Asset>,
@@ -554,6 +568,9 @@ struct ImportedTypeEntry {
     /// The type's metadata type name, owned: a `&'static str` would point
     /// into the registering binary.
     type_name: String,
+    /// The names the type was stored under before this one, as its declaration
+    /// lists them, owned for the same reason.
+    former_names: Vec<String>,
     registrations: Vec<Registration>,
 }
 
@@ -641,6 +658,7 @@ impl ImportRegistry {
     ) -> Result<(), ImportRegistrationError> {
         self.record(
             T::metadata_type_name(),
+            T::former_shared_names(),
             T::SOURCE_EXTENSIONS,
             ImportFunctions::for_type::<T>(),
             alive,
@@ -659,6 +677,7 @@ impl ImportRegistry {
     ) -> Result<(), ImportRegistrationError> {
         self.record(
             T::metadata_type_name(),
+            T::former_shared_names(),
             &[T::FILE_EXTENSION],
             ImportFunctions::for_standalone_type::<T>(),
             alive,
@@ -669,6 +688,7 @@ impl ImportRegistry {
     fn record(
         &mut self,
         type_name: &str,
+        former_names: &[&str],
         extensions: &[&str],
         functions: ImportFunctions,
         alive: Weak<()>,
@@ -708,10 +728,26 @@ impl ImportRegistry {
             Some(entry) => entry.registrations.push(registration),
             None => self.entries.push(ImportedTypeEntry {
                 type_name: type_name.to_owned(),
+                former_names: former_names.iter().map(|name| (*name).to_owned()).collect(),
                 registrations: vec![registration],
             }),
         }
         Ok(())
+    }
+
+    /// The type name a stored name belongs to: the current name of the type
+    /// that declares `stored` as a former name, when one does.
+    ///
+    /// The asset index uses it to record a file under the name its type has
+    /// today, so a `.meta` written before a rename lists beside the others
+    /// instead of under a type nothing declares any more.
+    pub fn current_type_name(&self, stored: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.type_name == stored || entry.former_names.iter().any(|name| name == stored)
+            })
+            .map(|entry| entry.type_name.as_str())
     }
 
     /// Drop every registration whose generation is gone, and every entry left
@@ -991,6 +1027,20 @@ impl ImportRegistry {
             let registration = entry.current()?;
             (registration.functions.loaded_by_guid)(assets, guid)
                 .map(|(name, index, generation)| (entry.type_name.clone(), name, index, generation))
+        })
+    }
+
+    /// The content version of the asset `guid` names, whichever type holds it;
+    /// `None` when nothing live holds that guid.
+    ///
+    /// A version moves whenever the asset's value is written, so an editor reads
+    /// it to know when a picture of that asset is out of date - without naming
+    /// the asset's type, which is what lets a frontend that links no data crate
+    /// ask the question.
+    pub fn content_version(&self, assets: &AssetManager, guid: AssetGuid) -> Option<u64> {
+        self.entries.iter().find_map(|entry| {
+            let registration = entry.current()?;
+            (registration.functions.content_version)(assets, guid)
         })
     }
 
@@ -1429,7 +1479,11 @@ mod tests {
     /// A second type, which also wants `.txt`.
     #[derive(Debug)]
     struct Script;
-    impl Asset for Script {}
+    impl Asset for Script {
+        fn former_shared_names() -> &'static [&'static str] {
+            &["pill_legacy::Script"]
+        }
+    }
     impl_trait_accessible!(dyn Asset; Script);
 
     impl ImportedAsset for Script {
@@ -1502,6 +1556,31 @@ mod tests {
             Some(Text::metadata_type_name())
         );
         assert_eq!(assets.get_by_name::<Text>("a.TXT").unwrap().0, "hello");
+    }
+
+    /// The registry knows which type a name written before a rename belongs
+    /// to, which is how the asset index records such a file under its type's
+    /// current name.
+    #[test]
+    fn a_declared_former_name_resolves_to_the_registered_type() {
+        let script = ImportRegistrationMarker::<Script>::new();
+        let mut registry = ImportRegistry::default();
+        registry.register::<Script>(script.alive()).unwrap();
+
+        assert_eq!(
+            registry.current_type_name(Script::metadata_type_name()),
+            Some(Script::metadata_type_name())
+        );
+        assert_eq!(
+            registry.current_type_name("pill_legacy::Script"),
+            Some(Script::metadata_type_name()),
+            "the name the type declared it was stored under before"
+        );
+        assert_eq!(
+            registry.current_type_name("pill_legacy::Text"),
+            None,
+            "a name no live type declares belongs to nothing"
+        );
     }
 
     #[test]

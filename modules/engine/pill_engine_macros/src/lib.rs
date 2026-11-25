@@ -70,6 +70,11 @@ use syn::{parse_macro_input, spanned::Spanned, DeriveInput, ItemFn};
 ///   `<crate>::<Type>` unless pinned, and must be unique across the whole
 ///   process; a pin is `<prefix>::<Type>` too, for a type published under a
 ///   family name rather than its crate's.
+/// - `former = "old::Name"` (repeatable) - a name the type was stored under
+///   before this one. A scene written then still names the type by that name,
+///   and the name-keyed lookups read it as this type; the next save writes the
+///   current name. It is not an identity: nothing registers under it, and it
+///   does not hash to the type's `ComponentId`.
 ///
 /// Field decorators (`#[pill(...)]` on a field, Unity's vocabulary). A field
 /// may take several, comma-separated or as one attribute each. They change
@@ -108,6 +113,7 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
     let mut persistable = false;
     let mut shared = false;
     let mut shared_name_override: Option<String> = None;
+    let mut former_shared_names: Vec<String> = Vec::new();
     let mut gizmo_path: Option<syn::Path> = None;
     let mut gizmo_selected_only = false;
     let mut gizmo_when_declared = false;
@@ -128,6 +134,13 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
                         let literal: syn::LitStr = meta.value()?.parse()?;
                         shared_name_override = Some(validated_shared_name(&literal, "component")?);
                     }
+                    Ok(())
+                } else if meta.path.is_ident("former") {
+                    // A name the type was stored under before this one. A file
+                    // written then still names it, so the name-keyed lookups
+                    // accept it; it never becomes an identity of its own.
+                    let literal: syn::LitStr = meta.value()?.parse()?;
+                    former_shared_names.push(validated_shared_name(&literal, "component")?);
                     Ok(())
                 } else if meta.path.is_ident("gizmo") {
                     // The function the engine calls to draw this component in
@@ -158,7 +171,7 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
                 } else {
                     Err(meta.error(
                         "unknown `pill` attribute; expected `persistable`, `shared`, \
-                         `gizmo` or `gizmo_when`",
+                         `former`, `gizmo` or `gizmo_when`",
                     ))
                 }
             }) {
@@ -277,15 +290,23 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
     } else {
         quote! {}
     };
+    let former_names_impl = former_shared_names_impl(&former_shared_names);
 
     // Step 5: a type that declared a gizmo gets a wrapper that walks its own
-    // entities. The walk belongs here, in the declaring artifact, because only
-    // this expansion knows the concrete component type; the engine's pass only
-    // calls the wrapper. Every generation regenerates it, so a reload replaces
-    // the pointer before the old image is unmapped.
+    // entities, and a publication hook that registers the declaring artifact's
+    // gizmos for its owner. The walk belongs here, in the declaring artifact,
+    // because only this expansion knows the concrete component type; the
+    // engine's pass only calls the wrapper. Every generation regenerates it, so
+    // a reload replaces the pointer before the old image is unmapped.
     let (gizmo_wrapper, gizmo_descriptor) = match &gizmo_path {
         Some(gizmo_fn) => {
             let wrapper_fn_name = format_ident!("__pill_gizmo_{}", ident);
+            let publish_fn_name = format_ident!("__pill_publish_gizmos_{}", ident);
+            let when = if gizmo_selected_only {
+                quote! { ::pill_renderer_api::gizmos::GizmoWhen::ForSelected }
+            } else {
+                quote! { ::pill_renderer_api::gizmos::GizmoWhen::Always }
+            };
             let wrapper = quote! {
                 /// Draws this component's gizmo for every entity that carries
                 /// it, generated from the type's `#[pill(gizmo = ...)]`
@@ -293,8 +314,8 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
                 #[allow(non_snake_case)]
                 fn #wrapper_fn_name(
                     world: &::pill_engine::World,
-                    frame: &::pill_engine::gizmos::GizmoFrame,
-                    draw: &mut ::pill_engine::gizmos::GizmoDraw,
+                    frame: &::pill_renderer_api::gizmos::GizmoFrame,
+                    draw: &mut ::pill_renderer_api::gizmos::GizmoDraw,
                 ) -> usize {
                     let mut drawn = 0;
                     for archetype in world.archetypes_iter() {
@@ -319,19 +340,30 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
                     }
                     drawn
                 }
-            };
-            let when = if gizmo_selected_only {
-                quote! { ::pill_engine::gizmos::GizmoWhen::ForSelected }
-            } else {
-                quote! { ::pill_engine::gizmos::GizmoWhen::Always }
+
+                /// Publishes this artifact's gizmos for the crate that declared
+                /// this component, replacing what it published before.
+                #[allow(non_snake_case)]
+                fn #publish_fn_name(world: &mut ::pill_engine::World) {
+                    ::pill_renderer_api::gizmos::publish_owner(
+                        world,
+                        ::core::env!("CARGO_PKG_NAME"),
+                    );
+                }
+
+                ::pill_engine::submit! {
+                    ::pill_renderer_api::gizmos::GizmoDeclaration {
+                        type_name: #type_name,
+                        owner: ::core::env!("CARGO_PKG_NAME"),
+                        when: #when,
+                        draw: #wrapper_fn_name,
+                    }
+                }
             };
             let descriptor = quote! {
-                ::core::option::Option::Some(::pill_engine::gizmos::GizmoDeclaration {
-                    type_name: #type_name,
-                    owner: ::core::env!("CARGO_PKG_NAME"),
-                    when: #when,
-                    draw: #wrapper_fn_name,
-                })
+                ::core::option::Option::Some(
+                    #publish_fn_name as fn(&mut ::pill_engine::World),
+                )
             };
             (wrapper, descriptor)
         }
@@ -341,6 +373,8 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
     let expanded = quote! {
         impl ::pill_engine::Component for #ident {
             #shared_name_impl
+
+            #former_names_impl
 
             fn declared_schema_hash() -> ::core::option::Option<u64> {
                 // These are the same descriptors the registration hashes, so a
@@ -1638,8 +1672,8 @@ pub(crate) fn crate_qualified_type_name(ident: &syn::Ident) -> proc_macro2::Toke
 /// non-empty segments.
 ///
 /// The prefix is the crate, or a family name several crates publish under
-/// (`pill_master_renderer::CameraComponent` is declared in
-/// `pill_renderer_api`). A name without a separator would let an unrelated
+/// (`pill_rendering::CameraComponent` is declared in `pill_renderer_api`). A
+/// name without a separator would let an unrelated
 /// crate declaring the same word bind to this type's identity; a name with a
 /// module path in the middle would break the rule every stored name follows,
 /// which is what lets a file written before it be read back
@@ -2871,10 +2905,10 @@ fn self_type_ident(self_type: &syn::Type) -> Option<&syn::Ident> {
 /// - `layout_dependencies = ["..."]` - the crates whose resolved version can
 ///   change the type's layout, as package names.
 ///
-/// A manager resource declares itself with
-/// `World::register_settings_asset_manager` in its crate's `register` instead:
-/// the settings surface holds function pointers into the image that declared
-/// it, so every generation re-points them.
+/// A manager resource declares its settings with `#[derive(PillSettings)]` and
+/// `pill_engine::register_settings` in its crate's `register`: the settings
+/// surface holds function pointers into the image that declared it, so every
+/// generation re-points them.
 ///
 /// [`resource`]: macro@resource
 #[proc_macro_derive(PillResource, attributes(pill))]
@@ -2885,6 +2919,7 @@ pub fn derive_pill_resource(input: TokenStream) -> TokenStream {
     // Step 1: Parse the `#[pill(...)]` helper attribute.
     let mut shared = false;
     let mut shared_name_override: Option<String> = None;
+    let mut former_shared_names: Vec<String> = Vec::new();
     let mut layout_sources: Option<Vec<String>> = None;
     let mut layout_dependencies: Option<Vec<String>> = None;
     let mut play_state: Option<String> = None;
@@ -2902,6 +2937,13 @@ pub fn derive_pill_resource(input: TokenStream) -> TokenStream {
                     let literal: syn::LitStr = meta.value()?.parse()?;
                     shared_name_override = Some(validated_shared_name(&literal, "resource")?);
                 }
+                return Ok(());
+            }
+            if meta.path.is_ident("former") {
+                // The names this resource was stored under before, so a
+                // snapshot taken then still finds the value.
+                let literal: syn::LitStr = meta.value()?.parse()?;
+                former_shared_names.push(validated_shared_name(&literal, "resource")?);
                 return Ok(());
             }
             if meta.path.is_ident("layout_sources") {
@@ -2926,7 +2968,7 @@ pub fn derive_pill_resource(input: TokenStream) -> TokenStream {
                 return Ok(());
             }
             Err(meta.error(
-                "unknown `pill` attribute; expected `shared`, `layout_sources`, \
+                "unknown `pill` attribute; expected `shared`, `former`, `layout_sources`, \
                  `layout_dependencies` or `play_state`",
             ))
         }) {
@@ -3003,10 +3045,13 @@ pub fn derive_pill_resource(input: TokenStream) -> TokenStream {
     };
     let register_ident = format_ident!("__pill_register_resource_{}", ident);
     let register_call = quote! { world.register_resource::<#ident>(); };
+    let former_names_impl = former_shared_names_impl(&former_shared_names);
 
     let expanded = quote! {
         impl ::pill_engine::Resource for #ident {
             #shared_impl
+
+            #former_names_impl
 
             #clone_erased_impl
 
@@ -3158,6 +3203,22 @@ fn layout_field_impl(method: &str, values: Option<&[String]>) -> proc_macro2::To
     quote! {
         fn #method() -> ::core::option::Option<&'static [&'static str]> {
             ::core::option::Option::Some(&[#(#values),*])
+        }
+    }
+}
+
+/// The `former_shared_names` method a declaration emits, when it declared any
+/// former name.
+///
+/// A type that declares none emits nothing and keeps the trait's default, which
+/// is the empty slice.
+fn former_shared_names_impl(former_shared_names: &[String]) -> proc_macro2::TokenStream {
+    if former_shared_names.is_empty() {
+        return quote! {};
+    }
+    quote! {
+        fn former_shared_names() -> &'static [&'static str] {
+            &[#(#former_shared_names),*]
         }
     }
 }
@@ -3408,11 +3469,12 @@ fn derive_type_names(attribute: &syn::Attribute) -> Vec<syn::Ident> {
 const COMPONENT_DECLARATION: DeclarationAttribute = DeclarationAttribute {
     attribute_name: "component",
     derive_name: "PillComponent",
-    accepted_keys: &["persistable", "shared", "gizmo", "gizmo_when"],
+    accepted_keys: &["persistable", "shared", "former", "gizmo", "gizmo_when"],
     accepted_spellings: &[
         "persistable",
         "shared",
         "shared = \"...\"",
+        "former = \"...\"",
         "gizmo = <path>",
         "gizmo_when = \"always\" | \"selected\"",
     ],
@@ -3424,6 +3486,7 @@ const RESOURCE_DECLARATION: DeclarationAttribute = DeclarationAttribute {
     derive_name: "PillResource",
     accepted_keys: &[
         "shared",
+        "former",
         "layout_sources",
         "layout_dependencies",
         "play_state",
@@ -3431,6 +3494,7 @@ const RESOURCE_DECLARATION: DeclarationAttribute = DeclarationAttribute {
     accepted_spellings: &[
         "shared",
         "shared = \"...\"",
+        "former = \"...\"",
         "layout_sources = [\"...\"]",
         "layout_dependencies = [\"...\"]",
         "play_state = \"keep\" | \"rebuild\"",
@@ -3498,6 +3562,8 @@ fn asset_impl(
 ///   attribute derives only the serde half and leaves `Default` explicit.
 /// - `shared`, `shared = "prefix::Name"` - one identity in every binary that
 ///   links the type, `<crate>::<Type>` or pinned.
+/// - `former = "old::Name"` (repeatable) - a name the type was stored under
+///   before this one, which a scene written then still uses.
 /// - `gizmo = <path>` - the function that draws this component's editor gizmo.
 /// - `gizmo_when = "always" | "selected"` - when that gizmo draws; declared
 ///   together with `gizmo`.
@@ -3533,6 +3599,8 @@ pub fn component(attribute: TokenStream, item: TokenStream) -> TokenStream {
 /// - `shared`, `shared = "prefix::Name"` - a stable identity across generations
 ///   instead of a per-binary `TypeId`, which is what lets a reload keep the
 ///   value.
+/// - `former = "old::Name"` (repeatable) - a name the value was stored under
+///   before this one, which a reload snapshot taken then still uses.
 /// - `layout_sources = ["..."]` - the files whose contents define the layout,
 ///   fingerprinted so an edit that changes it rebuilds the value.
 /// - `layout_dependencies = ["..."]` - the crates whose version can change the
@@ -4588,6 +4656,129 @@ pub fn pill_module(attribute: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 // =============================================================================
+// #[gizmo_override]
+// =============================================================================
+
+/// Declares how an editor crate draws one component type's gizmo differently.
+///
+/// The annotated function has the shape of a component's own gizmo draw
+/// function - `fn(&Component, &GizmoContext<'_>, &mut GizmoDraw)` - and this
+/// attribute generates the per-entity walk the registry can keep as a plain
+/// function pointer, plus a `pub fn <name>_override()` that the crate's
+/// `register` hands to `pill_renderer_api::gizmos::override_gizmos`.
+///
+/// Arguments: `type = <component path>` (required), `mode = Replace | Add`
+/// (required), `when = Always | Selected` (default `Always`) and `order = <n>`
+/// (default `0`), which decides between two overrides of one type: the higher
+/// number wins, then the last owner by name.
+#[proc_macro_attribute]
+pub fn gizmo_override(attribute: TokenStream, item: TokenStream) -> TokenStream {
+    let item_fn = parse_macro_input!(item as ItemFn);
+    let fn_ident = item_fn.sig.ident.clone();
+    let declaration_fn = format_ident!("{}_override", fn_ident);
+    let walker_fn = format_ident!("__pill_gizmo_override_{}", fn_ident);
+
+    let mut component_type: Option<syn::Type> = None;
+    let mut mode = quote! { ::pill_renderer_api::gizmos::GizmoOverrideMode::Replace };
+    let mut when = quote! { ::pill_renderer_api::gizmos::GizmoWhen::Always };
+    let mut selected_only = false;
+    let mut order = quote! { 0_i32 };
+
+    let parse_arguments = syn::meta::parser(|meta| {
+        if meta.path.is_ident("type") {
+            component_type = Some(meta.value()?.parse()?);
+            return Ok(());
+        }
+        if meta.path.is_ident("mode") {
+            let ident: syn::Ident = meta.value()?.parse()?;
+            if ident == "Add" {
+                mode = quote! { ::pill_renderer_api::gizmos::GizmoOverrideMode::Add };
+            }
+            return Ok(());
+        }
+        if meta.path.is_ident("when") {
+            let ident: syn::Ident = meta.value()?.parse()?;
+            selected_only = ident == "Selected";
+            if selected_only {
+                when = quote! { ::pill_renderer_api::gizmos::GizmoWhen::ForSelected };
+            }
+            return Ok(());
+        }
+        if meta.path.is_ident("order") {
+            let literal: syn::LitInt = meta.value()?.parse()?;
+            order = quote! { #literal };
+            return Ok(());
+        }
+        Err(meta.error(
+            "unknown `#[gizmo_override]` argument; expected `type`, `mode`, `when` or `order`",
+        ))
+    });
+    parse_macro_input!(attribute with parse_arguments);
+
+    let Some(component_type) = component_type else {
+        return syn::Error::new(
+            item_fn.sig.span(),
+            "`#[gizmo_override]` needs `type = <component>`: the component whose gizmo it draws",
+        )
+        .to_compile_error()
+        .into();
+    };
+
+    quote! {
+        #item_fn
+
+        /// Walks the entities that carry the component and draws the override
+        /// for each, generated from the annotated function.
+        #[allow(non_snake_case)]
+        fn #walker_fn(
+            world: &::pill_engine::World,
+            frame: &::pill_renderer_api::gizmos::GizmoFrame,
+            draw: &mut ::pill_renderer_api::gizmos::GizmoDraw,
+        ) -> usize {
+            let mut drawn = 0;
+            for archetype in world.archetypes_iter() {
+                if !archetype.has_component::<#component_type>() {
+                    continue;
+                }
+                for &entity in &archetype.entities {
+                    let ::core::option::Option::Some(component) =
+                        world.get_component::<#component_type>(entity)
+                    else {
+                        continue;
+                    };
+                    let context = frame.context(world, entity);
+                    if #selected_only && !context.selected {
+                        continue;
+                    }
+                    #fn_ident(component, &context, draw);
+                    drawn += 1;
+                }
+            }
+            drawn
+        }
+
+        /// The declaration an editor crate's `register` publishes on every
+        /// generation.
+        pub fn #declaration_fn() -> ::pill_renderer_api::gizmos::GizmoOverrideDeclaration {
+            ::pill_renderer_api::gizmos::GizmoOverrideDeclaration {
+                type_name: <#component_type as ::pill_engine::Component>::shared_name()
+                    .unwrap_or(::core::concat!(
+                        ::core::env!("CARGO_CRATE_NAME"),
+                        "::",
+                        ::core::stringify!(#component_type),
+                    )),
+                owner: ::core::env!("CARGO_PKG_NAME"),
+                mode: #mode,
+                when: #when,
+                order: #order,
+                draw: #walker_fn,
+            }
+        }
+    }
+    .into()
+}
+
+// =============================================================================
 // #[pill_project]
 // =============================================================================
 
@@ -4673,6 +4864,346 @@ pub fn pill_project(attribute: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     expanded.into()
+}
+
+// =============================================================================
+// #[derive(PillSettings)]
+// =============================================================================
+
+/// Declares a module's settings: the schema, the defaults, and how one typed
+/// value is read out of the resolved settings.
+///
+/// The struct is a module's setting surface. Its fields become the declared
+/// settings - `enabled` is prepended automatically, so every entry can be
+/// switched off - and the derive writes both the schema a host reads and the
+/// reader that turns the resolved values back into the struct.
+///
+/// # Struct arguments
+///
+/// - `module = "pill_audio"` - the entry name: the crate name of a module, or
+///   `engine`, `host` or `editor`.
+/// - `group = "audio"` - the group every field sits in, unless the field names
+///   its own.
+///
+/// # Field decorators
+///
+/// - `default = <value>` - the declared default. Without it a field defaults to
+///   `false`, `0` or an empty string.
+/// - `description = "..."` - one line for the editor's rows and the settings
+///   dump.
+/// - `min = <number>` / `max = <number>` - the accepted range.
+/// - `timing = "build" | "startup" | "live"` - when a changed value takes
+///   effect; `startup` when absent.
+/// - `group = "..."` - this field's group, overriding the struct's.
+///
+/// # Supported field types
+///
+/// `bool`, the integer types, `f32`, `f64` and `String`.
+///
+/// ```ignore
+/// #[derive(Default, Clone, Debug, PillSettings)]
+/// #[pill(module = "pill_audio", group = "audio")]
+/// pub struct AudioSettings {
+///     #[pill(default = 16, min = 1, max = 64, description = "Ambient inputs the device opens.")]
+///     pub ambient_sinks: u32,
+/// }
+/// ```
+#[proc_macro_derive(PillSettings, attributes(pill))]
+pub fn derive_pill_settings(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match settings_impl(input) {
+        Ok(expanded) => expanded.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+/// What one field of a settings struct declares.
+struct SettingsField {
+    /// The field's name.
+    name: syn::Ident,
+    /// The decorators a `SettingSpec` is built from.
+    spec: proc_macro2::TokenStream,
+    /// The reader expression that fills the field.
+    reader: proc_macro2::TokenStream,
+}
+
+/// The kinds of field a settings struct can hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsFieldKind {
+    /// A flag.
+    Bool,
+    /// A whole number.
+    Integer,
+    /// A number with a fractional part.
+    Float,
+    /// A line of text.
+    Text,
+}
+
+/// Expands `#[derive(PillSettings)]`.
+fn settings_impl(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    let ident = &input.ident;
+    let mut module: Option<String> = None;
+    let mut struct_group = String::new();
+    for attribute in &input.attrs {
+        if !attribute.path().is_ident("pill") {
+            continue;
+        }
+        attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("module") {
+                let literal: syn::LitStr = meta.value()?.parse()?;
+                module = Some(literal.value());
+                return Ok(());
+            }
+            if meta.path.is_ident("group") {
+                let literal: syn::LitStr = meta.value()?.parse()?;
+                struct_group = literal.value();
+                return Ok(());
+            }
+            Err(meta.error("unknown `pill` attribute; expected `module` or `group`"))
+        })?;
+    }
+    let Some(module) = module else {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`PillSettings` needs `#[pill(module = \"...\")]`, which names the entry",
+        ));
+    };
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &input.generics,
+            "`PillSettings` cannot be derived for a generic type",
+        ));
+    }
+    let syn::Data::Struct(data) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`PillSettings` is for a struct",
+        ));
+    };
+    let syn::Fields::Named(fields) = &data.fields else {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`PillSettings` needs named fields, because each field is one setting",
+        ));
+    };
+
+    let mut declared = Vec::with_capacity(fields.named.len());
+    for field in &fields.named {
+        declared.push(settings_field(field, &struct_group)?);
+    }
+
+    let specs = declared.iter().map(|field| &field.spec);
+    let readers = declared.iter().map(|field| {
+        let name = &field.name;
+        let reader = &field.reader;
+        quote! { #name: #reader, }
+    });
+    Ok(quote! {
+        impl ::pill_engine::DeclaredSettings for #ident {
+            const MODULE: &'static str = #module;
+
+            fn schema() -> ::pill_engine::ModuleSettingsSchema {
+                const SETTINGS: &[::pill_engine::SettingSpec] = &[
+                    ::pill_engine::SettingSpec::enabled(),
+                    #(#specs)*
+                ];
+                ::pill_engine::ModuleSettingsSchema::new(#module, SETTINGS)
+            }
+
+            fn from_resolved(
+                resolved: &::pill_engine::ResolvedSettings,
+            ) -> Self {
+                Self {
+                    #(#readers)*
+                }
+            }
+        }
+    })
+}
+
+/// Reads one field's decorators into its schema and its reader.
+fn settings_field(field: &syn::Field, struct_group: &str) -> syn::Result<SettingsField> {
+    let Some(name) = field.ident.clone() else {
+        return Err(syn::Error::new_spanned(field, "a setting needs a name"));
+    };
+    let kind = settings_field_kind(&field.ty)?;
+    let key = name.to_string();
+    let mut group = struct_group.to_string();
+    let mut default: Option<syn::Expr> = None;
+    let mut description: Option<syn::LitStr> = None;
+    let mut minimum: Option<syn::Expr> = None;
+    let mut maximum: Option<syn::Expr> = None;
+    let mut timing: Option<String> = None;
+    for attribute in &field.attrs {
+        if !attribute.path().is_ident("pill") {
+            continue;
+        }
+        attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("default") {
+                default = Some(meta.value()?.parse()?);
+                return Ok(());
+            }
+            if meta.path.is_ident("description") {
+                description = Some(meta.value()?.parse()?);
+                return Ok(());
+            }
+            if meta.path.is_ident("min") {
+                minimum = Some(meta.value()?.parse()?);
+                return Ok(());
+            }
+            if meta.path.is_ident("max") {
+                maximum = Some(meta.value()?.parse()?);
+                return Ok(());
+            }
+            if meta.path.is_ident("timing") {
+                let literal: syn::LitStr = meta.value()?.parse()?;
+                let value = literal.value();
+                if !matches!(value.as_str(), "build" | "startup" | "live") {
+                    return Err(syn::Error::new_spanned(
+                        &literal,
+                        "`timing` is `build`, `startup` or `live`",
+                    ));
+                }
+                timing = Some(value);
+                return Ok(());
+            }
+            if meta.path.is_ident("group") {
+                let literal: syn::LitStr = meta.value()?.parse()?;
+                group = literal.value();
+                return Ok(());
+            }
+            Err(meta.error(
+                "unknown `pill` attribute; expected `default`, `description`, `min`, `max`, \
+                 `timing` or `group`",
+            ))
+        })?;
+    }
+
+    let description = description
+        .map(|literal| quote! { #literal })
+        .unwrap_or_else(|| quote! { "" });
+    let path = if group.is_empty() {
+        key.clone()
+    } else {
+        format!("{group}.{key}")
+    };
+    let (default_spec, reader) = settings_default_and_reader(kind, &default, &path)?;
+    let range = match (minimum, maximum) {
+        (Some(minimum), Some(maximum)) => {
+            quote! { .with_range((#minimum) as f64, (#maximum) as f64) }
+        }
+        (Some(minimum), None) => quote! { .with_minimum((#minimum) as f64) },
+        (None, Some(maximum)) => quote! { .with_maximum((#maximum) as f64) },
+        (None, None) => quote! {},
+    };
+    let timing = match timing.as_deref() {
+        Some("build") => quote! { .with_timing(::pill_engine::ApplyTiming::Build) },
+        Some("live") => quote! { .with_timing(::pill_engine::ApplyTiming::Live) },
+        _ => quote! {},
+    };
+    let spec = quote! {
+        ::pill_engine::SettingSpec::new(
+            #group,
+            #key,
+            #default_spec,
+            #description,
+        )
+        #range
+        #timing
+        ,
+    };
+    Ok(SettingsField { name, spec, reader })
+}
+
+/// The kind a field's type declares.
+fn settings_field_kind(ty: &syn::Type) -> syn::Result<SettingsFieldKind> {
+    let syn::Type::Path(path) = ty else {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "a setting is a bool, an integer, f32, f64 or String",
+        ));
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return Err(syn::Error::new_spanned(ty, "a setting needs a type"));
+    };
+    match segment.ident.to_string().as_str() {
+        "bool" => Ok(SettingsFieldKind::Bool),
+        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
+            Ok(SettingsFieldKind::Integer)
+        }
+        "f32" | "f64" => Ok(SettingsFieldKind::Float),
+        "String" => Ok(SettingsFieldKind::Text),
+        other => Err(syn::Error::new_spanned(
+            ty,
+            format!("`{other}` is not a setting; use a bool, an integer, f32, f64 or String"),
+        )),
+    }
+}
+
+/// The declared default and the expression that reads the field back.
+fn settings_default_and_reader(
+    kind: SettingsFieldKind,
+    default: &Option<syn::Expr>,
+    path: &str,
+) -> syn::Result<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
+    match kind {
+        SettingsFieldKind::Bool => {
+            let value = default
+                .clone()
+                .map(|expression| quote! { (#expression) })
+                .unwrap_or_else(|| quote! { false });
+            Ok((
+                quote! { ::pill_engine::SettingDefault::Bool(#value) },
+                quote! { resolved.boolean(Self::MODULE, #path, #value) },
+            ))
+        }
+        SettingsFieldKind::Integer => {
+            let value = default
+                .clone()
+                .map(|expression| quote! { (#expression) })
+                .unwrap_or_else(|| quote! { 0 });
+            Ok((
+                quote! { ::pill_engine::SettingDefault::Integer((#value) as i64) },
+                quote! {
+                    resolved.integer(Self::MODULE, #path, (#value) as i64) as _
+                },
+            ))
+        }
+        SettingsFieldKind::Float => {
+            let value = default
+                .clone()
+                .map(|expression| quote! { (#expression) })
+                .unwrap_or_else(|| quote! { 0.0 });
+            Ok((
+                quote! { ::pill_engine::SettingDefault::Float((#value) as f64) },
+                quote! {
+                    resolved.float(Self::MODULE, #path, (#value) as f64) as _
+                },
+            ))
+        }
+        SettingsFieldKind::Text => {
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(literal),
+                ..
+            }) = default.clone().unwrap_or_else(|| syn::parse_quote! { "" })
+            else {
+                return Err(syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    "a text setting's default is a string literal",
+                ));
+            };
+            let literal_text = literal.value();
+            Ok((
+                quote! { ::pill_engine::SettingDefault::Text(#literal) },
+                quote! {
+                    resolved
+                        .text(Self::MODULE, #path, #literal_text)
+                        .to_string()
+                },
+            ))
+        }
+    }
 }
 
 // =============================================================================

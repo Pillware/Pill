@@ -18,8 +18,10 @@ obj/
 # Rust keeps binary targets in `src/bin`, which the C# rule above would swallow.
 !**/src/bin/
 
-# Cooked shader output: `build.rs` regenerates the `*.wgsl` beside each `*.hlsl`.
+# Cooked shader output: `build.rs` regenerates the `*.wgsl` and `*.spv` beside
+# each `*.hlsl`.
 *.wgsl
+*.spv
 
 # Hot-reload runtime temp copies.
 modules/pill_standalone_temp/
@@ -36,6 +38,7 @@ modules/extensions/*/generated/
 modules/extensions/*/*/generated/
 modules/extensions/**/generated/
 !modules/extensions/_workspace_anchor/generated/
+!modules/extensions/_workspace_anchor/group_member/generated/
 modules/projects_generated/*
 !modules/projects_generated/README.md
 modules/editor/generated/*
@@ -75,6 +78,10 @@ AGENTS.md
 # Example projects are a local checkout the devops suites read from disk; a
 # fresh clone does not carry them.
 /examples/local/
+
+# A project's local settings override is a person's own: the same shape as
+# `project_settings.yaml`, never committed.
+project_settings.local.yaml
 
 # Measurement and profiling output.
 performance_benchmarks/cache/artifacts/

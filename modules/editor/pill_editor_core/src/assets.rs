@@ -855,8 +855,8 @@ mod tests {
             path: path.to_string(),
             read_only: true,
             kind: AssetKind::parse(kind),
-            standalone: kind == "pill_master_renderer::Material",
-            has_meta: kind == "pill_master_renderer::Material",
+            standalone: kind == "pill_rendering::Material",
+            has_meta: kind == "pill_rendering::Material",
             guid: None,
         }
     }
@@ -870,9 +870,9 @@ mod tests {
             listing("shaders/lit.hlsl", "Shader", false, true),
             listing("shaders/plain.hlsl", "Shader", false, false),
             module_row(
-                "pill_master_renderer_data",
-                "defaults/pill.pbr.material",
-                "pill_master_renderer::Material",
+                "pill_rendering",
+                "materials/pill.pbr.material",
+                "pill_rendering::Material",
             ),
             listing("shaders", "folder", false, false),
         ];
@@ -890,7 +890,7 @@ mod tests {
         assert!(can_delete(&sidecar, &rows));
         let sourced = select("shaders/plain.hlsl");
         assert!(can_write_meta(&sourced, &rows));
-        let module = select("extensions/pill_master_renderer_data/defaults/pill.pbr.material");
+        let module = select("extensions/pill_rendering/materials/pill.pbr.material");
         assert!(
             !can_write_meta(&module, &rows),
             "a module's resources are read-only, so the row must not offer a write"
@@ -950,33 +950,30 @@ mod tests {
     #[test]
     fn a_module_tree_is_read_only() {
         let rows = vec![
-            module_row("pill_master_renderer_data", "", "folder"),
-            module_row("pill_master_renderer_data", "defaults", "folder"),
+            module_row("pill_rendering", "", "folder"),
+            module_row("pill_rendering", "materials", "folder"),
             module_row(
-                "pill_master_renderer_data",
-                "defaults/pill.pbr.material",
-                "pill_master_renderer::Material",
+                "pill_rendering",
+                "materials/pill.pbr.material",
+                "pill_rendering::Material",
             ),
             listing("textures/rock.png", "Texture", false, true),
-            listing("pill_master_renderer_data", "folder", false, false),
+            listing("pill_rendering", "folder", false, false),
         ];
         assert!(is_read_only_key(&rows, EXTENSIONS_ROOT));
+        assert!(is_read_only_key(&rows, "extensions/pill_rendering"));
         assert!(is_read_only_key(
             &rows,
-            "extensions/pill_master_renderer_data"
+            "extensions/pill_rendering/materials"
         ));
         assert!(is_read_only_key(
             &rows,
-            "extensions/pill_master_renderer_data/defaults"
-        ));
-        assert!(is_read_only_key(
-            &rows,
-            "extensions/pill_master_renderer_data/defaults/pill.pbr.material"
+            "extensions/pill_rendering/materials/pill.pbr.material"
         ));
         // A project folder of the same name is its own key, not the module's.
         assert!(!is_read_only_key(&rows, "textures/rock.png"));
         assert!(!is_read_only_key(&rows, "textures"));
-        assert!(!is_read_only_key(&rows, "pill_master_renderer_data"));
+        assert!(!is_read_only_key(&rows, "pill_rendering"));
     }
 
     /// A module's resource is found by its key, and neither the delete nor the
@@ -984,13 +981,12 @@ mod tests {
     #[test]
     fn a_module_resource_is_never_written() {
         let rows = vec![module_row(
-            "pill_master_renderer_data",
-            "defaults/pill.pbr.material",
-            "pill_master_renderer::Material",
+            "pill_rendering",
+            "materials/pill.pbr.material",
+            "pill_rendering::Material",
         )];
         let mut selection = EditorSelection::default();
-        selection.asset =
-            Some("extensions/pill_master_renderer_data/defaults/pill.pbr.material".to_string());
+        selection.asset = Some("extensions/pill_rendering/materials/pill.pbr.material".to_string());
         assert!(selected_row(&selection, &rows).is_some(), "found by key");
 
         let mut pending = PendingEditorCommands::default();
@@ -1006,12 +1002,12 @@ mod tests {
     fn types() -> Vec<StandaloneTypeInfo> {
         vec![
             StandaloneTypeInfo {
-                type_name: "pill_master_renderer::Material".to_string(),
+                type_name: "pill_rendering::Material".to_string(),
                 display_name: "Material".to_string(),
                 extension: "material".to_string(),
             },
             StandaloneTypeInfo {
-                type_name: "pill_master_renderer::Skybox".to_string(),
+                type_name: "pill_rendering::Skybox".to_string(),
                 display_name: "Skybox".to_string(),
                 extension: "skybox".to_string(),
             },
@@ -1036,7 +1032,7 @@ mod tests {
             dialog,
             Some(AssetDialog::Create {
                 folder: String::new(),
-                type_name: "pill_master_renderer::Material".to_string(),
+                type_name: "pill_rendering::Material".to_string(),
                 name: String::new(),
                 kind: CreateKind::Asset,
                 overwrite: None,
@@ -1062,7 +1058,7 @@ mod tests {
     fn submitting_create_queues_the_batch_and_closes() {
         let mut dialog = Some(AssetDialog::Create {
             folder: "textures".to_string(),
-            type_name: "pill_master_renderer::Material".to_string(),
+            type_name: "pill_rendering::Material".to_string(),
             name: "rock".to_string(),
             kind: CreateKind::Asset,
             overwrite: None,
@@ -1076,7 +1072,7 @@ mod tests {
         assert_eq!(
             batch.commands,
             vec![EditorCommand::CreateStandaloneAsset {
-                type_name: "pill_master_renderer::Material".to_string(),
+                type_name: "pill_rendering::Material".to_string(),
                 folder: "textures".to_string(),
                 name: "rock".to_string(),
                 overwrite: None,
@@ -1173,7 +1169,7 @@ mod tests {
     fn submitting_create_needs_a_name_and_keeps_the_dialog() {
         let mut dialog = Some(AssetDialog::Create {
             folder: String::new(),
-            type_name: "pill_master_renderer::Material".to_string(),
+            type_name: "pill_rendering::Material".to_string(),
             name: "   ".to_string(),
             kind: CreateKind::Asset,
             overwrite: None,

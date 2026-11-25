@@ -437,7 +437,7 @@ fn confirm_staged_artifacts(
 
 /// How many directory levels below the workspace root a member manifest can
 /// sit. Five is the depth of
-/// `extensions/pill_master_renderer/modules/runtime/data`, the deepest member
+/// `extensions/rendering/pill_rendering_core/modules/runtime/data`, the deepest member
 /// layout this search has to reach.
 const MEMBER_SEARCH_DEPTH: usize = 5;
 
@@ -617,11 +617,71 @@ pub(crate) fn declared_features(workspace_root: &Path, package_name: &str) -> Op
 /// Reads a package's declared features without caching them, for
 /// [`declared_features`].
 ///
+/// See [`read_package_manifest`] for how the manifest is found.
+fn read_declared_features(workspace_root: &Path, package_name: &str) -> Option<Vec<String>> {
+    let document = read_package_manifest(workspace_root, package_name)?;
+    let features = document
+        .get("features")
+        .and_then(|item| item.as_table_like())
+        .map(|table| table.iter().map(|(key, _)| key.to_string()).collect())
+        .unwrap_or_default();
+    Some(features)
+}
+
+/// One build option a module's manifest declares: a cargo feature a project may
+/// turn on from `modules.<module>.build`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildOption {
+    /// The option's name, which is the cargo feature it turns on.
+    pub(crate) name: String,
+    /// Whether the option is on when the project says nothing.
+    pub(crate) default_on: bool,
+}
+
+/// Returns the build options the package declares, read from
+/// `[package.metadata.pill.settings.build]` in its manifest, or `None` when no
+/// manifest names the package.
+///
+/// A feature the table does not mention is an internal flag of the module: the
+/// host's wrapper always enables it, so the module build and the project build
+/// agree. A feature the table mentions follows the project.
+pub(crate) fn declared_build_options(
+    workspace_root: &Path,
+    package_name: &str,
+) -> Option<Vec<BuildOption>> {
+    let document = read_package_manifest(workspace_root, package_name)?;
+    let rows = document
+        .get("package")
+        .and_then(|item| item.get("metadata"))
+        .and_then(|item| item.get("pill"))
+        .and_then(|item| item.get("settings"))
+        .and_then(|item| item.get("build"))
+        .and_then(|item| item.as_table_like())?;
+    let options = rows
+        .iter()
+        .map(|(name, row)| BuildOption {
+            name: name.to_string(),
+            default_on: row
+                .get("default")
+                .and_then(|default| default.as_bool())
+                .unwrap_or(false),
+        })
+        .collect();
+    Some(options)
+}
+
+/// Reads the manifest of the package that names itself `package_name`, out of
+/// the workspace members up to [`MEMBER_SEARCH_DEPTH`] directories below
+/// `workspace_root`.
+///
 /// It first tries the manifest of the extension crate the package names
 /// ([`crate::config::extension_crate_directory`]), then every `Cargo.toml` up
 /// to [`MEMBER_SEARCH_DEPTH`] levels under `workspace_root`, and returns the
-/// features of the first manifest whose package name matches.
-fn read_declared_features(workspace_root: &Path, package_name: &str) -> Option<Vec<String>> {
+/// first manifest whose package name matches.
+fn read_package_manifest(
+    workspace_root: &Path,
+    package_name: &str,
+) -> Option<toml_edit::DocumentMut> {
     let mut manifests =
         vec![
             crate::config::extension_crate_directory(workspace_root, package_name)
@@ -636,12 +696,7 @@ fn read_declared_features(workspace_root: &Path, package_name: &str) -> Option<V
         if declared_package_name != package_name {
             return None;
         }
-        let features = document
-            .get("features")
-            .and_then(|item| item.as_table_like())
-            .map(|table| table.iter().map(|(key, _)| key.to_string()).collect())
-            .unwrap_or_default();
-        Some(features)
+        Some(document)
     })
 }
 
@@ -1548,6 +1603,29 @@ pub(crate) fn build_project_module(
     // again. See `crate::csharp::fast_compile`.
     let build_command = with_compiler_argument_capture(workspace_root, project_config);
 
+    // A native project builds the generated member that carries its sources, so
+    // the member has to be on disk. While it is missing, cargo reports the
+    // selection as outside the workspace, which names neither the project nor
+    // the cause; its absence is reported here instead.
+    if matches!(
+        &project_config.backend,
+        ProjectModuleBackend::NativeLibrary { .. }
+    ) {
+        let member_directory = workspace_root
+            .join(crate::config::PROJECT_MEMBER_DIRECTORY)
+            .join(format!(
+                "{}{}",
+                crate::config::HOST_PROJECT_MEMBER_PREFIX,
+                project_config.name
+            ));
+        if !member_directory.join("Cargo.toml").is_file() {
+            return Err(BuildError::WrapperMissing {
+                name: project_config.name.clone(),
+                path: member_directory.display().to_string(),
+            });
+        }
+    }
+
     // The startup batch may already have built this project with the same flags
     // (see [`build_extension_batch`]). The token covers that first load only: a
     // later reload always builds. A managed project never joins the batch,
@@ -2275,6 +2353,20 @@ pub(crate) fn build_extension(
     // same profile-driven `RUSTFLAGS` handling the project gets. An optimized
     // build must not inherit `-C prefer-dynamic`.
     //
+    // The generated wrapper is what the build command selects. While it is
+    // missing, cargo reports a feature error naming neither this module nor the
+    // cause (the anchor package it falls back to), so its absence is reported
+    // here instead.
+    let wrapper_manifest = workspace_root
+        .join(&extension_config.wrapper_directory)
+        .join("Cargo.toml");
+    if !wrapper_manifest.is_file() {
+        return Err(BuildError::WrapperMissing {
+            name: extension_config.name.clone(),
+            path: extension_config.wrapper_directory.clone(),
+        });
+    }
+    //
     // One batch invocation may already have built this module with the same
     // flags (see [`build_extension_batch`]). The token covers that one startup
     // load only. A reload finds no token and always builds, and a save newer
@@ -2430,6 +2522,32 @@ mod tests {
             !take_batch_validation("batch_guard_once", &directory),
             "the token belongs to one load only"
         );
+    }
+
+    /// A module build selects its generated wrapper, so an absent wrapper is
+    /// reported as exactly that, by name, instead of as the feature error cargo
+    /// produces once the only package it can still resolve is the host's own.
+    #[test]
+    fn a_missing_wrapper_is_reported_by_name() {
+        let (root, _) = test_workspace();
+        let extension =
+            crate::config::ExtensionConfig::located_workspace_member(&root, "pill_absent");
+
+        let error = build_extension(&root, &extension, None)
+            .expect_err("a module without its generated wrapper cannot be built");
+
+        match error {
+            BuildError::WrapperMissing { name, path } => {
+                assert_eq!(name, "pill_absent");
+                assert!(
+                    path.contains("host_module_pill_absent"),
+                    "the report names the wrapper it looked for: {path}"
+                );
+            }
+            other => panic!("expected the missing-wrapper error, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An artifact another build wrote after the host's own must not be taken
