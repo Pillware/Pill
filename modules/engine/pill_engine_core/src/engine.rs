@@ -736,6 +736,21 @@ impl Engine {
             .record_section(name, u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX));
     }
 
+    /// Adds time a frontend spent inside one of its own sections to the
+    /// breakdown, under a name of its own.
+    ///
+    /// A renderer that splits its draw reports the parts it timed this way. The
+    /// block prints them under the section that holds the whole draw, and does
+    /// not count them again in the named work. Does nothing while the breakdown
+    /// is off.
+    pub fn record_frame_subsection(&mut self, parent: &str, name: &str, duration: Duration) {
+        self.frame_breakdown.record_subsection(
+            parent,
+            name,
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
+
     /// Hands out the frame breakdown of the window just finished and starts an
     /// empty one.
     ///

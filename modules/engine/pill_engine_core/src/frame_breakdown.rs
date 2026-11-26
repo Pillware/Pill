@@ -125,6 +125,15 @@ pub struct FrameSectionTiming {
     pub name: String,
     /// The section's total time over the window, in nanoseconds.
     pub total_nanos: u64,
+    /// The section this one is a part of, for a frontend that splits a section
+    /// it reported: a panel's draw can name the clear, the scene, the UI and
+    /// the debug lines inside it.
+    ///
+    /// A part is not counted again in the block's named work, because its
+    /// parent already holds it, so a block whose rows came from split sections
+    /// still adds up to the frame. Only one level of parts is supported; a part
+    /// whose parent was never recorded is shown as a row of its own.
+    pub parent: Option<String>,
 }
 
 /// One registered system's time in a finished window.
@@ -249,14 +258,34 @@ impl FrameBreakdown {
 
         // Step 2: Sort the two row groups, each slowest first. Ties keep the
         // order they were recorded in.
-        let mut section_rows: Vec<&FrameSectionTiming> = self.sections.iter().collect();
+        //
+        // A section whose parent is in the window is a part of it and is
+        // printed under it; everything else is a row of its own, including a
+        // part whose parent was never recorded.
+        let has_recorded_parent = |section: &FrameSectionTiming| {
+            section
+                .parent
+                .as_deref()
+                .is_some_and(|parent| self.sections.iter().any(|recorded| recorded.name == parent))
+        };
+        let mut section_rows: Vec<&FrameSectionTiming> = self
+            .sections
+            .iter()
+            .filter(|section| !has_recorded_parent(section))
+            .collect();
         section_rows.sort_by_key(|section| std::cmp::Reverse(section.total_nanos));
+        let all_section_rows: Vec<&FrameSectionTiming> = self.sections.iter().collect();
         let mut system_rows: Vec<&SystemTiming> = self.systems.iter().collect();
         system_rows.sort_by_key(|system| std::cmp::Reverse(system.total_nanos));
 
         // Step 3: One layout for the whole block, so the columns line up and
         // every row is written in one unit.
-        let layout = RowLayout::of(&self.steps, &section_rows, &system_rows, frame_period_nanos);
+        let layout = RowLayout::of(
+            &self.steps,
+            &all_section_rows,
+            &system_rows,
+            frame_period_nanos,
+        );
 
         // Step 4: The engine's frame and its steps.
         let engine_per_frame = per_frame_nanos(self.engine_total_nanos);
@@ -279,18 +308,30 @@ impl FrameBreakdown {
             lines.push(line);
         }
 
-        // Step 5: The frontend's own sections, then the time nothing named.
+        // Step 5: The frontend's own sections, slowest first, each followed by
+        // the parts recorded inside it, then the time nothing named. A part is
+        // not added to the named work: its parent holds it.
+        let mut section_per_frame: u64 = 0;
         for section in &section_rows {
-            lines.push(layout.row(
-                RowBranch::Middle,
-                &section.name,
-                per_frame_nanos(section.total_nanos),
-            ));
+            let section_nanos = per_frame_nanos(section.total_nanos);
+            section_per_frame += section_nanos;
+            lines.push(layout.row(RowBranch::Middle, &section.name, section_nanos));
+            let mut parts: Vec<&FrameSectionTiming> = self
+                .sections
+                .iter()
+                .filter(|part| part.parent.as_deref() == Some(section.name.as_str()))
+                .collect();
+            parts.sort_by_key(|part| std::cmp::Reverse(part.total_nanos));
+            let last_part_index = parts.len().saturating_sub(1);
+            for (part_index, part) in parts.iter().enumerate() {
+                let branch = if part_index == last_part_index {
+                    RowBranch::SectionPartLast
+                } else {
+                    RowBranch::SectionPart
+                };
+                lines.push(layout.row(branch, &part.name, per_frame_nanos(part.total_nanos)));
+            }
         }
-        let section_per_frame: u64 = section_rows
-            .iter()
-            .map(|section| per_frame_nanos(section.total_nanos))
-            .sum();
         let named_per_frame = engine_per_frame + section_per_frame;
         let unaccounted_per_frame = frame_period_nanos.saturating_sub(named_per_frame);
         let systems_follow = !system_rows.is_empty();
@@ -428,6 +469,21 @@ impl FrameBreakdownState {
     /// A section recorded again under the same name adds to the first one, so
     /// a frontend that draws several surfaces reports one row.
     pub fn record_section(&mut self, name: &str, elapsed_nanos: u64) {
+        self.record_section_under(None, name, elapsed_nanos);
+    }
+
+    /// Adds time to a section that sits inside another one; nothing while the
+    /// breakdown is off.
+    ///
+    /// The parts of a section row are printed under it and are not counted
+    /// again in the block's named work, so splitting a section it already
+    /// reported costs a frontend nothing but the extra rows.
+    pub fn record_subsection(&mut self, parent: &str, name: &str, elapsed_nanos: u64) {
+        self.record_section_under(Some(parent), name, elapsed_nanos);
+    }
+
+    /// Adds one section's time to the window, under its own name.
+    fn record_section_under(&mut self, parent: Option<&str>, name: &str, elapsed_nanos: u64) {
         if !self.enabled {
             return;
         }
@@ -442,6 +498,7 @@ impl FrameBreakdownState {
         self.sections.push(FrameSectionTiming {
             name: name.to_string(),
             total_nanos: elapsed_nanos,
+            parent: parent.map(str::to_string),
         });
     }
 
@@ -495,6 +552,10 @@ enum RowBranch {
     EngineStep,
     /// The last step row under the engine frame.
     EngineStepLast,
+    /// A part of a section row, with a sibling after it.
+    SectionPart,
+    /// The last part of a section row.
+    SectionPartLast,
     /// A system row with a sibling after it.
     System,
     /// The last system row.
@@ -509,6 +570,8 @@ impl RowBranch {
             Self::Last => "└─ ",
             Self::EngineStep => "│  ├─ ",
             Self::EngineStepLast => "│  └─ ",
+            Self::SectionPart => "│  ├─ ",
+            Self::SectionPartLast => "│  └─ ",
             Self::System => "   ├─ ",
             Self::SystemLast => "   └─ ",
         }

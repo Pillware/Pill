@@ -88,6 +88,15 @@ pub struct RenderCapabilities {
 // RenderMetrics
 // =============================================================================
 
+/// How many named parts of a frame a renderer can report in
+/// [`RenderMetrics::sections`].
+///
+/// A software renderer's draw has a handful of pieces worth timing on their
+/// own - the clear, the scene, the UI, the debug lines - and six holds them
+/// without the metrics growing an allocation, which a device frame would pay
+/// for every frame.
+pub const RENDER_SECTION_LIMIT: usize = 6;
+
 /// Frame statistics from the most recent [`PillRenderer::render`] call that
 /// drew a frame.
 ///
@@ -113,6 +122,25 @@ pub struct RenderMetrics {
     pub passes: u32,
     /// Bytes of instance data the frame's draw queue carried.
     pub instance_bytes: u64,
+    /// The parts of the draw the renderer timed, in the order it drew them, as
+    /// `(label, microseconds)`; `None` from the first unused slot on.
+    ///
+    /// A software renderer splits its draw into the pieces a reader can act on
+    /// (clearing the buffer, the scene, the UI, the debug lines) and a frontend
+    /// logs each one as a section of the frame breakdown, under the section
+    /// that holds the whole draw. A renderer with a GPU behind it leaves these
+    /// empty: the device's own counters answer its questions.
+    pub sections: [Option<(&'static str, u64)>; RENDER_SECTION_LIMIT],
+    /// Triangles the rasterizer took in the frame, or `0` for a renderer that
+    /// does not count them.
+    pub triangles: u32,
+    /// Pixels the rasterizer's pixel loop looked at, which is the area of the
+    /// triangles' bounding boxes inside the viewport.
+    pub pixels_visited: u32,
+    /// Pixels that passed a triangle's edge tests, so lie inside it.
+    pub pixels_covered: u32,
+    /// Pixels that passed the depth test and reached the framebuffer.
+    pub pixels_written: u32,
 }
 
 // =============================================================================

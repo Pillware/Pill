@@ -1,12 +1,13 @@
-//! The ESP-IDF binary: the entry point, the worker pool, the frame pacing and
-//! the heap probe.
+//! The ESP-IDF binary: the entry point, the worker pool, the frame pacing, the
+//! heap probe and the float-arithmetic measurement.
 //!
 //! # Responsibilities
 //!
 //! - Own the process: `esp-idf-sys` binds this binary's `main` to the C
 //!   `app_main` the ESP-IDF runtime calls.
-//! - Supply the four pieces ESP-IDF needs: the entry point, the one-worker
-//!   Rayon pool, the frame budget and the free-heap query.
+//! - Supply the five pieces ESP-IDF needs: the entry point, the one-worker
+//!   Rayon pool, the frame budget, the free-heap query and the measured cost of
+//!   a float operation.
 //!
 //! # Design
 //!
@@ -35,6 +36,13 @@ const FRAME_MICROS: u64 = 16_667;
 
 /// The Rayon worker stack in bytes: what fits the module's internal DRAM.
 const WORKER_STACK_BYTES: usize = 64 * 1024;
+
+/// The multiply-adds the start-up float measurement runs.
+///
+/// Enough that the microsecond timer's resolution does not matter - 20,000 of
+/// them is a couple of milliseconds on a core without an FPU - and few enough
+/// that the measurement costs nothing a person would notice.
+const FLOAT_MEASUREMENT_MULTIPLY_ADDS: u32 = 20_000;
 
 // =============================================================================
 // The SDK
@@ -66,6 +74,25 @@ impl Sdk for EspIdf {
         // owns.
         let free_bytes = unsafe { esp_idf_sys::esp_get_minimum_free_heap_size() };
         Some(free_bytes as usize)
+    }
+
+    fn float_multiply_add_nanos() -> Option<u64> {
+        use std::hint::black_box;
+
+        // A chain of `value = value * factor + offset` cannot be folded away or
+        // widened: each step needs the one before it, so the loop measures one
+        // multiply and one add per iteration and nothing else.
+        let mut value = black_box(1.0f32);
+        let started = pill_core::platform::Instant::now();
+        for _ in 0..FLOAT_MEASUREMENT_MULTIPLY_ADDS {
+            value = value * 1.000_001 + 0.5;
+        }
+        let elapsed = started.elapsed();
+        black_box(value);
+
+        let operations = u64::from(FLOAT_MEASUREMENT_MULTIPLY_ADDS);
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX) / operations;
+        (nanos > 0).then_some(nanos)
     }
 }
 

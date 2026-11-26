@@ -75,6 +75,22 @@ const PANEL_WIDTH_VARIABLE: &str = "PILL_PANEL_WIDTH";
 /// The variable that sets the panel's height in pixels.
 const PANEL_HEIGHT_VARIABLE: &str = "PILL_PANEL_HEIGHT";
 
+/// The breakdown section the framebuffer clear is reported under.
+///
+/// The four section names this renderer reports sit inside the section the
+/// frontend reports the whole draw under, so a reader sees the draw's total and
+/// what it was spent on.
+const CLEAR_SECTION: &str = "panel clear";
+
+/// The breakdown section the scene's meshes are reported under.
+const SCENE_SECTION: &str = "panel scene";
+
+/// The breakdown section the frame's UI draw lists are reported under.
+const UI_SECTION: &str = "panel ui";
+
+/// The breakdown section the debug lines and labels are reported under.
+const DEBUG_SECTION: &str = "panel debug";
+
 // =============================================================================
 // PanelSize
 // =============================================================================
@@ -280,8 +296,12 @@ impl PillRenderer for EmbeddedRenderer {
         );
         let viewport = self.drawing_viewport();
 
-        // Step 3: Clear and draw the scene.
+        // Step 3: Clear and draw the scene. Each part is timed on its own, so
+        // the frame breakdown can say which one the draw's time went into.
+        let clear_started = Instant::now();
         self.clear();
+        let clear_micros = clear_started.elapsed().as_micros() as u64;
+        let scene_started = Instant::now();
         let mut drew = self.rasterizer.render(
             &mut self.framebuffer,
             &mut self.textures,
@@ -293,11 +313,13 @@ impl PillRenderer for EmbeddedRenderer {
                 assets,
             },
         );
+        let scene_micros = scene_started.elapsed().as_micros() as u64;
 
         // Step 4: Draw the UI the frame carries for this surface, then the
         // debug lines and labels over it. The UI textures are applied even
         // when no list draws this frame, so the next frame that draws one has
         // them.
+        let ui_started = Instant::now();
         self.ui.apply_textures(&frame.ui.textures);
         let mut drew_ui = false;
         for draw in &frame.ui.draws {
@@ -308,6 +330,8 @@ impl PillRenderer for EmbeddedRenderer {
                 .ui
                 .render(&mut self.framebuffer, draw, viewport, self.window_size);
         }
+        let ui_micros = ui_started.elapsed().as_micros() as u64;
+        let debug_started = Instant::now();
         let drew_debug = debug_draw::render(
             &mut self.framebuffer,
             &frame.debug,
@@ -315,11 +339,15 @@ impl PillRenderer for EmbeddedRenderer {
             viewport,
             self.rasterizer.depth(),
         );
+        let debug_micros = debug_started.elapsed().as_micros() as u64;
         drew |= drew_ui || drew_debug;
         let prepare_micros = prepare_started.elapsed().as_micros() as u64;
 
-        // Step 4: Record what the frame did, so the host can log it the way it
-        // logs the GPU backend's stats.
+        // Step 5: Record what the frame did, so the host can log it the way it
+        // logs the GPU backend's stats. The four section times add up to
+        // `prepare_micros`, and the pixel counts say how much of the loop's
+        // work reached the screen.
+        let stats = self.rasterizer.stats();
         self.metrics = RenderMetrics {
             prepare_micros,
             submit_micros: 0,
@@ -328,6 +356,18 @@ impl PillRenderer for EmbeddedRenderer {
             instance_bytes: (frame.instances.len()
                 * std::mem::size_of::<pill_renderer_api::RenderInstance>())
                 as u64,
+            sections: [
+                Some((CLEAR_SECTION, clear_micros)),
+                Some((SCENE_SECTION, scene_micros)),
+                Some((UI_SECTION, ui_micros)),
+                Some((DEBUG_SECTION, debug_micros)),
+                None,
+                None,
+            ],
+            triangles: stats.triangles,
+            pixels_visited: stats.pixels_visited,
+            pixels_covered: stats.pixels_covered,
+            pixels_written: stats.pixels_written,
         };
         Ok(FrameOutcome::Presented)
     }
@@ -563,6 +603,51 @@ mod tests {
 
         let outcome = renderer.render(&frame, &assets).expect("a skipped frame");
         assert_eq!(outcome, FrameOutcome::Skipped);
+    }
+
+    /// The metrics carry the parts of the draw the renderer timed, in the order
+    /// it drew them, and the pixels the pixel loop wrote.
+    #[test]
+    fn the_metrics_report_the_parts_of_the_draw_and_its_pixels() {
+        let mut assets = AssetManager::new();
+        let mesh = assets
+            .add_named("triangle", screen_triangle())
+            .expect("a free name");
+        let material = assets
+            .add_named("white", painted("white", [1.0; 3]))
+            .expect("a free name");
+        let mut renderer = EmbeddedRenderer::default();
+
+        renderer
+            .render(
+                &frame_with(vec![instance(
+                    mesh,
+                    material,
+                    [0.0; 3],
+                    [0.0, 0.0, 0.0, 1.0],
+                )]),
+                &assets,
+            )
+            .expect("a frame from a camera");
+
+        let metrics = renderer.metrics();
+        let sections: Vec<&str> = metrics
+            .sections
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            sections,
+            [CLEAR_SECTION, SCENE_SECTION, UI_SECTION, DEBUG_SECTION]
+        );
+        assert_eq!(metrics.triangles, 1);
+        assert!(
+            metrics.pixels_written > 0,
+            "the triangle should have written pixels"
+        );
+        assert!(metrics.pixels_written <= metrics.pixels_covered);
+        assert!(metrics.pixels_covered <= metrics.pixels_visited);
     }
 
     #[test]

@@ -128,10 +128,12 @@ fn a_section_recorded_twice_under_one_name_becomes_one_row() {
             FrameSectionTiming {
                 name: "panel draw".to_string(),
                 total_nanos: 3_000_000,
+                parent: None,
             },
             FrameSectionTiming {
                 name: "panel hand-over".to_string(),
                 total_nanos: 500_000,
+                parent: None,
             },
         ]
     );
@@ -248,6 +250,60 @@ fn the_block_says_when_the_named_work_cannot_fit_the_frame() {
     assert_eq!(
         last_line,
         "   the named work adds up to 140.0 ms per frame, more than the frame's 100.0 ms"
+    );
+}
+
+#[test]
+fn a_section_split_into_parts_prints_them_under_it_and_counts_them_once() {
+    let mut state = FrameBreakdownState::new();
+    state.set_enabled(true);
+    state.record_frame(20_000_000);
+    state.record_section("panel draw", 60_000_000);
+    state.record_subsection("panel draw", "panel scene", 50_000_000);
+    state.record_subsection("panel draw", "panel clear", 10_000_000);
+
+    let lines = state.take().lines(100_000_000);
+    let parent = lines
+        .iter()
+        .position(|line| line.contains("panel draw"))
+        .expect("the section the parts belong to is a row of its own");
+    assert!(
+        lines[parent + 1].starts_with("│  ├─ panel scene"),
+        "the parts follow their section, slowest first: {}",
+        lines[parent + 1]
+    );
+    assert!(
+        lines[parent + 2].starts_with("│  └─ panel clear"),
+        "the last part closes the branch: {}",
+        lines[parent + 2]
+    );
+    // A part is inside its parent already, so the frame is not oversubscribed
+    // and what nothing named is the frame's own 20 ms.
+    assert!(
+        !lines.iter().any(|line| line.contains("adds up to")),
+        "a part must not be counted a second time"
+    );
+    let other = lines
+        .iter()
+        .find(|line| line.contains("other"))
+        .expect("the block names what nothing else covers");
+    assert!(
+        other.trim_end().ends_with("20.0 ms  20.0%"),
+        "the remainder is the frame minus the split section: {other}"
+    );
+}
+
+#[test]
+fn a_part_whose_section_was_never_recorded_is_a_row_of_its_own() {
+    let mut state = FrameBreakdownState::new();
+    state.set_enabled(true);
+    state.record_frame(20_000_000);
+    state.record_subsection("panel draw", "panel scene", 5_000_000);
+
+    let lines = state.take().lines(100_000_000);
+    assert!(
+        lines.iter().any(|line| line.starts_with("├─ panel scene")),
+        "a part with no parent row is shown, not hidden: {lines:?}"
     );
 }
 

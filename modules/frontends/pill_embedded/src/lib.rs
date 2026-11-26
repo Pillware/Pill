@@ -65,6 +65,18 @@ pub trait Sdk {
     /// The free heap's low-water mark in bytes, or `None` when the SDK cannot
     /// measure it.
     fn minimum_free_heap_bytes() -> Option<usize>;
+
+    /// The time one `f32` multiply-add takes on this machine, in nanoseconds,
+    /// or `None` when the SDK does not measure it.
+    ///
+    /// A core without a floating-point unit answers tens of nanoseconds, because
+    /// every float operation there is a call into the compiler's soft-float
+    /// routines; a desktop answers about one. Reporting it lets a reader turn a
+    /// frame breakdown's draw time into a count of float operations, which is
+    /// how a pixel loop's cost is judged on a board.
+    fn float_multiply_add_nanos() -> Option<u64> {
+        None
+    }
 }
 
 // =============================================================================
@@ -95,16 +107,26 @@ pub fn run<S: Sdk>() -> miette::Result<()> {
     }
     // Step 3: the SDK's worker pool, before anything can touch Rayon.
     S::prepare_runtime();
-    // Step 4: refuse an image that registered nothing. `inventory`'s
+    // Step 4: report what floating-point arithmetic costs on this machine, so a
+    // draw's time can be read as a number of float operations. Best effort: an
+    // SDK that does not measure it reports nothing.
+    if let Some(nanos_per_multiply_add) = S::float_multiply_add_nanos() {
+        pill_core::info!(
+            target: telemetry_target::SYSTEM,
+            nanos_per_multiply_add,
+            "[embedded] float arithmetic"
+        );
+    }
+    // Step 5: refuse an image that registered nothing. `inventory`'s
     // constructors run before `main`, so a shipped image carries them here; an
     // image with none never ran them, and its project would fail at the first
     // system spawn instead.
     pill_player::require_declarations()?;
-    // Step 5: set the project up. The bundle knows the project and its
+    // Step 6: set the project up. The bundle knows the project and its
     // extensions, so this binary names neither.
     let runtime = pill_player::setup(pill_shipping_bundle::static_project())
         .map_err(pill_player::run_failure_report)?;
-    // Step 6: with rendering built in, draw for the display the project
+    // Step 7: with rendering built in, draw for the display the project
     // registered; a project that registered none runs headless.
     #[cfg(feature = "rendering")]
     return run_on_panel::<S>(runtime);

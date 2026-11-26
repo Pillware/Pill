@@ -145,16 +145,38 @@ pub struct ScenePass<'a> {
     pub assets: &'a AssetManager,
 }
 
+/// What a scene pass looked at and wrote, so a reader can tell work that drew
+/// from work that was thrown away.
+///
+/// The counters are the reason the pixel loop can be judged without a
+/// profiler: a pass that visits four times the pixels it writes is spending
+/// its time on bounding boxes, back faces and depth-rejected overdraw rather
+/// than on the picture.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RasterStats {
+    /// Triangles the pixel loop took.
+    pub triangles: u32,
+    /// Pixels the loop looked at: the triangles' bounding boxes, clipped to the
+    /// viewport.
+    pub pixels_visited: u32,
+    /// Pixels that passed the three edge tests, so lie inside a triangle.
+    pub pixels_covered: u32,
+    /// Pixels that passed the depth test and reached the framebuffer.
+    pub pixels_written: u32,
+}
+
 /// Draws a frame's mesh instances into a [`Framebuffer`] on the CPU.
 ///
 /// The framebuffer belongs to the caller, so one rasterizer can draw into
 /// several of them. Its state is the depth buffer, which is sized to the
-/// framebuffer it last drew into.
+/// framebuffer it last drew into, and the counters of the last pass.
 #[derive(Default)]
 pub struct SceneRasterizer {
     /// Depth of the nearest pixel written so far, one entry per framebuffer
     /// pixel. A larger value is further away.
     depth: Vec<u16>,
+    /// What the last [`Self::render`] pass looked at and wrote.
+    stats: RasterStats,
 }
 
 impl SceneRasterizer {
@@ -198,6 +220,7 @@ impl SceneRasterizer {
         }
         self.ensure_depth(framebuffer);
         self.depth.fill(DEPTH_AT_FAR_PLANE);
+        self.stats = RasterStats::default();
 
         let mut drew = false;
         for instance in instances {
@@ -263,6 +286,14 @@ impl SceneRasterizer {
     /// The debug pass reads it to hide a line the scene covers.
     pub fn depth(&self) -> &[u16] {
         &self.depth
+    }
+
+    /// What the frame last drawn looked at and wrote.
+    ///
+    /// A renderer that has drawn nothing, or a pass skipped for a minimized
+    /// surface, reports zeros.
+    pub fn stats(&self) -> RasterStats {
+        self.stats
     }
 
     /// Sizes the depth buffer to a framebuffer, reallocating only when the
@@ -340,8 +371,25 @@ impl SceneRasterizer {
 
         let mut drew = false;
         let first_x = minimum_x as u32;
+        let last_x = maximum_x as u32;
+        let first_y = minimum_y as u32;
+        let last_y = maximum_y as u32;
+        // A box that holds no pixel is one the loop would not walk, so the
+        // triangle never reaches it.
+        if first_x >= last_x || first_y >= last_y {
+            return false;
+        }
         let first_pixel_x = first_x as f32 + 0.5;
-        for y in minimum_y as u32..maximum_y as u32 {
+        // Counted in locals and added to the stats once per triangle: a field
+        // store per pixel would cost more than the counters are worth.
+        let mut covered_pixels: u32 = 0;
+        let mut written_pixels: u32 = 0;
+        self.stats.triangles = self.stats.triangles.saturating_add(1);
+        self.stats.pixels_visited = self
+            .stats
+            .pixels_visited
+            .saturating_add((last_x - first_x) * (last_y - first_y));
+        for y in first_y..last_y {
             let pixel_y = y as f32 + 0.5;
             // Step 3: The three edge functions are the corner weights once
             // divided by the triangle's area: the weight of a corner is the
@@ -350,7 +398,7 @@ impl SceneRasterizer {
             let mut first_edge = edge_function_of(second, third, first_pixel_x, pixel_y);
             let mut second_edge = edge_function_of(third, first, first_pixel_x, pixel_y);
             let mut third_edge = edge_function_of(first, second, first_pixel_x, pixel_y);
-            for x in first_x..maximum_x as u32 {
+            for x in first_x..last_x {
                 let inside = first_edge >= 0.0 && second_edge >= 0.0 && third_edge >= 0.0;
                 let (weight_first, weight_second, weight_third) = (
                     first_edge * inverse_area,
@@ -363,6 +411,7 @@ impl SceneRasterizer {
                 if !inside {
                     continue;
                 }
+                covered_pixels = covered_pixels.saturating_add(1);
 
                 // Step 4: Keep the nearest pixel drawn so far.
                 let depth = interpolate(
@@ -379,6 +428,7 @@ impl SceneRasterizer {
                     continue;
                 }
                 self.depth[index] = depth;
+                written_pixels = written_pixels.saturating_add(1);
                 drew = true;
 
                 // Step 5: An untextured triangle has one colour.
@@ -433,6 +483,8 @@ impl SceneRasterizer {
                 );
             }
         }
+        self.stats.pixels_covered = self.stats.pixels_covered.saturating_add(covered_pixels);
+        self.stats.pixels_written = self.stats.pixels_written.saturating_add(written_pixels);
         drew
     }
 }
@@ -624,6 +676,57 @@ mod tests {
         // Outside: beside it, and above it.
         assert_eq!(framebuffer.pixel(0, 0), Some(0x0000));
         assert_eq!(framebuffer.pixel(7, 7), Some(0x0000));
+    }
+
+    /// The counters say what the loop looked at and what it wrote, so the
+    /// renderer can report how much of the pixel loop's work reached the panel.
+    #[test]
+    fn the_stats_count_the_pixels_the_loop_visited_covered_and_wrote() {
+        let mut rasterizer = SceneRasterizer::new();
+        let mut framebuffer = Framebuffer::new(8, 8);
+
+        rasterizer.rasterize(
+            &mut framebuffer,
+            RenderViewport::full(8, 8),
+            facing_the_camera(),
+            [1.0; 3],
+            [1.0; 3],
+            None,
+        );
+
+        let stats = rasterizer.stats();
+        assert_eq!(stats.triangles, 1);
+        // The triangle spans x 1..5 and y 1..5, so its bounding box holds 16
+        // pixels and the triangle fills only some of them.
+        assert_eq!(stats.pixels_visited, 16);
+        assert!(stats.pixels_covered < stats.pixels_visited);
+        // Nothing overlaps it, so every pixel inside the triangle was written,
+        // and no pixel outside it was.
+        assert_eq!(stats.pixels_written, stats.pixels_covered);
+        let drawn = framebuffer
+            .pixels()
+            .iter()
+            .filter(|pixel| **pixel == 0xFFFF)
+            .count() as u32;
+        assert_eq!(stats.pixels_written, drawn);
+    }
+
+    /// A pass that draws nothing counts nothing, whatever it was handed.
+    #[test]
+    fn the_stats_are_empty_for_a_pass_that_draws_nothing() {
+        let mut rasterizer = SceneRasterizer::new();
+        let mut framebuffer = Framebuffer::new(8, 8);
+
+        rasterizer.rasterize(
+            &mut framebuffer,
+            RenderViewport::new(20, 20, 8, 8),
+            facing_the_camera(),
+            [1.0; 3],
+            [1.0; 3],
+            None,
+        );
+
+        assert_eq!(rasterizer.stats(), RasterStats::default());
     }
 
     /// A triangle that is not in the viewport draws nothing, whatever its
