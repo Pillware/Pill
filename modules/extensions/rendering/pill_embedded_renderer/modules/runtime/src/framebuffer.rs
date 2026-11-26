@@ -354,7 +354,7 @@ mod tests {
     /// around it, which is what `align_to_mut`'s leading halfword is for.
     #[test]
     fn a_word_fill_leaves_the_halfwords_outside_the_slice_alone() {
-        let mut pixels = vec![0x1111u16; 7];
+        let mut pixels = [0x1111u16; 7];
         fill_halfwords(&mut pixels[1..6], 0x2222);
 
         assert_eq!(

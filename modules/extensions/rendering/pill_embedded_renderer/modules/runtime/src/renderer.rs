@@ -502,7 +502,9 @@ mod tests {
                 vertex([VIEW_HALF_HEIGHT, -VIEW_HALF_HEIGHT, 0.0], [1.0, 1.0]),
                 vertex([-VIEW_HALF_HEIGHT, -VIEW_HALF_HEIGHT, 0.0], [0.0, 1.0]),
             ],
-            vec![0, 1, 2, 0, 2, 3],
+            // Counter-clockwise seen from the camera, so the quad faces it and
+            // the renderer's default culling keeps it.
+            vec![0, 2, 1, 0, 3, 2],
         )
     }
 
@@ -582,6 +584,49 @@ mod tests {
         assert_eq!(renderer.framebuffer().pixel(10, 10), Some(background()));
         assert_eq!(renderer.framebuffer().pixel(230, 220), Some(background()));
         assert_eq!(renderer.metrics().passes_with_draws, 1);
+    }
+
+    /// A mesh whose faces point into itself draws nothing under the default
+    /// culling, and comes back when its material asks for both sides.
+    #[test]
+    fn a_material_can_ask_for_the_faces_the_camera_cannot_see() {
+        let mut assets = AssetManager::new();
+        let mut mesh = screen_triangle();
+        mesh.indices.swap(0, 1);
+        let mesh = assets.add_named("inside-out", mesh).expect("a free name");
+        let closed = assets
+            .add_named("closed", painted("closed", [1.0; 3]))
+            .expect("a free name");
+        let open = assets
+            .add_named(
+                "open",
+                Material::builder("open")
+                    .color_parameter(materials::BASE_COLOUR_SLOT, [1.0; 3])
+                    .bool_parameter(materials::DOUBLE_SIDED_SLOT, true)
+                    .build(),
+            )
+            .expect("a free name");
+        let mut renderer = EmbeddedRenderer::default();
+
+        renderer
+            .render(
+                &frame_with(vec![instance(mesh, closed, [0.0; 3], [0.0, 0.0, 0.0, 1.0])]),
+                &assets,
+            )
+            .expect("a frame from a camera");
+        assert_eq!(renderer.framebuffer().pixel(120, 130), Some(background()));
+
+        renderer
+            .render(
+                &frame_with(vec![instance(mesh, open, [0.0; 3], [0.0, 0.0, 0.0, 1.0])]),
+                &assets,
+            )
+            .expect("a frame from a camera");
+        let (red, green, _) = channels(&renderer, 120, 130);
+        assert!(
+            red > 0.5 && green > 0.5,
+            "a material that draws both sides should show the triangle"
+        );
     }
 
     #[test]

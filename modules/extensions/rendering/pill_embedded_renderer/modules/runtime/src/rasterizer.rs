@@ -229,6 +229,9 @@ impl SceneRasterizer {
             };
             let material = assets.get(handle_from_key::<Material>(instance.material));
             let base_colour = material.map(materials::base_colour).unwrap_or([1.0; 3]);
+            // A material that does not ask for both sides is drawn closed, so a
+            // face turned away costs nothing.
+            let cull_back_faces = material.map(materials::double_sided) != Some(true);
             let texture_index = material
                 .and_then(materials::base_colour_texture)
                 .and_then(|handle| textures.ensure(assets, handle));
@@ -272,8 +275,15 @@ impl SceneRasterizer {
                 for corner in 1..count.saturating_sub(1) {
                     let screen = [clipped[0], clipped[corner], clipped[corner + 1]]
                         .map(|vertex| ScreenVertex::from_clip(vertex.clip, vertex.uv, viewport));
-                    drew |=
-                        self.rasterize(framebuffer, viewport, screen, shade, base_colour, texture);
+                    drew |= self.rasterize(
+                        framebuffer,
+                        viewport,
+                        screen,
+                        shade,
+                        base_colour,
+                        texture,
+                        cull_back_faces,
+                    );
                 }
             }
         }
@@ -310,6 +320,7 @@ impl SceneRasterizer {
     /// triangles overlap.
     ///
     /// Returns whether any pixel passed the depth test.
+    #[allow(clippy::too_many_arguments)]
     fn rasterize(
         &mut self,
         framebuffer: &mut Framebuffer,
@@ -318,9 +329,17 @@ impl SceneRasterizer {
         shade: [f32; 3],
         base_colour: [f32; 3],
         texture: Option<&CachedTexture>,
+        cull_back_faces: bool,
     ) -> bool {
         // Step 1: Give the triangle one winding, so its three edge tests share
         // one sign. A triangle with no area covers no pixel.
+        //
+        // The projection puts the face a camera sees on the negative side: a
+        // mesh wound counter-clockwise seen from outside, drawn with `y` growing
+        // down the panel, comes out that way. So a positive area is a face
+        // turned away, and a material that does not draw both sides skips it
+        // entirely instead of walking its pixels only for the depth test to
+        // throw them away.
         self.ensure_depth(framebuffer);
         let mut area = edge_function(triangle[0], triangle[1], triangle[2]);
         if !area.is_finite() || area == 0.0 {
@@ -329,6 +348,8 @@ impl SceneRasterizer {
         if area < 0.0 {
             triangle.swap(1, 2);
             area = -area;
+        } else if cull_back_faces {
+            return false;
         }
         let [first, second, third] = triangle;
 
@@ -698,17 +719,29 @@ fn handle_from_key<T: Asset>(key: AssetKey) -> Handle<T> {
 mod tests {
     use super::*;
 
-    /// A triangle whose winding makes it face `+Z`.
+    /// A triangle whose winding makes it face the camera: the negative side,
+    /// which is what the renderer's projection gives a face wound
+    /// counter-clockwise seen from outside.
     fn facing_the_camera() -> [ScreenVertex; 3] {
-        let corner = |x: f32, y: f32| ScreenVertex {
+        corner_triangle([(1.0, 1.0), (3.0, 5.0), (5.0, 1.0)])
+    }
+
+    /// The same triangle wound the other way: a face turned away from the
+    /// camera.
+    fn facing_away() -> [ScreenVertex; 3] {
+        corner_triangle([(1.0, 1.0), (5.0, 1.0), (3.0, 5.0)])
+    }
+
+    /// Three screen corners, in the order they are given.
+    fn corner_triangle(corners: [(f32, f32); 3]) -> [ScreenVertex; 3] {
+        corners.map(|(x, y)| ScreenVertex {
             x,
             y,
             depth: 0.5,
             inv_w: 1.0,
             u_over_w: 0.0,
             v_over_w: 0.0,
-        };
-        [corner(1.0, 1.0), corner(5.0, 1.0), corner(3.0, 5.0)]
+        })
     }
 
     /// A triangle blocks the pixels inside it and leaves the others alone.
@@ -725,6 +758,7 @@ mod tests {
             [1.0; 3],
             [1.0; 3],
             None,
+            true,
         );
 
         assert!(drew);
@@ -733,6 +767,46 @@ mod tests {
         // Outside: beside it, and above it.
         assert_eq!(framebuffer.pixel(0, 0), Some(0x0000));
         assert_eq!(framebuffer.pixel(7, 7), Some(0x0000));
+    }
+
+    /// A face turned away is skipped before the pixel loop, unless its material
+    /// draws both sides - in which case the loop gives it the other winding and
+    /// draws it.
+    #[test]
+    fn a_triangle_turned_away_is_culled_unless_the_material_draws_both_sides() {
+        let mut culled = SceneRasterizer::new();
+        let mut framebuffer = Framebuffer::new(8, 8);
+        let drew = culled.rasterize(
+            &mut framebuffer,
+            RenderViewport::full(8, 8),
+            facing_away(),
+            [1.0; 3],
+            [1.0; 3],
+            None,
+            true,
+        );
+
+        assert!(!drew, "a face turned away draws nothing");
+        assert_eq!(framebuffer.pixel(3, 2), Some(0x0000));
+        assert_eq!(
+            culled.stats(),
+            RasterStats::default(),
+            "a culled triangle never reaches the pixel loop, so it costs no counters"
+        );
+
+        let mut double_sided = SceneRasterizer::new();
+        let drew = double_sided.rasterize(
+            &mut framebuffer,
+            RenderViewport::full(8, 8),
+            facing_away(),
+            [1.0; 3],
+            [1.0; 3],
+            None,
+            false,
+        );
+
+        assert!(drew, "a material that draws both sides keeps the triangle");
+        assert_eq!(framebuffer.pixel(3, 2), Some(0xFFFF));
     }
 
     /// The counters say what the loop looked at and what it wrote, so the
@@ -749,6 +823,7 @@ mod tests {
             [1.0; 3],
             [1.0; 3],
             None,
+            true,
         );
 
         let stats = rasterizer.stats();
@@ -782,6 +857,7 @@ mod tests {
             [1.0; 3],
             [1.0; 3],
             None,
+            true,
         );
 
         assert_eq!(rasterizer.stats(), RasterStats::default());
@@ -801,6 +877,7 @@ mod tests {
             [1.0; 3],
             [1.0; 3],
             None,
+            true,
         );
 
         assert!(!drew);
@@ -822,7 +899,9 @@ mod tests {
             u_over_w: 0.0,
             v_over_w: 0.0,
         };
-        let triangle = [corner(1.0, 1.0), corner(31.0, 1.0), corner(31.0, 31.0)];
+        // The corners go round so the face turns towards the camera; the
+        // counters below would be zero for a face culled before the loop.
+        let triangle = [corner(1.0, 1.0), corner(31.0, 31.0), corner(31.0, 1.0)];
         let mut rasterizer = SceneRasterizer::new();
         let mut framebuffer = Framebuffer::new(32, 32);
 
@@ -833,6 +912,7 @@ mod tests {
             [1.0; 3],
             [1.0; 3],
             None,
+            true,
         );
 
         let stats = rasterizer.stats();
@@ -881,6 +961,7 @@ mod tests {
                     [brightness; 3],
                     [1.0; 3],
                     None,
+                    true,
                 );
             }
 

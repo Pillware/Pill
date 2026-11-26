@@ -38,6 +38,14 @@ pub const BASE_COLOUR_TEXTURE_SLOT: &str = "base_color";
 /// The slot the lit shaders read the roughness factor from.
 pub const ROUGHNESS_SLOT: &str = "pbr_roughness";
 
+/// The slot a material sets to have both of its sides drawn.
+///
+/// A renderer culls a triangle seen from behind unless the material says
+/// otherwise: the closed-mesh posture. A mesh wound inward - which the
+/// rasterizer's light turning the normal toward the camera otherwise hides -
+/// sets this slot to `true`.
+pub const DOUBLE_SIDED_SLOT: &str = "double_sided";
+
 /// The colour a material draws with when it sets no base colour: white, which
 /// leaves a bound map unchanged.
 const NEUTRAL_COLOUR: [f32; 3] = [1.0, 1.0, 1.0];
@@ -81,6 +89,19 @@ pub fn roughness(material: &Material) -> f32 {
         Some(MaterialParameter::Scalar(roughness)) => *roughness,
         _ => NEUTRAL_ROUGHNESS,
     }
+}
+
+/// Whether the material asks for both of its sides to be drawn.
+///
+/// `false` unless the material sets [`DOUBLE_SIDED_SLOT`] to `true`, which is
+/// the neutral value a material without the slot reads as: a renderer culls
+/// back faces by default, so only a mesh that needs its inward-wound faces
+/// visible sets the slot.
+pub fn double_sided(material: &Material) -> bool {
+    matches!(
+        material.parameters.get(DOUBLE_SIDED_SLOT),
+        Some(MaterialParameter::Bool(true))
+    )
 }
 
 // =============================================================================
@@ -134,6 +155,29 @@ mod tests {
         assert_eq!(roughness(&material), NEUTRAL_ROUGHNESS);
         assert_eq!(parameter(&material, BASE_COLOUR_SLOT), None);
         assert_eq!(texture(&material, BASE_COLOUR_TEXTURE_SLOT), None);
+    }
+
+    /// A material draws both sides only when it asks to; an unset slot, a slot
+    /// of another type and `false` all mean the closed-mesh default.
+    #[test]
+    fn a_material_draws_both_sides_only_when_its_slot_says_so() {
+        let default = material("closed").build();
+        assert!(!double_sided(&default));
+        assert!(!double_sided(
+            &material("off")
+                .bool_parameter(DOUBLE_SIDED_SLOT, false)
+                .build()
+        ));
+        assert!(!double_sided(
+            &material("miswired")
+                .scalar_parameter(DOUBLE_SIDED_SLOT, 1.0)
+                .build()
+        ));
+        assert!(double_sided(
+            &material("open")
+                .bool_parameter(DOUBLE_SIDED_SLOT, true)
+                .build()
+        ));
     }
 
     /// A slot set with another type reads as unset rather than as a value of
