@@ -219,7 +219,7 @@ impl SceneRasterizer {
             return false;
         }
         self.ensure_depth(framebuffer);
-        self.depth.fill(DEPTH_AT_FAR_PLANE);
+        crate::framebuffer::fill_halfwords(&mut self.depth, DEPTH_AT_FAR_PLANE);
         self.stats = RasterStats::default();
 
         let mut drew = false;
