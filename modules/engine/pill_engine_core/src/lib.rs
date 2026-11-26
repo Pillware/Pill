@@ -99,6 +99,10 @@ pub mod engine;
 /// Typed error system for the ECS engine.
 pub mod error;
 
+/// The console frame breakdown: one report window's frame time, its steps and
+/// every system's share of it, formatted as one block.
+pub mod frame_breakdown;
+
 /// The hot-reload group: the dispatch slots a patch redirects, and the
 /// component persistence that keeps data readable across a swap. Its modules
 /// keep their old crate-root paths through the re-exports below.
@@ -197,6 +201,10 @@ pub use ecs::resource::{
 pub use ecs::{archetype, commands, common_components, component, entity, query, resource, world};
 pub use engine::{Engine, PlayRefusal, RunMode, SystemOptions, SystemOwner, SystemSnapshot};
 pub use error::{EngineError, SystemError, SystemFailure};
+pub use frame_breakdown::{
+    FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep, FrameStepTiming,
+    SystemTiming,
+};
 pub use hot_reload::hot_patch::{HotPatchError, HotPatchRegistry, HotSlot, PlainSlot};
 pub use hot_reload::persistence::{PersistResourceManifestEntry, ResourceSnapshot};
 pub use pill_core::DynamicBuffer;

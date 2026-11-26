@@ -1,9 +1,11 @@
-//! The embedded frontend: a shipped project running headless on a bare board.
+//! The embedded frontend: a shipped project running on a bare board.
 //!
 //! # Responsibilities
 //!
-//! - Run a statically linked project headless on an embedded target: the shared
+//! - Run a statically linked project on an embedded target: the shared
 //!   start-up, the declaration check, the project setup and the frame loop.
+//! - Built with `rendering`, draw the project on the display it registered,
+//!   through `pill_player`'s windowless panel runtime; headless otherwise.
 //! - Define [`Sdk`], the pieces each SDK's binary supplies: the worker pool, the
 //!   frame pacing and the heap probe. The entry point stays in the binary,
 //!   because each SDK's runtime binds to it.
@@ -69,7 +71,8 @@ pub trait Sdk {
 // The shared run
 // =============================================================================
 
-/// Runs the linked project headless until the process ends.
+/// Runs the linked project until the process ends: headless, or, built with
+/// `rendering`, drawn on the panel output the project registered.
 ///
 /// The start-up is the one every game frontend runs, from `pill_player`; what
 /// this frontend adds is the SDK's worker pool, the declaration check that only
@@ -77,9 +80,10 @@ pub trait Sdk {
 ///
 /// # Errors
 ///
-/// Returns one report when the image registered no components or systems, or
-/// when the project cannot be set up. A headless frame cannot fail, so once the
-/// driver exists the loop runs until the process is stopped.
+/// Returns one report when the image registered no components or systems, when
+/// the project cannot be set up, or when its renderer cannot attach to the
+/// panel it registered. Once the driver exists the loop runs until the process
+/// is stopped: a frame that fails is logged, not returned.
 pub fn run<S: Sdk>() -> miette::Result<()> {
     // Step 1: install the report handler before anything can fail.
     pill_player::install_report_handler();
@@ -98,17 +102,66 @@ pub fn run<S: Sdk>() -> miette::Result<()> {
     pill_player::require_declarations()?;
     // Step 5: set the project up. The bundle knows the project and its
     // extensions, so this binary names neither.
-    let mut driver = pill_player::setup(pill_shipping_bundle::static_project())
+    let runtime = pill_player::setup(pill_shipping_bundle::static_project())
         .map_err(pill_player::run_failure_report)?;
-    // Step 6: run a frame at a time. Only setup can fail, so the loop never
-    // ends on its own.
+    // Step 6: with rendering built in, draw for the display the project
+    // registered; a project that registered none runs headless.
+    #[cfg(feature = "rendering")]
+    return run_on_panel::<S>(runtime);
+    #[cfg(not(feature = "rendering"))]
+    run_frames::<S, _>(runtime)
+}
+
+/// Attaches the linked renderer to the panel output the project registered and
+/// runs the frames through it, or runs headless when there is no output.
+///
+/// # Errors
+///
+/// Returns one report when the project registered an output but the renderer
+/// cannot be attached to it.
+#[cfg(feature = "rendering")]
+fn run_on_panel<S: Sdk>(runtime: pill_player::Runtime) -> miette::Result<()> {
+    let attachment = pill_player::attach_panel_renderer(runtime).map_err(|error| {
+        miette::miette!("the renderer could not attach to the project's panel: {error}")
+    })?;
+    match attachment {
+        pill_player::PanelAttachment::Attached(driver) => run_frames::<S, _>(driver),
+        pill_player::PanelAttachment::NoOutput(runtime) => {
+            pill_core::info!(
+                target: telemetry_target::SYSTEM,
+                "[embedded] the project registered no panel output; running headless"
+            );
+            run_frames::<S, _>(runtime)
+        }
+    }
+}
+
+/// Runs `driver` a frame at a time until the process ends, pacing each frame and
+/// reporting the free heap's low-water mark every few seconds.
+///
+/// A frame that fails is logged and the loop goes on: a board has no one to
+/// return the error to, and the next frame may well succeed. The pacing sleep
+/// is the board's own share of the frame period, so it is added to the frame
+/// breakdown when one is recording.
+fn run_frames<S: Sdk, D: FrameDriver>(mut driver: D) -> ! {
     let mut frames_since_heap_report: u32 = 0;
     loop {
-        match driver.run_frame() {
-            Ok(()) => {}
-            Err(never) => match never {},
+        if let Err(error) = driver.run_frame() {
+            pill_core::error!(
+                target: telemetry_target::SYSTEM,
+                "[embedded] frame failed: {error}"
+            );
         }
+        let pace_started_at = driver
+            .engine_mut()
+            .frame_breakdown_enabled()
+            .then(pill_core::platform::Instant::now);
         S::pace_frame();
+        if let Some(pace_started_at) = pace_started_at {
+            driver
+                .engine_mut()
+                .record_frame_section("pacing sleep", pace_started_at.elapsed());
+        }
         frames_since_heap_report += 1;
         if frames_since_heap_report >= HEAP_REPORT_FRAMES {
             frames_since_heap_report = 0;

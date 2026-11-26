@@ -38,6 +38,10 @@ mod error;
 /// Showing a processor renderer's pixels in the frontend's window.
 #[cfg(all(feature = "rendering", not(target_arch = "wasm32")))]
 mod panel_blit;
+/// A renderer attached with no window, and the runtime that hands its frames to
+/// the project's panel output.
+#[cfg(feature = "panel")]
+mod panel_rendering;
 /// Which owner a module, the renderer or the project registers its ECS
 /// systems under.
 pub mod registration;
@@ -105,6 +109,11 @@ pub use telemetry::{
     apply_logging_settings, init_frontend_telemetry, init_telemetry, init_telemetry_with_capture,
     install_report_handler, report_failure, run_failure_report, LoggingSettings,
 };
+
+/// Attaching a renderer with no window to the project's panel output, and the
+/// runtime that draws for it.
+#[cfg(feature = "panel")]
+pub use panel_rendering::{attach_panel_renderer, PanelAttachment, PanelRuntime};
 
 /// The windowed runtime's error.
 #[cfg(feature = "rendering")]

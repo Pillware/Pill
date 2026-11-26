@@ -201,6 +201,14 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
         ),
         SettingSpec::new(
             "",
+            "frame_breakdown",
+            SettingDefault::Bool(false),
+            "Whether every frontend logs a frame breakdown - the frame's time and each \
+             step's and system's share of it, slowest first - once every few seconds. \
+             Applies at start-up.",
+        ),
+        SettingSpec::new(
+            "",
             "startup_scene",
             SettingDefault::Text(""),
             "The `.scene` the project starts with, as a path below `res`.",
@@ -588,6 +596,15 @@ impl ProjectSettings {
         self.resolved.boolean("engine", "debug_draw", false)
     }
 
+    /// Whether the run logs a frame breakdown every few seconds.
+    ///
+    /// Read once, at start-up, like `engine.debug_draw`: the host keeps the
+    /// value in its configuration and applies it to the engine before the
+    /// first frame.
+    pub(crate) fn frame_breakdown(&self) -> bool {
+        self.resolved.boolean("engine", "frame_breakdown", false)
+    }
+
     /// The startup scene, as written.
     pub(crate) fn startup_scene(&self) -> Option<&str> {
         let scene = self.resolved.text("engine", "startup_scene", "").trim();
@@ -942,6 +959,22 @@ modules:
                 editor_theme: Some("editor/editor.theme".to_string()),
                 focus_game_on_play: false,
             }
+        );
+    }
+
+    #[test]
+    fn the_engine_entry_reads_the_frame_breakdown_switch() {
+        let directory = project_with(
+            "name: \"Probe\"\nbuild_binary_name: \"Probe\"\nengine:\n  frame_breakdown: true\n",
+        );
+        let settings = ProjectSettings::read(directory.path()).expect("the project reads");
+        assert!(settings.frame_breakdown());
+
+        let silent = project_with("name: \"Probe\"\nbuild_binary_name: \"Probe\"\n");
+        let settings = ProjectSettings::read(silent.path()).expect("the project reads");
+        assert!(
+            !settings.frame_breakdown(),
+            "a project that leaves the switch out stays quiet"
         );
     }
 

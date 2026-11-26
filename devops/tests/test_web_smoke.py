@@ -103,7 +103,8 @@ BUILD_SCRIPT = REPOSITORY_ROOT / "devops" / "tools" / "build_web.py"
 # Tokens the page's console must show.
 PACK_TOKEN = "mounted the fetched asset pack"
 FIRST_FRAME_TOKEN = "[render] First frame: Presented; camera=true"
-FRAME_TOKEN = "FPS |"
+# The engine's frame-statistics line, `Heartbeat | fps=… entity_count=…`.
+FRAME_TOKEN = "Heartbeat"
 # The pack the page fetches, and the window of a `res` file the module must not
 # contain: a browser build keeps its assets out of the wasm.
 ASSET_PACK_FILE_NAME = "assets.pillpack"

@@ -136,9 +136,10 @@ pub fn init(engine: &mut Engine) -> u32 {
 /// statically.
 ///
 /// A host that loads this crate as a module reaches the same renderer through
-/// the blocking `pill_renderer_attach` export instead. The window is accepted
-/// and not drawn into yet; the panel's resolution is read from the environment
-/// through [`renderer::panel_from_environment`].
+/// the blocking `pill_renderer_attach` export instead. A window is accepted and
+/// not drawn into, and the panel's resolution is read from the environment; an
+/// attach with no window ([`RawWindowData::panel`]) draws at `width` by
+/// `height` instead ([`renderer::panel_for_attach`]).
 ///
 /// # Errors
 ///
@@ -155,8 +156,7 @@ pub unsafe fn attach(
     height: u32,
 ) -> pill_renderer_api::AttachFuture {
     Box::pin(async move {
-        let _ = (window, width, height);
-        let renderer = EmbeddedRenderer::new(renderer::panel_from_environment());
+        let renderer = EmbeddedRenderer::new(renderer::panel_for_attach(window, width, height));
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
     })
 }

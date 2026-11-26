@@ -1,12 +1,19 @@
-# The cube example's ESP32-C6 build, before it draws anything.
+# The cube example's ESP32-C6 build.
 #
-# No module is listed, so no renderer is linked: the image runs the engine's
-# core and this project's one ECS system, and its only output is the log on
-# the board's serial console.
+# No module is listed. A device image links the embedded renderer for its
+# target either way; built with the project's `rendering` feature, the project
+# registers the renderer's data itself and a panel to show the frames on.
+# Without it the only output is the log on the board's serial console.
 
 name: "Cube ESP32"
 build_binary_name: "CubeEsp32Rust"
 version: "0.1.0"
-description: "The cube example for the ESP32-C6: for now it only logs hello and the current frame."
+description: "The cube example for the ESP32-C6: logs hello and every frame, and with rendering shows a rotating cube on an ST7789 panel."
+
+# Every few seconds the console gets a block with the frame's time and every
+# step's and system's share of it, which is what this example exists to show:
+# a board's frame rate, explained.
+engine:
+  frame_breakdown: true
 
 modules: {}

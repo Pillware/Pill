@@ -21,7 +21,8 @@
 //! `resize_surface` records the window's size, because a surface the frontend
 //! minimized draws nothing, but it never changes the panel. The panel comes
 //! from [`EmbeddedRenderer::new`], defaulting to the 240x240 ST7789 the first
-//! device build targets.
+//! device build targets; an attach with no window takes it from the attach's
+//! own size instead ([`panel_for_attach`]).
 //!
 //! There is no GPU state to keep in step with the assets: a mesh is read from
 //! the store each frame and a texture is converted once per content version by
@@ -36,8 +37,8 @@
 use pill_core::platform::Instant;
 use pill_engine::AssetManager;
 use pill_renderer_api::{
-    FrameOutcome, PillRenderer, RenderCapabilities, RenderFrame, RenderMetrics, RenderViewport,
-    RendererError, SurfaceId,
+    FrameOutcome, PillRenderer, RawWindowData, RawWindowKind, RenderCapabilities, RenderFrame,
+    RenderMetrics, RenderViewport, RendererError, SurfaceId,
 };
 use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_core::frame::consumed_component_names;
@@ -118,6 +119,23 @@ pub fn panel_from_environment() -> PanelSize {
     }
 }
 
+/// The panel an attach to `window` draws into.
+///
+/// Attached with no window ([`RawWindowKind::Panel`]), the frontend drives the
+/// display itself, so the `width` and `height` it passed are the panel's
+/// resolution. A window is only where a preview shows the frame scaled up, so
+/// its size says nothing about the panel, which then comes from the
+/// environment.
+///
+/// [`RawWindowKind::Panel`]: pill_renderer_api::RawWindowKind::Panel
+pub fn panel_for_attach(window: RawWindowData, width: u32, height: u32) -> PanelSize {
+    if window.kind == RawWindowKind::Panel {
+        PanelSize { width, height }
+    } else {
+        panel_from_environment()
+    }
+}
+
 // =============================================================================
 // EmbeddedRenderer
 // =============================================================================
@@ -156,12 +174,15 @@ impl EmbeddedRenderer {
             width: panel.width.max(1),
             height: panel.height.max(1),
         };
+        // The framebuffer and the depth buffer are taken one after the other,
+        // so the two largest allocations find long free blocks.
         let framebuffer = Framebuffer::new(panel.width, panel.height);
+        let rasterizer = SceneRasterizer::for_framebuffer(&framebuffer);
         let window_size = (framebuffer.width(), framebuffer.height());
         Self {
             panel,
             framebuffer,
-            rasterizer: SceneRasterizer::new(),
+            rasterizer,
             textures: TextureCache::new(),
             ui: UiRasterizer::new(),
             window_size,
@@ -336,6 +357,28 @@ mod tests {
     use pill_renderer_api::{AssetKey, CameraComponent, RenderInstance, SurfaceView};
     use pill_rendering::assets::{asset_key, Material, Mesh, MeshVertex, Texture, TextureType};
     use pill_rendering_core::materials;
+
+    /// An attach with no window draws at the size it was given, and an attach
+    /// to a window keeps the panel from the environment whatever the window's
+    /// size.
+    #[test]
+    fn a_panel_attach_takes_its_size_and_a_window_attach_does_not() {
+        assert_eq!(
+            panel_for_attach(RawWindowData::panel(), 240, 280),
+            PanelSize {
+                width: 240,
+                height: 280,
+            }
+        );
+        let window = RawWindowData {
+            kind: RawWindowKind::Win32,
+            ..RawWindowData::panel()
+        };
+        assert_eq!(
+            panel_for_attach(window, 1920, 1080),
+            panel_from_environment()
+        );
+    }
 
     /// The panel's background as one packed pixel.
     fn background() -> u16 {

@@ -61,13 +61,14 @@ def main():
     def wait_for_frame_statistic(seen: int, timeout: float) -> bool:
         """True once the frontend logs a frame-statistic line past `seen`.
 
-        `FPS |` is printed every few seconds while the loop presents, and the
-        shipping smoke test waits for it too. It is the only success-side token
-        the renderer emits, so it is what shows the resize did not kill it.
+        `Heartbeat | fps=… entity_count=…` is printed every few seconds while
+        the loop presents, and the shipping smoke test waits for it too. It is
+        the only success-side token the frontend emits, so it is what shows the
+        resize did not kill it.
         """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if log_path.read_text(encoding="utf-8", errors="replace").count(" FPS | ") > seen:
+            if log_path.read_text(encoding="utf-8", errors="replace").count("Heartbeat") > seen:
                 return True
             if process.poll() is not None:
                 return False
@@ -131,7 +132,7 @@ def main():
                 raise RuntimeError("the window is not visible after the restore")
             print("minimize/restore left the window restored; checking the frame loop", flush=True)
             if not wait_for_frame_statistic(
-                log_path.read_text(encoding="utf-8", errors="replace").count(" FPS | "), 30
+                log_path.read_text(encoding="utf-8", errors="replace").count("Heartbeat"), 30
             ):
                 raise RuntimeError(f"the frame loop stopped after the window calls; see {log_path}")
             print("still presenting; checking shutdown", flush=True)

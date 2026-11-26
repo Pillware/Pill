@@ -36,7 +36,10 @@ DESCRIPTION
         and a desktop build no display one, and `renderer: none` links neither;
       - the project's `renderer_features:` reach cargo as a named feature on
         the renderer's dependency edge, which keeps its default features off,
-        and an arm that does not declare a name is not given it.
+        and an arm that does not declare a name is not given it;
+      - the settings' `engine.frame_breakdown` switch is read from the project
+        file, refused when it is not a boolean, and baked into the generated
+        `StaticProject`.
 
 USAGE
   python devops/tests/test_shipping_bundle_roots.py
@@ -202,6 +205,50 @@ def main() -> int:
         "the bundle bakes no manager settings documents",
         "manager_settings" not in source and "SettingsAsset" not in source,
     )
+
+    # The frame breakdown switch is baked into the project, so a shipped build
+    # reports exactly when its settings asked for it.
+    reporting_source = generator.build_library_source(
+        "bundle_package",
+        "Bundle Project",
+        modules,
+        "native",
+        "../../example",
+        BUNDLE_DIRECTORY,
+        REPOSITORY_ROOT / "modules",
+        frame_breakdown=True,
+    )
+    expect(
+        "a bundle built with the frame breakdown on carries the switch",
+        "frame_breakdown: true," in reporting_source,
+    )
+    expect(
+        "a bundle built without it carries the switch off",
+        "frame_breakdown: false," in source,
+    )
+    with tempfile.TemporaryDirectory() as temporary:
+        project = Path(temporary)
+        settings = project / generator.PROJECT_SETTINGS_FILE_NAME
+        settings.write_text("engine:\n  frame_breakdown: true\n", encoding="utf-8")
+        expect(
+            "the frame breakdown switch is read from the project file",
+            generator.load_frame_breakdown(project) is True,
+        )
+        settings.write_text("name: Probe\n", encoding="utf-8")
+        expect(
+            "a project that leaves the frame breakdown out keeps it off",
+            generator.load_frame_breakdown(project) is False,
+        )
+        settings.write_text("engine:\n  frame_breakdown: 1\n", encoding="utf-8")
+        try:
+            generator.load_frame_breakdown(project)
+        except ValueError as error:
+            expect(
+                "a frame breakdown that is not a boolean is refused",
+                "engine.frame_breakdown" in str(error),
+            )
+        else:
+            expect("a frame breakdown that is not a boolean is refused", False)
 
     # A renderer that tags a target is linked for that target only: the bundle
     # names one dependency and one `StaticRenderer` arm per target, and Cargo

@@ -163,6 +163,19 @@ impl SceneRasterizer {
         Self::default()
     }
 
+    /// Creates a rasterizer whose depth buffer is already sized to
+    /// `framebuffer`.
+    ///
+    /// On a device the depth buffer is one of the two largest allocations the
+    /// process makes. Taking it right after the framebuffer, before the first
+    /// frame scatters small allocations through the heap, is what leaves a
+    /// free block long enough for it.
+    pub fn for_framebuffer(framebuffer: &Framebuffer) -> Self {
+        let mut rasterizer = Self::new();
+        rasterizer.ensure_depth(framebuffer);
+        rasterizer
+    }
+
     /// Draws `pass`'s instances into `framebuffer`.
     ///
     /// Returns whether any triangle reached the framebuffer, which is what the
@@ -307,19 +320,47 @@ impl SceneRasterizer {
             .ceil()
             .min(viewport_bottom as f32);
 
+        // Work the loop below does once per triangle rather than once per
+        // pixel. On a core without a floating-point unit every float operation
+        // is a library call, so each one taken out of the pixel loop counts:
+        // the area is inverted once, each edge function moves by a constant
+        // from one pixel to the next along a row, and an untextured triangle
+        // has one colour.
+        let inverse_area = 1.0 / area;
+        let first_edge_step = second.y - third.y;
+        let second_edge_step = third.y - first.y;
+        let third_edge_step = first.y - second.y;
+        let untextured_colour = texture.is_none().then(|| {
+            pack_rgb565(
+                base_colour[0] * shade[0],
+                base_colour[1] * shade[1],
+                base_colour[2] * shade[2],
+            )
+        });
+
         let mut drew = false;
+        let first_x = minimum_x as u32;
+        let first_pixel_x = first_x as f32 + 0.5;
         for y in minimum_y as u32..maximum_y as u32 {
             let pixel_y = y as f32 + 0.5;
-            for x in minimum_x as u32..maximum_x as u32 {
-                let pixel_x = x as f32 + 0.5;
-
-                // Step 3: The three edge functions are the corner weights once
-                // divided by the triangle's area: the weight of a corner is the
-                // area of the triangle the pixel makes with the other two.
-                let weight_first = edge_function_of(second, third, pixel_x, pixel_y) / area;
-                let weight_second = edge_function_of(third, first, pixel_x, pixel_y) / area;
-                let weight_third = edge_function_of(first, second, pixel_x, pixel_y) / area;
-                if weight_first < 0.0 || weight_second < 0.0 || weight_third < 0.0 {
+            // Step 3: The three edge functions are the corner weights once
+            // divided by the triangle's area: the weight of a corner is the
+            // area of the triangle the pixel makes with the other two. They are
+            // evaluated at the row's first pixel and stepped from there.
+            let mut first_edge = edge_function_of(second, third, first_pixel_x, pixel_y);
+            let mut second_edge = edge_function_of(third, first, first_pixel_x, pixel_y);
+            let mut third_edge = edge_function_of(first, second, first_pixel_x, pixel_y);
+            for x in first_x..maximum_x as u32 {
+                let inside = first_edge >= 0.0 && second_edge >= 0.0 && third_edge >= 0.0;
+                let (weight_first, weight_second, weight_third) = (
+                    first_edge * inverse_area,
+                    second_edge * inverse_area,
+                    third_edge * inverse_area,
+                );
+                first_edge += first_edge_step;
+                second_edge += second_edge_step;
+                third_edge += third_edge_step;
+                if !inside {
                     continue;
                 }
 
@@ -338,8 +379,15 @@ impl SceneRasterizer {
                     continue;
                 }
                 self.depth[index] = depth;
+                drew = true;
 
-                // Step 5: Blend the texture and the material's tint, then the
+                // Step 5: An untextured triangle has one colour.
+                if let Some(colour) = untextured_colour {
+                    framebuffer.write_pixel(x, y, colour);
+                    continue;
+                }
+
+                // Step 6: Blend the texture and the material's tint, then the
                 // light, into one pixel. Texture coordinates are interpolated
                 // perspective-correctly: the weights mix `u / w`, `v / w` and
                 // `1 / w`, and the division puts the perspective back.
@@ -383,7 +431,6 @@ impl SceneRasterizer {
                         texel_blue * base_colour[2] * shade[2],
                     ),
                 );
-                drew = true;
             }
         }
         drew

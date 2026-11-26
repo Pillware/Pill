@@ -403,13 +403,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
-name = "cube_esp32_rust"
-version = "0.1.0"
-dependencies = [
- "pill_engine",
-]
-
-[[package]]
 name = "cvt"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -706,6 +699,15 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash",
+]
+
+[[package]]
+name = "headless_rust"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "serde",
+ "trait_type_map",
 ]
 
 [[package]]
@@ -1216,6 +1218,13 @@ name = "pill_asset_format"
 version = "0.1.0"
 
 [[package]]
+name = "pill_assets"
+version = "0.1.0"
+dependencies = [
+ "pill_asset_format",
+]
+
+[[package]]
 name = "pill_core"
 version = "0.1.0"
 dependencies = [
@@ -1396,7 +1405,8 @@ dependencies = [
 name = "pill_shipping_bundle"
 version = "0.0.0"
 dependencies = [
- "cube_esp32_rust",
+ "headless_rust",
+ "pill_assets",
  "pill_embedded_renderer",
  "pill_player",
 ]

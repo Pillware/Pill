@@ -34,7 +34,7 @@ use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::{PillRenderer, RawWindowData};
 
 // Current crate
-use crate::renderer::{panel_from_environment, EmbeddedRenderer};
+use crate::renderer::{panel_for_attach, EmbeddedRenderer};
 
 /// Builds a renderer for the window `window` describes.
 ///
@@ -42,9 +42,10 @@ use crate::renderer::{panel_from_environment, EmbeddedRenderer};
 /// when `window` is null or when attaching panicked; every failure is logged
 /// here.
 ///
-/// The renderer draws its frames at the panel's resolution but does not show
-/// them in the window yet: the window blit is the piece this stage still owes,
-/// and it is why the pointer's size is accepted and ignored for now.
+/// The renderer draws its frames at the panel's resolution and does not show
+/// them in a window itself. A window's size is therefore ignored; only an
+/// attach with no window ([`RawWindowData::panel`]) takes `width` and `height`
+/// as the panel's resolution.
 ///
 /// # Safety
 ///
@@ -71,8 +72,7 @@ pub unsafe extern "C" fn attach_to_window(
     // handle numbers.
     let window = unsafe { *window };
     let attach_attempt = catch_unwind(AssertUnwindSafe(|| {
-        let renderer = EmbeddedRenderer::new(panel_from_environment());
-        let _ = (width, height, window);
+        let renderer = EmbeddedRenderer::new(panel_for_attach(window, width, height));
         Ok::<EmbeddedRenderer, pill_renderer_api::RendererError>(renderer)
     }));
     // Step 3: Hand the renderer back as an opaque pointer, or log and return

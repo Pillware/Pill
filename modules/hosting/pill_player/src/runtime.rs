@@ -24,7 +24,7 @@ use std::time::Duration;
 // External crates
 use pill_core::error::{ConfigError, EngineMessage, HostError};
 use pill_core::platform::Instant;
-use pill_core::telemetry::telemetry_target;
+use pill_core::telemetry::{log_block, telemetry_target};
 use pill_core::{error, info};
 use pill_engine::{Engine, InputEvent, RumbleRequest, World};
 use pill_renderer_api::{CameraBinding, SurfaceCameras, SurfaceId};
@@ -167,9 +167,9 @@ pub struct Runtime {
     /// gone. Declared after `engine`, so the engine - and every system the
     /// backend registered - drops first.
     _project_guard: Option<Box<dyn Any>>,
-    /// The renderer a windowed shipping build links, paired with the owner its
-    /// `rendering` system registers under; `None` when there is none.
-    #[cfg(feature = "rendering")]
+    /// The renderer a windowed or panel shipping build links, paired with the
+    /// owner its `rendering` system registers under; `None` when there is none.
+    #[cfg(any(feature = "rendering", feature = "panel"))]
     static_renderer: Option<(crate::StaticRenderer, pill_engine::SystemOwner)>,
     /// Collapses repeated frame errors, separately for each message.
     frame_errors: FrameErrorReporter,
@@ -200,7 +200,7 @@ impl Runtime {
         Self {
             engine: Box::new(Engine::new()),
             _project_guard: None,
-            #[cfg(feature = "rendering")]
+            #[cfg(any(feature = "rendering", feature = "panel"))]
             static_renderer: None,
             frame_errors: FrameErrorReporter::new(),
             statistics: FrameStatistics::new(),
@@ -219,9 +219,9 @@ impl Runtime {
         &mut self.engine
     }
 
-    /// The linked renderer and its owner, when a windowed shipping build has
-    /// one.
-    #[cfg(feature = "rendering")]
+    /// The linked renderer and its owner, when a windowed or panel shipping
+    /// build has one.
+    #[cfg(any(feature = "rendering", feature = "panel"))]
     pub(crate) fn static_renderer(
         &self,
     ) -> Option<(crate::StaticRenderer, pill_engine::SystemOwner)> {
@@ -236,7 +236,9 @@ impl Runtime {
     /// report it, and a caller with nothing before the frame passes
     /// `Instant::now()`. The statistics are logged here, roughly every three
     /// seconds, so every frontend reports them the same way; the line is
-    /// `N FPS | M entities`, which the devops suites wait for.
+    /// `Heartbeat | fps=… entity_count=…`, which the devops suites wait for.
+    /// When the engine records a frame breakdown, the block follows that line
+    /// and covers the same window.
     #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
     pub fn run_frame_from(&mut self, frame_start: Instant) {
         // Step 1: Execute one scheduler frame and report its failures.
@@ -260,8 +262,8 @@ impl Runtime {
         }
 
         // Step 2: Track and report the frame rate over the reporting window.
-        let fps = match self.statistics.count_frame(Instant::now()) {
-            Some(fps) => fps,
+        let window = match self.statistics.count_frame(Instant::now()) {
+            Some(window) => window,
             None => {
                 // The same numbers also go through the shared `metrics`
                 // recorder, which forwards them to Tracy when a profiler is
@@ -278,16 +280,48 @@ impl Runtime {
         let entity_count = self.engine.world().entity_count();
 
         #[cfg(feature = "metrics")]
-        self.record_frame_metrics(frame_start.elapsed().as_secs_f64() * 1000.0, fps);
+        self.record_frame_metrics(
+            frame_start.elapsed().as_secs_f64() * 1000.0,
+            window.frames_per_second,
+        );
 
         // The frame-statistics line the devops suites wait for. It is logged
         // from here so every build reports it the same way, under the target
         // and level the project's `logging:` settings control.
         info!(
             target: telemetry_target::ENGINE,
-            fps = %format_args!("{fps:.0}"),
+            fps = %format_args!("{:.0}", window.frames_per_second),
             entity_count,
             "Heartbeat",
+        );
+
+        // Step 3: Where the frame's time went, when the engine records it. It
+        // follows the heartbeat so a reader sees the rate and then the rows
+        // that explain it, for the same window.
+        self.log_frame_breakdown(window.frame_period_nanos);
+    }
+
+    /// Logs the window's frame breakdown as one block, when the engine records
+    /// one.
+    ///
+    /// The block lists the engine's steps and every system that ran, and the
+    /// sections a frontend added through `record_frame_section`; its `other`
+    /// row is what the window's frame period leaves after them. Nothing is
+    /// logged, and no clock is read, while the breakdown is off.
+    fn log_frame_breakdown(&mut self, frame_period_nanos: u64) {
+        if !self.engine.frame_breakdown_enabled() {
+            return;
+        }
+        let breakdown = self.engine.take_frame_breakdown();
+        if breakdown.is_empty() {
+            return;
+        }
+        info!(
+            target: telemetry_target::ENGINE,
+            frames = breakdown.frame_count(),
+            frame_ms = %format_args!("{:.3}", frame_period_nanos as f64 / 1_000_000.0),
+            "{}",
+            log_block("Frame breakdown", breakdown.lines(frame_period_nanos)),
         );
     }
 
@@ -514,6 +548,20 @@ struct FrameStatistics {
     last_fps: f64,
 }
 
+/// The reporting window that just closed.
+///
+/// The rate and the frame period come from the same counters, so the console
+/// line and the frame breakdown describe one window.
+struct FinishedWindow {
+    /// The rate the window measured.
+    frames_per_second: f64,
+    /// How long one frame took on average over the window, in nanoseconds.
+    ///
+    /// The window's elapsed time over its frame count, so it is the frame
+    /// period a reader can compare the breakdown's rows against.
+    frame_period_nanos: u64,
+}
+
 impl FrameStatistics {
     /// Statistics whose first window opens now.
     fn new() -> Self {
@@ -524,19 +572,25 @@ impl FrameStatistics {
         }
     }
 
-    /// Count one frame; returns the finished window's rate, and opens the next
-    /// window, once [`FRAME_REPORT_INTERVAL_SECONDS`] have passed.
-    fn count_frame(&mut self, now: Instant) -> Option<f64> {
+    /// Count one frame; returns the finished window's numbers, and opens the
+    /// next window, once [`FRAME_REPORT_INTERVAL_SECONDS`] have passed.
+    fn count_frame(&mut self, now: Instant) -> Option<FinishedWindow> {
         self.frame_count += 1;
-        let elapsed_seconds = now.duration_since(self.window_started).as_secs_f64();
+        let elapsed = now.duration_since(self.window_started);
+        let elapsed_seconds = elapsed.as_secs_f64();
         if elapsed_seconds < FRAME_REPORT_INTERVAL_SECONDS {
             return None;
         }
-        let fps = self.frame_count as f64 / elapsed_seconds;
-        self.last_fps = fps;
+        let frames_per_second = self.frame_count as f64 / elapsed_seconds;
+        self.last_fps = frames_per_second;
+        let frame_period_nanos =
+            u64::try_from(elapsed.as_nanos() / u128::from(self.frame_count)).unwrap_or(u64::MAX);
         self.frame_count = 0;
         self.window_started = now;
-        Some(fps)
+        Some(FinishedWindow {
+            frames_per_second,
+            frame_period_nanos,
+        })
     }
 
     /// The rate the current window measures so far, or the last completed rate
@@ -774,6 +828,11 @@ pub fn setup_with_asset_database(
     #[cfg(not(feature = "rendering"))]
     let drawn = false;
     insert_debug_resources(runtime.engine_mut().world_mut(), drawn);
+    // The frame breakdown is off unless the bundle was built with it on, and it
+    // has to be on before the first frame so the first window is whole.
+    runtime
+        .engine_mut()
+        .set_frame_breakdown(project.frame_breakdown);
 
     let logging = project
         .logging
@@ -806,10 +865,10 @@ pub fn setup_with_asset_database(
     // Step 3: Register every module, then the project, in the order and under
     // the owners the reloading host uses.
     runtime._project_guard = project.initialize(runtime.engine_mut())?;
-    // The renderer registers when a window attaches it, like the loaded
-    // module. It takes the engine's reserved renderer owner, the same one the
-    // reloading host gives that module.
-    #[cfg(feature = "rendering")]
+    // The renderer registers when a window attaches it, or a panel does, like
+    // the loaded module. It takes the engine's reserved renderer owner, the
+    // same one the reloading host gives that module.
+    #[cfg(any(feature = "rendering", feature = "panel"))]
     {
         runtime.static_renderer = project
             .renderer
@@ -825,14 +884,14 @@ pub fn setup_with_asset_database(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     use super::*;
 
     #[cfg(feature = "metrics")]
     use std::collections::HashMap;
     #[cfg(feature = "metrics")]
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     /// Held by every test that runs a frame.
     ///
@@ -1050,6 +1109,93 @@ mod tests {
         .expect("it starts");
         runtime.run_frame_from(Instant::now());
         assert_eq!(runtime.engine().world().entity_count(), 0);
+    }
+
+    /// The capture ring the frame-report test reads.
+    ///
+    /// The telemetry stack installs once per process, so one ring serves the
+    /// whole test binary; a test reads only the lines that arrived after it
+    /// took a sequence number.
+    static CAPTURE: OnceLock<pill_core::telemetry::capture::LogBuffer> = OnceLock::new();
+
+    /// The shared capture ring, installing the stack with it the first time.
+    fn capture_ring() -> pill_core::telemetry::capture::LogBuffer {
+        CAPTURE
+            .get_or_init(|| {
+                let buffer = pill_core::telemetry::capture::LogBuffer::with_capacity(1024);
+                crate::telemetry::init_telemetry_with_capture(None, Some(buffer.clone()))
+                    .expect("the engine's default filter builds");
+                buffer
+            })
+            .clone()
+    }
+
+    /// Closes the runtime's reporting window now, so the next frame reports
+    /// instead of waiting [`FRAME_REPORT_INTERVAL_SECONDS`].
+    fn close_reporting_window(runtime: &mut Runtime) {
+        runtime.statistics.window_started = Instant::now() - Duration::from_secs(4);
+    }
+
+    /// With the breakdown on, a window logs the block after the heartbeat;
+    /// with it off, the next window logs the heartbeat alone.
+    #[test]
+    fn a_window_with_the_breakdown_on_logs_the_block_after_the_heartbeat() {
+        let _frame = FRAME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let capture = capture_ring();
+        let mut runtime = setup(crate::static_project::test_project(
+            crate::StaticProjectBackend::Native {
+                register: registers_nothing,
+                init: registers_nothing,
+            },
+        ))
+        .expect("it starts");
+
+        // Step 1: One window with the breakdown on, closed by hand.
+        runtime.engine_mut().set_frame_breakdown(true);
+        let before = capture.latest_seq();
+        close_reporting_window(&mut runtime);
+        runtime.run_frame_from(Instant::now());
+
+        let lines = capture.since(before);
+        let heartbeat_index = lines
+            .iter()
+            .position(|line| line.message.starts_with("Heartbeat"))
+            .expect("the window logs its rate");
+        let breakdown_index = lines
+            .iter()
+            .position(|line| line.message.starts_with("Frame breakdown"))
+            .expect("the window logs the block while the breakdown is on");
+        assert!(
+            heartbeat_index < breakdown_index,
+            "the block follows the heartbeat"
+        );
+        assert!(
+            lines[breakdown_index].message.contains("engine frame"),
+            "the block lists the engine's own frame: {}",
+            lines[breakdown_index].message
+        );
+
+        // Step 2: The next window reports the rate and nothing else.
+        runtime.engine_mut().set_frame_breakdown(false);
+        let before = capture.latest_seq();
+        close_reporting_window(&mut runtime);
+        runtime.run_frame_from(Instant::now());
+
+        let lines = capture.since(before);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.message.starts_with("Heartbeat")),
+            "the rate is still reported"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.message.starts_with("Frame breakdown")),
+            "a window with the breakdown off logs no block"
+        );
     }
 
     /// A project whose pack was fetched gets the database inserted before it

@@ -629,6 +629,12 @@ pub struct HostConfig {
     /// development host always draws.
     pub shipping_debug_draw: bool,
 
+    /// The settings' `frame_breakdown:` key: whether the run logs a frame
+    /// breakdown every few seconds (`false` when absent). Applied to the
+    /// engine at start-up, so the development host, the editor and a shipping
+    /// build all read one setting.
+    pub frame_breakdown: bool,
+
     /// The settings' `startup_scene:` key: the `.scene` the project starts
     /// with, as a path below `res`. Queued into the world before any artifact
     /// loads, so the load happens between component registration and the
@@ -922,6 +928,7 @@ impl HostConfig {
             },
             logging,
             shipping_debug_draw: settings.shipping_debug_draw(),
+            frame_breakdown: settings.frame_breakdown(),
             startup_scene,
             asset_directory: Some(project_root.join(PROJECT_ASSET_DIRECTORY)),
             project_editor,
@@ -1303,6 +1310,7 @@ impl From<ProjectModuleConfig> for HostConfig {
             assets: ProjectAssetSettings::default(),
             logging: pill_player::LoggingSettings::default(),
             shipping_debug_draw: false,
+            frame_breakdown: false,
             startup_scene: None,
             asset_directory: None,
             project_editor: None,

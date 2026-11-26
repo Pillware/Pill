@@ -17,6 +17,8 @@
 //!   [`SurfaceCameras`]) and the scene grid ([`editor::SceneGrid`], the frame's
 //!   cell size) as plain data.
 //! - Carry debug drawing between the world and any renderer ([`DebugDraw`]).
+//! - Carry a processor renderer's frames to a display no window shows
+//!   ([`PanelOutput`], held by the [`PanelOutputSlot`] resource).
 //! - Carry the editor's own inputs - its viewports and grid, the selection it
 //!   outlines, picking and previews - between an editor and any renderer, inside
 //!   [`editor`].
@@ -56,6 +58,9 @@ pub mod frame;
 /// registry an editor reads, and the pass that runs them.
 pub mod gizmos;
 
+/// Where a processor renderer's frames go when no window shows them.
+pub mod panel_output;
+
 /// A window's platform handles as plain data, for attaching a renderer to it.
 pub mod raw_window;
 
@@ -86,6 +91,7 @@ pub use gizmos::{
     GizmoFrame, GizmoOverrideDeclaration, GizmoOverrideEntry, GizmoOverrideMode, GizmoRegistry,
     GizmoSelection, GizmoVisibility, GizmoWhen,
 };
+pub use panel_output::{PanelOutput, PanelOutputSlot};
 pub use raw_window::{RawWindowData, RawWindowKind};
 pub use shadows::RayTracedShadows;
 pub use surface::{
@@ -163,6 +169,10 @@ mod tests {
         assert_eq!(
             GizmoSelection::shared_name(),
             Some("pill_renderer_api::GizmoSelection")
+        );
+        assert_eq!(
+            PanelOutputSlot::shared_name(),
+            Some("pill_renderer_api::PanelOutputSlot")
         );
     }
 }

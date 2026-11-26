@@ -51,9 +51,10 @@ pub struct Framebuffer {
     height: u32,
     /// The byte view of the pixels, filled by [`Self::as_rgb565_le`].
     ///
-    /// Kept between frames, so handing on a frame costs one copy and no
-    /// allocation. A fresh allocation of this size on every frame is worth
-    /// avoiding on the small CPUs this renderer targets.
+    /// Empty until the first call asks for it: a driver that reads the `u16`
+    /// pixels itself never pays for a second frame-sized buffer, which on a
+    /// device is a third of the free heap. Once allocated it is kept between
+    /// frames, so handing on a frame costs one copy and no allocation.
     bytes: Vec<u8>,
 }
 
@@ -72,7 +73,7 @@ impl Framebuffer {
             pixels: vec![0; pixel_count],
             width,
             height,
-            bytes: vec![0; pixel_count * BYTES_PER_PIXEL],
+            bytes: Vec::new(),
         }
     }
 
@@ -103,8 +104,8 @@ impl Framebuffer {
         self.height = height;
         self.pixels.clear();
         self.pixels.resize(pixel_count, 0);
-        self.bytes.clear();
-        self.bytes.resize(pixel_count * BYTES_PER_PIXEL, 0);
+        // The byte view is sized again by the next call that asks for it.
+        self.bytes = Vec::new();
     }
 
     /// Overwrites every pixel with one packed colour.
@@ -222,8 +223,10 @@ impl Framebuffer {
     ///
     /// This is what a display driver consumes; for the ST7789 that is
     /// `draw(&[u8])`. The slice is `width * height * 2` bytes long and borrows
-    /// `self`, so the framebuffer cannot change while it is in use.
+    /// `self`, so the framebuffer cannot change while it is in use. The first
+    /// call allocates the byte view; later calls reuse it.
     pub fn as_rgb565_le(&mut self) -> &[u8] {
+        self.bytes.resize(self.pixels.len() * BYTES_PER_PIXEL, 0);
         for (pixel, chunk) in self
             .pixels
             .iter()

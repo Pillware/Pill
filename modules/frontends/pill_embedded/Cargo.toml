@@ -46,6 +46,12 @@ embuild = { version = "0.32", features = ["espidf"], optional = true }
 default = []
 # The ESP-IDF SDK: its entry point, its runtime and its build script.
 espidf = ["dep:esp-idf-sys", "dep:embuild"]
+# Draw the project on the display it registered: once the project is set up,
+# the linked renderer is attached with no window and every frame goes to the
+# project's panel output. A project that registered none still runs headless.
+# `build_shipping.py --features rendering` turns this on together with the
+# project's own `rendering` feature.
+rendering = ["pill_player/panel"]
 
 # One binary per SDK, each gated on its own feature, so a build names the SDK it
 # runs and an unsupported one fails at the feature rather than at link time.

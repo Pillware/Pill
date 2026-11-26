@@ -40,6 +40,7 @@ use crate::commands::{CommandError, CommandQueue};
 use crate::component::Tick;
 use crate::config::ParallelProcessingConfig;
 use crate::error::{SystemError, SystemFailure};
+use crate::frame_breakdown::FrameStep;
 use crate::scheduler::{RunPhase, SystemAccess, SystemScheduler};
 use crate::system::{IntoSystem, ReadOnlySystemParam, System, SystemParam};
 use crate::world::{
@@ -201,6 +202,13 @@ struct RegisteredSystem {
     /// Execution time in nanoseconds from the most recent frame, used by the
     /// parallel-utilization metrics.
     last_duration: u64,
+    /// How many times this system ran in the frame-breakdown window.
+    ///
+    /// Reset every time a window is taken. The count keeps a run that costs
+    /// nothing visible apart from a system that never ran at all.
+    window_run_count: u32,
+    /// The system's total time in nanoseconds over the frame-breakdown window.
+    window_run_nanos: u64,
     /// The `run_if` conditions, in declaration order.
     ///
     /// Empty for a plain system. A skipped system keeps its place in the
@@ -551,6 +559,9 @@ pub struct Engine {
     /// the current one tells the frame when archetypes appeared or went away,
     /// so it can log one memory breakdown per change.
     last_archetype_generation: u64,
+    /// The frame-breakdown window being recorded; empty and switched off until
+    /// [`Engine::set_frame_breakdown`] turns it on.
+    frame_breakdown: crate::frame_breakdown::FrameBreakdownState,
     /// The owner given to systems registered from now on.
     ///
     /// The host wraps a module's initialization in
@@ -663,6 +674,7 @@ impl Engine {
             frame_budget: None,
             should_trace_frame_wait: true,
             last_archetype_generation: 0,
+            frame_breakdown: crate::frame_breakdown::FrameBreakdownState::new(),
             active_owner: SystemOwner::PROJECT,
             disabled_owners: Vec::new(),
             hot_patch_registry: crate::hot_patch::HotPatchRegistry::new(),
@@ -690,6 +702,97 @@ impl Engine {
     /// When disabled, systems run sequentially in registration order.
     pub fn set_parallel_execution(&mut self, enabled: bool) {
         self.parallel_execution_enabled = enabled;
+    }
+
+    /// Turns the console frame breakdown on or off; it starts off.
+    ///
+    /// While it is on, the engine records how long each frame step took, how
+    /// long each system ran and how often, and the sections a frontend adds
+    /// through [`Engine::record_frame_section`]. A frontend reports the result
+    /// once per its own interval with [`Engine::take_frame_breakdown`].
+    ///
+    /// Turning it off discards the window in progress, so the next report never
+    /// covers frames from before the switch. Only a build that never calls this
+    /// pays nothing: while it is off no step reads a clock and no system total
+    /// grows.
+    pub fn set_frame_breakdown(&mut self, enabled: bool) {
+        self.frame_breakdown.set_enabled(enabled);
+    }
+
+    /// Whether the frame breakdown is recording a window.
+    pub fn frame_breakdown_enabled(&self) -> bool {
+        self.frame_breakdown.is_enabled()
+    }
+
+    /// Adds time a frontend spent outside the engine frame to the breakdown,
+    /// under a name of its own.
+    ///
+    /// A panel's draw and hand-over, or a window's present, belong to no frame
+    /// step: they run between two [`Engine::process_frame`] calls. Repeated
+    /// calls with one name add up into one row. Does nothing while the
+    /// breakdown is off.
+    pub fn record_frame_section(&mut self, name: &str, duration: Duration) {
+        self.frame_breakdown
+            .record_section(name, u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX));
+    }
+
+    /// Hands out the frame breakdown of the window just finished and starts an
+    /// empty one.
+    ///
+    /// The window names every system that ran, with its owner, phase, run count
+    /// and total time, and counts the registered systems that did not run.
+    /// Empty while the breakdown is off.
+    pub fn take_frame_breakdown(&mut self) -> crate::frame_breakdown::FrameBreakdown {
+        let recording = self.frame_breakdown.is_enabled();
+        let mut breakdown = self.frame_breakdown.take();
+        for phase in RunPhase::BATCHED {
+            let batches_overlap = self
+                .scheduler
+                .execution_graph_of(phase)
+                .iter()
+                .any(|batch| batch.len() > 1);
+            if batches_overlap {
+                breakdown.mark_phase_batches_overlapping(phase);
+            }
+        }
+        for registered_system in &mut self.systems {
+            let run_count = std::mem::take(&mut registered_system.window_run_count);
+            let total_nanos = std::mem::take(&mut registered_system.window_run_nanos);
+            // The per-system totals grow whether or not the breakdown is on, so
+            // a report taken while it is off drops them instead of presenting
+            // frames nobody asked to measure.
+            if !recording || run_count == 0 {
+                continue;
+            }
+            breakdown.push_system(crate::frame_breakdown::SystemTiming {
+                name: registered_system.name.clone(),
+                system_owner: registered_system.system_owner.to_string(),
+                phase: registered_system.phase,
+                run_count,
+                total_nanos,
+            });
+        }
+        breakdown.set_registered_system_count(self.systems.len());
+        breakdown
+    }
+
+    /// Adds one frame step's wall time to the breakdown.
+    ///
+    /// `started_at` comes from
+    /// [`FrameBreakdownState::step_started_at`](crate::frame_breakdown::FrameBreakdownState::step_started_at)
+    /// before the step ran, so the clock is read only while the breakdown is
+    /// on.
+    fn record_step_since(
+        &mut self,
+        step: crate::frame_breakdown::FrameStep,
+        started_at: Option<Instant>,
+    ) {
+        if let Some(started_at) = started_at {
+            self.frame_breakdown.record_step(
+                step,
+                u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
     }
 
     /// Sets how often the built-in ECS state report prints.
@@ -1514,6 +1617,8 @@ impl Engine {
             last_run_tick: 0,
             average_duration: 0,
             last_duration: 0,
+            window_run_count: 0,
+            window_run_nanos: 0,
             conditions,
         };
         // Step 1: Find the first system that must run after this one - a later
@@ -1807,20 +1912,26 @@ impl Engine {
             // and is not paused, and a system that opted in to edit mode runs
             // either way. A paused engine therefore keeps its opted-in systems
             // - the physics outlines among them - and stops the rest.
+            let pre_project_started_at = self.frame_breakdown.step_started_at();
             self.run_phase(RunPhase::PreProject);
+            self.record_step_since(FrameStep::PreProject, pre_project_started_at);
 
             // Step 5: Apply the commands the pre-project phase queued, so the
             // project phase reads the world they produced.
+            let first_flush_started_at = self.frame_breakdown.step_started_at();
             if let Err(errors) = self.execute_deferred_commands() {
                 deferred_command_flush = Err(errors);
             }
+            self.record_step_since(FrameStep::FirstFlush, first_flush_started_at);
 
             // Step 6: Run the project phase, the game's own frame work.
             //
             // A single step runs the systems once; clearing the pending flag
             // here is what pauses the engine again.
+            let project_started_at = self.frame_breakdown.step_started_at();
             self.run_phase(RunPhase::Project);
             self.single_step_pending = false;
+            self.record_step_since(FrameStep::Project, project_started_at);
 
             // Compute parallel-utilization metrics and emit Tracy plots.
             #[cfg(feature = "profiling")]
@@ -1852,6 +1963,7 @@ impl Engine {
             // A script runs while the game runs, and while the editor edits
             // when its declaration opted in to edit mode. Pause and step keep
             // their meaning: a paused game runs neither.
+            let scripts_started_at = self.frame_breakdown.step_started_at();
             if self.runs_every_system_this_frame || self.run_mode == RunMode::Editing {
                 let _zone = crate::profile_scope!("update scripts");
                 self.world
@@ -1859,21 +1971,26 @@ impl Engine {
                 self.world
                     .update_scripts(&mut self.command_queue, self.run_mode);
             }
+            self.record_step_since(FrameStep::Scripts, scripts_started_at);
             crate::profile_secondary_frame_mark!("scripts");
 
             // Step 6: Execute all deferred commands (including those from scripts).
+            let second_flush_started_at = self.frame_breakdown.step_started_at();
             if let Err(errors) = self.execute_deferred_commands() {
                 match &mut deferred_command_flush {
                     Ok(()) => deferred_command_flush = Err(errors),
                     Err(collected) => collected.extend(errors),
                 }
             }
+            self.record_step_since(FrameStep::SecondFlush, second_flush_started_at);
             crate::profile_secondary_frame_mark!("commands");
 
             // Step 8: Run the post-project phase, on the calling thread after
             // the frame's last flush: it is where the presentation systems
             // draw the frame they have just finished computing.
+            let post_project_started_at = self.frame_breakdown.step_started_at();
             self.run_systems_sequential(RunPhase::PostProject);
+            self.record_step_since(FrameStep::PostProject, post_project_started_at);
 
             // Step 7: Warn about duplicate parallel-iterator labels seen this
             // frame, then emit the per-frame plots and metrics.
@@ -1910,6 +2027,13 @@ impl Engine {
 
             self.emit_frame_telemetry(frame_start);
         } // <- frame zone ends here
+
+        // The frame's work is over: what follows is the frontend's pacing, not
+        // part of the frame, so the breakdown counts the frame here.
+        if self.frame_breakdown.is_enabled() {
+            self.frame_breakdown
+                .record_frame(u64::try_from(frame_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
 
         // Wait out the rest of the frame budget outside the frame zone.
         self.wait_for_frame_budget(frame_start);
@@ -2523,6 +2647,12 @@ fn record_system_run(
         as u64;
     // Store instantaneous duration for utilization metric.
     registered_system.last_duration = elapsed_nanos;
+    // Add to the frame-breakdown window. Two additions always, rather than a
+    // switch the parallel batch closure would have to read on every member.
+    registered_system.window_run_count = registered_system.window_run_count.saturating_add(1);
+    registered_system.window_run_nanos = registered_system
+        .window_run_nanos
+        .saturating_add(elapsed_nanos);
 }
 
 // =============================================================================

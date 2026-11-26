@@ -61,6 +61,9 @@ pub use pill_renderer_api::gizmos::{
     GizmoContext, GizmoDraw, GizmoFrame, GizmoRegistry, GizmoSelection, GizmoVisibility, GizmoWhen,
 };
 pub use pill_renderer_api::RayTracedShadows;
+// What a project implements to show the frames a processor renderer draws on a
+// display no window shows, and the resource it registers that display in.
+pub use pill_renderer_api::{PanelFrame, PanelOutput, PanelOutputSlot};
 
 // Current crate
 pub use assets::{

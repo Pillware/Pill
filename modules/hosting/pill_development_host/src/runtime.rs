@@ -1560,6 +1560,12 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // address does not change when the runtime moves.
     let mut runtime = Runtime::new();
     runtime.engine_mut().set_parallel_execution(true);
+    // The frame breakdown is off unless the project asks for it. The setting is
+    // read once, here, like debug drawing's, so a run reports or stays quiet
+    // from its first frame.
+    runtime
+        .engine_mut()
+        .set_frame_breakdown(host_config.frame_breakdown);
     // The settings' startup scene is queued here, before any artifact loads.
     // The project's entry point takes it between component registration and
     // its own `init`, so a project that seeds its world finds the scene

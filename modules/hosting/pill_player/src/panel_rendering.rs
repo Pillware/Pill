@@ -1,0 +1,247 @@
+//! A renderer attached with no window, and the runtime that hands its frames to
+//! the panel output a project registered.
+//!
+//! # Responsibilities
+//!
+//! - Attach a statically linked project's renderer with no window, at the size
+//!   of the [`PanelOutputSlot`] the project inserted ([`attach_panel_renderer`]).
+//! - Run a frame at a time: the engine's frame, the renderer's draw of the frame
+//!   the `rendering` system built, then the finished pixels to the project's
+//!   output ([`PanelRuntime`]).
+//!
+//! # Design
+//!
+//! A board has no window, so the windowed runtime and its window bookkeeping do
+//! not apply. What is left is a renderer that draws into its own pixel buffer,
+//! built with no surface ([`RawWindowData::panel`]), and the hand-over a
+//! windowed preview already does through [`PillRenderer::panel_frame`]: here
+//! the pixels go to the project's output instead of a window.
+//!
+//! The project owns the output because it chose the display and wired it, so
+//! this module names no display, no bus and no SDK. It times the two steps it
+//! runs - the draw and the hand-over - and adds them to the frame breakdown as
+//! its own sections, because on a board those two set the frame rate.
+
+// External crates
+use pill_core::info;
+use pill_core::platform::Instant;
+use pill_core::telemetry::telemetry_target;
+use pill_engine::{AssetManager, Engine};
+use pill_renderer_api::{
+    FrameOutcome, PanelOutputSlot, PillRenderer, RawWindowData, RenderFrame, RendererError,
+    SurfaceId,
+};
+
+// Current crate
+use crate::{FrameDriver, Runtime};
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// The breakdown section the renderer's draw of the frame is reported under.
+const PANEL_DRAW_SECTION: &str = "panel draw";
+
+/// The breakdown section the hand-over of the finished pixels is reported
+/// under.
+const PANEL_PRESENT_SECTION: &str = "panel hand-over";
+
+/// What an attach reports when the build links no renderer for its target.
+const NO_LINKED_RENDERER: &str =
+    "the project registered a panel output, but this build links no renderer for its target";
+
+// =============================================================================
+// PanelAttachment
+// =============================================================================
+
+/// What [`attach_panel_renderer`] found.
+pub enum PanelAttachment {
+    /// The project registered an output: its renderer is attached and every
+    /// frame reaches the output.
+    Attached(PanelRuntime),
+    /// The project registered no output, so there is nothing to draw for. The
+    /// runtime comes back unchanged and runs headless.
+    NoOutput(Runtime),
+}
+
+// =============================================================================
+// PanelRuntime
+// =============================================================================
+
+/// A statically linked project whose renderer draws into its own buffer, with
+/// every finished frame handed to the project's [`PanelOutputSlot`].
+pub struct PanelRuntime {
+    /// The engine, the project and the frame loop's statistics.
+    runtime: Runtime,
+    /// The renderer, built with no window at the output's size.
+    renderer: Box<dyn PillRenderer>,
+    /// Whether a frame with draws has been handed over yet, so the first one is
+    /// reported once.
+    has_presented_scene: bool,
+}
+
+impl PanelRuntime {
+    /// The engine this runtime runs.
+    pub fn engine(&self) -> &Engine {
+        self.runtime.engine()
+    }
+
+    /// Draws the frame the `rendering` system left in the world and hands the
+    /// pixels to the project's output.
+    ///
+    /// A world with no frame or no asset store draws nothing, and a frame the
+    /// renderer skipped - no camera yet - is not handed over. Neither is an
+    /// error. Both steps it runs are added to the frame breakdown, so a board's
+    /// report explains frame rate the engine alone cannot.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever the renderer's `render` returns.
+    fn draw_and_present(&mut self) -> Result<(), RendererError> {
+        // Step 1: the frame, the store it was built from and the output, all
+        // borrowed from the world for the whole draw so none of them changes
+        // while it runs.
+        let (draw_time, present_time, drawn_instance_count) = {
+            let world = self.runtime.engine().world();
+            let (Some(frame), Some(assets), Some(output)) = (
+                world.get_resource::<RenderFrame>(),
+                world.get_resource::<AssetManager>(),
+                world.get_resource::<PanelOutputSlot>(),
+            ) else {
+                return Ok(());
+            };
+            // Step 2: draw.
+            let draw_started = Instant::now();
+            let outcome = self.renderer.render(frame, assets)?;
+            let draw_time = draw_started.elapsed();
+            if !matches!(outcome, FrameOutcome::Presented) {
+                return Ok(());
+            }
+            // Step 3: hand the finished pixels over.
+            let Some(panel_frame) = self.renderer.panel_frame() else {
+                return Ok(());
+            };
+            let present_started = Instant::now();
+            output.present(panel_frame);
+            let present_time = present_started.elapsed();
+            (draw_time, present_time, frame.instances.len())
+        };
+
+        // Step 4: the two steps are this frontend's share of the frame.
+        let engine = self.runtime.engine_mut();
+        engine.record_frame_section(PANEL_DRAW_SECTION, draw_time);
+        engine.record_frame_section(PANEL_PRESENT_SECTION, present_time);
+
+        // Step 5: report the first frame that drew something.
+        if !self.has_presented_scene && self.renderer.metrics().passes_with_draws > 0 {
+            self.has_presented_scene = true;
+            info!(
+                target: telemetry_target::RENDERING,
+                instances = drawn_instance_count,
+                draw_micros = draw_time.as_micros() as u64,
+                present_micros = present_time.as_micros() as u64,
+                "[panel] first frame presented"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl FrameDriver for PanelRuntime {
+    type Error = RendererError;
+
+    fn run_frame(&mut self) -> Result<(), Self::Error> {
+        // The engine's own frame cannot fail; only the draw can.
+        match FrameDriver::run_frame(&mut self.runtime) {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
+        self.draw_and_present()
+    }
+
+    fn engine_mut(&mut self) -> &mut Engine {
+        self.runtime.engine_mut()
+    }
+}
+
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Attaches the renderer a statically linked project links, with no window, to
+/// the panel output the project registered.
+///
+/// Call it once the project is set up, because the project inserts its
+/// [`PanelOutputSlot`] from its `init`. Without one, the runtime comes back as
+/// [`PanelAttachment::NoOutput`] and nothing is registered.
+///
+/// # Errors
+///
+/// Returns a [`RendererError`] when the project registered an output but the
+/// build links no renderer for its target, when the renderer's registration
+/// reports a non-zero status, or when the renderer cannot be built with no
+/// window - which a renderer that needs a GPU surface refuses.
+pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, RendererError> {
+    // Step 1: no output means nothing to draw for.
+    let Some((width, height)) = runtime
+        .engine()
+        .world()
+        .get_resource::<PanelOutputSlot>()
+        .map(PanelOutputSlot::size)
+    else {
+        return Ok(PanelAttachment::NoOutput(runtime));
+    };
+    let Some((linked_renderer, owner)) = runtime.static_renderer() else {
+        return Err(RendererError::Other {
+            detail: NO_LINKED_RENDERER.to_owned(),
+        });
+    };
+    // Step 2: run the renderer's registration under the owner the engine
+    // reserves for it. Only that half: in a statically linked image the first
+    // entry point already registered every declaration the image holds - the
+    // renderer's `rendering` system with them - and a second walk would add a
+    // second copy of every system.
+    let status = crate::registration::register_module(
+        runtime.engine_mut(),
+        Some(owner),
+        linked_renderer.init,
+    );
+    if status != 0 {
+        return Err(RendererError::Other {
+            detail: format!("the renderer failed to initialize with status {status}"),
+        });
+    }
+    // Step 3: build it with no window, at the output's size.
+    // SAFETY: the attach contract asks that the window the renderer draws on
+    // outlives it. A panel attach names no window, so there is none to outlive.
+    let attach = unsafe { (linked_renderer.attach)(RawWindowData::panel(), width, height) };
+    let mut renderer = pill_core::platform::futures::block_on(attach)?;
+    renderer.resize_surface(SurfaceId::PRIMARY, width, height);
+    info!(
+        target: telemetry_target::RENDERING,
+        width,
+        height,
+        "[panel] renderer attached"
+    );
+    Ok(PanelAttachment::Attached(PanelRuntime {
+        runtime,
+        renderer,
+        has_presented_scene: false,
+    }))
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A project that registered no output gets its runtime back untouched.
+    #[test]
+    fn a_project_without_an_output_runs_headless() {
+        let attachment = attach_panel_renderer(Runtime::new());
+        assert!(matches!(attachment, Ok(PanelAttachment::NoOutput(_))));
+    }
+}

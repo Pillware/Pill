@@ -39,8 +39,8 @@ use std::sync::Arc;
 
 // External crates
 use pill_core::error::{HostError, LibraryError, ModuleError};
-use pill_core::telemetry::telemetry_target;
 use pill_core::info;
+use pill_core::telemetry::telemetry_target;
 use pill_engine::declarations::DeclarationBaseline;
 use pill_engine::{Engine, SystemOwner};
 
@@ -188,6 +188,12 @@ pub struct StaticProject {
     /// Whether debug drawing starts on: the settings' `engine.debug_draw`
     /// entry, `false` when absent. A system can still switch it at runtime.
     pub debug_draw: bool,
+    /// Whether the run logs a frame breakdown every few seconds: the settings'
+    /// `engine.frame_breakdown` entry, `false` when absent.
+    ///
+    /// It reaches the engine before the first frame, so every frontend of a
+    /// build started with it reports the same block.
+    pub frame_breakdown: bool,
     /// The scene the project's settings named as its startup scene, loaded once
     /// every component is registered (`engine.startup_scene` in
     /// `project_settings.yaml`).
@@ -485,6 +491,7 @@ pub(crate) fn test_project(backend: StaticProjectBackend) -> StaticProject {
         asset_pack_url: None,
         logging: StaticLogging::NONE,
         debug_draw: false,
+        frame_breakdown: false,
         startup_scene: None,
     }
 }

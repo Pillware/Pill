@@ -62,6 +62,12 @@ pub enum RawWindowKind {
     /// `HtmlCanvasElement`, as winit hands it out. It is only meaningful
     /// inside the wasm module that owns that value.
     WebCanvas = 6,
+    /// No window at all: the renderer draws into its own pixel buffer and
+    /// hands every frame over through
+    /// [`PillRenderer::panel_frame`](crate::PillRenderer::panel_frame). Every
+    /// handle is zero, and the width and height an attach is given are the
+    /// panel's resolution. A renderer that needs a GPU surface refuses it.
+    Panel = 7,
 }
 
 // =============================================================================
@@ -88,6 +94,18 @@ pub struct RawWindowData {
 }
 
 impl RawWindowData {
+    /// The data for a renderer attached with no window, to a panel it draws
+    /// into itself ([`RawWindowKind::Panel`]).
+    pub fn panel() -> Self {
+        Self {
+            kind: RawWindowKind::Panel,
+            window: 0,
+            window_aux: 0,
+            display: 0,
+            screen: 0,
+        }
+    }
+
     /// Reads the platform handles out of `window`.
     ///
     /// # Errors
@@ -178,8 +196,9 @@ impl RawWindowData {
     ///
     /// Returns [`RendererError::SurfaceCreation`] when a handle the platform
     /// needs is missing: the Win32 window handle, the XCB window id, the
-    /// Wayland surface or display, the AppKit view, or the web canvas. An Xlib
-    /// window id is not checked.
+    /// Wayland surface or display, the AppKit view, or the web canvas, and for
+    /// a panel, which has no window to create a surface on. An Xlib window id
+    /// is not checked.
     pub fn to_raw(&self) -> Result<(RawWindowHandle, RawDisplayHandle), RendererError> {
         let missing_handle = |handle_name: &str| RendererError::SurfaceCreation {
             detail: format!("the window data carries no {handle_name}"),
@@ -237,6 +256,9 @@ impl RawWindowData {
                     WebDisplayHandle::new().into(),
                 ))
             }
+            RawWindowKind::Panel => Err(RendererError::SurfaceCreation {
+                detail: "a panel has no window to create a GPU surface on".to_owned(),
+            }),
         }
     }
 }

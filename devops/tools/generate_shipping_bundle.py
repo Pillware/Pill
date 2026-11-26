@@ -614,6 +614,22 @@ def load_debug_draw(project_root: Path) -> bool:
     return value
 
 
+def load_frame_breakdown(project_root: Path) -> bool:
+    """Loads `engine.frame_breakdown`: whether the build logs a frame breakdown
+    every few seconds. Absent means off. Raises ValueError on anything but a
+    bool.
+    """
+    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
+    value = settings_section(project_root, "engine").get("frame_breakdown", False)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{settings_path}: `engine.frame_breakdown` is `{value}`; use true or false"
+        )
+    return value
+
+
 def load_startup_scene(project_root: Path) -> str:
     """Loads `engine.startup_scene`: the `.scene` the build loads before the
     project's `init` seeds anything. Absent means none. Raises ValueError when
@@ -1121,6 +1137,7 @@ def build_library_source(
     packs_assets: bool = False,
     logging=(None, None, None, []),
     debug_draw: bool = False,
+    frame_breakdown: bool = False,
     startup_scene: str = "",
     web: bool = False,
 ) -> str:
@@ -1132,6 +1149,7 @@ def build_library_source(
     `packs_assets` packs the project's `res` directory with the build script.
     `logging` is the validated `logging:` section, from `load_logging`.
     `debug_draw` is the `debug_draw:` key, from `load_debug_draw`.
+    `frame_breakdown` is the `frame_breakdown:` key, from `load_frame_breakdown`.
     `web` emits the browser posture's asset fields: a fetched pack instead of
     an embedded one.
     """
@@ -1301,6 +1319,7 @@ def build_library_source(
         ),
         "        logging: LOGGING,",
         f"        debug_draw: {'true' if debug_draw else 'false'},",
+        f"        frame_breakdown: {'true' if frame_breakdown else 'false'},",
         (
             f'        startup_scene: Some("{startup_scene}"),'
             if startup_scene
@@ -1804,6 +1823,7 @@ def main() -> int:
         packs_assets=packs_assets,
         logging=load_logging(project_root),
         debug_draw=load_debug_draw(project_root),
+        frame_breakdown=load_frame_breakdown(project_root),
         startup_scene=load_startup_scene(project_root),
         web=web,
     )

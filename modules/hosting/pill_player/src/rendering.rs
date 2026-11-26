@@ -690,6 +690,9 @@ impl RenderingRuntime {
 
     /// Execute one ECS frame and present its resulting world to the surface.
     ///
+    /// The draw and the present are the frontend's share of a frame, so they
+    /// are added to the frame breakdown as one section when it is recording.
+    ///
     /// # Errors
     ///
     /// Returns a [`RendererError`] when the renderer fails.
@@ -697,8 +700,19 @@ impl RenderingRuntime {
         // Step 1: Run the engine's frame, which fills the frame resource.
         self.runtime.run_frame_from(Instant::now());
         // Step 2: Draw what it left and hand back the answers the GPU finished.
+        // The clock is read only while the breakdown is recording.
+        let present_started_at = self
+            .runtime
+            .engine()
+            .frame_breakdown_enabled()
+            .then(Instant::now);
         self.attached_renderer
             .present(self.runtime.engine_mut().world_mut())?;
+        if let Some(present_started_at) = present_started_at {
+            self.runtime
+                .engine_mut()
+                .record_frame_section("draw and present", present_started_at.elapsed());
+        }
         Ok(())
     }
 
