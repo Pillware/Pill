@@ -33,14 +33,12 @@ use crate::style;
 // Constants
 // =============================================================================
 
-/// The panel's width, in points. The splash keeps one size whatever the window
-/// is, so a growing window does not move the bar under the pointer.
+/// The panel's width, in points: the block the spinner, the bar and the
+/// message are laid out in. The splash fills the whole window behind it.
 pub const PANEL_WIDTH: f32 = 420.0;
-/// The panel's height, in points: the spinner, the bar and the message with
+/// The block's height, in points: the spinner, the bar and the message with
 /// the padding they need.
 pub const PANEL_HEIGHT: f32 = 190.0;
-/// The panel's corner radius, in points.
-pub const PANEL_CORNER: u8 = 10;
 /// The spinner's radius, in points.
 pub const SPINNER_RADIUS: f32 = 20.0;
 /// How many segments the spinner's arc is drawn from.
@@ -119,7 +117,7 @@ pub struct SplashProgress {
 /// The rectangles one painted splash occupied.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplashLayout {
-    /// The panel the splash drew on.
+    /// The background the splash filled: the whole window, not a card on it.
     pub panel: Rect,
     /// The bar, as drawn.
     pub bar: Rect,
@@ -195,25 +193,26 @@ pub fn section_color(state: SplashModuleState) -> Color32 {
 /// Paints the splash into `ui`, and answers with the geometry it used.
 pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
     let area = ui.available_rect_before_wrap();
-    let panel = Rect::from_center_size(area.center(), Vec2::new(PANEL_WIDTH, PANEL_HEIGHT));
     let painter = ui.painter();
-    painter.rect_filled(panel, CornerRadius::same(PANEL_CORNER), style::panel());
-    let spinner_center = Pos2::new(panel.center().x, panel.min.y + 46.0);
+    // The splash owns the whole window: there is nothing behind it to show, so
+    // its background is the window itself rather than a card floating on one.
+    painter.rect_filled(area, CornerRadius::ZERO, style::panel());
+    // The pieces keep one block in the middle of the window whatever its size,
+    // so a window that grows or shrinks does not move the bar under the pointer.
+    let content_top = area.center().y - PANEL_HEIGHT * 0.5;
+    let spinner_center = Pos2::new(area.center().x, content_top + 46.0);
     draw_spinner(
         painter,
         spinner_center,
         spinner_angle(progress.elapsed_seconds),
     );
     let bar = Rect::from_center_size(
-        Pos2::new(
-            panel.center().x,
-            spinner_center.y + SPINNER_RADIUS + BAR_GAP,
-        ),
+        Pos2::new(area.center().x, spinner_center.y + SPINNER_RADIUS + BAR_GAP),
         Vec2::new(BAR_WIDTH, BAR_HEIGHT),
     );
     let sections = draw_bar(painter, bar, progress);
     let message = message(progress);
-    let message_position = Pos2::new(panel.center().x, bar.max.y + MESSAGE_GAP);
+    let message_position = Pos2::new(area.center().x, bar.max.y + MESSAGE_GAP);
     painter.text(
         message_position,
         Align2::CENTER_TOP,
@@ -225,7 +224,7 @@ pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
     // and keeps the widgets behind it from reacting.
     ui.allocate_rect(area, Sense::hover());
     SplashLayout {
-        panel,
+        panel: area,
         bar,
         sections,
         message,
@@ -376,14 +375,61 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_is_centred_and_holds_its_pieces_in_order() {
+    fn the_background_is_the_whole_window_and_the_pieces_are_centred() {
         let progress = loading(vec![module("scene", SplashModuleState::Working)], Some(0));
         let layout = painted(&progress);
-        assert!((layout.panel.center().x - 400.0).abs() < 0.01);
-        assert!((layout.panel.center().y - 300.0).abs() < 0.01);
+        assert_eq!(
+            layout.panel,
+            Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0)),
+            "the splash fills the window it draws in"
+        );
+        assert!((layout.bar.center().x - 400.0).abs() < 0.01);
         assert!(layout.bar.min.y > layout.panel.min.y);
         assert!(layout.bar.max.y < layout.panel.max.y);
         assert_eq!(layout.sections.len(), 1);
         assert_eq!(layout.sections[0], layout.bar);
+    }
+
+    #[test]
+    fn the_message_is_painted_under_the_bar_inside_the_window() {
+        let progress = loading(
+            vec![
+                module("pill_rendering", SplashModuleState::Done),
+                module("pill_renderer", SplashModuleState::Working),
+            ],
+            Some(1),
+        );
+        let context = Context::default();
+        let mut output = context.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0))),
+                ..RawInput::default()
+            },
+            |ui| {
+                show(ui, &progress);
+            },
+        );
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.pos, text.galley.size(), text.galley.text())),
+                _ => None,
+            })
+            .expect("the splash paints its message");
+        assert_eq!(text.2, "building pill_renderer module");
+        assert!(text.1.x > 0.0 && text.1.y > 0.0, "the line has real size");
+        assert!(
+            text.0.y > 300.0 && text.0.y < 600.0,
+            "the message sits under the middle of the window, not off it: {:?}",
+            text.0
+        );
+        // The line is laid out inside the window, so nothing of it is clipped.
+        for clipped in &output.shapes {
+            assert!(clipped
+                .clip_rect
+                .contains_rect(Rect::from_min_size(text.0, text.1)));
+        }
+        output.textures_delta.clear();
     }
 }

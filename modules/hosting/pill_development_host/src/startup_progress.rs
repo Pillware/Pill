@@ -150,14 +150,16 @@ pub(crate) fn mark_building(module: &str) {
     );
 }
 
-/// Reports that `module`'s artifact is being loaded.
-#[allow(dead_code)]
+/// Reports that `module`'s artifact is being loaded, and draws the splash for
+/// it: a load happens inside one start call, so without a tick from here the
+/// line naming the module would only appear once the next module finished.
 pub(crate) fn mark_loading(module: &str) {
     mark(
         module,
         StartupModuleState::Loading,
         Some(StartupStep::Loading),
     );
+    tick();
 }
 
 /// Reports that `module` has loaded: its section is now filled.

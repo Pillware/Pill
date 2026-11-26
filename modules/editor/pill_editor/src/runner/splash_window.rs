@@ -56,9 +56,20 @@ pub(super) struct SplashWindow {
     overlay: Option<OverlaySurface>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The editor's own renderer, kept only to hand it back untouched.
     renderer: egui_wgpu::Renderer,
+    /// The renderer this splash draws through.
+    ///
+    /// It is the splash's own because egui numbers every context's font atlas
+    /// the same (`TextureId::Managed(0)`): sharing one renderer with the
+    /// editor would make the two atlases overwrite each other, and the splash -
+    /// whose glyphs are then missing from the atlas that won - would paint its
+    /// panel and bar but none of its text.
+    splash_renderer: egui_wgpu::Renderer,
     show_after_seconds: f32,
     reported: bool,
+    /// The line the splash last named, so a change is logged once.
+    reported_message: Option<String>,
 }
 
 impl SplashWindow {
@@ -83,11 +94,17 @@ impl SplashWindow {
             size,
             scale_factor,
             overlay,
-            device,
+            device: device.clone(),
             queue,
             renderer,
+            splash_renderer: egui_wgpu::Renderer::new(
+                &device,
+                EDITOR_FORMAT,
+                egui_wgpu::RendererOptions::default(),
+            ),
             show_after_seconds,
             reported: false,
+            reported_message: None,
         }
     }
 
@@ -133,7 +150,7 @@ impl SplashWindow {
         if let Err(error) = overlay.render(
             &self.device,
             &self.queue,
-            &mut self.renderer,
+            &mut self.splash_renderer,
             &frame.meshes,
             frame.textures,
             frame.pixels_per_point,
@@ -152,6 +169,18 @@ impl SplashWindow {
                 posture = posture_name(progress.posture),
                 modules = progress.modules.len(),
                 "[editor] splash shown"
+            );
+        }
+        // The line under the bar, once per change: what the splash tells the
+        // person it is doing, and the proof that the module being built or
+        // loaded reached it.
+        let message = pill_editor_core::splash::message(&progress);
+        if self.reported_message.as_deref() != Some(message.as_str()) {
+            self.reported_message = Some(message.clone());
+            info!(
+                target: telemetry_target::EDITOR,
+                text = %message,
+                "[editor] splash message"
             );
         }
     }

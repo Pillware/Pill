@@ -131,6 +131,11 @@ mod slot {
 
             // Step 2: Load a uniquely named copy, so the next compilation can
             // replace the build output while this generation stays mapped.
+            //
+            // The load is reported to the splash: a start whose modules were
+            // already built compiles nothing, and a bar with no line naming
+            // what it is doing reads as a stall.
+            crate::startup_progress::mark_loading(&extension_config.name);
             let module_library = NativeLibrary::load_copy(
                 &module_output_path,
                 workspace_root,
