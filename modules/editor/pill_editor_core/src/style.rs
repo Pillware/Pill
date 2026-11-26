@@ -375,6 +375,30 @@ pub fn mix(from: Color32, to: Color32, along: f32) -> Color32 {
     )
 }
 
+/// One theme colour as the linear-light RGBA a renderer draws with.
+///
+/// A theme colour is sRGB, which is what egui paints; a renderer's target takes
+/// linear light, so every colour that leaves this crate for a renderer goes
+/// through here - the one conversion, next to the one place allowed to build a
+/// colour.
+pub fn linear(color: Color32) -> [f32; 4] {
+    /// One sRGB-encoded channel as linear light.
+    fn channel(value: u8) -> f32 {
+        let srgb = f32::from(value) / 255.0;
+        if srgb <= 0.04045 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    [
+        channel(color.r()),
+        channel(color.g()),
+        channel(color.b()),
+        f32::from(color.a()) / 255.0,
+    ]
+}
+
 /// Paints the selected row's tinted background and its left accent bar over
 /// `rect`.
 ///

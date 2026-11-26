@@ -117,8 +117,8 @@ impl EditorWindow {
         // toasts and Problems rows.
         self.fold_host_notices();
         // Step 2c2: where each visible entity appears in each visible scene
-        // view, for the shell's badges.
-        self.publish_badges();
+        // view, for the shell's badges and the renderer's icons.
+        self.publish_icons();
         // Step 2d: the document's title is reported when it changes, so the log
         // names the scene the session holds. The window's own title names the
         // project instead.

@@ -345,6 +345,15 @@ pub(super) struct EditorWindow {
     /// The entity badges this frame's scene views draw:
     /// every visible view's entities, projected to logical points.
     pub(super) badges: Vec<ShellBadge>,
+    /// The icon sheet every badge is sampled from, built on the first frame a
+    /// badge exists and kept for the session.
+    pub(super) icon_sheet: Option<pill_editor_core::icon_sheet::IconSheet>,
+    /// Whether the sheet was rasterized already, so a face that failed to load
+    /// is not retried every frame.
+    pub(super) icon_sheet_built: bool,
+    /// How many surfaces and icons were published last, so the log reports a
+    /// change rather than every frame.
+    pub(super) published_icons: Option<(usize, usize)>,
     /// Whether the last decision left the loop polling. The
     /// `[editor] frame idle` line appears once per transition.
     pub(super) polling: bool,
@@ -806,6 +815,9 @@ impl EditorWindow {
             render_previews: false,
             preview_in_flight: std::collections::HashMap::new(),
             badges: Vec::new(),
+            icon_sheet: None,
+            icon_sheet_built: false,
+            published_icons: None,
             gizmo_guides: None,
             gizmo_logged: None,
             synthetic_press_ids: Vec::new(),

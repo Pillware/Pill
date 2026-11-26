@@ -2866,6 +2866,7 @@ dependencies = [
  "pill_input",
  "pill_player",
  "pill_renderer_api",
+ "pill_ui_frame",
  "pill_ui_theme",
  "png",
  "serde_json",

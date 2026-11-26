@@ -29,6 +29,8 @@
 //!   the editor draws, picks, drags and undoes them.
 //! - Own which icon a type shows ([`editor_icons`]): the declarations an editor
 //!   module makes and the one lookup every icon surface asks.
+//! - Rasterize every icon once ([`icon_sheet`]) into the image a renderer draws
+//!   a scene badge from.
 //! - Declare the layout persistence failures ([`error`]).
 //!
 //! # Design
@@ -123,6 +125,9 @@ pub mod history;
 /// The editor API an `_editor` crate registers against: callbacks for the
 /// editor's edits, their context and the drain's dispatch.
 pub mod hooks;
+/// Every icon rasterized once into one image a renderer uploads, so a badge can
+/// be drawn depth-tested outside this crate.
+pub mod icon_sheet;
 /// Phosphor's icons: the fonts, the glyphs and the duotone painting.
 pub mod icons;
 /// The bridge from the shell's own window events to egui's input.

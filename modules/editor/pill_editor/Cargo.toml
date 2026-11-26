@@ -57,6 +57,9 @@ egui-wgpu = "0.36.2"
 # on the resource types' identity across a reload; consumed by both the
 # executable's fallback UI and the reloadable shell.
 pill_editor_core = { path = "../pill_editor_core" }
+# The whole-image texture the icon sheet travels to a renderer in: the same
+# type the UI painter uploads by, so one contract carries both.
+pill_ui_frame = { path = "../../rendering/pill_ui_frame" }
 # The theme tokens and the `.theme` asset the editor's look is built from
 # (W-0127): this executable is the side that resolves the layers - the user's
 # file and the project's `res/editor/` file - and the shell installs the merge.

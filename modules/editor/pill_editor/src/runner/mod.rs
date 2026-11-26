@@ -101,6 +101,7 @@ use pill_player::{
     TransformComponent, WindowedFrameDriver,
 };
 use pill_renderer_api::debug_draw::{DebugDraw, DebugStyle};
+use pill_renderer_api::editor::icons::{editor_icons_mut, IconQuad, IconShape, SHEET_TEXTURE_ID};
 use pill_renderer_api::editor::{
     editor_view_surfaces, PickHit, PickRequests, PickResults, SelectionOutlines,
 };
@@ -1484,26 +1485,37 @@ impl EditorWindow {
         }
     }
 
-    /// Project every visible entity into every visible scene view, for the
-    /// shell's badges.
+    /// Project every visible entity into every visible scene view, and publish
+    /// what each one shows: the shell's clickable badges and the icons a
+    /// renderer draws in the scene's depth.
     ///
     /// Only this side can say where an entity appears on screen, because it
     /// owns the views' cameras and the renderer's projection terms. Each view
     /// is capped at [`pill_editor_core::boundary::BADGES_PER_VIEW_MAX`], and an
     /// entity behind the camera or outside the viewport is left out, so the
     /// overlay stays readable instead of covering the scene with chips.
-    fn publish_badges(&mut self) {
+    ///
+    /// The icon and the colour come from the same snapshot the shell draws
+    /// from, so a badge and an Inspector section never disagree about a type's
+    /// icon; the sheet is rasterized once, on the first frame a badge exists.
+    fn publish_icons(&mut self) {
         self.badges.clear();
+        self.ensure_icon_sheet();
         // Read every translation once, so each view projects the same list
         // instead of reading the world again.
         let entity_translations = self.entity_translations();
+        let badges_by_entity = self.badge_marks();
+        let selected = self.selected_entities();
+        let mut quads: std::collections::BTreeMap<SurfaceId, Vec<IconQuad>> =
+            std::collections::BTreeMap::new();
         for view in 0..self.views.len() {
-            if self.views[view]
-                .as_ref()
-                .is_none_or(|scene| !scene.window.visible)
-            {
+            let Some(scene) = self.views[view].as_ref() else {
+                continue;
+            };
+            if !scene.window.visible {
                 continue;
             }
+            let surface = scene.surface_id;
             // The view's camera terms, taken once for every entity it places.
             let Some(projection) = self.screen_projection(view) else {
                 continue;
@@ -1527,9 +1539,140 @@ impl EditorWindow {
                     y: (origin_y + y) / self.scale_factor,
                     entity,
                 });
+                if let Some(mark) = badges_by_entity.get(&entity) {
+                    quads.entry(surface).or_default().push(IconQuad {
+                        world_position: translation,
+                        size_pixels: self.badge_size_pixels(),
+                        uv: mark.uv,
+                        shape: mark.shape,
+                        tint: if selected.contains(&entity) {
+                            pill_editor_core::style::linear(pill_editor_core::style::danger())
+                        } else {
+                            pill_editor_core::style::linear(pill_editor_core::style::text())
+                        },
+                        brightness: 1.0,
+                    });
+                }
                 drawn += 1;
             }
         }
+        self.publish_icon_quads(quads);
+    }
+
+    /// Builds the icon sheet once, on the first frame it is needed.
+    fn ensure_icon_sheet(&mut self) {
+        if self.icon_sheet_built {
+            return;
+        }
+        self.icon_sheet_built = true;
+        self.icon_sheet = pill_editor_core::icon_sheet::rasterize();
+        match self.icon_sheet.as_ref() {
+            Some(sheet) => pill_core::info!(
+                target: telemetry_target::EDITOR,
+                width = sheet.width(),
+                height = sheet.height(),
+                revision = sheet.revision(),
+                "[editor] icon sheet built"
+            ),
+            None => pill_core::warn!(
+                target: telemetry_target::EDITOR,
+                "[editor] icon sheet refused: the vendored faces did not load"
+            ),
+        }
+    }
+
+    /// The mark each badged entity shows: the icon its types resolve to, or the
+    /// plain dot an entity no declaration covers gets.
+    fn badge_marks(&self) -> std::collections::HashMap<Entity, BadgeMark> {
+        let world = self.host.host().engine().world();
+        let Some(snapshot) = world.get_resource::<pill_editor_core::editor_state::EditorSnapshot>()
+        else {
+            return std::collections::HashMap::new();
+        };
+        let mut marks = std::collections::HashMap::new();
+        for entry in &snapshot.entities {
+            let mark = match pill_editor_core::editor_icons::resolved_badge_icon(
+                &snapshot.icons,
+                &entry.component_types,
+                &entry.archetype_label,
+            ) {
+                Some(icon) => BadgeMark {
+                    shape: IconShape::Sheet,
+                    uv: self
+                        .icon_sheet
+                        .as_ref()
+                        .map(|sheet| sheet.uv(icon))
+                        .unwrap_or([0.0; 4]),
+                },
+                None => BadgeMark {
+                    shape: IconShape::Dot,
+                    uv: [0.0; 4],
+                },
+            };
+            marks.insert(entry.entity, mark);
+        }
+        marks
+    }
+
+    /// The entities the shared selection holds.
+    fn selected_entities(&self) -> std::collections::HashSet<Entity> {
+        self.host
+            .host()
+            .engine()
+            .world()
+            .get_resource::<pill_editor_core::editor_state::EditorSelection>()
+            .map(|selection| selection.entities().iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The side of one icon's quad, in the surface's pixels.
+    ///
+    /// The icon size preference is in logical points, so it follows the display
+    /// scale, and the sheet's margin is divided out so the mark itself draws at
+    /// that size rather than at the cell's.
+    fn badge_size_pixels(&self) -> f32 {
+        let points = self
+            .host
+            .host()
+            .engine()
+            .world()
+            .get_resource::<pill_editor_core::editor_state::EditorSnapshot>()
+            .map(|snapshot| snapshot.preferences.gizmo_icon_size)
+            .unwrap_or(pill_editor_core::preferences::GIZMO_ICON_SIZE_DEFAULT);
+        points * self.scale_factor / pill_editor_core::icon_sheet::SHEET_MARK_FRACTION
+    }
+
+    /// Writes the sheet and the quads where a renderer reads them.
+    fn publish_icon_quads(&mut self, quads: std::collections::BTreeMap<SurfaceId, Vec<IconQuad>>) {
+        let sheet = self
+            .icon_sheet
+            .as_ref()
+            .map(|sheet| pill_ui_frame::UiTexture {
+                id: SHEET_TEXTURE_ID,
+                width: sheet.width(),
+                height: sheet.height(),
+                revision: sheet.revision(),
+                pixels: sheet.pixel_arc(),
+                filter: pill_ui_frame::UiTextureFilter::Linear,
+            });
+        let surfaces = quads.len();
+        let count: usize = quads.values().map(Vec::len).sum();
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let icons = editor_icons_mut(world);
+        icons.sheet = sheet;
+        icons.quads = quads;
+        let published = (surfaces, count);
+        if self.published_icons == Some(published) {
+            return;
+        }
+        self.published_icons = Some(published);
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            surfaces,
+            quads = count,
+            sheet = self.icon_sheet.is_some(),
+            "[editor] icon quads"
+        );
     }
 
     /// Every live entity that carries a transform, with its world translation,
@@ -4218,6 +4361,18 @@ impl EditorWindow {
 // =============================================================================
 // Scene Views
 // =============================================================================
+
+/// The mark one badged entity shows.
+///
+/// The renderer draws it, so this is plain data: which cell of the sheet to
+/// sample, or the dot an entity no declaration covers gets.
+#[derive(Clone, Copy, Debug)]
+struct BadgeMark {
+    /// What the quad draws.
+    shape: IconShape,
+    /// The sheet's cell for the icon: left, top, right and bottom.
+    uv: [f32; 4],
+}
 
 /// One scene view: its child window and its renderer surface.
 struct SceneView {

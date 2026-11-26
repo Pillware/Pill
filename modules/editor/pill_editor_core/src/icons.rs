@@ -57,10 +57,10 @@ const ICON_LABEL_GAP: f32 = 6.0;
 const HOVER_BRIGHTEN_AMOUNT: u8 = 14;
 
 /// The regular-weight font, as the package shipped it.
-const REGULAR_FONT: &[u8] = include_bytes!("../assets/Phosphor.ttf");
+pub(crate) const REGULAR_FONT: &[u8] = include_bytes!("../assets/Phosphor.ttf");
 
 /// The duotone font, as the package shipped it.
-const DUOTONE_FONT: &[u8] = include_bytes!("../assets/Phosphor-Duotone.ttf");
+pub(crate) const DUOTONE_FONT: &[u8] = include_bytes!("../assets/Phosphor-Duotone.ttf");
 
 /// The key the regular face is registered under.
 pub const REGULAR_KEY: &str = "phosphor";
@@ -299,6 +299,17 @@ impl Icon {
     /// the line art one codepoint further.
     pub fn duotone(self) -> (char, char) {
         (glyph(self.codepoint()), glyph(self.codepoint() + 1))
+    }
+
+    /// The icon's position in [`Self::ALL`].
+    ///
+    /// The icon sheet lays its cells out in that order, so an icon's cell is
+    /// found by this number instead of by a table of its own.
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|icon| *icon == self)
+            .expect("every icon is in ALL")
     }
 }
 
