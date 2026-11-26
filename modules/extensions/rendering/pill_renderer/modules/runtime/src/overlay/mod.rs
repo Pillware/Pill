@@ -1083,20 +1083,24 @@ impl Overlay {
             || icon_dimmed_buffer.is_some()
             || grid.is_some();
         // What this surface's icons came to, logged once per change: the
-        // evidence that the editor's marks reached the scene's depth, and how
-        // much of them the scene is in front of.
+        // evidence that the editor's marks reached the scene's depth. Both
+        // lists hold every quad - the depth buffer decides per pixel which of
+        // the two a fragment belongs to - so the count of what was drawn is the
+        // whole of what a log can say about them.
         let icon_report = (
             icon_tested_count / 6,
             icon_dimmed_count / 6,
             overlay_frame.surface as i32,
         );
-        if (icon_report.0 > 0 || icon_report.1 > 0) && self.logged_icons != Some(icon_report) {
+        if icon_report.0 > 0 && self.logged_icons != Some(icon_report) {
             self.logged_icons = Some(icon_report);
+            let sheet = self.icon_sheet.is_some();
             pill_core::info!(
                 target: telemetry_target::RENDERING,
                 surface = overlay_frame.surface,
                 drawn = icon_report.0,
-                dimmed = icon_report.1,
+                covered = icon_report.1,
+                sheet,
                 "[render] icon quads"
             );
         }
@@ -1927,6 +1931,80 @@ mod tests {
             dimmed[0].color[0] < tested[0].color[0],
             "the covered part is muted"
         );
+    }
+
+    /// The editor's icons become two vertex sets: the depth-tested one the
+    /// scene's own depth decides, and the covered one, muted and checkered the
+    /// way a dimmed line is.
+    #[test]
+    fn scene_icons_split_into_the_tested_list_and_the_covered_one() {
+        let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let icons = [IconQuad {
+            world_position: [0.0, 0.0, -5.0],
+            size_pixels: 16.0,
+            uv: [0.25, 0.5, 0.5, 0.75],
+            shape: IconShape::Sheet,
+            tint: [0.8, 0.4, 0.2, 1.0],
+            brightness: 1.0,
+        }];
+        let (tested, dimmed) = icon_vertices(&icons, &projection, (100.0, 100.0));
+        assert_eq!(tested.len(), 6, "one quad is two triangles");
+        assert_eq!(dimmed.len(), 6, "the covered copy is queued as well");
+        assert_eq!(
+            tested[0].uv,
+            [0.25, 0.5],
+            "the first corner samples the cell's left edge at its top"
+        );
+        assert_eq!(
+            tested[2].uv,
+            [0.5, 0.75],
+            "the far corner samples the cell's right edge at its bottom"
+        );
+        assert_eq!(tested[0].parameters[0], 1.0, "the brightness it carried");
+        assert_eq!(tested[0].parameters[1], 0.0, "a sheet cell, not the dot");
+        let brightness = HiddenLook::default().brightness.clamp(0.0, 1.0);
+        assert!((dimmed[0].tint[0] - 0.8 * brightness).abs() < 1e-6);
+        assert!(
+            dimmed[0].tint[0] < tested[0].tint[0],
+            "the covered copy is muted"
+        );
+        assert_eq!(
+            dimmed[0].tint[3], tested[0].tint[3],
+            "the mark keeps the alpha it was given"
+        );
+    }
+
+    /// An entity no declaration covers draws the plain dot, which reads no
+    /// cell; an icon whose point is behind the camera draws nothing at all, and
+    /// a surface with no icons asks for no draw.
+    #[test]
+    fn a_dot_icon_and_an_icon_behind_the_camera() {
+        let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let dot = IconQuad {
+            world_position: [0.0, 0.0, -5.0],
+            size_pixels: 12.0,
+            uv: [0.0; 4],
+            shape: IconShape::Dot,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            brightness: 0.8,
+        };
+        let (tested, dimmed) = icon_vertices(&[dot], &projection, (100.0, 100.0));
+        assert_eq!(tested.len(), 6, "the dot is one quad");
+        assert_eq!(tested[0].parameters[1], 1.0, "the shader draws the dot");
+        assert_eq!(
+            tested[0].parameters[0], 0.8,
+            "at the brightness it was sent"
+        );
+        assert_eq!(dimmed.len(), 6, "and it is depth-tested like a sheet cell");
+
+        let behind = IconQuad {
+            world_position: [0.0, 0.0, 2.0],
+            ..dot
+        };
+        let (hidden, hidden_dimmed) = icon_vertices(&[behind], &projection, (100.0, 100.0));
+        assert!(hidden.is_empty() && hidden_dimmed.is_empty());
+        let (none, none_dimmed) = icon_vertices(&[], &projection, (100.0, 100.0));
+        assert!(none.is_empty() && none_dimmed.is_empty());
     }
 
     /// A surface that is not an editor view draws the project's own debug

@@ -944,9 +944,14 @@ impl EditorWindow {
         self.repaint_after = repaint_after;
         // The badge the pointer is over and the one it is pressing. The renderer
         // draws the marks before the shell's next pass runs, so these reach it
-        // on the frame after they change.
+        // on the frame after they change - which is why a change here asks for
+        // that frame rather than waiting for the next unrelated redraw.
+        let badges_changed = self.hot_badge != hot_badge || self.pressed_badge != pressed_badge;
         self.hot_badge = hot_badge;
         self.pressed_badge = pressed_badge;
+        if badges_changed {
+            self.demand.badge = true;
+        }
         // Each scene viewport follows its dock rectangle, so the views track
         // the layout while a splitter is dragged, and a viewport whose tab is
         // not shown hides its window. The list has one slot per view the dock

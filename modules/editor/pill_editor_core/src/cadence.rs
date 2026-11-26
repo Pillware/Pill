@@ -70,6 +70,11 @@ pub struct FrameDemand {
     pub animating: bool,
     /// egui asked for a repaint at its own pace.
     pub repaint_requested: bool,
+    /// The pointer's scene badge changed - it went over one, pressed one or
+    /// left it. The renderer builds its picture before the shell reports the
+    /// state, so the style it carries lands on the following frame, and that
+    /// frame is owed whether or not anything else asks for it.
+    pub badge: bool,
 }
 
 impl FrameDemand {
@@ -81,15 +86,16 @@ impl FrameDemand {
             || self.resized
             || self.animating
             || self.repaint_requested
+            || self.badge
     }
 
-    /// Whether input, a scripted command, a changed snapshot or a resize asked
-    /// for the frame.
+    /// Whether input, a scripted command, a changed snapshot, a resize or a
+    /// changed badge asked for the frame.
     ///
     /// The other two reasons - something moving and egui's repaint request -
     /// are checked separately by [`Cadence::decide`].
     pub fn urgent(&self) -> bool {
-        self.input || self.scripted || self.snapshot || self.resized
+        self.input || self.scripted || self.snapshot || self.resized || self.badge
     }
 }
 
@@ -223,6 +229,10 @@ mod tests {
             },
             FrameDemand {
                 resized: true,
+                ..FrameDemand::default()
+            },
+            FrameDemand {
+                badge: true,
                 ..FrameDemand::default()
             },
         ] {

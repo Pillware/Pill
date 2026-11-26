@@ -67,6 +67,14 @@ FRAME_IDLE_TOKEN = "[editor] frame idle"
 CURSOR_ICON_TOKEN = "[editor] cursor icon"
 SCENE_BADGE_RECT_TOKEN = "[editor] scene badge rect"
 SCENE_BADGE_TOKEN = "[editor] scene badge"
+# The scene icons: the executable published them (how many surfaces and quads,
+# and whether the sheet was built), the renderer drew them on a surface (both
+# the depth-tested list and the one the scene's geometry covers, with the
+# sheet's upload state), and the pointer's badge state changed - the hovered and
+# pressed entity plus the brightness the style gives the mark under the pointer.
+ICON_QUADS_TOKEN = "[editor] icon quads"
+RENDER_ICON_QUADS_TOKEN = "[render] icon quads"
+BADGE_STATE_TOKEN = "[editor] badge state"
 PREVIEW_REQUESTED_TOKEN = "[editor] preview requested"
 PREVIEW_READY_TOKEN = "[editor] preview ready"
 # What a preview drew through: the renderer names the asset's kind and the

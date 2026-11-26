@@ -8,6 +8,7 @@ import re
 
 from core import log_layout
 from core.editor_log_tokens import (
+    BADGE_STATE_TOKEN,
     COMMAND_NO_ACTION_TOKEN,
     CONSOLE_DUMP_TOKEN,
     CONSOLE_FILTER_TOKEN,
@@ -27,6 +28,7 @@ from core.editor_log_tokens import (
     HISTORY_PUSH_TOKEN,
     HISTORY_REDO_TOKEN,
     HISTORY_UNDO_TOKEN,
+    ICON_QUADS_TOKEN,
     INSPECTOR_HEADER_TOKEN,
     KEY_INJECTED_TOKEN,
     MENU_ACTION_TOKEN,
@@ -39,6 +41,7 @@ from core.editor_log_tokens import (
     PREVIEW_DREW_TOKEN,
     PREVIEW_READY_TOKEN,
     PREVIEW_REQUESTED_TOKEN,
+    RENDER_ICON_QUADS_TOKEN,
     SCENE_BADGE_RECT_TOKEN,
     SCENE_BADGE_TOKEN,
     SCENE_PICK_HANDLE_TOKEN,
@@ -169,6 +172,38 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         begin,
     )
     print_ok(f"scene badge {badge_entity} clicked at ({badge_x:.0f}, {badge_y:.0f})")
+
+    # The scene icons: the renderer draws the badges in the scene's own depth,
+    # so a mark the geometry hides is dimmed and checkered instead of being
+    # painted over the picture. Three lines tell the story before any pixel
+    # does - the executable published the quads and the sheet, the renderer drew
+    # them on a surface (both the depth-tested list and the covered one), and
+    # the pointer's hover and press reached the marks as a brighter style.
+    # The first two lines are published once per change, so they may already be
+    # in the log: they are read from the whole run rather than from a point in it.
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(ICON_QUADS_TOKEN), r"\s+surfaces=[1-9]\d*\s+quads=[1-9]\d*\s+sheet=true"),
+        60,
+        "the executable's icon quads",
+    )
+    print_ok("the executable published its icon quads")
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(RENDER_ICON_QUADS_TOKEN), r"\s+surface=\d+\s+drawn=[1-9]\d*\s+covered=[1-9]\d*\s+sheet=(true|false)"),
+        60,
+        "the renderer's icon quads",
+    )
+    rendered = re.search(
+        log_layout.message_then_fields_pattern(re.escape(RENDER_ICON_QUADS_TOKEN), r"\s+surface=\d+\s+drawn=(\d+)\s+covered=(\d+)\s+sheet=(true|false)"),
+        session.read_since(0),
+    )
+    assert rendered, "the renderer's icon line carried no counts"
+    drawn_icons = int(rendered.group(1))
+    covered_icons = int(rendered.group(2))
+    print_ok(
+        "the renderer drew {} icon quads, {} of them also queued for the covered pass".format(
+            drawn_icons, covered_icons
+        )
+    )
     # The badge moved the shared selection; the steps below read the
     # entity the scene pick made, so it goes back on it here.
     restored = session.length()
@@ -178,6 +213,108 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         60,
         "the picked entity selected again",
         restored,
+    )
+
+    # The pointer's answer on a mark: a hover brightens an icon and a press
+    # brightens it further, while a selected entity keeps the selection's colour
+    # whatever the pointer does - so this drives a badge whose entity is not the
+    # one the selection holds. The state reaches the marks a frame later (the
+    # renderer builds the picture before the shell reports the pointer), so each
+    # state is read from its own line rather than assumed on the frame the move
+    # was sent.
+    badged_entities = re.findall(
+        log_layout.message_then_fields_pattern(
+            re.escape(SCENE_BADGE_RECT_TOKEN), r"\s+view=\d+\s+entity=(\S+)\s+min_x="
+        ),
+        session.read_since(state.badge_begin),
+    )
+    pointer_entity = next(
+        (entity for entity in badged_entities if entity != state.picked_entity), None
+    )
+    assert pointer_entity, "no badge belonged to an entity the selection does not hold"
+    pointer_rect = newest_badge_rect(session, pointer_entity, state.badge_begin)
+    pointer_x = (pointer_rect[0] + pointer_rect[2]) * 0.5
+    pointer_y = (pointer_rect[1] + pointer_rect[3]) * 0.5
+    # The click above left the pointer on a badge, and the state line only
+    # reports a change: leaving first makes the hover below a transition the log
+    # carries. The pointer is parked somewhere in the shell's own chrome, where
+    # no badge is.
+    previous_states = re.findall(
+        log_layout.message_then_fields_pattern(
+            re.escape(BADGE_STATE_TOKEN), r"\s+hot=(\S+)\s+hot_brightness=([\d.]+)\s+pressed=(\S+)"
+        ),
+        session.read_since(0),
+    )
+    if previous_states and previous_states[-1][0] != "none":
+        cleared = session.length()
+        session.send("hover ui 5 5")
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(BADGE_STATE_TOKEN), r"\s+hot=none\s+hot_brightness=[\d.]+\s+pressed=none"
+            ),
+            30,
+            "the pointer leaving the badge it clicked",
+            cleared,
+        )
+    hover_pattern = log_layout.message_then_fields_pattern(
+        re.escape(BADGE_STATE_TOKEN),
+        rf"\s+hot={re.escape(pointer_entity)}\s+hot_brightness=([\d.]+)\s+pressed=none",
+    )
+    hover_begin = session.length()
+    session.send(f"hover ui {pointer_x:.0f} {pointer_y:.0f}")
+    session.wait(hover_pattern, 30, "the badge the pointer is over", hover_begin)
+    hovered = re.search(hover_pattern, session.read_since(hover_begin))
+    assert hovered, "the hover's line carried no brightness"
+    hovered_brightness = float(hovered.group(1))
+    print_ok("hovering badge {} brightened it to {:.2f}".format(pointer_entity, hovered_brightness))
+
+    # A press is the gesture the suite already uses on the panels' drag handles:
+    # the button goes down on the mark, moves nothing and comes back up, so the
+    # frames in between are the ones a pressed icon is drawn on.
+    press_pattern = log_layout.message_then_fields_pattern(
+        re.escape(BADGE_STATE_TOKEN),
+        rf"\s+hot={re.escape(pointer_entity)}\s+hot_brightness=([\d.]+)\s+pressed={re.escape(pointer_entity)}",
+    )
+    press_begin = session.length()
+    session.send(f"drag {pointer_x:.0f} {pointer_y:.0f} {pointer_x:.0f} {pointer_y:.0f}")
+    session.wait(press_pattern, 30, "the badge being pressed", press_begin)
+    pressed = re.search(press_pattern, session.read_since(press_begin))
+    assert pressed, "the press's line carried no brightness"
+    pressed_brightness = float(pressed.group(1))
+    assert pressed_brightness > hovered_brightness, (
+        "a press has to read stronger than a hover: {} -> {}".format(
+            hovered_brightness, pressed_brightness
+        )
+    )
+    print_ok(
+        "pressing badge {} brightened it further, to {:.2f}".format(
+            pointer_entity, pressed_brightness
+        )
+    )
+
+    # The pointer leaving returns the mark to its idle style, the quietest a
+    # badge is ever drawn.
+    clear_begin = session.length()
+    session.send("hover ui 5 5")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(BADGE_STATE_TOKEN), r"\s+hot=none\s+hot_brightness=[\d.]+\s+pressed=none"
+        ),
+        30,
+        "the pointer leaving the badge",
+        clear_begin,
+    )
+    print_ok("the pointer left the badge and the mark went back to its idle style")
+    # The press above clicked the badge, so the selection is the entity that
+    # badge marks; the steps below read the entity the scene pick made, and it
+    # goes back on it here.
+    pressed_begin = session.length()
+    session.send(f"select entity {state.picked_entity}")
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(SELECTION_CHANGED_TOKEN), rf"\s+entity={re.escape(state.picked_entity)}"),
+        60,
+        "the picked entity selected again after the icon press",
+        pressed_begin,
     )
 
     # The asset previews: the preference turns them on,

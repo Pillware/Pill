@@ -50,15 +50,18 @@ fn an_empty_list_drops_the_surface() {
 
 #[test]
 fn the_sheet_is_what_makes_the_value_worth_sending() {
-    let mut icons = EditorIcons::default();
-    icons.sheet = Some(UiTexture {
+    let sheet = UiTexture {
         id: SHEET_TEXTURE_ID,
         width: 512,
         height: 320,
         revision: 1,
         pixels: std::sync::Arc::from(vec![0u8; 4].into_boxed_slice()),
         filter: pill_ui_frame::UiTextureFilter::Linear,
-    });
+    };
+    let icons = EditorIcons {
+        sheet: Some(sheet),
+        ..Default::default()
+    };
     assert!(!icons.is_empty());
     assert_eq!(
         icons.sheet.as_ref().map(|sheet| sheet.id),

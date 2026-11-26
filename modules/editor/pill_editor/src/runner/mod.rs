@@ -1515,6 +1515,7 @@ impl EditorWindow {
             pressed: pressed_badge,
         };
         let badge_size_pixels = self.badge_size_pixels();
+        self.report_badge_state(&state, &selected);
         let mut quads: std::collections::BTreeMap<SurfaceId, Vec<IconQuad>> =
             std::collections::BTreeMap::new();
         for view in 0..self.views.len() {
@@ -1549,13 +1550,15 @@ impl EditorWindow {
                     entity,
                 });
                 if let Some(mark) = badges_by_entity.get(&entity) {
+                    let (tint, brightness) =
+                        badge_style(&state, entity, selected.contains(&entity));
                     quads.entry(surface).or_default().push(IconQuad {
                         world_position: translation,
                         size_pixels: badge_size_pixels,
                         uv: mark.uv,
                         shape: mark.shape,
-                        tint: badge_tint(&state, entity, selected.contains(&entity)),
-                        brightness: 1.0,
+                        tint,
+                        brightness,
                     });
                 }
                 drawn += 1;
@@ -1634,6 +1637,41 @@ impl EditorWindow {
     /// last pass reported them.
     fn badge_states(&self) -> (Option<Entity>, Option<Entity>) {
         (self.hot_badge, self.pressed_badge)
+    }
+
+    /// Reports the pointer's badge state once per change, with the brightness
+    /// the style gives the mark it names.
+    ///
+    /// The state reaches the icons a frame after the shell sees it, so this is
+    /// the line that says when a hover or a press landed - and the brightness
+    /// says what it did, which is what a suite asserts instead of a pixel.
+    fn report_badge_state(
+        &mut self,
+        state: &BadgeState,
+        selected: &std::collections::HashSet<Entity>,
+    ) {
+        let published = (state.hot, state.pressed);
+        if self.published_badge_state == Some(published) {
+            return;
+        }
+        self.published_badge_state = Some(published);
+        let label = |entity: Option<Entity>| {
+            entity
+                .map(|entity| entity.to_string())
+                .unwrap_or_else(|| "none".to_string())
+        };
+        let brightness = |entity: Option<Entity>| {
+            entity
+                .map(|entity| badge_style(state, entity, selected.contains(&entity)).1)
+                .unwrap_or(1.0)
+        };
+        pill_core::info!(
+            target: telemetry_target::EDITOR,
+            hot = %label(state.hot),
+            hot_brightness = brightness(state.hot),
+            pressed = %label(state.pressed),
+            "[editor] badge state"
+        );
     }
 
     /// The side of one icon's quad, in the surface's pixels.
@@ -4394,22 +4432,37 @@ struct BadgeState {
     pressed: Option<Entity>,
 }
 
-/// The style one badge is drawn in.
+/// How much of its colour an idle badge keeps.
+const IDLE_BADGE_BRIGHTNESS: f32 = 0.8;
+/// How much of its colour a badge under the pointer keeps.
+const HOVERED_BADGE_BRIGHTNESS: f32 = 1.0;
+/// How much of its colour a badge being pressed keeps: more than a hover, so
+/// the press is the brightest the mark ever is.
+const PRESSED_BADGE_BRIGHTNESS: f32 = 1.25;
+
+/// The style one badge is drawn in: the colour of its mark and how much of that
+/// colour it keeps.
 ///
 /// A selected entity keeps the theme's danger colour whatever the pointer does;
 /// otherwise a press takes the accent, a hover the strong text colour and the
-/// rest the ordinary one. The covered pass dims whichever it is.
-fn badge_tint(state: &BadgeState, entity: Entity, selected: bool) -> [f32; 4] {
-    let colour = if selected {
-        pill_editor_core::style::danger()
+/// rest the ordinary one. The brightness carries the rest of the state - an idle
+/// mark is the faintest, a hovered one full, a pressed one stronger still - so
+/// the pointer's answer reads even where two of those colours are close. The
+/// covered pass dims whichever it is.
+fn badge_style(state: &BadgeState, entity: Entity, selected: bool) -> ([f32; 4], f32) {
+    let (colour, brightness) = if selected {
+        (pill_editor_core::style::danger(), 1.0)
     } else if state.pressed == Some(entity) {
-        pill_editor_core::style::accent()
+        (pill_editor_core::style::accent(), PRESSED_BADGE_BRIGHTNESS)
     } else if state.hot == Some(entity) {
-        pill_editor_core::style::text_strong()
+        (
+            pill_editor_core::style::text_strong(),
+            HOVERED_BADGE_BRIGHTNESS,
+        )
     } else {
-        pill_editor_core::style::text()
+        (pill_editor_core::style::text(), IDLE_BADGE_BRIGHTNESS)
     };
-    pill_editor_core::style::linear(colour)
+    (pill_editor_core::style::linear(colour), brightness)
 }
 
 /// One scene view: its child window and its renderer surface.
@@ -5912,6 +5965,83 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(snapshot.changed_fields(&titled), "scene");
+    }
+
+    /// A badge's style follows the pointer: idle is the faintest, a hover is
+    /// full, a press is stronger still, and the selection's colour answers
+    /// whatever the pointer does.
+    #[test]
+    fn a_badge_style_follows_the_pointer() {
+        let entity = Entity::from_raw(7, 0);
+        let other = Entity::from_raw(9, 0);
+        let idle = badge_style(&BadgeState::default(), entity, false);
+        let hovered = badge_style(
+            &BadgeState {
+                hot: Some(entity),
+                ..Default::default()
+            },
+            entity,
+            false,
+        );
+        let hovered_elsewhere = badge_style(
+            &BadgeState {
+                hot: Some(other),
+                ..Default::default()
+            },
+            entity,
+            false,
+        );
+        let pressed = badge_style(
+            &BadgeState {
+                hot: Some(entity),
+                pressed: Some(entity),
+            },
+            entity,
+            false,
+        );
+        assert_eq!(
+            hovered_elsewhere, idle,
+            "a badge the pointer is not over keeps its idle style"
+        );
+        assert_eq!(
+            idle.0,
+            pill_editor_core::style::linear(pill_editor_core::style::text())
+        );
+        assert!(
+            idle.1 < hovered.1 && hovered.1 < pressed.1,
+            "a hover brightens the mark and a press brightens it further: {} {} {}",
+            idle.1,
+            hovered.1,
+            pressed.1
+        );
+        assert_eq!(
+            hovered.0,
+            pill_editor_core::style::linear(pill_editor_core::style::text_strong())
+        );
+        assert_eq!(
+            pressed.0,
+            pill_editor_core::style::linear(pill_editor_core::style::accent())
+        );
+
+        // The selection outranks both, so a selected mark never changes colour
+        // under the pointer.
+        let selected = badge_style(&BadgeState::default(), entity, true);
+        let selected_pressed = badge_style(
+            &BadgeState {
+                hot: Some(entity),
+                pressed: Some(entity),
+            },
+            entity,
+            true,
+        );
+        assert_eq!(selected, selected_pressed, "the selected style wins");
+        assert_eq!(
+            selected.0,
+            pill_editor_core::style::linear(pill_editor_core::style::danger())
+        );
+
+        // A cleared hover returns the mark to the idle style.
+        assert_eq!(badge_style(&BadgeState::default(), entity, false), idle);
     }
 
     /// A state file is read when its metadata moves, and not before - the
