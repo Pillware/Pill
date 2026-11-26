@@ -591,8 +591,13 @@ impl ApplicationHandler for EditorApplication {
             WindowEvent::CloseRequested => {
                 // A module's unsaved work holds the close back and opens the
                 // quit prompt; the prompt's answer quits through the frame.
+                //
+                // The window is not closed here: the quit flag ends the next
+                // frame, and `about_to_wait` runs the shutdown while the loop is
+                // still turning. Closing the window straight away would take the
+                // surface the closing splash draws its release into.
                 if is_main && !editor.hold_quit_for_unsaved_work() {
-                    event_loop.exit();
+                    editor.quit = true;
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -602,7 +607,9 @@ impl ApplicationHandler for EditorApplication {
                 match editor.frame(event_loop) {
                     Ok(should_exit) => {
                         if should_exit {
-                            event_loop.exit();
+                            // The shutdown itself runs in `about_to_wait`, so
+                            // the closing splash draws into a live window.
+                            editor.quit = true;
                         } else {
                             match editor.next_wake() {
                                 FrameWake::Immediate => {
@@ -788,11 +795,30 @@ impl ApplicationHandler for EditorApplication {
         }
     }
 
-    /// Run before the loop sleeps: wake the editor if its deadline has passed.
+    /// Run before the loop sleeps: the editor's shutdown, or a wake if its
+    /// deadline has passed.
+    ///
+    /// The closing splash draws the host releasing its modules, and it draws
+    /// through the window's own surface, so the shutdown runs here - inside a
+    /// turning loop, with the window still there - rather than after
+    /// `run_app` has returned and the window is being taken down with it. That
+    /// is why every way out sets the quit flag instead of exiting the loop
+    /// itself.
     ///
     /// The timed wake is what keeps an idle editor's Console tab and notices
     /// current without drawing frames the display never sees.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .editor_window
+            .as_ref()
+            .is_some_and(|editor| editor.quit)
+        {
+            if let Some(editor) = self.editor_window.take() {
+                editor.close();
+            }
+            event_loop.exit();
+            return;
+        }
         if self.wake_timer.take_due() {
             if let Some(editor) = &mut self.editor_window {
                 editor.window.request_redraw();
