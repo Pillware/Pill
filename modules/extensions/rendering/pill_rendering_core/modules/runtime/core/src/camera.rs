@@ -10,6 +10,9 @@
 //!   that is not positive, a far plane at or inside the near one ([`sanitize`]).
 //!   Without this, a matrix full of NaN values draws a blank frame with nothing
 //!   to trace it to.
+//! - The same for the size an orthographic camera covers, and the choice between
+//!   the two projections: [`orthographic_matrix`] beside [`projection_matrix`],
+//!   with [`sanitize_orthographic_height`] cleaning the size.
 //!
 //! # Design
 //!
@@ -99,13 +102,25 @@ impl CameraParameters {
         // would otherwise become an infinity or a NaN in the matrix, which
         // draws nothing and leaves no error to look at.
         let (vertical_fov, near, far, substitution_report) = sanitize(camera_component);
-        self.view_projection_matrix =
-            projection_matrix(vertical_fov, near, far, aspect) * view_matrix(transform_component);
+        // An orthographic view covers a world height instead of an angle, so
+        // its size is what has to be usable - the field of view it keeps for
+        // the switch back is not read at all here.
+        let (projection, orthographic_report) = if camera_component.orthographic {
+            let (height, report) = sanitize_orthographic_height(camera_component);
+            (orthographic_matrix(height, near, far, aspect), report)
+        } else {
+            (projection_matrix(vertical_fov, near, far, aspect), None)
+        };
+        self.view_projection_matrix = projection * view_matrix(transform_component);
 
         // Step 3: Invert the combined matrix. A skybox reads the inverse to
         // turn a pixel into the direction the camera looks along.
         self.inverse_view_projection_matrix = self.view_projection_matrix.inverse();
-        substitution_report
+        match (substitution_report, orthographic_report) {
+            (Some(fov), Some(height)) => Some(format!("{fov}; {height}")),
+            (Some(report), None) | (None, Some(report)) => Some(report),
+            (None, None) => None,
+        }
     }
 }
 
@@ -143,6 +158,45 @@ pub fn view_matrix(transform_component: &TransformComponent) -> Matrix4f {
 /// distance.
 pub fn projection_matrix(vertical_fov: f32, near: f32, far: f32, aspect: f32) -> Matrix4f {
     glam::camera::rh::proj::directx::perspective(vertical_fov.to_radians(), aspect, near, far)
+}
+
+/// Builds the orthographic matrix for wgpu's 0-to-1 depth range.
+///
+/// `height` is the world height the view covers from top to bottom, so the
+/// width is `height * aspect` and every parallel edge keeps its length on
+/// screen. The inputs are expected to come from [`sanitize`] and
+/// [`sanitize_orthographic_height`], so neither a zero size nor a zero thickness
+/// between the planes reaches the matrix.
+pub fn orthographic_matrix(height: f32, near: f32, far: f32, aspect: f32) -> Matrix4f {
+    let half_height = height * 0.5;
+    let half_width = half_height * aspect;
+    glam::camera::rh::proj::directx::orthographic(
+        -half_width,
+        half_width,
+        -half_height,
+        half_height,
+        near,
+        far,
+    )
+}
+
+/// Cleans up an orthographic camera's size and names what it replaced.
+///
+/// The matrix divides nothing by the size, but a height of zero would flatten
+/// the view to a line and a negative one would mirror the world, so anything
+/// that is not a finite positive number is replaced with the component's
+/// default. The returned text names the replacement, like [`sanitize`] does for
+/// the perspective inputs.
+pub fn sanitize_orthographic_height(camera_component: &CameraComponent) -> (f32, Option<String>) {
+    let height = camera_component.orthographic_height;
+    if height.is_finite() && height > 0.0 {
+        return (height, None);
+    }
+    let default_height = CameraComponent::default().orthographic_height;
+    (
+        default_height,
+        Some(format!("orthographic_height {height} is not positive")),
+    )
 }
 
 /// Cleans up the camera's projection inputs and names every value it replaced.
@@ -325,6 +379,109 @@ mod tests {
         assert!(
             (restored / restored.w - world).abs().max_element() < 1e-4,
             "{restored:?}"
+        );
+    }
+
+    /// An orthographic camera covers exactly the world height it names: a point
+    /// half that height above the middle lands on the top edge of the view.
+    #[test]
+    fn an_orthographic_view_covers_the_height_it_names() {
+        let mut parameters = CameraParameters::new();
+        let camera = CameraComponent {
+            orthographic: true,
+            orthographic_height: 8.0,
+            ..CameraComponent::default()
+        };
+        let transform = TransformComponent {
+            translation: [0.0, 0.0, 5.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            scale: [1.0; 3],
+        };
+        assert!(
+            parameters.update(&camera, &transform, 2.0).is_none(),
+            "an orthographic camera's values are usable"
+        );
+
+        let top_edge = parameters.view_projection_matrix * glam::Vec4::new(0.0, 4.0, 0.0, 1.0);
+        assert!(
+            (top_edge.y / top_edge.w - 1.0).abs() < 1e-5,
+            "the named height reaches the top edge of the view: {top_edge:?}"
+        );
+        // The aspect stretches the width, so a point half the width out along X
+        // lands on the right edge.
+        let right_edge = parameters.view_projection_matrix * glam::Vec4::new(8.0, 0.0, 0.0, 1.0);
+        assert!(
+            (right_edge.x / right_edge.w - 1.0).abs() < 1e-5,
+            "the aspect sets the width: {right_edge:?}"
+        );
+    }
+
+    /// Parallel edges keep their length in an orthographic view, which is the
+    /// difference the projection makes: two points at different depths, the same
+    /// distance apart, stay that far apart on screen.
+    #[test]
+    fn an_orthographic_view_keeps_parallel_edges_parallel() {
+        let mut parameters = CameraParameters::new();
+        let camera = CameraComponent {
+            orthographic: true,
+            ..CameraComponent::default()
+        };
+        let transform = TransformComponent::default();
+        parameters.update(&camera, &transform, 1.0);
+
+        let near_pair = parameters.view_projection_matrix * glam::Vec4::new(1.0, 0.0, -2.0, 1.0);
+        let far_pair = parameters.view_projection_matrix * glam::Vec4::new(1.0, 0.0, -40.0, 1.0);
+        assert!(
+            (near_pair.x / near_pair.w - far_pair.x / far_pair.w).abs() < 1e-5,
+            "the same offset is the same distance from the middle at any depth: \
+             {near_pair:?} {far_pair:?}"
+        );
+    }
+
+    /// A size the matrix cannot use is replaced with the default and named, and
+    /// the perspective field of view is not reported while it is not read.
+    #[test]
+    fn an_unusable_orthographic_height_is_replaced_and_named() {
+        let mut parameters = CameraParameters::new();
+        let camera = CameraComponent {
+            orthographic: true,
+            orthographic_height: 0.0,
+            vertical_fov: 20.0,
+            ..CameraComponent::default()
+        };
+        parameters.update(&camera, &TransformComponent::default(), 1.0);
+
+        let (height, report) = sanitize_orthographic_height(&camera);
+        assert_eq!(height, CameraComponent::default().orthographic_height);
+        assert!(report.is_some_and(|reason| reason.contains("orthographic_height")));
+
+        let mut bad = camera;
+        bad.orthographic_height = -4.0;
+        let report = CameraParameters::new()
+            .update(&bad, &TransformComponent::default(), 1.0)
+            .expect("the replaced height is reported");
+        assert!(report.contains("orthographic_height"), "{report}");
+        assert!(
+            !report.contains("vertical_fov"),
+            "the field of view is not read in an orthographic view: {report}"
+        );
+    }
+
+    /// A perspective camera keeps the matrix it had before orthographic
+    /// cameras existed: the same field of view gives the same projection.
+    #[test]
+    fn the_perspective_projection_is_unchanged() {
+        let mut parameters = CameraParameters::new();
+        let camera = CameraComponent {
+            orthographic_height: 3.0,
+            ..CameraComponent::default()
+        };
+        parameters.update(&camera, &TransformComponent::default(), 1.5);
+
+        let expected = projection_matrix(camera.vertical_fov, camera.near, camera.far, 1.5);
+        assert_eq!(
+            parameters.view_projection_matrix,
+            expected * view_matrix(&TransformComponent::default())
         );
     }
 }

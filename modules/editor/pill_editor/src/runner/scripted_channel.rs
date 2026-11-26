@@ -465,6 +465,32 @@ impl EditorWindow {
         }
     }
 
+    /// Logs every scene view's camera: where it looks, how far the eye is, and
+    /// which projection it draws with. The navigation gizmo moves these, so a
+    /// suite reads the result here rather than inferring it from pixels.
+    pub(super) fn dump_cameras(&mut self) {
+        info!(
+            target: telemetry_target::EDITOR,
+            count = self.cameras.len(),
+            "[test] cameras"
+        );
+        for (view, camera) in self.cameras.iter().enumerate() {
+            info!(
+                target: telemetry_target::EDITOR,
+                view,
+                yaw = camera.yaw,
+                pitch = camera.pitch,
+                distance = camera.distance,
+                orthographic = camera.orthographic,
+                height = camera.orthographic_height,
+                pivot_x = camera.pivot[0],
+                pivot_y = camera.pivot[1],
+                pivot_z = camera.pivot[2],
+                "[test] camera"
+            );
+        }
+    }
+
     /// Logs the play session's state: the run mode, the pause flag and the
     /// world's restore epoch, which moves on every Stop.
     pub(super) fn dump_play(&mut self) {
@@ -1301,6 +1327,7 @@ impl EditorWindow {
                 Dump::Viewport => self.dump_viewport(),
                 Dump::Grid => self.dump_grid(),
                 Dump::Gizmos => self.dump_gizmos(),
+                Dump::Cameras => self.dump_cameras(),
                 Dump::Play => self.dump_play(),
                 Dump::Assets => self.dump_assets(),
                 Dump::EngineAssets => self.dump_engine_assets(),

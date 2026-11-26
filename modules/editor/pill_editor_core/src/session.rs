@@ -113,6 +113,9 @@ pub struct EguiShellState {
     pub preferences_draft: Option<BTreeMap<String, String>>,
     /// The floating viewport toolboxes' session state.
     pub toolbox: ToolboxSession,
+    /// The viewport navigation gizmo's session state: the rectangles the log
+    /// already reported.
+    pub navigation: NavigationSession,
     /// The Assets tab's project browser: the folder its grid lists, the
     /// tree's open folders and the tile size.
     pub browser: ProjectBrowser,
@@ -414,6 +417,26 @@ impl ToolboxSession {
             self.faces.resize(view + 1, Vec::new());
         }
         self.faces[view] = faces;
+    }
+}
+
+/// The viewport navigation gizmo's session state: the rectangles the log has
+/// already reported, per scene view.
+///
+/// Session-scoped: the figure is derived from the viewport and the camera, so a
+/// restart rebuilds it, and a viewport that resizes is a new placement the log
+/// reports again.
+#[derive(Default)]
+pub struct NavigationSession {
+    /// Per-scene-view circle rectangles the log already reported.
+    pub logged: LoggedRects<usize>,
+}
+
+impl NavigationSession {
+    /// Record `view`'s figure rectangle as logged, answering whether this is a
+    /// placement the log has not reported yet.
+    pub fn remember_logged(&mut self, view: usize, rect: Rect) -> bool {
+        self.logged.remember_exact(view, rect)
     }
 }
 
@@ -1081,6 +1104,7 @@ impl EguiShellState {
             asset_dialog: None,
             preferences_draft: None,
             toolbox: ToolboxSession::default(),
+            navigation: NavigationSession::default(),
             browser: ProjectBrowser::default(),
             mark: None,
             previews: PreviewStates::default(),

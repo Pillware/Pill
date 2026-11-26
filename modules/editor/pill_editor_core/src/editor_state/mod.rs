@@ -987,6 +987,10 @@ pub struct EditorSnapshot {
     /// The gizmo tool's settings: mode, space and snapping. The Scene tab's
     /// context menu checks its items against them.
     pub gizmo: crate::gizmo::GizmoSettings,
+    /// One camera per scene view, in view order: what a viewport's navigation
+    /// gizmo draws its axes from. A view the executable has not published yet
+    /// carries the default camera.
+    pub scene_view_cameras: Vec<crate::navigation::SceneCameraView>,
     /// The name of the tool frame the gizmo is in, when the space row has
     /// reached one of the active tool's frames. The toolbox's space row shows
     /// the name.
@@ -1156,6 +1160,9 @@ impl EditorSnapshot {
                 .get_resource::<crate::gizmo::GizmoState>()
                 .map(|state| state.settings)
                 .unwrap_or_default(),
+            // The scene cameras are the executable's own state; a capture made
+            // without one leaves the views on their default camera.
+            scene_view_cameras: Vec::new(),
             gizmo_frame: Self::capture_gizmo_frame(engine),
             element_menu: Self::capture_element_menu(engine),
             grid_enabled: engine

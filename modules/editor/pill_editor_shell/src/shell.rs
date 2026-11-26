@@ -229,6 +229,11 @@ pub mod toolbox_panel;
 
 pub use toolbox_panel::toolbox_overlay;
 
+/// The [`navigation_panel`] module: the navigation gizmo over a scene viewport.
+pub mod navigation_panel;
+
+pub use navigation_panel::navigation_overlay;
+
 /// The [`rows`] module: the one label/control row every tab draws its fields
 /// with.
 pub mod rows;
@@ -412,6 +417,9 @@ pub struct EditorTabViewer<'a> {
     /// The floating viewport toolboxes' session state: where each scene
     /// view's toolbox floats and what the log already reported.
     pub toolbox: &'a mut ToolboxSession,
+    /// The viewport navigation gizmos' session state: the rectangles their log
+    /// already reported.
+    pub navigation: &'a mut NavigationSession,
     /// The Inspector's collapsed sections and its logged geometry.
     pub inspector: &'a mut InspectorSession,
     /// The Assets tab's project browser: the folder its grid lists, the
@@ -729,6 +737,7 @@ pub fn run_frame(
         asset_dialog,
         preferences_draft,
         toolbox,
+        navigation,
         browser,
         menubar,
         inspector,
@@ -774,6 +783,7 @@ pub fn run_frame(
         pending,
         preferences_draft,
         toolbox,
+        navigation,
         browser,
         inspector,
         scene_rects: vec![None; dock.scene_view_count()],
@@ -1124,6 +1134,7 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
             }
             scene_context_menu(viewer, ui);
             scene_overlay(ui, viewer.frames_per_second, &mut viewer.overlay_regions);
+            navigation_overlay(viewer, ui, view);
             toolbox_overlay(viewer, ui, view);
             scene_badges(viewer, ui, view);
             scene_marquee(ui, viewer.marquee.as_ref(), view);

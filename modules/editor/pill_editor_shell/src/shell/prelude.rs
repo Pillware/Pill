@@ -44,6 +44,7 @@ pub use pill_editor_core::inspector;
 pub use pill_editor_core::kit;
 pub use pill_editor_core::layout::EditorTab;
 pub use pill_editor_core::menubar;
+pub use pill_editor_core::navigation;
 pub use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, ProblemRow};
 pub use pill_editor_core::panels::{
     PanelCommand, PanelComponentValues, PanelContext, PanelDrawFn, PanelEntityDetail,
@@ -57,9 +58,9 @@ pub use pill_editor_core::project_settings;
 pub use pill_editor_core::requests::{HistoryRequest, ShellRequests, WindowControl, WindowEdge};
 pub use pill_editor_core::session::{
     EguiShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession, MenubarSlot,
-    PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer, PanelWindowSession,
-    PanelWindowState, StatisticsSession, Toast, ToastSession, ToolboxSession, PANEL_BUDGET_FRAMES,
-    PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, TOASTS_MAX, TOAST_FRAMES,
+    NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
+    PanelWindowSession, PanelWindowState, StatisticsSession, Toast, ToastSession, ToolboxSession,
+    PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, TOASTS_MAX, TOAST_FRAMES,
 };
 pub use pill_editor_core::style;
 pub use pill_editor_core::systems;

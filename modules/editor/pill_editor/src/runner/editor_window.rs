@@ -68,6 +68,10 @@ pub(super) struct EditorWindow {
     /// active viewport's camera, and a scene ray always projects through the
     /// camera of the view it was cast in.
     pub(super) cameras: Vec<OrbitCamera>,
+    /// The smooth view in flight per scene view, with the moment it started: a
+    /// navigation gizmo's axis click animates its camera into place over
+    /// [`pill_editor_core::navigation::SMOOTH_VIEW_SECONDS`] instead of cutting.
+    pub(super) camera_snaps: Vec<Option<(pill_editor_core::navigation::CameraSnap, Instant)>>,
     /// The scene cameras as Play found them. A session may move a view - the
     /// Game tab has its own camera, but a person can still orbit a scene one -
     /// and Stop puts these back, so the edit view returns where it was.
@@ -719,6 +723,7 @@ impl EditorWindow {
         // default rectangle right after this, and the others show when the
         // dock shows their tabs.
         let cameras = vec![OrbitCamera::default(); DEFAULT_SCENE_VIEWS];
+        let camera_snaps = vec![None; DEFAULT_SCENE_VIEWS];
         let mut views: Vec<Option<SceneView>> = (0..DEFAULT_SCENE_VIEWS).map(|_| None).collect();
         for view in 0..DEFAULT_SCENE_VIEWS {
             let Some(mut scene) = SceneView::open(event_loop, &window, view) else {
@@ -757,6 +762,7 @@ impl EditorWindow {
             game_surface,
             popouts: std::collections::BTreeMap::new(),
             cameras,
+            camera_snaps,
             play_cameras: None,
             last_run_mode: None,
             active_view: 0,

@@ -379,6 +379,18 @@ SCENE_GRID_STATE_TOKEN = "[editor] scene grid"
 GIZMOS_TOKEN = "[test] gizmos"
 GIZMO_TOKEN = "[test] gizmo"
 GIZMO_OVERRIDE_TOKEN = "[test] gizmo override"
+# The navigation gizmo: its rectangle once per placement, one line per part, the
+# request a press queued, and the camera state `dump cameras` reports.
+NAVIGATION_GIZMO_TOKEN = "[editor] navigation gizmo"
+NAVIGATION_ITEM_TOKEN = "[editor] navigation item"
+NAVIGATION_CLICK_TOKEN = "[editor] navigation click"
+NAVIGATION_SNAP_STARTED_TOKEN = "[editor] navigation snap started"
+NAVIGATION_SNAP_FINISHED_TOKEN = "[editor] navigation snap finished"
+NAVIGATION_PROJECTION_TOKEN = "[editor] navigation projection"
+NAVIGATION_ZOOM_TOKEN = "[editor] navigation zoom"
+NAVIGATION_AUTO_PERSPECTIVE_TOKEN = "[editor] navigation auto perspective"
+CAMERAS_TOKEN = "[test] cameras"
+CAMERA_TOKEN = "[test] camera"
 GIZMOS_STATE_TOKEN = "[editor] gizmos"
 GIZMO_TYPE_STATE_TOKEN = "[editor] gizmo type"
 GIZMO_VISIBILITY_WRITTEN_TOKEN = "[editor] gizmo visibility written"
@@ -517,6 +529,21 @@ GIZMO_PATTERN = log_layout.message_then_fields_pattern(
 GIZMO_OVERRIDE_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(GIZMO_OVERRIDE_TOKEN),
     r'\s+gizmo_type="?([^"\s]+)"?\s+owner="?([^"\s]+)"?\s+mode="?(replace|add)"?\s+when=(\w+)\s+visible=(true|false)\s+drew=(\d+)\s+declared=(true|false)',
+)
+# One navigation-gizmo part: the view it belongs to, the axis or row it is, and
+# the rectangle the shell placed it in.
+NAVIGATION_ITEM_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(NAVIGATION_ITEM_TOKEN),
+    r'\s+view=(\d+)\s+item="([^"]*)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)',
+)
+# What a press on the figure queued, as the executable logs it.
+NAVIGATION_CLICK_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(NAVIGATION_CLICK_TOKEN), r'\s+view=(\d+)\s+request="([^"]*)"'
+)
+# One scene view's camera as `dump cameras` reports it.
+CAMERA_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(CAMERA_TOKEN),
+    r'\s+view=(\d+)\s+yaw=(-?[0-9.eE+]+)\s+pitch=(-?[0-9.eE+]+)\s+distance=(-?[0-9.eE+]+)\s+orthographic=(true|false)\s+height=(-?[0-9.eE+]+)\s+pivot_x=(-?[0-9.eE+]+)\s+pivot_y=(-?[0-9.eE+]+)\s+pivot_z=(-?[0-9.eE+]+)',
 )
 # The passes an owner appended after a surface's chain, by the surface the
 # renderer drew them on: an editor's own view, or the game's surface. The list

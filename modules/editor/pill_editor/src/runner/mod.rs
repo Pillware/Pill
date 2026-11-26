@@ -67,6 +67,7 @@ use pill_editor_core::inspector;
 use pill_editor_core::layout::{
     layout_directory, EditorTab, BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
 };
+use pill_editor_core::navigation::{self, SceneCameraRequest};
 use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, ProblemRow};
 use pill_editor_core::panels::{
     ModuleLiveness, PanelCommand, PanelCommands, PanelRegistrations, PanelRegistry, PanelRequest,
@@ -1052,10 +1053,28 @@ impl EditorWindow {
             .to_radians();
         let camera = &mut self.cameras[view];
         match navigation {
-            CameraNavigation::Orbit => camera.orbit(delta_x, delta_y),
+            CameraNavigation::Orbit => {
+                // Auto Perspective: an axis view is a reading view, so the first
+                // orbit out of it goes back to perspective while keeping the
+                // height it covered for the switch back.
+                if navigation::orbit_returns_to_perspective(&scene_view_of(camera)) {
+                    camera.orthographic = false;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        "[editor] navigation auto perspective"
+                    );
+                }
+                camera.orbit(delta_x, delta_y)
+            }
             CameraNavigation::Pan => {
-                let world_per_pixel =
-                    2.0 * camera.distance * (vertical_fov_radians * 0.5).tan() / height.max(1.0);
+                let world_per_pixel = if camera.orthographic {
+                    // An orthographic view has no perspective divide: a pixel is
+                    // the same world distance everywhere on the screen.
+                    camera.orthographic_height / height.max(1.0)
+                } else {
+                    2.0 * camera.distance * (vertical_fov_radians * 0.5).tan() / height.max(1.0)
+                };
                 camera.pan(delta_x, delta_y, world_per_pixel);
             }
             CameraNavigation::Dolly => camera.dolly(delta_y),
@@ -2434,6 +2453,14 @@ impl EditorWindow {
         snapshot.engine_assets = engine_asset_rows(engine.world(), &self.asset_entries);
         snapshot.standalone_types = self.standalone_types.clone();
         snapshot.asset_detail = self.asset_detail.clone();
+        // The scene views' cameras, so each viewport's navigation gizmo draws
+        // its axes from the camera that view actually draws with. The cameras
+        // are the executable's, so the shell can only learn them this way.
+        snapshot.scene_view_cameras = self
+            .cameras
+            .iter()
+            .map(crate::runner::scene_view_of)
+            .collect();
         snapshot.preferences = PreferencesView::from_document(
             &self.preferences_document,
             self.gizmo_project.as_deref(),
@@ -2520,6 +2547,120 @@ impl EditorWindow {
             // so a committed row shows its new value at once, and a reordered
             // list shows its new order.
             self.asset_detail_path = None;
+        }
+    }
+
+    /// Carry out every camera request a scene view's navigation gizmo queued.
+    ///
+    /// The cameras are the executable's, so the shared drain cannot apply these:
+    /// they travel on [`PendingEditorCommands`] the way the focus requests do,
+    /// and are taken here. A request for a view that no longer exists is dropped
+    /// with one line rather than a panic.
+    fn apply_camera_requests(&mut self) {
+        let requests = {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            world
+                .get_resource_mut::<PendingEditorCommands>()
+                .map(|pending| pending.take_scene_cameras())
+                .unwrap_or_default()
+        };
+        for (view_index, request) in requests {
+            let view = view_index as usize;
+            if view >= self.cameras.len() {
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    view = view_index,
+                    request = request.describe().as_str(),
+                    "[editor] navigation request refused: no such view"
+                );
+                continue;
+            }
+            match request {
+                SceneCameraRequest::SnapToAxis { axis } => self.snap_camera_to_axis(view, axis),
+                SceneCameraRequest::Orbit { delta_x, delta_y } => {
+                    self.apply_camera_gesture(view, CameraNavigation::Orbit, delta_x, delta_y)
+                }
+                SceneCameraRequest::Pan { delta_x, delta_y } => {
+                    self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y)
+                }
+                SceneCameraRequest::Zoom { lines } => {
+                    self.cameras[view].zoom(lines);
+                    self.camera_dirty[view] = true;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        orthographic = self.cameras[view].orthographic,
+                        "[editor] navigation zoom"
+                    );
+                }
+                SceneCameraRequest::ToggleProjection => {
+                    let camera = &mut self.cameras[view];
+                    camera.orthographic = !camera.orthographic;
+                    self.camera_dirty[view] = true;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        orthographic = camera.orthographic,
+                        height = camera.orthographic_height,
+                        "[editor] navigation projection"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Starts the smooth view that carries `view` into `axis`'s orthographic
+    /// view.
+    fn snap_camera_to_axis(&mut self, view: usize, axis: navigation::NavigationAxis) {
+        let (yaw, pitch) = navigation::axis_view(axis);
+        let current = self.cameras[view];
+        let mut target = current;
+        // The top and bottom views look down the pole, so the yaw the view had
+        // is the one it keeps.
+        if !navigation::axis_keeps_yaw(axis) {
+            target.yaw = yaw;
+        }
+        target.pitch = pitch;
+        target.orthographic = true;
+        self.camera_snaps[view] = Some((
+            navigation::CameraSnap::new(current, target),
+            pill_core::platform::Instant::now(),
+        ));
+        self.camera_dirty[view] = true;
+        info!(
+            target: telemetry_target::EDITOR,
+            view,
+            axis = axis.name(),
+            seconds = navigation::SMOOTH_VIEW_SECONDS,
+            "[editor] navigation snap started"
+        );
+    }
+
+    /// Moves every view whose smooth view is still running toward its target,
+    /// and finishes the ones that landed.
+    ///
+    /// The progress comes from the clock rather than a frame count, so a slow
+    /// frame does not stretch the animation and a fast one does not cut it short.
+    fn advance_camera_snaps(&mut self) {
+        let now = pill_core::platform::Instant::now();
+        for view in 0..self.camera_snaps.len() {
+            let Some((snap, started)) = self.camera_snaps[view].as_mut() else {
+                continue;
+            };
+            let elapsed = now.duration_since(*started).as_secs_f32();
+            snap.progress = (elapsed / navigation::SMOOTH_VIEW_SECONDS).clamp(0.0, 1.0);
+            let (camera, landed) = snap.sample();
+            self.cameras[view] = camera;
+            self.camera_dirty[view] = true;
+            if landed {
+                self.camera_snaps[view] = None;
+                info!(
+                    target: telemetry_target::EDITOR,
+                    view,
+                    orthographic = self.cameras[view].orthographic,
+                    "[editor] navigation snap finished"
+                );
+            }
         }
     }
 
@@ -4607,12 +4748,26 @@ fn offset_pointer(event: InputEvent, (delta_x, delta_y): (f32, f32)) -> InputEve
 /// camera as a camera transform, never a world entity.
 fn camera_binding(camera: &OrbitCamera) -> CameraBinding {
     CameraBinding::View {
-        camera: CameraComponent::default(),
+        camera: CameraComponent {
+            orthographic: camera.orthographic,
+            orthographic_height: camera.orthographic_height,
+            ..CameraComponent::default()
+        },
         transform: TransformComponent {
             translation: camera.eye(),
             rotation: camera.rotation(),
             ..Default::default()
         },
+    }
+}
+
+/// One orbit camera as the navigation gizmo reads it.
+fn scene_view_of(camera: &OrbitCamera) -> navigation::SceneCameraView {
+    navigation::SceneCameraView {
+        yaw: camera.yaw,
+        pitch: camera.pitch,
+        orthographic: camera.orthographic,
+        orthographic_height: camera.orthographic_height,
     }
 }
 

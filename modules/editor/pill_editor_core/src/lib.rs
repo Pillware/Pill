@@ -128,6 +128,9 @@ pub mod inspector;
 pub mod layout;
 /// The editor's menu bar: its titles, metrics and the items each menu holds.
 pub mod menubar;
+/// The viewport navigation gizmo: its geometry, what a click names and what it
+/// asks a view's camera to do.
+pub mod navigation;
 /// What the host and the editor did, as plain data: toast events and Problems
 /// rows.
 pub mod notices;

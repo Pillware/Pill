@@ -1414,6 +1414,13 @@ pub struct PendingEditorCommands {
     /// order. Not commands either: moving a selection changes nothing in the
     /// world, and only the executable owns the panel's open folder.
     pub focuses: Vec<String>,
+    /// Camera moves the shell asked a scene view for, with the view they belong
+    /// to, in request order.
+    ///
+    /// Not commands either: a scene view's camera is the executable's, not a
+    /// world component, so the shared drain cannot apply them - the executable
+    /// takes them off this list the way it takes the focus requests.
+    pub scene_cameras: Vec<(u8, crate::navigation::SceneCameraRequest)>,
 }
 
 impl PendingEditorCommands {
@@ -1476,6 +1483,21 @@ impl PendingEditorCommands {
     /// Takes the focus requests that are waiting for the executable.
     pub fn take_focuses(&mut self) -> Vec<String> {
         std::mem::take(&mut self.focuses)
+    }
+
+    /// Asks one scene view's camera to do something. `view` is the scene view's
+    /// index, the same one its tab carries.
+    pub fn request_scene_camera(
+        &mut self,
+        view: usize,
+        request: crate::navigation::SceneCameraRequest,
+    ) {
+        self.scene_cameras.push((view as u8, request));
+    }
+
+    /// Takes the camera requests that are waiting for the executable.
+    pub fn take_scene_cameras(&mut self) -> Vec<(u8, crate::navigation::SceneCameraRequest)> {
+        std::mem::take(&mut self.scene_cameras)
     }
 
     /// Queues an edit the history should record as one undo step.

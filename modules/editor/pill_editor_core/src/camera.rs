@@ -11,6 +11,8 @@
 //!   the distance inside its range.
 //! - [`navigation_binding`]: which gesture a mouse button and the keyboard
 //!   modifiers mean under a keymap preset. The default preset is Blender's.
+//! - The projection a view draws with: [`OrbitCamera::orthographic`] with the
+//!   world height it covers, which dolly and zoom scale instead of the distance.
 //!
 //! # Design
 //!
@@ -58,6 +60,16 @@ const DEFAULT_PITCH: f32 = 0.30;
 /// The distance a new camera keeps from its pivot, in world units.
 const DEFAULT_DISTANCE: f32 = 16.0;
 
+/// The world height an orthographic view covers when it starts, in world units.
+const DEFAULT_ORTHOGRAPHIC_HEIGHT: f32 = 10.0;
+
+/// The smallest world height an orthographic view may cover: below it the view
+/// is a plane and the grid of the scene fills the frame with noise.
+pub const MIN_ORTHOGRAPHIC_HEIGHT: f32 = 0.01;
+
+/// The largest world height an orthographic view may cover.
+pub const MAX_ORTHOGRAPHIC_HEIGHT: f32 = 100_000.0;
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -78,6 +90,14 @@ pub struct OrbitCamera {
     pub pitch: f32,
     /// Distance from the pivot.
     pub distance: f32,
+    /// Whether the view is orthographic, which draws parallel edges without the
+    /// foreshortening a field of view gives. A navigation gizmo's axis click
+    /// turns it on.
+    pub orthographic: bool,
+    /// The world height an orthographic view covers, in world units. The width
+    /// follows from the viewport's aspect. It stays set while the view is
+    /// perspective, so toggling the projection keeps the framing.
+    pub orthographic_height: f32,
 }
 
 impl OrbitCamera {
@@ -153,16 +173,35 @@ impl OrbitCamera {
     /// Moves the eye along the view by a drag's pixel delta. Dragging up moves
     /// closer and dragging down moves farther, at a rate that feels the same
     /// at every distance.
+    ///
+    /// An orthographic view has no eye to move further away - the size of what
+    /// it covers is what changes - so the drag scales
+    /// [`Self::orthographic_height`] instead, keeping the distance for the
+    /// switch back.
     pub fn dolly(&mut self, delta_y: f32) {
         let factor = 2.0f32.powf(delta_y * DOLLY_EXPONENT_PER_PIXEL);
-        self.distance = (self.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+        self.scale(factor);
     }
 
     /// Zooms by a wheel's line count. A positive count (wheel up) moves the
     /// eye closer and a negative one moves it farther.
+    ///
+    /// An orthographic view scales what it covers, like [`Self::dolly`] does.
     pub fn zoom(&mut self, lines: f32) {
         let factor = ZOOM_RATIO_PER_LINE.powf(-lines);
-        self.distance = (self.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+        self.scale(factor);
+    }
+
+    /// Applies one zoom step to whichever size the projection uses: the
+    /// distance for a perspective view, the covered height for an orthographic
+    /// one.
+    fn scale(&mut self, factor: f32) {
+        if self.orthographic {
+            self.orthographic_height = (self.orthographic_height * factor)
+                .clamp(MIN_ORTHOGRAPHIC_HEIGHT, MAX_ORTHOGRAPHIC_HEIGHT);
+        } else {
+            self.distance = (self.distance * factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+        }
     }
 }
 
@@ -173,6 +212,8 @@ impl Default for OrbitCamera {
             yaw: 0.0,
             pitch: DEFAULT_PITCH,
             distance: DEFAULT_DISTANCE,
+            orthographic: false,
+            orthographic_height: DEFAULT_ORTHOGRAPHIC_HEIGHT,
         }
     }
 }

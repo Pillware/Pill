@@ -207,6 +207,11 @@ impl EditorWindow {
         // `EditorCommand` contract names. A failed command never aborts the
         // rest of the batch.
         self.apply_pending_commands();
+        // The cameras the navigation gizmo asked to move, and any snap still
+        // animating. Both are the executable's own state, so they run beside the
+        // command drain rather than through it.
+        self.apply_camera_requests();
+        self.advance_camera_snaps();
         // The notices those callbacks posted take the executable's toast path,
         // so its next republish of the notice list cannot erase them.
         self.apply_hook_notices();

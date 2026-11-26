@@ -58,6 +58,7 @@ fn toolbar_pass(
             let mut toolbox = ToolboxSession::default();
             let mut inspector = InspectorSession::default();
             let mut browser = ProjectBrowser::default();
+            let mut navigation = NavigationSession::default();
             let mut dialog: Option<AssetDialog> = None;
             let mut draft: Option<preferences::PreferencesDraft> = None;
             let mut deferred = FrameRequests::default();
@@ -78,6 +79,7 @@ fn toolbar_pass(
                 pending,
                 preferences_draft: &mut draft,
                 toolbox: &mut toolbox,
+                navigation: &mut navigation,
                 browser: &mut browser,
                 inspector: &mut inspector,
                 scene_rects: Vec::new(),
@@ -158,6 +160,7 @@ fn run_control(
     let mut toolbox = ToolboxSession::default();
     let mut inspector = InspectorSession::default();
     let mut browser = ProjectBrowser::default();
+    let mut navigation = NavigationSession::default();
     let mut dialog: Option<AssetDialog> = None;
     let mut draft: Option<preferences::PreferencesDraft> = None;
     let mut deferred = FrameRequests::default();
@@ -178,6 +181,7 @@ fn run_control(
         pending: &mut pending,
         preferences_draft: &mut draft,
         toolbox: &mut toolbox,
+        navigation: &mut navigation,
         browser: &mut browser,
         inspector: &mut inspector,
         scene_rects: Vec::new(),

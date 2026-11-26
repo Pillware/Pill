@@ -2,8 +2,10 @@
 //!
 //! # Responsibilities
 //!
-//! - Define [`CameraComponent`], the component holding the perspective settings
-//!   the renderer builds its projection matrix from.
+//! - Define [`CameraComponent`], the component holding the projection settings
+//!   the renderer builds its projection matrix from: a perspective field of
+//!   view, or an orthographic world height, with the near and far planes both
+//!   projections share.
 //!
 //! # Design
 //!
@@ -24,8 +26,8 @@ use pill_engine::{component, World};
 // CameraComponent
 // =============================================================================
 
-/// A perspective camera: the renderer builds its projection matrix from it and
-/// its view matrix from the transform stored beside it.
+/// A camera: the renderer builds its projection matrix from it and its view
+/// matrix from the transform stored beside it.
 ///
 /// When the renderer picks a camera out of the world, it uses one enabled
 /// camera. The highest `priority` wins, and equal priorities go to the lowest
@@ -50,7 +52,8 @@ pub struct CameraComponent {
     /// value wins.
     pub priority: i32,
     /// Vertical field of view, in degrees. The renderer replaces a value outside
-    /// `(0, 180)` with the default.
+    /// `(0, 180)` with the default. Orthographic cameras keep it for the moment
+    /// the projection switches back.
     pub vertical_fov: f32,
     /// Distance to the near clip plane, in world units. A value that is not a
     /// finite positive number is replaced with the default.
@@ -58,6 +61,14 @@ pub struct CameraComponent {
     /// Distance to the far clip plane, in world units. A value that is not
     /// finite or not beyond the near plane is replaced with a distance that is.
     pub far: f32,
+    /// Whether the view is orthographic, which draws parallel edges without the
+    /// foreshortening the field of view gives. An editor's axis views use it.
+    pub orthographic: bool,
+    /// How much of the world the view covers from top to bottom, in world units,
+    /// while it is orthographic. The width follows from the viewport's aspect.
+    /// A value that is not a finite positive number is replaced with the
+    /// default, and the field stays set while the view is perspective.
+    pub orthographic_height: f32,
 }
 
 impl Default for CameraComponent {
@@ -68,6 +79,8 @@ impl Default for CameraComponent {
             vertical_fov: 60.0,
             near: 0.1,
             far: 1000.0,
+            orthographic: false,
+            orthographic_height: 10.0,
         }
     }
 }
