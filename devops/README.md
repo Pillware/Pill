@@ -8,6 +8,7 @@ devops/
 ├── core/         shared code every script imports
 ├── ci_cd/        the CI gate (verify.py), shipping builds and shell entry points
 ├── tools/        builders, probes and one-off repository tools
+├── guide/        the check for the Pill-Docs guide and its retired-name list
 └── setup/        host environment setup scripts
 ```
 
@@ -175,6 +176,24 @@ derives from the process name) beside the installed PNG under
 an `Info.plist` naming it. `tests/test_app_packaging.py` reads both back:
 the entry's keys and file name, the plist's keys, and that every file they name
 is in the tree and is the generated one.
+
+## guide/
+
+`guide/check_guide.py` checks the Pill-Docs guide - a separate repository,
+checked out beside the folder that holds this one - against itself and against
+this tree, and `guide/retired_names.txt` holds the names the engine no longer
+has, one per line, so the commit that retires a name starts checking for it.
+
+| Mode                          | What it reports                                                        |
+| ----------------------------- | ---------------------------------------------------------------------- |
+| (none)                        | a relative link or anchor that does not resolve, an engine path named in backticks that is not in the tree, a line teaching a retired name |
+| `--without-links`             | the same without the links: what an engine item records as `guide-drift` |
+| `--seed`                      | writes `guide-covers.yaml` beside the guide's sidebar, from the engine paths each page names |
+| `--stamp PAGE … \| all`       | records `<engine commit>@<guide commit>` for the pages a person has checked |
+| `--drift`                     | the pages whose covered paths changed since their stamp, against the knowledge cards' 50/300 line thresholds |
+
+A missing guide is a skip, not a failure. `tests/test_guide_check.py` holds
+each rule to a planted violation and an exemption.
 
 ## core/
 

@@ -286,7 +286,7 @@ class GuideCheckerTests(unittest.TestCase):
         """The checker runs over every real page and reports only real findings.
 
         What the tree itself holds is not pinned here: the guide's working tree
-        is mid-migration (W-0268's fixes and the person's own edits are
+        is mid-migration (its own recent fixes and the person's edits are
         uncommitted), so a count in this suite would fight the guide. The
         counts belong in the item's record; this test holds the mechanism.
         """

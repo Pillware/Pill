@@ -6,7 +6,7 @@
 # checkout it has beside it. A name belongs here once it is gone from the tree,
 # not when it is merely superseded somewhere.
 #
-# Seeded from the W-0268 audit (2026-11-26, engine commit `98226700`).
+# Seeded from the guide audit of 2026-11-26 (engine commit `98226700`).
 
 # The renderer's crates and the type names they stored.
 pill_master_renderer
