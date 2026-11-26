@@ -44,35 +44,6 @@ pub const SCENE_COUNTER_MARGIN: f32 = 8.0;
 /// this padding makes up the rest of the rectangle.
 pub const SCENE_BADGE_PADDING: f32 = 3.0;
 
-/// How far a badge's shadow spreads, as a fraction of the mark's size.
-pub const SCENE_BADGE_SHADOW_BLUR: f32 = 0.1;
-
-/// How far down and right of the mark the whole shadow sits, as a fraction of
-/// the mark's size. The direction matches a CSS shadow; the offset is small,
-/// so the shadow stays under the mark instead of reading as a second, offset
-/// copy.
-pub const SCENE_BADGE_SHADOW_DISTANCE: f32 = 0.05;
-
-/// The opacity of one shadow sample. The shadow draws the mark once per
-/// sample of [`SCENE_BADGE_SHADOW_SAMPLES`], so the copies add up in the
-/// middle and thin out at the rim.
-pub const SCENE_BADGE_SHADOW_ALPHA: f32 = 0.22;
-
-/// The unit offsets a badge's shadow is sampled at: the centre and a ring
-/// around it. Together they read as one soft edge rather than a second hard
-/// copy of the mark.
-pub const SCENE_BADGE_SHADOW_SAMPLES: [(f32, f32); 9] = [
-    (0.0, 0.0),
-    (1.0, 0.0),
-    (0.5, 0.5),
-    (0.0, 1.0),
-    (-0.5, 0.5),
-    (-1.0, 0.0),
-    (-0.5, -0.5),
-    (0.0, -1.0),
-    (0.5, -0.5),
-];
-
 /// How much of its full strength the marquee's fill draws at. The border
 /// carries the rectangle; the fill only marks the area, so the points under it
 /// stay readable.
@@ -181,33 +152,20 @@ pub fn frame_counter_rect(ui: &egui::Ui) -> egui::Rect {
     )
 }
 
-/// Returns the centres a badge's shadow is drawn at: the mark's centre moved
-/// to the shadow's place, then moved to each blur sample around that point.
-pub fn badge_shadow_centres(mark: egui::Rect) -> [egui::Pos2; SCENE_BADGE_SHADOW_SAMPLES.len()] {
-    let distance = mark.width() * SCENE_BADGE_SHADOW_DISTANCE;
-    let blur = mark.width() * SCENE_BADGE_SHADOW_BLUR;
-    let origin = mark.center() + egui::vec2(distance, distance);
-    let mut centres = [origin; SCENE_BADGE_SHADOW_SAMPLES.len()];
-    for (centre, (x, y)) in centres.iter_mut().zip(SCENE_BADGE_SHADOW_SAMPLES) {
-        *centre = origin + egui::vec2(x * blur, y * blur);
-    }
-    centres
-}
-
 /// Draws one scene view's entity badges: for each point the executable
-/// projected, the entity's component mark (a camera, a light), or a plain dot
-/// when it has neither.
+/// projected, an invisible interaction rectangle the renderer's own mark sits
+/// under.
 ///
-/// A badge is only the mark, with no chip behind it, on a short blurred drop
-/// shadow in the theme's shadow colour. The shadow keeps the glyph readable
-/// over a busy scene, as a CSS text shadow does. The mark's size is the
-/// `editor.gizmo_icon_size` preference, and the rectangle that picks it grows
-/// with it.
+/// The mark is drawn by the renderer, depth-tested, so geometry in front of an
+/// entity dims its icon the way it dims a gizmo. This side keeps what only the
+/// UI can own: the rectangle that answers a hover and a click, which is the
+/// `editor.gizmo_icon_size` preference wide plus its padding, and the frame's
+/// overlay region, so a click on a badge selects its entity instead of pressing
+/// the scene behind it.
 ///
-/// The mark's colour carries the state: a selected entity's uses the theme's
-/// danger colour, and hovering brightens an unselected one. A badge belongs
-/// to the UI: its rectangle joins the frame's overlay regions, so a click on
-/// it selects its entity instead of pressing the scene behind it.
+/// The state a hover and a press produce leaves through the frame
+/// ([`EditorShellFrame::hot_badge`] and its pressed sibling), which the
+/// executable applies to the next icons it publishes.
 pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: usize) {
     // Step 1: collect this view's badges. A view with none draws nothing.
     let badges: Vec<ShellBadge> = viewer
@@ -219,10 +177,10 @@ pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: u
     if badges.is_empty() {
         return;
     }
-    // Step 2: draw one badge per entity.
+    // Step 2: one interaction rectangle per badge.
     //
     // The snapshot has already parsed the icon size preference and clamped it
-    // to its range, so this only sizes the mark and the rectangle around it.
+    // to its range, so this only sizes the rectangle the mark sits under.
     let icon_size = viewer.snapshot.preferences.gizmo_icon_size;
     let badge_size = icon_size + SCENE_BADGE_PADDING * 2.0;
     let mut picked_entity = None;
@@ -236,8 +194,12 @@ pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: u
             egui::Id::new(("pill_editor_shell.scene_badge", badge.entity)),
             egui::Sense::click(),
         );
-        let hovered = response.hovered();
-        let selected = viewer.selection.entities().contains(&badge.entity);
+        if response.hovered() {
+            viewer.hot_badge = Some(badge.entity);
+        }
+        if response.is_pointer_button_down_on() {
+            viewer.pressed_badge = Some(badge.entity);
+        }
         let badge_key = format!("{view}:{}", badge.entity);
         viewer.inspector.badge_seen.insert(badge_key.clone());
         if remember_moved_rect(&mut viewer.inspector.badge_rects, &badge_key, rect) {
@@ -251,59 +213,6 @@ pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: u
                 max_y = rect.max.y,
                 "[editor] scene badge rect"
             );
-        }
-        let entry = viewer
-            .snapshot
-            .entities
-            .iter()
-            .find(|entry| entry.entity == badge.entity);
-        let archetype_label = entry
-            .map(|entry| entry.archetype_label.as_str())
-            .unwrap_or_default();
-        let component_types: &[String] = entry
-            .map(|entry| entry.component_types.as_slice())
-            .unwrap_or_default();
-        // The shadow always uses the theme's shadow colour. Hover and
-        // selection only change the mark's own colour.
-        let shadow_ink = icons::with_alpha(style::shadow(), SCENE_BADGE_SHADOW_ALPHA);
-        let mark = rect.shrink(SCENE_BADGE_PADDING);
-        let ink = match (selected, hovered) {
-            (true, _) => style::danger(),
-            (false, true) => style::text_strong(),
-            (false, false) => style::text(),
-        };
-        match editor_icons::resolved_badge_icon(
-            &viewer.snapshot.icons,
-            component_types,
-            archetype_label,
-        ) {
-            Some(icon) => {
-                // Each shadow copy is the mark drawn at one sample of
-                // [`badge_shadow_centres`], so the copies add up to a soft
-                // edge.
-                for centre in badge_shadow_centres(mark) {
-                    icons::paint_duotone(
-                        ui.painter(),
-                        egui::Rect::from_center_size(centre, mark.size()),
-                        icon,
-                        shadow_ink,
-                    );
-                }
-                icons::paint_duotone(ui.painter(), mark, icon, ink);
-            }
-            None => {
-                let dot_ink = match (selected, hovered) {
-                    (true, _) => style::danger(),
-                    (false, true) => style::text_strong(),
-                    (false, false) => style::text_muted(),
-                };
-                for centre in badge_shadow_centres(mark) {
-                    ui.painter()
-                        .circle_filled(centre, icon_size * 0.3, shadow_ink);
-                }
-                ui.painter()
-                    .circle_filled(mark.center(), icon_size * 0.3, dot_ink);
-            }
         }
         if response.clicked() {
             picked_entity = Some(badge.entity);

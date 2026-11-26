@@ -431,6 +431,13 @@ pub struct RenderFrame {
     /// one per frame and answers every request through
     /// [`crate::PillRenderer::take_preview_results`].
     pub preview_requests: Vec<crate::editor::PreviewRequest>,
+    /// The icon sheet an editor published, when it published one: the image
+    /// every scene icon samples.
+    pub icon_sheet: Option<pill_ui_frame::UiTexture>,
+    /// The scene icons an editor published, per surface. The renderer draws
+    /// each one depth-tested, so geometry in front of it hides it.
+    pub icon_quads:
+        std::collections::BTreeMap<crate::SurfaceId, Vec<crate::editor::icons::IconQuad>>,
     /// The number of this frame, counting from one. It is packed into the
     /// engine parameters beside the clocks.
     pub sequence: u64,
@@ -458,6 +465,8 @@ impl Default for RenderFrame {
             editor_views: Vec::new(),
             pick_requests: Vec::new(),
             preview_requests: Vec::new(),
+            icon_sheet: None,
+            icon_quads: BTreeMap::new(),
             sequence: 0,
             ui: pill_ui_frame::UiFrame::default(),
         }

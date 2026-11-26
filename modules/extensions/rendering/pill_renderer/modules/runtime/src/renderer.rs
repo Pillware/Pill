@@ -1724,6 +1724,18 @@ impl State {
             draw.viewport,
             editor_view,
         );
+        // The icon sheet an editor published, uploaded once per revision.
+        if let Some(sheet) = draw.frame.icon_sheet.as_ref() {
+            self.overlay
+                .set_icon_sheet(&self.device, &self.queue, sheet);
+        }
+        let surface = pill_renderer_api::SurfaceId(surface_id);
+        let icons = draw
+            .frame
+            .icon_quads
+            .get(&surface)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         self.overlay.record(
             &self.device,
             &self.queue,
@@ -1739,6 +1751,7 @@ impl State {
                 render_queue: draw.render_queue,
                 instance_buffer: self.mesh_drawer.instance_buffer(),
                 storage: &self.renderer_resource_storage,
+                icons,
             },
         );
         drop(overlay_zone);

@@ -430,8 +430,7 @@ pub struct EditorTabViewer<'a> {
     pub browser: &'a mut ProjectBrowser,
     /// The scene viewports' body rectangles this pass, in logical points, one
     /// slot per view index. The frontend places each viewport's child window
-    /// at its slot. The list is sized from the dock before the pass, so a view
-    /// the person just added already has a slot.
+    /// at its slot. The list is sized from the dock before the pass, so a view    /// the person just added already has a slot.
     pub scene_rects: Vec<Option<ShellRect>>,
     /// The game viewport's body rectangle this pass, in logical points; the
     /// frontend places the primary surface's child window at it.
@@ -441,6 +440,11 @@ pub struct EditorTabViewer<'a> {
     /// chips, the menus, the toasts and the dialogs all add their rectangles
     /// here.
     pub overlay_regions: Vec<ShellRect>,
+    /// The badge the pointer is over this pass, when it is over one: the
+    /// renderer draws the marks, so the state reaches it through the frame.
+    pub hot_badge: Option<pill_engine::Entity>,
+    /// The badge being pressed this pass, when one is.
+    pub pressed_badge: Option<pill_engine::Entity>,
     /// The editor's smoothed frame rate, for the scene's counter.
     pub frames_per_second: f32,
     /// The active tab of each leaf this pass, one entry per leaf. The tab bar
@@ -792,6 +796,8 @@ pub fn run_frame(
         scene_rects: vec![None; dock.scene_view_count()],
         game_rect: None,
         overlay_regions: Vec::new(),
+        hot_badge: None,
+        pressed_badge: None,
         frames_per_second: shell_input.frames_per_second,
         active_tabs: &active_tabs,
         console_filters,
@@ -924,6 +930,8 @@ pub fn run_frame(
     shell_frame.scene_rects = std::mem::take(&mut viewer.scene_rects);
     shell_frame.game_rect = viewer.game_rect.take();
     shell_frame.overlay_regions = std::mem::take(&mut viewer.overlay_regions);
+    shell_frame.hot_badge = viewer.hot_badge;
+    shell_frame.pressed_badge = viewer.pressed_badge;
     // The pass's deferred requests live in `viewer.deferred`. Each tab and menu
     // wrote its request where it was raised, and the settle stage applies them
     // in the order the pass needs (its module docs say why each request sits

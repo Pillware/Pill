@@ -938,8 +938,15 @@ impl EditorWindow {
             // One frame per popped-out tab; each is painted into its own
             // window below.
             mut popout_frames,
+            hot_badge,
+            pressed_badge,
         } = frame;
         self.repaint_after = repaint_after;
+        // The badge the pointer is over and the one it is pressing. The renderer
+        // draws the marks before the shell's next pass runs, so these reach it
+        // on the frame after they change.
+        self.hot_badge = hot_badge;
+        self.pressed_badge = pressed_badge;
         // Each scene viewport follows its dock rectangle, so the views track
         // the layout while a splitter is dragged, and a viewport whose tab is
         // not shown hides its window. The list has one slot per view the dock

@@ -288,6 +288,14 @@ pub struct EditorShellFrame {
     /// the tab's window. A tab that appears here gets a window; a tab that
     /// disappears from the list has its window closed.
     pub popout_frames: Vec<PopoutFrame>,
+    /// The entity whose scene badge the pointer is over, when it is over one.
+    /// The executable applies it to the icons it publishes next - the badge is
+    /// drawn by a renderer, which runs before this pass - so the style lands a
+    /// frame after the state changes.
+    pub hot_badge: Option<pill_engine::Entity>,
+    /// The entity whose scene badge is being pressed, when one is. The
+    /// executable reads it beside [`Self::hot_badge`].
+    pub pressed_badge: Option<pill_engine::Entity>,
 }
 
 /// One popped-out tab's frame: which tab it draws, and the pass's output.
@@ -344,6 +352,8 @@ impl Default for EditorShellFrame {
             quit_requested: false,
             repaint_after: None,
             popout_frames: Vec::new(),
+            hot_badge: None,
+            pressed_badge: None,
         }
     }
 }
@@ -408,6 +418,10 @@ pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EditorSh
         game_rect: None,
         // The shell records the overlay regions the same way, as it draws.
         overlay_regions: Vec::new(),
+        // The shell fills these two as it draws the scene badges: the renderer
+        // draws the marks, so the pointer state reaches it through here.
+        hot_badge: None,
+        pressed_badge: None,
         // The engine reports IME composition in its input events, so this
         // frame only decides whether IME is allowed. It is allowed exactly
         // while egui wants the keyboard, because the candidate window belongs

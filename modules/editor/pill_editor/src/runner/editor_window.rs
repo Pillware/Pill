@@ -354,6 +354,10 @@ pub(super) struct EditorWindow {
     /// How many surfaces and icons were published last, so the log reports a
     /// change rather than every frame.
     pub(super) published_icons: Option<(usize, usize)>,
+    /// The badge the pointer was over on the shell's last pass.
+    pub(super) hot_badge: Option<Entity>,
+    /// The badge being pressed on the shell's last pass.
+    pub(super) pressed_badge: Option<Entity>,
     /// Whether the last decision left the loop polling. The
     /// `[editor] frame idle` line appears once per transition.
     pub(super) polling: bool,
@@ -818,6 +822,8 @@ impl EditorWindow {
             icon_sheet: None,
             icon_sheet_built: false,
             published_icons: None,
+            hot_badge: None,
+            pressed_badge: None,
             gizmo_guides: None,
             gizmo_logged: None,
             synthetic_press_ids: Vec::new(),

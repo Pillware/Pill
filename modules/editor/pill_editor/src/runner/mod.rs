@@ -1506,6 +1506,15 @@ impl EditorWindow {
         let entity_translations = self.entity_translations();
         let badges_by_entity = self.badge_marks();
         let selected = self.selected_entities();
+        // The state the shell reported on its last pass. The renderer builds the
+        // frame before the shell runs, so a hover or a press lands on the next
+        // publish rather than this one.
+        let (hot_badge, pressed_badge) = self.badge_states();
+        let state = BadgeState {
+            hot: hot_badge,
+            pressed: pressed_badge,
+        };
+        let badge_size_pixels = self.badge_size_pixels();
         let mut quads: std::collections::BTreeMap<SurfaceId, Vec<IconQuad>> =
             std::collections::BTreeMap::new();
         for view in 0..self.views.len() {
@@ -1542,14 +1551,10 @@ impl EditorWindow {
                 if let Some(mark) = badges_by_entity.get(&entity) {
                     quads.entry(surface).or_default().push(IconQuad {
                         world_position: translation,
-                        size_pixels: self.badge_size_pixels(),
+                        size_pixels: badge_size_pixels,
                         uv: mark.uv,
                         shape: mark.shape,
-                        tint: if selected.contains(&entity) {
-                            pill_editor_core::style::linear(pill_editor_core::style::danger())
-                        } else {
-                            pill_editor_core::style::linear(pill_editor_core::style::text())
-                        },
+                        tint: badge_tint(&state, entity, selected.contains(&entity)),
                         brightness: 1.0,
                     });
                 }
@@ -1623,6 +1628,12 @@ impl EditorWindow {
             .get_resource::<pill_editor_core::editor_state::EditorSelection>()
             .map(|selection| selection.entities().iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// The badge the pointer is over and the one it is pressing, as the shell's
+    /// last pass reported them.
+    fn badge_states(&self) -> (Option<Entity>, Option<Entity>) {
+        (self.hot_badge, self.pressed_badge)
     }
 
     /// The side of one icon's quad, in the surface's pixels.
@@ -4372,6 +4383,33 @@ struct BadgeMark {
     shape: IconShape,
     /// The sheet's cell for the icon: left, top, right and bottom.
     uv: [f32; 4],
+}
+
+/// What the pointer is doing with a badge this frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct BadgeState {
+    /// The badge the pointer is over.
+    hot: Option<Entity>,
+    /// The badge the pointer is pressing.
+    pressed: Option<Entity>,
+}
+
+/// The style one badge is drawn in.
+///
+/// A selected entity keeps the theme's danger colour whatever the pointer does;
+/// otherwise a press takes the accent, a hover the strong text colour and the
+/// rest the ordinary one. The covered pass dims whichever it is.
+fn badge_tint(state: &BadgeState, entity: Entity, selected: bool) -> [f32; 4] {
+    let colour = if selected {
+        pill_editor_core::style::danger()
+    } else if state.pressed == Some(entity) {
+        pill_editor_core::style::accent()
+    } else if state.hot == Some(entity) {
+        pill_editor_core::style::text_strong()
+    } else {
+        pill_editor_core::style::text()
+    };
+    pill_editor_core::style::linear(colour)
 }
 
 /// One scene view: its child window and its renderer surface.

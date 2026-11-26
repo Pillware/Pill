@@ -70,6 +70,7 @@ type RenderingExtras<'w> = (
     (
         ResMut<'w, pill_renderer_api::editor::PreviewRequests>,
         Res<'w, pill_renderer_api::RayTracedShadows>,
+        Res<'w, pill_renderer_api::editor::icons::EditorIcons>,
     ),
 );
 
@@ -106,7 +107,7 @@ pub fn rendering_system(
         outlines,
         mut pick_requests,
         mut ui_slot,
-        (mut preview_requests, ray_traced_shadows),
+        (mut preview_requests, ray_traced_shadows, editor_icons),
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
@@ -196,6 +197,19 @@ pub fn rendering_system(
         || pill_renderer_api::RayTracedShadows::default().enabled,
         |switch| switch.enabled,
     );
+    // The scene icons an editor published: the sheet every icon samples, and one
+    // quad per entity per surface. A world without the resource draws none, which
+    // is what a game's run looks like.
+    match editor_icons.get() {
+        Some(icons) => {
+            frame.icon_sheet = icons.sheet.clone();
+            frame.icon_quads = icons.quads.clone();
+        }
+        None => {
+            frame.icon_sheet = None;
+            frame.icon_quads = std::collections::BTreeMap::new();
+        }
+    }
     Ok(())
 }
 
