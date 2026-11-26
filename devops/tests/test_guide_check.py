@@ -18,6 +18,7 @@ USAGE:
   python devops/tests/test_guide_check.py
 """
 import sys
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -141,6 +142,44 @@ class GuideCheckerTests(unittest.TestCase):
             "the same path under its real extension folder is not reported",
         )
 
+    def test_a_sentence_that_says_the_name_is_gone_is_not_a_violation(self):
+        self.check(
+            **{
+                "page.md": "The old `pill_master_renderer` crate is retired.\n"
+                "It keeps the `former = \"pill_master_renderer::Thing\"` name.\n"
+                "They were retired, and replaced by the shell scripts\n"
+                "(`pill_master_renderer`, `other_script.sh`) that are gone now.\n"
+                "Install `pill_master_renderer` before you build.\n",
+            }
+        )
+        problems = check_guide.check_tokens(
+            check_guide.pages_in(self.guide, None), ["pill_master_renderer"]
+        )
+        self.assertEqual(
+            [number for _, number, _, _ in problems], [5],
+            "history is allowed, wrapped prose included; teaching the old name is not",
+        )
+
+    def test_the_engine_check_can_skip_the_guides_own_link_typos(self):
+        make_tree(self.engine, {"modules/real/file.rs": ""})
+        make_tree(self.guide, {"page.md": "[nowhere](missing.md)\n`modules/real/file.rs`\n"})
+        self.assertEqual(
+            check_guide.main(["--guide", str(self.guide), "--engine", str(self.engine)]),
+            1,
+            "a broken link fails the guide's own run",
+        )
+        self.assertEqual(
+            check_guide.main(
+                [
+                    "--guide", str(self.guide),
+                    "--engine", str(self.engine),
+                    "--without-links",
+                ]
+            ),
+            0,
+            "the engine's run leaves the guide's own typo to the guide's CI",
+        )
+
     def test_the_retired_names_are_read_from_the_file_beside_the_checker(self):
         tokens = check_guide.read_tokens(
             DEVOPS_ROOT / "guide" / "retired_names.txt"
@@ -151,6 +190,91 @@ class GuideCheckerTests(unittest.TestCase):
             all(token and " " not in token for token in tokens),
             "every entry is one name, never prose",
         )
+
+    def test_seeding_writes_every_page_with_the_paths_it_names(self):
+        make_tree(self.engine, {"modules/real/file.rs": "", "modules/two/x.rs": ""})
+        self.check(
+            **{
+                "kept/one.md": "`modules/real/file.rs`\n`modules/two/x.rs`\n"
+                "`modules/real/file.rs`\n`modules`\n",
+                "prose/two.md": "No path at all, only prose.\n",
+            }
+        )
+        document = check_guide.seed_covers(
+            check_guide.pages_in(self.guide, None), self.guide, self.engine
+        )
+        self.assertEqual(
+            document["pages"]["kept/one.md"]["covers"],
+            ["modules/real/file.rs", "modules/two/x.rs"],
+            "the seed deduplicates and sorts, and drops a bare whole tree",
+        )
+        self.assertEqual(
+            document["pages"]["prose/two.md"]["covers"], [],
+            "a prose-only page is listed with no covers, not dropped",
+        )
+        written = check_guide.read_covers(self.guide)
+        self.assertEqual(written["pages"], document["pages"], "the map round trips")
+
+    def test_a_stamp_records_both_commits(self):
+        make_tree(self.engine, {"modules/real/file.rs": ""})
+        self.check(**{"one.md": "`modules/real/file.rs`\n"})
+        check_guide.seed_covers(
+            check_guide.pages_in(self.guide, None), self.guide, self.engine
+        )
+        check_guide.stamp_covers("all", self.guide, DEVOPS_ROOT.parent)
+        stamp = check_guide.read_covers(self.guide)["pages"]["one.md"]["verified_at"]
+        self.assertIn("@", stamp, "the stamp names both sides")
+        engine_side = stamp.split("@", 1)[0]
+        self.assertEqual(engine_side, check_guide.git_head(DEVOPS_ROOT.parent))
+
+    def test_the_numstat_arithmetic_counts_added_and_deleted_lines(self):
+        report = "12\t3\tmodules/a.rs\n-\t-\tmodules/image.png\n40\t0\tmodules/b.rs\n"
+        self.assertEqual(check_guide.changed_lines(report), 55)
+        self.assertEqual(check_guide.changed_lines(""), 0)
+
+    def test_drift_names_the_pages_whose_code_moved(self):
+        engine = self.base / "repo"
+        make_tree(engine, {"modules/a.rs": "\n".join("line {}".format(n) for n in range(3))})
+        make_tree(self.guide, {"page.md": "`modules/a.rs`\n"})
+        for repository in (engine, self.guide):
+            subprocess.run(["git", "-C", str(repository), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repository), "add", "-A"], check=True
+            )
+            subprocess.run(
+                [
+                    "git", "-C", str(repository), "-c", "user.name=t",
+                    "-c", "user.email=t@t", "commit", "-q", "-m", "seed",
+                ],
+                check=True,
+            )
+        check_guide.seed_covers(
+            check_guide.pages_in(self.guide, None), self.guide, engine
+        )
+        check_guide.stamp_covers("all", self.guide, engine)
+        self.assertEqual(
+            [row[0] for row in check_guide.drift_report(self.guide, engine)],
+            ["fresh"],
+            "nothing has moved since the stamp",
+        )
+
+        # 60 changed lines is over the 50-line threshold: due for review.
+        (engine / "modules" / "a.rs").write_text(
+            "\n".join("line {}".format(n) for n in range(63)), encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(engine), "add", "-A"], check=True)
+        subprocess.run(
+            [
+                "git", "-C", str(engine), "-c", "user.name=t",
+                "-c", "user.email=t@t", "commit", "-q", "-m", "move",
+            ],
+            check=True,
+        )
+        report = check_guide.drift_report(self.guide, engine)
+        self.assertEqual(report[0][0], "review", report)
+        # The old last line had no trailing newline and the new one does, so
+        # git reports it as changed as well: 60 added lines plus that pair.
+        self.assertGreaterEqual(report[0][2], 60, report)
 
     def test_a_machine_without_the_guide_skips_instead_of_failing(self):
         code = check_guide.main(
