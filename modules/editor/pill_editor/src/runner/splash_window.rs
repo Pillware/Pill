@@ -35,13 +35,12 @@ use super::*;
 /// better than what it covers.
 pub(super) const STARTUP_SPLASH_DELAY_SECONDS: f32 = 0.0;
 
-/// How long the closing splash waits before its first frame.
+/// How long the closing splash waits before its first frame: none at all.
 ///
-/// A quit that releases its modules in a couple of frames would only flash
-/// the splash, and a flash reads as a glitch next to a plain quit. Measured
-/// teardown of a loaded editor releases its modules in about 100 ms, so this
-/// is the smallest delay that still keeps a trivial quit looking like one.
-pub(super) const CLOSING_SPLASH_DELAY_SECONDS: f32 = 0.06;
+/// It waited 60 ms to keep a trivial quit from flashing a splash, but that gap
+/// is a window showing no content, and a window with no content is the white
+/// flash it was meant to avoid. The splash is up before the release starts.
+pub(super) const CLOSING_SPLASH_DELAY_SECONDS: f32 = 0.0;
 
 // =============================================================================
 // Types
@@ -67,6 +66,13 @@ pub(super) struct SplashWindow {
     /// panel and bar but none of its text.
     splash_renderer: egui_wgpu::Renderer,
     show_after_seconds: f32,
+    /// Whether this splash draws a quit rather than a start.
+    ///
+    /// The host reports `closing` on its first release, which is one frame
+    /// after the release begins - and the closing splash's first frame is up
+    /// before that, so it says what it is from here rather than from the
+    /// snapshot.
+    closing: bool,
     reported: bool,
     /// The line the splash last named, so a change is logged once.
     reported_message: Option<String>,
@@ -87,6 +93,7 @@ impl SplashWindow {
         queue: wgpu::Queue,
         renderer: egui_wgpu::Renderer,
         show_after_seconds: f32,
+        closing: bool,
     ) -> Self {
         Self {
             context: egui::Context::default(),
@@ -103,6 +110,7 @@ impl SplashWindow {
                 egui_wgpu::RendererOptions::default(),
             ),
             show_after_seconds,
+            closing,
             reported: false,
             reported_message: None,
         }
@@ -128,7 +136,7 @@ impl SplashWindow {
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
-        let progress = splash_progress(self.started.elapsed().as_secs_f32());
+        let progress = splash_progress(self.started.elapsed().as_secs_f32(), self.closing);
         let size_in_points = egui::vec2(
             self.size.0 as f32 / self.scale_factor,
             self.size.1 as f32 / self.scale_factor,
@@ -198,22 +206,27 @@ fn posture_name(posture: pill_editor_core::splash::SplashPosture) -> &'static st
     }
 }
 
-/// The splash's data, from the host's published progress and the time the
-/// splash has been showing.
-fn splash_progress(elapsed_seconds: f32) -> pill_editor_core::splash::SplashProgress {
+/// The splash's data, from the host's published progress, the posture this
+/// splash was made for, and the time it has been showing.
+fn splash_progress(
+    elapsed_seconds: f32,
+    closing: bool,
+) -> pill_editor_core::splash::SplashProgress {
     use pill_editor_core::splash::{SplashModule, SplashPosture, SplashProgress, SplashStep};
 
     let snapshot = pill_development_host::startup_progress::snapshot();
+    // A quit that has not released its first module yet is still a quit.
+    let closing = closing || snapshot.closing;
     let modules = snapshot
         .modules
         .iter()
         .map(|module| SplashModule {
             name: module.name.clone(),
-            state: module_state(module.state, snapshot.closing),
+            state: module_state(module.state, closing),
         })
         .collect();
     SplashProgress {
-        posture: if snapshot.closing {
+        posture: if closing {
             SplashPosture::Closing
         } else {
             SplashPosture::Loading

@@ -640,6 +640,7 @@ impl EditorWindow {
                 queue.clone(),
                 egui_renderer,
                 STARTUP_SPLASH_DELAY_SECONDS,
+                false,
             )));
             let drawing = Rc::clone(&splash);
             let tick = Box::new(move || drawing.borrow_mut().draw());
@@ -933,9 +934,15 @@ impl EditorWindow {
     ///
     /// The release is what dropping the host does, so the window drops inside
     /// the tick: each module reports itself in its destructor, and every
-    /// report draws one frame of the bar with that module's line. A release
-    /// quicker than the splash's threshold draws nothing, so a quit that has
-    /// nothing to do still looks like a quit.
+    /// report draws one frame of the bar with that module's line.
+    ///
+    /// **The window is a composition target, and its pixels are the splash's.**
+    /// Nothing else paints it: while the window is visible and no frame is
+    /// being presented it shows the desktop compositor's backdrop, which is
+    /// white. So the splash's first frame goes up before the release starts
+    /// (a gap there is a white flash, and it reads as a crash), and the window
+    /// is hidden - not left to be recomposited - before the overlay that feeds
+    /// it is dropped.
     ///
     /// The window outlives the overlay and the egui renderer here: the splash
     /// owns both while the modules go, and drops them before the last handle
@@ -958,14 +965,27 @@ impl EditorWindow {
             self.queue.clone(),
             renderer,
             CLOSING_SPLASH_DELAY_SECONDS,
+            true,
         )));
         let drawing = Rc::clone(&splash);
         let tick = Box::new(move || drawing.borrow_mut().draw());
+        // Step 1: the splash's first frame, so the window is never left holding
+        // nothing between the last editor frame and the release.
+        splash.borrow_mut().draw();
+        // Step 2: the release, one frame per module report.
         pill_development_host::startup_progress::with_tick(tick, move || drop(self));
         let splash = Rc::into_inner(splash)
             .expect("the closing splash tick is dropped with the host")
             .into_inner();
+        // Step 3: one last frame, so what the compositor holds is the splash
+        // and not a bar caught mid-release.
+        let mut splash = splash;
+        splash.draw();
         let showed = splash.showed();
+        // Step 4: hide the window before the overlay goes away. A visible
+        // window with no compositor content is the white flash; a hidden one
+        // is simply gone.
+        window.set_visible(false);
         drop(splash.into_ui_parts());
         if showed {
             info!(
