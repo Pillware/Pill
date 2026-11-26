@@ -27,7 +27,7 @@
 // Current crate
 use super::*;
 use pill_editor_core::tools;
-use pill_renderer_api::gizmos::GizmoRegistry;
+use pill_renderer_api::gizmos::{GizmoOverrideMode, GizmoRegistry};
 
 // =============================================================================
 // Scripted Refusals
@@ -438,6 +438,29 @@ impl EditorWindow {
                 source,
                 source_owner,
                 "[test] gizmo"
+            );
+        }
+        // Overrides are listed on their own lines: one may name a type nothing
+        // declares, which the pass draws all the same, and a declared entry's
+        // row then says `source=override` rather than reporting what drew.
+        for over in registry.overrides() {
+            let declared = registry
+                .entries()
+                .iter()
+                .any(|entry| entry.type_name == over.type_name);
+            info!(
+                target: telemetry_target::EDITOR,
+                gizmo_type = %over.type_name,
+                owner = %over.owner,
+                mode = match over.mode {
+                    GizmoOverrideMode::Replace => "replace",
+                    GizmoOverrideMode::Add => "add",
+                },
+                when = %over.when.label(),
+                visible = registry.is_type_visible(&over.type_name),
+                drew = over.drew_last_frame(),
+                declared,
+                "[test] gizmo override"
             );
         }
     }

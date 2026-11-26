@@ -89,10 +89,10 @@ pub fn component_label(type_name: &str) -> &str {
 /// The engine's components carry no icon metadata, so the icon is chosen from
 /// the words in the type's name. A transform gets the arrows that point in all
 /// directions, a collider an outlined cube, a mesh a cube, a sprite or texture
-/// an image, a material a sphere, a light a power switch, and a camera a
-/// monitor. Audio gets a play mark, a script, behaviour or system a code mark,
-/// and physics names outward arrows. Every other name gets the property
-/// sliders.
+/// an image, a material a sphere, a light a power switch and a directional
+/// light the sun, and a camera a monitor. Audio gets a play mark, a script,
+/// behaviour or system a code mark, and physics names outward arrows. Every
+/// other name gets the property sliders.
 pub fn component_icon(type_name: &str) -> Icon {
     let lower = type_name.to_lowercase();
     if lower.contains("transform") {
@@ -105,6 +105,8 @@ pub fn component_icon(type_name: &str) -> Icon {
         Icon::Image
     } else if lower.contains("material") {
         Icon::Sphere
+    } else if lower.contains("direction") && lower.contains("light") {
+        Icon::Sun
     } else if lower.contains("light") {
         Icon::Power
     } else if lower.contains("camera") {
@@ -127,14 +129,16 @@ pub fn component_icon(type_name: &str) -> Icon {
 /// The duotone icon a scene badge draws for an entity, or `None` when the
 /// entity gets no mark.
 ///
-/// A label that names a Camera component gets the camera icon, and one that
-/// names a Light component gets the light icon. Any other label returns
-/// `None`, which the badge draws as a plain circle. The label is the component
-/// list the Hierarchy row already carries, so a new component type gains a
-/// badge by naming it here and nowhere else.
+/// A label that names a Camera component gets the camera icon, one that names
+/// a Directional Light the sun, and one that names any other Light the light
+/// icon. Any other label returns `None`, which the badge draws as a plain
+/// circle. The label is the component list the Hierarchy row already carries,
+/// so a new component type gains a badge by naming it here and nowhere else.
 pub fn badge_icon(archetype_label: &str) -> Option<Icon> {
     if archetype_label.contains("Camera") {
         Some(Icon::MonitorPlay)
+    } else if archetype_label.contains("DirectionalLight") {
+        Some(Icon::Sun)
     } else if archetype_label.contains("Light") {
         Some(Icon::Power)
     } else {
@@ -2741,13 +2745,25 @@ mod tests {
         assert_eq!(component_icon("x::SpriteComponent"), Icon::Image);
         assert_eq!(component_icon("x::TextureAsset"), Icon::Image);
         assert_eq!(component_icon("x::MaterialComponent"), Icon::Sphere);
-        assert_eq!(component_icon("x::DirectionalLightComponent"), Icon::Power);
+        assert_eq!(component_icon("x::DirectionalLightComponent"), Icon::Sun);
+        assert_eq!(component_icon("x::PointLightComponent"), Icon::Power);
         assert_eq!(component_icon("x::CameraComponent"), Icon::MonitorPlay);
         assert_eq!(component_icon("x::AudioSource"), Icon::Play);
         assert_eq!(component_icon("x::HealthBehaviour"), Icon::Code);
         assert_eq!(component_icon("x::SomeScript"), Icon::Code);
         assert_eq!(component_icon("x::RigidbodyBody"), Icon::ArrowsOut);
         assert_eq!(component_icon("x::UnknownThing"), Icon::SlidersHorizontal);
+    }
+
+    #[test]
+    fn a_light_badge_is_the_sun_only_for_a_directional_light() {
+        assert_eq!(badge_icon("Transform, Camera"), Some(Icon::MonitorPlay));
+        assert_eq!(
+            badge_icon("Transform, DirectionalLightComponent"),
+            Some(Icon::Sun)
+        );
+        assert_eq!(badge_icon("Transform, PointLight"), Some(Icon::Power));
+        assert_eq!(badge_icon("Transform, MeshRenderer"), None);
     }
 
     #[test]

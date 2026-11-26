@@ -25,10 +25,13 @@ import re
 
 from core import log_layout
 from core.editor_log_tokens import (
+    ENGINE_COMMANDS_APPLIED_TOKEN,
+    GIZMO_OVERRIDE_PATTERN,
     GIZMO_PATTERN,
     GIZMO_TYPE_STATE_TOKEN,
     GIZMOS_PATTERN,
     GIZMOS_STATE_TOKEN,
+    HISTORY_PUSH_TOKEN,
     PROJECT_RELOAD_TOKEN,
     TAB_ACTIVATED_TOKEN,
 )
@@ -37,14 +40,20 @@ from editor_step_support import (
     occurrence_count,
     print_ok,
     toolbox_click,
+    wait_applied,
     wait_for_frame_advance,
     StepState,
 )
+from editor_steps_tool_extensions import read_entities, read_primary, select_entity
 
 # The witness component's type name, matched by its suffix: the fully-qualified
 # name carries the project's module path, which the preference write needs
 # exactly, so the dump's own answer is what the steps write back.
 WITNESS_TYPE_SUFFIX = "ShowcaseReferenceComponent"
+
+# The type an editor crate overrides without anything declaring a gizmo for it:
+# the rendering extension's editor part draws a directional light's figure.
+OVERRIDDEN_TYPE_SUFFIX = "DirectionalLightComponent"
 
 
 def message_pattern(token: str, fields: str) -> str:
@@ -93,6 +102,15 @@ def drawn_count(session, description):
     """The entity count the witness gizmo drew in the last frame."""
     _, rows = read_gizmos(session)
     return int(witness_row(rows, description).group(5))
+
+
+def override_row(session, description):
+    """The row of the override an editor crate registered for the light."""
+    dump = session.request("dump gizmos", GIZMO_OVERRIDE_PATTERN, 30, description)
+    for match in re.finditer(GIZMO_OVERRIDE_PATTERN, dump):
+        if match.group(1).endswith(OVERRIDDEN_TYPE_SUFFIX):
+            return match
+    return None
 
 
 def wait_for_visibility(
@@ -240,6 +258,90 @@ def run_component_gizmo_steps(state: StepState) -> None:
         drawn_count(session, "the shown dump") >= 1
     ), "showing the type again drew nothing"
     print_ok("showing the type again draws it")
+
+    # Step 7: an override, which is the other half of the pass. The rendering
+    # extension's editor part draws a directional light's figure, and nothing
+    # declares a gizmo for that component, so the drawing exists only through
+    # the override. The component is attached to an entity that is already
+    # there and taken off again, so the step neither needs the project to have
+    # seeded a light nor leaves one behind.
+    rows = read_entities(session)
+    assert rows, "the entity list is empty, so there is nothing to attach a light to"
+    carrier, label = rows[0]
+    assert OVERRIDDEN_TYPE_SUFFIX not in label, (
+        "the entity the step would attach the light to already carries one: {} {}".format(
+            carrier, label
+        )
+    )
+    selected_before = read_primary(session)
+    begin = session.length()
+    applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
+    session.send("edit add {} {}".format(carrier, OVERRIDDEN_TYPE_SUFFIX))
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(HISTORY_PUSH_TOKEN), r'\s+label="add {}"'.format(OVERRIDDEN_TYPE_SUFFIX)
+        ),
+        30,
+        "the light attach recorded",
+        begin,
+    )
+    wait_applied(session, applied_before, "the light attach applied")
+    select_entity(session, carrier, "the entity carrying the light selected")
+    wait_for_frame_advance(session, "a frame with the light selected")
+    override = override_row(session, "the light's override row")
+    assert override, "no override was registered for {}".format(OVERRIDDEN_TYPE_SUFFIX)
+    assert override.group(3) == "replace", (
+        "the light's override mode is {} rather than replace".format(override.group(3))
+    )
+    assert override.group(4) == "selected", (
+        "the light's override draws when={} rather than for the selection".format(
+            override.group(4)
+        )
+    )
+    assert override.group(7) == "false", (
+        "the light's type declares a gizmo of its own, so the override is not "
+        "proving the undeclared case: {}".format(override.group(0))
+    )
+    drew_selected = int(override.group(6))
+    assert drew_selected >= 1, (
+        "the light's override drew nothing while the light was selected: {}".format(
+            override.group(0)
+        )
+    )
+    print_ok(
+        "an editor crate's override drew the selected light ({} entit(ies)) for a "
+        "type that declares no gizmo".format(drew_selected)
+    )
+
+    other_handle = next((display for display, _label in rows if display != carrier), None)
+    assert other_handle, "the scene carries no second entity to select instead"
+    select_entity(session, other_handle, "another entity selected instead")
+    wait_for_frame_advance(session, "a frame with another entity selected")
+    override = override_row(session, "the light's override row after the selection moved")
+    assert int(override.group(6)) == 0, (
+        "the light's override kept drawing once the selection moved: {}".format(
+            override.group(0)
+        )
+    )
+    print_ok("the light's override draws for the selected entity only")
+
+    # Step 8: the attachment comes off again, so the scene the later areas see
+    # carries what it did before this step, and the earlier selection is back.
+    begin = session.length()
+    applied_before = occurrence_count(session, re.escape(ENGINE_COMMANDS_APPLIED_TOKEN))
+    session.send("edit remove {} {}".format(carrier, OVERRIDDEN_TYPE_SUFFIX))
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(HISTORY_PUSH_TOKEN), r'\s+label="remove {}"'.format(OVERRIDDEN_TYPE_SUFFIX)
+        ),
+        30,
+        "the light detach recorded",
+        begin,
+    )
+    wait_applied(session, applied_before, "the light detach applied")
+    if selected_before and selected_before != "none":
+        select_entity(session, selected_before, "the earlier selection restored")
+    print_ok("the light came off again and the earlier selection is back")
 
 
 def _area_entry(context: "StepContext") -> None:

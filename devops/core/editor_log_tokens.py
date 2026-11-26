@@ -378,6 +378,7 @@ SCENE_GRID_TOKEN = "[test] scene grid"
 SCENE_GRID_STATE_TOKEN = "[editor] scene grid"
 GIZMOS_TOKEN = "[test] gizmos"
 GIZMO_TOKEN = "[test] gizmo"
+GIZMO_OVERRIDE_TOKEN = "[test] gizmo override"
 GIZMOS_STATE_TOKEN = "[editor] gizmos"
 GIZMO_TYPE_STATE_TOKEN = "[editor] gizmo type"
 GIZMO_VISIBILITY_WRITTEN_TOKEN = "[editor] gizmo visibility written"
@@ -507,6 +508,15 @@ GIZMOS_PATTERN = log_layout.message_then_fields_pattern(
 GIZMO_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(GIZMO_TOKEN),
     r'\s+gizmo_type="?([^"\s]+)"?\s+owner="?([^"\s]+)"?\s+when=(\w+)\s+visible=(true|false)\s+drew=(\d+)\s+source="?(\w+)"?\s+source_owner="?([^"\s]*)"?',
+)
+# One override an editor crate registered: the type it draws for, its owner,
+# whether it replaces or adds to the declared drawing, when it draws, whether
+# an editor hid the type, how many entities it drew last frame, and whether an
+# artifact declares that type at all. An override for an undeclared type draws
+# all the same, which is why the lines stand beside the declared rows.
+GIZMO_OVERRIDE_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(GIZMO_OVERRIDE_TOKEN),
+    r'\s+gizmo_type="?([^"\s]+)"?\s+owner="?([^"\s]+)"?\s+mode="?(replace|add)"?\s+when=(\w+)\s+visible=(true|false)\s+drew=(\d+)\s+declared=(true|false)',
 )
 # The passes an owner appended after a surface's chain, by the surface the
 # renderer drew them on: an editor's own view, or the game's surface. The list

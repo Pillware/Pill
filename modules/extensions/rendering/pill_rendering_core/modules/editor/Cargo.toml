@@ -1,0 +1,31 @@
+[package]
+name = "pill_rendering_core_editor"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+# The crate's build script emits the function-address inventory the host uses
+# to patch any function, annotated or not.
+[build-dependencies]
+pill_hot_scan = { path = "../../../../../hosting/pill_hot_scan" }
+
+[lib]
+# Named after the crate rather than `lib.rs`, like every extension crate.
+path = "src/pill_rendering_core_editor.rs"
+# `rlib` only: the artifact an editor host loads is built by the generated
+# `host_module_pill_rendering_core_editor` wrapper in this folder's `generated/`.
+crate-type = ["rlib"]
+
+# The rendering data extension's editor part: the light-direction figure an
+# editor draws for a `DirectionalLightComponent`. The folder's runtime crates
+# (`pill_rendering`, `pill_rendering_core`) never link this crate, and no game
+# build - standalone, shipping or web - compiles it.
+[dependencies]
+pill_core = { path = "../../../../../engine/pill_core" }
+pill_engine = { path = "../../../../../engine/pill_engine" }
+# The renderer contract: the gizmo override this crate declares draws through it.
+pill_renderer_api = { path = "../../../../../rendering/pill_renderer_api" }
+# The component the figure reads, from the rendering data crate.
+pill_rendering = { path = "../runtime/data", default-features = false }

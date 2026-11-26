@@ -114,6 +114,8 @@ pub enum Icon {
     FileArrowDown,
     /// The power symbol: a system's on/off switch.
     Power,
+    /// A sun: a directional light.
+    Sun,
     /// Two bars: pause the project.
     Pause,
     /// A triangle: resume the project.
@@ -155,7 +157,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 38] = [
+    pub const ALL: [Icon; 39] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -176,6 +178,7 @@ impl Icon {
         Icon::PencilSimple,
         Icon::FileArrowDown,
         Icon::Power,
+        Icon::Sun,
         Icon::Pause,
         Icon::Play,
         Icon::SkipForward,
@@ -220,6 +223,7 @@ impl Icon {
             Icon::PencilSimple => 0xe3b4,
             Icon::FileArrowDown => 0xe232,
             Icon::Power => 0xe3da,
+            Icon::Sun => 0xe472,
             Icon::Pause => 0xe39e,
             Icon::Play => 0xe3d0,
             Icon::SkipForward => 0xe5a6,
@@ -264,6 +268,7 @@ impl Icon {
             Icon::PencilSimple => "pencil-simple",
             Icon::FileArrowDown => "file-arrow-down",
             Icon::Power => "power",
+            Icon::Sun => "sun",
             Icon::Pause => "pause",
             Icon::Play => "play",
             Icon::SkipForward => "skip-forward",
@@ -573,6 +578,17 @@ mod tests {
         assert_eq!(Icon::Circle.name(), "circle");
         assert_eq!(Icon::Circle.codepoint(), 0xe18a);
         assert_eq!(Icon::Circle.duotone(), ('\u{e18a}', '\u{e18b}'));
+    }
+
+    /// The sun a directional light shows, pinned to the number and the package
+    /// name the Phosphor stylesheets give it: an edit to either is a deliberate
+    /// one, and `every_icon_is_in_the_vendored_fonts` proves both faces carry
+    /// the pair.
+    #[test]
+    fn the_sun_is_the_packages_sun() {
+        assert_eq!(Icon::Sun.name(), "sun");
+        assert_eq!(Icon::Sun.codepoint(), 0xe472);
+        assert_eq!(Icon::Sun.duotone(), ('\u{e472}', '\u{e473}'));
     }
 
     /// Checks that the inline form starts with the icon's line art and ends
