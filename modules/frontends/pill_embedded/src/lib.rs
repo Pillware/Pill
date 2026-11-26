@@ -28,6 +28,8 @@
 //! [`Sdk`] and the entry point next to it.
 
 // External crates
+use std::time::Duration;
+
 use pill_core::telemetry::telemetry_target;
 use pill_player::FrameDriver;
 
@@ -57,10 +59,12 @@ pub trait Sdk {
 
     /// Waits out the rest of this frame's budget.
     ///
-    /// A board has no desktop event loop to pace it: without a sleep the main
-    /// task never yields, the idle task never runs, and the task watchdog
-    /// resets the board after a few seconds.
-    fn pace_frame();
+    /// `frame_elapsed` is how long the frame took, so an SDK sleeps only what
+    /// is left of the budget: a board whose frame overran it by ten times must
+    /// not add another budget's sleep on top. The wait also yields the main
+    /// task, which is what lets the idle task run and the watchdog be fed; an
+    /// SDK therefore keeps a floor under the sleep however late the frame is.
+    fn pace_frame(frame_elapsed: Duration);
 
     /// The free heap's low-water mark in bytes, or `None` when the SDK cannot
     /// measure it.
@@ -168,17 +172,19 @@ fn run_on_panel<S: Sdk>(runtime: pill_player::Runtime) -> miette::Result<()> {
 fn run_frames<S: Sdk, D: FrameDriver>(mut driver: D) -> ! {
     let mut frames_since_heap_report: u32 = 0;
     loop {
+        let frame_started_at = pill_core::platform::Instant::now();
         if let Err(error) = driver.run_frame() {
             pill_core::error!(
                 target: telemetry_target::SYSTEM,
                 "[embedded] frame failed: {error}"
             );
         }
+        let frame_elapsed = frame_started_at.elapsed();
         let pace_started_at = driver
             .engine_mut()
             .frame_breakdown_enabled()
             .then(pill_core::platform::Instant::now);
-        S::pace_frame();
+        S::pace_frame(frame_elapsed);
         if let Some(pace_started_at) = pace_started_at {
             driver
                 .engine_mut()

@@ -19,6 +19,13 @@
 //! Everything else is a [`pill_embedded::Sdk`] implementation over the shared
 //! run. A second SDK adds a sibling binary with its own feature; nothing here
 //! changes.
+//!
+//! The pacing is the one piece with a policy in it: ESP-IDF has no event loop to
+//! pace a board, so this binary decides how long a frame may take. It waits out
+//! what is left of the 60-frame budget rather than a fixed amount, because a
+//! frame that costs ten budgets is slow enough already, and never waits less
+//! than one tick, because that wait is what yields the main task and so feeds
+//! the watchdog.
 
 // Standard library
 use std::thread;
@@ -33,6 +40,17 @@ use pill_embedded::Sdk;
 
 /// The frame budget in microseconds: 60 frames a second.
 const FRAME_MICROS: u64 = 16_667;
+
+/// The shortest pacing sleep, in microseconds: one FreeRTOS tick at the default
+/// 100 Hz.
+///
+/// A frame that already used the whole budget still waits this long, because the
+/// wait is what yields the main task: without it the idle task never runs and
+/// the task watchdog resets the board. A shorter wait is not enough - `vTaskDelay`
+/// converts to whole ticks, so a millisecond floor truncates to zero ticks and
+/// the watchdog fires every five seconds, which is what a 1 ms floor did on the
+/// board before this constant was raised to a tick.
+const MIN_YIELD_MICROS: u64 = 10_000;
 
 /// The Rayon worker stack in bytes: what fits the module's internal DRAM.
 const WORKER_STACK_BYTES: usize = 64 * 1024;
@@ -64,10 +82,15 @@ impl Sdk for EspIdf {
             .build_global();
     }
 
-    fn pace_frame() {
-        thread::sleep(Duration::from_micros(FRAME_MICROS));
+    fn pace_frame(frame_elapsed: Duration) {
+        // A frame that overran the budget still yields for one tick; one that
+        // finished early waits only the remainder.
+        let elapsed_micros = u64::try_from(frame_elapsed.as_micros()).unwrap_or(u64::MAX);
+        let wait_micros = FRAME_MICROS
+            .saturating_sub(elapsed_micros)
+            .max(MIN_YIELD_MICROS);
+        thread::sleep(Duration::from_micros(wait_micros));
     }
-
     fn minimum_free_heap_bytes() -> Option<usize> {
         // SAFETY: the call only reads the allocator's own low-water statistic.
         // It takes no arguments, cannot fail and touches no memory this code
