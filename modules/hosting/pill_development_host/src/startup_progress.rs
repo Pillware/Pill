@@ -171,8 +171,8 @@ pub(crate) fn mark_loaded(module: &str) {
 /// Reports that `module` is being released: the quit's own progress.
 ///
 /// The module that was being released when this one starts is marked
-/// [`StartupModuleState::Released`], so the bar fills one section per module as
-/// the unload walks the plan. No module waits for its own release: a slot
+/// [`StartupModuleState::Released`], so the bar empties one section per module
+/// as the unload walks the plan. No module waits for its own release: a slot
 /// reports this from its destructor, before its images go.
 pub(crate) fn mark_unloading(module: &str) {
     {
@@ -187,6 +187,25 @@ pub(crate) fn mark_unloading(module: &str) {
         if let Some(index) = progress.index_of(module) {
             progress.modules[index].state = StartupModuleState::Unloading;
             progress.active = Some(index);
+        }
+    }
+    tick();
+}
+
+/// Reports that the release is over, so the last section empties too.
+///
+/// A module hears about its own release only when the *next* one starts, which
+/// leaves the last section full; the host calls this once the last module is
+/// gone so the bar the splash is left holding is empty rather than one section
+/// short of it.
+pub fn finish_unloading() {
+    {
+        let mut progress = lock();
+        progress.step = None;
+        for entry in &mut progress.modules {
+            if entry.state == StartupModuleState::Unloading {
+                entry.state = StartupModuleState::Released;
+            }
         }
     }
     tick();

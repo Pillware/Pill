@@ -245,8 +245,12 @@ fn splash_progress(
     }
 }
 
-/// One bar section's state: a start fills it when the module has loaded, a
-/// quit fills it when the module has been released.
+/// One bar section's state.
+///
+/// A start fills a section as its module lands, so the bar runs empty to full.
+/// A quit runs the other way: every section is full while its module is still
+/// in the process, and empties as that module is released, so the bar drains
+/// from full to empty as the editor lets go of what it loaded.
 fn module_state(
     state: pill_development_host::startup_progress::StartupModuleState,
     closing: bool,
@@ -255,11 +259,55 @@ fn module_state(
     use pill_editor_core::splash::SplashModuleState;
 
     match (closing, state) {
-        (false, StartupModuleState::Loaded) | (true, StartupModuleState::Released) => {
+        (false, StartupModuleState::Loaded) => SplashModuleState::Done,
+        (false, StartupModuleState::Building | StartupModuleState::Loading) => {
+            SplashModuleState::Working
+        }
+        // Still in the process: its section stays full, and the section about to
+        // go is the one being released.
+        (true, StartupModuleState::Loaded | StartupModuleState::Unloading) => {
             SplashModuleState::Done
         }
-        (false, StartupModuleState::Building | StartupModuleState::Loading)
-        | (true, StartupModuleState::Unloading) => SplashModuleState::Working,
+        // Released: the section empties.
+        (true, StartupModuleState::Released) => SplashModuleState::Pending,
         _ => SplashModuleState::Pending,
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pill_development_host::startup_progress::StartupModuleState as Host;
+    use pill_editor_core::splash::SplashModuleState as Section;
+
+    /// The bar fills as modules land and drains as they are released, so a quit
+    /// reads as the opposite of the start it undoes.
+    #[test]
+    fn a_start_fills_the_bar_and_a_quit_drains_it() {
+        assert_eq!(module_state(Host::Pending, false), Section::Pending);
+        assert_eq!(module_state(Host::Building, false), Section::Working);
+        assert_eq!(module_state(Host::Loading, false), Section::Working);
+        assert_eq!(module_state(Host::Loaded, false), Section::Done);
+        assert_eq!(
+            module_state(Host::Released, false),
+            Section::Pending,
+            "a start has nothing released to show"
+        );
+
+        assert_eq!(
+            module_state(Host::Loaded, true),
+            Section::Done,
+            "a module still in the process keeps its section full"
+        );
+        assert_eq!(module_state(Host::Unloading, true), Section::Done);
+        assert_eq!(
+            module_state(Host::Released, true),
+            Section::Pending,
+            "a released module empties its section"
+        );
     }
 }

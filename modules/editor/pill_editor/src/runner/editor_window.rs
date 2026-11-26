@@ -974,6 +974,10 @@ impl EditorWindow {
         splash.borrow_mut().draw();
         // Step 2: the release, one frame per module report.
         pill_development_host::startup_progress::with_tick(tick, move || drop(self));
+        // Step 2b: the last section empties too, so the frame the compositor is
+        // left holding shows a bar that is drained rather than one module short
+        // of it.
+        pill_development_host::startup_progress::finish_unloading();
         let splash = Rc::into_inner(splash)
             .expect("the closing splash tick is dropped with the host")
             .into_inner();
