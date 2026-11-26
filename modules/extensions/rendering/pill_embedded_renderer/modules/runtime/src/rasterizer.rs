@@ -382,23 +382,40 @@ impl SceneRasterizer {
         let first_pixel_x = first_x as f32 + 0.5;
         // Counted in locals and added to the stats once per triangle: a field
         // store per pixel would cost more than the counters are worth.
+        let mut visited_pixels: u32 = 0;
         let mut covered_pixels: u32 = 0;
         let mut written_pixels: u32 = 0;
         self.stats.triangles = self.stats.triangles.saturating_add(1);
-        self.stats.pixels_visited = self
-            .stats
-            .pixels_visited
-            .saturating_add((last_x - first_x) * (last_y - first_y));
         for y in first_y..last_y {
             let pixel_y = y as f32 + 0.5;
             // Step 3: The three edge functions are the corner weights once
             // divided by the triangle's area: the weight of a corner is the
             // area of the triangle the pixel makes with the other two. They are
             // evaluated at the row's first pixel and stepped from there.
-            let mut first_edge = edge_function_of(second, third, first_pixel_x, pixel_y);
-            let mut second_edge = edge_function_of(third, first, first_pixel_x, pixel_y);
-            let mut third_edge = edge_function_of(first, second, first_pixel_x, pixel_y);
-            for x in first_x..last_x {
+            let row_first_edge = edge_function_of(second, third, first_pixel_x, pixel_y);
+            let row_second_edge = edge_function_of(third, first, first_pixel_x, pixel_y);
+            let row_third_edge = edge_function_of(first, second, first_pixel_x, pixel_y);
+            // Step 4: Walk only the pixels this row can cover. Each edge rules
+            // out a stretch of the row on one side, so the three of them leave
+            // one span; the bounding box's remaining pixels are never visited.
+            let Some((span_start, span_end)) = row_span(
+                first_x,
+                last_x,
+                [
+                    (row_first_edge, first_edge_step),
+                    (row_second_edge, second_edge_step),
+                    (row_third_edge, third_edge_step),
+                ],
+            ) else {
+                continue;
+            };
+            visited_pixels = visited_pixels.saturating_add(span_end - span_start);
+            // Continue the edge functions from the span's first pixel.
+            let skipped = (span_start - first_x) as f32;
+            let mut first_edge = row_first_edge + first_edge_step * skipped;
+            let mut second_edge = row_second_edge + second_edge_step * skipped;
+            let mut third_edge = row_third_edge + third_edge_step * skipped;
+            for x in span_start..span_end {
                 let inside = first_edge >= 0.0 && second_edge >= 0.0 && third_edge >= 0.0;
                 let (weight_first, weight_second, weight_third) = (
                     first_edge * inverse_area,
@@ -413,7 +430,7 @@ impl SceneRasterizer {
                 }
                 covered_pixels = covered_pixels.saturating_add(1);
 
-                // Step 4: Keep the nearest pixel drawn so far.
+                // Step 5: Keep the nearest pixel drawn so far.
                 let depth = interpolate(
                     weight_first,
                     weight_second,
@@ -431,13 +448,13 @@ impl SceneRasterizer {
                 written_pixels = written_pixels.saturating_add(1);
                 drew = true;
 
-                // Step 5: An untextured triangle has one colour.
+                // Step 6: An untextured triangle has one colour.
                 if let Some(colour) = untextured_colour {
                     framebuffer.write_pixel(x, y, colour);
                     continue;
                 }
 
-                // Step 6: Blend the texture and the material's tint, then the
+                // Step 7: Blend the texture and the material's tint, then the
                 // light, into one pixel. Texture coordinates are interpolated
                 // perspective-correctly: the weights mix `u / w`, `v / w` and
                 // `1 / w`, and the division puts the perspective back.
@@ -483,6 +500,7 @@ impl SceneRasterizer {
                 );
             }
         }
+        self.stats.pixels_visited = self.stats.pixels_visited.saturating_add(visited_pixels);
         self.stats.pixels_covered = self.stats.pixels_covered.saturating_add(covered_pixels);
         self.stats.pixels_written = self.stats.pixels_written.saturating_add(written_pixels);
         drew
@@ -599,6 +617,45 @@ fn edge_function_of(from: ScreenVertex, to: ScreenVertex, x: f32, y: f32) -> f32
     (to.x - from.x) * (y - from.y) - (to.y - from.y) * (x - from.x)
 }
 
+/// The half-open `x` range in `first_x..last_x` where all three edge functions
+/// of one row are at or above zero, or `None` when the row lies outside the
+/// triangle.
+///
+/// Each edge is given as its value at `first_x` and the constant it adds per
+/// pixel, so an edge that rises with `x` rules out a stretch on the left and one
+/// that falls rules out a stretch on the right; the three of them leave one
+/// span. The span is widened by one pixel at each end, because the crossings are
+/// floats: a rounded crossing can then cost one extra pixel at each edge, which
+/// the caller's own edge test discards, but never a lost one.
+fn row_span(first_x: u32, last_x: u32, edges: [(f32, f32); 3]) -> Option<(u32, u32)> {
+    let range_start = i64::from(first_x);
+    let range_end = i64::from(last_x);
+    let mut start = range_start;
+    let mut end = range_end;
+    for (value, step) in edges {
+        if step == 0.0 {
+            // A constant edge either rules the whole row out or says nothing.
+            if value < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let crossing = -value / step;
+        if !crossing.is_finite() {
+            continue;
+        }
+        if step > 0.0 {
+            start = start.max(range_start + crossing.ceil() as i64);
+        } else {
+            // At or before the crossing, and the range is half-open.
+            end = end.min(range_start + crossing.floor() as i64 + 1);
+        }
+    }
+    let start = (start - 1).clamp(range_start, range_end) as u32;
+    let end = (end + 1).clamp(range_start, range_end) as u32;
+    (start < end).then_some((start, end))
+}
+
 /// Mixes three corner values with the weights the pixel loop computed.
 #[inline]
 fn interpolate(
@@ -697,8 +754,9 @@ mod tests {
         let stats = rasterizer.stats();
         assert_eq!(stats.triangles, 1);
         // The triangle spans x 1..5 and y 1..5, so its bounding box holds 16
-        // pixels and the triangle fills only some of them.
-        assert_eq!(stats.pixels_visited, 16);
+        // pixels; walking the row spans instead visits the 14 the rows can
+        // cover, and the triangle fills only some of those.
+        assert_eq!(stats.pixels_visited, 14);
         assert!(stats.pixels_covered < stats.pixels_visited);
         // Nothing overlaps it, so every pixel inside the triangle was written,
         // and no pixel outside it was.
@@ -747,6 +805,51 @@ mod tests {
 
         assert!(!drew);
         assert_eq!(framebuffer.pixel(3, 2), Some(0x0000));
+    }
+
+    /// A row is walked as the span it can cover, not as its whole bounding box.
+    ///
+    /// The triangle here is half of a square, so its bounding box holds twice
+    /// the pixels it covers; the counters show that the loop visited the
+    /// triangle and not the box.
+    #[test]
+    fn the_span_loop_visits_about_what_it_covers() {
+        let corner = |x: f32, y: f32| ScreenVertex {
+            x,
+            y,
+            depth: 0.5,
+            inv_w: 1.0,
+            u_over_w: 0.0,
+            v_over_w: 0.0,
+        };
+        let triangle = [corner(1.0, 1.0), corner(31.0, 1.0), corner(31.0, 31.0)];
+        let mut rasterizer = SceneRasterizer::new();
+        let mut framebuffer = Framebuffer::new(32, 32);
+
+        rasterizer.rasterize(
+            &mut framebuffer,
+            RenderViewport::full(32, 32),
+            triangle,
+            [1.0; 3],
+            [1.0; 3],
+            None,
+        );
+
+        let stats = rasterizer.stats();
+        let rows = 30;
+        assert!(stats.pixels_covered > 0);
+        assert!(
+            stats.pixels_visited <= stats.pixels_covered + 2 * rows,
+            "visited {} should be the covered {} plus at most one pixel per row per side",
+            stats.pixels_visited,
+            stats.pixels_covered
+        );
+        assert!(
+            stats.pixels_visited < rows * rows,
+            "the loop should not walk the bounding box: visited {} of {} box pixels",
+            stats.pixels_visited,
+            rows * rows
+        );
     }
 
     /// The nearer of two triangles keeps its pixels, whichever is drawn last.
