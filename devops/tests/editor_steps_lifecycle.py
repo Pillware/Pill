@@ -28,7 +28,7 @@ from core.editor_log_tokens import (
     CLIPBOARD_PASTED_TOKEN,
     DOCK_DUMP_PATTERN,
     DOCK_LEAF_PATTERN,
-    EGUI_SHELL_LOADED_TOKEN,
+    EDITOR_SHELL_LOADED_TOKEN,
     EGUI_TAB_UNDOCKED_TOKEN,
     ENTITIES_DUMP_TOKEN,
     ENTITY_ROW_TOKEN,
@@ -166,7 +166,7 @@ def step_11_layout_survives_restart(
     try:
         restart.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "restart startup"
         )
-        restart.wait_for_match(re.escape(EGUI_SHELL_LOADED_TOKEN), 120, "restart shell load"
+        restart.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN), 120, "restart shell load"
         )
         restored = restart.request(
             "dump tabs", DOCK_DUMP_PATTERN, 60, "the restored dock"
@@ -313,7 +313,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
     try:
         recovered.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "recovery startup"
         )
-        recovered.wait_for_match(re.escape(EGUI_SHELL_LOADED_TOKEN), 120, "recovery shell load"
+        recovered.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN), 120, "recovery shell load"
         )
         # The document exists from the first frames; a change the autosave
         # watches (here an undock) rewrites it, which is what the survivor must
@@ -474,7 +474,7 @@ def step_13_no_overlay_posture(binary: Path, project: str) -> None:
     try:
         plain.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "no-overlay startup"
         )
-        plain.wait_for_match(re.escape(EGUI_SHELL_LOADED_TOKEN), 120, "the shell in that posture"
+        plain.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN), 120, "the shell in that posture"
         )
         log = plain.text()
         assert NO_OVERLAY_TOKEN in log, (
@@ -905,7 +905,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     )
     panels_restart.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"})
     try:
-        panels_restart.wait_for_match(re.escape(EGUI_SHELL_LOADED_TOKEN),
+        panels_restart.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN),
             120,
             "the panel restart",
         )
@@ -988,7 +988,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
                 re.escape(SAFE_MODE_RETRY_TOKEN), 60, "the safe-mode retry", retry_begin
             )
             safe.wait(
-                re.escape(EGUI_SHELL_LOADED_TOKEN),
+                re.escape(EDITOR_SHELL_LOADED_TOKEN),
                 480,
                 "the shell loaded after the retry",
                 retry_begin,

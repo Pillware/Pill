@@ -47,7 +47,7 @@ use crate::editor_state::{AssetListing, EditorCommand, EditorSelection, Standalo
 /// The create variant holds the type, folder and name the dialog will write,
 /// plus the answer to a file of that name already existing. The rename
 /// variant holds the current path and the typed name. The state lives in
-/// [`crate::session::EguiShellState::asset_dialog`], so a shell reload keeps
+/// [`crate::session::EditorShellState::asset_dialog`], so a shell reload keeps
 /// an open dialog exactly as it was.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AssetDialog {

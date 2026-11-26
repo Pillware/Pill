@@ -132,7 +132,7 @@ impl EditorWindow {
             .host_mut()
             .engine_mut()
             .world_mut()
-            .get_resource_mut::<EguiShellInput>()
+            .get_resource_mut::<EditorShellInput>()
         {
             // The modifier state is pushed first, so the bridge starts from
             // the keys that are held rather than from nothing.
@@ -154,7 +154,7 @@ impl EditorWindow {
                     .flatten()
                     .filter(|text| !text.is_empty())
             });
-            *shell_input = EguiShellInput {
+            *shell_input = EditorShellInput {
                 screen_size: pill_core::math::Vector2f::new(
                     self.size.0 as f32 / self.scale_factor,
                     self.size.1 as f32 / self.scale_factor,

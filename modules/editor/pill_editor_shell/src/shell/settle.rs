@@ -100,8 +100,8 @@ pub fn settle_pass(
     panels: &PanelRegistry,
     frame_index: u64,
     viewer: &mut EditorTabViewer<'_>,
-    mut shell_frame: EguiShellFrame,
-) -> EguiShellFrame {
+    mut shell_frame: EditorShellFrame,
+) -> EditorShellFrame {
     // Step 1: keep the context of a tab only while it is popped out.
     popout_contexts.retain(|tab, _| dock.is_popped_out(*tab));
     // Step 2: one more pass per popped-out tab, each in its own context, so

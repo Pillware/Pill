@@ -2,10 +2,10 @@
 //!
 //! # Responsibilities
 //!
-//! - [`EguiShellInput`]: what the frontend writes for the shell each frame.
+//! - [`EditorShellInput`]: what the frontend writes for the shell each frame.
 //!   That is the window's size and scale, its focus, time and frame rate, the
 //!   window's events, the cursor and paste text, and the scene badges.
-//! - [`EguiShellFrame`]: what the shell hands back. That is the tessellated
+//! - [`EditorShellFrame`]: what the shell hands back. That is the tessellated
 //!   meshes, the texture uploads, the interaction state, the cursor and
 //!   clipboard text, the viewport rectangles and the requests the pass raised.
 //!   The frontend drains it.
@@ -15,7 +15,7 @@
 //! # Design
 //!
 //! Everything that crosses is plain data: no handles, no device objects and no
-//! callbacks. The shell's input events travel in [`EguiShellInput`] as owned
+//! callbacks. The shell's input events travel in [`EditorShellInput`] as owned
 //! [`InputEvent`]s, so the UI reads the events of its own windows and never
 //! the game's.
 
@@ -58,7 +58,7 @@ pub const SCENE_VIEWS_MAX: usize = 8;
 /// Everything the frontend tells the shell about the frame it is about to
 /// draw.
 #[derive(Clone, Debug)]
-pub struct EguiShellInput {
+pub struct EditorShellInput {
     /// Logical size (points) of the editor's main window client area.
     pub screen_size: Vector2f,
     /// Physical pixels per logical point.
@@ -159,7 +159,7 @@ pub struct ShellMarquee {
     pub rect: ShellRect,
 }
 
-impl Resource for EguiShellInput {
+impl Resource for EditorShellInput {
     /// Infrastructure, not game state: Play leaves this value alone and
     /// Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
@@ -167,7 +167,7 @@ impl Resource for EguiShellInput {
     }
 }
 
-impl Default for EguiShellInput {
+impl Default for EditorShellInput {
     fn default() -> Self {
         Self {
             screen_size: Vector2f::new(1.0, 1.0),
@@ -198,7 +198,7 @@ impl Default for EguiShellInput {
 #[derive(Clone, Debug, Default)]
 pub struct EguiPopoutInputs {
     /// Each popped-out tab's input, keyed by the tab's wire name.
-    pub by_tab: std::collections::BTreeMap<String, EguiShellInput>,
+    pub by_tab: std::collections::BTreeMap<String, EditorShellInput>,
 }
 
 impl Resource for EguiPopoutInputs {
@@ -231,7 +231,7 @@ impl ShellRect {
 }
 
 /// One shell pass's output, as plain data.
-pub struct EguiShellFrame {
+pub struct EditorShellFrame {
     /// Tessellated meshes to draw. Paint callbacks are removed when the frame
     /// is built.
     pub meshes: Vec<ClippedPrimitive>,
@@ -297,10 +297,10 @@ pub struct PopoutFrame {
     /// The window's title, as the shell wants it shown.
     pub title: String,
     /// The pass's output, in the same shape the main window's frame takes.
-    pub frame: Box<EguiShellFrame>,
+    pub frame: Box<EditorShellFrame>,
 }
 
-impl Resource for EguiShellFrame {
+impl Resource for EditorShellFrame {
     /// Infrastructure, not game state: Play leaves this value alone and
     /// Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
@@ -308,7 +308,7 @@ impl Resource for EguiShellFrame {
     }
 }
 
-impl EguiShellFrame {
+impl EditorShellFrame {
     /// Clears every texture update the frame still carries.
     ///
     /// epaint panics when a `TexturesDelta` with unapplied updates is dropped.
@@ -324,7 +324,7 @@ impl EguiShellFrame {
     }
 }
 
-impl Default for EguiShellFrame {
+impl Default for EditorShellFrame {
     fn default() -> Self {
         Self {
             meshes: Vec::new(),
@@ -357,7 +357,7 @@ impl Default for EguiShellFrame {
 /// egui describes its output as a list of primitives. A callback primitive
 /// carries arbitrary user data, which cannot cross the DLL boundary, so every
 /// primitive except a mesh is dropped here.
-pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EguiShellFrame {
+pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EditorShellFrame {
     let pixels_per_point = egui_output.pixels_per_point;
     // The earliest deadline any viewport named. `Duration::MAX` is egui's way
     // of saying it wants no new pass.
@@ -391,7 +391,7 @@ pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EguiShel
             clipboard_text = Some(text.clone());
         }
     }
-    EguiShellFrame {
+    EditorShellFrame {
         meshes,
         textures: egui_output.textures_delta,
         pixels_per_point,
@@ -497,12 +497,12 @@ mod tests {
             source_size: egui::vec2(1.0, 1.0),
             pixels: vec![crate::style::panel()],
         };
-        let mut frame = EguiShellFrame::default();
+        let mut frame = EditorShellFrame::default();
         frame.textures.push(
             egui::TextureId::User(7),
             ImageDelta::full(image(), egui::TextureOptions::NEAREST),
         );
-        let mut popout = EguiShellFrame::default();
+        let mut popout = EditorShellFrame::default();
         popout.textures.push(
             egui::TextureId::User(8),
             ImageDelta::full(image(), egui::TextureOptions::NEAREST),

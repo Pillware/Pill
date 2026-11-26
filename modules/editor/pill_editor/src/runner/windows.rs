@@ -844,7 +844,7 @@ impl EditorWindow {
         // wire name. The shell owns the tab enum, so this side only knows the
         // name.
         let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
             if let Some(editor_tab) = EditorTab::from_wire(tab) {
                 state.dock.redock(editor_tab);
             }
@@ -907,12 +907,12 @@ impl EditorWindow {
         // may be placed at all.
         let (frame, dock_reported_rects) = {
             let world = self.host.host_mut().engine_mut().world_mut();
-            match world.get_resource_mut::<EguiShellFrame>() {
+            match world.get_resource_mut::<EditorShellFrame>() {
                 Some(resource) => (std::mem::take(&mut *resource), true),
                 None => (self.fallback_frame(), false),
             }
         };
-        let EguiShellFrame {
+        let EditorShellFrame {
             meshes,
             textures,
             pixels_per_point,
@@ -1057,7 +1057,7 @@ impl EditorWindow {
     /// and a Retry button that asks the host to rebuild the module. The scene
     /// keeps rendering behind the panel, because the editor's own frame is
     /// untouched.
-    pub(super) fn fallback_frame(&mut self) -> EguiShellFrame {
+    pub(super) fn fallback_frame(&mut self) -> EditorShellFrame {
         // The fallback uses the same theme the shell does, so a theme change
         // has to reach this posture too: the theme is applied again whenever
         // its generation moves.

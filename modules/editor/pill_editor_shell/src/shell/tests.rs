@@ -38,7 +38,7 @@ fn the_shell_declares_one_system() {
         .into_iter()
         .map(|snapshot| snapshot.name)
         .collect();
-    assert_eq!(names, ["egui_shell"], "{names:?}");
+    assert_eq!(names, ["editor_shell"], "{names:?}");
 }
 
 /// A row's hover text is the tooltip its type declared, and the whole key when

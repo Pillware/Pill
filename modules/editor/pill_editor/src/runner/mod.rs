@@ -8,9 +8,9 @@
 //! - Host the project and its extensions - including the reloadable egui
 //!   shell module - through `pill_development_host`.
 //! - Drive one world frame per redraw: push the window events into the
-//!   engine input, publish [`EguiShellInput`], run the host's frame (the
+//!   engine input, publish [`EditorShellInput`], run the host's frame (the
 //!   shell's egui pass runs inside it), then draw the shell's
-//!   [`EguiShellFrame`] through the composition overlay.
+//!   [`EditorShellFrame`] through the composition overlay.
 //! - Publish the shared selection as the renderer's outline set and the
 //!   transform gizmo's handles for it, and turn scene clicks into picks whose
 //!   answers move the selection or start a gizmo drag.
@@ -37,8 +37,8 @@ use pill_core::{debug, info, warn};
 use pill_development_host::{take_notices, HostConfig, HostNotice, RenderingHost};
 use pill_editor_core::assets::{self, AssetDialog};
 use pill_editor_core::boundary::{
-    frame_from_output, EguiPopoutInputs, EguiShellFrame, EguiShellInput, ShellBadge, ShellMarquee,
-    ShellRect, DEFAULT_SCENE_VIEWS,
+    frame_from_output, EditorShellFrame, EditorShellInput, EguiPopoutInputs, ShellBadge,
+    ShellMarquee, ShellRect, DEFAULT_SCENE_VIEWS,
 };
 use pill_editor_core::cadence::{Cadence, FrameDemand, FrameWake};
 use pill_editor_core::camera::{self, CameraButton, CameraNavigation, Modifiers, OrbitCamera};
@@ -81,7 +81,7 @@ use pill_editor_core::requests::{HistoryRequest, WindowControl, WindowEdge};
 use pill_editor_core::scripted::{
     AssetEdit, Dump, KeyChord, PaletteRequest, ScriptedCommand, ScriptedTarget, ToolbarAction,
 };
-use pill_editor_core::session::EguiShellState;
+use pill_editor_core::session::EditorShellState;
 use pill_editor_core::state_watch::StateFileWatch;
 use pill_editor_core::style::{
     layers_text, merge_layers, ThemeLayer, ThemeLayerInfo, UserThemeSelection,
@@ -1590,7 +1590,7 @@ impl EditorWindow {
             return;
         };
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(session) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(session) = world.get_resource_mut::<EditorShellState>() else {
             // The shell has not claimed its session yet: try again next frame.
             self.recovered = Some(recovered);
             return;
@@ -1632,7 +1632,7 @@ impl EditorWindow {
             return;
         }
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(session) = world.get_resource::<EguiShellState>() else {
+        let Some(session) = world.get_resource::<EditorShellState>() else {
             return;
         };
         let selection = world
@@ -2684,7 +2684,7 @@ impl EditorWindow {
             if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
                 selection.asset = Some(key.clone());
             }
-            if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
                 let folder = key
                     .rsplit_once('/')
                     .map(|(parent, _)| parent.to_string())
@@ -2927,7 +2927,7 @@ impl EditorWindow {
                     .host_mut()
                     .engine_mut()
                     .world_mut()
-                    .get_resource_mut::<EguiShellState>()
+                    .get_resource_mut::<EditorShellState>()
                 {
                     state.previews.clear();
                 }
@@ -2936,7 +2936,7 @@ impl EditorWindow {
                 .host_mut()
                 .engine_mut()
                 .world_mut()
-                .get_resource_mut::<EguiShellState>()
+                .get_resource_mut::<EditorShellState>()
             {
                 // Turning previews on asks again for everything a refusal left
                 // behind, so a tile refused while the switch was off does not
@@ -3618,7 +3618,7 @@ impl EditorWindow {
         // The tab's filters live in the shell session; applying them here means
         // this frame's snapshot already shows what the person just chose.
         let filters = world
-            .get_resource::<EguiShellState>()
+            .get_resource::<EditorShellState>()
             .map(|state| state.console_filters.clone());
         if let (Some(filters), Some(state)) = (filters, world.get_resource_mut::<ConsoleState>()) {
             if state.settings() != filters {
@@ -3871,7 +3871,7 @@ impl EditorWindow {
     /// Float a dock tab into its own egui window, through the shell's state.
     fn undock_tab(&mut self, tab: EditorTab) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "[editor] undock needs the shell module's state"
@@ -3906,7 +3906,7 @@ impl EditorWindow {
     /// a rectangle - and so do the suite's checks of the other tabs.
     fn activate_tab(&mut self, tab: EditorTab) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "[editor] tab activation needs the shell module's state"
@@ -3956,7 +3956,7 @@ impl EditorWindow {
     /// Drain what the shell pass asked for, from the frame it left.
     ///
     /// The pass raises its asks while it draws and `settle_pass` moves them
-    /// onto [`EguiShellFrame`]; this phase answers them after the pass and
+    /// onto [`EditorShellFrame`]; this phase answers them after the pass and
     /// before presentation: undo and redo through the scripted channel's own
     /// walk, a dock tab through the shared activation, a Problems row through
     /// [`Self::open_problem`], and a quit through the frame's flag.
@@ -3964,12 +3964,12 @@ impl EditorWindow {
         let (requests, quit_requested) = {
             let world = self.host.host_mut().engine_mut().world_mut();
             let quit_requested = world
-                .get_resource::<EguiShellFrame>()
+                .get_resource::<EditorShellFrame>()
                 .is_some_and(|frame| frame.quit_requested);
             // One take for every ask: the frame's value is cleared as a whole,
             // so no request is answered twice or left for the next frame.
             let requests = world
-                .get_resource_mut::<EguiShellFrame>()
+                .get_resource_mut::<EditorShellFrame>()
                 .map(|frame| frame.requests.drain())
                 .unwrap_or_default();
             (requests, quit_requested)
@@ -4199,7 +4199,7 @@ impl EditorWindow {
                 .unwrap_or_default()
         };
         let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
             state.dock.set_panel_ids(panel_ids);
             let surfaces = state.dock.state().surfaces_count();
             pill_editor_core::layout::save(&state.dock);

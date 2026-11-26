@@ -18,7 +18,7 @@
 //! content, so the tree is committed after every configure and the visual
 //! outlives the surface.
 //!
-//! The content is the shell's `EguiShellFrame`. `egui-wgpu`'s renderer draws
+//! The content is the shell's `EditorShellFrame`. `egui-wgpu`'s renderer draws
 //! it on the editor's own device with premultiplied alpha (each colour
 //! already multiplied by its alpha), which is the form the compositor
 //! expects.

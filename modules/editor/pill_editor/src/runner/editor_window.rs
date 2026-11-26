@@ -830,7 +830,7 @@ impl EditorWindow {
             log_buffer,
             preferences_document: serde_json::Map::new(),
             // The code default until the first poll resolves the layers. The
-            // generation matches what `EguiShellState::new` installed, so a
+            // generation matches what `EditorShellState::new` installed, so a
             // project with no layers never re-applies at startup.
             theme: pill_editor_core::style::default_theme(),
             theme_generation: 1,

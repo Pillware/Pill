@@ -17,7 +17,7 @@ from core.editor_log_tokens import (
     COMMAND_REGISTERED_TOKEN,
     DELETE_ENTITY_TOKEN,
     EDITOR_WINDOW_CREATED_TOKEN,
-    EGUI_SHELL_LOADED_TOKEN,
+    EDITOR_SHELL_LOADED_TOKEN,
     ENTITIES_DUMP_TOKEN,
     ENTITY_ROW_TOKEN,
     HOOK_ASSET_TOKEN,
@@ -153,7 +153,7 @@ def _drive_api(session: EditorSession) -> None:
     """The steps themselves, run while the session is alive."""
     # Step 1: the crate registers one callback per event.
     session.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 180, "api startup")
-    session.wait_for_match(re.escape(EGUI_SHELL_LOADED_TOKEN), 180, "api shell load")
+    session.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN), 180, "api shell load")
     session.wait_for_match(
         log_layout.message_then_fields_pattern(
             re.escape(HOOK_REGISTERED_TOKEN),

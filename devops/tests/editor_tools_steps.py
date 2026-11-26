@@ -27,7 +27,7 @@ from core import log_layout
 from core.editor_log_tokens import (
     DELETE_ELEMENTS_QUEUED_TOKEN,
     EDITOR_WINDOW_CREATED_TOKEN,
-    EGUI_SHELL_LOADED_TOKEN,
+    EDITOR_SHELL_LOADED_TOKEN,
     ELEMENT_DUMP_ROW_TOKEN,
     ELEMENT_MENU_RAN_TOKEN,
     ELEMENT_MENU_ROW_TOKEN,
@@ -131,7 +131,7 @@ def open_session(binary, project: str, name: str) -> EditorSession:
         re.escape(EDITOR_WINDOW_CREATED_TOKEN), 180, "the {} editor window".format(name)
     )
     session.wait_for_match(
-        re.escape(EGUI_SHELL_LOADED_TOKEN), 180, "the {} shell load".format(name)
+        re.escape(EDITOR_SHELL_LOADED_TOKEN), 180, "the {} shell load".format(name)
     )
     return session
 

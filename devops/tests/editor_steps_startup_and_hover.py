@@ -12,7 +12,7 @@ from core import log_layout
 from core.editor_log_tokens import (
     CURSOR_ICON_TOKEN,
     EDITOR_WINDOW_CREATED_TOKEN,
-    EGUI_SHELL_LOADED_TOKEN,
+    EDITOR_SHELL_LOADED_TOKEN,
     OUTLINE_SET_TOKEN,
     PICK_ENTITY_PATTERN,
     PICK_NOTHING_PATTERN,
@@ -72,7 +72,7 @@ def run_startup_and_hover_steps(state: StepState) -> None:
         30,
         "second scene surface",
     )
-    session.wait_for_match(re.escape(EGUI_SHELL_LOADED_TOKEN), 180, "shell load")
+    session.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN), 180, "shell load")
     rows = session.wait_for_match(ROWS_PATTERN, 180, "rows heartbeat")
     match = re.search(r"entities=(\d+)\s+systems=(\d+)", rows)
     assert match and int(match.group(1)) > 0, f"no entities in the rows: {rows}"

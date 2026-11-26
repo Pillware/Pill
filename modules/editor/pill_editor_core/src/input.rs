@@ -10,7 +10,7 @@
 //!
 //! # Design
 //!
-//! The shell reads [`EguiShellInput::events`] and never the game's `Input`.
+//! The shell reads [`EditorShellInput::events`] and never the game's `Input`.
 //! A key typed into an Inspector field belongs to the UI, and a project
 //! system must not see it. The frontend sorts window events by window. The
 //! editor's own windows fill this list, and the game's window fills the
@@ -27,7 +27,7 @@ use pill_engine::input::{
 };
 
 // Current crate
-use crate::boundary::EguiShellInput;
+use crate::boundary::EditorShellInput;
 
 // =============================================================================
 // Types
@@ -174,7 +174,7 @@ impl EventReplayState {
 ///
 /// A scale factor that is zero or negative falls back to one, so the divisions
 /// stay finite.
-pub fn raw_input(shell_input: &EguiShellInput) -> RawInput {
+pub fn raw_input(shell_input: &EditorShellInput) -> RawInput {
     let scale_factor = if shell_input.scale_factor > 0.0 {
         shell_input.scale_factor
     } else {
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn raw_input_carries_geometry_and_replays_the_events() {
-        let mut shell_input = EguiShellInput {
+        let mut shell_input = EditorShellInput {
             screen_size: Vector2f::new(800.0, 600.0),
             scale_factor: 2.0,
             focused: true,
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_key_carries_the_modifiers_in_force_when_it_happened() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             events: vec![
                 InputEvent::ModifiersChanged {
                     modifiers: EngineModifiers {
@@ -441,7 +441,7 @@ mod tests {
 
     #[test]
     fn a_button_press_lands_where_the_pointer_was() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             scale_factor: 2.0,
             events: vec![
                 InputEvent::CursorMoved {
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn a_button_before_any_move_is_dropped() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             events: vec![InputEvent::MouseButton {
                 button: MouseButton::Left,
                 state: ButtonState::Released,
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_seeded_cursor_places_a_release_that_has_no_move() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             scale_factor: 2.0,
             cursor: Some(Vector2f::new(200.0, 100.0)),
             events: vec![InputEvent::MouseButton {
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn text_and_ime_commit_forward_to_egui() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             events: vec![
                 InputEvent::TextInput {
                     text: "zzz".to_owned(),

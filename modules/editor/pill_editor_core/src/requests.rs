@@ -14,7 +14,7 @@
 //! cross as plain data: a row index, a [`HistoryRequest`] and a tab, all
 //! defined here in the shared `dylib`. The pass writes them while it draws.
 //! `settle_pass` then moves the whole value onto
-//! [`crate::boundary::EguiShellFrame`], and the executable takes it from
+//! [`crate::boundary::EditorShellFrame`], and the executable takes it from
 //! there. The frame already carries the shell's quit request and a
 //! dragged-out asset, so these requests travel the same way.
 //!

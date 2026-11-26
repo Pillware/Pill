@@ -142,7 +142,7 @@ pub fn button_cells(strip: egui::Rect) -> [(CaptionButton, egui::Rect); 3] {
 pub fn caption_bar(
     context: &egui::Context,
     session: &MenubarSession,
-    input: &EguiShellInput,
+    input: &EditorShellInput,
     viewer: &mut EditorTabViewer<'_>,
 ) {
     let strip = caption_strip(context.content_rect());
@@ -276,7 +276,7 @@ pub fn caption_title(ui: &mut egui::Ui, rect: egui::Rect, title: &str) {
 /// strip under the window buttons keeps them clickable.
 pub fn caption_edges(
     context: &egui::Context,
-    input: &EguiShellInput,
+    input: &EditorShellInput,
     viewer: &mut EditorTabViewer<'_>,
 ) {
     if input.maximized {

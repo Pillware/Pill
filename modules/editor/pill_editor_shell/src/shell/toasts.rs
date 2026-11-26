@@ -49,7 +49,7 @@ const TOAST_GAP: f32 = 4.0;
 ///
 /// The newest notice is drawn at the top of the stack, so the latest activity
 /// is the first row a reader sees.
-pub fn push_notices(state: &mut EguiShellState, notices: &EditorNotices) {
+pub fn push_notices(state: &mut EditorShellState, notices: &EditorNotices) {
     // Step 1: queue each event the stack has not seen yet.
     let mut newest_seq = state.toasts.last_seq;
     for event in &notices.events {
@@ -187,8 +187,8 @@ mod tests {
 
     /// A fresh shell state at frame 100, so the expiry assertions have a
     /// known start.
-    fn session() -> EguiShellState {
-        let mut state = EguiShellState::new();
+    fn session() -> EditorShellState {
+        let mut state = EditorShellState::new();
         state.frame_index = 100;
         state
     }

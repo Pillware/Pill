@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Own [`EguiShellState`], the shell's one world resource: the reload handle,
+//! - Own [`EditorShellState`], the shell's one world resource: the reload handle,
 //!   the pass scratch, the measurements and the two requests the shell and the
 //!   executable exchange.
 //! - Own the per-tab and chrome state those groups are made of: the menu bar's
@@ -17,7 +17,7 @@
 //!
 //! # Design
 //!
-//! [`EguiShellState`]'s fields fall into four groups, and a new field belongs
+//! [`EditorShellState`]'s fields fall into four groups, and a new field belongs
 //! to the group whose owner and boundary it shares:
 //!
 //! - **the reload handle** - `context`, `dock`, `mark`, `popout_contexts`,
@@ -91,7 +91,7 @@ pub const PANEL_BUDGET_FRAMES: u32 = 120;
 /// sits under the reload handle, a field a pass writes under pass scratch, a
 /// field the Statistics tab or the log reads under measurements, and a field
 /// another side answers under requests.
-pub struct EguiShellState {
+pub struct EditorShellState {
     /// The egui context: fonts, memory and widget state.
     pub context: Context,
     /// The dock layout, persisted across restarts.
@@ -140,7 +140,7 @@ pub struct EguiShellState {
     pub console_filters: crate::console::ConsoleFilterSettings,
     /// The asks this pass raised for the executable: a Problems row, an undo
     /// or redo, a dock tab. `settle_pass` moves the value onto
-    /// [`crate::boundary::EguiShellFrame`], and the executable answers it at
+    /// [`crate::boundary::EditorShellFrame`], and the executable answers it at
     /// its frame boundary, so the executable never reads these from the
     /// session.
     pub requests: ShellRequests,
@@ -835,7 +835,7 @@ pub struct InspectorSession {
     /// Whether the row and section rectangles reach the log.
     ///
     /// The shell sets it from the frame's `scripted` flag
-    /// ([`crate::boundary::EguiShellInput`]): a scripted run reads these
+    /// ([`crate::boundary::EditorShellInput`]): a scripted run reads these
     /// rectangles to aim a click or a drop, and a person's editor does not
     /// need a line per placement.
     pub log_rects: bool,
@@ -1052,7 +1052,7 @@ pub struct ContextClaim {
     pub popout_windows: usize,
 }
 
-impl EguiShellState {
+impl EditorShellState {
     /// Clear every egui context this session owns and report what was cleared.
     ///
     /// The session owns the main context and one context per popped-out tab,
@@ -1140,7 +1140,7 @@ impl EguiShellState {
     }
 }
 
-impl Resource for EguiShellState {
+impl Resource for EditorShellState {
     /// Infrastructure, not game state: Play leaves this value alone and
     /// Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
@@ -1148,7 +1148,7 @@ impl Resource for EguiShellState {
     }
 }
 
-impl Default for EguiShellState {
+impl Default for EditorShellState {
     fn default() -> Self {
         Self::new()
     }

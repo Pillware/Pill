@@ -22,7 +22,7 @@
 //!
 //! The first frame of every generation therefore clears every context the
 //! session owns, main and popped-out alike
-//! ([`EguiShellState::claim_generation`](pill_editor_core::session::EguiShellState::claim_generation)).
+//! ([`EditorShellState::claim_generation`](pill_editor_core::session::EditorShellState::claim_generation)).
 //! Widget-local state that egui keeps in that map goes with it. That loss is
 //! acceptable, because keeping such state is not worth the risk of reading a
 //! pointer into an unloaded image. Long-lived UI state lives in the session
@@ -68,7 +68,7 @@ static CONTEXT_CLAIMED: AtomicBool = AtomicBool::new(false);
 /// draws. Returns what was cleared on that first frame, and `None` on every
 /// later frame of the generation.
 pub fn claim_shell_context(
-    session: &mut pill_editor_core::session::EguiShellState,
+    session: &mut pill_editor_core::session::EditorShellState,
 ) -> Option<pill_editor_core::session::ContextClaim> {
     if CONTEXT_CLAIMED.swap(true, Ordering::AcqRel) {
         return None;

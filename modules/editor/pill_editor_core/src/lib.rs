@@ -59,7 +59,7 @@
 //! that a previous generation left behind.
 //!
 //! Long-lived egui state therefore lives in a world resource defined by this
-//! crate: the shell's [`session::EguiShellState`], which a newly loaded shell
+//! crate: the shell's [`session::EditorShellState`], which a newly loaded shell
 //! generation finds in the world and keeps using. The shell clears egui's data
 //! map on the first frame of every generation
 //! (`pill_editor_shell::shell::claim`), because a value left there

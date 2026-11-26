@@ -576,9 +576,9 @@ impl TabViewer for EditorTabViewer<'_> {
 // Grouping them would mean building a new struct on every frame.
 #[allow(clippy::too_many_arguments)]
 pub fn run_frame(
-    state: &mut EguiShellState,
-    shell_input: &EguiShellInput,
-    frame: &mut EguiShellFrame,
+    state: &mut EditorShellState,
+    shell_input: &EditorShellInput,
+    frame: &mut EditorShellFrame,
     snapshot: &EditorSnapshot,
     selection: &mut EditorSelection,
     pending: &mut PendingEditorCommands,
@@ -732,7 +732,7 @@ pub fn run_frame(
     // and `settle_pass` applies it after the pass.
     let mut deferred = pill_editor_shell::shell::FrameRequests::default();
     let mut panel_window_requests: Vec<(u16, PanelCommand)> = Vec::new();
-    let EguiShellState {
+    let EditorShellState {
         dock,
         asset_dialog,
         preferences_draft,

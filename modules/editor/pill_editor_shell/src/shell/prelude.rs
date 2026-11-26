@@ -18,7 +18,7 @@
 pub use pill_core::telemetry::telemetry_target;
 pub use pill_editor_core::assets::{self, AssetDialog};
 pub use pill_editor_core::boundary::{
-    frame_from_output, EguiShellFrame, EguiShellInput, ShellBadge, ShellMarquee, ShellRect,
+    frame_from_output, EditorShellFrame, EditorShellInput, ShellBadge, ShellMarquee, ShellRect,
     BADGES_PER_VIEW_MAX, DEFAULT_SCENE_VIEWS, SCENE_VIEWS_MAX,
 };
 pub use pill_editor_core::browser::{self, ProjectBrowser};
@@ -57,7 +57,7 @@ pub use pill_editor_core::preferences;
 pub use pill_editor_core::project_settings;
 pub use pill_editor_core::requests::{HistoryRequest, ShellRequests, WindowControl, WindowEdge};
 pub use pill_editor_core::session::{
-    EguiShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession, MenubarSlot,
+    EditorShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession, MenubarSlot,
     NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
     PanelWindowSession, PanelWindowState, StatisticsSession, Toast, ToastSession, ToolboxSession,
     PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, TOASTS_MAX, TOAST_FRAMES,
