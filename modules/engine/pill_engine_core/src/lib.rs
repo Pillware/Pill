@@ -202,8 +202,8 @@ pub use ecs::{archetype, commands, common_components, component, entity, query, 
 pub use engine::{Engine, PlayRefusal, RunMode, SystemOptions, SystemOwner, SystemSnapshot};
 pub use error::{EngineError, SystemError, SystemFailure};
 pub use frame_breakdown::{
-    FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep, FrameStepTiming,
-    SystemTiming,
+    phase_rows_overlap, FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep,
+    FrameStepTiming, SystemTiming,
 };
 pub use hot_reload::hot_patch::{HotPatchError, HotPatchRegistry, HotSlot, PlainSlot};
 pub use hot_reload::persistence::{PersistResourceManifestEntry, ResourceSnapshot};

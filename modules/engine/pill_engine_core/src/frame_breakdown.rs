@@ -629,6 +629,16 @@ impl RowLayout {
     }
 }
 
+/// Whether the rows of a batched phase can add up to more than the phase took.
+///
+/// They can only add up past it when one batch holds more than one system and
+/// more than one thread can run those systems at once. A single-core target
+/// dispatches the same batch as one task after another, so there the rows stay
+/// inside the phase's time and saying they overlap would be wrong.
+pub fn phase_rows_overlap(batches: &[Vec<usize>], thread_count: usize) -> bool {
+    thread_count > 1 && batches.iter().any(|batch| batch.len() > 1)
+}
+
 /// `part_nanos` as a percentage of `whole_nanos`, or `0.0` when the whole is
 /// zero.
 fn share_percent(part_nanos: u64, whole_nanos: u64) -> f64 {

@@ -25,7 +25,8 @@ use std::time::Duration;
 // Current crate
 use crate::engine::Engine;
 use crate::frame_breakdown::{
-    FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep, SystemTiming,
+    phase_rows_overlap, FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep,
+    SystemTiming,
 };
 use crate::scheduler::RunPhase;
 
@@ -248,6 +249,17 @@ fn the_block_says_when_the_named_work_cannot_fit_the_frame() {
         last_line,
         "   the named work adds up to 140.0 ms per frame, more than the frame's 100.0 ms"
     );
+}
+
+#[test]
+fn rows_overlap_only_with_a_multi_system_batch_and_a_second_thread() {
+    let two_in_one_batch = [vec![0, 1]];
+    assert!(phase_rows_overlap(&two_in_one_batch, 4));
+    assert!(
+        !phase_rows_overlap(&two_in_one_batch, 1),
+        "one core runs the batch's tasks one after another"
+    );
+    assert!(!phase_rows_overlap(&[vec![0], vec![1]], 4));
 }
 
 #[test]
