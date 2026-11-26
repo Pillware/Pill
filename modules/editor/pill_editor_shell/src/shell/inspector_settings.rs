@@ -66,6 +66,9 @@ pub struct SettingsWalk<'a> {
     pub assets: &'a [AssetListing],
     /// The store's own assets the pickers offer.
     pub engine_assets: &'a [EngineAsset],
+    /// The icons the loaded editor modules declared, so an asset type's
+    /// reference row draws the icon its tile draws.
+    pub icons_declared: &'a editor_icons::IconRegistry,
     /// The writes the rows queue.
     pub pending: &'a mut PendingEditorCommands,
     /// The session the collapse state and remembered rectangles live in.
@@ -353,7 +356,7 @@ pub fn reference_list_entry_row(
                 let button = ui.add_sized(
                     egui::vec2(picker_width, ROW_HEIGHT),
                     egui::Button::new(icons::rich(
-                        assets_tiles::asset_type_icon(&field.target),
+                        assets_tiles::asset_type_icon(walk.icons_declared, &field.target),
                         &text,
                     ))
                     .truncate(),

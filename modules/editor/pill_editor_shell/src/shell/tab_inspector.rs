@@ -93,7 +93,7 @@ pub fn inspector_tab(
         .as_deref()
         .and_then(|name| snapshot.resources.iter().find(|view| view.name == name))
     {
-        resource_section(ui, view, pending);
+        resource_section(ui, &snapshot.icons, view, pending);
         return;
     }
     // The row log and the remembered rectangles belong to the entity on
@@ -172,6 +172,7 @@ pub fn inspector_tab(
                 &mut SettingsWalk {
                     assets: &snapshot.assets,
                     engine_assets: &snapshot.engine_assets,
+                    icons_declared: &snapshot.icons,
                     pending,
                     session,
                     overlay_regions,
@@ -328,7 +329,10 @@ pub fn inspector_add_popup(
                             let response = ui.selectable_label(
                                 false,
                                 icons::rich(
-                                    inspector::component_icon(type_name),
+                                    editor_icons::resolved_component_icon(
+                                        &snapshot.icons,
+                                        type_name,
+                                    ),
                                     inspector::component_label(type_name),
                                 ),
                             );
@@ -413,8 +417,14 @@ pub fn entity_inspector(
     for component in &detail.components {
         let collapsed = session.collapsed.contains(&component.type_name);
         let command_count = header_commands(commands.commands, &component.type_name).count();
-        let (header, commands_rect) =
-            inspector_section_header(ui, component, collapsed, session, command_count);
+        let (header, commands_rect) = inspector_section_header(
+            ui,
+            &snapshot.icons,
+            component,
+            collapsed,
+            session,
+            command_count,
+        );
         // Drawn after the bar's own click area, so a command's button sits on
         // top of it and a click on the button never toggles the section.
         if let Some(commands_rect) = commands_rect {
@@ -467,6 +477,7 @@ pub fn entity_inspector(
         for cached in &mut rows {
             inspector_field_row(
                 ui,
+                &snapshot.icons,
                 detail.entity,
                 component,
                 &cached.row,
@@ -506,6 +517,7 @@ pub fn inspector_targets(
 /// response reports a click. The header logs its rectangle once per placement.
 pub fn inspector_section_header(
     ui: &mut egui::Ui,
+    icons_declared: &editor_icons::IconRegistry,
     component: &ComponentView,
     collapsed: bool,
     session: &mut InspectorSession,
@@ -540,7 +552,7 @@ pub fn inspector_section_header(
                 icons::paint_duotone(
                     ui.painter(),
                     icon_rect,
-                    inspector::component_icon(&component.type_name),
+                    editor_icons::resolved_component_icon(icons_declared, &component.type_name),
                     ui.visuals().text_color(),
                 );
                 ui.label(

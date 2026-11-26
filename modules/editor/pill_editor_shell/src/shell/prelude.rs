@@ -28,6 +28,7 @@ pub use pill_editor_core::commands::{
 pub use pill_editor_core::console::{
     self as console, ConsoleChannel, ConsoleFilterSettings, ConsoleLine, ConsoleView,
 };
+pub use pill_editor_core::editor_icons;
 pub use pill_editor_core::editor_state::{
     AssetFieldDecorator, AssetKind, AssetListing, AssetReferenceField, AssetReferenceLabel,
     ComponentView, EditorCommand, EditorSelection, EditorSnapshot, EngineAsset, EntityDetail,

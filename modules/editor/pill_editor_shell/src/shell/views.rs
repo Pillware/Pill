@@ -252,12 +252,16 @@ pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: u
                 "[editor] scene badge rect"
             );
         }
-        let archetype_label = viewer
+        let entry = viewer
             .snapshot
             .entities
             .iter()
-            .find(|entry| entry.entity == badge.entity)
+            .find(|entry| entry.entity == badge.entity);
+        let archetype_label = entry
             .map(|entry| entry.archetype_label.as_str())
+            .unwrap_or_default();
+        let component_types: &[String] = entry
+            .map(|entry| entry.component_types.as_slice())
             .unwrap_or_default();
         // The shadow always uses the theme's shadow colour. Hover and
         // selection only change the mark's own colour.
@@ -268,7 +272,11 @@ pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: u
             (false, true) => style::text_strong(),
             (false, false) => style::text(),
         };
-        match inspector::badge_icon(archetype_label) {
+        match editor_icons::resolved_badge_icon(
+            &viewer.snapshot.icons,
+            component_types,
+            archetype_label,
+        ) {
             Some(icon) => {
                 // Each shadow copy is the mark drawn at one sample of
                 // [`badge_shadow_centres`], so the copies add up to a soft

@@ -552,41 +552,118 @@ fn tiles_pick_an_icon_from_the_kind_and_the_extension() {
         has_meta: false,
         guid: None,
     };
-    assert_eq!(asset_icon(&row("models", "folder")), icons::Icon::Folder);
+    let declared = editor_icons::IconRegistry::default();
     assert_eq!(
-        asset_icon(&row("models/cube.obj", "pill_rendering::Mesh")),
+        asset_icon(&row("models", "folder"), &declared),
+        icons::Icon::Folder
+    );
+    assert_eq!(
+        asset_icon(&row("models/cube.obj", "pill_rendering::Mesh"), &declared),
         icons::Icon::Cube
     );
     assert_eq!(
-        asset_icon(&row("textures/skin.png", "pill_rendering::Texture")),
+        asset_icon(
+            &row("textures/skin.png", "pill_rendering::Texture"),
+            &declared
+        ),
         icons::Icon::Image
     );
     assert_eq!(
-        asset_icon(&row("textures/stone.material", "pill_rendering::Material")),
+        asset_icon(
+            &row("textures/stone.material", "pill_rendering::Material"),
+            &declared
+        ),
         icons::Icon::Sphere
     );
     assert_eq!(
-        asset_icon(&row("shaders/code.wgsl", "file")),
+        asset_icon(&row("shaders/code.wgsl", "file"), &declared),
         icons::Icon::Code
     );
-    assert_eq!(asset_icon(&row("config.ini", "file")), icons::Icon::File);
+    assert_eq!(
+        asset_icon(&row("config.ini", "file"), &declared),
+        icons::Icon::File
+    );
+}
+
+#[test]
+fn a_declared_asset_type_draws_its_declared_icon() {
+    let mut declared = editor_icons::IconRegistry::default();
+    declared.declare("demo::Sound", icons::Icon::Play);
+    // The tile and the Inspector's asset rows ask this one rule.
+    assert_eq!(asset_type_icon(&declared, "demo::Sound"), icons::Icon::Play);
+    let row = AssetListing {
+        root: String::new(),
+        path: "audio/hum.wav".to_string(),
+        read_only: false,
+        kind: AssetKind::parse("demo::Sound"),
+        standalone: false,
+        has_meta: false,
+        guid: None,
+    };
+    assert_eq!(asset_icon(&row, &declared), icons::Icon::Play);
+    // An undeclared type keeps the icon its name has always named.
+    assert_eq!(
+        asset_type_icon(&declared, "pill_rendering::Material"),
+        icons::Icon::Sphere
+    );
 }
 
 #[test]
 fn an_asset_type_names_its_row_icon() {
-    assert_eq!(asset_type_icon("pill_rendering::Mesh"), icons::Icon::Cube);
+    let declared = editor_icons::IconRegistry::default();
     assert_eq!(
-        asset_type_icon("pill_rendering::Material"),
+        asset_type_icon(&declared, "pill_rendering::Mesh"),
+        icons::Icon::Cube
+    );
+    assert_eq!(
+        asset_type_icon(&declared, "pill_rendering::Material"),
         icons::Icon::Sphere
     );
     assert_eq!(
-        asset_type_icon("pill_rendering::Texture"),
+        asset_type_icon(&declared, "pill_rendering::Texture"),
         icons::Icon::Image
     );
-    assert_eq!(asset_type_icon("pill_rendering::Shader"), icons::Icon::Code);
+    assert_eq!(
+        asset_type_icon(&declared, "pill_rendering::Shader"),
+        icons::Icon::Code
+    );
     // A type with no shape of its own falls back to the plain file icon.
-    assert_eq!(asset_type_icon("demo::Sound"), icons::Icon::File);
-    assert_eq!(asset_type_icon(""), icons::Icon::File);
+    assert_eq!(asset_type_icon(&declared, "demo::Sound"), icons::Icon::File);
+    assert_eq!(asset_type_icon(&declared, ""), icons::Icon::File);
+}
+
+#[test]
+fn an_entity_row_draws_one_icon_per_component() {
+    /// A row over a list of stored component type names.
+    fn entry(types: &[&str]) -> EntityListEntry {
+        EntityListEntry {
+            entity: Entity::from_raw(1, 0),
+            display: "1v0".to_string(),
+            component_count: types.len(),
+            archetype_label: types.join(", "),
+            component_types: types.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+    let mut snapshot = EditorSnapshot::default();
+    snapshot.icons.declare("demo::Mystery", icons::Icon::Sun);
+    // A declared component draws its declaration, an undeclared one keeps the
+    // icon its name guesses into, and both keep the components' own order.
+    assert_eq!(
+        entity_row_icons(
+            &snapshot,
+            &entry(&[
+                "demo::Mystery",
+                "pill_rendering::MeshRendererComponent",
+                "pill_rendering::CameraComponent",
+            ])
+        ),
+        vec![
+            icons::Icon::Sun,
+            icons::Icon::Cube,
+            icons::Icon::MonitorPlay
+        ]
+    );
+    assert!(entity_row_icons(&snapshot, &entry(&[])).is_empty());
 }
 
 /// Dragging an asset tile from the grid onto its Inspector asset row queues
@@ -635,6 +712,7 @@ fn a_dropped_asset_tile_queues_the_reference_edit() {
                     ui,
                     inspector_fields::AssetRowInput {
                         entity,
+                        icons_declared: &snapshot.icons,
                         component: view,
                         index: 0,
                         field: "mesh",
@@ -795,6 +873,7 @@ fn a_dragged_row_reorders_the_list() {
         inspector_session: &mut InspectorSession,
         regions: &mut Vec<ShellRect>,
     ) {
+        let icons_declared = editor_icons::IconRegistry::default();
         run_pass_with(context, events, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.allocate_ui(egui::vec2(420.0, 300.0), |ui| {
@@ -806,6 +885,7 @@ fn a_dragged_row_reorders_the_list() {
                         &mut SettingsWalk {
                             assets: &[],
                             engine_assets: &[],
+                            icons_declared: &icons_declared,
                             pending,
                             session: inspector_session,
                             overlay_regions: regions,

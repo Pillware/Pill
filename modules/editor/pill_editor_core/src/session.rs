@@ -877,6 +877,9 @@ pub struct InspectorSession {
     /// drop the ones that left: the tab redraws what it shows, and the
     /// Entities list can be tens of thousands of rows long.
     pub hierarchy_seen: BTreeSet<String>,
+    /// Each Hierarchy row's last logged icon strip, keyed by the entity's
+    /// display: the row logs again whenever it draws different icons.
+    pub entity_row_icons: LoggedTexts<String>,
     /// The scene badges this pass drew, keyed like [`Self::badge_rects`].
     pub badge_seen: BTreeSet<String>,
 }
@@ -911,6 +914,7 @@ impl InspectorSession {
     pub fn begin_geometry_pass(&mut self) {
         let hierarchy_seen = std::mem::take(&mut self.hierarchy_seen);
         self.hierarchy_row_rects.forget_missing(&hierarchy_seen);
+        self.entity_row_icons.forget_missing(&hierarchy_seen);
         let badge_seen = std::mem::take(&mut self.badge_seen);
         self.badge_rects.forget_missing(&badge_seen);
     }

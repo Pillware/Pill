@@ -5,6 +5,7 @@ from `editor_step_support`, the log vocabulary from `editor_log_tokens`.
 """
 
 import re
+import time
 
 import yaml
 
@@ -15,9 +16,13 @@ from core.editor_log_tokens import (
     DELETE_ENTITY_TOKEN,
     EGUI_ROWS_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
+    ENTITY_ROW_ICONS_TOKEN,
     GIZMO_ANCHOR_TOKEN,
     HISTORY_PUSH_TOKEN,
     HISTORY_UNDO_TOKEN,
+    ICON_DECLARED_TOKEN,
+    ICON_RESOLVED_TOKEN,
+    ICONS_DUMP_TOKEN,
     NEW_ENTITY_TOKEN,
     PAUSE_TOGGLED_TOKEN,
     SELECTION_CHANGED_TOKEN,
@@ -25,6 +30,7 @@ from core.editor_log_tokens import (
     SYSTEMS_DUMP_TOKEN,
     SYSTEM_EDIT_QUEUED_TOKEN,
     SYSTEM_ROW_PATTERN,
+    TAB_ACTIVATED_TOKEN,
     TRANSFORM_COMPONENT,
 )
 from editor_step_areas import StepArea, StepContext
@@ -346,6 +352,97 @@ def run_systems_components_and_entities_steps(state: StepState) -> None:
         begin,
     )
     print_ok("component detach and attach round-trip")
+
+    # The icons. The rendering extension's editor crate declares its own
+    # types' icons from its `register`, so `dump icons` lists them, and a
+    # probe answers what a type resolves to - the same question the Entities
+    # row, the Inspector and the Assets panel ask.
+    begin = session.length()
+    session.send("dump icons")
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(ICONS_DUMP_TOKEN), r"\s+count=[1-9]\d*"),
+        30,
+        "the icon registry listed its declarations",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(ICON_DECLARED_TOKEN),
+            r'\s+type="pill_rendering::MeshRendererComponent"\s+icon="cube"\s+badge=false',
+        ),
+        30,
+        "the mesh renderer's icon was declared",
+        begin,
+    )
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(ICON_DECLARED_TOKEN),
+            r'\s+type="pill_rendering::CameraComponent"\s+icon="monitor-play"\s+badge=true',
+        ),
+        30,
+        "the camera was declared as a viewport badge",
+        begin,
+    )
+    print_ok("the rendering extension declares its types' icons")
+
+    begin = session.length()
+    session.send("dump icons pill_rendering::CameraComponent")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(ICON_RESOLVED_TOKEN),
+            r'\s+type="pill_rendering::CameraComponent"\s+icon="monitor-play"\s+declared=true',
+        ),
+        30,
+        "a declared type resolved to its declared icon",
+        begin,
+    )
+    session.send("dump icons demo::UndeclaredThing")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(ICON_RESOLVED_TOKEN),
+            r'\s+type="demo::UndeclaredThing"\s+icon="sliders-horizontal"\s+declared=false',
+        ),
+        30,
+        "an undeclared type fell back to its guessed icon",
+        begin,
+    )
+    print_ok("a declared type and an undeclared one both resolve")
+
+    # The Entities row draws one icon per component the entity carries. A row
+    # reports its strip whenever the icons change, so the line is read from
+    # the whole log once the tab has been brought to the front - it may have
+    # been reported by an earlier area, and a second identical report never
+    # comes.
+    begin = session.length()
+    session.send("tab entities")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(TAB_ACTIVATED_TOKEN), r'\s+tab="entities"'
+        ),
+        60,
+        "the Entities tab came to the front",
+        begin,
+    )
+    row_pattern = log_layout.message_then_fields_pattern(
+        re.escape(ENTITY_ROW_ICONS_TOKEN),
+        rf"[^\n]*entity={re.escape(menu_entity)}\s+count=(\d+)\s+icons=\"([^\"]*)\"",
+    )
+    row_line = None
+    deadline = time.monotonic() + 60
+    while row_line is None and time.monotonic() < deadline:
+        row_line = re.search(row_pattern, session.text())
+        if row_line is None:
+            time.sleep(0.05)
+    assert row_line is not None, "the entity row's icon strip was not reported"
+    row_count = int(row_line.group(1))
+    row_icon_names = row_line.group(2).split(",")
+    assert row_count == components_before, (
+        f"the row drew {row_count} icons for an entity carrying {components_before} components"
+    )
+    assert "arrows-out-cardinal" in row_icon_names, (
+        f"the row's strip named no transform icon: {row_icon_names}"
+    )
+    print_ok(f"the entity row draws one icon per component: {row_line.group(2)}")
 
     # One recorded create, then the selected entity's recorded delete
     # (the destroy and the selection clear as one step), then its undo:

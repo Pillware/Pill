@@ -331,6 +331,15 @@ ASSET_DELETE_REFUSED_TOKEN = "[editor] delete refused: a module's resources are 
 STANDALONE_TYPE_TOKEN = "[test] standalone type"
 SYSTEMS_DUMP_TOKEN = "[test] systems"
 SYSTEM_ROW_TOKEN = "[test] system"
+# The icons the loaded editor modules declared, one line per declaration, and
+# the icon a type resolves to. `dump icons <type>` prints the resolved line, so
+# a suite proves a declared icon is the one a surface would draw.
+ICONS_DUMP_TOKEN = "[test] icons"
+ICON_DECLARED_TOKEN = "[test] icon declared"
+ICON_RESOLVED_TOKEN = "[test] icon resolved"
+# One Entities row's icon strip: the icons of every component the entity
+# carries, in the order its archetype holds them.
+ENTITY_ROW_ICONS_TOKEN = "[editor] entity row icons"
 PAUSE_TOGGLED_TOKEN = "[editor] pause toggled"
 STEP_QUEUED_TOKEN = "[editor] step queued"
 SYSTEM_EDIT_QUEUED_TOKEN = "[editor] system edit queued"

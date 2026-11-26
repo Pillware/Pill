@@ -2908,6 +2908,7 @@ mod tests {
             display: "9v3".to_owned(),
             component_count: 1,
             archetype_label: String::new(),
+            component_types: Vec::new(),
         };
         let entries = vec![listed];
         assert_eq!(entity_candidates(&entries).len(), 1);

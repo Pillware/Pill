@@ -266,9 +266,12 @@ pub use settle::FrameRequests;
 /// The [`tab_entities`] module: the entities tab: the entity rows and their menu.
 pub mod tab_entities;
 
+pub use tab_entities::draw_entity_row_icon;
 pub use tab_entities::entities_tab;
 pub use tab_entities::entity_menu_items;
+pub use tab_entities::entity_row_icons;
 pub use tab_entities::entity_rows;
+pub use tab_entities::remember_entity_row_icons;
 pub use tab_entities::remember_hierarchy_row_rect;
 pub use tab_entities::DraggedEntity;
 

@@ -1378,15 +1378,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_scene"
+name = "host_project_native"
 version = "0.1.0"
 dependencies = [
- "glam 0.33.7",
+ "pill_core",
  "pill_engine",
- "pill_project_ui",
  "pill_renderer_api",
  "pill_rendering",
+ "pill_spline",
  "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -3116,6 +3117,7 @@ name = "pill_rendering_core_editor"
 version = "0.1.0"
 dependencies = [
  "pill_core",
+ "pill_editor_core",
  "pill_engine",
  "pill_hot_scan",
  "pill_renderer_api",

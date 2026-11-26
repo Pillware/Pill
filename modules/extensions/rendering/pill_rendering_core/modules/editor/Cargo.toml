@@ -25,6 +25,9 @@ crate-type = ["rlib"]
 [dependencies]
 pill_core = { path = "../../../../../engine/pill_core" }
 pill_engine = { path = "../../../../../engine/pill_engine" }
+# The editor's shared core: the icon registry this crate declares its types'
+# icons in, so the editor's own surfaces draw them.
+pill_editor_core = { path = "../../../../../editor/pill_editor_core" }
 # The renderer contract: the gizmo override this crate declares draws through it.
 pill_renderer_api = { path = "../../../../../rendering/pill_renderer_api" }
 # The component the figure reads, from the rendering data crate.

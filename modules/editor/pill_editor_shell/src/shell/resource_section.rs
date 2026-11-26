@@ -23,14 +23,26 @@ use pill_editor_shell::shell::*;
 // Free Functions
 // =============================================================================
 
-/// Draws one editable resource: the resource's label as a heading, a note that
-/// every edit here is one undo step, then one row per editable field.
+/// Draws one editable resource: the resource's label as a heading with the
+/// icon its type declares, a note that every edit here is one undo step, then
+/// one row per editable field.
 pub fn resource_section(
     ui: &mut egui::Ui,
+    icons_declared: &editor_icons::IconRegistry,
     view: &ResourceView,
     pending: &mut PendingEditorCommands,
 ) {
-    ui.heading(view.label.as_str());
+    ui.horizontal(|ui| {
+        let side = ui.text_style_height(&egui::TextStyle::Heading);
+        let (icon_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+        icons::paint_duotone(
+            ui.painter(),
+            icon_rect,
+            editor_icons::resolved_resource_icon(icons_declared, &view.name),
+            style::text(),
+        );
+        ui.heading(view.label.as_str());
+    });
     ui.label("A world resource. Every edit here is one undo step.");
     ui.separator();
     for field in &view.fields {

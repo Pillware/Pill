@@ -372,8 +372,45 @@ impl EditorWindow {
         );
     }
 
-    /// Logs every registered component gizmo: its type, when it draws, whether
-    /// an editor hid it, and how many entities it drew in the last frame.
+    /// Logs the icons the loaded editor modules declared, and with `probe` set,
+    /// the icon the named type resolves to.
+    ///
+    /// A declaration is what a surface draws, so the probe answers the same
+    /// question the Entities row, the Inspector and the Assets panel ask: the
+    /// declared icon when there is one, and the type name's guess otherwise.
+    pub(super) fn dump_icons(&mut self, probe: Option<&str>) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let declared = pill_editor_core::editor_icons::icon_registry(world)
+            .cloned()
+            .unwrap_or_default();
+        info!(
+            target: telemetry_target::EDITOR,
+            count = declared.declarations().len(),
+            "[test] icons"
+        );
+        for declaration in declared.declarations() {
+            info!(
+                target: telemetry_target::EDITOR,
+                r#type = declaration.type_name.as_str(),
+                icon = declaration.icon.name(),
+                badge = declaration.badge,
+                "[test] icon declared"
+            );
+        }
+        if let Some(type_name) = probe {
+            let resolved =
+                pill_editor_core::editor_icons::resolved_component_icon(&declared, type_name);
+            info!(
+                target: telemetry_target::EDITOR,
+                r#type = type_name,
+                icon = resolved.name(),
+                declared = declared.icon_of(type_name).is_some(),
+                "[test] icon resolved"
+            );
+        }
+    }
+
+    /// Logs every component gizmo's registration and last frame's drawing.
     ///
     /// The line also names the surfaces that show the drawing: the frame's
     /// editor views, which are the surfaces that draw the editor's own items. A
@@ -1327,6 +1364,7 @@ impl EditorWindow {
                 Dump::Viewport => self.dump_viewport(),
                 Dump::Grid => self.dump_grid(),
                 Dump::Gizmos => self.dump_gizmos(),
+                Dump::Icons { probe } => self.dump_icons(probe.as_deref()),
                 Dump::Cameras => self.dump_cameras(),
                 Dump::Play => self.dump_play(),
                 Dump::Assets => self.dump_assets(),

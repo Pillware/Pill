@@ -10,6 +10,10 @@
 //! - Prove the declaration names the component, replaces its drawing and draws
 //!   for the selection only.
 
+// External crates
+use pill_engine::Component;
+use pill_rendering::{CameraComponent, MeshRendererComponent};
+
 // Current crate
 use super::*;
 
@@ -165,6 +169,48 @@ fn the_declaration_replaces_the_types_drawing_for_the_selection_only() {
         pill_renderer_api::gizmos::GizmoWhen::ForSelected
     );
     assert_eq!(declaration.order, 500);
+}
+
+/// The names are stored type names, so a rename of the type would silently
+/// leave the icon on a name nothing answers to. The test asks the types.
+#[test]
+fn the_declared_names_are_the_types_own_stored_names() {
+    assert_eq!(CAMERA_TYPE, CameraComponent::shared_name().unwrap());
+    assert_eq!(
+        MESH_RENDERER_TYPE,
+        MeshRendererComponent::shared_name().unwrap()
+    );
+    assert_eq!(
+        DIRECTIONAL_LIGHT_TYPE,
+        DirectionalLightComponent::shared_name().unwrap()
+    );
+}
+
+#[test]
+fn registering_declares_every_icon_with_its_badge() {
+    let mut engine = Engine::new();
+    register(&mut engine);
+    let declared = editor_icons::icon_registry(engine.world()).expect("the icons were declared");
+    assert_eq!(declared.declarations().len(), DECLARED_ICONS.len());
+    // The camera keeps the mark it had, because it is the first badge.
+    let carried = vec![DIRECTIONAL_LIGHT_TYPE.to_string(), CAMERA_TYPE.to_string()];
+    assert_eq!(declared.badge_of(&carried), Some(Icon::MonitorPlay));
+    assert_eq!(declared.icon_of(MESH_RENDERER_TYPE), Some(Icon::Cube));
+    assert_eq!(
+        editor_icons::resolved_component_icon(declared, DIRECTIONAL_LIGHT_TYPE),
+        Icon::Sun
+    );
+}
+
+/// A second generation declares the same names again, so the registry keeps one
+/// record per name rather than growing with every reload.
+#[test]
+fn declaring_twice_keeps_one_record_per_name() {
+    let mut engine = Engine::new();
+    register(&mut engine);
+    register(&mut engine);
+    let declared = editor_icons::icon_registry(engine.world()).expect("the icons were declared");
+    assert_eq!(declared.declarations().len(), DECLARED_ICONS.len());
 }
 
 /// One direction as readable text, for an assertion's message.

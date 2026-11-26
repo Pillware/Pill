@@ -65,6 +65,9 @@ pub const ASSET_PICKER_HEIGHT: f32 = 180.0;
 pub struct AssetRowInput<'a> {
     /// The primary entity the row describes.
     pub entity: Entity,
+    /// The icons the loaded editor modules declared, so the field's declared
+    /// asset type draws the icon its tile draws.
+    pub icons_declared: &'a editor_icons::IconRegistry,
     /// The component section the row belongs to.
     pub component: &'a ComponentView,
     /// The field's position in the component's field list.
@@ -143,6 +146,7 @@ macro_rules! log_row_once {
 /// shown read-only.
 pub fn inspector_field_row(
     ui: &mut egui::Ui,
+    icons_declared: &editor_icons::IconRegistry,
     entity: Entity,
     component: &ComponentView,
     row: &inspector::FieldRow,
@@ -454,6 +458,7 @@ pub fn inspector_field_row(
                 ui,
                 AssetRowInput {
                     entity,
+                    icons_declared,
                     component,
                     index: *index,
                     field,
@@ -595,7 +600,10 @@ pub fn inspector_asset_row(
             AssetReferenceLabel::Named(_) => style::text(),
             _ => style::text_muted(),
         };
-        let icon = assets_tiles::asset_type_icon(row_input.asset_type.unwrap_or_default());
+        let icon = assets_tiles::asset_type_icon(
+            row_input.icons_declared,
+            row_input.asset_type.unwrap_or_default(),
+        );
         let response = ui.add_sized(
             egui::vec2(width, ROW_HEIGHT),
             egui::Button::new(icons::rich(icon, &text).color(color)).truncate(),

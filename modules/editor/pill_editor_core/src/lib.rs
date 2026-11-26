@@ -27,6 +27,8 @@
 //!   and the chain of extensions that add to a tool another crate owns, so a
 //!   component tool reports its own elements, frames, menu rows and keys and
 //!   the editor draws, picks, drags and undoes them.
+//! - Own which icon a type shows ([`editor_icons`]): the declarations an editor
+//!   module makes and the one lookup every icon surface asks.
 //! - Declare the layout persistence failures ([`error`]).
 //!
 //! # Design
@@ -101,6 +103,9 @@ pub mod drain;
 /// The editor's own state documents on disk, all written the same safe way and
 /// reported through one error type.
 pub mod editor_files;
+/// The icon a component, resource or asset type declares the editor shows for
+/// it, and the one lookup every icon surface asks.
+pub mod editor_icons;
 /// The editor's snapshots of the engine and the commands it applies to it.
 pub mod editor_state;
 /// The Entities tab's shared actions: the create and delete commands, queued

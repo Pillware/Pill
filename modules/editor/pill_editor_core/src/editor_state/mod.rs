@@ -117,6 +117,9 @@ pub struct EntityListEntry {
     pub component_count: usize,
     /// Joined component type names, for the list subtitle.
     pub archetype_label: String,
+    /// One owned stored type name per attached component, in the order the
+    /// entity's archetype holds them. The Entities row draws one icon per name.
+    pub component_types: Vec<String>,
 }
 
 impl EntityListEntry {
@@ -1059,6 +1062,10 @@ pub struct EditorSnapshot {
     pub errors: Vec<String>,
     /// The editable world resources and their field values.
     pub resources: Vec<ResourceView>,
+    /// The icons the loaded editor modules declared, in declaration order. It
+    /// is empty until one declares an icon, and every surface that draws a
+    /// type's icon asks this first.
+    pub icons: crate::editor_icons::IconRegistry,
 }
 
 /// One editable resource, as the Inspector's resource section shows it.
@@ -1233,6 +1240,9 @@ impl EditorSnapshot {
                 .unwrap_or_default(),
             errors,
             resources: Self::capture_resources(engine),
+            icons: crate::editor_icons::icon_registry(engine.world())
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 
@@ -1455,6 +1465,7 @@ impl EditorSnapshot {
                     display: display_label,
                     component_count,
                     archetype_label,
+                    component_types: row.components,
                 }
             })
             .collect()
