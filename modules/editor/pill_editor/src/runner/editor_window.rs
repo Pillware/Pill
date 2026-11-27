@@ -511,16 +511,18 @@ impl EditorWindow {
         // Step 1: the main window. A minimum size keeps an accidental drag of
         // the window's own edge from squeezing the dock unusable.
         //
-        // The window has no system frame: the shell draws the title strip in
-        // the space the frame would take, and the strip's buttons and edges ask
-        // for the move, the resize, the maximize and the close. The window
-        // stays resizable, because the platform's own resize loop is what an
-        // edge drag starts.
+        // The window wears the system frame for now, and only for now: while
+        // the splash is up nothing else draws a title strip, and a load that
+        // builds modules can take a minute, so the minimize and close buttons
+        // stay where the person expects them. Step 4d gives the frame back the
+        // moment the shell is up - from then on the shell draws the title
+        // strip, its buttons and the edges a drag resizes from, and the window
+        // is frameless.
         let window_attributes = Window::default_attributes()
             .with_title(pill_editor_core::brand::PILL_EDITOR_WINDOW_TITLE)
             .with_inner_size(INITIAL_WINDOW_SIZE)
             .with_min_inner_size(MINIMUM_WINDOW_SIZE)
-            .with_decorations(false)
+            .with_decorations(true)
             .with_resizable(true)
             .with_window_icon(window_icon::window_icon());
         // The taskbar's button is the window's big icon, which winit sets only
@@ -538,7 +540,8 @@ impl EditorWindow {
         let scale_factor = window.scale_factor() as f32;
         // Step 1b: the window's own frame. The compositor rounds the corners
         // and draws the one-pixel border, in the theme's line colour; it runs
-        // again whenever the theme resolves to something new.
+        // again whenever the theme resolves to something new, and again when
+        // step 4d takes the system frame away.
         window_frame::apply(
             &window,
             window_frame::border_for(&pill_editor_core::style::palette()),
@@ -648,7 +651,17 @@ impl EditorWindow {
                 false,
             )));
             let drawing = Rc::clone(&splash);
-            let tick = Box::new(move || drawing.borrow_mut().draw());
+            // The splash follows the window rather than the size it opened at:
+            // with the system frame up, the person can maximize or drag the
+            // window while the modules build, and a splash sized for the old
+            // window would leave the new area empty.
+            let framed = Arc::clone(&window);
+            let tick = Box::new(move || {
+                let inner = framed.inner_size();
+                let mut splash = drawing.borrow_mut();
+                splash.resize((inner.width.max(1), inner.height.max(1)));
+                splash.draw();
+            });
             let host = pill_development_host::setup_rendering_with_tick(
                 host_configuration,
                 primary_window,
@@ -670,6 +683,22 @@ impl EditorWindow {
             }
             (host, overlay, egui_renderer)
         };
+        // Step 4d: the shell is up, so the window gives the loading posture's
+        // system frame back. From here the shell draws the title strip, its
+        // buttons and the edges a drag resizes from, which is the look every
+        // frame of the editor after this one has. The compositor's corners and
+        // border are re-applied because they were set on a framed window.
+        window.set_decorations(false);
+        // The frame's pixels sat outside the client area, so a window that was
+        // 1280x800 of content opens as 1296x839 of it once the frame goes. Ask
+        // for the opening size again: the shell then gets exactly the client
+        // area the window was created with, and the window shrinks by the frame
+        // it just lost instead of the content jumping larger.
+        let _ = window.request_inner_size(INITIAL_WINDOW_SIZE);
+        window_frame::apply(
+            &window,
+            window_frame::border_for(&pill_editor_core::style::palette()),
+        );
         info!(
             target: telemetry_target::EDITOR,
             detached = game_surface.as_ref().is_some_and(|game| game.detached),

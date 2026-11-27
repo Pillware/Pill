@@ -125,6 +125,21 @@ impl SplashWindow {
         self.reported
     }
 
+    /// Follows the window when it is resized or maximized while the host starts.
+    ///
+    /// The splash draws from its own copy of the window's size, so without this
+    /// a person who maximizes the window during a long build would watch the
+    /// splash keep its old size in the middle of a larger client area.
+    pub(super) fn resize(&mut self, size: (u32, u32)) {
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.resize(&self.device, size);
+        }
+    }
+
     /// Runs one splash pass and presents it.
     ///
     /// A frame that fails to present is logged and dropped: the splash is a
