@@ -1,22 +1,26 @@
-//! The start-up and quit splash: a spinner, a bar of one section per module,
-//! and the line naming the module being worked on.
+//! The start-up and quit splash: the pill spinner, a bar of one section per
+//! module, and the line naming the module being worked on.
 //!
 //! # Responsibilities
 //!
 //! - [`SplashProgress`] and its parts: the posture (`Loading` or `Closing`),
 //!   one [`SplashModule`] per module the host plans to build or release, and
 //!   which of them is being worked on right now.
-//! - [`show`]: paint the panel, the spinner, the bar and the message into a
+//! - [`show`]: paint the background, the spinner, the bar and the message into a
 //!   `Ui`, and hand back the geometry it used.
-//! - [`message`] and [`spinner_angle`]: the words and the rotation, as plain
-//!   functions so a test reads them without a texture.
+//! - [`message`]: the words under the bar, as a plain function so a test reads
+//!   them without a texture.
 //!
 //! # Design
 //!
-//! The splash is plain data plus one painter, so the executable decides when to
+//! The splash is plain data plus painters, so the executable decides when to
 //! draw it and where the data comes from. It has no notion of a module type, a
-//! host or a thread: the host publishes a snapshot of the same shape
-//! (name and state per module) and the executable copies it across.
+//! host or a thread: the host publishes a snapshot of the same shape (name and
+//! state per module) and the executable copies it across.
+//!
+//! The spinner is [`pill_spinner`], the Pill mark animated with the same
+//! transforms a browser mock-up drives it with - shapes, not a bitmap, so it
+//! stays crisp at any scale and takes the theme's colour.
 //!
 //! Every colour comes from [`crate::style`], so the panel and the bar follow
 //! the theme like the rest of the editor. A finished section is the theme's
@@ -24,10 +28,13 @@
 //! the recessed `well` surface.
 
 // External crates
-use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Shape, TextStyle, Ui, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, TextStyle, Ui, Vec2};
 
 // Current crate
 use crate::style;
+
+/// The mark's animation, and the drawing that puts it in a painter.
+pub mod pill_spinner;
 
 // =============================================================================
 // Constants
@@ -38,13 +45,9 @@ use crate::style;
 pub const PANEL_WIDTH: f32 = 420.0;
 /// The block's height, in points: the spinner, the bar and the message with
 /// the padding they need.
-pub const PANEL_HEIGHT: f32 = 190.0;
-/// The spinner's radius, in points.
-pub const SPINNER_RADIUS: f32 = 20.0;
-/// How many segments the spinner's arc is drawn from.
-pub const SPINNER_SEGMENTS: usize = 12;
-/// How fast the spinner turns, in radians per second.
-pub const SPINNER_SPEED: f32 = 3.0;
+pub const PANEL_HEIGHT: f32 = 240.0;
+/// The gap between the spinner's box and the top of the block, in points.
+pub const SPINNER_TOP: f32 = 12.0;
 /// The bar's width, in points.
 pub const BAR_WIDTH: f32 = PANEL_WIDTH - 64.0;
 /// The bar's height, and so the corner radius of its sections, in points.
@@ -53,7 +56,7 @@ pub const BAR_HEIGHT: f32 = 10.0;
 pub const SECTION_GAP: f32 = 4.0;
 /// The gap between the spinner and the bar, and between the bar and the
 /// message, in points.
-pub const BAR_GAP: f32 = 22.0;
+pub const BAR_GAP: f32 = 20.0;
 pub const MESSAGE_GAP: f32 = 18.0;
 
 // =============================================================================
@@ -119,6 +122,8 @@ pub struct SplashProgress {
 pub struct SplashLayout {
     /// The background the splash filled: the whole window, not a card on it.
     pub panel: Rect,
+    /// The box the spinner was drawn in.
+    pub spinner: Rect,
     /// The bar, as drawn.
     pub bar: Rect,
     /// One rectangle per module, in the bar's order.
@@ -175,12 +180,6 @@ pub fn message(progress: &SplashProgress) -> String {
     format!("{} {} module", verb, module.name)
 }
 
-/// How far the spinner has turned, in radians, after `elapsed_seconds`.
-#[must_use]
-pub fn spinner_angle(elapsed_seconds: f32) -> f32 {
-    elapsed_seconds.max(0.0) * SPINNER_SPEED
-}
-
 /// The colour a section of the bar is filled with.
 #[must_use]
 pub fn section_color(state: SplashModuleState) -> Color32 {
@@ -200,14 +199,21 @@ pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
     // The pieces keep one block in the middle of the window whatever its size,
     // so a window that grows or shrinks does not move the bar under the pointer.
     let content_top = area.center().y - PANEL_HEIGHT * 0.5;
-    let spinner_center = Pos2::new(area.center().x, content_top + 46.0);
-    draw_spinner(
+    let spinner = Rect::from_min_size(
+        Pos2::new(
+            area.center().x - pill_spinner::SIZE_POINTS * 0.5,
+            content_top + SPINNER_TOP,
+        ),
+        Vec2::splat(pill_spinner::SIZE_POINTS),
+    );
+    pill_spinner::draw(
         painter,
-        spinner_center,
-        spinner_angle(progress.elapsed_seconds),
+        spinner.center(),
+        pill_spinner::SIZE_POINTS,
+        progress.elapsed_seconds,
     );
     let bar = Rect::from_center_size(
-        Pos2::new(area.center().x, spinner_center.y + SPINNER_RADIUS + BAR_GAP),
+        Pos2::new(area.center().x, spinner.max.y + BAR_GAP + BAR_HEIGHT * 0.5),
         Vec2::new(BAR_WIDTH, BAR_HEIGHT),
     );
     let sections = draw_bar(painter, bar, progress);
@@ -225,24 +231,10 @@ pub fn show(ui: &mut Ui, progress: &SplashProgress) -> SplashLayout {
     ui.allocate_rect(area, Sense::hover());
     SplashLayout {
         panel: area,
+        spinner,
         bar,
         sections,
         message,
-    }
-}
-
-/// Draws the spinner: a ring of segments, brightest at the head of the arc.
-fn draw_spinner(painter: &egui::Painter, center: Pos2, angle: f32) {
-    for segment in 0..SPINNER_SEGMENTS {
-        let along = segment as f32 / SPINNER_SEGMENTS as f32;
-        let start = angle + along * std::f32::consts::TAU;
-        let end = start + std::f32::consts::TAU / (SPINNER_SEGMENTS as f32 * 1.8);
-        let radius = SPINNER_RADIUS;
-        let from = center + Vec2::angled(start) * radius;
-        let to = center + Vec2::angled(end) * radius;
-        // The head of the arc is the accent, and the tail fades to the well.
-        let colour = style::mix(style::accent(), style::well(), along);
-        painter.add(Shape::line_segment([from, to], (2.0, colour)));
     }
 }
 
@@ -369,9 +361,17 @@ mod tests {
 
     #[test]
     fn the_spinner_turns_with_time() {
-        assert_eq!(spinner_angle(0.0), 0.0);
-        assert!(spinner_angle(0.5) > spinner_angle(0.2));
-        assert_eq!(spinner_angle(-1.0), 0.0, "time never runs backwards");
+        let first = pill_spinner::PillFrame::at(0.0);
+        let later = pill_spinner::PillFrame::at(0.4);
+        assert!(
+            later.spin_degrees.abs() > first.spin_degrees.abs(),
+            "the mark is further round after a moment"
+        );
+        assert_eq!(
+            pill_spinner::PillFrame::at(-1.0),
+            first,
+            "time never runs backwards"
+        );
     }
 
     #[test]
@@ -383,7 +383,12 @@ mod tests {
             Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(800.0, 600.0)),
             "the splash fills the window it draws in"
         );
+        assert!((layout.spinner.center().x - 400.0).abs() < 0.01);
         assert!((layout.bar.center().x - 400.0).abs() < 0.01);
+        assert!(
+            layout.spinner.max.y < layout.bar.min.y,
+            "the spinner sits above the bar"
+        );
         assert!(layout.bar.min.y > layout.panel.min.y);
         assert!(layout.bar.max.y < layout.panel.max.y);
         assert_eq!(layout.sections.len(), 1);
