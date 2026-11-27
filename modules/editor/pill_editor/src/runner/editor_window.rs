@@ -523,6 +523,11 @@ impl EditorWindow {
             .with_decorations(false)
             .with_resizable(true)
             .with_window_icon(window_icon::window_icon());
+        // The taskbar's button is the window's big icon, which winit sets only
+        // when it is asked for separately: without it the shell has nothing of
+        // the window's own and falls back to a picture that is not the mark.
+        #[cfg(windows)]
+        let window_attributes = window_attributes.with_taskbar_icon(window_icon::taskbar_icon());
         let window = Arc::new(
             event_loop
                 .create_window(window_attributes)

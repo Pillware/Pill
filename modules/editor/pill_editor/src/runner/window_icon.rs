@@ -1,24 +1,29 @@
-//! The editor window's icon: the Pill mark, decoded from the PNG it embeds.
+//! The editor window's icons: the Pill mark, decoded from the PNGs it embeds.
 //!
 //! # Responsibilities
 //!
-//! - [`window_icon`]: the icon the main window is created with.
+//! - [`window_icon`]: the small icon the main window is created with, which the
+//!   title strip and Alt+Tab draw.
+//! - [`taskbar_icon`]: the big icon the taskbar button draws, which Windows
+//!   takes from the window's own `ICON_BIG` before it ever looks at the
+//!   executable's resource.
 //! - [`decode`]: one PNG in the shape winit takes - square, 8-bit RGBA.
 //!
 //! # Design
 //!
-//! The PNG beside this crate is embedded in the binary, so the editor has its
-//! icon wherever it runs: no asset store, no project and no file beside the
-//! executable. It is `res/pill_editor_window_icon_black.png` (the white mark
-//! on the black disc), rendered from the same mark the menu bar draws by
-//! `devops/tools/generate_app_icons.py`, so the window's icon and the menu
+//! The PNGs beside this crate are embedded in the binary, so the editor has its
+//! icons wherever it runs: no asset store, no project and no file beside the
+//! executable. They are rendered from the same mark the menu bar draws by
+//! `devops/tools/generate_app_icons.py`, so the window's icons and the menu
 //! bar's cannot disagree.
 //!
-//! An icon that will not decode is a broken build asset, not a reason to
-//! refuse to open: the failure is logged and the window opens without one.
-//! On Windows the window's icon is the small one winit sets; the taskbar's
-//! own icon comes from the resource the build script links into the
-//! executable.
+//! The two sizes are not interchangeable. winit's `with_window_icon` sets only
+//! `ICON_SMALL`; the taskbar's button is `ICON_BIG`, which only
+//! `with_taskbar_icon` sets, and Windows scales that one image for every button
+//! size - so it is the 256-pixel render rather than the 64-pixel window icon.
+//!
+//! An icon that will not decode is a broken build asset, not a reason to refuse
+//! to open: the failure is logged and the window opens without one.
 
 // Standard library
 use std::io::Cursor;
@@ -33,6 +38,10 @@ use pill_core::warn;
 /// The window icon every editor build renders: 64 pixels square.
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../res/pill_editor_window_icon_black.png");
 
+/// The taskbar icon every editor build renders: 256 pixels square, the ceiling
+/// winit names for `ICON_BIG`.
+const TASKBAR_ICON_PNG: &[u8] = include_bytes!("../../res/pill_editor_black.png");
+
 // =============================================================================
 // Free Functions
 // =============================================================================
@@ -43,7 +52,21 @@ const WINDOW_ICON_PNG: &[u8] = include_bytes!("../../res/pill_editor_window_icon
 /// missing icon costs the window its picture, not the editor its window.
 #[must_use]
 pub(super) fn window_icon() -> Option<Icon> {
-    match decode(WINDOW_ICON_PNG) {
+    load(WINDOW_ICON_PNG)
+}
+
+/// The icon the editor's taskbar button draws.
+///
+/// Returns `None` on the same terms as [`window_icon`]: the button then falls
+/// back to the icon the build script links into the executable.
+#[must_use]
+pub(super) fn taskbar_icon() -> Option<Icon> {
+    load(TASKBAR_ICON_PNG)
+}
+
+/// Decodes one embedded PNG, logging what it was when it will not do.
+fn load(png: &[u8]) -> Option<Icon> {
+    match decode(png) {
         Ok(icon) => Some(icon),
         Err(reason) => {
             warn!(
@@ -88,4 +111,40 @@ fn decode(bytes: &[u8]) -> Result<Icon, String> {
     }
     Icon::from_rgba(pixels, frame.width, frame.height)
         .map_err(|error| format!("winit refused the pixels: {error}"))
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pixel size one embedded PNG declares, read from its header.
+    fn declared_size(png: &[u8]) -> (u32, u32) {
+        let reader = png::Decoder::new(Cursor::new(png))
+            .read_info()
+            .expect("the embedded PNG has a readable header");
+        (reader.info().width, reader.info().height)
+    }
+
+    /// Both slots take any square size, and Windows scales the taskbar's own
+    /// image down for every button it draws - so a taskbar asset swapped for a
+    /// small one would show as a blur rather than as a refusal.
+    #[test]
+    fn the_taskbar_icon_is_the_larger_square_windows_scales_from() {
+        assert_eq!(declared_size(WINDOW_ICON_PNG), (64, 64));
+        assert_eq!(declared_size(TASKBAR_ICON_PNG), (256, 256));
+        assert!(
+            decode(WINDOW_ICON_PNG).is_ok(),
+            "the window icon decodes: {:?}",
+            decode(WINDOW_ICON_PNG).err()
+        );
+        assert!(
+            decode(TASKBAR_ICON_PNG).is_ok(),
+            "the taskbar icon decodes: {:?}",
+            decode(TASKBAR_ICON_PNG).err()
+        );
+    }
 }
