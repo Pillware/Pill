@@ -103,7 +103,8 @@ pub fn entity_row_icons(snapshot: &EditorSnapshot, entry: &EntityListEntry) -> V
 /// Draws one icon of a row's strip at the height of the row's text.
 ///
 /// The strip is painted rather than added as a widget: a click on it belongs to
-/// the row, which senses the whole row's rectangle.
+/// the row, which senses the whole row's rectangle. It follows the row's label,
+/// so a person reads the entity first and its components second.
 pub fn draw_entity_row_icon(ui: &mut egui::Ui, icon: icons::Icon, selected: bool) {
     let side = ui.text_style_height(&egui::TextStyle::Button);
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
@@ -228,15 +229,16 @@ pub fn entities_tab(
         for entry in &snapshot.entities[visible_rows] {
             let entity = entry.entity;
             let selected = selection.contains(entity);
-            // Step 1: the row itself - one icon per component the entity
-            // carries, then its label. The strip is painted, so a press
-            // anywhere on it is the row's press.
+            // Step 1: the row itself - its label, then one icon per component
+            // the entity carries. The strip is painted, so a press anywhere on
+            // it is the row's press.
             let row_icons = entity_row_icons(snapshot, entry);
             let row = ui.horizontal(|ui| {
+                let label = ui.selectable_label(selected, entity_row_label(entry));
                 for icon in &row_icons {
                     draw_entity_row_icon(ui, *icon, selected);
                 }
-                ui.selectable_label(selected, entity_row_label(entry))
+                label
             });
             let label_response = row.inner;
             let row_rect = row.response.rect;
