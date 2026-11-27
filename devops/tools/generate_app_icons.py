@@ -64,10 +64,12 @@ MARK_PATH = (
 )
 OUTPUT_DIRECTORY = REPOSITORY_ROOT / "modules" / "editor" / "pill_editor" / "res"
 
-# The mark fills this share of the icon's side, centred. The disc's inscribed
-# square is 1/sqrt(2) of its diameter, so this leaves the mark well inside the
-# circle with a margin that reads as deliberate at 16 pixels.
-MARK_FILL = 0.62
+# The mark fills this share of the icon's side, centred. Its tips reach
+# 0.7465 of the disc's radius per unit of fill, so this leaves a rim of roughly
+# a pixel at 32 pixels - the size a taskbar button draws - and keeps every tip
+# inside the disc. A smaller mark reads as a small icon on a dark taskbar, where
+# only the white mark itself is visible; much past 0.80 the tips cross the rim.
+MARK_FILL = 0.78
 # Straight segments per cubic curve. The mark's curves have a radius near a
 # tenth of the icon, which makes a segment's flatness error far below a
 # quarter of a pixel even at 1024.
