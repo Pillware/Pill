@@ -255,6 +255,54 @@ pub(crate) fn tick() {
     });
 }
 
+/// How long [`run_while_ticking`] waits before it draws the next frame: the
+/// same poll the build loop uses, so a wait and a build animate alike.
+const WORK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Runs `work` on a thread of its own and answers with its result, drawing a
+/// frame every [`WORK_POLL_INTERVAL`] while it waits.
+///
+/// The tick draws on the thread that started the host, so any call that blocks
+/// that thread - a compiler, a DLL being staged and mapped - costs the splash
+/// its animation for as long as the call runs, however the call is split. Handing
+/// the call to another thread turns that wait into the build loop's own poll:
+/// the drawing thread ticks, and only the work waits.
+///
+/// `work` therefore has to own everything it touches, and a panic inside it is
+/// re-raised here rather than left on a thread nobody joins.
+pub(crate) fn run_while_ticking<T, F>(work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("pill-startup-work".to_owned())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = sender.send(outcome);
+        })
+        .expect("a startup worker thread starts");
+    loop {
+        match receiver.recv_timeout(WORK_POLL_INTERVAL) {
+            Ok(Ok(value)) => {
+                let _ = worker.join();
+                return value;
+            }
+            Ok(Err(panic)) => {
+                let _ = worker.join();
+                std::panic::resume_unwind(panic);
+            }
+            // The work is still running: one frame for the splash.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => tick(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = worker.join();
+                panic!("a startup worker ended without answering");
+            }
+        }
+    }
+}
+
 /// Writes one module's state and, when it is being worked on, makes it active.
 fn mark(module: &str, state: StartupModuleState, step: Option<StartupStep>) {
     let mut progress = lock();

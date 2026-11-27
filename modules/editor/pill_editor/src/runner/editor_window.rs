@@ -656,11 +656,14 @@ impl EditorWindow {
             // window while the modules build, and a splash sized for the old
             // window would leave the new area empty.
             let framed = Arc::clone(&window);
+            let drawn_frames = std::rc::Rc::new(std::cell::Cell::new(0_u32));
+            let counted = std::rc::Rc::clone(&drawn_frames);
             let tick = Box::new(move || {
                 let inner = framed.inner_size();
                 let mut splash = drawing.borrow_mut();
                 splash.resize((inner.width.max(1), inner.height.max(1)));
                 splash.draw();
+                counted.set(counted.get() + 1);
             });
             let host = pill_development_host::setup_rendering_with_tick(
                 host_configuration,
@@ -678,6 +681,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     modules = pill_development_host::startup_progress::snapshot().modules.len(),
+                    frames = drawn_frames.get(),
                     "[editor] splash hidden"
                 );
             }

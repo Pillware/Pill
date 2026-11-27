@@ -2254,6 +2254,10 @@ fn attach_renderer_module<W: RendererWindow>(
         subjects.push(("the renderer", renderer_module.owner()));
         assert_unique_owners(&subjects);
     }
+    // The module is mapped and registered; the backend's own attach - adapter,
+    // device, pipelines, surfaces - is the next call the splash cannot draw
+    // through, so it gets a frame between the two.
+    crate::startup_progress::tick();
     let attached_renderer = AttachedRenderer::attach(window, width, height, |window_data| {
         if renderer_module.slot().is_none() {
             // Already logged by the failed load.
