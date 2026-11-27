@@ -7,15 +7,17 @@
 #   The mark is `modules/editor/pill_editor_core/assets/pill_mark.svg` - the
 #   white pill the editor's menu bar draws. This tool flattens the path's
 #   subpaths through the transforms the file carries, fits the path's own
-#   bounding box into a disc (the SVG's viewBox clips that path, so the box is
+#   bounding box into the icon (the SVG's viewBox clips that path, so the box is
 #   measured from the points rather than trusted from the file), and fills it
 #   even-odd with scanline coverage: vertical samples per pixel, four for a
 #   large icon and eight for one 64 pixels and smaller, plus the exact
-#   fraction each span covers of the pixel it starts and ends in, in straight
-#   RGBA. It renders two colourways, each named after its disc:
+#   fraction each span covers of the pixel it starts and ends in, as straight
+#   RGBA over nothing - the mark alone, no disc behind it.
 #
-#     _black   the white mark over a black disc - the one the editor ships.
-#     _white   the inverse: the black mark over a white disc.
+#   It renders two colourways, each named after the surface it is drawn for:
+#
+#     _black   the white mark, for a dark surface - the one the editor ships.
+#     _white   the inverse: the black mark, for a light surface.
 #
 #   It writes one set per colourway into the editor executable's `res` folder:
 #
@@ -64,12 +66,11 @@ MARK_PATH = (
 )
 OUTPUT_DIRECTORY = REPOSITORY_ROOT / "modules" / "editor" / "pill_editor" / "res"
 
-# The mark fills this share of the icon's side, centred. Its tips reach
-# 0.7465 of the disc's radius per unit of fill, so this leaves a rim of roughly
-# a pixel at 32 pixels - the size a taskbar button draws - and keeps every tip
-# inside the disc. A smaller mark reads as a small icon on a dark taskbar, where
-# only the white mark itself is visible; much past 0.80 the tips cross the rim.
-MARK_FILL = 0.78
+# The mark fills this share of the icon's side, centred. The mark's own
+# bounding box is what fills it, and its silhouette only touches the icon's
+# edges at the shoulders of the two caps, so a full icon is a full icon: nothing
+# of the shape is clipped by the sides of the box.
+MARK_FILL = 1.0
 # Straight segments per cubic curve. The mark's curves have a radius near a
 # tenth of the icon, which makes a segment's flatness error far below a
 # quarter of a pixel even at 1024.
@@ -79,12 +80,13 @@ CURVE_SEGMENTS = 16
 SUBSAMPLES = 4
 COARSE_SUBSAMPLES = 8
 COARSE_SIDE = 64
-# The colourways, each `(suffix, mark grey, disc grey)`: the suffix names the
-# disc's colour, the part of the icon a taskbar shows most of. `black` is the
-# set the editor's executable, window and install trees carry.
+# The colourways, each `(suffix, mark grey)`: the suffix names the surface the
+# icon is drawn for, because the mark has no disc behind it and only reads when
+# its own colour differs from what it sits on. `black` is the white mark the
+# editor's executable, window and install trees carry.
 ICON_VARIANTS = (
-    ("black", 255, 0),
-    ("white", 0, 255),
+    ("black", 255),
+    ("white", 0),
 )
 
 ICO_ENTRIES = (
@@ -323,19 +325,15 @@ def add_span(delta, extra, side, start, end, weight):
         extra[last] += weight * (end - last)
 
 
-def render_icon(subpaths, side, mark_grey, disc_grey):
-    """The icon at `side` pixels as straight RGBA, the mark over the disc."""
+def render_icon(subpaths, side, mark_grey):
+    """The icon at `side` pixels as straight RGBA: the mark and nothing else."""
     edges = polygon_edges(subpaths)
-    radius = side / 2.0
-    centre = side / 2.0
     samples = COARSE_SUBSAMPLES if side <= COARSE_SIDE else SUBSAMPLES
     weight = 1.0 / samples
     rows = []
     for row in range(side):
         mark_delta = [0.0] * (side + 1)
         mark_extra = [0.0] * side
-        disc_delta = [0.0] * (side + 1)
-        disc_extra = [0.0] * side
         for sample in range(samples):
             y = row + (sample + 0.5) * weight
             crossings = [
@@ -353,39 +351,25 @@ def render_icon(subpaths, side, mark_grey, disc_grey):
                     crossings[index + 1],
                     weight,
                 )
-            # The disc is a circle, so its crossings have a closed form.
-            offset = y - centre
-            if abs(offset) < radius:
-                half = math.sqrt(radius * radius - offset * offset)
-                add_span(disc_delta, disc_extra, side, centre - half, centre + half, weight)
         mark = [
             min(1.0, value + extra)
             for value, extra in zip(accumulate(mark_delta), mark_extra)
         ]
-        disc = [
-            min(1.0, value + extra)
-            for value, extra in zip(accumulate(disc_delta), disc_extra)
-        ]
-        rows.append(compose_row(mark, disc, mark_grey, disc_grey))
+        rows.append(compose_row(mark, mark_grey))
     return b"".join(rows)
 
 
-def compose_row(mark, disc, mark_grey, disc_grey):
-    """One row of straight RGBA: the mark's grey composited over the disc's."""
+def compose_row(mark, mark_grey):
+    """One row of straight RGBA: the mark's grey at the coverage it covers."""
     row = bytearray(len(mark) * 4)
-    for index, (mark_coverage, disc_coverage) in enumerate(zip(mark, disc)):
-        alpha = mark_coverage + disc_coverage * (1.0 - mark_coverage)
-        if alpha <= 0.0:
+    for index, coverage in enumerate(mark):
+        if coverage <= 0.0:
             continue
-        # The visible colour is each layer's share of the covered pixel, so the
-        # mark's own edge blends into the disc as an in-between grey.
-        disc_share = disc_coverage * (1.0 - mark_coverage)
-        grey = int(round((mark_grey * mark_coverage + disc_grey * disc_share) / alpha))
         offset = index * 4
-        row[offset] = grey
-        row[offset + 1] = grey
-        row[offset + 2] = grey
-        row[offset + 3] = int(round(255.0 * alpha))
+        row[offset] = mark_grey
+        row[offset + 1] = mark_grey
+        row[offset + 2] = mark_grey
+        row[offset + 3] = int(round(255.0 * coverage))
     return bytes(row)
 
 
@@ -484,10 +468,8 @@ def write_icon_set(output_directory, mark_path=MARK_PATH):
     # The fitted geometry depends on the side alone, so both colourways share it.
     fitted = {side: fit_subpaths(subpaths, side) for side in sides}
     files = {}
-    for variant, mark_grey, disc_grey in ICON_VARIANTS:
-        rendered = {
-            side: render_icon(fitted[side], side, mark_grey, disc_grey) for side in sides
-        }
+    for variant, mark_grey in ICON_VARIANTS:
+        rendered = {side: render_icon(fitted[side], side, mark_grey) for side in sides}
         names = icon_file_names(variant)
         files[names["ico"]] = ico_bytes(rendered, ICO_ENTRIES)
         files[names["icns"]] = icns_bytes(rendered, ICNS_CHUNKS)

@@ -4,8 +4,8 @@ PROTECTS: The editor's icon files are a fresh generation of the Pill mark - so t
 TIER: static
 
 The files live in `modules/editor/pill_editor/res/`, four per colourway - the
-`_black` set (the white mark on a black disc, the one the editor ships) and its
-inverse, the `_white` set - and are rendered by
+`_black` set (the white mark for a dark surface, the one the editor ships) and
+its inverse, the `_white` set - and are rendered by
 `devops/tools/generate_app_icons.py`. The suite regenerates them into a
 temporary folder and compares byte for byte (the generator's own PNG writer
 keeps a re-run identical), then reads every format back: the ICO's directory,
@@ -13,8 +13,9 @@ each entry's payload, the ICNS header and its chunk chain, and the pixels of
 the small window icon.
 
 The pixel checks are what a structure check cannot see: a re-run that loses the
-mark still writes a valid disc, so the suite asks for the mark's colour in the
-middle, the disc's colour clear of the mark, and nothing at all in the corners.
+mark still writes a valid empty icon, so the suite asks for the mark's colour in
+the middle, and nothing at all clear of the mark and in the corners - the icon
+is the mark alone, with no disc behind it.
 
 USAGE:
   python devops/tests/test_app_icons.py
@@ -41,12 +42,11 @@ ICO_ENTRY_SIZE = 16
 RESOURCE_TYPE_ICON = 3
 RESOURCE_TYPE_GROUP_ICON = 14
 # The 64px window icon, sampled where its three answers differ: the mark in
-# the middle, the disc clear of the mark, and outside the disc.
+# the middle, nothing clear of the mark, and nothing outside it entirely.
 WINDOW_ICON_SIDE = generate_app_icons.WINDOW_ICON_SIDE
 # How far a sampled grey may sit from the colour it should be: the mark's
-# centre is solid, and the disc's sample is near its rim, where it blends.
+# centre is solid, so the sample lands well inside its own edge.
 MARK_GREY_TOLERANCE = 25
-DISC_GREY_TOLERANCE = 40
 
 
 class IconError(AssertionError):
@@ -218,8 +218,8 @@ def check_icns(path):
         raise IconError("{}: {} bytes after the last chunk".format(path.name, len(data) - offset))
 
 
-def check_window_icon(path, mark_grey, disc_grey):
-    """The small window icon draws the mark inside the disc, and nothing outside."""
+def check_window_icon(path, mark_grey):
+    """The small window icon draws the mark, and nothing else."""
     side, rows = read_png(path.read_bytes(), path.name)
     if side != WINDOW_ICON_SIDE:
         raise IconError("{}: {}px, expected {}px".format(path.name, side, WINDOW_ICON_SIDE))
@@ -231,12 +231,12 @@ def check_window_icon(path, mark_grey, disc_grey):
                 path.name, grey, alpha, mark_grey
             )
         )
-    disc_x = int(side * 0.9)
-    grey, alpha = pixel(rows, disc_x, middle)
-    if alpha < 250 or abs(grey - disc_grey) > DISC_GREY_TOLERANCE:
+    clear_x = int(side * 0.9)
+    grey, alpha = pixel(rows, clear_x, middle)
+    if alpha != 0 or grey != 0:
         raise IconError(
-            "{}: clear of the mark the disc is grey {} at alpha {}, expected {}".format(
-                path.name, grey, alpha, disc_grey
+            "{}: clear of the mark there is grey {} at alpha {}, expected nothing".format(
+                path.name, grey, alpha
             )
         )
     grey, alpha = pixel(rows, 0, 0)
@@ -251,7 +251,7 @@ def check_window_icon(path, mark_grey, disc_grey):
 def run_icon_checks():
     check_generation_matches()
     # Every colourway's four files, each read back in its own format.
-    for variant, mark_grey, disc_grey in generate_app_icons.ICON_VARIANTS:
+    for variant, mark_grey in generate_app_icons.ICON_VARIANTS:
         names = generate_app_icons.icon_file_names(variant)
         check_ico(ICON_DIRECTORY / names["ico"])
         check_icns(ICON_DIRECTORY / names["icns"])
@@ -262,7 +262,7 @@ def run_icon_checks():
             decoded_side, _rows = read_png((ICON_DIRECTORY / name).read_bytes(), name)
             if decoded_side != side:
                 raise IconError("{}: {}px, expected {}px".format(name, decoded_side, side))
-        check_window_icon(ICON_DIRECTORY / names["window"], mark_grey, disc_grey)
+        check_window_icon(ICON_DIRECTORY / names["window"], mark_grey)
 
 
 def check_executable(path):
