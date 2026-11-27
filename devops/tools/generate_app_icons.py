@@ -68,9 +68,10 @@ OUTPUT_DIRECTORY = REPOSITORY_ROOT / "modules" / "editor" / "pill_editor" / "res
 
 # The mark fills this share of the icon's side, centred. The mark's own
 # bounding box is what fills it, and its silhouette only touches the icon's
-# edges at the shoulders of the two caps, so a full icon is a full icon: nothing
-# of the shape is clipped by the sides of the box.
-MARK_FILL = 1.0
+# edges at the shoulders of the two caps - so the shares below one leave an even
+# margin on every side, and a full icon is a full icon: nothing of the shape is
+# clipped by the sides of the box.
+MARK_FILL = 0.9
 # Straight segments per cubic curve. The mark's curves have a radius near a
 # tenth of the icon, which makes a segment's flatness error far below a
 # quarter of a pixel even at 1024.
