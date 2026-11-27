@@ -71,9 +71,10 @@ LitVaryings vs_main(VertexInput input)
     float3 bitangent = normalize(mul(normal_matrix, input.vertex_bitangent));
     float3 normal = normalize(mul(normal_matrix, input.vertex_normal));
 
-    // Transpose so tangent/bitangent/normal become rows. The fragment shader
-    // reads each row as a separate location and reconstructs the matrix.
-    float3x3 TBN_matrix = transpose(float3x3(tangent, bitangent, normal));
+    // Tangent, bitangent and normal are the rows of the basis the fragment
+    // rebuilds from these three varyings, and of the tangent space the tangent
+    // space position is measured in.
+    float3x3 TBN_matrix = float3x3(tangent, bitangent, normal);
 
     float4 world_position = mul(model_matrix, float4(input.vertex_position, 1.0));
 

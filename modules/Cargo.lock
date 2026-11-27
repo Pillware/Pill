@@ -1382,10 +1382,8 @@ name = "host_project_cube_rust"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.7",
- "pill_core",
  "pill_engine",
  "pill_rendering",
- "pill_spline",
 ]
 
 [[package]]

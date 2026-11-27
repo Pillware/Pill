@@ -1856,12 +1856,8 @@ fn create_ray_tracing_scene(
     backend: wgpu::Backend,
     adapter_features: wgpu::Features,
 ) -> Option<crate::ray_tracing::RayTracingScene> {
-    let decision = crate::ray_tracing::decide(
-        crate::ray_tracing::COMPILED,
-        crate::ray_tracing::requested(),
-        backend,
-        adapter_features,
-    );
+    let decision =
+        crate::ray_tracing::decide(crate::ray_tracing::COMPILED, backend, adapter_features);
     if !decision.is_on() {
         return None;
     }
