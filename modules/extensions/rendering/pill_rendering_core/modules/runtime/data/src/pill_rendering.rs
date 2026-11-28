@@ -60,7 +60,7 @@ pub use pill_renderer_api::frame::{
 pub use pill_renderer_api::gizmos::{
     GizmoContext, GizmoDraw, GizmoFrame, GizmoRegistry, GizmoSelection, GizmoVisibility, GizmoWhen,
 };
-pub use pill_renderer_api::RayTracedShadows;
+pub use pill_renderer_api::{RayTracedReflections, RayTracedShadows};
 
 // Current crate
 pub use assets::{

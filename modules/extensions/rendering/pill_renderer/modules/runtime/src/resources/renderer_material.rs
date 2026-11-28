@@ -72,6 +72,16 @@ pub struct RendererMaterial {
     /// unbound holds the renderer's default texture for that slot's type. A
     /// shader that declares no texture slot leaves this `None`.
     pub textures_bind_group: Option<wgpu::BindGroup>,
+    /// The material's base colour, as its `pbr_base` slot declares it.
+    ///
+    /// The ray tracing reflection pass shades a hit from a dispatch, where no
+    /// bind group of the material exists: it reads these three values from the
+    /// frame's instance table instead.
+    pub base_color: [f32; 4],
+    /// The material's metallic value, from `pbr_metallic`.
+    pub metallic: f32,
+    /// The material's roughness, from `pbr_roughness`.
+    pub roughness: f32,
 }
 
 impl RendererMaterial {
@@ -126,6 +136,9 @@ impl RendererMaterial {
             shader_handle,
             parameters_bind_group,
             textures_bind_group,
+            base_color: pbr_color(parameters, "pbr_base", [1.0, 1.0, 1.0, 1.0]),
+            metallic: pbr_scalar(parameters, "pbr_metallic", 0.0),
+            roughness: pbr_scalar(parameters, "pbr_roughness", 1.0),
         };
 
         // One line per material built, visible only when the `engine::rendering`
@@ -150,5 +163,35 @@ impl RendererMaterial {
         );
 
         Ok(renderer_material)
+    }
+}
+
+// =============================================================================
+// Free functions
+// =============================================================================
+
+/// The colour a material declares under `slot`, or `fallback` when it declares
+/// none there.
+///
+/// The reflection pass shades a hit far from the material's bind group, so the
+/// three values it needs are kept on the resource. A slot bound to another kind
+/// of parameter reads as the fallback rather than as a colour nothing wrote.
+fn pbr_color(
+    parameters: &BTreeMap<String, MaterialParameter>,
+    slot: &str,
+    fallback: [f32; 4],
+) -> [f32; 4] {
+    match parameters.get(slot) {
+        Some(MaterialParameter::Color([red, green, blue])) => [*red, *green, *blue, 1.0],
+        _ => fallback,
+    }
+}
+
+/// The scalar a material declares under `slot`, or `fallback` when it declares
+/// none there.
+fn pbr_scalar(parameters: &BTreeMap<String, MaterialParameter>, slot: &str, fallback: f32) -> f32 {
+    match parameters.get(slot) {
+        Some(MaterialParameter::Scalar(value)) => *value,
+        _ => fallback,
     }
 }

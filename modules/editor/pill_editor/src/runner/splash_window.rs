@@ -85,6 +85,13 @@ impl SplashWindow {
     /// `show_after_seconds` suppresses the first frames: a quit that releases
     /// its modules in milliseconds is better left looking like a quit than
     /// flashing a splash.
+    // Eight parameters, and they are eight distinct things the splash is given
+    // rather than fields of an implicit struct: the window's size and scale,
+    // the overlay to draw into, the device and queue it draws through, the egui
+    // renderer it borrows, and the two facts about the start - how long it waits
+    // before it shows, and whether it is a quit. Grouping them would name a type
+    // that exists only to satisfy the lint.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         size: (u32, u32),
         scale_factor: f32,

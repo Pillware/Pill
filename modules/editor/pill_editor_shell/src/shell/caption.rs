@@ -56,9 +56,14 @@ pub const CAPTION_TITLE_GAP: f32 = 10.0;
 /// How tall the accent line along the strip's bottom edge is, in points.
 pub const CAPTION_ACCENT_HEIGHT: f32 = 5.0;
 
-/// The fill the close button takes while the pointer is over it: the red the
-/// platform's own close button uses.
-pub const CAPTION_CLOSE_HOVER: egui::Color32 = egui::Color32::from_rgb(0xC4, 0x2B, 0x1C);
+/// The fill the close button takes while the pointer is over it.
+///
+/// The theme's danger role: a close control is a destructive action, and the red
+/// a platform draws for it is a look the theme is entitled to restyle, so the
+/// shell asks for the role instead of naming a colour of its own.
+pub fn caption_close_hover() -> egui::Color32 {
+    style::danger()
+}
 
 // =============================================================================
 // Types
@@ -412,7 +417,7 @@ pub fn window_button(
     // Step 1: the wash. Close turns the platform's red; the other two lift one
     // step of the theme's own button fill.
     let (wash, tint) = match (button, pointer) {
-        (CaptionButton::Close, true) => (CAPTION_CLOSE_HOVER, egui::Color32::WHITE),
+        (CaptionButton::Close, true) => (caption_close_hover(), egui::Color32::WHITE),
         (_, true) => (visuals.widgets.hovered.weak_bg_fill, text),
         (_, false) => (egui::Color32::TRANSPARENT, text),
     };

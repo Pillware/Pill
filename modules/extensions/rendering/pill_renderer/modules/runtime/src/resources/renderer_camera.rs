@@ -69,6 +69,37 @@ impl ShadowParametersData {
 }
 
 // =============================================================================
+// ReflectionParametersData
+// =============================================================================
+
+/// The reflection values the lit shaders read, laid out as
+/// `pbr_surface.hlsl`'s `ReflectionParams` declares them: four 32-bit words.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ReflectionParametersData {
+    /// Whether the reflection pass ran for this surface.
+    enabled: u32,
+    /// How many pixels wide the reflection buffer is.
+    width: u32,
+    /// How many pixels tall the reflection buffer is.
+    height: u32,
+    /// Unused, so the structure fills a whole uniform slot.
+    reserved: u32,
+}
+
+impl ReflectionParametersData {
+    /// The values of a surface whose reflections are not traced.
+    fn off() -> Self {
+        Self {
+            enabled: 0,
+            width: 1,
+            height: 1,
+            reserved: 0,
+        }
+    }
+}
+
+// =============================================================================
 // RendererCamera
 // =============================================================================
 
@@ -97,9 +128,24 @@ pub struct RendererCamera {
     /// The target the mask binding points at: the mask size while the pass
     /// runs, and `None` while it does not.
     shadow_binding: Option<(u32, u32)>,
+    /// The mask the bind group currently points at, kept so the group can be
+    /// rebuilt when the other binding changes.
+    shadow_mask_buffer: Option<wgpu::Buffer>,
     /// One readable value, bound in the mask's place while the pass does not
     /// run, so a shader never reads a buffer that does not exist.
     shadow_stand_in: wgpu::Buffer,
+    /// Whether the reflection pass ran for this surface, and the buffer's size,
+    /// as the shaders read them.
+    reflection_parameters_uniform_buffer: wgpu::Buffer,
+    /// The target the reflection binding points at: the buffer size while the
+    /// pass runs, and `None` while it does not.
+    reflection_binding: Option<(u32, u32)>,
+    /// The colours the bind group currently points at, kept for the same
+    /// reason as `shadow_mask_buffer`.
+    reflection_colour_buffer: Option<wgpu::Buffer>,
+    /// One zero value, bound in the reflection buffer's place while the pass
+    /// does not run.
+    reflection_stand_in: wgpu::Buffer,
     /// Whether the last update already found unusable projection values and
     /// warned about them. The flag keeps that warning to once per change
     /// instead of once per frame, and clears when the values become usable.
@@ -140,12 +186,29 @@ impl RendererCamera {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
+        // The reflection values start with the pass off, for the same reason.
+        let reflection_parameters = ReflectionParametersData::off();
+        let reflection_parameters_uniform_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("reflection_parameters_buffer"),
+                contents: bytemuck::bytes_of(&reflection_parameters),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        // One black pixel, so a shader that reads it blends in nothing.
+        let reflection_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("reflection_colour_stand_in"),
+            contents: bytemuck::cast_slice(&[[0.0_f32; 4]]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
         let bind_group = Self::create_bind_group(
             device,
             &camera_bind_group_layout,
             &parameters_uniform_buffer,
             &shadow_parameters_uniform_buffer,
             &shadow_stand_in,
+            &reflection_parameters_uniform_buffer,
+            &reflection_stand_in,
         );
 
         Self {
@@ -155,7 +218,12 @@ impl RendererCamera {
             bind_group,
             shadow_parameters_uniform_buffer,
             shadow_binding: None,
+            shadow_mask_buffer: None,
             shadow_stand_in,
+            reflection_parameters_uniform_buffer,
+            reflection_binding: None,
+            reflection_colour_buffer: None,
+            reflection_stand_in,
             projection_reported: false,
         }
     }
@@ -191,25 +259,78 @@ impl RendererCamera {
             0,
             bytemuck::bytes_of(&parameters),
         );
-        let target = mask.unwrap_or(&self.shadow_stand_in);
+        self.shadow_mask_buffer = mask.cloned();
+        self.shadow_binding = wanted;
+        self.rebuild_bind_group(device);
+    }
+
+    /// Points the shaders at `colour` for `size`, or back at the stand-in.
+    ///
+    /// `None` turns the pass off, the same way [`Self::bind_shadow_mask`] does
+    /// for the mask. The bind group is rebuilt only when what it points at
+    /// changed.
+    pub fn bind_reflection_colour(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        colour: Option<&wgpu::Buffer>,
+        size: (u32, u32),
+    ) {
+        let wanted = colour.map(|_| size);
+        if wanted == self.reflection_binding {
+            return;
+        }
+        let parameters = match colour {
+            Some(_) => ReflectionParametersData {
+                enabled: 1,
+                width: size.0.max(1),
+                height: size.1.max(1),
+                reserved: 0,
+            },
+            None => ReflectionParametersData::off(),
+        };
+        queue.write_buffer(
+            &self.reflection_parameters_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&parameters),
+        );
+        self.reflection_colour_buffer = colour.cloned();
+        self.reflection_binding = wanted;
+        self.rebuild_bind_group(device);
+    }
+
+    /// Rebuilds the bind group from whatever the two ray tracing bindings
+    /// currently point at, falling back to their stand-ins.
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
+        let shadow_mask = self
+            .shadow_mask_buffer
+            .as_ref()
+            .unwrap_or(&self.shadow_stand_in);
+        let reflection = self
+            .reflection_colour_buffer
+            .as_ref()
+            .unwrap_or(&self.reflection_stand_in);
         self.bind_group = Self::create_bind_group(
             device,
             &self.bind_group_layout,
             &self.parameters_uniform_buffer,
             &self.shadow_parameters_uniform_buffer,
-            target,
+            shadow_mask,
+            &self.reflection_parameters_uniform_buffer,
+            reflection,
         );
-        self.shadow_binding = wanted;
     }
 
     /// Builds the bind group the lit shaders bind for their camera, their
-    /// shadow parameters and their shadow mask.
+    /// shadow state, their mask and their reflected colours.
     fn create_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         parameters: &wgpu::Buffer,
         shadow_parameters: &wgpu::Buffer,
         shadow_mask: &wgpu::Buffer,
+        reflection_parameters: &wgpu::Buffer,
+        reflection_colour: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout,
@@ -225,6 +346,14 @@ impl RendererCamera {
                 wgpu::BindGroupEntry {
                     binding: 2, // (set = 1, binding = 2)
                     resource: shadow_mask.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3, // (set = 1, binding = 3)
+                    resource: reflection_parameters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4, // (set = 1, binding = 4)
+                    resource: reflection_colour.as_entire_binding(),
                 },
             ],
             label: Some("camera_parameters_bind_group"),

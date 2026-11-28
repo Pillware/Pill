@@ -82,6 +82,39 @@ float key_light_visibility(float4 sv_position)
     return saturate(shadow_mask[y * shadow.mask_width + x]);
 }
 
+// Ray traced reflection state of the surface being shaded.
+struct ReflectionParams
+{
+    // 1 when the reflection pass ran for this surface, 0 when it did not.
+    uint enabled;
+    uint width;
+    uint height;
+    uint reserved;
+};
+
+[[vk::binding(3, 1)]]
+ConstantBuffer<ReflectionParams> reflection;
+
+// Four values per pixel: the colour the pixel reflects toward the camera, and
+// whether its ray reached geometry. When the pass does not run the renderer
+// binds a single black pixel and `reflection.enabled` is 0.
+[[vk::binding(4, 1)]]
+StructuredBuffer<float4> reflection_colour;
+
+// The colour this pixel reflects, or black when the pass did not run. Black
+// leaves the surface's own shading exactly as it was, because the blend below
+// adds the reflection's colour rather than replacing the surface with it.
+float3 reflected_colour(float4 sv_position)
+{
+    if (reflection.enabled == 0u)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    uint x = min((uint)sv_position.x, reflection.width - 1u);
+    uint y = min((uint)sv_position.y, reflection.height - 1u);
+    return reflection_colour[y * reflection.width + x].rgb;
+}
+
 float distribution_ggx(float3 N, float3 H, float roughness)
 {
     // Clamped so a mirror-smooth surface cannot divide by a singularity.
@@ -182,5 +215,17 @@ float3 shade_pbr_surface(PbrSurface surface, LitVaryings input)
     float3 ambient = surface.albedo * AMBIENT_STRENGTH + F0 * AMBIENT_STRENGTH;
 
     float3 color = ambient + direct + surface.emissive;
+
+    // The ray traced reflection stands in for the specular the rig cannot
+    // gather: how much of it a surface shows depends on how smooth it is -
+    // roughness scatters a reflection away - and on Fresnel, which is the
+    // material's own reflectance at this view angle. A matte dielectric
+    // surface gets none of it, which is why the same scene shaded with the
+    // pass off is unchanged for it.
+    float smoothness = 1.0 - saturate(surface.roughness);
+    float3 brushed = fresnel_schlick(max(dot(N, V), 1e-4), F0);
+    float3 reflected = reflected_colour(input.sv_position);
+    color += reflected * brushed * (smoothness * smoothness);
+
     return apply_fog(color, input.world_position);
 }

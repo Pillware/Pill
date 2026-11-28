@@ -122,6 +122,10 @@ PROJECT_PATH_LITERAL_PATTERN = re.compile(
 STEP_MODULE_GLOB = "editor_steps_*.py"
 VERIFIED_SLEEP_EXCEPTIONS = {
     "step_12_redraw_cadence": "the 3 s idle stretch is the interval the step measures",
+    "_drive_resize_steps": (
+        "the 16 ms burst paces a platform drag's size changes one per frame, "
+        "which IS the interval"
+    ),
 }
 
 

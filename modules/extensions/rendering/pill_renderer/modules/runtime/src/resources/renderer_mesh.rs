@@ -79,6 +79,14 @@ pub struct RendererMesh {
     /// How many vertices the vertex buffer holds, so a same-sized update can
     /// be written into it instead of replacing it.
     pub vertex_count: u32,
+    /// The mesh's positions and normals, packed for the reflection pass's pool.
+    ///
+    /// Two `float4`s per vertex - the object-space position, then the normal -
+    /// in the order the mesh's vertices are. Empty unless `traces_rays` asked
+    /// for it: a build without ray tracing keeps no second copy of the geometry.
+    pub reflection_vertices: Vec<[f32; 4]>,
+    /// The mesh's indices, kept beside the packed vertices for the same reason.
+    pub reflection_indices: Vec<u32>,
 }
 
 impl RendererMesh {
@@ -127,12 +135,32 @@ impl RendererMesh {
         });
 
         // Step 3: Keep the buffers, the name and the index count for the draw.
+        // A ray tracing build also keeps the positions and normals, packed for
+        // the reflection pass's pool: its closest-hit shades a hit triangle and
+        // cannot read a per-mesh vertex buffer from inside a dispatch.
+        let (reflection_vertices, reflection_indices) = if traces_rays {
+            let mut packed = Vec::with_capacity(mesh.vertices.len() * 2);
+            for vertex in &mesh.vertices {
+                packed.push([
+                    vertex.position[0],
+                    vertex.position[1],
+                    vertex.position[2],
+                    1.0,
+                ]);
+                packed.push([vertex.normal[0], vertex.normal[1], vertex.normal[2], 0.0]);
+            }
+            (packed, mesh.indices.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let renderer_mesh = Self {
             name: name.to_string(),
             vertex_buffer,
             index_buffer,
             index_count: mesh.indices.len() as u32,
             vertex_count: mesh.vertices.len() as u32,
+            reflection_vertices,
+            reflection_indices,
         };
 
         Ok(renderer_mesh)
@@ -145,7 +173,11 @@ impl RendererMesh {
     /// A mesh edited live - a vertex dragged in a modelling tool - keeps its
     /// size on every update, so this spares the allocation of two buffers per
     /// frame. The queue orders the writes before the next submitted draw.
-    pub fn update_in_place(&self, queue: &wgpu::Queue, mesh: &Mesh) -> bool {
+    ///
+    /// A ray tracing build also repacks the reflection pool's copy. It returns
+    /// whether it did, and the caller marks the pools stale so the next frame
+    /// uploads them again.
+    pub fn update_in_place(&mut self, queue: &wgpu::Queue, mesh: &Mesh) -> bool {
         if mesh.vertices.len() as u32 != self.vertex_count
             || mesh.indices.len() as u32 != self.index_count
             || mesh.vertices.is_empty()
@@ -154,6 +186,25 @@ impl RendererMesh {
         }
         queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&mesh.vertices));
         queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&mesh.indices));
+        if !self.reflection_vertices.is_empty() {
+            self.reflection_vertices.clear();
+            for vertex in &mesh.vertices {
+                self.reflection_vertices.push([
+                    vertex.position[0],
+                    vertex.position[1],
+                    vertex.position[2],
+                    1.0,
+                ]);
+                self.reflection_vertices.push([
+                    vertex.normal[0],
+                    vertex.normal[1],
+                    vertex.normal[2],
+                    0.0,
+                ]);
+            }
+            self.reflection_indices.clear();
+            self.reflection_indices.extend_from_slice(&mesh.indices);
+        }
         true
     }
 }

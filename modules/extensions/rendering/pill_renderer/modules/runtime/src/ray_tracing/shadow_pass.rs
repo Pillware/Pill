@@ -149,13 +149,21 @@ impl ShadowPass {
             RAYGEN_STAGE,
             vk::ShaderStageFlags::RAYGEN_KHR,
             STAGE_ENTRY,
+            "shadow ray generation",
         )?;
-        let miss = ShaderStage::new(raw, MISS_STAGE, vk::ShaderStageFlags::MISS_KHR, STAGE_ENTRY)?;
+        let miss = ShaderStage::new(
+            raw,
+            MISS_STAGE,
+            vk::ShaderStageFlags::MISS_KHR,
+            STAGE_ENTRY,
+            "shadow miss",
+        )?;
         let closest_hit = ShaderStage::new(
             raw,
             CLOSEST_HIT_STAGE,
             vk::ShaderStageFlags::CLOSEST_HIT_KHR,
             STAGE_ENTRY,
+            "shadow closest hit",
         )?;
         let shader_modules: Vec<vk::ShaderModule> = [&raygen, &miss, &closest_hit]
             .iter()
@@ -488,33 +496,39 @@ impl ShadowPass {
 // =============================================================================
 
 /// One cooked stage: its module and the entry point the pipeline names.
-struct ShaderStage {
+///
+/// Shared with [`super::reflection_pass`], because both passes build their
+/// modules from cooked SPIR-V exactly the same way.
+pub(super) struct ShaderStage {
     /// The module the device compiled.
-    module: vk::ShaderModule,
+    pub(super) module: vk::ShaderModule,
     /// The stage the module's entry point runs at.
-    stage: vk::ShaderStageFlags,
+    pub(super) stage: vk::ShaderStageFlags,
     /// The entry point's name.
     entry: &'static CStr,
 }
 
 impl ShaderStage {
     /// Loads one cooked `.spv` file into a module.
-    fn new(
+    ///
+    /// `label` names the pass in the message a bad module produces.
+    pub(super) fn new(
         raw: &RawDevice,
         bytes: &[u8],
         stage: vk::ShaderStageFlags,
         entry: &'static CStr,
+        label: &str,
     ) -> Result<Self, String> {
         let mut reader = std::io::Cursor::new(bytes);
         let words = ash::util::read_spv(&mut reader)
-            .map_err(|error| format!("shadow stage is not SPIR-V: {error}"))?;
+            .map_err(|error| format!("{label} stage is not SPIR-V: {error}"))?;
         // SAFETY: the words are a whole SPIR-V module, read from the cook's own
         // output.
         let module = unsafe {
             raw.device()
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
         }
-        .map_err(|error| format!("shadow shader module: {error}"))?;
+        .map_err(|error| format!("{label} shader module: {error}"))?;
         Ok(Self {
             module,
             stage,
@@ -523,7 +537,7 @@ impl ShaderStage {
     }
 
     /// The pipeline stage this module runs in.
-    fn pipeline_stage(&self) -> vk::PipelineShaderStageCreateInfo<'_> {
+    pub(super) fn pipeline_stage(&self) -> vk::PipelineShaderStageCreateInfo<'_> {
         vk::PipelineShaderStageCreateInfo::default()
             .stage(self.stage)
             .module(self.module)
@@ -536,14 +550,14 @@ impl ShaderStage {
 // =============================================================================
 
 /// Rounds `value` up to the next multiple of `alignment`.
-fn align_up(value: vk::DeviceSize, alignment: vk::DeviceSize) -> vk::DeviceSize {
+pub(super) fn align_up(value: vk::DeviceSize, alignment: vk::DeviceSize) -> vk::DeviceSize {
     let alignment = alignment.max(1);
     value.div_ceil(alignment) * alignment
 }
 
 /// The device's ray tracing pipeline properties: the handle size and the
 /// alignments the binding table follows.
-fn ray_tracing_properties(
+pub(super) fn ray_tracing_properties(
     raw: &RawDevice,
 ) -> vk::PhysicalDeviceRayTracingPipelinePropertiesKHR<'_> {
     let mut properties = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();

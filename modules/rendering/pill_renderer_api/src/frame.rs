@@ -409,6 +409,14 @@ pub struct RenderFrame {
     /// A renderer that cannot trace rays ignores it and shades the frame the
     /// way it always does. The value comes from [crate::RayTracedShadows].
     pub ray_traced_shadows: bool,
+    /// Whether the game asked for the frame's reflections to be traced with ray
+    /// tracing.
+    ///
+    /// A renderer that cannot trace rays ignores it and shades the frame the
+    /// way it always does. The value comes from [crate::RayTracedReflections],
+    /// and it is separate from [`Self::ray_traced_shadows`] because a game can
+    /// want one pass and not the other.
+    pub ray_traced_reflections: bool,
     /// The distance between the scene grid's minor lines, in world units, when
     /// a frontend turned the grid on. `None` draws no grid.
     ///
@@ -461,6 +469,7 @@ impl Default for RenderFrame {
             debug: crate::debug_draw::DebugFrame::default(),
             outlines: crate::editor::SelectionOutlines::default(),
             ray_traced_shadows: false,
+            ray_traced_reflections: false,
             grid_cell_size: None,
             editor_views: Vec::new(),
             pick_requests: Vec::new(),
