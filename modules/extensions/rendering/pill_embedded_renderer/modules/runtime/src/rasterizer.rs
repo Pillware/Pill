@@ -1675,8 +1675,7 @@ mod tests {
                     if framebuffer.pixel(x, y) != Some(0xFFFF) {
                         continue;
                     }
-                    let expected =
-                        ((x as f64 + 0.5) / 32.0 * f64::from(DEPTH_AT_FAR_PLANE)) as i64;
+                    let expected = ((x as f64 + 0.5) / 32.0 * f64::from(DEPTH_AT_FAR_PLANE)) as i64;
                     let stored = i64::from(rasterizer.depth()[(y * 32 + x) as usize]);
                     assert!(
                         (stored - expected).abs() <= 1,

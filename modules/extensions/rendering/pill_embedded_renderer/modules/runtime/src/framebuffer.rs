@@ -335,14 +335,14 @@ pub fn fill_halfwords(pixels: &mut [u16], value: u16) {
 /// panel from about 1.3 ms to about 0.5 ms.
 #[inline]
 fn fill_words(words: &mut [u32], pattern: u32) {
-    let mut groups = words.chunks_exact_mut(4);
-    for group in &mut groups {
+    let (groups, remainder) = words.as_chunks_mut::<4>();
+    for group in groups {
         group[0] = pattern;
         group[1] = pattern;
         group[2] = pattern;
         group[3] = pattern;
     }
-    for word in groups.into_remainder() {
+    for word in remainder {
         *word = pattern;
     }
 }
@@ -621,6 +621,9 @@ mod tests {
         assert_eq!(framebuffer.pixel(1, 0), Some(0x1234));
 
         framebuffer.set_byte_order(PixelByteOrder::LowByteFirst);
-        assert_eq!(framebuffer.pixels(), &[0xF800u16.to_le(), 0x1234u16.to_le()]);
+        assert_eq!(
+            framebuffer.pixels(),
+            &[0xF800u16.to_le(), 0x1234u16.to_le()]
+        );
     }
 }

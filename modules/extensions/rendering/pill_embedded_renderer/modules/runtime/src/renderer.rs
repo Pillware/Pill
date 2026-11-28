@@ -1094,7 +1094,9 @@ mod tests {
             let mut native = EmbeddedRenderer::default();
             let mut high_byte_first = EmbeddedRenderer::default();
             high_byte_first.set_panel_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
-            native.render(frame, &assets).expect("a frame from a camera");
+            native
+                .render(frame, &assets)
+                .expect("a frame from a camera");
             high_byte_first
                 .render(frame, &assets)
                 .expect("a frame from a camera");
@@ -1109,12 +1111,17 @@ mod tests {
                 swapped_frame.byte_order,
                 pill_renderer_api::PixelByteOrder::HighByteFirst
             );
-            for (native_pixel, swapped_pixel) in native_frame.pixels.iter().zip(swapped_frame.pixels) {
+            for (native_pixel, swapped_pixel) in
+                native_frame.pixels.iter().zip(swapped_frame.pixels)
+            {
                 assert_eq!(
                     native_frame.byte_order.from_stored(*native_pixel),
                     swapped_frame.byte_order.from_stored(*swapped_pixel)
                 );
-                assert_eq!(swapped_pixel.to_ne_bytes()[0], (swapped_frame.byte_order.from_stored(*swapped_pixel) >> 8) as u8);
+                assert_eq!(
+                    swapped_pixel.to_ne_bytes()[0],
+                    (swapped_frame.byte_order.from_stored(*swapped_pixel) >> 8) as u8
+                );
             }
         }
     }

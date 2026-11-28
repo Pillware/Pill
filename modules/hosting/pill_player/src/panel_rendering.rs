@@ -243,7 +243,12 @@ impl Drop for PanelRuntime {
     fn drop(&mut self) {
         // The panel may still be reading the last frame out of the
         // renderer's buffer, and the renderer goes with this runtime.
-        if let Some(output) = self.runtime.engine().world().get_resource::<PanelOutputSlot>() {
+        if let Some(output) = self
+            .runtime
+            .engine()
+            .world()
+            .get_resource::<PanelOutputSlot>()
+        {
             output.finish_present();
         }
     }
