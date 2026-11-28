@@ -58,7 +58,7 @@ USAGE
     --skip NAME ...  run every selected step except these
     --keep-going     run the remaining steps after a failure
     --failed         rerun the steps that failed in the last run, plus the
-                     quick steps (the outcome file is local/ci/verify-last-run.json)
+                     quick steps (the record is local/ci/verify-last-run.json)
     --list           print the steps and their commands, then exit
 
 EXAMPLE USAGE
@@ -135,9 +135,9 @@ NEXTEST = shutil.which("cargo-nextest")
 # execute the tests with the same settings.
 NEXTEST_PROFILE = "ci"
 
-# The last run's step outcomes: what `--failed` reads to rerun just the red
-# steps (plus the quick ones). The environment override lets a test, or a CI
-# job with a read-only tree, point at its own file.
+# The last run's step outcomes and durations: what `--failed` reads to rerun
+# just the red steps (plus the quick ones). The environment override lets a
+# test, or a CI job with a read-only tree, point at its own file.
 LAST_RUN_DIRECTORY = REPOSITORY_ROOT / "local" / "ci"
 LAST_RUN_FILENAME = "verify-last-run.json"
 LAST_RUN_PATH_ENVIRONMENT = "VERIFY_LAST_RUN_PATH"
@@ -663,14 +663,16 @@ def last_run_path() -> Path:
 
 
 def write_last_run(results: List[tuple]) -> None:
-    """Record the selected steps' outcomes for the next `--failed` run.
+    """Record the selected steps' outcomes and durations for the next `--failed` run.
 
     Written per step as the run goes, so a run stopped by a Ctrl+C still
     leaves the failures it already saw for `--failed` to pick up.
     """
     path = last_run_path()
-    steps = [{"name": step.name, "state": {"PASS": "passed", "FAIL": "failed", "SKIP": "skipped"}[outcome]}
-             for step, outcome, _ in results]
+    steps = [{"name": step.name,
+              "state": {"PASS": "passed", "FAIL": "failed", "SKIP": "skipped"}[outcome],
+              "seconds": round(seconds, 1)}
+             for step, outcome, seconds in results]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"finished": datetime.now().astimezone().isoformat(timespec="seconds"), "steps": steps}
@@ -775,6 +777,36 @@ def run_step(step: Step) -> bool:
                 print(f"warning: cleanup command not run: {error}", file=sys.stderr)
 
 
+def print_steps() -> None:
+    """The steps as a readable listing: number, name, quick marker, title, then its commands."""
+    name_width = max(len(step.name) for step in STEPS)
+    index_width = len(str(len(STEPS)))
+    quick_count = sum(1 for step in STEPS if step.quick)
+    print(f"{len(STEPS)} steps in run order, {quick_count} of them quick (--quick runs those alone).")
+    print("Names are what --only and --skip take.")
+    for index, step in enumerate(STEPS, start=1):
+        marker = "(quick)" if step.quick else ""
+        print(f"\n  {index:>{index_width}}.  {step.name:<{name_width}}  {marker:<7}  {step.title}")
+        for command in step.commands:
+            print(f"      - {format_command(command)}")
+        for command in step.cleanup:
+            print(f"      - {format_command(command)}  (always, even after a failure)")
+
+
+def elapsed_seconds(results: List[tuple]) -> float:
+    """The run's measured time: the steps run one at a time, so their durations add up."""
+    return sum(seconds for _, _, seconds in results)
+
+
+def print_summary(results: List[tuple]) -> None:
+    """The per-step table, then the total time the run took."""
+    print("\n=== Summary ===")
+    for step, outcome, seconds in results:
+        duration = f"{seconds:7.1f}s" if outcome != "SKIP" else "        "
+        print(f"  {outcome}  {duration}  {step.name}")
+    print(f"\n  Total elapsed: {elapsed_seconds(results):.1f}s")
+
+
 def main() -> int:
     """Run the selected steps and print the summary table."""
     arguments = build_parser().parse_args()
@@ -785,13 +817,7 @@ def main() -> int:
         return 2
 
     if arguments.list:
-        for step in STEPS:
-            marker = " (quick)" if step.quick else ""
-            print(f"{step.name}{marker}: {step.title}")
-            for command in step.commands:
-                print(f"    {format_command(command)}")
-            for command in step.cleanup:
-                print(f"    (always) {format_command(command)}")
+        print_steps()
         if arguments.failed:
             # The selection has already been printed; listing must not run it.
             print(f"\n--failed would run: {', '.join(step.name for step in steps)}")
@@ -815,7 +841,7 @@ def main() -> int:
         if RUNNING_IN_GITHUB_ACTIONS:
             print(f"::group::{step.title} [{step.name}]", flush=True)
         else:
-            print(f"\n=== {step.title} [{step.name}] ===", flush=True)
+            print(f"\n\n=====================================\n\n({steps.index(step) + 1} / {len(steps)}) {step.title} [{step.name}]\n\n=====================================\n\n", flush=True)
         started = time.monotonic()
         passed = run_step(step)
         if RUNNING_IN_GITHUB_ACTIONS:
@@ -833,10 +859,7 @@ def main() -> int:
         write_timings(results)
         write_last_run(results)
 
-    print("\n=== Summary ===")
-    for step, outcome, seconds in results:
-        duration = f"{seconds:7.1f}s" if outcome != "SKIP" else "        "
-        print(f"  {outcome}  {duration}  {step.name}")
+    print_summary(results)
     write_job_summary(results)
     # An empty selection (nothing failed last time) writes nothing: the record
     # of the run that did fail is the one `--failed` needs.
@@ -854,6 +877,7 @@ def write_job_summary(results: List[tuple]) -> None:
     for step, outcome, seconds in results:
         duration = f"{seconds:.1f}" if outcome != "SKIP" else ""
         lines.append(f"| {step.name} | {outcome} | {duration} |")
+    lines.append(f"| **Total** | | {elapsed_seconds(results):.1f} |")
     with open(summary_path, "a", encoding="utf-8") as summary_file:
         summary_file.write("\n".join(lines) + "\n")
 
