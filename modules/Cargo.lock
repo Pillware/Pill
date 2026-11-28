@@ -1288,6 +1288,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_module_pill_renderer"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_renderer",
+]
+
+[[package]]
+name = "host_module_pill_rendering"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_rendering",
+]
+
+[[package]]
+name = "host_project_cube_rust"
+version = "0.1.0"
+dependencies = [
+ "glam 0.33.7",
+ "pill_engine",
+ "pill_rendering",
+]
+
+[[package]]
 name = "hound"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2755,6 +2780,8 @@ version = "0.1.0"
 dependencies = [
  "egui-wgpu",
  "miette",
+ "objc2 0.5.2",
+ "objc2-app-kit",
  "pill_core",
  "pill_core_macros",
  "pill_development_host",
