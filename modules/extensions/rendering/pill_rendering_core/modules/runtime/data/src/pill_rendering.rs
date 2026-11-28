@@ -62,8 +62,9 @@ pub use pill_renderer_api::gizmos::{
 };
 pub use pill_renderer_api::RayTracedShadows;
 // What a project implements to show the frames a processor renderer draws on a
-// display no window shows, and the resource it registers that display in.
-pub use pill_renderer_api::{PanelFrame, PanelOutput, PanelOutputSlot};
+// display no window shows, the resource it registers that display in, and the
+// byte order the display reads pixels in.
+pub use pill_renderer_api::{PanelFrame, PanelOutput, PanelOutputSlot, PixelByteOrder};
 
 // Current crate
 pub use assets::{

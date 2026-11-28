@@ -49,7 +49,9 @@ modules/editor/generated/*
 # dependency, and Cargo resolves every manifest before it evaluates features, so
 # the directory must exist even in builds that never link a project. A shipping
 # build overwrites it; restore it with
-# `git checkout -- build/pill_shipping_bundle`.
+# `python devops/tools/generate_shipping_bundle.py --restore-stub`, which writes
+# the stub bytes back whatever is staged. (`git restore` would only copy the
+# index, so a staged generation would stay.)
 **/build/*
 !build/pill_shipping_bundle/
 build/pill_shipping_bundle/*

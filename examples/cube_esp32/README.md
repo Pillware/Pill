@@ -1,7 +1,8 @@
 # cube_esp32
 
-The cube example for the ESP32-C6. By default the project only logs to the
-serial console: `hello` once at start-up, then the number of every frame.
+The cube example for the ESP32-C6. By default the project only logs `hello`
+to the serial console once at start-up; after that the runtime's heartbeat
+and frame breakdown are the only lines.
 Built with its `rendering` feature, it also draws a rotating cube and shows it
 on a 240x280 ST7789 panel.
 
@@ -14,7 +15,7 @@ no CLR.
 
 | File                  | What it holds                                                                    |
 | --------------------- | -------------------------------------------------------------------------------- |
-| `src/lib.rs`          | The greeting and the frame log, which every build runs                           |
+| `src/lib.rs`          | The greeting, which every build runs                                             |
 | `src/rotating_cube.rs` | Everything `rendering` adds: the cube, its spin, and the ST7789 driver and pins |
 
 ## Wire the panel
@@ -65,11 +66,39 @@ board's port:
 
 ```powershell
 $env:BUNDLE = "examples/cube_esp32/cube_esp32_rust/build/<date>"
-espflash flash --before default-reset --chip esp32c6 --port COM4 --flash-size 8mb --bootloader "$env:BUNDLE/bootloader.bin" --partition-table "$env:BUNDLE/memory_partitions_config.csv" --monitor "$env:BUNDLE/CubeEsp32Rust.elf"
+espflash flash --before default-reset --chip esp32c6 --port COM4 --flash-size 8mb --bootloader "$env:BUNDLE/bootloader.bin" --partition-table "$env:BUNDLE/memory_partitions_config.csv" --monitor --monitor-baud 921600 "$env:BUNDLE/CubeEsp32Rust.elf"
 ```
 
 A board that never ran a Pill image is erased once first:
 `espflash erase-flash --chip esp32c6 --port COM4 --before default-reset`.
+
+The console's UART runs at 921600 baud, not the usual 115200, so the frame
+loop waits less on the serial line
+(`modules/frontends/pill_embedded/res/esp32/sdk_config` explains why). The
+console reaches both of the board's USB ports. On the native USB port
+(USB-Serial-JTAG) the baud rate makes no difference. On the USB-UART bridge
+port a terminal needs the same rate, for example
+`espflash monitor --port COM4 --baud 921600`, and only the chip ROM's first
+few boot lines, still sent at 115200, show as garbage.
+
+## Panel settings
+
+Everything about how a frame reaches the glass sits at the top of the `panel`
+module in `src/rotating_cube.rs`, so another panel or another chip changes
+those constants and nothing in the renderer:
+
+| Setting                 | Default          | What it decides                                                                                                   |
+| ----------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `PANEL_BYTE_ORDER`      | `HighByteFirst`  | The byte order the panel reads; the renderer stores its pixels in it, so a frame goes out with no copy. `LowByteFirst` also switches an ST7789 through RAMCTRL - check the colours, not every module honours it over SPI |
+| `PRESENT_MODE`          | `Queued`         | `Queued` hands the frame to the SPI DMA and lets the next frame start; `Blocking` waits for every transfer, for a chip or bus without DMA |
+| `SPI_CLOCK_HERTZ`       | 64 MHz           | The SPI clock                                                                                                     |
+| `TRANSFER_BYTES`        | 32 KB            | The longest single transfer; the driver uses the bus's own limit when that is smaller                            |
+| `QUEUED_TRANSFER_LIMIT` | 8                | Transfers kept in flight at once; a 240x280 frame in 32 KB transfers needs five                                  |
+
+`panel ready` prints the byte order, the present mode and the transfer size
+the board ended up with. When the SPI driver refuses a queued transfer, the
+console says `queued panel transfer refused` once and the panel sends every
+frame blocking from then on.
 
 ## What to watch
 
@@ -77,11 +106,9 @@ After ESP-IDF's boot log and the engine's start-up lines:
 
 ```
 [cube_esp32] hello
-[cube_esp32] panel ready | width=240 height=280 free_heap_bytes=311788 largest_free_block_bytes=294912
-[panel] renderer attached | width=240 height=280
-[cube_esp32] frame=1
+[cube_esp32] panel ready | width=240 height=280 byte_order=HighByteFirst present_mode=Queued transfer_bytes=32768 free_heap_bytes=315176 largest_free_block_bytes=294912
+[panel] renderer attached | width=240 height=280 byte_order=HighByteFirst
 [panel] first frame presented | instances=1 draw_micros=155885 present_micros=31776
-[cube_esp32] frame=2
 ```
 
 The `panel` lines only appear with `rendering`. `panel ready` reports the heap
@@ -93,9 +120,13 @@ the frame's time and every step's and system's share of it. Its rows are:
 
 - `engine frame`, with the six frame steps under it - the two batched phases,
   the two command flushes, the scripts and the post-project phase;
+- `panel transfer wait`, how long the frame loop waited for the panel to
+  finish reading the previous frame before drawing over it - the part of a
+  queued transfer the engine's frame did not cover;
 - `panel draw` and `panel hand-over`, the renderer's draw of the frame and the
   transfer to the display, which are what set the board's frame rate;
-- `pacing sleep`, the 16.7 ms the frontend waits between frames;
+- `pacing sleep`, what the frontend waits after a frame: the rest of the
+  16.7 ms budget, but never less than one 1 ms FreeRTOS tick;
 - `other`, the rest of the frame period nothing named;
 - the systems that ran, slowest first, each with its owner and phase.
 

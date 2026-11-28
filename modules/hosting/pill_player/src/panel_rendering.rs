@@ -18,13 +18,23 @@
 //! the pixels go to the project's output instead of a window.
 //!
 //! The project owns the output because it chose the display and wired it, so
-//! this module names no display, no bus and no SDK. It times the two steps it
-//! runs - the draw and the hand-over - and adds them to the frame breakdown as
-//! its own sections, because on a board those two set the frame rate. The parts
-//! the renderer timed inside its draw follow the draw's row, so the breakdown
-//! says what the draw spent its time on without anyone rebuilding the renderer,
-//! and every so often it reports the pixels the draw visited, covered and
-//! wrote.
+//! this module names no display, no bus and no SDK. What differs between
+//! displays the output declares itself: the byte order its panel reads, which
+//! the renderer is set to at attach, and whether a frame is still being sent
+//! after [`PanelOutput::begin_present`] returns. Either way the runtime does
+//! the same three things a frame: it waits until the panel has the previous
+//! frame - only now, because the draw is about to write the same pixels - then
+//! draws, then begins sending the new frame. The engine's next frame runs while
+//! an output that queues its transfers is still sending.
+//!
+//! It times those steps and adds them to the frame breakdown as its own
+//! sections, because on a board they set the frame rate: the wait, the draw and
+//! the hand-over. The parts the renderer timed inside its draw follow the
+//! draw's row, so the breakdown says what the draw spent its time on without
+//! anyone rebuilding the renderer, and every so often it reports the pixels the
+//! draw visited, covered and wrote.
+//!
+//! [`PanelOutput::begin_present`]: pill_renderer_api::PanelOutput::begin_present
 
 // Standard library
 use std::time::Duration;
@@ -50,8 +60,14 @@ use crate::{FrameDriver, Runtime};
 const PANEL_DRAW_SECTION: &str = "panel draw";
 
 /// The breakdown section the hand-over of the finished pixels is reported
-/// under.
+/// under: all of the transfer for an output that sends a frame before it
+/// returns, only the start of it for one that queues the transfer.
 const PANEL_PRESENT_SECTION: &str = "panel hand-over";
+
+/// The breakdown section the wait for the previous frame's transfer is
+/// reported under: the part of a queued transfer the engine's frame did not
+/// cover, and nothing for an output that sends a frame before it returns.
+const PANEL_TRANSFER_WAIT_SECTION: &str = "panel transfer wait";
 
 /// What an attach reports when the build links no renderer for its target.
 const NO_LINKED_RENDERER: &str =
@@ -107,7 +123,7 @@ impl PanelRuntime {
     ///
     /// A world with no frame or no asset store draws nothing, and a frame the
     /// renderer skipped - no camera yet - is not handed over. Neither is an
-    /// error. Both steps it runs are added to the frame breakdown, so a board's
+    /// error. The steps it runs are added to the frame breakdown, so a board's
     /// report explains frame rate the engine alone cannot.
     ///
     /// # Errors
@@ -117,7 +133,7 @@ impl PanelRuntime {
         // Step 1: the frame, the store it was built from and the output, all
         // borrowed from the world for the whole draw so none of them changes
         // while it runs.
-        let (draw_time, present_time, drawn_instance_count) = {
+        let (wait_time, draw_time, present_time, drawn_instance_count) = {
             let world = self.runtime.engine().world();
             let (Some(frame), Some(assets), Some(output)) = (
                 world.get_resource::<RenderFrame>(),
@@ -126,28 +142,42 @@ impl PanelRuntime {
             ) else {
                 return Ok(());
             };
-            // Step 2: draw.
+            // Step 2: the panel may still be reading the previous frame out of
+            // the renderer's buffer, and the draw is about to overwrite it. An
+            // output that sent the frame before returning has nothing to wait
+            // for.
+            let wait_started = Instant::now();
+            output.finish_present();
+            let wait_time = wait_started.elapsed();
+            // Step 3: draw.
             let draw_started = Instant::now();
             let outcome = self.renderer.render(frame, assets)?;
             let draw_time = draw_started.elapsed();
             if !matches!(outcome, FrameOutcome::Presented) {
                 return Ok(());
             }
-            // Step 3: hand the finished pixels over.
+            // Step 4: hand the finished pixels over. An output that queues the
+            // transfer returns while the panel is still reading them.
             let Some(panel_frame) = self.renderer.panel_frame() else {
                 return Ok(());
             };
             let present_started = Instant::now();
-            output.present(panel_frame);
+            // SAFETY: the pixels are the renderer's own buffer, and this
+            // runtime owns the renderer. Nothing draws into, resizes or frees
+            // that buffer before `finish_present` returns: the next call of this
+            // function waits for it (step 2) before it renders, and `Drop` waits
+            // for it before the renderer goes.
+            unsafe { output.begin_present(panel_frame) };
             let present_time = present_started.elapsed();
-            (draw_time, present_time, frame.instances.len())
+            (wait_time, draw_time, present_time, frame.instances.len())
         };
 
-        // Step 4: the two steps are this frontend's share of the frame, and the
-        // parts the renderer timed inside the draw follow it in the order it
-        // drew them.
+        // Step 5: the steps are this frontend's share of the frame, and the
+        // parts the renderer timed inside the draw follow the draw in the order
+        // it drew them.
         let metrics = self.renderer.metrics();
         let engine = self.runtime.engine_mut();
+        engine.record_frame_section(PANEL_TRANSFER_WAIT_SECTION, wait_time);
         engine.record_frame_section(PANEL_DRAW_SECTION, draw_time);
         for (section, micros) in metrics.sections.into_iter().flatten() {
             engine.record_frame_subsection(
@@ -158,7 +188,7 @@ impl PanelRuntime {
         }
         engine.record_frame_section(PANEL_PRESENT_SECTION, present_time);
 
-        // Step 5: report the first frame that drew something.
+        // Step 6: report the first frame that drew something.
         if !self.has_presented_scene && metrics.passes_with_draws > 0 {
             self.has_presented_scene = true;
             info!(
@@ -170,7 +200,7 @@ impl PanelRuntime {
             );
         }
 
-        // Step 6: every so often, while the frame breakdown is recording, report
+        // Step 7: every so often, while the frame breakdown is recording, report
         // what the pixel loop looked at and what it cost. A renderer that visits
         // many times the pixels it writes is spending the draw on bounding
         // boxes, back faces and overdraw; one that counts nothing reports zero
@@ -209,6 +239,16 @@ fn nanos_per_pixel(micros: u64, pixels: u32) -> u64 {
     micros.saturating_mul(1_000) / u64::from(pixels)
 }
 
+impl Drop for PanelRuntime {
+    fn drop(&mut self) {
+        // The panel may still be reading the last frame out of the
+        // renderer's buffer, and the renderer goes with this runtime.
+        if let Some(output) = self.runtime.engine().world().get_resource::<PanelOutputSlot>() {
+            output.finish_present();
+        }
+    }
+}
+
 impl FrameDriver for PanelRuntime {
     type Error = RendererError;
 
@@ -244,12 +284,13 @@ impl FrameDriver for PanelRuntime {
 /// reports a non-zero status, or when the renderer cannot be built with no
 /// window - which a renderer that needs a GPU surface refuses.
 pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, RendererError> {
-    // Step 1: no output means nothing to draw for.
-    let Some((width, height)) = runtime
+    // Step 1: no output means nothing to draw for. One that is there says
+    // how big its panel is and which byte order it reads.
+    let Some(((width, height), byte_order)) = runtime
         .engine()
         .world()
         .get_resource::<PanelOutputSlot>()
-        .map(PanelOutputSlot::size)
+        .map(|output| (output.size(), output.byte_order()))
     else {
         return Ok(PanelAttachment::NoOutput(runtime));
     };
@@ -273,16 +314,19 @@ pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, Re
             detail: format!("the renderer failed to initialize with status {status}"),
         });
     }
-    // Step 3: build it with no window, at the output's size.
+    // Step 3: build it with no window, at the output's size, storing its
+    // pixels in the order the output's panel reads them.
     // SAFETY: the attach contract asks that the window the renderer draws on
     // outlives it. A panel attach names no window, so there is none to outlive.
     let attach = unsafe { (linked_renderer.attach)(RawWindowData::panel(), width, height) };
     let mut renderer = pill_core::platform::futures::block_on(attach)?;
     renderer.resize_surface(SurfaceId::PRIMARY, width, height);
+    renderer.set_panel_byte_order(byte_order);
     info!(
         target: telemetry_target::RENDERING,
         width,
         height,
+        byte_order = ?byte_order,
         "[panel] renderer attached"
     );
     Ok(PanelAttachment::Attached(PanelRuntime {

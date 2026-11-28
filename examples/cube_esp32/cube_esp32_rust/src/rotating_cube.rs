@@ -17,6 +17,13 @@
 //! those pixels to the output registered here. This file says what to draw and
 //! how the pixels reach the glass; it never draws a pixel itself.
 //!
+//! How they reach the glass is set by the constants at the top of the `panel`
+//! module:
+//! the byte order the panel reads, which the renderer stores its pixels in so
+//! a frame needs no copy, and whether a frame is queued for DMA while the next
+//! one is prepared or sent before the frame loop goes on. Another panel or
+//! another chip changes those, not the renderer.
+//!
 //! The mesh and the material are built in code rather than read from `res`, so
 //! the device image needs no asset pack and no file system.
 //!
@@ -108,17 +115,22 @@ pub fn setup(engine: &mut Engine) -> Result<(), String> {
     {
         let panel = panel::St7789Panel::take()
             .map_err(|error| format!("the ST7789 panel did not start: {error}"))?;
+        let transfer_bytes = panel.transfer_bytes();
         engine
             .world_mut()
             .insert_resource(pill_rendering::PanelOutputSlot::new(panel));
         // The renderer's two buffers are allocated next, and each needs one
         // free block of `width * height * 2` bytes, so the free heap and its
-        // longest block are what decide whether the panel can run.
+        // longest block are what decide whether the panel can run. The
+        // settings say how the frames will reach the glass.
         let (free_bytes, largest_free_block_bytes) = panel::free_heap();
         pill_engine::tracing::info!(
-            "[cube_esp32] panel ready | width={} height={} free_heap_bytes={} largest_free_block_bytes={}",
+            "[cube_esp32] panel ready | width={} height={} byte_order={:?} present_mode={:?} transfer_bytes={} free_heap_bytes={} largest_free_block_bytes={}",
             panel::PANEL_WIDTH,
             panel::PANEL_HEIGHT,
+            panel::PANEL_BYTE_ORDER,
+            panel::PRESENT_MODE,
+            transfer_bytes,
             free_bytes,
             largest_free_block_bytes
         );
@@ -248,19 +260,105 @@ fn spin_cube_system(
 // The panel
 // =============================================================================
 
-/// The ST7789 panel driver: the SPI bus, the control pins, the panel's start-up
-/// sequence and the frame write.
+/// The ST7789 panel driver: the settings another panel or chip may need
+/// changed, the SPI bus, the control pins, the panel's start-up sequence and
+/// the frame write.
+///
+/// A frame goes out one of three ways, picked per frame from the settings and
+/// from what the frame is:
+///
+/// - **Queued** (the default): the frame's memory is queued for the SPI
+///   peripheral's DMA in a few large transfers and `begin_present` returns at
+///   once. The engine runs its next frame while the panel receives this one.
+/// - **Blocking**: the same transfers straight from the frame's memory, each
+///   waited for. For a chip or bus without DMA, or memory DMA cannot read.
+/// - **Swapped**: a frame stored in another byte order than the panel reads is
+///   copied a pixel at a time into a small staging buffer, bytes swapped, and
+///   sent from there. Only a renderer that ignored the byte order this panel
+///   asked for produces such a frame.
 #[cfg(target_os = "espidf")]
 pub mod panel {
+    // Standard library
+    use std::ptr;
+
     // External crates
-    use esp_idf_hal::delay::FreeRtos;
+    use esp_idf_hal::delay::{FreeRtos, BLOCK};
     use esp_idf_hal::gpio::{AnyIOPin, AnyOutputPin, Output, OutputPin, PinDriver};
     use esp_idf_hal::peripherals::Peripherals;
     use esp_idf_hal::spi::config::{Config, DriverConfig, MODE_0};
     use esp_idf_hal::spi::{Dma, SpiDeviceDriver, SpiDriver};
-    use esp_idf_hal::sys::EspError;
+    use esp_idf_hal::sys::{
+        esp, spi_bus_get_max_transaction_len, spi_device_get_trans_result,
+        spi_device_queue_trans, spi_host_device_t_SPI2_HOST, spi_transaction_t,
+        spi_transaction_t__bindgen_ty_1, EspError,
+    };
     use esp_idf_hal::units::Hertz;
-    use pill_rendering::{PanelFrame, PanelOutput};
+    use pill_rendering::{PanelFrame, PanelOutput, PixelByteOrder};
+
+    // -------------------------------------------------------------------------
+    // Settings: what another panel, bus or chip may need changed
+    // -------------------------------------------------------------------------
+
+    /// The order the panel reads the two bytes of each pixel in.
+    ///
+    /// The renderer is told this order and stores its pixels in it, so a frame
+    /// goes from the renderer's memory to the panel with no copy.
+    /// `HighByteFirst` is the ST7789's own order after a reset and works with
+    /// every ST7789 module. `LowByteFirst` switches the panel, through its
+    /// RAMCTRL register, to read the low byte first, which leaves the
+    /// renderer's pixels in the processor's own order; the ST7789 datasheet
+    /// describes that mode for its parallel interfaces, so check a module's
+    /// colours before relying on it over SPI. A panel of another kind sets
+    /// whichever order its controller reads.
+    pub const PANEL_BYTE_ORDER: PixelByteOrder = PixelByteOrder::HighByteFirst;
+
+    /// How a frame is sent to the panel.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PresentMode {
+        /// Every transfer is waited for, so a frame is on the panel before the
+        /// frame loop goes on. Works on any chip and bus.
+        Blocking,
+        /// The frame is queued for the SPI peripheral's DMA and the frame loop
+        /// goes on at once: the engine runs its next frame while the panel
+        /// receives this one, and the loop waits for the transfer only when the
+        /// renderer is about to draw again. Needs DMA on the bus and the frame in
+        /// memory DMA can read, which on the ESP32-C6 is all of its RAM. The
+        /// first time the SPI driver refuses a queued transfer, the panel says
+        /// so once and sends every later frame [`PresentMode::Blocking`].
+        Queued,
+    }
+
+    /// How this panel sends its frames.
+    pub const PRESENT_MODE: PresentMode = PresentMode::Queued;
+
+    /// The SPI clock. A full 240x280 frame is 134,400 bytes, about 16.8 ms on
+    /// the wire at 64 MHz.
+    const SPI_CLOCK_HERTZ: u32 = 64_000_000;
+
+    /// The longest single SPI transfer the driver asks for, in bytes, and the
+    /// DMA size the bus is set up with.
+    ///
+    /// The chip may allow less. At start-up the driver asks ESP-IDF for the
+    /// bus's own limit - 32 KB on the ESP32-C6, whose SPI length register holds
+    /// 18 bits - and uses the smaller of the two, so a frame goes out as a few
+    /// transfers of that size.
+    const TRANSFER_BYTES: usize = 32 * 1024;
+
+    /// The most transfers the driver keeps queued at once.
+    ///
+    /// A 240x280 frame in 32 KB transfers needs five. On a chip whose transfers
+    /// are shorter a frame needs more: past this many, queueing the next one
+    /// waits for the oldest to finish, so the frame still goes out whole, but
+    /// less of it overlaps the next frame.
+    const QUEUED_TRANSFER_LIMIT: usize = 8;
+
+    /// Bytes per write when a frame's byte order is not the panel's and every
+    /// pixel is swapped through the staging buffer.
+    const STAGING_BYTES: usize = 4096;
+
+    // -------------------------------------------------------------------------
+    // The panel's geometry and commands
+    // -------------------------------------------------------------------------
 
     /// The panel's width in pixels.
     pub const PANEL_WIDTH: u32 = 240;
@@ -275,14 +373,6 @@ pub mod panel {
     /// The first controller row the glass shows: a 240x280 panel shows rows 20
     /// to 299 of the controller's 320.
     const ROW_OFFSET: u16 = 20;
-
-    /// The SPI clock. 40 MHz is within what the ST7789 is specified for; one
-    /// full 240x280 frame then takes about 54 ms on the wire.
-    const SPI_CLOCK_HERTZ: u32 = 64_000_000;
-
-    /// Bytes per SPI write while a frame is sent: the DMA transfer size, and
-    /// the size of the one staging buffer the panel keeps.
-    const CHUNK_BYTES: usize = 4096;
 
     /// Frames between two reports of failed writes, so a disconnected panel
     /// does not flood the log.
@@ -311,12 +401,23 @@ pub mod panel {
     const MEMORY_ACCESS_CONTROL: u8 = 0x36;
     /// COLMOD: bits per pixel on the interface.
     const PIXEL_FORMAT: u8 = 0x3A;
+    /// RAMCTRL: how the controller takes data into its memory, including the
+    /// byte order of a pixel.
+    const RAM_CONTROL: u8 = 0xB0;
 
     /// MADCTL value: portrait, top to bottom, left to right, RGB order. A panel
     /// that shows red and blue swapped needs `0x08` (BGR) instead.
     const PORTRAIT_RGB: u8 = 0x00;
     /// COLMOD value: 16-bit RGB565 pixels.
     const RGB565: u8 = 0x55;
+    /// RAMCTRL values: the reset defaults - memory written from the MCU
+    /// interface (`0x00`), then `0xF0` - with the ENDIAN bit (bit 3 of the
+    /// second byte) set, so the panel reads the low byte of each pixel first.
+    const RAM_CONTROL_LOW_BYTE_FIRST: [u8; 2] = [0x00, 0xF8];
+
+    // -------------------------------------------------------------------------
+    // The heap
+    // -------------------------------------------------------------------------
 
     /// The heap's free bytes and its longest free block, in bytes, as
     /// `(free, largest block)`.
@@ -334,10 +435,51 @@ pub mod panel {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // TransferQueue
+    // -------------------------------------------------------------------------
+
+    /// The SPI transfers of the frame being sent, oldest first.
+    ///
+    /// ESP-IDF reads a queued transfer's descriptor until the transfer is
+    /// collected, so the descriptors live in one boxed array that does not move
+    /// when the panel does, used as a ring.
+    struct TransferQueue {
+        /// One descriptor per transfer that can be in flight.
+        descriptors: Box<[spi_transaction_t; QUEUED_TRANSFER_LIMIT]>,
+        /// The slot the next transfer is queued from.
+        next_slot: usize,
+        /// Transfers queued and not yet collected.
+        in_flight: usize,
+    }
+
+    // SAFETY: a descriptor holds a raw pointer into the frame being sent, which
+    // is the only reason the queue is not `Send` by itself. The queue is touched
+    // only from the frame loop's thread, through the panel output behind the
+    // slot's lock, and the SPI driver reads those pointers only while the
+    // caller of `begin_present` keeps the frame they point into alive.
+    unsafe impl Send for TransferQueue {}
+
+    impl TransferQueue {
+        /// A queue with nothing in flight.
+        fn new() -> Self {
+            Self {
+                descriptors: Box::new([spi_transaction_t::default(); QUEUED_TRANSFER_LIMIT]),
+                next_slot: 0,
+                in_flight: 0,
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // St7789Panel
+    // -------------------------------------------------------------------------
+
     /// A 240x280 ST7789 on SPI2, with its data/command, reset and backlight
     /// pins.
     pub struct St7789Panel {
-        /// The panel on the SPI bus; the driver toggles chip select per write.
+        /// The panel on the SPI bus; the driver toggles chip select per
+        /// transfer.
         spi: SpiDeviceDriver<'static, SpiDriver<'static>>,
         /// Low while a command byte is sent, high while data is.
         data_command: PinDriver<'static, AnyOutputPin, Output>,
@@ -345,10 +487,18 @@ pub mod panel {
         _reset: PinDriver<'static, AnyOutputPin, Output>,
         /// Held high to keep the backlight on; kept so it stays driven.
         _backlight: PinDriver<'static, AnyOutputPin, Output>,
-        /// The staging buffer one SPI write sends: pixels in the panel's byte
-        /// order. Stored as words, so it is four-byte aligned and the SPI
-        /// driver can send it by DMA without copying it first.
-        chunk: Vec<u32>,
+        /// The longest single transfer, in bytes: [`TRANSFER_BYTES`] or the
+        /// bus's own limit, whichever is smaller.
+        transfer_bytes: usize,
+        /// The transfers of the frame being sent.
+        queue: TransferQueue,
+        /// Whether frames are still queued: cleared for good the first time the
+        /// SPI driver refuses a queued transfer.
+        queues_frames: bool,
+        /// The staging buffer the swapped path sends from, allocated the first
+        /// time a frame needs it. Stored as words, so it is four-byte aligned
+        /// and the SPI driver can send it by DMA without copying it first.
+        staging: Vec<u32>,
         /// Frames whose write failed since the last report.
         failed_frames: u32,
         /// Frames presented since the last failure report.
@@ -365,7 +515,8 @@ pub mod panel {
         /// when the SPI bus or a pin cannot be configured. A panel that is not
         /// connected does not fail here: SPI writes are not acknowledged.
         pub fn take() -> Result<Self, EspError> {
-            // Step 1: the bus and the pins.
+            // Step 1: the bus and the pins. The device's queue holds as many
+            // transfers as the driver keeps in flight.
             let peripherals = Peripherals::take()?;
             let pins = peripherals.pins;
             let spi = SpiDeviceDriver::new_single(
@@ -374,17 +525,29 @@ pub mod panel {
                 pins.gpio7,
                 None::<AnyIOPin>,
                 Some(pins.gpio18),
-                &DriverConfig::new().dma(Dma::Auto(CHUNK_BYTES)),
+                &DriverConfig::new().dma(Dma::Auto(TRANSFER_BYTES)),
                 &Config::new()
                     .baudrate(Hertz(SPI_CLOCK_HERTZ))
                     .data_mode(MODE_0)
-                    .write_only(true),
+                    .write_only(true)
+                    .queue_size(QUEUED_TRANSFER_LIMIT),
             )?;
             let data_command = PinDriver::output(pins.gpio19.downgrade_output())?;
             let mut reset = PinDriver::output(pins.gpio20.downgrade_output())?;
             let backlight = PinDriver::output(pins.gpio21.downgrade_output())?;
 
-            // Step 2: a hardware reset: high, a pulse low, then the time the
+            // Step 2: the longest transfer this chip's bus takes, as a whole
+            // number of words.
+            let mut bus_limit_bytes = 0usize;
+            // SAFETY: SPI2 was set up just above, and ESP-IDF writes the limit
+            // into the local it is handed.
+            esp!(unsafe {
+                spi_bus_get_max_transaction_len(spi_host_device_t_SPI2_HOST, &mut bus_limit_bytes)
+            })?;
+            let transfer_bytes = TRANSFER_BYTES.min(bus_limit_bytes) / 4 * 4;
+            let transfer_bytes = transfer_bytes.max(4);
+
+            // Step 3: a hardware reset: high, a pulse low, then the time the
             // controller needs before it takes a command.
             reset.set_high()?;
             FreeRtos::delay_ms(5);
@@ -393,13 +556,16 @@ pub mod panel {
             reset.set_high()?;
             FreeRtos::delay_ms(120);
 
-            // Step 3: the start-up sequence, then the backlight.
+            // Step 4: the start-up sequence, then the backlight.
             let mut panel = Self {
                 spi,
                 data_command,
                 _reset: reset,
                 _backlight: backlight,
-                chunk: vec![0; CHUNK_BYTES / 4],
+                transfer_bytes,
+                queue: TransferQueue::new(),
+                queues_frames: true,
+                staging: Vec::new(),
                 failed_frames: 0,
                 frames_since_report: 0,
             };
@@ -408,8 +574,14 @@ pub mod panel {
             Ok(panel)
         }
 
-        /// Sends the start-up sequence: out of sleep, 16-bit pixels, portrait,
-        /// inverted for IPS glass, display on.
+        /// The longest single SPI transfer a frame is sent in, in bytes.
+        pub fn transfer_bytes(&self) -> usize {
+            self.transfer_bytes
+        }
+
+        /// Sends the start-up sequence: out of sleep, 16-bit pixels in the
+        /// byte order the settings name, portrait, inverted for IPS glass,
+        /// display on.
         ///
         /// # Errors
         ///
@@ -421,6 +593,11 @@ pub mod panel {
             FreeRtos::delay_ms(120);
             self.command(MEMORY_ACCESS_CONTROL, &[PORTRAIT_RGB])?;
             self.command(PIXEL_FORMAT, &[RGB565])?;
+            // The controller reads the high byte first after a reset; only the
+            // other order needs saying.
+            if PANEL_BYTE_ORDER == PixelByteOrder::LowByteFirst {
+                self.command(RAM_CONTROL, &RAM_CONTROL_LOW_BYTE_FIRST)?;
+            }
             self.command(INVERSION_ON, &[])?;
             self.command(NORMAL_MODE_ON, &[])?;
             FreeRtos::delay_ms(10);
@@ -444,16 +621,14 @@ pub mod panel {
             Ok(())
         }
 
-        /// Writes one full frame: the window that covers the glass, then every
-        /// pixel, high byte first, one staging buffer at a time.
+        /// Sets the window to the whole glass and starts a memory write, so the
+        /// bytes that follow are pixels.
         ///
         /// # Errors
         ///
-        /// Returns the ESP-IDF error of the first write that failed; the rest of
-        /// the frame is not sent.
-        fn write_frame(&mut self, pixels: &[u16]) -> Result<(), EspError> {
-            // Step 1: the window, inclusive at both ends, in controller
-            // coordinates.
+        /// Returns the ESP-IDF error of the first write that failed.
+        fn start_memory_write(&mut self) -> Result<(), EspError> {
+            // The window, inclusive at both ends, in controller coordinates.
             let column_end = COLUMN_OFFSET + PANEL_WIDTH as u16 - 1;
             let row_end = ROW_OFFSET + PANEL_HEIGHT as u16 - 1;
             let [column_start_high, column_start_low] = COLUMN_OFFSET.to_be_bytes();
@@ -473,44 +648,161 @@ pub mod panel {
                 ROW_ADDRESS_SET,
                 &[row_start_high, row_start_low, row_end_high, row_end_low],
             )?;
-
-            // Step 2: the pixels. The renderer packs each one as a native u16,
-            // and the panel reads the high byte first.
             self.command(MEMORY_WRITE, &[])?;
-            self.data_command.set_high()?;
-            let chunk_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.chunk);
-            for pixel_run in pixels.chunks(CHUNK_BYTES / 2) {
-                for (pixel, destination) in pixel_run.iter().zip(chunk_bytes.chunks_exact_mut(2)) {
-                    destination.copy_from_slice(&pixel.to_be_bytes());
-                }
-                self.spi.write(&chunk_bytes[..pixel_run.len() * 2])?;
+            self.data_command.set_high()
+        }
+
+        /// Sends a frame stored in the panel's byte order straight from its
+        /// memory, waiting for each transfer.
+        ///
+        /// # Errors
+        ///
+        /// Returns the ESP-IDF error of the first write that failed; the rest of
+        /// the frame is not sent.
+        fn send_frame_blocking(&mut self, pixels: &[u16]) -> Result<(), EspError> {
+            self.start_memory_write()?;
+            let bytes: &[u8] = bytemuck::cast_slice(pixels);
+            for transfer in bytes.chunks(self.transfer_bytes) {
+                self.spi.write(transfer)?;
             }
             Ok(())
         }
-    }
 
-    impl PanelOutput for St7789Panel {
-        fn size(&self) -> (u32, u32) {
-            (PANEL_WIDTH, PANEL_HEIGHT)
+        /// Queues a frame stored in the panel's byte order for DMA, straight
+        /// from its memory, and returns without waiting for it.
+        ///
+        /// When the SPI driver refuses a transfer - memory DMA cannot read, for
+        /// example - the transfers already queued are waited for, the rest of
+        /// the frame is sent blocking, and so is every later frame.
+        ///
+        /// # Errors
+        ///
+        /// Returns the ESP-IDF error of the command or blocking write that
+        /// failed.
+        ///
+        /// # Safety
+        ///
+        /// `pixels` stays allocated and unchanged until
+        /// [`Self::collect_transfers`] has returned.
+        unsafe fn queue_frame(&mut self, pixels: &[u16]) -> Result<(), EspError> {
+            self.start_memory_write()?;
+            let bytes: &[u8] = bytemuck::cast_slice(pixels);
+            let mut transfers = bytes.chunks(self.transfer_bytes);
+            while let Some(transfer) = transfers.next() {
+                // SAFETY: `transfer` is part of `pixels`, which the caller keeps
+                // alive and unchanged until the transfers are collected.
+                let Err(error) = (unsafe { self.queue_transfer(transfer) }) else {
+                    continue;
+                };
+                self.collect_transfers()?;
+                self.queues_frames = false;
+                pill_engine::tracing::warn!(
+                    "[cube_esp32] queued panel transfer refused ({error}); sending frames blocking"
+                );
+                self.spi.write(transfer)?;
+                for remaining in transfers.by_ref() {
+                    self.spi.write(remaining)?;
+                }
+                return Ok(());
+            }
+            Ok(())
         }
 
-        fn present(&mut self, frame: PanelFrame<'_>) {
-            // A frame of another size would be written across the wrong rows.
-            if frame.width != PANEL_WIDTH || frame.height != PANEL_HEIGHT {
-                pill_engine::tracing::error!(
-                    "[cube_esp32] panel frame refused | width={} height={}",
-                    frame.width,
-                    frame.height
-                );
-                return;
+        /// Sends a frame stored in another byte order than the panel reads, by
+        /// swapping each pixel into the staging buffer on the way out and
+        /// waiting for each write.
+        ///
+        /// # Errors
+        ///
+        /// Returns the ESP-IDF error of the first write that failed; the rest of
+        /// the frame is not sent.
+        fn send_frame_swapped(&mut self, frame: PanelFrame<'_>) -> Result<(), EspError> {
+            self.start_memory_write()?;
+            if self.staging.is_empty() {
+                self.staging = vec![0; STAGING_BYTES / 4];
             }
-            if let Err(error) = self.write_frame(frame.pixels) {
+            let staging_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.staging);
+            for pixel_run in frame.pixels.chunks(STAGING_BYTES / 2) {
+                for (pixel, destination) in pixel_run.iter().zip(staging_bytes.chunks_exact_mut(2)) {
+                    let rgb565 = frame.byte_order.from_stored(*pixel);
+                    destination.copy_from_slice(&PANEL_BYTE_ORDER.to_stored(rgb565).to_ne_bytes());
+                }
+                self.spi.write(&staging_bytes[..pixel_run.len() * 2])?;
+            }
+            Ok(())
+        }
+
+        /// Queues one transfer of `bytes`, waiting for the oldest transfer first
+        /// when every descriptor is in flight.
+        ///
+        /// # Errors
+        ///
+        /// Returns the ESP-IDF error when the SPI driver refuses the transfer.
+        ///
+        /// # Safety
+        ///
+        /// `bytes` stays allocated and unchanged until
+        /// [`Self::collect_transfers`] has collected this transfer.
+        unsafe fn queue_transfer(&mut self, bytes: &[u8]) -> Result<(), EspError> {
+            if self.queue.in_flight == QUEUED_TRANSFER_LIMIT {
+                self.collect_oldest_transfer()?;
+            }
+            let slot = self.queue.next_slot;
+            let descriptor = &mut self.queue.descriptors[slot];
+            *descriptor = spi_transaction_t {
+                length: bytes.len() * 8,
+                __bindgen_anon_1: spi_transaction_t__bindgen_ty_1 {
+                    tx_buffer: bytes.as_ptr().cast(),
+                },
+                ..Default::default()
+            };
+            // SAFETY: the device is this driver's own. The descriptor sits in
+            // the boxed array, which does not move while the transfer is queued,
+            // and it points at `bytes`, which the caller keeps alive until the
+            // transfer is collected.
+            esp!(unsafe { spi_device_queue_trans(self.spi.device(), descriptor, BLOCK) })?;
+            self.queue.next_slot = (slot + 1) % QUEUED_TRANSFER_LIMIT;
+            self.queue.in_flight += 1;
+            Ok(())
+        }
+
+        /// Waits for the oldest queued transfer to finish.
+        ///
+        /// # Errors
+        ///
+        /// Returns the ESP-IDF error when the SPI driver cannot report it.
+        fn collect_oldest_transfer(&mut self) -> Result<(), EspError> {
+            let mut finished: *mut spi_transaction_t = ptr::null_mut();
+            // SAFETY: the device is this driver's own and has a transfer
+            // queued; ESP-IDF writes the finished descriptor's address into the
+            // local it is handed.
+            esp!(unsafe { spi_device_get_trans_result(self.spi.device(), &mut finished, BLOCK) })?;
+            self.queue.in_flight -= 1;
+            Ok(())
+        }
+
+        /// Waits for every queued transfer to finish, so the frame they send is
+        /// on the panel and its pixels may change.
+        ///
+        /// # Errors
+        ///
+        /// Returns the ESP-IDF error when the SPI driver cannot report one.
+        fn collect_transfers(&mut self) -> Result<(), EspError> {
+            while self.queue.in_flight > 0 {
+                self.collect_oldest_transfer()?;
+            }
+            Ok(())
+        }
+
+        /// Counts a frame and its result, reporting failures once and then once
+        /// every few seconds while they last.
+        fn record_frame(&mut self, result: Result<(), EspError>) {
+            if let Err(error) = result {
                 if self.failed_frames == 0 {
                     pill_engine::tracing::error!("[cube_esp32] panel write failed: {error}");
                 }
                 self.failed_frames += 1;
             }
-            // Report the failures of the last few seconds once, then count again.
             self.frames_since_report += 1;
             if self.frames_since_report >= FAILURE_REPORT_FRAMES {
                 if self.failed_frames > 0 {
@@ -522,6 +814,60 @@ pub mod panel {
                 }
                 self.failed_frames = 0;
                 self.frames_since_report = 0;
+            }
+        }
+    }
+
+    impl PanelOutput for St7789Panel {
+        fn size(&self) -> (u32, u32) {
+            (PANEL_WIDTH, PANEL_HEIGHT)
+        }
+
+        fn byte_order(&self) -> PixelByteOrder {
+            PANEL_BYTE_ORDER
+        }
+
+        fn present(&mut self, frame: PanelFrame<'_>) {
+            // SAFETY: `frame` is borrowed for this whole call, and its transfers
+            // are collected before the call returns.
+            unsafe { self.begin_present(frame) };
+            self.finish_present();
+        }
+
+        unsafe fn begin_present(&mut self, frame: PanelFrame<'_>) {
+            // Step 1: a frame of another size would be written across the wrong
+            // rows.
+            if frame.width != PANEL_WIDTH || frame.height != PANEL_HEIGHT {
+                pill_engine::tracing::error!(
+                    "[cube_esp32] panel frame refused | width={} height={}",
+                    frame.width,
+                    frame.height
+                );
+                return;
+            }
+            // Step 2: the panel takes one frame at a time, and a command cannot
+            // go out while pixels are queued, so the frame before goes first.
+            let mut result = self.collect_transfers();
+            // Step 3: send this one the fastest way it allows.
+            if result.is_ok() {
+                result = if frame.byte_order != PANEL_BYTE_ORDER {
+                    self.send_frame_swapped(frame)
+                } else if PRESENT_MODE == PresentMode::Queued && self.queues_frames {
+                    // SAFETY: the caller keeps `frame.pixels` alive and
+                    // unchanged until `finish_present` - which collects these
+                    // transfers - returns; the next `begin_present` collects
+                    // them first as well.
+                    unsafe { self.queue_frame(frame.pixels) }
+                } else {
+                    self.send_frame_blocking(frame.pixels)
+                };
+            }
+            self.record_frame(result);
+        }
+
+        fn finish_present(&mut self) {
+            if let Err(error) = self.collect_transfers() {
+                pill_engine::tracing::error!("[cube_esp32] panel transfer did not finish: {error}");
             }
         }
     }

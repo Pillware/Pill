@@ -3,7 +3,6 @@
 //! # Responsibilities
 //!
 //! - Log `hello` once, when the project starts.
-//! - Log the current frame number on every update.
 //! - Built with `rendering`, draw a rotating cube and show it on an ST7789
 //!   panel ([`rotating_cube`]).
 //!
@@ -14,14 +13,14 @@
 //! is how you find the project's own lines between ESP-IDF's boot log and the
 //! engine's.
 //!
-//! The frame number is the engine's own count (`Time::frame_count`), not a
-//! counter kept here, so it means the same thing on the board and on the
-//! desktop. The device frontend paces updates to 60 a second; a desktop
-//! headless host does not, so there the frame lines arrive as fast as the
-//! machine runs.
+//! The project logs nothing per frame: a console write waits until its bytes
+//! are on the wire, so a line every frame costs the board time it could spend
+//! drawing. The runtime's heartbeat says
+//! the frame loop is alive, and the engine's frame breakdown says where the
+//! time goes, both on a slow beat.
 //!
 //! Everything about drawing lives in [`rotating_cube`], so the project without
-//! the feature is exactly the logging one.
+//! the feature is only the greeting.
 
 // External crates
 use pill_engine::*;
@@ -48,14 +47,3 @@ pub fn init(engine: &mut Engine) -> u32 {
     0
 }
 
-/// Logs the number of the frame that is running.
-///
-/// A world without `Time` has no frame number, so nothing is logged.
-#[system(name = "frame_report")]
-fn frame_report_system(time: Res<Time>) -> Result<(), SystemError> {
-    let Some(time) = time.get() else {
-        return Ok(());
-    };
-    tracing::info!("[cube_esp32] frame={}", time.frame_count());
-    Ok(())
-}

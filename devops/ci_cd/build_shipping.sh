@@ -140,12 +140,16 @@ fi
 set -- "${host_default[@]}" "$@"
 
 # Build output lives with the project: cargo's target dir under
-# build/build_meta/pill_build_data, and dated artifact copies under build/<date>.
+# build/build_meta/pill_build_data, and dated artifact copies under build/<date>
+# unless PILL_ARTIFACTS_DIR names one fixed folder for them.
 target_directory=""
 artifacts_directory=""
 if [[ -n "${project_path}" ]]; then
     target_directory="${project_root}/build/build_meta/pill_build_data"
     artifacts_directory="${project_root}/build/$(date +%d-%m-%Y_%H-%M)"
+    if [[ -n "${PILL_ARTIFACTS_DIR:-}" ]]; then
+        artifacts_directory="${PILL_ARTIFACTS_DIR}"
+    fi
     # The project's recorded artifact name (validated and written by the
     # generator into the shared build scratch dir); it names the copied binary
     # and PDB.

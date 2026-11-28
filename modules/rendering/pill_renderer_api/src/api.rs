@@ -134,10 +134,12 @@ pub struct RenderMetrics {
     /// Triangles the rasterizer took in the frame, or `0` for a renderer that
     /// does not count them.
     pub triangles: u32,
-    /// Pixels the rasterizer's pixel loop looked at, which is the area of the
-    /// triangles' bounding boxes inside the viewport.
+    /// Pixels the rasterizer's pixel loop looked at: the rows' spans of each
+    /// triangle inside the viewport.
     pub pixels_visited: u32,
-    /// Pixels that passed a triangle's edge tests, so lie inside it.
+    /// Pixels the pixel loop found inside a triangle. A loop whose spans are
+    /// exact reports the visited count here; a looser one shows its waste as
+    /// the difference.
     pub pixels_covered: u32,
     /// Pixels that passed the depth test and reached the framebuffer.
     pub pixels_written: u32,
@@ -170,16 +172,80 @@ pub type AttachFuture = Pin<Box<dyn Future<Output = Result<Box<dyn PillRenderer>
 /// the renderer, or detaches from it.
 ///
 /// The pixels are packed RGB565, row-major from the top-left corner, which is
-/// what a small display controller reads. A frontend showing them in a window
-/// widens each pixel and scales the result to fill it.
+/// what a small display controller reads. Each one is stored in the frame's
+/// [`PixelByteOrder`], the order the display it is drawn for reads the two bytes
+/// in, so a driver can send the frame's memory as it is. A frontend showing the
+/// pixels in a window reads each one back through that order, widens it and
+/// scales the result to fill the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelFrame<'a> {
     /// Pixels across.
     pub width: u32,
     /// Pixel rows.
     pub height: u32,
-    /// `width * height` packed RGB565 pixels, row-major from the top.
+    /// `width * height` packed RGB565 pixels, row-major from the top, each
+    /// stored in [`Self::byte_order`].
     pub pixels: &'a [u16],
+    /// The order each pixel's two bytes are stored in.
+    pub byte_order: PixelByteOrder,
+}
+
+// =============================================================================
+// PixelByteOrder
+// =============================================================================
+
+/// The order the two bytes of an RGB565 pixel are stored or sent in.
+///
+/// A display controller reads a 16-bit pixel as two bytes, and controllers do
+/// not agree on which comes first: the ST7789 and the ILI9341 read the high
+/// byte first, while a processor like the ESP32 stores a `u16` low byte first.
+/// A renderer that stores its pixels in the order its display reads them lets
+/// the driver send the frame's memory straight to the bus - by DMA, with no copy
+/// - instead of swapping every pixel on the way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PixelByteOrder {
+    /// The low byte, with the blue channel and the low green bits, first.
+    LowByteFirst,
+    /// The high byte, with the red channel and the high green bits, first.
+    HighByteFirst,
+}
+
+impl PixelByteOrder {
+    /// The order this processor stores a `u16` in: what a pixel buffer holds
+    /// when nothing asked for another order.
+    pub const fn native() -> Self {
+        if cfg!(target_endian = "little") {
+            Self::LowByteFirst
+        } else {
+            Self::HighByteFirst
+        }
+    }
+
+    /// The `u16` whose bytes in memory are the RGB565 value `rgb565` in this
+    /// order.
+    #[inline]
+    pub const fn to_stored(self, rgb565: u16) -> u16 {
+        match self {
+            Self::LowByteFirst => rgb565.to_le(),
+            Self::HighByteFirst => rgb565.to_be(),
+        }
+    }
+
+    /// The RGB565 value of a pixel stored in this order: the inverse of
+    /// [`Self::to_stored`].
+    #[inline]
+    pub const fn from_stored(self, stored: u16) -> u16 {
+        match self {
+            Self::LowByteFirst => u16::from_le(stored),
+            Self::HighByteFirst => u16::from_be(stored),
+        }
+    }
+}
+
+impl Default for PixelByteOrder {
+    fn default() -> Self {
+        Self::native()
+    }
 }
 
 // =============================================================================
@@ -340,6 +406,19 @@ pub trait PillRenderer {
     /// to.
     fn panel_frame(&self) -> Option<PanelFrame<'_>> {
         None
+    }
+
+    /// Asks a renderer that draws on the processor to store its pixels in
+    /// `byte_order`, the order the display its frames go to reads them in.
+    ///
+    /// A windowless frontend calls it once, after the attach, with the order
+    /// its panel output declares; [`Self::panel_frame`] then reports the same
+    /// order. Pixels already drawn are converted, so the next frame shows the
+    /// same picture. The default ignores it, which is every renderer that
+    /// presents through a graphics device: it has no pixels of its own to
+    /// order.
+    fn set_panel_byte_order(&mut self, byte_order: PixelByteOrder) {
+        let _ = byte_order;
     }
 }
 

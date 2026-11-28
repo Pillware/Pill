@@ -41,16 +41,18 @@ use pill_embedded::Sdk;
 /// The frame budget in microseconds: 60 frames a second.
 const FRAME_MICROS: u64 = 16_667;
 
-/// The shortest pacing sleep, in microseconds: one FreeRTOS tick at the default
-/// 100 Hz.
+/// The shortest pacing sleep, in microseconds: one FreeRTOS tick, read from the
+/// tick rate the SDK config sets (1000 Hz, so 1 ms).
 ///
 /// A frame that already used the whole budget still waits this long, because the
 /// wait is what yields the main task: without it the idle task never runs and
-/// the task watchdog resets the board. A shorter wait is not enough - `vTaskDelay`
-/// converts to whole ticks, so a millisecond floor truncates to zero ticks and
-/// the watchdog fires every five seconds, which is what a 1 ms floor did on the
-/// board before this constant was raised to a tick.
-const MIN_YIELD_MICROS: u64 = 10_000;
+/// the task watchdog resets the board. A shorter wait is not enough - ESP-IDF's
+/// sleep busy-waits instead of yielding when it is asked for less than one tick,
+/// which is how a 1 ms floor under the default 10 ms tick made the watchdog fire
+/// every five seconds. Reading the tick here keeps the floor at exactly one tick
+/// whatever the config says. The wait lasts until the next tick interrupt, so
+/// on average half a tick.
+const MIN_YIELD_MICROS: u64 = 1_000_000 / esp_idf_sys::configTICK_RATE_HZ as u64;
 
 /// The Rayon worker stack in bytes: what fits the module's internal DRAM.
 const WORKER_STACK_BYTES: usize = 64 * 1024;

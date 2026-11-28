@@ -7,20 +7,27 @@
 //! - Convert 0.0-1.0 colour channels to packed RGB565, and back ([`pack_rgb565`],
 //!   [`unpack_rgb565`]).
 //! - Fill, blend and clear pixels.
-//! - Expose the finished frame as little-endian bytes for a display driver.
+//! - Store every pixel in the byte order the display reads, so the finished
+//!   frame can go to the display's bus as it is.
+//! - Expose the finished frame as little-endian bytes, for a caller that wants
+//!   bytes in a fixed order.
 //!
 //! # Design
 //!
 //! The buffer stores packed `u16` pixels instead of bytes. A blend reads and
 //! writes a whole pixel, so storing bytes would mean shifting and masking on
-//! every access. The byte form is built only when the frame is handed on, by
-//! [`Framebuffer::as_rgb565_le`].
+//! every access.
 //!
-//! The byte order comes from the display driver, not from this module: the
-//! ST7789 expects little-endian pixels. `to_le_bytes` gives that order, because
-//! it is a no-op on a little-endian host and swaps the bytes on a big-endian
-//! one. The frame is correct on both kinds of host, not only on the usual
-//! little-endian target.
+//! Each pixel is stored in the framebuffer's [`PixelByteOrder`], which the
+//! frontend sets to the order its display reads: the ST7789, for example,
+//! reads the high byte first, while the processor stores a `u16` low byte
+//! first. Storing the display's order means a driver can send the buffer's
+//! memory straight to the bus, by DMA, instead of swapping every pixel on the
+//! way out. Every method here takes and returns plain RGB565 values and
+//! converts at the buffer, so only code that reaches into the raw pixels -
+//! [`Framebuffer::span_mut`] and [`Framebuffer::pixels`] - sees the stored
+//! order. The order defaults to the processor's own, where the conversion is
+//! no work at all.
 //!
 //! This file was salvaged from the sprite renderer this crate replaces: the
 //! packing, the spans and the byte view are unchanged, because they describe
@@ -29,6 +36,9 @@
 // =============================================================================
 // Constants
 // =============================================================================
+
+// External crates
+use pill_renderer_api::PixelByteOrder;
 
 /// Bytes per pixel in the RGB565 output, one `u16`.
 pub const BYTES_PER_PIXEL: usize = 2;
@@ -43,12 +53,15 @@ pub const BYTES_PER_PIXEL: usize = 2;
 /// index `y * width + x`. That is the scan order the display controller
 /// expects, so the finished buffer goes to the driver with no reordering.
 pub struct Framebuffer {
-    /// Packed RGB565 pixels, `width * height` of them, row-major.
+    /// Packed RGB565 pixels, `width * height` of them, row-major, each stored
+    /// in [`Self::byte_order`].
     pixels: Vec<u16>,
     /// Row length in pixels.
     width: u32,
     /// Row count.
     height: u32,
+    /// The order every pixel's two bytes are stored in.
+    byte_order: PixelByteOrder,
     /// The byte view of the pixels, filled by [`Self::as_rgb565_le`].
     ///
     /// Empty until the first call asks for it: a driver that reads the `u16`
@@ -73,8 +86,30 @@ impl Framebuffer {
             pixels: vec![0; pixel_count],
             width,
             height,
+            byte_order: PixelByteOrder::native(),
             bytes: Vec::new(),
         }
+    }
+
+    /// The order every pixel's two bytes are stored in.
+    #[inline]
+    pub fn byte_order(&self) -> PixelByteOrder {
+        self.byte_order
+    }
+
+    /// Stores every pixel in `byte_order` from now on.
+    ///
+    /// The pixels already in the buffer are converted, so the picture does not
+    /// change; setting the order the buffer already has costs nothing.
+    pub fn set_byte_order(&mut self, byte_order: PixelByteOrder) {
+        if byte_order == self.byte_order {
+            return;
+        }
+        let previous = self.byte_order;
+        for pixel in &mut self.pixels {
+            *pixel = byte_order.to_stored(previous.from_stored(*pixel));
+        }
+        self.byte_order = byte_order;
     }
 
     /// Row length in pixels.
@@ -114,7 +149,7 @@ impl Framebuffer {
     /// matters on a core without wide stores.
     #[inline]
     pub fn clear(&mut self, packed_pixel: u16) {
-        fill_halfwords(&mut self.pixels, packed_pixel);
+        fill_halfwords(&mut self.pixels, self.byte_order.to_stored(packed_pixel));
     }
 
     /// Reads one pixel, or returns `None` when the coordinate is outside the
@@ -124,14 +159,18 @@ impl Framebuffer {
     /// writes them directly, so it does not pay for a bounds check per texel.
     #[inline]
     pub fn pixel(&self, x: u32, y: u32) -> Option<u16> {
-        (x < self.width && y < self.height)
-            .then(|| self.pixels[y as usize * self.width as usize + x as usize])
+        (x < self.width && y < self.height).then(|| {
+            self.byte_order
+                .from_stored(self.pixels[y as usize * self.width as usize + x as usize])
+        })
     }
 
-    /// Every packed pixel, row-major from the top-left corner.
+    /// Every pixel as stored, row-major from the top-left corner, each in
+    /// [`Self::byte_order`].
     ///
-    /// A frontend showing the frame in a window reads this instead of going
-    /// through [`Self::pixel`] once per pixel.
+    /// A frontend showing the frame reads this instead of going through
+    /// [`Self::pixel`] once per pixel, and reads each pixel back through the
+    /// byte order.
     pub fn pixels(&self) -> &[u16] {
         &self.pixels
     }
@@ -140,7 +179,8 @@ impl Framebuffer {
     #[inline]
     pub fn write_pixel(&mut self, x: u32, y: u32, packed_pixel: u16) {
         if x < self.width && y < self.height {
-            self.pixels[y as usize * self.width as usize + x as usize] = packed_pixel;
+            self.pixels[y as usize * self.width as usize + x as usize] =
+                self.byte_order.to_stored(packed_pixel);
         }
     }
 
@@ -160,12 +200,12 @@ impl Framebuffer {
         let [red, green, blue, alpha] = color;
         let destination_weight = 1.0 - alpha;
         let (destination_red, destination_green, destination_blue) =
-            unpack_rgb565(self.pixels[index]);
-        self.pixels[index] = pack_rgb565(
+            unpack_rgb565(self.byte_order.from_stored(self.pixels[index]));
+        self.pixels[index] = self.byte_order.to_stored(pack_rgb565(
             red * alpha + destination_red * destination_weight,
             green * alpha + destination_green * destination_weight,
             blue * alpha + destination_blue * destination_weight,
-        );
+        ));
     }
 
     /// Fills a horizontal span with one opaque colour.
@@ -178,7 +218,8 @@ impl Framebuffer {
         let Some((start, end)) = self.span_bounds(y, x_start, x_end) else {
             return;
         };
-        self.pixels[start..end].fill(packed_pixel);
+        let stored = self.byte_order.to_stored(packed_pixel);
+        self.pixels[start..end].fill(stored);
     }
 
     /// Blends a horizontal span over the pixels already there.
@@ -192,22 +233,38 @@ impl Framebuffer {
         };
         let [red, green, blue, alpha] = color;
         let destination_weight = 1.0 - alpha;
+        let byte_order = self.byte_order;
         for pixel in &mut self.pixels[start..end] {
-            let (destination_red, destination_green, destination_blue) = unpack_rgb565(*pixel);
-            *pixel = pack_rgb565(
+            let (destination_red, destination_green, destination_blue) =
+                unpack_rgb565(byte_order.from_stored(*pixel));
+            *pixel = byte_order.to_stored(pack_rgb565(
                 red * alpha + destination_red * destination_weight,
                 green * alpha + destination_green * destination_weight,
                 blue * alpha + destination_blue * destination_weight,
-            );
+            ));
         }
+    }
+
+    /// The pixels of one row's span as stored, for a caller that writes a whole
+    /// run of them itself, or `None` when the span covers no pixel.
+    ///
+    /// `x_start..x_end` is half-open and clipped exactly as
+    /// [`Self::fill_span`] clips it. The rasterizer's pixel loop uses this so it
+    /// checks the bounds once per row instead of once per pixel. The values are
+    /// in [`Self::byte_order`]: a caller converts a colour with
+    /// [`PixelByteOrder::to_stored`] before writing it.
+    #[inline]
+    pub fn span_mut(&mut self, y: u32, x_start: u32, x_end: u32) -> Option<&mut [u16]> {
+        let (start, end) = self.span_bounds(y, x_start, x_end)?;
+        Some(&mut self.pixels[start..end])
     }
 
     /// Turns a span into buffer indices, or returns `None` when it covers no
     /// pixel.
     ///
     /// This is the only place a span is clipped to its row, so
-    /// [`Self::fill_span`] and [`Self::blend_span`] cannot disagree about what
-    /// is in bounds.
+    /// [`Self::fill_span`], [`Self::blend_span`] and [`Self::span_mut`] cannot
+    /// disagree about what is in bounds.
     #[inline]
     fn span_bounds(&self, y: u32, x_start: u32, x_end: u32) -> Option<(usize, usize)> {
         if y >= self.height {
@@ -222,20 +279,22 @@ impl Framebuffer {
         Some((row_start + x_start as usize, row_start + x_end as usize))
     }
 
-    /// Returns the finished frame as little-endian RGB565 bytes.
+    /// Returns the finished frame as little-endian RGB565 bytes, whatever order
+    /// the pixels are stored in.
     ///
-    /// This is what a display driver consumes; for the ST7789 that is
-    /// `draw(&[u8])`. The slice is `width * height * 2` bytes long and borrows
-    /// `self`, so the framebuffer cannot change while it is in use. The first
-    /// call allocates the byte view; later calls reuse it.
+    /// The slice is `width * height * 2` bytes long and borrows `self`, so the
+    /// framebuffer cannot change while it is in use. The first call allocates
+    /// the byte view; later calls reuse it. A display driver usually wants
+    /// [`Self::pixels`] instead, stored in its own order, which costs no copy.
     pub fn as_rgb565_le(&mut self) -> &[u8] {
         self.bytes.resize(self.pixels.len() * BYTES_PER_PIXEL, 0);
+        let byte_order = self.byte_order;
         for (pixel, chunk) in self
             .pixels
             .iter()
             .zip(self.bytes.chunks_exact_mut(BYTES_PER_PIXEL))
         {
-            chunk.copy_from_slice(&pixel.to_le_bytes());
+            chunk.copy_from_slice(&byte_order.from_stored(*pixel).to_le_bytes());
         }
         &self.bytes
     }
@@ -508,5 +567,60 @@ mod tests {
     fn zero_dimensions_are_promoted_to_one_pixel() {
         let framebuffer = Framebuffer::new(0, 0);
         assert_eq!((framebuffer.width(), framebuffer.height()), (1, 1));
+    }
+
+    /// A framebuffer told to store pixels high byte first puts the high byte
+    /// first in memory, and every method still takes and gives plain RGB565.
+    #[test]
+    fn a_high_byte_first_buffer_stores_the_high_byte_first() {
+        let red = pack_rgb565(1.0, 0.0, 0.0);
+        let mut framebuffer = Framebuffer::new(3, 1);
+        framebuffer.set_byte_order(PixelByteOrder::HighByteFirst);
+        framebuffer.clear(red);
+        framebuffer.write_pixel(1, 0, 0x001F);
+
+        assert_eq!(framebuffer.pixel(0, 0), Some(red));
+        assert_eq!(framebuffer.pixel(1, 0), Some(0x001F));
+        assert_eq!(framebuffer.pixels()[0].to_ne_bytes(), [0xF8, 0x00]);
+        assert_eq!(framebuffer.pixels()[1].to_ne_bytes(), [0x00, 0x1F]);
+        // The byte view is little-endian whatever the stored order.
+        assert_eq!(
+            framebuffer.as_rgb565_le(),
+            &[0x00, 0xF8, 0x1F, 0x00, 0x00, 0xF8]
+        );
+    }
+
+    /// A blend reads the stored pixel back through the byte order, so the
+    /// order a buffer stores in never changes what a blend draws.
+    #[test]
+    fn blending_draws_the_same_colour_in_either_byte_order() {
+        let mut low_byte_first = Framebuffer::new(2, 1);
+        let mut high_byte_first = Framebuffer::new(2, 1);
+        high_byte_first.set_byte_order(PixelByteOrder::HighByteFirst);
+        for framebuffer in [&mut low_byte_first, &mut high_byte_first] {
+            framebuffer.clear(0x07E0);
+            framebuffer.blend_pixel(0, 0, [0.9, 0.1, 0.4, 0.5]);
+            framebuffer.blend_span(0, 1, 2, [0.2, 0.7, 0.3, 0.75]);
+        }
+
+        for x in 0..2 {
+            assert_eq!(low_byte_first.pixel(x, 0), high_byte_first.pixel(x, 0));
+        }
+    }
+
+    /// Changing the byte order converts the pixels already drawn, so the
+    /// picture survives the change.
+    #[test]
+    fn changing_the_byte_order_keeps_the_picture() {
+        let mut framebuffer = Framebuffer::new(2, 1);
+        framebuffer.write_pixel(0, 0, 0xF800);
+        framebuffer.write_pixel(1, 0, 0x1234);
+
+        framebuffer.set_byte_order(PixelByteOrder::HighByteFirst);
+        assert_eq!(framebuffer.pixel(0, 0), Some(0xF800));
+        assert_eq!(framebuffer.pixel(1, 0), Some(0x1234));
+
+        framebuffer.set_byte_order(PixelByteOrder::LowByteFirst);
+        assert_eq!(framebuffer.pixels(), &[0xF800u16.to_le(), 0x1234u16.to_le()]);
     }
 }

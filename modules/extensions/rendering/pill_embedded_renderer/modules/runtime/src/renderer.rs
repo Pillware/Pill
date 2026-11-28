@@ -381,7 +381,14 @@ impl PillRenderer for EmbeddedRenderer {
             width: self.framebuffer.width(),
             height: self.framebuffer.height(),
             pixels: self.framebuffer.pixels(),
+            byte_order: self.framebuffer.byte_order(),
         })
+    }
+
+    fn set_panel_byte_order(&mut self, byte_order: pill_renderer_api::PixelByteOrder) {
+        // Every write goes through the framebuffer, which converts at the
+        // buffer, so the order is the framebuffer's alone.
+        self.framebuffer.set_byte_order(byte_order);
     }
 }
 // =============================================================================
@@ -1044,5 +1051,71 @@ mod tests {
         assert_eq!(renderer.textures.len(), textures);
         assert_eq!(renderer.ui.texture_count(), ui_textures);
         assert_eq!(renderer.ui.clip_capacity(), clip_capacity);
+    }
+
+    /// A renderer told to store its pixels high byte first draws the same
+    /// picture - scene, texture, UI and debug lines - with each pixel's bytes
+    /// the other way round, and its panel frame says which order they are in.
+    #[test]
+    fn a_renderer_draws_the_same_picture_in_either_byte_order() {
+        let mut assets = AssetManager::new();
+        let triangle = assets
+            .add_named("triangle", screen_triangle())
+            .expect("a free name");
+        let white = assets
+            .add_named("white", painted("white", [1.0; 3]))
+            .expect("a free name");
+        let quad = assets
+            .add_named("quad", view_filling_quad())
+            .expect("a free name");
+        let texture = assets
+            .add_named("corners", corner_texture())
+            .expect("a free name");
+        let textured = assets
+            .add_named(
+                "painted",
+                Material::builder("painted")
+                    .color_parameter(materials::BASE_COLOUR_SLOT, [1.0; 3])
+                    .texture(materials::BASE_COLOUR_TEXTURE_SLOT, &texture)
+                    .build(),
+            )
+            .expect("a free name");
+        let frames = [
+            frame_with_everything(triangle, white),
+            frame_with(vec![instance(
+                quad,
+                textured,
+                [0.0; 3],
+                [0.0, 0.0, 0.0, 1.0],
+            )]),
+        ];
+
+        for frame in &frames {
+            let mut native = EmbeddedRenderer::default();
+            let mut high_byte_first = EmbeddedRenderer::default();
+            high_byte_first.set_panel_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
+            native.render(frame, &assets).expect("a frame from a camera");
+            high_byte_first
+                .render(frame, &assets)
+                .expect("a frame from a camera");
+
+            let native_frame = native.panel_frame().expect("a panel frame");
+            let swapped_frame = high_byte_first.panel_frame().expect("a panel frame");
+            assert_eq!(
+                native_frame.byte_order,
+                pill_renderer_api::PixelByteOrder::native()
+            );
+            assert_eq!(
+                swapped_frame.byte_order,
+                pill_renderer_api::PixelByteOrder::HighByteFirst
+            );
+            for (native_pixel, swapped_pixel) in native_frame.pixels.iter().zip(swapped_frame.pixels) {
+                assert_eq!(
+                    native_frame.byte_order.from_stored(*native_pixel),
+                    swapped_frame.byte_order.from_stored(*swapped_pixel)
+                );
+                assert_eq!(swapped_pixel.to_ne_bytes()[0], (swapped_frame.byte_order.from_stored(*swapped_pixel) >> 8) as u8);
+            }
+        }
     }
 }

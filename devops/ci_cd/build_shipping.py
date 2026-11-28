@@ -71,6 +71,10 @@
 #   accept fails the build; when cargo-about is not installed, the build warns
 #   and ships without the notices.
 #
+#   Every build copies its artifacts into `build/<date>` under the project, one
+#   folder per build. `PILL_ARTIFACTS_DIR` names the folder instead, so a script
+#   that flashes or debugs the image can use one fixed path.
+#
 #   On success the script prints a build analysis report: the project (name,
 #   path, author, description, version, modules), the target platform and
 #   toolchain, the profile and features, the git state, and the copied
@@ -179,6 +183,12 @@ EMBEDDED_PROFILE = "release-embedded"
 # `build/build_meta/...` tree cannot host it: the embedded build needs a
 # top-level directory. Override with this environment variable.
 EMBEDDED_TARGET_DIR_ENV = "PILL_EMBEDDED_TARGET_DIR"
+
+# Where a build copies its artifacts. Each build gets its own folder named after
+# the minute it finished, under the project's `build/`, unless this variable
+# names the folder instead: a flashing script or a debugger then always finds
+# the newest image at the same path. Override with this environment variable.
+ARTIFACTS_DIR_ENV = "PILL_ARTIFACTS_DIR"
 
 # The chip each embedded triple builds for. `riscv32imac-esp-espidf` fits the
 # ESP32-H2, -C5 and -C6, so `esp-idf-sys` refuses to guess and needs `MCU`
@@ -422,6 +432,20 @@ def embedded_target_directory(repository_root: Path) -> Path:
         return Path(override)
     drive = repository_root.drive or "C:"
     return Path(f"{drive}\\p")
+
+
+def build_artifacts_directory(project_root: Path) -> Path:
+    """The folder a build copies its artifacts into.
+
+    One folder per build, named after the minute it finished, so two builds
+    never overwrite each other. `PILL_ARTIFACTS_DIR` names the folder instead,
+    which is what a flashing script or a debugger wants: the path is the same
+    after every build, and the newest image is always the one there.
+    """
+    override = os.environ.get(ARTIFACTS_DIR_ENV)
+    if override:
+        return Path(override)
+    return project_root / "build" / datetime.datetime.now().strftime("%d-%m-%Y_%H-%M")
 
 
 def embedded_crate_directory(repository_root: Path) -> Path:
@@ -1261,9 +1285,7 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         target_directory = project_root / "build" / "build_meta" / "pill_build_data"
         if is_embedded_target(target):
             target_directory = embedded_target_directory(repository_root)
-        artifacts_directory = (
-            project_root / "build" / datetime.datetime.now().strftime("%d-%m-%Y_%H-%M")
-        )
+        artifacts_directory = build_artifacts_directory(project_root)
 
     managed_manifest = None
     if managed:

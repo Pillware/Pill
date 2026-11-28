@@ -15,3 +15,27 @@ CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 # appends the absolute path to it, because ESP-IDF resolves a custom table
 # against its own project directory rather than against the repository.
 CONFIG_PARTITION_TABLE_CUSTOM=y
+
+# A 1 ms FreeRTOS tick instead of ESP-IDF's 10 ms. A sleep yields the CPU only
+# in whole ticks and wakes on the next tick interrupt, so at 100 Hz the frame
+# pacing's shortest sleep that still yields averaged 5 ms, and a sleep for the
+# rest of the frame budget could overshoot by up to 10 ms - more than half of a
+# 60 fps frame. At 1000 Hz both fall under a millisecond. The 900 extra tick
+# interrupts a second cost well under 1% of the CPU.
+CONFIG_FREERTOS_HZ=1000
+
+# The console UART at 921600 baud instead of 115200. A console write waits until
+# its bytes are on the UART's wire, whether or not anything is connected there -
+# the console also goes out the board's USB-Serial-JTAG port, where the baud
+# rate does not apply, but the UART still sends every byte. At 115200 (about
+# 11.5 bytes a millisecond) the ~1.1 KB frame breakdown block stopped the frame
+# loop for ~100 ms every 3 seconds; at 921600 it takes ~12 ms. ESP-IDF only lets
+# a "custom" console UART change its baud rate, so this picks the custom option
+# with the same UART0 and the same pins the default console uses (TX GPIO 16,
+# RX GPIO 17 on the ESP32-C6). The ROM's first boot lines are still sent at
+# 115200. A terminal on the UART needs `--monitor-baud 921600`.
+CONFIG_ESP_CONSOLE_UART_CUSTOM=y
+CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_0=y
+CONFIG_ESP_CONSOLE_UART_TX_GPIO=16
+CONFIG_ESP_CONSOLE_UART_RX_GPIO=17
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600

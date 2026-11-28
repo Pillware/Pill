@@ -170,6 +170,10 @@ impl PanelBlit {
 
     /// Widens the panel's RGB565 pixels into the 32-bit buffer, reusing it when
     /// the panel's size did not change.
+    ///
+    /// Each pixel is read back through the frame's byte order first, so a
+    /// renderer storing pixels for a display that reads them high byte first
+    /// previews the same picture.
     fn widen(&mut self, frame: PanelFrame<'_>) {
         let panel_size = (frame.width, frame.height);
         #[cfg(windows)]
@@ -179,8 +183,9 @@ impl PanelBlit {
                 self.pixels.clear();
                 self.pixels.resize(pixel_count, 0);
             }
+            let byte_order = frame.byte_order;
             for (destination, pixel) in self.pixels.iter_mut().zip(frame.pixels.iter().copied()) {
-                *destination = widen_pixel(pixel);
+                *destination = widen_pixel(byte_order.from_stored(pixel));
             }
         }
         #[cfg(not(windows))]
@@ -288,6 +293,7 @@ mod tests {
             width: 2,
             height: 1,
             pixels: &pixels,
+            byte_order: pill_renderer_api::PixelByteOrder::native(),
         };
         let mut blit = PanelBlit {
             window: 0,
@@ -299,5 +305,29 @@ mod tests {
 
         assert_eq!(blit.pixels, [0x00_FF_00_00, 0x00_00_00_FF]);
         assert_eq!(blit.panel_size, (2, 1));
+    }
+
+    /// A frame stored high byte first previews the same colours as one stored
+    /// in the processor's own order.
+    #[test]
+    fn a_high_byte_first_frame_previews_the_same_colours() {
+        use pill_renderer_api::PixelByteOrder;
+
+        let byte_order = PixelByteOrder::HighByteFirst;
+        let pixels = [byte_order.to_stored(0xF800), byte_order.to_stored(0x001F)];
+        let mut blit = PanelBlit {
+            window: 0,
+            pixels: Vec::new(),
+            panel_size: (0, 0),
+        };
+
+        blit.widen(PanelFrame {
+            width: 2,
+            height: 1,
+            pixels: &pixels,
+            byte_order,
+        });
+
+        assert_eq!(blit.pixels, [0x00_FF_00_00, 0x00_00_00_FF]);
     }
 }

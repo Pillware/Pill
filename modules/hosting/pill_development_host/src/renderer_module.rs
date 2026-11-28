@@ -420,6 +420,10 @@ impl PillRenderer for ModuleRenderer {
     fn panel_frame(&self) -> Option<pill_renderer_api::PanelFrame<'_>> {
         self.module_backend().panel_frame()
     }
+
+    fn set_panel_byte_order(&mut self, byte_order: pill_renderer_api::PixelByteOrder) {
+        self.module_backend_mut().set_panel_byte_order(byte_order);
+    }
 }
 
 impl Drop for ModuleRenderer {

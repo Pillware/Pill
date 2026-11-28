@@ -72,8 +72,8 @@ pub mod shadows;
 
 // Current crate
 pub use api::{
-    AttachFuture, FrameOutcome, HeadlessRenderer, PanelFrame, PillRenderer, RenderCapabilities,
-    RenderMetrics, RENDER_SECTION_LIMIT,
+    AttachFuture, FrameOutcome, HeadlessRenderer, PanelFrame, PillRenderer, PixelByteOrder,
+    RenderCapabilities, RenderMetrics, RENDER_SECTION_LIMIT,
 };
 pub use components::*;
 pub use debug_draw::{

@@ -8,7 +8,7 @@
 name: "Cube ESP32"
 build_binary_name: "CubeEsp32Rust"
 version: "0.1.0"
-description: "The cube example for the ESP32-C6: logs hello and every frame, and with rendering shows a rotating cube on an ST7789 panel."
+description: "The cube example for the ESP32-C6: logs hello, and with rendering shows a rotating cube on an ST7789 panel."
 
 # Every few seconds the console gets a block with the frame's time and every
 # step's and system's share of it, which is what this example exists to show:
