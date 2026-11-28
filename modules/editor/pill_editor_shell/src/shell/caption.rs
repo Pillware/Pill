@@ -24,6 +24,7 @@
 //! menu title or a play control is never taken for a window drag.
 
 // Current crate
+#[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
@@ -414,14 +415,18 @@ pub fn window_button(
     // The wash stays on while the button is held, like the platform's own, so a
     // press dragged off the button still reads as pressed.
     let pointer = response.hovered() || response.is_pointer_button_down_on();
-    // Step 1: the wash. Close turns the platform's red; the other two lift one
-    // step of the theme's own button fill.
+    // Step 1: the wash. Close turns the theme's danger colour with the strong
+    // text on it, like the platform's red close button; the other two lift one
+    // step of the theme's own button fill. No wash at rest.
     let (wash, tint) = match (button, pointer) {
-        (CaptionButton::Close, true) => (caption_close_hover(), egui::Color32::WHITE),
-        (_, true) => (visuals.widgets.hovered.weak_bg_fill, text),
-        (_, false) => (egui::Color32::TRANSPARENT, text),
+        (CaptionButton::Close, true) => (
+            Some(caption_close_hover()),
+            pill_editor_core::style::text_strong(),
+        ),
+        (_, true) => (Some(visuals.widgets.hovered.weak_bg_fill), text),
+        (_, false) => (None, text),
     };
-    if wash != egui::Color32::TRANSPARENT {
+    if let Some(wash) = wash {
         ui.painter().rect_filled(rect, 0.0, wash);
     }
     // Step 2: the glyph, drawn rather than set in a font so it matches the

@@ -102,9 +102,6 @@ pub(super) struct EditorWindow {
     /// the window surface when composition is refused. `None` until it is
     /// created, and left `None` when neither posture works.
     pub(super) overlay: Option<OverlaySurface>,
-    /// `PILL_EDITOR_NO_OVERLAY` asked for the window-surface posture, so the
-    /// composition overlay is never retried.
-    pub(super) no_overlay: bool,
     /// The frame index of the last overlay creation attempt, so the next
     /// retry waits 120 frames from it.
     ///
@@ -279,6 +276,7 @@ pub(super) struct EditorWindow {
     pub(super) gizmo_hidden_persisted: Option<Vec<String>>,
     /// Whether the main window currently has focus.
     pub(super) focused: bool,
+    pub(super) occluded: bool,
     /// The screen position and size the floating overlay window was last
     /// given, in physical pixels. Only the floating posture has one: it is a
     /// window of its own, so it has to be moved with the editor by hand.
@@ -557,7 +555,9 @@ impl EditorWindow {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             #[cfg(windows)]
             backends: wgpu::Backends::DX12,
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            backends: wgpu::Backends::METAL,
+            #[cfg(all(unix, not(target_os = "macos")))]
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
@@ -828,7 +828,6 @@ impl EditorWindow {
             camera_dirty: vec![true; DEFAULT_SCENE_VIEWS],
             egui_renderer,
             overlay,
-            no_overlay,
             #[cfg(windows)]
             overlay_retry_frame: 0,
             fallback_context: {
@@ -904,6 +903,7 @@ impl EditorWindow {
             gizmo_persisted: None,
             gizmo_hidden_persisted: None,
             focused: true,
+            occluded: false,
             overlay_placement: None,
             size,
             applied_size: Some(size),

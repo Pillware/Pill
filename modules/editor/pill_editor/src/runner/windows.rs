@@ -21,6 +21,21 @@
 use super::*;
 
 impl EditorWindow {
+    /// Client origin on screen on macOS, which positions child windows in
+    /// screen coordinates; zero elsewhere.
+    fn child_screen_offset(&self) -> (i32, i32) {
+        #[cfg(target_os = "macos")]
+        {
+            self.window
+                .inner_position()
+                .map_or((0, 0), |origin| (origin.x, origin.y))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (0, 0)
+        }
+    }
+
     /// Keeps the floating overlay window over the editor's client area.
     ///
     /// The overlay is a window of its own, so nothing moves it with the editor
@@ -328,6 +343,7 @@ impl EditorWindow {
     /// the next frame - which is what made a resize look like the view jumping.
     /// The other views stay hidden until their tabs show.
     fn place_default_view(&mut self) {
+        let screen_offset = self.child_screen_offset();
         let Some(Some(scene)) = self.views.first_mut() else {
             return;
         };
@@ -351,7 +367,9 @@ impl EditorWindow {
                 "[editor] scene view placed at the default rectangle"
             );
         }
-        scene.window.place(left, top, width, height, false);
+        scene
+            .window
+            .place(left, top, width, height, false, screen_offset);
     }
 
     /// Gives a popped-out scene view its top-level window and places it at the
@@ -396,7 +414,7 @@ impl EditorWindow {
             }
         }
         if let Some(Some(scene)) = self.views.get_mut(view) {
-            scene.window.place(x, y, width, height, true);
+            scene.window.place(x, y, width, height, true, (0, 0));
         }
     }
 
@@ -436,21 +454,25 @@ impl EditorWindow {
     /// logical points to the client area's physical pixels.
     pub(super) fn place_view_rect(&mut self, view: usize, rect: ShellRect) {
         let (x, y, width, height) = self.view_rect_pixels(rect);
+        let screen_offset = self.child_screen_offset();
         let Some(scene) = &mut self.views[view] else {
             return;
         };
         scene.body_rect = Some(rect);
-        scene.window.place(x, y, width, height, false);
+        scene
+            .window
+            .place(x, y, width, height, false, screen_offset);
     }
 
     /// Places the game window at the dock's game rectangle, converted from
     /// logical points to the client area's physical pixels.
     pub(super) fn place_game_rect(&mut self, rect: ShellRect) {
         let (x, y, width, height) = self.view_rect_pixels(rect);
+        let screen_offset = self.child_screen_offset();
         let Some(game) = &mut self.game_surface else {
             return;
         };
-        game.place(x, y, width, height, false);
+        game.place(x, y, width, height, false, screen_offset);
     }
 
     /// Converts a dock rectangle from logical points to the client area's
@@ -1099,6 +1121,7 @@ impl EditorWindow {
                 egui::Pos2::ZERO,
                 egui::vec2(logical_width, logical_height),
             )),
+            viewports: pill_editor_core::input::root_viewport(self.scale_factor),
             ..Default::default()
         };
         let fallback_context = self.fallback_context.clone();
@@ -1170,9 +1193,6 @@ impl EditorWindow {
     /// the one worth another attempt - and it only exists where
     /// DirectComposition does, which is Windows.
     pub(super) fn retry_overlay(&mut self) {
-        if self.no_overlay {
-            return;
-        }
         #[cfg(windows)]
         self.retry_composition_overlay();
     }
