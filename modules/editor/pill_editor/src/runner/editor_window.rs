@@ -528,11 +528,22 @@ impl EditorWindow {
         // the window's own and falls back to a picture that is not the mark.
         #[cfg(windows)]
         let window_attributes = window_attributes.with_taskbar_icon(window_icon::taskbar_icon());
+        // A Wayland desktop finds the window's desktop entry, and the icon the
+        // entry names, by the window's app id, and an X11 one by its class.
+        // winit sets no app id unless it is given one, so both are named here.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let window_attributes = {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            window_attributes.with_name(window_icon::APPLICATION_ID, window_icon::APPLICATION_ID)
+        };
         let window = Arc::new(
             event_loop
                 .create_window(window_attributes)
                 .map_err(|source| EditorError::WindowCreation { source })?,
         );
+        // The icons a platform takes only from a window that exists: the
+        // Dock's on macOS, the toplevel's on a native Wayland session.
+        window_icon::install_platform_icon(&window);
         let size = window.inner_size();
         let size = (size.width.max(1), size.height.max(1));
         let scale_factor = window.scale_factor() as f32;

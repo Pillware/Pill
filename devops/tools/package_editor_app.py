@@ -70,8 +70,9 @@ DESKTOP_ENTRY_ORDER = (
     ("Categories", "Development;Game;"),
     ("Keywords", "pill;engine;game;editor;"),
     # X11 groups a window to its entry by this class; Wayland matches the
-    # window's app id, which winit takes from the process name - the same
-    # string, which is why the entry is named `pill_editor.desktop`.
+    # window's app id. The editor sets both to the executable's name
+    # (`APPLICATION_ID` in the editor's `runner/window_icon.rs`), which is why
+    # the entry is named `pill_editor.desktop`.
     ("StartupWMClass", EXECUTABLE_NAME),
 )
 

@@ -12,6 +12,7 @@ USAGE:
 import argparse
 import os
 import plistlib
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -21,6 +22,12 @@ REPOSITORY_ROOT = DEVOPS_ROOT.parent
 sys.path.insert(0, str(DEVOPS_ROOT / "tools"))
 
 import package_editor_app  # noqa: E402
+
+# The editor source that declares the app id its window is created with.
+WINDOW_ICON_SOURCE = (
+    REPOSITORY_ROOT / "modules" / "editor" / "pill_editor" / "src" / "runner" / "window_icon.rs"
+)
+APPLICATION_ID_PATTERN = re.compile(r'const APPLICATION_ID: &str = "([^"]+)";')
 
 
 class PackagingError(AssertionError):
@@ -46,13 +53,29 @@ def read_desktop_entry(path):
     return entries
 
 
+def editor_application_id():
+    """The app id the editor's window is created with, read from its source."""
+    match = APPLICATION_ID_PATTERN.search(WINDOW_ICON_SOURCE.read_text(encoding="utf-8"))
+    if match is None:
+        raise PackagingError("{}: declares no APPLICATION_ID".format(WINDOW_ICON_SOURCE))
+    return match.group(1)
+
+
 def check_linux_tree(output, binary):
     """The tree a Linux install needs, and the entry that names it."""
     entry_path = output / "pill_editor.desktop"
     entries = read_desktop_entry(entry_path)
-    # A compositor matches the window's app id - the process name - to the
-    # entry's file name, so the name is part of the contract.
-    if entry_path.name != "{}.desktop".format(package_editor_app.EXECUTABLE_NAME):
+    # A compositor matches the window's app id to the entry's file name, so
+    # the name is part of the contract: the editor sets the app id, and the
+    # entry has to be named for that same string.
+    application_id = editor_application_id()
+    if application_id != package_editor_app.EXECUTABLE_NAME:
+        raise PackagingError(
+            "the editor's window app id is {}, but the entry is written for {}".format(
+                application_id, package_editor_app.EXECUTABLE_NAME
+            )
+        )
+    if entry_path.name != "{}.desktop".format(application_id):
         raise PackagingError("{}: not named for the window's app id".format(entry_path.name))
     if entries.get("Type") != "Application":
         raise PackagingError("the entry is not an Application: {}".format(entries.get("Type")))

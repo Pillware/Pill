@@ -115,11 +115,28 @@ profiling-fine = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Shows/hides docked child views without taking focus; winit 0.30's own
-# versions, since its set_visible makes them key and detaches them.
+# versions, since its set_visible makes them key and detaches them. The
+# application's Dock icon is set through the same crates (`NSApplication`,
+# `NSImage`, and `NSData` for the embedded `.icns`), with features winit
+# already enables, so they add nothing to the build.
 objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = [
+    "NSApplication",
     "NSGraphics",
+    "NSImage",
     "NSResponder",
     "NSView",
     "NSWindow",
 ] }
+objc2-foundation = { version = "0.2", features = ["NSData"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+# The window's icon on a native Wayland session, which winit does not set:
+# the `xdg-toplevel-icon-v1` protocol, spoken on winit's own `wl_display`
+# through a guest backend (`client_system`) and its `xdg_toplevel`. The same
+# versions and features winit resolves, so they add nothing to the build.
+wayland-backend = { version = "0.3", default-features = false, features = [
+    "client_system",
+] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
