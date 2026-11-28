@@ -17,8 +17,7 @@
 //! generated patch crate replays this file's top-level `use` lines.
 
 // Current crate
-use pill_editor_core::inspector;
-use pill_editor_core::navigation;
+#[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
