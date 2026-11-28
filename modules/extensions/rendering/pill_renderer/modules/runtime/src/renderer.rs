@@ -684,10 +684,7 @@ impl PillRenderer for Renderer {
                 &render_queue,
             );
             match surface_render {
-                Ok(false) => self
-                    .state
-                    .overlay
-                    .answer_surface(&frame.pick_requests, id),
+                Ok(false) => self.state.overlay.answer_surface(&frame.pick_requests, id),
                 Ok(true) => {
                     any_presented = true;
                     if !target.presented {
@@ -1180,7 +1177,8 @@ impl State {
         render_queue: &[RenderQueueItem],
     ) -> Result<bool> {
         // Step 1: Acquire the image and prepare everything the passes read.
-        let Some(draw) = self.begin_surface_frame(target, frame, camera, transform, render_queue)?
+        let Some(draw) =
+            self.begin_surface_frame(target, frame, camera, transform, render_queue)?
         else {
             return Ok(false);
         };
