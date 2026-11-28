@@ -361,19 +361,26 @@ fn create_overlay(
     // above the editor. Both are transparent where the shell drew nothing, and
     // both take no input of their own, so the two postures read alike from the
     // frontend's side. The line naming the posture is worth keeping on both.
+    //
+    // Each platform's branch is the body's tail expression, because on that
+    // platform the other branches are compiled out.
     #[cfg(target_os = "macos")]
-    return create_window_overlay(instance, adapter, device, window, size);
+    {
+        create_window_overlay(instance, adapter, device, window, size)
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         match create_floating_overlay(event_loop, instance, adapter, device, size) {
-            Ok(overlay) => return Some(overlay),
-            Err(error) => warn!(
-                target: telemetry_target::EDITOR,
-                error = %error,
-                "[editor] the floating overlay was refused; drawing the UI on the window surface"
-            ),
+            Ok(overlay) => Some(overlay),
+            Err(error) => {
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    error = %error,
+                    "[editor] the floating overlay was refused; drawing the UI on the window surface"
+                );
+                create_window_overlay(instance, adapter, device, window, size)
+            }
         }
-        return create_window_overlay(instance, adapter, device, window, size);
     }
     #[cfg(windows)]
     match OverlaySurface::new(
@@ -1565,8 +1572,8 @@ impl EditorWindow {
                 let row = world.descriptor_component_bytes(entity, component)?;
                 let bytes = row.get(offset..offset + TRANSLATION_BYTES)?;
                 let mut translation = [0.0f32; 3];
-                for (axis, axis_bytes) in bytes.chunks_exact(4).enumerate() {
-                    translation[axis] = f32::from_ne_bytes(axis_bytes.try_into().ok()?);
+                for (axis, axis_bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                    translation[axis] = f32::from_ne_bytes(*axis_bytes);
                 }
                 Some((entity, translation))
             })
