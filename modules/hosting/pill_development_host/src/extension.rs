@@ -127,18 +127,40 @@ mod slot {
             first_load_failure: crate::reload::FirstLoadFailure,
         ) -> Result<Self, HostError> {
             // Step 1: Compile the module through the shared command runner.
-            let module_output_path = build_extension(workspace_root, extension_config, None)?;
+            //
+            // The build is another thread's work, waited on here: the splash
+            // draws a frame per poll instead of freezing for the length of the
+            // staging that copies the freshly built DLL into the hot directory.
+            let module_output_path = {
+                let workspace_root = workspace_root.to_path_buf();
+                let extension_config = extension_config.clone();
+                crate::startup_progress::run_while_ticking(move || {
+                    build_extension(&workspace_root, &extension_config, None)
+                })?
+            };
 
             // Step 2: Load a uniquely named copy, so the next compilation can
             // replace the build output while this generation stays mapped.
-            let module_library = NativeLibrary::load_copy(
-                &module_output_path,
-                workspace_root,
-                &extension_config.name,
-            )?;
+            //
+            // The load is reported to the splash: a start whose modules were
+            // already built compiles nothing, and a bar with no line naming
+            // what it is doing reads as a stall.
+            crate::startup_progress::mark_loading(&extension_config.name);
+            let module_library = {
+                let workspace_root = workspace_root.to_path_buf();
+                let module_name = extension_config.name.clone();
+                crate::startup_progress::run_while_ticking(move || {
+                    NativeLibrary::load_copy(&module_output_path, &workspace_root, &module_name)
+                })?
+            };
+            // The copy and the mapping are one call the splash cannot draw
+            // through, so it gets a frame between them and the registration
+            // that follows rather than after both.
+            crate::startup_progress::tick();
 
             // Step 3: Check the contract before handing the module anything.
             module_library.check_module_abi(&extension_config.name)?;
+            crate::startup_progress::tick();
 
             // Step 4: Register the module's components and systems under this
             // module's owner, so a later reload can remove exactly these
@@ -225,6 +247,7 @@ mod slot {
                 }
             }
 
+            crate::startup_progress::mark_loaded(extension_config.name.as_str());
             info!(
                 target: telemetry_target::HOT_RELOAD,
                 module = extension_config.name.as_str(),
@@ -589,6 +612,7 @@ mod slot {
         /// That is the riskiest moment in a host's life, so each module names
         /// itself in the log before its images go.
         fn drop(&mut self) {
+            crate::startup_progress::mark_unloading(self.extension_config.name.as_str());
             info!(
                 target: telemetry_target::HOT_RELOAD,
                 module = %self.extension_config.name,

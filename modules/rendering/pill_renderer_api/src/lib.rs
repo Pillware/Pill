@@ -70,6 +70,9 @@ pub mod surface;
 /// Whether the frame's shadows are traced with hardware ray tracing.
 pub mod shadows;
 
+/// Whether the frame's reflections are traced with hardware ray tracing.
+pub mod reflections;
+
 // Current crate
 pub use api::{
     AttachFuture, FrameOutcome, HeadlessRenderer, PanelFrame, PillRenderer, PixelByteOrder,
@@ -93,6 +96,7 @@ pub use gizmos::{
 };
 pub use panel_output::{PanelOutput, PanelOutputSlot};
 pub use raw_window::{RawWindowData, RawWindowKind};
+pub use reflections::RayTracedReflections;
 pub use shadows::RayTracedShadows;
 pub use surface::{
     resolve_camera_binding, CameraBinding, PresentPreference, SurfaceCameras, SurfaceId,

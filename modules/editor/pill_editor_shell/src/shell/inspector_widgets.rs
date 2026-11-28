@@ -23,6 +23,7 @@
 
 // Current crate
 use pill_editor_core::hooks::FieldEditPhase;
+#[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::tab_inspector::{
     INSPECTOR_VECTOR_FIELD_HEIGHT, INSPECTOR_VECTOR_LABEL_WIDTH,
@@ -437,8 +438,7 @@ pub fn enum_edit(
 /// tooltip, so it never pushes the row wider.
 pub fn read_only_row(ui: &mut egui::Ui, label: &str, value: &str) {
     row(ui, label, Some(label), &mut |ui| {
-        ui.add(egui::Label::new(value).truncate())
-            .on_hover_text(value);
+        kit::tooltip::on_hover_text(ui.add(egui::Label::new(value).truncate()), value);
     });
 }
 

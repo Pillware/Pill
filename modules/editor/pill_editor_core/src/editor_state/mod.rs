@@ -117,6 +117,9 @@ pub struct EntityListEntry {
     pub component_count: usize,
     /// Joined component type names, for the list subtitle.
     pub archetype_label: String,
+    /// One owned stored type name per attached component, in the order the
+    /// entity's archetype holds them. The Entities row draws one icon per name.
+    pub component_types: Vec<String>,
 }
 
 impl EntityListEntry {
@@ -987,6 +990,10 @@ pub struct EditorSnapshot {
     /// The gizmo tool's settings: mode, space and snapping. The Scene tab's
     /// context menu checks its items against them.
     pub gizmo: crate::gizmo::GizmoSettings,
+    /// One camera per scene view, in view order: what a viewport's navigation
+    /// gizmo draws its axes from. A view the executable has not published yet
+    /// carries the default camera.
+    pub scene_view_cameras: Vec<crate::navigation::SceneCameraView>,
     /// The name of the tool frame the gizmo is in, when the space row has
     /// reached one of the active tool's frames. The toolbox's space row shows
     /// the name.
@@ -1055,6 +1062,10 @@ pub struct EditorSnapshot {
     pub errors: Vec<String>,
     /// The editable world resources and their field values.
     pub resources: Vec<ResourceView>,
+    /// The icons the loaded editor modules declared, in declaration order. It
+    /// is empty until one declares an icon, and every surface that draws a
+    /// type's icon asks this first.
+    pub icons: crate::editor_icons::IconRegistry,
 }
 
 /// One editable resource, as the Inspector's resource section shows it.
@@ -1156,6 +1167,9 @@ impl EditorSnapshot {
                 .get_resource::<crate::gizmo::GizmoState>()
                 .map(|state| state.settings)
                 .unwrap_or_default(),
+            // The scene cameras are the executable's own state; a capture made
+            // without one leaves the views on their default camera.
+            scene_view_cameras: Vec::new(),
             gizmo_frame: Self::capture_gizmo_frame(engine),
             element_menu: Self::capture_element_menu(engine),
             grid_enabled: engine
@@ -1226,6 +1240,9 @@ impl EditorSnapshot {
                 .unwrap_or_default(),
             errors,
             resources: Self::capture_resources(engine),
+            icons: crate::editor_icons::icon_registry(engine.world())
+                .cloned()
+                .unwrap_or_default(),
         }
     }
 
@@ -1448,6 +1465,7 @@ impl EditorSnapshot {
                     display: display_label,
                     component_count,
                     archetype_label,
+                    component_types: row.components,
                 }
             })
             .collect()
@@ -1682,8 +1700,37 @@ fn refuse_module_resource(command: &EditorCommand, relative_path: &Path) -> Resu
 }
 
 /// Returns `path` as a `/`-separated string, the form asset commands carry.
-fn asset_slash(path: &Path) -> String {
+pub(crate) fn asset_slash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// Resolves the path a standalone create writes, relative to the asset
+/// directory.
+///
+/// The type's registered extension decides the file's name, and `folder` is
+/// the `/`-separated folder below the asset directory, empty for its root.
+/// The apply places the file by this path and the drain selects what was
+/// created by it, so the two cannot disagree about what a create is called.
+pub(crate) fn standalone_destination(
+    registry: &pill_engine::ImportRegistry,
+    type_name: &str,
+    folder: &str,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let extension = registry
+        .standalone_types()
+        .into_iter()
+        .find(|(registered, _)| registered == type_name)
+        .map(|(_, extension)| extension)
+        .ok_or_else(|| format!("`{type_name}` is not a standalone asset type"))?;
+    let folder = folder.trim().trim_matches('/');
+    let relative_folder = if folder.is_empty() {
+        PathBuf::new()
+    } else {
+        pill_engine::asset_metadata::checked_relative(folder)?
+    };
+    let file_name = pill_engine::asset_metadata::standalone_file_name(name, &extension)?;
+    Ok(relative_folder.join(&file_name))
 }
 
 /// Returns the guid a standalone asset's own header holds, when its bytes are a

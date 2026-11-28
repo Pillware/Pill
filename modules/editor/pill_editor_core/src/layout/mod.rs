@@ -11,7 +11,7 @@
 //! `egui_dock` owns the splits, tab geometry and drag behavior, so this
 //! module only defines the editor's tabs, the default layout and where the
 //! documents live. The dock value itself is a field of the shell's session
-//! resource, [`crate::session::EguiShellState`], so nothing here is drawn or
+//! resource, [`crate::session::EditorShellState`], so nothing here is drawn or
 //! kept alive between frames.
 
 mod dock;

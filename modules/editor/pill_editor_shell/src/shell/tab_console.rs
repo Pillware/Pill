@@ -16,10 +16,11 @@
 //! drawing it never needs the history the executable keeps.
 
 // Current crate
-use pill_editor_shell::shell::prelude::*;
 // Deliberately unused in this compilation: a patch crate repeats this file's
 // top-level `use` lines, so a name the body takes from a sibling module still
 // resolves in the patch crate.
+#[allow(unused_imports)]
+use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
 use pill_editor_shell::shell::*;
 
@@ -47,10 +48,11 @@ pub fn console_tab(
         ui.label("Level");
         for (level, name) in CONSOLE_LEVELS {
             let selected = filters.minimum_level == level;
-            if ui
-                .add(egui::Button::selectable(selected, name))
-                .on_hover_text(format!("show {name} and above"))
-                .clicked()
+            if kit::tooltip::on_hover_text(
+                ui.add(egui::Button::selectable(selected, name)),
+                format!("show {name} and above"),
+            )
+            .clicked()
             {
                 filters.minimum_level = level;
             }

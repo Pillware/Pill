@@ -115,6 +115,14 @@ const CLEAR_TRANSPARENT: wgpu::Color = wgpu::Color {
 const NO_FOG_DENSITY: f32 = 0.0;
 const NO_FOG_COLOR: [f32; 3] = [0.0; 3];
 
+/// How many bytes one pixel of the shadow mask takes: one `f32`, the key
+/// light's visibility.
+const SHADOW_BYTES_PER_PIXEL: u64 = 4;
+
+/// How many bytes one pixel of the reflection colours takes: one `float4`, the
+/// reflected colour and whether the ray reached geometry.
+const REFLECTION_BYTES_PER_PIXEL: u64 = 16;
+
 // =============================================================================
 // Renderer
 // =============================================================================
@@ -190,7 +198,7 @@ pub(crate) struct SurfaceTarget {
     presented: bool,
     /// This surface's ray-traced shadow mask, one value per pixel, while the
     /// pass runs. `None` while it does not.
-    shadow_mask: Option<ShadowMask>,
+    shadow_mask: Option<SurfaceBuffer>,
     /// Whether the traced-shadow evidence line was already logged for the
     /// current state of the switch.
     shadow_reported: bool,
@@ -200,15 +208,74 @@ pub(crate) struct SurfaceTarget {
     /// Whether the last frame traced this surface's shadows, so a change of the
     /// switch is reported once.
     shadow_traced: bool,
+    /// Whether the last frame traced this surface's reflections, so a change of
+    /// that switch is reported once.
+    reflection_traced: bool,
+    /// The colours the reflection dispatch writes, four values per pixel, while
+    /// the pass runs. `None` while it does not.
+    reflection_colour: Option<SurfaceBuffer>,
+    /// How many frames this surface traced reflections, so the evidence line
+    /// reads back colours a dispatch actually filled.
+    reflection_frames: u32,
+    /// Whether the reflection pass's own line - its count, or why it is off -
+    /// was already logged for the current state of the switch.
+    reflection_reported: bool,
 }
 
-/// One surface's shadow mask: the pixels the dispatch fills and how many there
-/// are.
-struct ShadowMask {
+/// One surface's buffer of one value per pixel: the mask a shadow dispatch
+/// fills, or the colours a reflection dispatch writes.
+struct SurfaceBuffer {
     /// The storage buffer the dispatch writes and the lit shaders read.
     buffer: wgpu::Buffer,
     /// How many pixels it holds, as (width, height).
     size: (u32, u32),
+}
+
+impl SurfaceBuffer {
+    /// Returns the buffer sized to `size`, building it when the surface has no
+    /// buffer yet or changed size, and says whether it built one.
+    ///
+    /// A new buffer is cleared in a submission of its own. wgpu queues a clear
+    /// for a buffer it hands out, and that clear travels with the *next*
+    /// submission - which would be the frame's, after the dispatch that already
+    /// wrote the buffer, wiping every value it wrote. Clearing it here flushes
+    /// wgpu's clear before any dispatch can run, and leaves the buffer defined
+    /// for a frame that draws before its first dispatch.
+    fn prepare(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: &mut Option<Self>,
+        size: (u32, u32),
+        bytes_per_pixel: u64,
+        label: &'static str,
+    ) -> (wgpu::Buffer, bool) {
+        if let Some(held) = slot.as_ref().filter(|held| held.size == size) {
+            return (held.buffer.clone(), false);
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: u64::from(size.0) * u64::from(size.1) * bytes_per_pixel,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("surface buffer clear"),
+        });
+        encoder.clear_buffer(&buffer, 0, None);
+        queue.submit(std::iter::once(encoder.finish()));
+        *slot = Some(Self {
+            buffer: buffer.clone(),
+            size,
+        });
+        (buffer, true)
+    }
+
+    /// How many bytes the buffer holds.
+    fn bytes(&self, bytes_per_pixel: u64) -> u64 {
+        u64::from(self.size.0) * u64::from(self.size.1) * bytes_per_pixel
+    }
 }
 
 impl SurfaceTarget {
@@ -607,6 +674,7 @@ impl PillRenderer for Renderer {
 
         let submit_started_at = Instant::now();
         let submit_zone = pill_core::profile_scope!("renderer: submit");
+        let mut any_presented = false;
         for (id, view_camera, view_transform) in surfaces_to_draw {
             let Some(target) = self.surface_targets.get_mut(&id) else {
                 continue;
@@ -683,7 +751,9 @@ impl PillRenderer for Renderer {
                 &render_queue,
             );
             match surface_render {
-                Ok(()) => {
+                Ok(false) => self.state.overlay.answer_surface(&frame.pick_requests, id),
+                Ok(true) => {
+                    any_presented = true;
                     if !target.presented {
                         target.presented = true;
                         info!(
@@ -709,7 +779,11 @@ impl PillRenderer for Renderer {
         // has its own encoder and submission, after the frame's surfaces, so a
         // preview never delays a presented frame.
         record_preview(self, frame, assets_manager);
-        Ok(FrameOutcome::Presented)
+        Ok(if any_presented {
+            FrameOutcome::Presented
+        } else {
+            FrameOutcome::Skipped
+        })
     }
 
     fn invalidate_assets(&mut self) {
@@ -784,6 +858,10 @@ impl PillRenderer for Renderer {
             shadow_reported: false,
             shadow_frames: 0,
             shadow_traced: false,
+            reflection_traced: false,
+            reflection_colour: None,
+            reflection_frames: 0,
+            reflection_reported: false,
         };
         if let Some(replaced_target) = self.surface_targets.insert(id.0, target) {
             self.state
@@ -1011,6 +1089,30 @@ impl State {
                         },
                         count: None,
                     },
+                    // The ray traced reflection state of the surface, read by
+                    // the same lit shaders that read the shadow state.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    // The per-pixel reflected colours the reflection pass
+                    // writes, four values per pixel.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             })
         })
@@ -1068,6 +1170,10 @@ impl State {
             shadow_reported: false,
             shadow_frames: 0,
             shadow_traced: false,
+            reflection_traced: false,
+            reflection_colour: None,
+            reflection_frames: 0,
+            reflection_reported: false,
         };
         let state = Self {
             renderer_resource_storage,
@@ -1168,9 +1274,13 @@ impl State {
         camera: &CameraComponent,
         transform: &TransformComponent,
         render_queue: &[RenderQueueItem],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Step 1: Acquire the image and prepare everything the passes read.
-        let draw = self.begin_surface_frame(target, frame, camera, transform, render_queue)?;
+        let Some(draw) =
+            self.begin_surface_frame(target, frame, camera, transform, render_queue)?
+        else {
+            return Ok(false);
+        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1179,6 +1289,10 @@ impl State {
         // Step 2: Trace this surface's shadows when the frame asked for them,
         // before the passes that read the mask the dispatch writes.
         self.trace_surface_shadows(target, &draw);
+        // Step 2b: Report the reflection switch, then trace this surface's
+        // reflections, before the passes whose shaders read what it writes.
+        self.report_reflection_switch(target, &draw);
+        self.trace_surface_reflections(target, &draw);
         // Step 3: Record one wgpu render pass per pass of the chain, into the
         // same encoder. The first pass clears the targets it writes. The rest
         // add to what is there.
@@ -1195,7 +1309,8 @@ impl State {
         self.record_overlay_and_ui(&mut encoder, target, &draw);
         // Step 5: Resolve the profiler's queries, submit the commands and
         // present the image.
-        self.finish_surface_frame(encoder, draw)
+        self.finish_surface_frame(encoder, draw)?;
+        Ok(true)
     }
 
     /// Makes this surface's mask match the frame: a pixel per surface pixel
@@ -1232,25 +1347,19 @@ impl State {
             return None;
         }
         let size = (draw.size.0.max(1), draw.size.1.max(1));
-        let rebuild = target
-            .shadow_mask
-            .as_ref()
-            .is_none_or(|mask| mask.size != size);
-        if rebuild {
-            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("shadow_mask"),
-                size: u64::from(size.0) * u64::from(size.1) * 4,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            target.shadow_mask = Some(ShadowMask { buffer, size });
+        let (buffer, rebuilt) = SurfaceBuffer::prepare(
+            &self.device,
+            &self.queue,
+            &mut target.shadow_mask,
+            size,
+            SHADOW_BYTES_PER_PIXEL,
+            "shadow_mask",
+        );
+        if rebuilt {
             target.shadow_reported = false;
             target.shadow_frames = 0;
         }
-        target
-            .shadow_mask
-            .as_ref()
-            .map(|mask| (mask.buffer.clone(), mask.size))
+        Some((buffer, size))
     }
 
     /// Reports how many pixels the mask found shadowed, once per state of the
@@ -1264,7 +1373,7 @@ impl State {
             return;
         };
         target.shadow_reported = true;
-        let bytes = u64::from(mask.size.0) * u64::from(mask.size.1) * 4;
+        let bytes = mask.bytes(SHADOW_BYTES_PER_PIXEL);
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow_mask_evidence"),
             size: bytes,
@@ -1293,6 +1402,216 @@ impl State {
             target: telemetry_target::RENDERING,
             shadowed, pixels = visibility.len(), surface, "ray traced shadows"
         );
+    }
+
+    /// Reports the frame's reflection switch, once per change, and says why the
+    /// pass cannot run when the frame asked for it.
+    ///
+    /// A change is reported before anything is traced, so a run that pressed a
+    /// key proves it did something even when the machine cannot trace. The
+    /// count itself comes from [`Self::report_reflection_evidence`].
+    fn report_reflection_switch(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
+        let requested = draw.frame.ray_traced_reflections;
+        if requested != target.reflection_traced {
+            target.reflection_traced = requested;
+            target.reflection_reported = false;
+            let surface = target.id.0;
+            info!(
+                target: telemetry_target::RENDERING,
+                enabled = requested,
+                surface,
+                "ray traced reflections switch"
+            );
+        }
+        if !requested || target.reflection_reported {
+            return;
+        }
+        // One reason for the whole runtime: a machine that cannot trace says so
+        // once, rather than every frame.
+        #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
+        {
+            target.reflection_reported = true;
+            pill_core::warn!(
+                target: telemetry_target::RENDERING,
+                "ray traced reflections are off: this build has no ray tracing path"
+            );
+        }
+        #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+        if self.ray_tracing.is_none() {
+            target.reflection_reported = true;
+            pill_core::warn!(
+                target: telemetry_target::RENDERING,
+                "ray traced reflections are off: this build or adapter has no ray tracing path"
+            );
+        }
+    }
+
+    /// Makes this surface's reflection colours match the frame: four values per
+    /// surface pixel while the pass runs, and none while it does not.
+    ///
+    /// Returns the buffer to trace into, or `None` when the frame asked for no
+    /// ray-traced reflections.
+    fn prepare_reflection_colour(
+        &self,
+        target: &mut SurfaceTarget,
+        draw: &SurfaceDraw<'_>,
+    ) -> Option<wgpu::Buffer> {
+        if !draw.frame.ray_traced_reflections {
+            target.reflection_colour = None;
+            target.reflection_frames = 0;
+            return None;
+        }
+        let size = (draw.size.0.max(1), draw.size.1.max(1));
+        let (buffer, rebuilt) = SurfaceBuffer::prepare(
+            &self.device,
+            &self.queue,
+            &mut target.reflection_colour,
+            size,
+            REFLECTION_BYTES_PER_PIXEL,
+            "reflection_colour",
+        );
+        if rebuilt {
+            target.reflection_reported = false;
+            target.reflection_frames = 0;
+        }
+        Some(buffer)
+    }
+
+    /// Reports how many pixels the reflection pass lit, once per state of the
+    /// switch.
+    fn report_reflection_evidence(&mut self, target: &mut SurfaceTarget) {
+        if target.reflection_reported || target.reflection_frames < 4 {
+            return;
+        }
+        let surface = target.id.0;
+        let Some(colour) = target.reflection_colour.as_ref() else {
+            return;
+        };
+        target.reflection_reported = true;
+        let bytes = colour.bytes(REFLECTION_BYTES_PER_PIXEL);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("reflection_colour_evidence"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("reflection evidence"),
+            });
+        encoder.copy_buffer_to_buffer(&colour.buffer, 0, &staging, 0, bytes);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let Ok(data) = slice.get_mapped_range() else {
+            return;
+        };
+        // The fourth value of each pixel says whether its ray reached geometry,
+        // so a picture with no reflections in it is distinguishable from one
+        // whose rays all left the scene.
+        let values: &[[f32; 4]] = bytemuck::cast_slice(&data);
+        let lit = values.iter().filter(|value| value[3] >= 0.5).count();
+        info!(
+            target: telemetry_target::RENDERING,
+            lit, pixels = values.len(), surface, "ray traced reflections"
+        );
+    }
+
+    /// Records one surface's reflection dispatch, when the frame asked for
+    /// ray-traced reflections and this build can trace them.
+    ///
+    /// A frame that did not ask, a build without the feature, or a device that
+    /// cannot trace leaves the surface's lit shaders on the stand-in, which is
+    /// the shading the renderer has always drawn.
+    fn trace_surface_reflections(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
+        let Some(buffer) = self.prepare_reflection_colour(target, draw) else {
+            // The switch is off: the lit shaders blend no reflection in.
+            let State {
+                device,
+                queue,
+                renderer_resource_storage,
+                ..
+            } = self;
+            if let Some(camera) = renderer_resource_storage.cameras.get_mut(draw.camera) {
+                camera.bind_reflection_colour(device, queue, None, (0, 0));
+            }
+            return;
+        };
+        #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+        {
+            let State {
+                ray_tracing,
+                device,
+                queue,
+                renderer_resource_storage,
+                ..
+            } = self;
+            let Some(scene) = ray_tracing.as_mut() else {
+                target.reflection_colour = None;
+                return;
+            };
+            let Some(camera) = renderer_resource_storage.cameras.get(draw.camera) else {
+                return;
+            };
+            let inverse_view_projection = camera
+                .parameters_data
+                .inverse_view_projection_matrix
+                .to_cols_array_2d();
+            let size = (draw.size.0.max(1), draw.size.1.max(1));
+            let surface = target.id.0;
+            // The same rule as the shadow pass: wgpu refuses to mix its own
+            // recording with raw recording in one encoder, so the dispatch
+            // records into an encoder of its own and is submitted first.
+            let mut reflection_encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("reflection pass"),
+                });
+            let outcome = scene.trace_reflections(
+                &mut reflection_encoder,
+                surface,
+                &buffer,
+                size,
+                inverse_view_projection,
+            );
+            match outcome {
+                Ok(()) => {
+                    queue.submit(std::iter::once(reflection_encoder.finish()));
+                }
+                Err(error) => {
+                    if !target.reflection_reported {
+                        target.reflection_reported = true;
+                        pill_core::warn!(
+                            target: telemetry_target::RENDERING,
+                            "ray traced reflections are off: {error}"
+                        );
+                    }
+                    target.reflection_colour = None;
+                    if let Some(camera) = renderer_resource_storage.cameras.get_mut(draw.camera) {
+                        camera.bind_reflection_colour(device, queue, None, (0, 0));
+                    }
+                    return;
+                }
+            }
+            // The lit pass reads the colours the dispatch just wrote, so the
+            // camera's set points at them for the rest of this surface's frame.
+            if let Some(camera) = renderer_resource_storage.cameras.get_mut(draw.camera) {
+                camera.bind_reflection_colour(device, queue, Some(&buffer), size);
+            }
+        }
+        #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
+        {
+            let _ = buffer;
+        }
+        // The evidence line is read back from colours the GPU has finished
+        // writing: a few frames have to pass after the switch before the count
+        // describes whole dispatches rather than the one in flight.
+        target.reflection_frames = target.reflection_frames.saturating_add(1);
+        self.report_reflection_evidence(target);
     }
 
     /// Records one surface's shadow dispatch and points its lit shaders at the
@@ -1392,7 +1711,7 @@ impl State {
         camera: &CameraComponent,
         transform: &TransformComponent,
         render_queue: &'a [RenderQueueItem],
-    ) -> Result<SurfaceDraw<'a>> {
+    ) -> Result<Option<SurfaceDraw<'a>>> {
         // Step 1: Refuse the frame when the device was lost. A lost device
         // draws nothing and reports nothing, so the loss the callback latched
         // is the frame path's only chance to say so. Returning it here ends
@@ -1404,7 +1723,9 @@ impl State {
         // The surface and the device are borrowed separately, so the surface
         // can reconfigure itself against the device that created it.
         let acquire_zone = pill_core::profile_scope!("renderer: acquire surface");
-        let image = target.surface.acquire(&self.device)?;
+        let Some(image) = target.surface.acquire(&self.device)? else {
+            return Ok(None);
+        };
         drop(acquire_zone);
         let size = target.surface.size();
         // Through the sRGB view the pipelines were built for, which is not the
@@ -1446,7 +1767,7 @@ impl State {
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.begin_frame(&self.device, &self.queue);
         }
-        Ok(SurfaceDraw {
+        Ok(Some(SurfaceDraw {
             surface_id: target.id.0,
             image,
             view,
@@ -1455,7 +1776,7 @@ impl State {
             camera: camera_handle,
             frame,
             render_queue,
-        })
+        }))
     }
 
     /// Record one pass of the chain into `encoder`.
@@ -1724,6 +2045,18 @@ impl State {
             draw.viewport,
             editor_view,
         );
+        // The icon sheet an editor published, uploaded once per revision.
+        if let Some(sheet) = draw.frame.icon_sheet.as_ref() {
+            self.overlay
+                .set_icon_sheet(&self.device, &self.queue, sheet);
+        }
+        let surface = pill_renderer_api::SurfaceId(surface_id);
+        let icons = draw
+            .frame
+            .icon_quads
+            .get(&surface)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         self.overlay.record(
             &self.device,
             &self.queue,
@@ -1739,6 +2072,7 @@ impl State {
                 render_queue: draw.render_queue,
                 instance_buffer: self.mesh_drawer.instance_buffer(),
                 storage: &self.renderer_resource_storage,
+                icons,
             },
         );
         drop(overlay_zone);
@@ -1843,12 +2177,8 @@ fn create_ray_tracing_scene(
     backend: wgpu::Backend,
     adapter_features: wgpu::Features,
 ) -> Option<crate::ray_tracing::RayTracingScene> {
-    let decision = crate::ray_tracing::decide(
-        crate::ray_tracing::COMPILED,
-        crate::ray_tracing::requested(),
-        backend,
-        adapter_features,
-    );
+    let decision =
+        crate::ray_tracing::decide(crate::ray_tracing::COMPILED, backend, adapter_features);
     if !decision.is_on() {
         return None;
     }

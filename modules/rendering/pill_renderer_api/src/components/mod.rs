@@ -59,7 +59,9 @@ mod tests {
                 .unwrap_or(0)
         };
         assert_eq!(field_count(ComponentId::of::<TransformComponent>()), 3);
-        assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 5);
+        // Enabled, priority, the field of view, the two clip planes and the two
+        // orthographic terms.
+        assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 7);
         assert_eq!(
             CameraComponent::shared_name(),
             Some("pill_rendering::CameraComponent")

@@ -25,6 +25,7 @@
 use pill_engine::Engine;
 
 // Current crate
+#[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
@@ -58,6 +59,7 @@ fn toolbar_pass(
             let mut toolbox = ToolboxSession::default();
             let mut inspector = InspectorSession::default();
             let mut browser = ProjectBrowser::default();
+            let mut navigation = NavigationSession::default();
             let mut dialog: Option<AssetDialog> = None;
             let mut draft: Option<preferences::PreferencesDraft> = None;
             let mut deferred = FrameRequests::default();
@@ -78,11 +80,14 @@ fn toolbar_pass(
                 pending,
                 preferences_draft: &mut draft,
                 toolbox: &mut toolbox,
+                navigation: &mut navigation,
                 browser: &mut browser,
                 inspector: &mut inspector,
                 scene_rects: Vec::new(),
                 game_rect: None,
                 overlay_regions: Vec::new(),
+                hot_badge: None,
+                pressed_badge: None,
                 frames_per_second: 60.0,
                 active_tabs: &[],
                 deferred: &mut deferred,
@@ -158,6 +163,7 @@ fn run_control(
     let mut toolbox = ToolboxSession::default();
     let mut inspector = InspectorSession::default();
     let mut browser = ProjectBrowser::default();
+    let mut navigation = NavigationSession::default();
     let mut dialog: Option<AssetDialog> = None;
     let mut draft: Option<preferences::PreferencesDraft> = None;
     let mut deferred = FrameRequests::default();
@@ -178,11 +184,14 @@ fn run_control(
         pending: &mut pending,
         preferences_draft: &mut draft,
         toolbox: &mut toolbox,
+        navigation: &mut navigation,
         browser: &mut browser,
         inspector: &mut inspector,
         scene_rects: Vec::new(),
         game_rect: None,
         overlay_regions: Vec::new(),
+        hot_badge: None,
+        pressed_badge: None,
         frames_per_second: 60.0,
         active_tabs: &[],
         deferred: &mut deferred,

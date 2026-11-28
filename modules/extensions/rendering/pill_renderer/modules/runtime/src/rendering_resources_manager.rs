@@ -579,7 +579,7 @@ impl RenderingResourcesManager {
                 let updated_in_place = state
                     .renderer_resource_storage
                     .meshes
-                    .get(gpu_handle)
+                    .get_mut(gpu_handle)
                     .is_some_and(|mesh_object| mesh_object.update_in_place(&state.queue, mesh));
                 if updated_in_place {
                     self.meshes.insert(key, gpu_handle, version);

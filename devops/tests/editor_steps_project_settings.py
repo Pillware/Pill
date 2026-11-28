@@ -20,7 +20,7 @@ from pathlib import Path
 from core import log_layout
 from core.editor_log_tokens import (
     EDITOR_WINDOW_CREATED_TOKEN,
-    EGUI_SHELL_LOADED_TOKEN,
+    EDITOR_SHELL_LOADED_TOKEN,
     ENGINE_COMMANDS_APPLIED_TOKEN,
     TAB_ACTIVATED_TOKEN,
 )
@@ -100,7 +100,7 @@ def run_project_settings_steps(context: "StepContext") -> None:
             re.escape(EDITOR_WINDOW_CREATED_TOKEN), 180, "settings startup"
         )
         session.wait_for_match(
-            re.escape(EGUI_SHELL_LOADED_TOKEN), 180, "settings shell load"
+            re.escape(EDITOR_SHELL_LOADED_TOKEN), 180, "settings shell load"
         )
         _drive_settings(context.state, session)
     finally:

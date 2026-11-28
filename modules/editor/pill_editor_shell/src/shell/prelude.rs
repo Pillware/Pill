@@ -18,7 +18,7 @@
 pub use pill_core::telemetry::telemetry_target;
 pub use pill_editor_core::assets::{self, AssetDialog};
 pub use pill_editor_core::boundary::{
-    frame_from_output, EguiShellFrame, EguiShellInput, ShellBadge, ShellMarquee, ShellRect,
+    frame_from_output, EditorShellFrame, EditorShellInput, ShellBadge, ShellMarquee, ShellRect,
     BADGES_PER_VIEW_MAX, DEFAULT_SCENE_VIEWS, SCENE_VIEWS_MAX,
 };
 pub use pill_editor_core::browser::{self, ProjectBrowser};
@@ -28,6 +28,7 @@ pub use pill_editor_core::commands::{
 pub use pill_editor_core::console::{
     self as console, ConsoleChannel, ConsoleFilterSettings, ConsoleLine, ConsoleView,
 };
+pub use pill_editor_core::editor_icons;
 pub use pill_editor_core::editor_state::{
     AssetFieldDecorator, AssetKind, AssetListing, AssetReferenceField, AssetReferenceLabel,
     ComponentView, EditorCommand, EditorSelection, EditorSnapshot, EngineAsset, EntityDetail,
@@ -44,6 +45,7 @@ pub use pill_editor_core::inspector;
 pub use pill_editor_core::kit;
 pub use pill_editor_core::layout::EditorTab;
 pub use pill_editor_core::menubar;
+pub use pill_editor_core::navigation;
 pub use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, ProblemRow};
 pub use pill_editor_core::panels::{
     PanelCommand, PanelComponentValues, PanelContext, PanelDrawFn, PanelEntityDetail,
@@ -54,12 +56,12 @@ pub use pill_editor_core::placements::{
 };
 pub use pill_editor_core::preferences;
 pub use pill_editor_core::project_settings;
-pub use pill_editor_core::requests::{HistoryRequest, ShellRequests};
+pub use pill_editor_core::requests::{HistoryRequest, ShellRequests, WindowControl, WindowEdge};
 pub use pill_editor_core::session::{
-    EguiShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession, MenubarSlot,
-    PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer, PanelWindowSession,
-    PanelWindowState, StatisticsSession, Toast, ToastSession, ToolboxSession, PANEL_BUDGET_FRAMES,
-    PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, TOASTS_MAX, TOAST_FRAMES,
+    EditorShellState, InspectorSession, LoggedRects, LoggedTexts, MenubarSession, MenubarSlot,
+    NavigationSession, PaletteState, PanelBudget, PanelTiming, PanelWindowAnswer,
+    PanelWindowSession, PanelWindowState, StatisticsSession, Toast, ToastSession, ToolboxSession,
+    PANEL_BUDGET_FRAMES, PANEL_BUDGET_MICROS, PANEL_WINDOWS_MAX, TOASTS_MAX, TOAST_FRAMES,
 };
 pub use pill_editor_core::style;
 pub use pill_editor_core::systems;

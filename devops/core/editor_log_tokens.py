@@ -24,6 +24,11 @@ from core.paths import executable_name
 # applied, a shortcut ran (or had no action yet), and a scripted line the editor
 # refused.
 EDITOR_WINDOW_CREATED_TOKEN = "[editor] window created"
+# The start-up and quit splash: drawn while the host builds and loads the
+# project, and again while it releases the modules on the way out. The first
+# line carries the posture (`loading` or `closing`) and the bar's section count.
+SPLASH_SHOWN_TOKEN = "[editor] splash shown"
+SPLASH_HIDDEN_TOKEN = "[editor] splash hidden"
 # The command registry's report after a keybindings file lands: the preset it
 # activated, how many overrides it resolved, and one line per chord two
 # commands answer to.
@@ -42,7 +47,7 @@ REJECTION_PATTERN = re.compile(
 )
 
 EGUI_EDITOR_BINARY = executable_name("pill_editor")
-EGUI_SHELL_LOADED_TOKEN = "[editor] pill_editor_shell loaded"
+EDITOR_SHELL_LOADED_TOKEN = "[editor] pill_editor_shell loaded"
 # Every shell generation clears the shared egui context's temporary data
 # before its first draw, so nothing a previous generation created is read
 # through an unloaded image.
@@ -54,11 +59,22 @@ SCENE_SURFACE_TOKEN = "[editor] scene surface attached"
 SCENE_VIEW_ADDED_TOKEN = "[editor] scene view added"
 SCENE_VIEW_OPENED_TOKEN = "[editor] scene view opened"
 SCENE_SURFACE_RESIZED_TOKEN = "[editor] scene surface resized"
+SCENE_DEFAULT_PLACEMENT_TOKEN = "[editor] scene view placed at the default rectangle"
+WINDOW_RESIZE_STARTED_TOKEN = "[editor] window resize drag started"
+WINDOW_RESIZE_ENDED_TOKEN = "[editor] window resize drag ended"
 FRAME_HEARTBEAT_TOKEN = "[editor] frame heartbeat"
 FRAME_IDLE_TOKEN = "[editor] frame idle"
 CURSOR_ICON_TOKEN = "[editor] cursor icon"
 SCENE_BADGE_RECT_TOKEN = "[editor] scene badge rect"
 SCENE_BADGE_TOKEN = "[editor] scene badge"
+# The scene icons: the executable published them (how many surfaces and quads,
+# and whether the sheet was built), the renderer drew them on a surface (both
+# the depth-tested list and the one the scene's geometry covers, with the
+# sheet's upload state), and the pointer's badge state changed - the hovered and
+# pressed entity plus the brightness the style gives the mark under the pointer.
+ICON_QUADS_TOKEN = "[editor] icon quads"
+RENDER_ICON_QUADS_TOKEN = "[render] icon quads"
+BADGE_STATE_TOKEN = "[editor] badge state"
 PREVIEW_REQUESTED_TOKEN = "[editor] preview requested"
 PREVIEW_READY_TOKEN = "[editor] preview ready"
 # What a preview drew through: the renderer names the asset's kind and the
@@ -269,6 +285,9 @@ INSPECTOR_SECTION_RECT_TOKEN = "[editor] inspector section rect"
 INSPECTOR_ADD_RECT_TOKEN = "[editor] inspector add rect"
 INSPECTOR_ADD_OPENED_TOKEN = "[editor] inspector add opened"
 INSPECTOR_ADD_ENTRY_TOKEN = "[editor] inspector add entry"
+# The Inspector's top row: the circle icon and the entity's name, with the
+# font size the theme's heading style gave the name.
+INSPECTOR_HEADER_TOKEN = "[editor] inspector header"
 INSPECTOR_ROW_TOKEN = "[editor] inspector row"
 ACTIVE_VIEWPORT_TOKEN = "[editor] active viewport"
 CAMERA_GESTURE_TOKEN = "[editor] camera gesture applied"
@@ -320,6 +339,15 @@ ASSET_DELETE_REFUSED_TOKEN = "[editor] delete refused: a module's resources are 
 STANDALONE_TYPE_TOKEN = "[test] standalone type"
 SYSTEMS_DUMP_TOKEN = "[test] systems"
 SYSTEM_ROW_TOKEN = "[test] system"
+# The icons the loaded editor modules declared, one line per declaration, and
+# the icon a type resolves to. `dump icons <type>` prints the resolved line, so
+# a suite proves a declared icon is the one a surface would draw.
+ICONS_DUMP_TOKEN = "[test] icons"
+ICON_DECLARED_TOKEN = "[test] icon declared"
+ICON_RESOLVED_TOKEN = "[test] icon resolved"
+# One Entities row's icon strip: the icons of every component the entity
+# carries, in the order its archetype holds them.
+ENTITY_ROW_ICONS_TOKEN = "[editor] entity row icons"
 PAUSE_TOGGLED_TOKEN = "[editor] pause toggled"
 STEP_QUEUED_TOKEN = "[editor] step queued"
 SYSTEM_EDIT_QUEUED_TOKEN = "[editor] system edit queued"
@@ -327,6 +355,7 @@ CONTEXT_MENU_TOKEN = "[editor] context menu"
 NEW_ENTITY_TOKEN = "[editor] new entity queued"
 DELETE_ENTITY_TOKEN = "[editor] delete entity queued"
 SELECTION_FOLLOWED_TOKEN = "[editor] selection followed the move"
+SELECTION_FOLLOWED_CREATE_TOKEN = "[editor] selection followed the create"
 SELECTION_CLEARED_TOKEN = "[editor] selection cleared with the delete"
 COMMAND_FAILED_TOKEN = "[editor] command failed"
 PREFERENCES_DUMP_TOKEN = "[test] preferences"
@@ -366,6 +395,19 @@ SCENE_GRID_TOKEN = "[test] scene grid"
 SCENE_GRID_STATE_TOKEN = "[editor] scene grid"
 GIZMOS_TOKEN = "[test] gizmos"
 GIZMO_TOKEN = "[test] gizmo"
+GIZMO_OVERRIDE_TOKEN = "[test] gizmo override"
+# The navigation gizmo: its rectangle once per placement, one line per part, the
+# request a press queued, and the camera state `dump cameras` reports.
+NAVIGATION_GIZMO_TOKEN = "[editor] navigation gizmo"
+NAVIGATION_ITEM_TOKEN = "[editor] navigation item"
+NAVIGATION_CLICK_TOKEN = "[editor] navigation click"
+NAVIGATION_SNAP_STARTED_TOKEN = "[editor] navigation snap started"
+NAVIGATION_SNAP_FINISHED_TOKEN = "[editor] navigation snap finished"
+NAVIGATION_PROJECTION_TOKEN = "[editor] navigation projection"
+NAVIGATION_ZOOM_TOKEN = "[editor] navigation zoom"
+NAVIGATION_AUTO_PERSPECTIVE_TOKEN = "[editor] navigation auto perspective"
+CAMERAS_TOKEN = "[test] cameras"
+CAMERA_TOKEN = "[test] camera"
 GIZMOS_STATE_TOKEN = "[editor] gizmos"
 GIZMO_TYPE_STATE_TOKEN = "[editor] gizmo type"
 GIZMO_VISIBILITY_WRITTEN_TOKEN = "[editor] gizmo visibility written"
@@ -495,6 +537,30 @@ GIZMOS_PATTERN = log_layout.message_then_fields_pattern(
 GIZMO_PATTERN = log_layout.message_then_fields_pattern(
     re.escape(GIZMO_TOKEN),
     r'\s+gizmo_type="?([^"\s]+)"?\s+owner="?([^"\s]+)"?\s+when=(\w+)\s+visible=(true|false)\s+drew=(\d+)\s+source="?(\w+)"?\s+source_owner="?([^"\s]*)"?',
+)
+# One override an editor crate registered: the type it draws for, its owner,
+# whether it replaces or adds to the declared drawing, when it draws, whether
+# an editor hid the type, how many entities it drew last frame, and whether an
+# artifact declares that type at all. An override for an undeclared type draws
+# all the same, which is why the lines stand beside the declared rows.
+GIZMO_OVERRIDE_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(GIZMO_OVERRIDE_TOKEN),
+    r'\s+gizmo_type="?([^"\s]+)"?\s+owner="?([^"\s]+)"?\s+mode="?(replace|add)"?\s+when=(\w+)\s+visible=(true|false)\s+drew=(\d+)\s+declared=(true|false)',
+)
+# One navigation-gizmo part: the view it belongs to, the axis or row it is, and
+# the rectangle the shell placed it in.
+NAVIGATION_ITEM_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(NAVIGATION_ITEM_TOKEN),
+    r'\s+view=(\d+)\s+item="([^"]*)"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)',
+)
+# What a press on the figure queued, as the executable logs it.
+NAVIGATION_CLICK_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(NAVIGATION_CLICK_TOKEN), r'\s+view=(\d+)\s+request="([^"]*)"'
+)
+# One scene view's camera as `dump cameras` reports it.
+CAMERA_PATTERN = log_layout.message_then_fields_pattern(
+    re.escape(CAMERA_TOKEN),
+    r'\s+view=(\d+)\s+yaw=(-?[0-9.eE+]+)\s+pitch=(-?[0-9.eE+]+)\s+distance=(-?[0-9.eE+]+)\s+orthographic=(true|false)\s+height=(-?[0-9.eE+]+)\s+pivot_x=(-?[0-9.eE+]+)\s+pivot_y=(-?[0-9.eE+]+)\s+pivot_z=(-?[0-9.eE+]+)',
 )
 # The passes an owner appended after a surface's chain, by the surface the
 # renderer drew them on: an editor's own view, or the game's surface. The list

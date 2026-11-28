@@ -27,7 +27,7 @@
 // Current crate
 use super::*;
 use pill_editor_core::tools;
-use pill_renderer_api::gizmos::GizmoRegistry;
+use pill_renderer_api::gizmos::{GizmoOverrideMode, GizmoRegistry};
 
 // =============================================================================
 // Scripted Refusals
@@ -179,7 +179,7 @@ impl EditorWindow {
     pub(super) fn dump_browser(&mut self) {
         let folder = {
             let world = self.host.host_mut().engine_mut().world_mut();
-            match world.get_resource::<EguiShellState>() {
+            match world.get_resource::<EditorShellState>() {
                 Some(state) => state.browser.folder.clone(),
                 None => String::new(),
             }
@@ -372,8 +372,45 @@ impl EditorWindow {
         );
     }
 
-    /// Logs every registered component gizmo: its type, when it draws, whether
-    /// an editor hid it, and how many entities it drew in the last frame.
+    /// Logs the icons the loaded editor modules declared, and with `probe` set,
+    /// the icon the named type resolves to.
+    ///
+    /// A declaration is what a surface draws, so the probe answers the same
+    /// question the Entities row, the Inspector and the Assets panel ask: the
+    /// declared icon when there is one, and the type name's guess otherwise.
+    pub(super) fn dump_icons(&mut self, probe: Option<&str>) {
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let declared = pill_editor_core::editor_icons::icon_registry(world)
+            .cloned()
+            .unwrap_or_default();
+        info!(
+            target: telemetry_target::EDITOR,
+            count = declared.declarations().len(),
+            "[test] icons"
+        );
+        for declaration in declared.declarations() {
+            info!(
+                target: telemetry_target::EDITOR,
+                r#type = declaration.type_name.as_str(),
+                icon = declaration.icon.name(),
+                badge = declaration.badge,
+                "[test] icon declared"
+            );
+        }
+        if let Some(type_name) = probe {
+            let resolved =
+                pill_editor_core::editor_icons::resolved_component_icon(&declared, type_name);
+            info!(
+                target: telemetry_target::EDITOR,
+                r#type = type_name,
+                icon = resolved.name(),
+                declared = declared.icon_of(type_name).is_some(),
+                "[test] icon resolved"
+            );
+        }
+    }
+
+    /// Logs every component gizmo's registration and last frame's drawing.
     ///
     /// The line also names the surfaces that show the drawing: the frame's
     /// editor views, which are the surfaces that draw the editor's own items. A
@@ -440,6 +477,55 @@ impl EditorWindow {
                 "[test] gizmo"
             );
         }
+        // Overrides are listed on their own lines: one may name a type nothing
+        // declares, which the pass draws all the same, and a declared entry's
+        // row then says `source=override` rather than reporting what drew.
+        for over in registry.overrides() {
+            let declared = registry
+                .entries()
+                .iter()
+                .any(|entry| entry.type_name == over.type_name);
+            info!(
+                target: telemetry_target::EDITOR,
+                gizmo_type = %over.type_name,
+                owner = %over.owner,
+                mode = match over.mode {
+                    GizmoOverrideMode::Replace => "replace",
+                    GizmoOverrideMode::Add => "add",
+                },
+                when = %over.when.label(),
+                visible = registry.is_type_visible(&over.type_name),
+                drew = over.drew_last_frame(),
+                declared,
+                "[test] gizmo override"
+            );
+        }
+    }
+
+    /// Logs every scene view's camera: where it looks, how far the eye is, and
+    /// which projection it draws with. The navigation gizmo moves these, so a
+    /// suite reads the result here rather than inferring it from pixels.
+    pub(super) fn dump_cameras(&mut self) {
+        info!(
+            target: telemetry_target::EDITOR,
+            count = self.cameras.len(),
+            "[test] cameras"
+        );
+        for (view, camera) in self.cameras.iter().enumerate() {
+            info!(
+                target: telemetry_target::EDITOR,
+                view,
+                yaw = camera.yaw,
+                pitch = camera.pitch,
+                distance = camera.distance,
+                orthographic = camera.orthographic,
+                height = camera.orthographic_height,
+                pivot_x = camera.pivot[0],
+                pivot_y = camera.pivot[1],
+                pivot_z = camera.pivot[2],
+                "[test] camera"
+            );
+        }
     }
 
     /// Logs the play session's state: the run mode, the pause flag and the
@@ -476,7 +562,7 @@ impl EditorWindow {
             return;
         };
         let panel_budget = world
-            .get_resource::<EguiShellState>()
+            .get_resource::<EditorShellState>()
             .map(|state| state.panel_budget.clone())
             .unwrap_or_default();
         info!(
@@ -716,7 +802,7 @@ impl EditorWindow {
     /// Logs the Statistics tab's numbers, for the suites.
     pub(super) fn dump_stats(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(shell_state) = world.get_resource::<EguiShellState>() else {
+        let Some(shell_state) = world.get_resource::<EditorShellState>() else {
             return;
         };
         let stats = &shell_state.stats;
@@ -775,7 +861,7 @@ impl EditorWindow {
     /// one line per leaf and one line per popped-out tab.
     pub(super) fn dump_tabs(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(shell_state) = world.get_resource::<EguiShellState>() else {
+        let Some(shell_state) = world.get_resource::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "[editor] dump needs the shell module's state"
@@ -885,7 +971,7 @@ impl EditorWindow {
             .host_mut()
             .engine_mut()
             .world_mut()
-            .get_resource::<EguiShellState>()
+            .get_resource::<EditorShellState>()
             .map_or(0, |state| state.frame_index);
         info!(
             target: telemetry_target::EDITOR,
@@ -928,8 +1014,7 @@ impl EditorWindow {
             views = published.view_count,
             "[test] viewport state"
         );
-        for view in 0..self.views.len() {
-            let camera = self.cameras[view];
+        for (view, camera) in self.cameras.iter().enumerate().take(self.views.len()) {
             let eye = camera.eye();
             let pivot = camera.pivot;
             info!(
@@ -949,7 +1034,7 @@ impl EditorWindow {
     pub(super) fn dump_windows(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let windows = world
-            .get_resource::<EguiShellState>()
+            .get_resource::<EditorShellState>()
             .map(|state| state.panel_windows.windows.clone())
             .unwrap_or_default();
         info!(
@@ -1163,6 +1248,15 @@ impl EditorWindow {
             // next frame carries must match what the shell just saw.
             self.shell_cursor = Some(position);
         }
+        if let InputEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+        } = &event
+        {
+            // A scripted press anchors a caption-strip resize the same way a
+            // real one does.
+            self.track_left_button(*state);
+        }
         self.host
             .host_mut()
             .engine_mut()
@@ -1269,6 +1363,8 @@ impl EditorWindow {
                 Dump::Viewport => self.dump_viewport(),
                 Dump::Grid => self.dump_grid(),
                 Dump::Gizmos => self.dump_gizmos(),
+                Dump::Icons { probe } => self.dump_icons(probe.as_deref()),
+                Dump::Cameras => self.dump_cameras(),
                 Dump::Play => self.dump_play(),
                 Dump::Assets => self.dump_assets(),
                 Dump::EngineAssets => self.dump_engine_assets(),
@@ -1501,7 +1597,7 @@ impl EditorWindow {
     pub(super) fn scripted_browser(&mut self, folder: &str) {
         let folder = if folder == "root" { "" } else { folder };
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(shell_state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "[editor] browser navigation needs the shell module's state"
@@ -1624,7 +1720,7 @@ impl EditorWindow {
             return;
         };
         let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
             state.console_filters.minimum_level = minimum_level;
         }
         info!(
@@ -1638,7 +1734,7 @@ impl EditorWindow {
     /// filter.
     pub(super) fn scripted_console_search(&mut self, text: String) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
             state.console_filters.search = text.clone();
         }
         info!(
@@ -1652,7 +1748,7 @@ impl EditorWindow {
     /// field does.
     pub(super) fn scripted_dialog_set_name(&mut self, dialog_name: &str) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
             match state.asset_dialog.as_mut() {
                 Some(AssetDialog::Create { name: field, .. })
                 | Some(AssetDialog::Rename { name: field, .. }) => {
@@ -1674,7 +1770,7 @@ impl EditorWindow {
     /// written, so a suite's typo cannot create the wrong kind of file.
     pub(super) fn scripted_dialog_set_type(&mut self, type_name: &str) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             return;
         };
         let Some(AssetDialog::Create {
@@ -1706,7 +1802,7 @@ impl EditorWindow {
         let mut dialog = {
             let world = self.host.host_mut().engine_mut().world_mut();
             world
-                .get_resource_mut::<EguiShellState>()
+                .get_resource_mut::<EditorShellState>()
                 .and_then(|state| state.asset_dialog.take())
         };
         if dialog.is_none() {
@@ -1734,7 +1830,7 @@ impl EditorWindow {
         // Step 3: Store the dialog back as the submit left it. An accepted
         // submit leaves none, so the window closes.
         let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(shell_state) = world.get_resource_mut::<EguiShellState>() {
+        if let Some(shell_state) = world.get_resource_mut::<EditorShellState>() {
             shell_state.asset_dialog = dialog;
         }
     }
@@ -2442,7 +2538,7 @@ impl EditorWindow {
     pub(super) fn scripted_new_scene_view(&mut self) -> Result<(), String> {
         let scene_view_choice = {
             let world = self.host.host_mut().engine_mut().world_mut();
-            world.get_resource::<EguiShellState>().map(|state| {
+            world.get_resource::<EditorShellState>().map(|state| {
                 (
                     state.dock.next_scene_view(),
                     state.dock.can_open_scene_view(),
@@ -2482,7 +2578,7 @@ impl EditorWindow {
     /// same action path.
     pub(super) fn scripted_palette(&mut self, request: PaletteRequest) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(shell_state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
             return;
         };
         match request {
@@ -2682,7 +2778,7 @@ impl EditorWindow {
     /// button does.
     pub(super) fn scripted_panel_window(&mut self, slot: u16, id: &str) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(shell_state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "[editor] panel window request needs the shell module's state"
@@ -2789,7 +2885,7 @@ impl EditorWindow {
         let world = self.host.host_mut().engine_mut().world_mut();
         // A shell that is not attached yet is a passing moment, not a refused
         // line.
-        let Some(shell_state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "[editor] popout needs the shell module's state"
@@ -3230,7 +3326,7 @@ impl EditorWindow {
         match action {
             ToolbarAction::Create => {
                 let world = self.host.host_mut().engine_mut().world_mut();
-                if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+                if let Some(state) = world.get_resource_mut::<EditorShellState>() {
                     assets::open_create(
                         &mut state.asset_dialog,
                         &selection,
@@ -3241,7 +3337,7 @@ impl EditorWindow {
             }
             ToolbarAction::Rename => {
                 let world = self.host.host_mut().engine_mut().world_mut();
-                if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+                if let Some(state) = world.get_resource_mut::<EditorShellState>() {
                     assets::open_rename(&mut state.asset_dialog, &selection, &asset_rows);
                 }
             }

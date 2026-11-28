@@ -403,6 +403,16 @@ COLOUR_LITERAL_ALLOWLIST = (
         "an untinted image",
     ),
     ("shell/bar.rs", "Color32::TRANSPARENT", "clearing a fill"),
+    (
+        "shell/caption.rs",
+        "Color32::WHITE",
+        "the glyph over the close button's destructive wash",
+    ),
+    (
+        "shell/caption.rs",
+        "Color32::TRANSPARENT",
+        "no wash while the pointer is elsewhere",
+    ),
     ("shell/tests.rs", "Color32::WHITE", "a test's untinted image"),
     (
         "pill_ui_kit/src/style.rs",

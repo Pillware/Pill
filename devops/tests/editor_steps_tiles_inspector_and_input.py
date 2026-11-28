@@ -8,6 +8,7 @@ import re
 
 from core import log_layout
 from core.editor_log_tokens import (
+    BADGE_STATE_TOKEN,
     COMMAND_NO_ACTION_TOKEN,
     CONSOLE_DUMP_TOKEN,
     CONSOLE_FILTER_TOKEN,
@@ -27,6 +28,8 @@ from core.editor_log_tokens import (
     HISTORY_PUSH_TOKEN,
     HISTORY_REDO_TOKEN,
     HISTORY_UNDO_TOKEN,
+    ICON_QUADS_TOKEN,
+    INSPECTOR_HEADER_TOKEN,
     KEY_INJECTED_TOKEN,
     MENU_ACTION_TOKEN,
     OUTLINE_CLEARED_TOKEN,
@@ -38,6 +41,7 @@ from core.editor_log_tokens import (
     PREVIEW_DREW_TOKEN,
     PREVIEW_READY_TOKEN,
     PREVIEW_REQUESTED_TOKEN,
+    RENDER_ICON_QUADS_TOKEN,
     SCENE_BADGE_RECT_TOKEN,
     SCENE_BADGE_TOKEN,
     SCENE_PICK_HANDLE_TOKEN,
@@ -62,6 +66,11 @@ from editor_step_support import (
     wait_for_frame_advance,
     write_preview_material,
 )
+
+# The default theme's body text size. The Inspector's header has to draw its
+# name larger than a body row - that is the change this area proves - so the
+# comparison is against the size every other row uses.
+BODY_TEXT_SIZE = 13.0
 
 
 def run_tiles_inspector_and_input_steps(state: StepState) -> None:
@@ -163,6 +172,38 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         begin,
     )
     print_ok(f"scene badge {badge_entity} clicked at ({badge_x:.0f}, {badge_y:.0f})")
+
+    # The scene icons: the renderer draws the badges in the scene's own depth,
+    # so a mark the geometry hides is dimmed and checkered instead of being
+    # painted over the picture. Three lines tell the story before any pixel
+    # does - the executable published the quads and the sheet, the renderer drew
+    # them on a surface (both the depth-tested list and the covered one), and
+    # the pointer's hover and press reached the marks as a brighter style.
+    # The first two lines are published once per change, so they may already be
+    # in the log: they are read from the whole run rather than from a point in it.
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(ICON_QUADS_TOKEN), r"\s+surfaces=[1-9]\d*\s+quads=[1-9]\d*\s+sheet=true"),
+        60,
+        "the executable's icon quads",
+    )
+    print_ok("the executable published its icon quads")
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(RENDER_ICON_QUADS_TOKEN), r"\s+surface=\d+\s+drawn=[1-9]\d*\s+covered=[1-9]\d*\s+sheet=(true|false)"),
+        60,
+        "the renderer's icon quads",
+    )
+    rendered = re.search(
+        log_layout.message_then_fields_pattern(re.escape(RENDER_ICON_QUADS_TOKEN), r"\s+surface=\d+\s+drawn=(\d+)\s+covered=(\d+)\s+sheet=(true|false)"),
+        session.read_since(0),
+    )
+    assert rendered, "the renderer's icon line carried no counts"
+    drawn_icons = int(rendered.group(1))
+    covered_icons = int(rendered.group(2))
+    print_ok(
+        "the renderer drew {} icon quads, {} of them also queued for the covered pass".format(
+            drawn_icons, covered_icons
+        )
+    )
     # The badge moved the shared selection; the steps below read the
     # entity the scene pick made, so it goes back on it here.
     restored = session.length()
@@ -172,6 +213,108 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         60,
         "the picked entity selected again",
         restored,
+    )
+
+    # The pointer's answer on a mark: a hover brightens an icon and a press
+    # brightens it further, while a selected entity keeps the selection's colour
+    # whatever the pointer does - so this drives a badge whose entity is not the
+    # one the selection holds. The state reaches the marks a frame later (the
+    # renderer builds the picture before the shell reports the pointer), so each
+    # state is read from its own line rather than assumed on the frame the move
+    # was sent.
+    badged_entities = re.findall(
+        log_layout.message_then_fields_pattern(
+            re.escape(SCENE_BADGE_RECT_TOKEN), r"\s+view=\d+\s+entity=(\S+)\s+min_x="
+        ),
+        session.read_since(state.badge_begin),
+    )
+    pointer_entity = next(
+        (entity for entity in badged_entities if entity != state.picked_entity), None
+    )
+    assert pointer_entity, "no badge belonged to an entity the selection does not hold"
+    pointer_rect = newest_badge_rect(session, pointer_entity, state.badge_begin)
+    pointer_x = (pointer_rect[0] + pointer_rect[2]) * 0.5
+    pointer_y = (pointer_rect[1] + pointer_rect[3]) * 0.5
+    # The click above left the pointer on a badge, and the state line only
+    # reports a change: leaving first makes the hover below a transition the log
+    # carries. The pointer is parked somewhere in the shell's own chrome, where
+    # no badge is.
+    previous_states = re.findall(
+        log_layout.message_then_fields_pattern(
+            re.escape(BADGE_STATE_TOKEN), r"\s+hot=(\S+)\s+hot_brightness=([\d.]+)\s+pressed=(\S+)"
+        ),
+        session.read_since(0),
+    )
+    if previous_states and previous_states[-1][0] != "none":
+        cleared = session.length()
+        session.send("hover ui 5 5")
+        session.wait(
+            log_layout.message_then_fields_pattern(
+                re.escape(BADGE_STATE_TOKEN), r"\s+hot=none\s+hot_brightness=[\d.]+\s+pressed=none"
+            ),
+            30,
+            "the pointer leaving the badge it clicked",
+            cleared,
+        )
+    hover_pattern = log_layout.message_then_fields_pattern(
+        re.escape(BADGE_STATE_TOKEN),
+        rf"\s+hot={re.escape(pointer_entity)}\s+hot_brightness=([\d.]+)\s+pressed=none",
+    )
+    hover_begin = session.length()
+    session.send(f"hover ui {pointer_x:.0f} {pointer_y:.0f}")
+    session.wait(hover_pattern, 30, "the badge the pointer is over", hover_begin)
+    hovered = re.search(hover_pattern, session.read_since(hover_begin))
+    assert hovered, "the hover's line carried no brightness"
+    hovered_brightness = float(hovered.group(1))
+    print_ok("hovering badge {} brightened it to {:.2f}".format(pointer_entity, hovered_brightness))
+
+    # A press is the gesture the suite already uses on the panels' drag handles:
+    # the button goes down on the mark, moves nothing and comes back up, so the
+    # frames in between are the ones a pressed icon is drawn on.
+    press_pattern = log_layout.message_then_fields_pattern(
+        re.escape(BADGE_STATE_TOKEN),
+        rf"\s+hot={re.escape(pointer_entity)}\s+hot_brightness=([\d.]+)\s+pressed={re.escape(pointer_entity)}",
+    )
+    press_begin = session.length()
+    session.send(f"drag {pointer_x:.0f} {pointer_y:.0f} {pointer_x:.0f} {pointer_y:.0f}")
+    session.wait(press_pattern, 30, "the badge being pressed", press_begin)
+    pressed = re.search(press_pattern, session.read_since(press_begin))
+    assert pressed, "the press's line carried no brightness"
+    pressed_brightness = float(pressed.group(1))
+    assert pressed_brightness > hovered_brightness, (
+        "a press has to read stronger than a hover: {} -> {}".format(
+            hovered_brightness, pressed_brightness
+        )
+    )
+    print_ok(
+        "pressing badge {} brightened it further, to {:.2f}".format(
+            pointer_entity, pressed_brightness
+        )
+    )
+
+    # The pointer leaving returns the mark to its idle style, the quietest a
+    # badge is ever drawn.
+    clear_begin = session.length()
+    session.send("hover ui 5 5")
+    session.wait(
+        log_layout.message_then_fields_pattern(
+            re.escape(BADGE_STATE_TOKEN), r"\s+hot=none\s+hot_brightness=[\d.]+\s+pressed=none"
+        ),
+        30,
+        "the pointer leaving the badge",
+        clear_begin,
+    )
+    print_ok("the pointer left the badge and the mark went back to its idle style")
+    # The press above clicked the badge, so the selection is the entity that
+    # badge marks; the steps below read the entity the scene pick made, and it
+    # goes back on it here.
+    pressed_begin = session.length()
+    session.send(f"select entity {state.picked_entity}")
+    session.wait(
+        log_layout.message_then_fields_pattern(re.escape(SELECTION_CHANGED_TOKEN), rf"\s+entity={re.escape(state.picked_entity)}"),
+        60,
+        "the picked entity selected again after the icon press",
+        pressed_begin,
     )
 
     # The asset previews: the preference turns them on,
@@ -298,6 +441,31 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         "the inspector saw no components: {}".format(match.group(0))
     )
     print_ok(f"inspector detail {state.picked_entity} components={match.group(1)}")
+
+    # The Inspector's top row is its subject: a circle icon at the heading's
+    # size beside the entity's name, which is drawn larger than a body row.
+    # The shell reports the row's geometry and both sizes once per placement.
+    header_pattern = (
+        log_layout.message_then_fields_pattern(
+            re.escape(INSPECTOR_HEADER_TOKEN),
+            r"\s+x=(-?[0-9.]+)\s+y=(-?[0-9.]+)\s+width=([0-9.]+)\s+height=([0-9.]+)"
+            r"\s+icon=([0-9.]+)\s+font=([0-9.]+)",
+        )
+    )
+    # The header reports once per placement, so it may already be in the log
+    # from an earlier frame: search the whole log rather than from `begin`.
+    header_line = session.wait(header_pattern, 60, "the inspector header")
+    header = session.find(header_pattern, 0)
+    icon_size = float(header.group(5))
+    font_size = float(header.group(6))
+    assert icon_size > 0.0, f"the header drew no circle: {header.group(0)}"
+    assert icon_size == font_size, (
+        "the circle is not the heading's size: {}".format(header.group(0))
+    )
+    assert font_size > BODY_TEXT_SIZE, (
+        "the entity's name is not larger than a body row: {}".format(header.group(0))
+    )
+    print_ok(f"inspector header circle={icon_size} name={font_size}")
 
     # The Inspector's rows are editable: a scripted `edit
     # array` mirrors a DragValue edit on the entity's component fields.

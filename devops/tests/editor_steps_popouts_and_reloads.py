@@ -12,7 +12,7 @@ from core.editor_log_tokens import (
     DOCK_LEAF_PATTERN,
     DOCK_POPOUT_TOKEN,
     EDITOR_THEME_APPLIED_TOKEN,
-    EGUI_SHELL_LOADED_TOKEN,
+    EDITOR_SHELL_LOADED_TOKEN,
     EGUI_TAB_UNDOCKED_TOKEN,
     EXTENSION_RELOAD_TOKEN,
     FIELD_TOKEN,
@@ -359,7 +359,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
     # loaded token after waiting for the reload would already include it
     # and wait for one occurrence that never comes.
     reloads = occurrence_count(session, re.escape(EXTENSION_RELOAD_TOKEN))
-    loads = occurrence_count(session, re.escape(EGUI_SHELL_LOADED_TOKEN))
+    loads = occurrence_count(session, re.escape(EDITOR_SHELL_LOADED_TOKEN))
     claims = occurrence_count(session, re.escape(SHELL_CONTEXT_CLAIMED_TOKEN))
     # The theme the executable resolved before the reload: a reloaded
     # shell seeds its applied generation from the record, so it installs
@@ -370,7 +370,7 @@ def run_popouts_and_reloads_steps(state: StepState) -> None:
         re.escape(EXTENSION_RELOAD_TOKEN), reloads + 1, 180, "shell reload"
     )
     session.wait_occurrence(
-        re.escape(EGUI_SHELL_LOADED_TOKEN), loads + 1, 180, "shell reloaded"
+        re.escape(EDITOR_SHELL_LOADED_TOKEN), loads + 1, 180, "shell reloaded"
     )
     # The reloaded generation claims the shared egui context before it
     # draws: whatever the previous generation left in egui's temporary

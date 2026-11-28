@@ -6,6 +6,8 @@
 //!   entity-reference field.
 //! - `entity_rows` and `entity_row_label`: the rows the tab lists, from the
 //!   snapshot's entity list.
+//! - `entity_row_icons`: the icons a row draws, one per component the entity
+//!   carries.
 //! - `entity_row_height`: the one height every row has.
 //! - `entities_tab`: the rows on screen with their selection and context
 //!   menus, and the empty strip below the last one.
@@ -19,6 +21,7 @@
 //! nothing to point at there.
 
 // Current crate
+#[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
@@ -83,6 +86,60 @@ pub fn entity_row_height(ui: &egui::Ui) -> f32 {
     let text_height = ui.text_style_height(&egui::TextStyle::Button);
     let padded_height = text_height + 2.0 * ui.spacing().button_padding.y;
     padded_height.max(ui.spacing().interact_size.y)
+}
+
+/// The icons one Entities row draws, one per component the entity carries, in
+/// the order its archetype holds them.
+///
+/// Every icon surface asks the same registry, so a component's icon here is the
+/// one its Inspector section and its scene badge draw.
+pub fn entity_row_icons(snapshot: &EditorSnapshot, entry: &EntityListEntry) -> Vec<icons::Icon> {
+    entry
+        .component_types
+        .iter()
+        .map(|type_name| editor_icons::resolved_component_icon(&snapshot.icons, type_name))
+        .collect()
+}
+
+/// Draws one icon of a row's strip at the height of the row's text.
+///
+/// The strip is painted rather than added as a widget: a click on it belongs to
+/// the row, which senses the whole row's rectangle. It follows the row's label,
+/// so a person reads the entity first and its components second.
+pub fn draw_entity_row_icon(ui: &mut egui::Ui, icon: icons::Icon, selected: bool) {
+    let side = ui.text_style_height(&egui::TextStyle::Button);
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::hover());
+    let ink = if selected {
+        style::text_strong()
+    } else {
+        style::text_muted()
+    };
+    icons::paint_duotone(ui.painter(), rect, icon, ink);
+}
+
+/// Logs a row's icon strip once per change, so a suite can assert what the row
+/// draws without reading a pixel.
+pub fn remember_entity_row_icons(
+    session: &mut InspectorSession,
+    entity: Entity,
+    icons: &[icons::Icon],
+) {
+    if !session.log_rects {
+        return;
+    }
+    let names: Vec<&str> = icons.iter().map(|icon| icon.name()).collect();
+    let strip = names.join(",");
+    let entity_key = entity.to_string();
+    if !session.entity_row_icons.remember(entity_key, &strip) {
+        return;
+    }
+    pill_core::debug!(
+        target: telemetry_target::EDITOR,
+        entity = %entity,
+        count = icons.len(),
+        icons = strip.as_str(),
+        "[editor] entity row icons"
+    );
 }
 
 /// Adds the entity menu's rows to `ui` and queues the recorded edit of the one
@@ -173,7 +230,20 @@ pub fn entities_tab(
         for entry in &snapshot.entities[visible_rows] {
             let entity = entry.entity;
             let selected = selection.contains(entity);
-            let label_response = ui.selectable_label(selected, entity_row_label(entry));
+            // Step 1: the row itself - its label, then one icon per component
+            // the entity carries. The strip is painted, so a press anywhere on
+            // it is the row's press.
+            let row_icons = entity_row_icons(snapshot, entry);
+            let row = ui.horizontal(|ui| {
+                let label = ui.selectable_label(selected, entity_row_label(entry));
+                for icon in &row_icons {
+                    draw_entity_row_icon(ui, *icon, selected);
+                }
+                label
+            });
+            let label_response = row.inner;
+            let row_rect = row.response.rect;
+            remember_entity_row_icons(session, entity, &row_icons);
             // The selected row: egui fills it with the theme's `selection`
             // colour, and the accent bar marks its left edge.
             if selected {
@@ -183,7 +253,7 @@ pub fn entities_tab(
             // that moves carries the entity to a reference field, and a press
             // that does not is the row's click.
             let row_interaction = ui.interact(
-                label_response.rect,
+                row_rect,
                 label_response.id.with("dragged-entity"),
                 egui::Sense::click_and_drag(),
             );

@@ -35,7 +35,7 @@ sys.path.insert(0, str(DEVOPS_ROOT))
 from core.editor_log_tokens import (  # noqa: E402
     DOCK_DUMP_PATTERN,
     EGUI_EDITOR_BINARY,
-    EGUI_SHELL_LOADED_TOKEN,
+    EDITOR_SHELL_LOADED_TOKEN,
     EDITOR_WINDOW_CREATED_TOKEN,
     FRAME_HEARTBEAT_TOKEN,
     PROJECT_RELOAD_TOKEN,
@@ -132,7 +132,7 @@ def run_reload_steps(binary: Path) -> None:
             re.escape(EDITOR_WINDOW_CREATED_TOKEN), 180, "the editor window"
         )
         session.wait_for_match(
-            re.escape(EGUI_SHELL_LOADED_TOKEN), 180, "the shell load"
+            re.escape(EDITOR_SHELL_LOADED_TOKEN), 180, "the shell load"
         )
         run_reload_rounds(session)
         report_no_unmapping(session.read_log())

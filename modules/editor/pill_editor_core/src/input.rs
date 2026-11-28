@@ -10,7 +10,7 @@
 //!
 //! # Design
 //!
-//! The shell reads [`EguiShellInput::events`] and never the game's `Input`.
+//! The shell reads [`EditorShellInput::events`] and never the game's `Input`.
 //! A key typed into an Inspector field belongs to the UI, and a project
 //! system must not see it. The frontend sorts window events by window. The
 //! editor's own windows fill this list, and the game's window fills the
@@ -20,14 +20,17 @@
 //! list.
 
 // External crates
-use egui::{Event, ImeEvent, Modifiers, MouseWheelUnit, Pos2, RawInput, Rect, Vec2};
+use egui::{
+    Event, ImeEvent, Modifiers, MouseWheelUnit, Pos2, RawInput, Rect, Vec2, ViewportId,
+    ViewportInfo,
+};
 use pill_core::math::Vector2f;
 use pill_engine::input::{
     ButtonState, InputEvent, KeyCode, Modifiers as EngineModifiers, MouseButton, ScrollDelta,
 };
 
 // Current crate
-use crate::boundary::EguiShellInput;
+use crate::boundary::EditorShellInput;
 
 // =============================================================================
 // Types
@@ -174,7 +177,7 @@ impl EventReplayState {
 ///
 /// A scale factor that is zero or negative falls back to one, so the divisions
 /// stay finite.
-pub fn raw_input(shell_input: &EguiShellInput) -> RawInput {
+pub fn raw_input(shell_input: &EditorShellInput) -> RawInput {
     let scale_factor = if shell_input.scale_factor > 0.0 {
         shell_input.scale_factor
     } else {
@@ -206,11 +209,25 @@ pub fn raw_input(shell_input: &EguiShellInput) -> RawInput {
             Pos2::ZERO,
             Vec2::new(shell_input.screen_size.x, shell_input.screen_size.y),
         )),
+        viewports: root_viewport(scale_factor),
         time: Some(shell_input.time),
         focused: shell_input.focused,
         events: egui_events,
         ..Default::default()
     }
+}
+
+/// The root viewport at the display's scale, so egui draws a point as
+/// `scale_factor` physical pixels.
+pub fn root_viewport(scale_factor: f32) -> egui::ViewportIdMap<ViewportInfo> {
+    std::iter::once((
+        ViewportId::ROOT,
+        ViewportInfo {
+            native_pixels_per_point: Some(scale_factor),
+            ..Default::default()
+        },
+    ))
+    .collect()
 }
 
 /// Returns the egui pointer button for an engine mouse button.
@@ -374,7 +391,7 @@ mod tests {
 
     #[test]
     fn raw_input_carries_geometry_and_replays_the_events() {
-        let mut shell_input = EguiShellInput {
+        let mut shell_input = EditorShellInput {
             screen_size: Vector2f::new(800.0, 600.0),
             scale_factor: 2.0,
             focused: true,
@@ -387,6 +404,7 @@ mod tests {
             egui_input.screen_rect,
             Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)))
         );
+        assert_eq!(egui_input.viewport().native_pixels_per_point, Some(2.0));
         assert_eq!(egui_input.time, Some(12.5));
         assert!(egui_input.focused);
         // The shell reads its own event list, so a frame with no events has
@@ -400,7 +418,7 @@ mod tests {
 
     #[test]
     fn a_key_carries_the_modifiers_in_force_when_it_happened() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             events: vec![
                 InputEvent::ModifiersChanged {
                     modifiers: EngineModifiers {
@@ -441,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_button_press_lands_where_the_pointer_was() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             scale_factor: 2.0,
             events: vec![
                 InputEvent::CursorMoved {
@@ -472,7 +490,7 @@ mod tests {
 
     #[test]
     fn a_button_before_any_move_is_dropped() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             events: vec![InputEvent::MouseButton {
                 button: MouseButton::Left,
                 state: ButtonState::Released,
@@ -484,7 +502,7 @@ mod tests {
 
     #[test]
     fn a_seeded_cursor_places_a_release_that_has_no_move() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             scale_factor: 2.0,
             cursor: Some(Vector2f::new(200.0, 100.0)),
             events: vec![InputEvent::MouseButton {
@@ -508,7 +526,7 @@ mod tests {
 
     #[test]
     fn text_and_ime_commit_forward_to_egui() {
-        let shell_input = EguiShellInput {
+        let shell_input = EditorShellInput {
             events: vec![
                 InputEvent::TextInput {
                     text: "zzz".to_owned(),

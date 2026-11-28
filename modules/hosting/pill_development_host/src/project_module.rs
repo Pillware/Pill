@@ -175,8 +175,16 @@ mod loaded {
         ) -> Result<Self, HostError> {
             // Step 1: Build the module through the shared command runner.
             // Build before choosing a backend, so both use the same command
-            // runner, diagnostics, output validation and failure handling.
-            let output_path = build_project_module(workspace_root, config, None)?;
+            // runner, diagnostics, output validation and failure handling. The
+            // build is another thread's work, waited on here, so the splash
+            // keeps drawing while it runs.
+            let output_path = {
+                let workspace_root = workspace_root.to_path_buf();
+                let config = config.clone();
+                crate::startup_progress::run_while_ticking(move || {
+                    build_project_module(&workspace_root, &config, None)
+                })?
+            };
 
             // Step 2: Initialize the backend-specific runtime.
             match &config.backend {
@@ -184,8 +192,17 @@ mod loaded {
                     // Native build outputs cannot be loaded in place on Windows:
                     // the OS locks a mapped DLL. Load a uniquely named copy so the
                     // next compilation remains free to replace the original.
-                    let library =
-                        NativeLibrary::load_copy(&output_path, workspace_root, &config.name)?;
+                    let library = {
+                        let workspace_root = workspace_root.to_path_buf();
+                        let module_name = config.name.clone();
+                        crate::startup_progress::run_while_ticking(move || {
+                            NativeLibrary::load_copy(&output_path, &workspace_root, &module_name)
+                        })?
+                    };
+                    // The copy and the mapping block the thread that draws the
+                    // splash, so it gets a frame before the project's
+                    // registration runs.
+                    crate::startup_progress::tick();
 
                     // Native modules register their components and systems
                     // through the stable EngineApi table before the first frame

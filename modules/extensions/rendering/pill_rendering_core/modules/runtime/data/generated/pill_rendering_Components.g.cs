@@ -56,7 +56,7 @@ public partial struct PipelinePass
 
 namespace pill_rendering {
 
-[StructLayout(LayoutKind.Explicit, Size = 20)]
+[StructLayout(LayoutKind.Explicit, Size = 28)]
 public partial struct CameraComponent
 {
     [FieldOffset(0)] public byte Enabled;
@@ -64,6 +64,8 @@ public partial struct CameraComponent
     [FieldOffset(8)] public float VerticalFov;
     [FieldOffset(12)] public float Near;
     [FieldOffset(16)] public float Far;
+    [FieldOffset(20)] public byte Orthographic;
+    [FieldOffset(24)] public float OrthographicHeight;
     /// Live ABI bytes of this component row (safe code).
     public readonly Span<byte> Raw =>
         MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref Unsafe.AsRef(in this), 1));

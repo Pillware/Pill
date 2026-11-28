@@ -2798,6 +2798,9 @@ version = "0.1.0"
 dependencies = [
  "egui-wgpu",
  "miette",
+ "objc2 0.5.2",
+ "objc2-app-kit",
+ "objc2-foundation 0.2.2",
  "pill_core",
  "pill_core_macros",
  "pill_development_host",
@@ -2806,10 +2809,15 @@ dependencies = [
  "pill_input",
  "pill_player",
  "pill_renderer_api",
+ "pill_ui_frame",
  "pill_ui_theme",
+ "png",
  "serde_json",
  "thiserror 2.0.20",
  "tracing",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wgpu",
  "windows 0.58.0",
  "windows-core 0.58.0",
@@ -3049,6 +3057,18 @@ dependencies = [
  "pill_renderer_api",
  "pill_rendering",
  "pill_ui_frame",
+]
+
+[[package]]
+name = "pill_rendering_core_editor"
+version = "0.1.0"
+dependencies = [
+ "pill_core",
+ "pill_editor_core",
+ "pill_engine",
+ "pill_hot_scan",
+ "pill_renderer_api",
+ "pill_rendering",
 ]
 
 [[package]]

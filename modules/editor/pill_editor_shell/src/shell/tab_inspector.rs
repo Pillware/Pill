@@ -17,6 +17,7 @@
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
 // Current crate
+#[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
@@ -93,7 +94,7 @@ pub fn inspector_tab(
         .as_deref()
         .and_then(|name| snapshot.resources.iter().find(|view| view.name == name))
     {
-        resource_section(ui, view, pending);
+        resource_section(ui, &snapshot.icons, view, pending);
         return;
     }
     // The row log and the remembered rectangles belong to the entity on
@@ -172,6 +173,7 @@ pub fn inspector_tab(
                 &mut SettingsWalk {
                     assets: &snapshot.assets,
                     engine_assets: &snapshot.engine_assets,
+                    icons_declared: &snapshot.icons,
                     pending,
                     session,
                     overlay_regions,
@@ -195,9 +197,14 @@ pub fn inspector_tab(
     }
 }
 
-/// Draws the Inspector's top row: the selected entity's name, and the Add
-/// Component button aligned to the right. The button opens and closes the
+/// Draws the Inspector's top row: the entity's circle icon and name, and the
+/// Add Component button aligned to the right. The button opens and closes the
 /// popup that lists the components it can attach.
+///
+/// The row is the panel's subject rather than one more row, so the name takes
+/// the theme's heading style - a project's `.theme` decides its size - and the
+/// circle is drawn at that size beside it, in the same duotone form the
+/// component sections use.
 pub fn inspector_header(
     ui: &mut egui::Ui,
     snapshot: &EditorSnapshot,
@@ -206,16 +213,36 @@ pub fn inspector_header(
     overlay_regions: &mut Vec<ShellRect>,
     session: &mut InspectorSession,
 ) {
+    let mut row_geometry = None;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("entity {}", detail.entity)).strong());
+        // Step 1: the entity's mark, sized to the heading so the two line up
+        // when a theme changes the heading.
+        let heading = egui::TextStyle::Heading.resolve(ui.style());
+        let (icon_rect, _) =
+            ui.allocate_exact_size(egui::vec2(heading.size, heading.size), egui::Sense::hover());
+        icons::paint_duotone(
+            ui.painter(),
+            icon_rect,
+            icons::Icon::Circle,
+            ui.visuals().text_color(),
+        );
+        // Step 2: the name, in the heading style and strong enough to read as
+        // the panel's title.
+        let name = ui.label(
+            egui::RichText::new(format!("entity {}", detail.entity))
+                .text_style(egui::TextStyle::Heading)
+                .strong(),
+        );
+        row_geometry = Some((icon_rect.union(name.rect), icon_rect.width(), heading.size));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = ui
-                .add(
+            let button = kit::tooltip::on_hover_text(
+                ui.add(
                     icons::IconButton::new(icons::Icon::Plus, "")
                         .fixed_size(egui::vec2(24.0, 18.0))
                         .active(session.add_open),
-                )
-                .on_hover_text("Add Component");
+                ),
+                "Add Component",
+            );
             if session
                 .add_rect
                 .is_none_or(|logged| !LoggedRects::<String>::same_placement(logged, button.rect))
@@ -241,6 +268,30 @@ pub fn inspector_header(
             }
         });
     });
+    // Step 3: report the row once per placement, so a suite can prove the
+    // heading drew the circle at its own size without reading pixels.
+    if let Some((rect, icon_width, font_size)) = row_geometry {
+        if session
+            .header_row
+            .is_none_or(|(logged, logged_icon, logged_font)| {
+                !LoggedRects::<String>::same_placement(logged, rect)
+                    || logged_icon != icon_width
+                    || logged_font != font_size
+            })
+        {
+            session.header_row = Some((rect, icon_width, font_size));
+            pill_core::debug!(
+                target: telemetry_target::EDITOR,
+                x = rect.min.x,
+                y = rect.min.y,
+                width = rect.width(),
+                height = rect.height(),
+                icon = icon_width,
+                font = font_size,
+                "[editor] inspector header"
+            );
+        }
+    }
     if session.add_open {
         inspector_add_popup(ui, snapshot, detail, pending, overlay_regions, session);
     }
@@ -279,7 +330,10 @@ pub fn inspector_add_popup(
                             let response = ui.selectable_label(
                                 false,
                                 icons::rich(
-                                    inspector::component_icon(type_name),
+                                    editor_icons::resolved_component_icon(
+                                        &snapshot.icons,
+                                        type_name,
+                                    ),
                                     inspector::component_label(type_name),
                                 ),
                             );
@@ -364,8 +418,14 @@ pub fn entity_inspector(
     for component in &detail.components {
         let collapsed = session.collapsed.contains(&component.type_name);
         let command_count = header_commands(commands.commands, &component.type_name).count();
-        let (header, commands_rect) =
-            inspector_section_header(ui, component, collapsed, session, command_count);
+        let (header, commands_rect) = inspector_section_header(
+            ui,
+            &snapshot.icons,
+            component,
+            collapsed,
+            session,
+            command_count,
+        );
         // Drawn after the bar's own click area, so a command's button sits on
         // top of it and a click on the button never toggles the section.
         if let Some(commands_rect) = commands_rect {
@@ -418,6 +478,7 @@ pub fn entity_inspector(
         for cached in &mut rows {
             inspector_field_row(
                 ui,
+                &snapshot.icons,
                 detail.entity,
                 component,
                 &cached.row,
@@ -457,6 +518,7 @@ pub fn inspector_targets(
 /// response reports a click. The header logs its rectangle once per placement.
 pub fn inspector_section_header(
     ui: &mut egui::Ui,
+    icons_declared: &editor_icons::IconRegistry,
     component: &ComponentView,
     collapsed: bool,
     session: &mut InspectorSession,
@@ -491,7 +553,7 @@ pub fn inspector_section_header(
                 icons::paint_duotone(
                     ui.painter(),
                     icon_rect,
-                    inspector::component_icon(&component.type_name),
+                    editor_icons::resolved_component_icon(icons_declared, &component.type_name),
                     ui.visuals().text_color(),
                 );
                 ui.label(

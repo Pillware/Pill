@@ -66,13 +66,44 @@ pub mod bar;
 pub use bar::about_window;
 pub use bar::menu_bar;
 pub use bar::menu_body;
+pub use bar::play_band;
+pub use bar::play_band_corners;
+pub use bar::play_band_rect;
 pub use bar::play_button;
 pub use bar::play_toolbar;
 pub use bar::run_menu_action;
 pub use bar::run_play_control;
 pub use bar::MENU_TITLE_GAP;
+pub use bar::PLAY_BAND_PADDING;
 pub use bar::PLAY_BUTTON_GAP;
 pub use bar::PLAY_TOOLBAR_TOP;
+
+/// The [`caption`] module: the title strip's window buttons, drag zones and
+/// resize bands.
+pub mod caption;
+
+pub use caption::button_cells;
+pub use caption::caption_accent_line;
+pub use caption::caption_accent_rect;
+pub use caption::caption_bar;
+pub use caption::caption_close_hover;
+pub use caption::caption_edges;
+pub use caption::caption_strip;
+pub use caption::caption_title;
+pub use caption::caption_title_rect;
+pub use caption::drag_zones;
+pub use caption::edge_cursor;
+pub use caption::edge_strip;
+pub use caption::paint_glyph;
+pub use caption::window_button;
+pub use caption::CaptionButton;
+pub use caption::CAPTION_ACCENT_HEIGHT;
+pub use caption::CAPTION_BUTTON_WIDTH;
+pub use caption::CAPTION_DRAG_ZONE_MIN;
+pub use caption::CAPTION_GLYPH_SIDE;
+pub use caption::CAPTION_RESIZE_BORDER;
+pub use caption::CAPTION_RESTORE_OFFSET;
+pub use caption::CAPTION_TITLE_GAP;
 
 /// The [`palette`] module: the searchable command popup.
 pub mod palette;
@@ -198,6 +229,11 @@ pub mod toolbox_panel;
 
 pub use toolbox_panel::toolbox_overlay;
 
+/// The [`navigation_panel`] module: the navigation gizmo over a scene viewport.
+pub mod navigation_panel;
+
+pub use navigation_panel::navigation_overlay;
+
 /// The [`rows`] module: the one label/control row every tab draws its fields
 /// with.
 pub mod rows;
@@ -230,9 +266,12 @@ pub use settle::FrameRequests;
 /// The [`tab_entities`] module: the entities tab: the entity rows and their menu.
 pub mod tab_entities;
 
+pub use tab_entities::draw_entity_row_icon;
 pub use tab_entities::entities_tab;
 pub use tab_entities::entity_menu_items;
+pub use tab_entities::entity_row_icons;
 pub use tab_entities::entity_rows;
+pub use tab_entities::remember_entity_row_icons;
 pub use tab_entities::remember_hierarchy_row_rect;
 pub use tab_entities::DraggedEntity;
 
@@ -381,6 +420,9 @@ pub struct EditorTabViewer<'a> {
     /// The floating viewport toolboxes' session state: where each scene
     /// view's toolbox floats and what the log already reported.
     pub toolbox: &'a mut ToolboxSession,
+    /// The viewport navigation gizmos' session state: the rectangles their log
+    /// already reported.
+    pub navigation: &'a mut NavigationSession,
     /// The Inspector's collapsed sections and its logged geometry.
     pub inspector: &'a mut InspectorSession,
     /// The Assets tab's project browser: the folder its grid lists, the
@@ -388,8 +430,7 @@ pub struct EditorTabViewer<'a> {
     pub browser: &'a mut ProjectBrowser,
     /// The scene viewports' body rectangles this pass, in logical points, one
     /// slot per view index. The frontend places each viewport's child window
-    /// at its slot. The list is sized from the dock before the pass, so a view
-    /// the person just added already has a slot.
+    /// at its slot. The list is sized from the dock before the pass, so a view    /// the person just added already has a slot.
     pub scene_rects: Vec<Option<ShellRect>>,
     /// The game viewport's body rectangle this pass, in logical points; the
     /// frontend places the primary surface's child window at it.
@@ -399,6 +440,11 @@ pub struct EditorTabViewer<'a> {
     /// chips, the menus, the toasts and the dialogs all add their rectangles
     /// here.
     pub overlay_regions: Vec<ShellRect>,
+    /// The badge the pointer is over this pass, when it is over one: the
+    /// renderer draws the marks, so the state reaches it through the frame.
+    pub hot_badge: Option<pill_engine::Entity>,
+    /// The badge being pressed this pass, when one is.
+    pub pressed_badge: Option<pill_engine::Entity>,
     /// The editor's smoothed frame rate, for the scene's counter.
     pub frames_per_second: f32,
     /// The active tab of each leaf this pass, one entry per leaf. The tab bar
@@ -537,9 +583,9 @@ impl TabViewer for EditorTabViewer<'_> {
 // Grouping them would mean building a new struct on every frame.
 #[allow(clippy::too_many_arguments)]
 pub fn run_frame(
-    state: &mut EguiShellState,
-    shell_input: &EguiShellInput,
-    frame: &mut EguiShellFrame,
+    state: &mut EditorShellState,
+    shell_input: &EditorShellInput,
+    frame: &mut EditorShellFrame,
     snapshot: &EditorSnapshot,
     selection: &mut EditorSelection,
     pending: &mut PendingEditorCommands,
@@ -688,21 +734,17 @@ pub fn run_frame(
             );
         }
     }
-    // The tint the bar and the dock take while a session runs: nothing while
-    // editing, the theme's play colour while playing, and the stronger one
-    // while paused.
-    let play_tint =
-        pill_editor_core::style::play_tint(&snapshot.theme, snapshot.run_mode, snapshot.paused);
     // What the pass could not do while the dock and its tabs were borrowed.
     // Each tab and menu writes its request into this value where it is raised,
     // and `settle_pass` applies it after the pass.
     let mut deferred = pill_editor_shell::shell::FrameRequests::default();
     let mut panel_window_requests: Vec<(u16, PanelCommand)> = Vec::new();
-    let EguiShellState {
+    let EditorShellState {
         dock,
         asset_dialog,
         preferences_draft,
         toolbox,
+        navigation,
         browser,
         menubar,
         inspector,
@@ -748,11 +790,14 @@ pub fn run_frame(
         pending,
         preferences_draft,
         toolbox,
+        navigation,
         browser,
         inspector,
         scene_rects: vec![None; dock.scene_view_count()],
         game_rect: None,
         overlay_regions: Vec::new(),
+        hot_badge: None,
+        pressed_badge: None,
         frames_per_second: shell_input.frames_per_second,
         active_tabs: &active_tabs,
         console_filters,
@@ -790,20 +835,20 @@ pub fn run_frame(
             // The menu strip comes first, so the dock and every viewport rectangle
             // it reports start below it.
             menu_bar(ui, menubar, &mark, &mut viewer);
+            // The window has no system frame, so the strip is also its title
+            // bar: the window buttons and the drag zones sit over it. A
+            // frontend whose window somebody else owns draws neither.
+            if shell_input.has_caption {
+                caption_bar(ui.ctx(), menubar, shell_input, &mut viewer);
+            }
             // Tab bars carry the tabs and their close buttons only. With no
             // collapse chevron and no panel-level close-all button, a panel closes
             // exactly when its last tab closes.
             DockArea::new(dock.state_mut())
-                .style({
-                    let mut dock_style =
-                        style::dock_style(ui.ctx().global_style().as_ref(), &style::palette());
-                    // While a session runs the tab strips carry the play tint, so
-                    // the whole frame reads as the game's.
-                    if let Some(tint) = play_tint {
-                        dock_style.tab_bar.bg_fill = tint;
-                    }
-                    dock_style
-                })
+                .style(style::dock_style(
+                    ui.ctx().global_style().as_ref(),
+                    &style::palette(),
+                ))
                 .show_leaf_collapse_buttons(false)
                 .show_leaf_close_all_buttons(false)
                 .show_inside(ui, &mut viewer);
@@ -874,12 +919,19 @@ pub fn run_frame(
             // The quit prompt sits above everything while the executable holds
             // a quit back for unsaved work.
             pill_editor_shell::shell::quit_prompt_window(ui.ctx(), unsaved_work);
+            // The window's own edge: a drag there resizes it, last in the pass
+            // so the bands sit above everything the window's contents draw.
+            if shell_input.has_caption {
+                caption_edges(ui.ctx(), shell_input, &mut viewer);
+            }
         })
     };
     let mut shell_frame = frame_from_output(&context, output);
     shell_frame.scene_rects = std::mem::take(&mut viewer.scene_rects);
     shell_frame.game_rect = viewer.game_rect.take();
     shell_frame.overlay_regions = std::mem::take(&mut viewer.overlay_regions);
+    shell_frame.hot_badge = viewer.hot_badge;
+    shell_frame.pressed_badge = viewer.pressed_badge;
     // The pass's deferred requests live in `viewer.deferred`. Each tab and menu
     // wrote its request where it was raised, and the settle stage applies them
     // in the order the pass needs (its module docs say why each request sits
@@ -1093,6 +1145,7 @@ pub fn tab_body(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, tab: Editor
             }
             scene_context_menu(viewer, ui);
             scene_overlay(ui, viewer.frames_per_second, &mut viewer.overlay_regions);
+            navigation_overlay(viewer, ui, view);
             toolbox_overlay(viewer, ui, view);
             scene_badges(viewer, ui, view);
             scene_marquee(ui, viewer.marquee.as_ref(), view);

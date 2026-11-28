@@ -46,7 +46,7 @@ impl EditorWindow {
                 .copied()
                 .unwrap_or_default()
                 .0;
-            if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
                 state.previews.follow_renderer(generation);
             }
         }
@@ -62,7 +62,7 @@ impl EditorWindow {
         if !images.is_empty() {
             let versions = self.preview_versions();
             let world = self.host.host_mut().engine_mut().world_mut();
-            let Some(state) = world.get_resource_mut::<EguiShellState>() else {
+            let Some(state) = world.get_resource_mut::<EditorShellState>() else {
                 return;
             };
             for image in images {
@@ -109,7 +109,7 @@ impl EditorWindow {
         let versions = self.preview_versions();
         let waiting_keys: Vec<String> = {
             let world = self.host.host_mut().engine_mut().world_mut();
-            let Some(state) = world.get_resource::<EguiShellState>() else {
+            let Some(state) = world.get_resource::<EditorShellState>() else {
                 return;
             };
             state
@@ -152,7 +152,7 @@ impl EditorWindow {
         }
         if !skipped_keys.is_empty() {
             let world = self.host.host_mut().engine_mut().world_mut();
-            if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
                 for key in &skipped_keys {
                     state.previews.mark_refused(key);
                 }
@@ -293,7 +293,7 @@ impl EditorWindow {
         self.asset_entries = listing_rows;
         if tree_moved || requested_by_edit {
             let world = self.host.host_mut().engine_mut().world_mut();
-            if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
                 if tree_moved {
                     state.previews.retain_keys(&unchanged_keys);
                 } else {
@@ -636,7 +636,7 @@ impl EditorWindow {
     pub(super) fn drop_folder(&mut self) -> String {
         let world = self.host.host_mut().engine_mut().world_mut();
         let folder = world
-            .get_resource::<pill_editor_core::session::EguiShellState>()
+            .get_resource::<pill_editor_core::session::EditorShellState>()
             .map(|state| state.browser.folder.clone())
             .unwrap_or_default();
         if folder.is_empty() {

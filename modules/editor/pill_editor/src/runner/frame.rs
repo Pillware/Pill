@@ -39,6 +39,7 @@ impl EditorWindow {
         self.frame_index += 1;
         let frame_started = Instant::now();
         self.begin_frame(frame_started);
+        self.apply_window_size();
         self.publish_frame_inputs();
         self.service_editor_requests();
         self.publish_frame_resources();
@@ -96,6 +97,9 @@ impl EditorWindow {
     /// record is filled here, before the pass that reads it. The host's notices
     /// and the open scene's title are reported here as well.
     pub(super) fn publish_frame_inputs(&mut self) {
+        // A border-band resize in flight follows this frame's pointer first, so
+        // everything below reads the size it leaves behind.
+        self.step_resize_drag();
         // Step 2: the window events the focus rule routed to the game's window
         // become engine input events. The editor's own windows feed the shell's
         // egui pass instead, so neither side sees the other's keys and clicks.
@@ -113,8 +117,8 @@ impl EditorWindow {
         // toasts and Problems rows.
         self.fold_host_notices();
         // Step 2c2: where each visible entity appears in each visible scene
-        // view, for the shell's badges.
-        self.publish_badges();
+        // view, for the shell's badges and the renderer's icons.
+        self.publish_icons();
         // Step 2d: the document's title is reported when it changes, so the log
         // names the scene the session holds. The window's own title names the
         // project instead.
@@ -128,7 +132,7 @@ impl EditorWindow {
             .host_mut()
             .engine_mut()
             .world_mut()
-            .get_resource_mut::<EguiShellInput>()
+            .get_resource_mut::<EditorShellInput>()
         {
             // The modifier state is pushed first, so the bridge starts from
             // the keys that are held rather than from nothing.
@@ -150,13 +154,21 @@ impl EditorWindow {
                     .flatten()
                     .filter(|text| !text.is_empty())
             });
-            *shell_input = EguiShellInput {
+            *shell_input = EditorShellInput {
                 screen_size: pill_core::math::Vector2f::new(
                     self.size.0 as f32 / self.scale_factor,
                     self.size.1 as f32 / self.scale_factor,
                 ),
                 scale_factor: self.scale_factor,
                 focused: self.focused,
+                // The strip draws the maximize or the restore glyph from this,
+                // and a maximized window registers no resize bands.
+                maximized: self.window.is_maximized(),
+                // This window has no system frame, so the shell draws the
+                // window buttons, the drag zones and the resize bands.
+                has_caption: true,
+                // The strip names the project where a system title bar would.
+                project_name: std::sync::Arc::clone(&self.project_name),
                 time: self.started.elapsed().as_secs_f64(),
                 frames_per_second: self.fps,
                 events,
@@ -195,6 +207,11 @@ impl EditorWindow {
         // `EditorCommand` contract names. A failed command never aborts the
         // rest of the batch.
         self.apply_pending_commands();
+        // The cameras the navigation gizmo asked to move, and any snap still
+        // animating. Both are the executable's own state, so they run beside the
+        // command drain rather than through it.
+        self.apply_camera_requests();
+        self.advance_camera_snaps();
         // The notices those callbacks posted take the executable's toast path,
         // so its next republish of the notice list cannot erase them.
         self.apply_hook_notices();

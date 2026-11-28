@@ -23,6 +23,7 @@
 //! The globs below are absolute paths, so a patch crate resolves them too.
 
 // Current crate
+#[allow(unused_imports)]
 use pill_editor_shell::shell::prelude::*;
 use pill_editor_shell::shell::*;
 
@@ -203,9 +204,10 @@ pub fn asset_tile(
         );
         ui.painter()
             .circle_filled(dot_center, ASSETS_TILE_UNSAVED_DOT_RADIUS, style::warning());
-        response
-            .clone()
-            .on_hover_text("Unsaved changes in memory (not written to the file yet)");
+        kit::tooltip::on_hover_text(
+            response.clone(),
+            "Unsaved changes in memory (not written to the file yet)",
+        );
     }
     // Step 2: draw the preview image, or the type icon alone, then the name
     // under it.
@@ -242,9 +244,14 @@ pub fn asset_tile(
                 egui::pos2(drawn.min.x, drawn.max.y - ASSETS_TILE_BADGE_SIZE),
                 egui::Vec2::splat(ASSETS_TILE_BADGE_SIZE),
             );
-            icons::paint_duotone(ui.painter(), badge, asset_icon(row), tint);
+            icons::paint_duotone(ui.painter(), badge, asset_icon(row, &snapshot.icons), tint);
         }
-        None => icons::paint_duotone(ui.painter(), icon_rect, asset_icon(row), tint),
+        None => icons::paint_duotone(
+            ui.painter(),
+            icon_rect,
+            asset_icon(row, &snapshot.icons),
+            tint,
+        ),
     }
     let font = egui::TextStyle::Small.resolve(ui.style());
     let job = tile_name_job(
@@ -348,16 +355,17 @@ pub fn asset_tile(
             );
         }
     }
-    response.on_hover_text(key.as_str());
+    kit::tooltip::on_hover_text(response, key.as_str());
 }
 
 /// Returns the icon a row's tile draws: a folder icon, an asset type's icon by
-/// its last type-name segment, or a plain file's icon by its extension.
-pub fn asset_icon(row: &AssetListing) -> icons::Icon {
+/// the type the registry declares and then its last type-name segment, or a
+/// plain file's icon by its extension.
+pub fn asset_icon(row: &AssetListing, icons_declared: &editor_icons::IconRegistry) -> icons::Icon {
     if browser::is_folder(row) {
         return icons::Icon::Folder;
     }
-    let type_icon = asset_type_icon(row.kind.text());
+    let type_icon = asset_type_icon(icons_declared, row.kind.text());
     if !matches!(type_icon, icons::Icon::File) {
         return type_icon;
     }
@@ -374,9 +382,18 @@ pub fn asset_icon(row: &AssetListing) -> icons::Icon {
     }
 }
 
-/// Returns the icon for an asset type, matched by its last type-name segment. A
-/// tile of that type and an Inspector asset row both draw it.
-pub fn asset_type_icon(asset_type: &str) -> icons::Icon {
+/// Returns the icon for an asset type: the icon the type declares, or the one
+/// its last type-name segment has always named.
+///
+/// A tile of that type, an Inspector asset row and an asset-reference field all
+/// draw it, so a declared type looks the same in all of them.
+pub fn asset_type_icon(
+    icons_declared: &editor_icons::IconRegistry,
+    asset_type: &str,
+) -> icons::Icon {
+    if let Some(icon) = icons_declared.icon_of(asset_type) {
+        return icon;
+    }
     match asset_type.rsplit("::").next().unwrap_or(asset_type) {
         "Mesh" => icons::Icon::Cube,
         "Texture" => icons::Icon::Image,
@@ -611,12 +628,11 @@ pub fn asset_dialog_window(
                         if overwrite.is_none() {
                             *overwrite = Some(keep);
                         }
-                        if ui
-                            .checkbox(&mut keep, "Keep the existing guid")
-                            .on_hover_text(
-                                "Other assets that reference this one stay valid. Untick to write a fresh guid.",
-                            )
-                            .changed()
+                        if kit::tooltip::on_hover_text(
+                            ui.checkbox(&mut keep, "Keep the existing guid"),
+                            "Other assets that reference this one stay valid. Untick to write a fresh guid.",
+                        )
+                        .changed()
                         {
                             *overwrite = Some(keep);
                         }

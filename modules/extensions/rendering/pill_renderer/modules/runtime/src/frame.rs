@@ -70,6 +70,8 @@ type RenderingExtras<'w> = (
     (
         ResMut<'w, pill_renderer_api::editor::PreviewRequests>,
         Res<'w, pill_renderer_api::RayTracedShadows>,
+        Res<'w, pill_renderer_api::RayTracedReflections>,
+        Res<'w, pill_renderer_api::editor::icons::EditorIcons>,
     ),
 );
 
@@ -106,7 +108,7 @@ pub fn rendering_system(
         outlines,
         mut pick_requests,
         mut ui_slot,
-        (mut preview_requests, ray_traced_shadows),
+        (mut preview_requests, ray_traced_shadows, ray_traced_reflections, editor_icons),
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
@@ -196,6 +198,25 @@ pub fn rendering_system(
         || pill_renderer_api::RayTracedShadows::default().enabled,
         |switch| switch.enabled,
     );
+    // Whether the game wants ray-traced reflections, read the same way and kept
+    // apart from the shadow flag: one pass can run without the other.
+    frame.ray_traced_reflections = ray_traced_reflections.get().map_or_else(
+        || pill_renderer_api::RayTracedReflections::default().enabled,
+        |switch| switch.enabled,
+    );
+    // The scene icons an editor published: the sheet every icon samples, and one
+    // quad per entity per surface. A world without the resource draws none, which
+    // is what a game's run looks like.
+    match editor_icons.get() {
+        Some(icons) => {
+            frame.icon_sheet = icons.sheet.clone();
+            frame.icon_quads = icons.quads.clone();
+        }
+        None => {
+            frame.icon_sheet = None;
+            frame.icon_quads = std::collections::BTreeMap::new();
+        }
+    }
     Ok(())
 }
 
@@ -316,6 +337,41 @@ mod tests {
         assert!(
             frame.ui.textures.textures.is_empty(),
             "and no textures either"
+        );
+    }
+
+    #[test]
+    fn the_reflection_switch_reaches_the_frame_and_is_its_own_value() {
+        let mut engine = renderable_engine();
+        engine.process_frame().expect("the frame runs");
+        // A world that never inserted the switch takes its default, which is
+        // reflections traced.
+        let frame = engine
+            .world()
+            .get_resource::<RenderFrame>()
+            .expect("inserted above");
+        assert!(
+            frame.ray_traced_reflections,
+            "reflections default to traced on the frame"
+        );
+
+        // An off switch reaches the frame, and leaves the shadow flag alone:
+        // the two passes are switched separately.
+        engine
+            .world_mut()
+            .insert_resource(pill_renderer_api::RayTracedReflections { enabled: false });
+        engine.process_frame().expect("the frame runs");
+        let frame = engine
+            .world()
+            .get_resource::<RenderFrame>()
+            .expect("inserted above");
+        assert!(
+            !frame.ray_traced_reflections,
+            "an off switch did not reach the frame"
+        );
+        assert!(
+            frame.ray_traced_shadows,
+            "the reflection switch moved the shadow flag"
         );
     }
 }

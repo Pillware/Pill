@@ -38,14 +38,16 @@ use std::collections::HashSet;
 
 // External crates
 use pill_core::math::Vector2f;
+use pill_core::telemetry::telemetry_target;
 use pill_engine::Entity;
+use pill_renderer_api::editor::icons::{IconQuad, IconShape};
 use pill_renderer_api::editor::{PickHit, PickRequest, PickResult, PICK_HANDLE_BIT};
-use pill_renderer_api::{DebugDepth, DebugFrame, GizmoPointShape, LabelAlign};
+use pill_renderer_api::{DebugDepth, DebugFrame, GizmoPointShape, HiddenLook, LabelAlign};
 use pill_rendering::color_space::linear_to_srgb;
 use pill_rendering_core::projection::{
     clip_polygon_to_near, expand_polygon, label_origin, line_quad, point_quad,
 };
-use pill_ui_frame::{Color, DrawList, Rect};
+use pill_ui_frame::{Color, DrawList, Rect, UiTexture};
 
 // Current crate
 use crate::{
@@ -178,6 +180,92 @@ struct GridParameters {
     viewport: [f32; 4],
 }
 
+/// A vertex of one scene icon: where it lands, the sheet texel it samples and
+/// the style it is drawn in.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct IconVertex {
+    clip_position: [f32; 4],
+    uv: [f32; 2],
+    tint: [f32; 4],
+    /// The style: `x` the brightness, `y` the shape (`0` a sheet cell, `1` the
+    /// plain dot).
+    parameters: [f32; 4],
+}
+
+/// The corner order of a point quad, as `point_quad` returns its six corners:
+/// top-left, top-right, bottom-right, top-left, bottom-right, bottom-left.
+const ICON_QUAD_CORNERS: [usize; 6] = [0, 1, 2, 0, 2, 3];
+
+/// How far past the icon's own size its quad reaches, in pixels, so the sheet's
+/// edge texels are not clipped by the sampling.
+const ICON_FEATHER: f32 = 0.5;
+
+/// The icon quads of one surface as vertices: the depth-tested list and the
+/// covered one.
+///
+/// The covered list is the same drawing with the tint muted by
+/// [`HiddenLook`]'s brightness, queued for the pass that keeps what the scene is
+/// in front of - the same treatment a [`DebugDepth::Dimmed`] line gets, from the
+/// same numbers.
+fn icon_vertices(
+    icons: &[IconQuad],
+    view_projection: &pill_core::math::Matrix4f,
+    viewport_size: (f32, f32),
+) -> (Vec<IconVertex>, Vec<IconVertex>) {
+    let mut tested = Vec::new();
+    let mut dimmed = Vec::new();
+    if icons.is_empty() {
+        return (tested, dimmed);
+    }
+    let hidden = HiddenLook::default();
+    let brightness = hidden.brightness.clamp(0.0, 1.0);
+    for quad in icons {
+        let Some(corners) = pill_rendering_core::projection::point_quad(
+            quad.world_position,
+            quad.size_pixels,
+            view_projection,
+            viewport_size,
+            ICON_FEATHER,
+        ) else {
+            continue;
+        };
+        let (uv, shape) = match quad.shape {
+            IconShape::Sheet => (
+                [
+                    [quad.uv[0], quad.uv[1]],
+                    [quad.uv[2], quad.uv[1]],
+                    [quad.uv[2], quad.uv[3]],
+                    [quad.uv[0], quad.uv[3]],
+                ],
+                0.0,
+            ),
+            IconShape::Dot => ([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 1.0),
+        };
+        let push = |list: &mut Vec<IconVertex>, tint: [f32; 4]| {
+            for (index, clip_position) in corners.iter().enumerate() {
+                list.push(IconVertex {
+                    clip_position: *clip_position,
+                    uv: uv[ICON_QUAD_CORNERS[index]],
+                    tint,
+                    parameters: [quad.brightness, shape, 0.0, 0.0],
+                });
+            }
+        };
+        push(&mut tested, quad.tint);
+        push(
+            &mut dimmed,
+            [
+                quad.tint[0] * brightness,
+                quad.tint[1] * brightness,
+                quad.tint[2] * brightness,
+                quad.tint[3],
+            ],
+        );
+    }
+    (tested, dimmed)
+}
+
 /// A vertex on its way to the screen, as `pill_rendering_core` names it: its
 /// clip-space position and the corner of the shape it belongs to, carried
 /// through clipping.
@@ -231,6 +319,8 @@ pub(crate) struct OverlayFrame<'a> {
     pub instance_buffer: &'a wgpu::Buffer,
     /// The meshes the queue names.
     pub storage: &'a RendererResourceStorage,
+    /// The scene icons this surface shows, in the editor's own order.
+    pub icons: &'a [IconQuad],
 }
 
 // =============================================================================
@@ -248,6 +338,8 @@ pub(crate) struct Overlay {
     on_top_lines_pipeline: wgpu::RenderPipeline,
     on_top_triangles_pipeline: wgpu::RenderPipeline,
     on_top_points_pipeline: wgpu::RenderPipeline,
+    icon_tested_pipeline: wgpu::RenderPipeline,
+    icon_dimmed_pipeline: wgpu::RenderPipeline,
     outline_edge_pipeline: wgpu::RenderPipeline,
     outline_mask_pipeline: wgpu::RenderPipeline,
     mesh_pick_pipeline: wgpu::RenderPipeline,
@@ -258,11 +350,23 @@ pub(crate) struct Overlay {
     grid_bind_group: wgpu::BindGroup,
     outline_bind_group_layout: wgpu::BindGroupLayout,
     outline_parameters_buffer: wgpu::Buffer,
+    icon_bind_group_layout: wgpu::BindGroupLayout,
+    icon_sampler: wgpu::Sampler,
+    /// The icon sheet this renderer has uploaded: the revision it holds and the
+    /// bind group that reads it. A renderer built after an editor published the
+    /// sheet uploads it on its first frame; one that already holds the revision
+    /// uploads nothing.
+    icon_sheet: Option<(u64, wgpu::BindGroup)>,
+    /// The icon counts this renderer last reported, so the log carries a change
+    /// rather than every frame of every surface.
+    logged_icons: Option<(u32, u32, i32)>,
     tested_lines_buffer: StreamBuffer,
     dimmed_lines_buffer: StreamBuffer,
     on_top_lines_buffer: StreamBuffer,
     triangles_buffer: StreamBuffer,
     points_buffer: StreamBuffer,
+    icon_tested_buffer: StreamBuffer,
+    icon_dimmed_buffer: StreamBuffer,
     handle_lines_buffer: StreamBuffer,
     handle_triangles_buffer: StreamBuffer,
     readback: picking::PickReadback,
@@ -303,10 +407,14 @@ impl Overlay {
         depth_format: wgpu::TextureFormat,
         camera_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> Self {
-        // Step 1: Create the three shader modules.
+        // Step 1: Create the four shader modules.
         let world_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay_world"),
             source: wgpu::ShaderSource::Wgsl(include_str!("world.wgsl").into()),
+        });
+        let icon_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("overlay_icons"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("icons.wgsl").into()),
         });
         let outline_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay_outline"),
@@ -400,6 +508,42 @@ impl Overlay {
             "overlay_grid",
             &[camera_bind_group_layout, &grid_bind_group_layout],
         );
+        // The icons sample the editor's sheet beside the camera's terms.
+        let icon_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("overlay_icons"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let icon_pipeline_layout = pipeline_layout(
+            "overlay_icons",
+            &[camera_bind_group_layout, &icon_bind_group_layout],
+        );
+        let icon_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("overlay_icons"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
 
         let line_vertex = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineVertex>() as u64,
@@ -427,6 +571,11 @@ impl Overlay {
             array_stride: std::mem::size_of::<HandleLineVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: attributes![0 => Float32x4, 1 => Uint32],
+        };
+        let icon_vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<IconVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: attributes![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
         };
         // A mesh position, from the mesh's own vertex buffer, and the
         // instance's model rows from the chain's instance buffer.
@@ -523,7 +672,44 @@ impl Overlay {
         let point_buffers = std::slice::from_ref(&point_vertex);
         let handle_buffers = std::slice::from_ref(&handle_vertex);
         let handle_line_buffers = std::slice::from_ref(&handle_line_vertex);
+        let icon_buffers = std::slice::from_ref(&icon_vertex);
+        let icon_tested_pipeline = pipeline(PipelineDescription {
+            label: "overlay_icons_tested",
+            pipeline_layout: &icon_pipeline_layout,
+            shader_module: &icon_module,
+            vertex_entry_point: "icon_vertex",
+            fragment_entry_point: "icon_fragment",
+            vertex_buffers: icon_buffers,
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            color_target: blended.clone(),
+            depth_stencil: Some(tested.clone()),
+        });
+        let icon_dimmed_pipeline = pipeline(PipelineDescription {
+            label: "overlay_icons_dimmed",
+            pipeline_layout: &icon_pipeline_layout,
+            shader_module: &icon_module,
+            vertex_entry_point: "icon_vertex",
+            fragment_entry_point: "dimmed_icon_fragment",
+            vertex_buffers: icon_buffers,
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            color_target: blended.clone(),
+            depth_stencil: Some(dimmed.clone()),
+        });
         Self {
+            icon_tested_pipeline,
+            icon_dimmed_pipeline,
+            icon_bind_group_layout,
+            icon_sampler,
+            icon_sheet: None,
+            logged_icons: None,
+            icon_tested_buffer: StreamBuffer::new(
+                "overlay_icons_tested",
+                wgpu::BufferUsages::VERTEX,
+            ),
+            icon_dimmed_buffer: StreamBuffer::new(
+                "overlay_icons_dimmed",
+                wgpu::BufferUsages::VERTEX,
+            ),
             depth_tested_lines_pipeline: pipeline(world(
                 "overlay_lines_tested",
                 "line_vertex",
@@ -702,6 +888,77 @@ impl Overlay {
         }
     }
 
+    /// Uploads the editor's icon sheet when this renderer does not already hold
+    /// its revision.
+    ///
+    /// A renderer built after an editor published the sheet holds nothing, so
+    /// its first frame uploads the whole image; one that already holds the
+    /// revision uploads nothing. That is the same revision contract the UI
+    /// painter applies to the textures a frame carries.
+    pub fn set_icon_sheet(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sheet: &UiTexture,
+    ) {
+        if self
+            .icon_sheet
+            .as_ref()
+            .is_some_and(|(revision, _)| *revision == sheet.revision)
+        {
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("overlay_icon_sheet"),
+            size: wgpu::Extent3d {
+                width: sheet.width.max(1),
+                height: sheet.height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &sheet.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sheet.width * 4),
+                rows_per_image: Some(sheet.height),
+            },
+            wgpu::Extent3d {
+                width: sheet.width.max(1),
+                height: sheet.height.max(1),
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("overlay_icon_sheet"),
+            layout: &self.icon_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.icon_sampler),
+                },
+            ],
+        });
+        self.icon_sheet = Some((sheet.revision, bind_group));
+    }
+
     /// Records one surface's overlay after its chain: the outlines, the scene
     /// grid, the debug lines and the gizmos into the surface, and the pick
     /// buffer when this surface has picks waiting.
@@ -745,6 +1002,7 @@ impl Overlay {
             && outlined_positions.is_empty()
             && picks.is_empty()
             && grid.is_none()
+            && overlay_frame.icons.is_empty()
         {
             return;
         }
@@ -800,6 +1058,20 @@ impl Overlay {
             .points_buffer
             .write(device, queue, bytemuck::cast_slice(&points))
             .cloned();
+        // The scene icons, split into the depth-tested list and the covered one
+        // the same way a dimmed line is.
+        let (icon_tested, icon_dimmed) =
+            icon_vertices(overlay_frame.icons, view_projection, viewport_size);
+        let icon_tested_count = icon_tested.len() as u32;
+        let icon_dimmed_count = icon_dimmed.len() as u32;
+        let icon_tested_buffer = self
+            .icon_tested_buffer
+            .write(device, queue, bytemuck::cast_slice(&icon_tested))
+            .cloned();
+        let icon_dimmed_buffer = self
+            .icon_dimmed_buffer
+            .write(device, queue, bytemuck::cast_slice(&icon_dimmed))
+            .cloned();
 
         let draws_into_surface = !outlined_positions.is_empty()
             || tested_buffer.is_some()
@@ -807,7 +1079,31 @@ impl Overlay {
             || on_top_buffer.is_some()
             || triangles_buffer.is_some()
             || points_buffer.is_some()
+            || icon_tested_buffer.is_some()
+            || icon_dimmed_buffer.is_some()
             || grid.is_some();
+        // What this surface's icons came to, logged once per change: the
+        // evidence that the editor's marks reached the scene's depth. Both
+        // lists hold every quad - the depth buffer decides per pixel which of
+        // the two a fragment belongs to - so the count of what was drawn is the
+        // whole of what a log can say about them.
+        let icon_report = (
+            icon_tested_count / 6,
+            icon_dimmed_count / 6,
+            overlay_frame.surface as i32,
+        );
+        if icon_report.0 > 0 && self.logged_icons != Some(icon_report) {
+            self.logged_icons = Some(icon_report);
+            let sheet = self.icon_sheet.is_some();
+            pill_core::info!(
+                target: telemetry_target::RENDERING,
+                surface = overlay_frame.surface,
+                drawn = icon_report.0,
+                covered = icon_report.1,
+                sheet,
+                "[render] icon quads"
+            );
+        }
         if let Some(grid_cell_size) = grid {
             let parameters = GridParameters {
                 cell_size: [grid_cell_size, 0.0, 0.0, 0.0],
@@ -888,6 +1184,31 @@ impl Overlay {
                     pass.draw(0..count, 0..1);
                 }
             }
+            // The scene icons last, so an icon is never hidden by a line the
+            // editor drew at the same place. Both lists sample the sheet the
+            // editor published; a surface whose icons arrived before any sheet
+            // did draws none.
+            if let Some((_, sheet)) = &self.icon_sheet {
+                pass.set_bind_group(1, sheet, &[]);
+                for (pipeline, buffer, count) in [
+                    (
+                        &self.icon_tested_pipeline,
+                        &icon_tested_buffer,
+                        icon_tested_count,
+                    ),
+                    (
+                        &self.icon_dimmed_pipeline,
+                        &icon_dimmed_buffer,
+                        icon_dimmed_count,
+                    ),
+                ] {
+                    if let Some(buffer) = buffer {
+                        pass.set_pipeline(pipeline);
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.draw(0..count, 0..1);
+                    }
+                }
+            }
         }
 
         // Step 4: Draw the pick buffer.
@@ -916,6 +1237,16 @@ impl Overlay {
     pub fn answer_undrawn(&mut self, requests: &[PickRequest], drawn_surfaces: &[u32]) {
         for request in requests {
             if !drawn_surfaces.contains(&request.surface.0) {
+                self.readback.answer(*request, PickHit::Nothing);
+            }
+        }
+    }
+
+    /// Answers with nothing every request on `surface`, whose frame was
+    /// skipped after the picks were taken.
+    pub fn answer_surface(&mut self, requests: &[PickRequest], surface: u32) {
+        for request in requests {
+            if request.surface.0 == surface {
                 self.readback.answer(*request, PickHit::Nothing);
             }
         }
@@ -1610,6 +1941,80 @@ mod tests {
             dimmed[0].color[0] < tested[0].color[0],
             "the covered part is muted"
         );
+    }
+
+    /// The editor's icons become two vertex sets: the depth-tested one the
+    /// scene's own depth decides, and the covered one, muted and checkered the
+    /// way a dimmed line is.
+    #[test]
+    fn scene_icons_split_into_the_tested_list_and_the_covered_one() {
+        let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let icons = [IconQuad {
+            world_position: [0.0, 0.0, -5.0],
+            size_pixels: 16.0,
+            uv: [0.25, 0.5, 0.5, 0.75],
+            shape: IconShape::Sheet,
+            tint: [0.8, 0.4, 0.2, 1.0],
+            brightness: 1.0,
+        }];
+        let (tested, dimmed) = icon_vertices(&icons, &projection, (100.0, 100.0));
+        assert_eq!(tested.len(), 6, "one quad is two triangles");
+        assert_eq!(dimmed.len(), 6, "the covered copy is queued as well");
+        assert_eq!(
+            tested[0].uv,
+            [0.25, 0.5],
+            "the first corner samples the cell's left edge at its top"
+        );
+        assert_eq!(
+            tested[2].uv,
+            [0.5, 0.75],
+            "the far corner samples the cell's right edge at its bottom"
+        );
+        assert_eq!(tested[0].parameters[0], 1.0, "the brightness it carried");
+        assert_eq!(tested[0].parameters[1], 0.0, "a sheet cell, not the dot");
+        let brightness = HiddenLook::default().brightness.clamp(0.0, 1.0);
+        assert!((dimmed[0].tint[0] - 0.8 * brightness).abs() < 1e-6);
+        assert!(
+            dimmed[0].tint[0] < tested[0].tint[0],
+            "the covered copy is muted"
+        );
+        assert_eq!(
+            dimmed[0].tint[3], tested[0].tint[3],
+            "the mark keeps the alpha it was given"
+        );
+    }
+
+    /// An entity no declaration covers draws the plain dot, which reads no
+    /// cell; an icon whose point is behind the camera draws nothing at all, and
+    /// a surface with no icons asks for no draw.
+    #[test]
+    fn a_dot_icon_and_an_icon_behind_the_camera() {
+        let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
+        let dot = IconQuad {
+            world_position: [0.0, 0.0, -5.0],
+            size_pixels: 12.0,
+            uv: [0.0; 4],
+            shape: IconShape::Dot,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            brightness: 0.8,
+        };
+        let (tested, dimmed) = icon_vertices(&[dot], &projection, (100.0, 100.0));
+        assert_eq!(tested.len(), 6, "the dot is one quad");
+        assert_eq!(tested[0].parameters[1], 1.0, "the shader draws the dot");
+        assert_eq!(
+            tested[0].parameters[0], 0.8,
+            "at the brightness it was sent"
+        );
+        assert_eq!(dimmed.len(), 6, "and it is depth-tested like a sheet cell");
+
+        let behind = IconQuad {
+            world_position: [0.0, 0.0, 2.0],
+            ..dot
+        };
+        let (hidden, hidden_dimmed) = icon_vertices(&[behind], &projection, (100.0, 100.0));
+        assert!(hidden.is_empty() && hidden_dimmed.is_empty());
+        let (none, none_dimmed) = icon_vertices(&[], &projection, (100.0, 100.0));
+        assert!(none.is_empty() && none_dimmed.is_empty());
     }
 
     /// A surface that is not an editor view draws the project's own debug

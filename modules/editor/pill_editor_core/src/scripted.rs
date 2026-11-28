@@ -452,6 +452,15 @@ pub enum Dump {
     /// `dump gizmos` - every component gizmo the world registered, whether an
     /// editor hid its type, and how many entities it drew last frame.
     Gizmos,
+    /// `dump icons` - the icons the loaded editor modules declared, and with a
+    /// type name, the icon that type resolves to.
+    Icons {
+        /// The stored type name to resolve, when the line named one.
+        probe: Option<String>,
+    },
+    /// `dump cameras` - every scene view's camera: where it looks, how far
+    /// away it is, and which projection it draws with.
+    Cameras,
     /// `dump play` - the run mode, the pause flag and the world's restore
     /// epoch.
     Play,
@@ -1163,6 +1172,16 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
         "viewport" => Dump::Viewport,
         "grid" => Dump::Grid,
         "gizmos" => Dump::Gizmos,
+        "icons" => {
+            // A bare `dump icons` lists the declarations; a line that names a
+            // type also resolves that type, which is how a suite proves a
+            // declared icon is the one a surface would draw.
+            let probe = cursor.word().map(str::to_string);
+            let dump = Dump::Icons { probe };
+            cursor.finish("dump icons")?;
+            return Ok(dump);
+        }
+        "cameras" => Dump::Cameras,
         "play" => Dump::Play,
         "assets" => Dump::Assets,
         "engine-assets" => Dump::EngineAssets,
@@ -2176,6 +2195,10 @@ mod tests {
             Accept {
                 line: "dump gizmos",
                 command: ScriptedCommand::Dump(Dump::Gizmos),
+            },
+            Accept {
+                line: "dump cameras",
+                command: ScriptedCommand::Dump(Dump::Cameras),
             },
             Accept {
                 line: "dump play",

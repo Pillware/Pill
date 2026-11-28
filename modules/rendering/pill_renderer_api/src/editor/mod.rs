@@ -9,6 +9,8 @@
 //!   ([`picking::PickRequests`], [`picking::PickResults`]).
 //! - Ask for an asset preview drawn off-screen and carry its pixels back
 //!   ([`preview::PreviewRequests`], [`preview::PreviewResults`]).
+//! - Carry the scene icons a renderer draws for the editor's entities, and the
+//!   sheet they sample ([`icons::EditorIcons`], [`icons::IconQuad`]).
 //! - Say what a newly created file should name, for the content a renderer owns
 //!   ([`defaults::DefaultShader`]).
 //!
@@ -40,6 +42,10 @@ pub mod picking;
 
 /// Asset previews: off-screen renders the editor asks a renderer for.
 pub mod preview;
+
+/// The scene icons an editor asks a renderer to draw, and the sheet they are
+/// sampled from.
+pub mod icons;
 
 /// The entities an editor outlines.
 pub mod selection_outlines;

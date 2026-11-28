@@ -27,6 +27,10 @@
 //!   and the chain of extensions that add to a tool another crate owns, so a
 //!   component tool reports its own elements, frames, menu rows and keys and
 //!   the editor draws, picks, drags and undoes them.
+//! - Own which icon a type shows ([`editor_icons`]): the declarations an editor
+//!   module makes and the one lookup every icon surface asks.
+//! - Rasterize every icon once ([`icon_sheet`]) into the image a renderer draws
+//!   a scene badge from.
 //! - Declare the layout persistence failures ([`error`]).
 //!
 //! # Design
@@ -59,7 +63,7 @@
 //! that a previous generation left behind.
 //!
 //! Long-lived egui state therefore lives in a world resource defined by this
-//! crate: the shell's [`session::EguiShellState`], which a newly loaded shell
+//! crate: the shell's [`session::EditorShellState`], which a newly loaded shell
 //! generation finds in the world and keeps using. The shell clears egui's data
 //! map on the first frame of every generation
 //! (`pill_editor_shell::shell::claim`), because a value left there
@@ -101,6 +105,9 @@ pub mod drain;
 /// The editor's own state documents on disk, all written the same safe way and
 /// reported through one error type.
 pub mod editor_files;
+/// The icon a component, resource or asset type declares the editor shows for
+/// it, and the one lookup every icon surface asks.
+pub mod editor_icons;
 /// The editor's snapshots of the engine and the commands it applies to it.
 pub mod editor_state;
 /// The Entities tab's shared actions: the create and delete commands, queued
@@ -118,6 +125,9 @@ pub mod history;
 /// The editor API an `_editor` crate registers against: callbacks for the
 /// editor's edits, their context and the drain's dispatch.
 pub mod hooks;
+/// Every icon rasterized once into one image a renderer uploads, so a badge can
+/// be drawn depth-tested outside this crate.
+pub mod icon_sheet;
 /// Phosphor's icons: the fonts, the glyphs and the duotone painting.
 pub mod icons;
 /// The bridge from the shell's own window events to egui's input.
@@ -128,6 +138,9 @@ pub mod inspector;
 pub mod layout;
 /// The editor's menu bar: its titles, metrics and the items each menu holds.
 pub mod menubar;
+/// The viewport navigation gizmo: its geometry, what a click names and what it
+/// asks a view's camera to do.
+pub mod navigation;
 /// What the host and the editor did, as plain data: toast events and Problems
 /// rows.
 pub mod notices;
@@ -165,6 +178,9 @@ pub mod scene_workflow;
 pub mod scripted;
 /// The egui shell's long-lived session state.
 pub mod session;
+/// The start-up and quit splash: spinner, one section per module, and the line
+/// naming the module being worked on.
+pub mod splash;
 /// Polling the editor's state files for changes.
 pub mod state_watch;
 /// The editor's egui theme.
@@ -181,6 +197,8 @@ pub mod tools;
 pub mod unsaved_work;
 /// The viewport state a callback reads.
 pub mod viewport;
+/// The pointer-driven resize of the editor's main window.
+pub mod window_resize;
 
 // =============================================================================
 // Test Support

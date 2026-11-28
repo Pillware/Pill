@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Own [`EguiShellState`], the shell's one world resource: the reload handle,
+//! - Own [`EditorShellState`], the shell's one world resource: the reload handle,
 //!   the pass scratch, the measurements and the two requests the shell and the
 //!   executable exchange.
 //! - Own the per-tab and chrome state those groups are made of: the menu bar's
@@ -17,7 +17,7 @@
 //!
 //! # Design
 //!
-//! [`EguiShellState`]'s fields fall into four groups, and a new field belongs
+//! [`EditorShellState`]'s fields fall into four groups, and a new field belongs
 //! to the group whose owner and boundary it shares:
 //!
 //! - **the reload handle** - `context`, `dock`, `mark`, `popout_contexts`,
@@ -91,7 +91,7 @@ pub const PANEL_BUDGET_FRAMES: u32 = 120;
 /// sits under the reload handle, a field a pass writes under pass scratch, a
 /// field the Statistics tab or the log reads under measurements, and a field
 /// another side answers under requests.
-pub struct EguiShellState {
+pub struct EditorShellState {
     /// The egui context: fonts, memory and widget state.
     pub context: Context,
     /// The dock layout, persisted across restarts.
@@ -113,6 +113,9 @@ pub struct EguiShellState {
     pub preferences_draft: Option<BTreeMap<String, String>>,
     /// The floating viewport toolboxes' session state.
     pub toolbox: ToolboxSession,
+    /// The viewport navigation gizmo's session state: the rectangles the log
+    /// already reported.
+    pub navigation: NavigationSession,
     /// The Assets tab's project browser: the folder its grid lists, the
     /// tree's open folders and the tile size.
     pub browser: ProjectBrowser,
@@ -137,7 +140,7 @@ pub struct EguiShellState {
     pub console_filters: crate::console::ConsoleFilterSettings,
     /// The asks this pass raised for the executable: a Problems row, an undo
     /// or redo, a dock tab. `settle_pass` moves the value onto
-    /// [`crate::boundary::EguiShellFrame`], and the executable answers it at
+    /// [`crate::boundary::EditorShellFrame`], and the executable answers it at
     /// its frame boundary, so the executable never reads these from the
     /// session.
     pub requests: ShellRequests,
@@ -414,6 +417,26 @@ impl ToolboxSession {
             self.faces.resize(view + 1, Vec::new());
         }
         self.faces[view] = faces;
+    }
+}
+
+/// The viewport navigation gizmo's session state: the rectangles the log has
+/// already reported, per scene view.
+///
+/// Session-scoped: the figure is derived from the viewport and the camera, so a
+/// restart rebuilds it, and a viewport that resizes is a new placement the log
+/// reports again.
+#[derive(Default)]
+pub struct NavigationSession {
+    /// Per-scene-view circle rectangles the log already reported.
+    pub logged: LoggedRects<usize>,
+}
+
+impl NavigationSession {
+    /// Record `view`'s figure rectangle as logged, answering whether this is a
+    /// placement the log has not reported yet.
+    pub fn remember_logged(&mut self, view: usize, rect: Rect) -> bool {
+        self.logged.remember_exact(view, rect)
     }
 }
 
@@ -787,6 +810,9 @@ pub struct InspectorSession {
     pub command_rects: LoggedRects<String>,
     /// The Add Component button's last logged rectangle.
     pub add_rect: Option<Rect>,
+    /// The header row's last logged geometry: the circle and the entity's
+    /// name, with the sizes that drew them.
+    pub header_row: Option<(Rect, f32, f32)>,
     /// Whether the Add Component popup is open.
     pub add_open: bool,
     /// The addable entries' last logged rectangles, keyed by type name.
@@ -809,7 +835,7 @@ pub struct InspectorSession {
     /// Whether the row and section rectangles reach the log.
     ///
     /// The shell sets it from the frame's `scripted` flag
-    /// ([`crate::boundary::EguiShellInput`]): a scripted run reads these
+    /// ([`crate::boundary::EditorShellInput`]): a scripted run reads these
     /// rectangles to aim a click or a drop, and a person's editor does not
     /// need a line per placement.
     pub log_rects: bool,
@@ -851,6 +877,9 @@ pub struct InspectorSession {
     /// drop the ones that left: the tab redraws what it shows, and the
     /// Entities list can be tens of thousands of rows long.
     pub hierarchy_seen: BTreeSet<String>,
+    /// Each Hierarchy row's last logged icon strip, keyed by the entity's
+    /// display: the row logs again whenever it draws different icons.
+    pub entity_row_icons: LoggedTexts<String>,
     /// The scene badges this pass drew, keyed like [`Self::badge_rects`].
     pub badge_seen: BTreeSet<String>,
 }
@@ -885,6 +914,7 @@ impl InspectorSession {
     pub fn begin_geometry_pass(&mut self) {
         let hierarchy_seen = std::mem::take(&mut self.hierarchy_seen);
         self.hierarchy_row_rects.forget_missing(&hierarchy_seen);
+        self.entity_row_icons.forget_missing(&hierarchy_seen);
         let badge_seen = std::mem::take(&mut self.badge_seen);
         self.badge_rects.forget_missing(&badge_seen);
     }
@@ -1026,7 +1056,7 @@ pub struct ContextClaim {
     pub popout_windows: usize,
 }
 
-impl EguiShellState {
+impl EditorShellState {
     /// Clear every egui context this session owns and report what was cleared.
     ///
     /// The session owns the main context and one context per popped-out tab,
@@ -1078,6 +1108,7 @@ impl EguiShellState {
             asset_dialog: None,
             preferences_draft: None,
             toolbox: ToolboxSession::default(),
+            navigation: NavigationSession::default(),
             browser: ProjectBrowser::default(),
             mark: None,
             previews: PreviewStates::default(),
@@ -1113,7 +1144,7 @@ impl EguiShellState {
     }
 }
 
-impl Resource for EguiShellState {
+impl Resource for EditorShellState {
     /// Infrastructure, not game state: Play leaves this value alone and
     /// Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
@@ -1121,7 +1152,7 @@ impl Resource for EguiShellState {
     }
 }
 
-impl Default for EguiShellState {
+impl Default for EditorShellState {
     fn default() -> Self {
         Self::new()
     }

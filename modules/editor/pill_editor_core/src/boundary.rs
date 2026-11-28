@@ -2,10 +2,10 @@
 //!
 //! # Responsibilities
 //!
-//! - [`EguiShellInput`]: what the frontend writes for the shell each frame.
+//! - [`EditorShellInput`]: what the frontend writes for the shell each frame.
 //!   That is the window's size and scale, its focus, time and frame rate, the
 //!   window's events, the cursor and paste text, and the scene badges.
-//! - [`EguiShellFrame`]: what the shell hands back. That is the tessellated
+//! - [`EditorShellFrame`]: what the shell hands back. That is the tessellated
 //!   meshes, the texture uploads, the interaction state, the cursor and
 //!   clipboard text, the viewport rectangles and the requests the pass raised.
 //!   The frontend drains it.
@@ -15,7 +15,7 @@
 //! # Design
 //!
 //! Everything that crosses is plain data: no handles, no device objects and no
-//! callbacks. The shell's input events travel in [`EguiShellInput`] as owned
+//! callbacks. The shell's input events travel in [`EditorShellInput`] as owned
 //! [`InputEvent`]s, so the UI reads the events of its own windows and never
 //! the game's.
 
@@ -58,13 +58,33 @@ pub const SCENE_VIEWS_MAX: usize = 8;
 /// Everything the frontend tells the shell about the frame it is about to
 /// draw.
 #[derive(Clone, Debug)]
-pub struct EguiShellInput {
+pub struct EditorShellInput {
     /// Logical size (points) of the editor's main window client area.
     pub screen_size: Vector2f,
     /// Physical pixels per logical point.
     pub scale_factor: f32,
     /// Whether the editor window has keyboard focus.
     pub focused: bool,
+    /// Whether the editor window is maximized.
+    ///
+    /// The window has no system frame: the shell draws the title strip and its
+    /// maximize button, so only the executable can say which glyph that button
+    /// shows. A maximized window draws the restore glyph and cannot be resized
+    /// from its edges.
+    pub maximized: bool,
+    /// Whether the shell draws the window's title strip.
+    ///
+    /// The native editor's window has no system frame, so the shell draws the
+    /// window buttons, the drag zones and the resize bands. A frontend whose
+    /// window somebody else owns - the browser editor's page - sets this to
+    /// `false` and draws none of them.
+    pub has_caption: bool,
+    /// The project's own name, as its settings file spells it.
+    ///
+    /// The window has no system title bar, so the strip's right end names the
+    /// project where a title would be. Shared rather than copied per frame: it
+    /// is fixed for the run.
+    pub project_name: std::sync::Arc<str>,
     /// Seconds since the editor started, monotonic.
     pub time: f64,
     /// The editor's smoothed frame rate, for the shell's overlays.
@@ -139,7 +159,7 @@ pub struct ShellMarquee {
     pub rect: ShellRect,
 }
 
-impl Resource for EguiShellInput {
+impl Resource for EditorShellInput {
     /// Infrastructure, not game state: Play leaves this value alone and
     /// Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
@@ -147,12 +167,15 @@ impl Resource for EguiShellInput {
     }
 }
 
-impl Default for EguiShellInput {
+impl Default for EditorShellInput {
     fn default() -> Self {
         Self {
             screen_size: Vector2f::new(1.0, 1.0),
             scale_factor: 1.0,
             focused: true,
+            maximized: false,
+            has_caption: false,
+            project_name: std::sync::Arc::from(""),
             time: 0.0,
             frames_per_second: 0.0,
             events: Vec::new(),
@@ -175,7 +198,7 @@ impl Default for EguiShellInput {
 #[derive(Clone, Debug, Default)]
 pub struct EguiPopoutInputs {
     /// Each popped-out tab's input, keyed by the tab's wire name.
-    pub by_tab: std::collections::BTreeMap<String, EguiShellInput>,
+    pub by_tab: std::collections::BTreeMap<String, EditorShellInput>,
 }
 
 impl Resource for EguiPopoutInputs {
@@ -208,7 +231,7 @@ impl ShellRect {
 }
 
 /// One shell pass's output, as plain data.
-pub struct EguiShellFrame {
+pub struct EditorShellFrame {
     /// Tessellated meshes to draw. Paint callbacks are removed when the frame
     /// is built.
     pub meshes: Vec<ClippedPrimitive>,
@@ -265,6 +288,14 @@ pub struct EguiShellFrame {
     /// the tab's window. A tab that appears here gets a window; a tab that
     /// disappears from the list has its window closed.
     pub popout_frames: Vec<PopoutFrame>,
+    /// The entity whose scene badge the pointer is over, when it is over one.
+    /// The executable applies it to the icons it publishes next - the badge is
+    /// drawn by a renderer, which runs before this pass - so the style lands a
+    /// frame after the state changes.
+    pub hot_badge: Option<pill_engine::Entity>,
+    /// The entity whose scene badge is being pressed, when one is. The
+    /// executable reads it beside [`Self::hot_badge`].
+    pub pressed_badge: Option<pill_engine::Entity>,
 }
 
 /// One popped-out tab's frame: which tab it draws, and the pass's output.
@@ -274,10 +305,10 @@ pub struct PopoutFrame {
     /// The window's title, as the shell wants it shown.
     pub title: String,
     /// The pass's output, in the same shape the main window's frame takes.
-    pub frame: Box<EguiShellFrame>,
+    pub frame: Box<EditorShellFrame>,
 }
 
-impl Resource for EguiShellFrame {
+impl Resource for EditorShellFrame {
     /// Infrastructure, not game state: Play leaves this value alone and
     /// Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
@@ -285,7 +316,7 @@ impl Resource for EguiShellFrame {
     }
 }
 
-impl EguiShellFrame {
+impl EditorShellFrame {
     /// Clears every texture update the frame still carries.
     ///
     /// epaint panics when a `TexturesDelta` with unapplied updates is dropped.
@@ -301,7 +332,7 @@ impl EguiShellFrame {
     }
 }
 
-impl Default for EguiShellFrame {
+impl Default for EditorShellFrame {
     fn default() -> Self {
         Self {
             meshes: Vec::new(),
@@ -321,6 +352,8 @@ impl Default for EguiShellFrame {
             quit_requested: false,
             repaint_after: None,
             popout_frames: Vec::new(),
+            hot_badge: None,
+            pressed_badge: None,
         }
     }
 }
@@ -334,7 +367,7 @@ impl Default for EguiShellFrame {
 /// egui describes its output as a list of primitives. A callback primitive
 /// carries arbitrary user data, which cannot cross the DLL boundary, so every
 /// primitive except a mesh is dropped here.
-pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EguiShellFrame {
+pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EditorShellFrame {
     let pixels_per_point = egui_output.pixels_per_point;
     // The earliest deadline any viewport named. `Duration::MAX` is egui's way
     // of saying it wants no new pass.
@@ -368,7 +401,7 @@ pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EguiShel
             clipboard_text = Some(text.clone());
         }
     }
-    EguiShellFrame {
+    EditorShellFrame {
         meshes,
         textures: egui_output.textures_delta,
         pixels_per_point,
@@ -385,6 +418,10 @@ pub fn frame_from_output(context: &Context, egui_output: FullOutput) -> EguiShel
         game_rect: None,
         // The shell records the overlay regions the same way, as it draws.
         overlay_regions: Vec::new(),
+        // The shell fills these two as it draws the scene badges: the renderer
+        // draws the marks, so the pointer state reaches it through here.
+        hot_badge: None,
+        pressed_badge: None,
         // The engine reports IME composition in its input events, so this
         // frame only decides whether IME is allowed. It is allowed exactly
         // while egui wants the keyboard, because the candidate window belongs
@@ -474,12 +511,12 @@ mod tests {
             source_size: egui::vec2(1.0, 1.0),
             pixels: vec![crate::style::panel()],
         };
-        let mut frame = EguiShellFrame::default();
+        let mut frame = EditorShellFrame::default();
         frame.textures.push(
             egui::TextureId::User(7),
             ImageDelta::full(image(), egui::TextureOptions::NEAREST),
         );
-        let mut popout = EguiShellFrame::default();
+        let mut popout = EditorShellFrame::default();
         popout.textures.push(
             egui::TextureId::User(8),
             ImageDelta::full(image(), egui::TextureOptions::NEAREST),

@@ -44,6 +44,9 @@ pub(crate) mod device;
 /// for.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod memory;
+/// The reflection pass: the raw pipeline its dispatch is recorded with.
+#[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
+pub(crate) mod reflection_pass;
 /// The raw ray tracing pipeline whose dispatch fills each surface's shadow
 /// mask.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]

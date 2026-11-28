@@ -5,7 +5,7 @@
 //!
 //! - [`run`]: put the scene on one canvas and the shell's tessellated draw
 //!   lists on the canvas above it, and feed the shell's plain-data boundary
-//!   (`EguiShellInput`/`EguiShellFrame`) the way the native executable does.
+//!   (`EditorShellInput`/`EditorShellFrame`) the way the native executable does.
 //! - Run one update per redraw, in this order: engine input, the queued command
 //!   batches and scripted lines, the boundary input and snapshot, the world
 //!   update (the shell's egui pass runs inside it), then the UI draw.
@@ -45,7 +45,7 @@ use std::sync::Arc;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::{error, info, warn};
-use pill_editor_core::boundary::{EguiShellFrame, EguiShellInput};
+use pill_editor_core::boundary::{EditorShellFrame, EditorShellInput};
 use pill_editor_core::commands::{ensure_command_resources, PendingEditorCommands};
 use pill_editor_core::drain::{self, HistoryDirection};
 use pill_editor_core::editor_state::{EditorCommand, EditorSelection, EditorSnapshot};
@@ -403,7 +403,7 @@ impl WebEditorApplication {
                 });
         {
             let world = driver.engine_mut().world_mut();
-            if let Some(input) = world.get_resource_mut::<EguiShellInput>() {
+            if let Some(input) = world.get_resource_mut::<EditorShellInput>() {
                 // The pointer position is this frame's newest move, or the one
                 // the previous frame left: a release can arrive with no move
                 // in front of it and still needs a position.
@@ -416,10 +416,17 @@ impl WebEditorApplication {
                         _ => None,
                     })
                     .or(carried_cursor);
-                *input = EguiShellInput {
+                *input = EditorShellInput {
                     screen_size: logical_size,
                     scale_factor,
                     focused: self.focused,
+                    // The browser's window is the browser's own: the page
+                    // never draws a title strip, so the shell draws none of
+                    // the window buttons or the resize bands, and there is no
+                    // title to name a project in.
+                    maximized: false,
+                    has_caption: false,
+                    project_name: std::sync::Arc::from(""),
                     time: now.duration_since(self.started_at).as_secs_f64(),
                     frames_per_second: self.frames_per_second,
                     // The browser's window is the whole editor, so every event
@@ -448,7 +455,7 @@ impl WebEditorApplication {
         publish_snapshot(driver.engine_mut(), self.frame_index);
 
         // Step 5: run the world frame. The shell's egui pass runs inside it and
-        // leaves `EguiShellFrame` for Step 6.
+        // leaves `EditorShellFrame` for Step 6.
         match driver.run_frame() {
             Ok(()) => {
                 self.frames_per_second = driver.frames_per_second() as f32;
@@ -957,7 +964,7 @@ fn draw_ui(
     ui_surface: &Rc<RefCell<Option<EditorUiSurface>>>,
     engine: &mut pill_engine_core::Engine,
 ) {
-    let Some(shell_frame) = engine.world_mut().get_resource_mut::<EguiShellFrame>() else {
+    let Some(shell_frame) = engine.world_mut().get_resource_mut::<EditorShellFrame>() else {
         return;
     };
     draw_ui_frame(ui_surface, shell_frame);
@@ -965,7 +972,10 @@ fn draw_ui(
 }
 
 /// The drawing half of [`draw_ui`]. `draw_ui` owns the delta's lifetime.
-fn draw_ui_frame(ui_surface: &Rc<RefCell<Option<EditorUiSurface>>>, shell_frame: &EguiShellFrame) {
+fn draw_ui_frame(
+    ui_surface: &Rc<RefCell<Option<EditorUiSurface>>>,
+    shell_frame: &EditorShellFrame,
+) {
     let mut ui_surface = ui_surface.borrow_mut();
     let Some(editor_ui_surface) = ui_surface.as_mut() else {
         return;

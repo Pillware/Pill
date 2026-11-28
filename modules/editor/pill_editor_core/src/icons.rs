@@ -57,10 +57,10 @@ const ICON_LABEL_GAP: f32 = 6.0;
 const HOVER_BRIGHTEN_AMOUNT: u8 = 14;
 
 /// The regular-weight font, as the package shipped it.
-const REGULAR_FONT: &[u8] = include_bytes!("../assets/Phosphor.ttf");
+pub(crate) const REGULAR_FONT: &[u8] = include_bytes!("../assets/Phosphor.ttf");
 
 /// The duotone font, as the package shipped it.
-const DUOTONE_FONT: &[u8] = include_bytes!("../assets/Phosphor-Duotone.ttf");
+pub(crate) const DUOTONE_FONT: &[u8] = include_bytes!("../assets/Phosphor-Duotone.ttf");
 
 /// The key the regular face is registered under.
 pub const REGULAR_KEY: &str = "phosphor";
@@ -114,6 +114,8 @@ pub enum Icon {
     FileArrowDown,
     /// The power symbol: a system's on/off switch.
     Power,
+    /// A sun: a directional light.
+    Sun,
     /// Two bars: pause the project.
     Pause,
     /// A triangle: resume the project.
@@ -149,11 +151,13 @@ pub enum Icon {
     Sphere,
     /// Angle brackets: a shader or another source file.
     Code,
+    /// A plain ring: the entity the Inspector describes.
+    Circle,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 37] = [
+    pub const ALL: [Icon; 39] = [
         Icon::Cube,
         Icon::CubeTransparent,
         Icon::MonitorPlay,
@@ -174,6 +178,7 @@ impl Icon {
         Icon::PencilSimple,
         Icon::FileArrowDown,
         Icon::Power,
+        Icon::Sun,
         Icon::Pause,
         Icon::Play,
         Icon::SkipForward,
@@ -191,6 +196,7 @@ impl Icon {
         Icon::Image,
         Icon::Sphere,
         Icon::Code,
+        Icon::Circle,
     ];
 
     /// The icon's codepoint in the vendored fonts: the regular font draws
@@ -217,6 +223,7 @@ impl Icon {
             Icon::PencilSimple => 0xe3b4,
             Icon::FileArrowDown => 0xe232,
             Icon::Power => 0xe3da,
+            Icon::Sun => 0xe472,
             Icon::Pause => 0xe39e,
             Icon::Play => 0xe3d0,
             Icon::SkipForward => 0xe5a6,
@@ -234,6 +241,7 @@ impl Icon {
             Icon::Image => 0xe2ca,
             Icon::Sphere => 0xee66,
             Icon::Code => 0xe1bc,
+            Icon::Circle => 0xe18a,
         }
     }
 
@@ -260,6 +268,7 @@ impl Icon {
             Icon::PencilSimple => "pencil-simple",
             Icon::FileArrowDown => "file-arrow-down",
             Icon::Power => "power",
+            Icon::Sun => "sun",
             Icon::Pause => "pause",
             Icon::Play => "play",
             Icon::SkipForward => "skip-forward",
@@ -277,6 +286,7 @@ impl Icon {
             Icon::Image => "image",
             Icon::Sphere => "sphere",
             Icon::Code => "code",
+            Icon::Circle => "circle",
         }
     }
 
@@ -289,6 +299,17 @@ impl Icon {
     /// the line art one codepoint further.
     pub fn duotone(self) -> (char, char) {
         (glyph(self.codepoint()), glyph(self.codepoint() + 1))
+    }
+
+    /// The icon's position in [`Self::ALL`].
+    ///
+    /// The icon sheet lays its cells out in that order, so an icon's cell is
+    /// found by this number instead of by a table of its own.
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|icon| *icon == self)
+            .expect("every icon is in ALL")
     }
 }
 
@@ -557,6 +578,28 @@ mod tests {
                 icon.codepoint() + 1
             );
         }
+    }
+
+    /// The plain ring the Inspector's header draws, pinned to the number and
+    /// the package name the Phosphor stylesheets give it: an edit to either is
+    /// a deliberate one, and `every_icon_is_in_the_vendored_fonts` proves both
+    /// faces carry the pair.
+    #[test]
+    fn the_circle_is_the_packages_circle() {
+        assert_eq!(Icon::Circle.name(), "circle");
+        assert_eq!(Icon::Circle.codepoint(), 0xe18a);
+        assert_eq!(Icon::Circle.duotone(), ('\u{e18a}', '\u{e18b}'));
+    }
+
+    /// The sun a directional light shows, pinned to the number and the package
+    /// name the Phosphor stylesheets give it: an edit to either is a deliberate
+    /// one, and `every_icon_is_in_the_vendored_fonts` proves both faces carry
+    /// the pair.
+    #[test]
+    fn the_sun_is_the_packages_sun() {
+        assert_eq!(Icon::Sun.name(), "sun");
+        assert_eq!(Icon::Sun.codepoint(), 0xe472);
+        assert_eq!(Icon::Sun.duotone(), ('\u{e472}', '\u{e473}'));
     }
 
     /// Checks that the inline form starts with the icon's line art and ends

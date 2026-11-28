@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Registers the shell's session state and the boundary resources, and the
-//!   per-frame system that runs the dock ([`egui_shell_update`]).
+//!   per-frame system that runs the dock ([`editor_shell_update`]).
 //! - Re-claims every resource on every load, so a reload keeps the dock
 //!   layout, the egui context and the shared selection.
 //!
@@ -11,10 +11,10 @@
 //!
 //! The executable owns the window, the GPU device and the input. This crate
 //! owns the dock and the egui pass, and the two exchange plain data
-//! ([`EguiShellInput`], [`EguiShellFrame`]) in the `pill_editor_core` dylib
+//! ([`EditorShellInput`], [`EditorShellFrame`]) in the `pill_editor_core` dylib
 //! both link. The shell turns that input into egui's own raw input.
 //!
-//! This file holds the crate's hot system. To patch [`egui_shell_update`],
+//! This file holds the crate's hot system. To patch [`editor_shell_update`],
 //! the hot-patch machinery copies it into a crate of its own and replays this
 //! file's top-level `use` lines there. Everything the system calls therefore
 //! has to be `pub` in [`shell`] and reachable by its package path, because a
@@ -34,12 +34,12 @@ extern crate self as pill_editor_shell;
 
 // External crates
 use pill_core::telemetry::telemetry_target;
-use pill_editor_core::boundary::{EguiPopoutInputs, EguiShellFrame, EguiShellInput};
+use pill_editor_core::boundary::{EditorShellFrame, EditorShellInput, EguiPopoutInputs};
 use pill_editor_core::commands::{ensure_command_resources, PendingEditorCommands};
 use pill_editor_core::editor_state::{EditorSelection, EditorSnapshot};
 use pill_editor_core::notices::EditorNotices;
 use pill_editor_core::panels::{PanelCommands, PanelRegistrations, PanelRegistry, PanelRequest};
-use pill_editor_core::session::EguiShellState;
+use pill_editor_core::session::EditorShellState;
 use pill_engine::{pill_module, system, Engine, Res, ResMut};
 
 // Current crate
@@ -80,18 +80,18 @@ pub fn register(engine: &mut Engine) -> u32 {
     // Step 2: the session - the egui context and the dock - built on the first
     // load only. Its type lives in `pill_editor_core`, so a reload of this
     // module finds the same resource and keeps the context alive.
-    world.register_resource::<EguiShellState>();
-    if world.get_resource::<EguiShellState>().is_none() {
-        world.insert_resource(EguiShellState::new());
+    world.register_resource::<EditorShellState>();
+    if world.get_resource::<EditorShellState>().is_none() {
+        world.insert_resource(EditorShellState::new());
     }
     // Step 3: the boundary resources, shared with the executable.
-    world.register_resource::<EguiShellInput>();
-    if world.get_resource::<EguiShellInput>().is_none() {
-        world.insert_resource(EguiShellInput::default());
+    world.register_resource::<EditorShellInput>();
+    if world.get_resource::<EditorShellInput>().is_none() {
+        world.insert_resource(EditorShellInput::default());
     }
-    world.register_resource::<EguiShellFrame>();
-    if world.get_resource::<EguiShellFrame>().is_none() {
-        world.insert_resource(EguiShellFrame::default());
+    world.register_resource::<EditorShellFrame>();
+    if world.get_resource::<EditorShellFrame>().is_none() {
+        world.insert_resource(EditorShellFrame::default());
     }
     // The popped-out windows' input: one record per tab. The frontend fills a
     // record, and the shell reads it when it runs that tab's pass.
@@ -141,7 +141,7 @@ pub fn register(engine: &mut Engine) -> u32 {
         });
     }
     // Step 6: the per-frame system that runs the dock needs no call of its
-    // own. `egui_shell_update` declares itself as a post-update system, like
+    // own. `editor_shell_update` declares itself as a post-update system, like
     // the renderer's frame build, so it keeps running while the engine is
     // paused; the engine registers it before this function runs, on every
     // generation.
@@ -167,7 +167,7 @@ pub fn init(engine: &mut Engine) -> u32 {
 }
 
 // =============================================================================
-// egui_shell_update
+// editor_shell_update
 // =============================================================================
 
 /// Runs one egui pass: the dock and its tabs, then the frame the executable
@@ -175,19 +175,19 @@ pub fn init(engine: &mut Engine) -> u32 {
 ///
 /// The system runs inside the host's frame, between the executable queueing
 /// its input and the presentation. Before the frame, the executable writes
-/// [`EguiShellInput`]: geometry, focus and the events of the editor's own
-/// windows. After it, it drains [`EguiShellFrame`].
+/// [`EditorShellInput`]: geometry, focus and the events of the editor's own
+/// windows. After it, it drains [`EditorShellFrame`].
 #[allow(clippy::type_complexity)]
 #[system(
-    name = "egui_shell",
+    name = "editor_shell",
     run_phase = "post_project",
     run_in_edit_mode = true
 )]
-pub fn egui_shell_update(
+pub fn editor_shell_update(
     resources: (
-        ResMut<EguiShellState>,
-        ResMut<EguiShellInput>,
-        ResMut<EguiShellFrame>,
+        ResMut<EditorShellState>,
+        ResMut<EditorShellInput>,
+        ResMut<EditorShellFrame>,
         // The nested tuples keep this system within the engine's limit of
         // seven system parameters.
         (

@@ -43,10 +43,11 @@
 //! would have nothing to point at there.
 
 // Current crate
-use pill_editor_shell::shell::prelude::*;
 // Unused in this build, but kept on purpose: a generated patch replays this
 // file's opening, and any shell sibling its body names resolves through this
 // glob.
+#[allow(unused_imports)]
+use pill_editor_shell::shell::prelude::*;
 #[allow(unused_imports)]
 use pill_editor_shell::shell::*;
 
@@ -129,7 +130,7 @@ pub fn label_cell_in(
         )
         .add(egui::Label::new(egui::RichText::new(label).color(style::text_muted())).truncate());
     if let Some(tooltip) = tooltip {
-        label_response = label_response.on_hover_text(tooltip);
+        label_response = kit::tooltip::on_hover_text(label_response, tooltip);
     }
     label_response
 }

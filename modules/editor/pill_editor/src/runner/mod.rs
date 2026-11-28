@@ -8,9 +8,9 @@
 //! - Host the project and its extensions - including the reloadable egui
 //!   shell module - through `pill_development_host`.
 //! - Drive one world frame per redraw: push the window events into the
-//!   engine input, publish [`EguiShellInput`], run the host's frame (the
+//!   engine input, publish [`EditorShellInput`], run the host's frame (the
 //!   shell's egui pass runs inside it), then draw the shell's
-//!   [`EguiShellFrame`] through the composition overlay.
+//!   [`EditorShellFrame`] through the composition overlay.
 //! - Publish the shared selection as the renderer's outline set and the
 //!   transform gizmo's handles for it, and turn scene clicks into picks whose
 //!   answers move the selection or start a gizmo drag.
@@ -37,8 +37,8 @@ use pill_core::{debug, info, warn};
 use pill_development_host::{take_notices, HostConfig, HostNotice, RenderingHost};
 use pill_editor_core::assets::{self, AssetDialog};
 use pill_editor_core::boundary::{
-    frame_from_output, EguiPopoutInputs, EguiShellFrame, EguiShellInput, ShellBadge, ShellMarquee,
-    ShellRect, DEFAULT_SCENE_VIEWS,
+    frame_from_output, EditorShellFrame, EditorShellInput, EguiPopoutInputs, ShellBadge,
+    ShellMarquee, ShellRect, DEFAULT_SCENE_VIEWS,
 };
 use pill_editor_core::cadence::{Cadence, FrameDemand, FrameWake};
 use pill_editor_core::camera::{self, CameraButton, CameraNavigation, Modifiers, OrbitCamera};
@@ -67,6 +67,7 @@ use pill_editor_core::inspector;
 use pill_editor_core::layout::{
     layout_directory, EditorTab, BOTTOM_ROW_FRACTION, SIDE_COLUMN_FRACTION,
 };
+use pill_editor_core::navigation::{self, SceneCameraRequest};
 use pill_editor_core::notices::{EditorNotices, Notice, NoticeLevel, ProblemRow};
 use pill_editor_core::panels::{
     ModuleLiveness, PanelCommand, PanelCommands, PanelRegistrations, PanelRegistry, PanelRequest,
@@ -76,11 +77,11 @@ use pill_editor_core::preferences::{self, PreferencesView};
 use pill_editor_core::previews;
 use pill_editor_core::problems::{self as problem_parser, Severity};
 use pill_editor_core::project_settings::{ProjectSettingsView, SettingProvenance};
-use pill_editor_core::requests::HistoryRequest;
+use pill_editor_core::requests::{HistoryRequest, WindowControl, WindowEdge};
 use pill_editor_core::scripted::{
     AssetEdit, Dump, KeyChord, PaletteRequest, ScriptedCommand, ScriptedTarget, ToolbarAction,
 };
-use pill_editor_core::session::EguiShellState;
+use pill_editor_core::session::EditorShellState;
 use pill_editor_core::state_watch::StateFileWatch;
 use pill_editor_core::style::{
     layers_text, merge_layers, ThemeLayer, ThemeLayerInfo, UserThemeSelection,
@@ -100,6 +101,7 @@ use pill_player::{
     TransformComponent, WindowedFrameDriver,
 };
 use pill_renderer_api::debug_draw::{DebugDraw, DebugStyle};
+use pill_renderer_api::editor::icons::{editor_icons_mut, IconQuad, IconShape, SHEET_TEXTURE_ID};
 use pill_renderer_api::editor::{
     editor_view_surfaces, PickHit, PickRequests, PickResults, SelectionOutlines,
 };
@@ -109,6 +111,8 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+#[cfg(windows)]
+use winit::platform::windows::WindowAttributesExtWindows;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Window, WindowId};
 
@@ -117,7 +121,7 @@ use crate::frontend::EditorError;
 /// The overlay's error, which only the floating posture produces: the
 /// composition one reports through the same type on Windows, so the import is
 /// needed where that posture is built.
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 use crate::overlay::OverlayError;
 use crate::overlay::OverlayMode;
 use crate::overlay::OverlaySurface;
@@ -127,15 +131,20 @@ use crate::test_channel::{self, TestChannel};
 use editor_window::{EditorWindow, FontSource, MarqueeDrag, ScriptedDrag, ScriptedDragStage};
 
 // One module per concern: the asset pipeline, the window's state, the frame,
-// the scripted channel, the transform gizmo and the windows. The window's
-// state itself stays in this file.
+// the scripted channel, the transform gizmo, the windows and the window's own
+// frame. The window's state itself stays in this file.
 mod assets_pipeline;
 mod editor_window;
 mod element_tools;
 mod frame;
+#[cfg(target_os = "macos")]
+mod macos_child_window;
 mod scripted_channel;
+mod splash_window;
 mod tool_fixture;
 mod transform_gizmo;
+mod window_frame;
+mod window_icon;
 mod windows;
 
 // What this file's methods use from the module that owns the element half.
@@ -332,7 +341,7 @@ fn choose_display_backend() {
 ///
 /// `event_loop` is what the floating overlay is created from, so Windows - whose
 /// overlay is a composition visual - has nothing to do with it.
-#[cfg_attr(windows, allow(unused_variables))]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(unused_variables))]
 fn create_overlay(
     event_loop: &ActiveEventLoop,
     no_overlay: bool,
@@ -342,9 +351,6 @@ fn create_overlay(
     window: Arc<Window>,
     size: (u32, u32),
 ) -> Option<OverlaySurface> {
-    // The event loop is what a Unix session builds the floating overlay's
-    // window on; Windows draws the overlay without one.
-    let _ = event_loop;
     if no_overlay {
         warn!(
             target: telemetry_target::EDITOR,
@@ -359,17 +365,26 @@ fn create_overlay(
     // above the editor. Both are transparent where the shell drew nothing, and
     // both take no input of their own, so the two postures read alike from the
     // frontend's side. The line naming the posture is worth keeping on both.
-    #[cfg(not(windows))]
+    //
+    // Each platform's branch is the body's tail expression, because on that
+    // platform the other branches are compiled out.
+    #[cfg(target_os = "macos")]
+    {
+        create_window_overlay(instance, adapter, device, window, size)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         match create_floating_overlay(event_loop, instance, adapter, device, size) {
-            Ok(overlay) => return Some(overlay),
-            Err(error) => warn!(
-                target: telemetry_target::EDITOR,
-                error = %error,
-                "[editor] the floating overlay was refused; drawing the UI on the window surface"
-            ),
+            Ok(overlay) => Some(overlay),
+            Err(error) => {
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    error = %error,
+                    "[editor] the floating overlay was refused; drawing the UI on the window surface"
+                );
+                create_window_overlay(instance, adapter, device, window, size)
+            }
         }
-        return create_window_overlay(instance, adapter, device, window, size);
     }
     #[cfg(windows)]
     match OverlaySurface::new(
@@ -406,7 +421,7 @@ fn create_overlay(
 /// Returns the reason, which [`create_overlay`] logs before falling back to
 /// the window surface, when the window cannot be created, cannot be made
 /// transparent to the pointer, or has no premultiplied surface to draw into.
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn create_floating_overlay(
     event_loop: &ActiveEventLoop,
     instance: &wgpu::Instance,
@@ -414,7 +429,6 @@ fn create_floating_overlay(
     device: &wgpu::Device,
     size: (u32, u32),
 ) -> Result<OverlaySurface, OverlayError> {
-    use winit::platform::x11::WindowAttributesExtX11;
     // Step 1: the window. It starts hidden so the first frame can place it
     // before it is ever shown, and it is transparent so the scene shows
     // through wherever the shell drew nothing.
@@ -424,8 +438,11 @@ fn create_floating_overlay(
         .with_decorations(false)
         .with_active(false)
         .with_visible(false)
-        .with_inner_size(LogicalSize::new(size.0 as f64, size.1 as f64))
-        .with_override_redirect(true);
+        .with_inner_size(LogicalSize::new(size.0 as f64, size.1 as f64));
+    let attributes = {
+        use winit::platform::x11::WindowAttributesExtX11;
+        attributes.with_override_redirect(true)
+    };
     let window = Arc::new(
         event_loop
             .create_window(attributes)
@@ -486,9 +503,16 @@ pub fn run(log_buffer: pill_core::telemetry::capture::LogBuffer) -> Result<(), E
         log_buffer,
         wake_timer: WakeTimer::new(),
     };
-    event_loop
+    let outcome = event_loop
         .run_app(&mut application)
-        .map_err(|source| EditorError::EventLoopRun { source })
+        .map_err(|source| EditorError::EventLoopRun { source });
+    // Step 3: the quit. The host releases its modules as it drops, and the
+    // closing splash draws that release, so the window goes through its own
+    // shutdown rather than simply being dropped with the application.
+    if let Some(editor) = application.editor_window.take() {
+        editor.close();
+    }
+    outcome
 }
 
 /// The `winit` application: one editor window, created on resume.
@@ -579,8 +603,13 @@ impl ApplicationHandler for EditorApplication {
             WindowEvent::CloseRequested => {
                 // A module's unsaved work holds the close back and opens the
                 // quit prompt; the prompt's answer quits through the frame.
+                //
+                // The window is not closed here: the quit flag ends the next
+                // frame, and `about_to_wait` runs the shutdown while the loop is
+                // still turning. Closing the window straight away would take the
+                // surface the closing splash draws its release into.
                 if is_main && !editor.hold_quit_for_unsaved_work() {
-                    event_loop.exit();
+                    editor.quit = true;
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -590,9 +619,15 @@ impl ApplicationHandler for EditorApplication {
                 match editor.frame(event_loop) {
                     Ok(should_exit) => {
                         if should_exit {
-                            event_loop.exit();
+                            // The shutdown itself runs in `about_to_wait`, so
+                            // the closing splash draws into a live window.
+                            editor.quit = true;
                         } else {
                             match editor.next_wake() {
+                                FrameWake::Immediate if editor.occluded => {
+                                    self.wake_timer
+                                        .schedule(pill_editor_core::cadence::IDLE_POLL);
+                                }
                                 FrameWake::Immediate => {
                                     self.wake_timer.clear();
                                     editor.window.request_redraw();
@@ -638,6 +673,14 @@ impl ApplicationHandler for EditorApplication {
                     editor.scale_factor = editor.window.scale_factor() as f32;
                     let size = editor.window.inner_size();
                     editor.resize(size.width, size.height);
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                if is_main {
+                    editor.occluded = occluded;
+                    if !occluded {
+                        editor.window.request_redraw();
+                    }
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -741,6 +784,13 @@ impl ApplicationHandler for EditorApplication {
                             editor.shell_cursor = Some(*position);
                         }
                         InputEvent::CursorLeft => editor.shell_cursor = None,
+                        // The main window's left button is what a caption-strip
+                        // resize anchors on; a press in a scene or game window
+                        // belongs to that viewport's own gestures.
+                        InputEvent::MouseButton {
+                            button: MouseButton::Left,
+                            state,
+                        } if is_main => editor.track_left_button(*state),
                         _ => {}
                     }
                     // A pointer over the shell's own drawing belongs to the
@@ -769,11 +819,30 @@ impl ApplicationHandler for EditorApplication {
         }
     }
 
-    /// Run before the loop sleeps: wake the editor if its deadline has passed.
+    /// Run before the loop sleeps: the editor's shutdown, or a wake if its
+    /// deadline has passed.
+    ///
+    /// The closing splash draws the host releasing its modules, and it draws
+    /// through the window's own surface, so the shutdown runs here - inside a
+    /// turning loop, with the window still there - rather than after
+    /// `run_app` has returned and the window is being taken down with it. That
+    /// is why every way out sets the quit flag instead of exiting the loop
+    /// itself.
     ///
     /// The timed wake is what keeps an idle editor's Console tab and notices
     /// current without drawing frames the display never sees.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self
+            .editor_window
+            .as_ref()
+            .is_some_and(|editor| editor.quit)
+        {
+            if let Some(editor) = self.editor_window.take() {
+                editor.close();
+            }
+            event_loop.exit();
+            return;
+        }
         if self.wake_timer.take_due() {
             if let Some(editor) = &mut self.editor_window {
                 editor.window.request_redraw();
@@ -1035,10 +1104,28 @@ impl EditorWindow {
             .to_radians();
         let camera = &mut self.cameras[view];
         match navigation {
-            CameraNavigation::Orbit => camera.orbit(delta_x, delta_y),
+            CameraNavigation::Orbit => {
+                // Auto Perspective: an axis view is a reading view, so the first
+                // orbit out of it goes back to perspective while keeping the
+                // height it covered for the switch back.
+                if navigation::orbit_returns_to_perspective(&scene_view_of(camera)) {
+                    camera.orthographic = false;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        "[editor] navigation auto perspective"
+                    );
+                }
+                camera.orbit(delta_x, delta_y)
+            }
             CameraNavigation::Pan => {
-                let world_per_pixel =
-                    2.0 * camera.distance * (vertical_fov_radians * 0.5).tan() / height.max(1.0);
+                let world_per_pixel = if camera.orthographic {
+                    // An orthographic view has no perspective divide: a pixel is
+                    // the same world distance everywhere on the screen.
+                    camera.orthographic_height / height.max(1.0)
+                } else {
+                    2.0 * camera.distance * (vertical_fov_radians * 0.5).tan() / height.max(1.0)
+                };
                 camera.pan(delta_x, delta_y, world_per_pixel);
             }
             CameraNavigation::Dolly => camera.dolly(delta_y),
@@ -1448,26 +1535,47 @@ impl EditorWindow {
         }
     }
 
-    /// Project every visible entity into every visible scene view, for the
-    /// shell's badges.
+    /// Project every visible entity into every visible scene view, and publish
+    /// what each one shows: the shell's clickable badges and the icons a
+    /// renderer draws in the scene's depth.
     ///
     /// Only this side can say where an entity appears on screen, because it
     /// owns the views' cameras and the renderer's projection terms. Each view
     /// is capped at [`pill_editor_core::boundary::BADGES_PER_VIEW_MAX`], and an
     /// entity behind the camera or outside the viewport is left out, so the
     /// overlay stays readable instead of covering the scene with chips.
-    fn publish_badges(&mut self) {
+    ///
+    /// The icon and the colour come from the same snapshot the shell draws
+    /// from, so a badge and an Inspector section never disagree about a type's
+    /// icon; the sheet is rasterized once, on the first frame a badge exists.
+    fn publish_icons(&mut self) {
         self.badges.clear();
+        self.ensure_icon_sheet();
         // Read every translation once, so each view projects the same list
         // instead of reading the world again.
         let entity_translations = self.entity_translations();
+        let badges_by_entity = self.badge_marks();
+        let selected = self.selected_entities();
+        // The state the shell reported on its last pass. The renderer builds the
+        // frame before the shell runs, so a hover or a press lands on the next
+        // publish rather than this one.
+        let (hot_badge, pressed_badge) = self.badge_states();
+        let state = BadgeState {
+            hot: hot_badge,
+            pressed: pressed_badge,
+        };
+        let badge_size_pixels = self.badge_size_pixels();
+        self.report_badge_state(&state, &selected);
+        let mut quads: std::collections::BTreeMap<SurfaceId, Vec<IconQuad>> =
+            std::collections::BTreeMap::new();
         for view in 0..self.views.len() {
-            if self.views[view]
-                .as_ref()
-                .is_none_or(|scene| !scene.window.visible)
-            {
+            let Some(scene) = self.views[view].as_ref() else {
+                continue;
+            };
+            if !scene.window.visible {
                 continue;
             }
+            let surface = scene.surface_id;
             // The view's camera terms, taken once for every entity it places.
             let Some(projection) = self.screen_projection(view) else {
                 continue;
@@ -1491,9 +1599,179 @@ impl EditorWindow {
                     y: (origin_y + y) / self.scale_factor,
                     entity,
                 });
+                if let Some(mark) = badges_by_entity.get(&entity) {
+                    let (tint, brightness) =
+                        badge_style(&state, entity, selected.contains(&entity));
+                    quads.entry(surface).or_default().push(IconQuad {
+                        world_position: translation,
+                        size_pixels: badge_size_pixels,
+                        uv: mark.uv,
+                        shape: mark.shape,
+                        tint,
+                        brightness,
+                    });
+                }
                 drawn += 1;
             }
         }
+        self.publish_icon_quads(quads);
+    }
+
+    /// Builds the icon sheet once, on the first frame it is needed.
+    fn ensure_icon_sheet(&mut self) {
+        if self.icon_sheet_built {
+            return;
+        }
+        self.icon_sheet_built = true;
+        self.icon_sheet = pill_editor_core::icon_sheet::rasterize();
+        match self.icon_sheet.as_ref() {
+            Some(sheet) => pill_core::info!(
+                target: telemetry_target::EDITOR,
+                width = sheet.width(),
+                height = sheet.height(),
+                revision = sheet.revision(),
+                "[editor] icon sheet built"
+            ),
+            None => pill_core::warn!(
+                target: telemetry_target::EDITOR,
+                "[editor] icon sheet refused: the vendored faces did not load"
+            ),
+        }
+    }
+
+    /// The mark each badged entity shows: the icon its types resolve to, or the
+    /// plain dot an entity no declaration covers gets.
+    fn badge_marks(&self) -> std::collections::HashMap<Entity, BadgeMark> {
+        let world = self.host.host().engine().world();
+        let Some(snapshot) = world.get_resource::<pill_editor_core::editor_state::EditorSnapshot>()
+        else {
+            return std::collections::HashMap::new();
+        };
+        let mut marks = std::collections::HashMap::new();
+        for entry in &snapshot.entities {
+            let mark = match pill_editor_core::editor_icons::resolved_badge_icon(
+                &snapshot.icons,
+                &entry.component_types,
+                &entry.archetype_label,
+            ) {
+                Some(icon) => BadgeMark {
+                    shape: IconShape::Sheet,
+                    uv: self
+                        .icon_sheet
+                        .as_ref()
+                        .map(|sheet| sheet.uv(icon))
+                        .unwrap_or([0.0; 4]),
+                },
+                None => BadgeMark {
+                    shape: IconShape::Dot,
+                    uv: [0.0; 4],
+                },
+            };
+            marks.insert(entry.entity, mark);
+        }
+        marks
+    }
+
+    /// The entities the shared selection holds.
+    fn selected_entities(&self) -> std::collections::HashSet<Entity> {
+        self.host
+            .host()
+            .engine()
+            .world()
+            .get_resource::<pill_editor_core::editor_state::EditorSelection>()
+            .map(|selection| selection.entities().iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The badge the pointer is over and the one it is pressing, as the shell's
+    /// last pass reported them.
+    fn badge_states(&self) -> (Option<Entity>, Option<Entity>) {
+        (self.hot_badge, self.pressed_badge)
+    }
+
+    /// Reports the pointer's badge state once per change, with the brightness
+    /// the style gives the mark it names.
+    ///
+    /// The state reaches the icons a frame after the shell sees it, so this is
+    /// the line that says when a hover or a press landed - and the brightness
+    /// says what it did, which is what a suite asserts instead of a pixel.
+    fn report_badge_state(
+        &mut self,
+        state: &BadgeState,
+        selected: &std::collections::HashSet<Entity>,
+    ) {
+        let published = (state.hot, state.pressed);
+        if self.published_badge_state == Some(published) {
+            return;
+        }
+        self.published_badge_state = Some(published);
+        let label = |entity: Option<Entity>| {
+            entity
+                .map(|entity| entity.to_string())
+                .unwrap_or_else(|| "none".to_string())
+        };
+        let brightness = |entity: Option<Entity>| {
+            entity
+                .map(|entity| badge_style(state, entity, selected.contains(&entity)).1)
+                .unwrap_or(1.0)
+        };
+        pill_core::info!(
+            target: telemetry_target::EDITOR,
+            hot = %label(state.hot),
+            hot_brightness = brightness(state.hot),
+            pressed = %label(state.pressed),
+            "[editor] badge state"
+        );
+    }
+
+    /// The side of one icon's quad, in the surface's pixels.
+    ///
+    /// The icon size preference is in logical points, so it follows the display
+    /// scale, and the sheet's margin is divided out so the mark itself draws at
+    /// that size rather than at the cell's.
+    fn badge_size_pixels(&self) -> f32 {
+        let points = self
+            .host
+            .host()
+            .engine()
+            .world()
+            .get_resource::<pill_editor_core::editor_state::EditorSnapshot>()
+            .map(|snapshot| snapshot.preferences.gizmo_icon_size)
+            .unwrap_or(pill_editor_core::preferences::GIZMO_ICON_SIZE_DEFAULT);
+        points * self.scale_factor / pill_editor_core::icon_sheet::SHEET_MARK_FRACTION
+    }
+
+    /// Writes the sheet and the quads where a renderer reads them.
+    fn publish_icon_quads(&mut self, quads: std::collections::BTreeMap<SurfaceId, Vec<IconQuad>>) {
+        let sheet = self
+            .icon_sheet
+            .as_ref()
+            .map(|sheet| pill_ui_frame::UiTexture {
+                id: SHEET_TEXTURE_ID,
+                width: sheet.width(),
+                height: sheet.height(),
+                revision: sheet.revision(),
+                pixels: sheet.pixel_arc(),
+                filter: pill_ui_frame::UiTextureFilter::Linear,
+            });
+        let surfaces = quads.len();
+        let count: usize = quads.values().map(Vec::len).sum();
+        let world = self.host.host_mut().engine_mut().world_mut();
+        let icons = editor_icons_mut(world);
+        icons.sheet = sheet;
+        icons.quads = quads;
+        let published = (surfaces, count);
+        if self.published_icons == Some(published) {
+            return;
+        }
+        self.published_icons = Some(published);
+        pill_core::debug!(
+            target: telemetry_target::EDITOR,
+            surfaces,
+            quads = count,
+            sheet = self.icon_sheet.is_some(),
+            "[editor] icon quads"
+        );
     }
 
     /// Every live entity that carries a transform, with its world translation,
@@ -1533,8 +1811,8 @@ impl EditorWindow {
                 let row = world.descriptor_component_bytes(entity, component)?;
                 let bytes = row.get(offset..offset + TRANSLATION_BYTES)?;
                 let mut translation = [0.0f32; 3];
-                for (axis, axis_bytes) in bytes.chunks_exact(4).enumerate() {
-                    translation[axis] = f32::from_ne_bytes(axis_bytes.try_into().ok()?);
+                for (axis, axis_bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                    translation[axis] = f32::from_ne_bytes(*axis_bytes);
                 }
                 Some((entity, translation))
             })
@@ -1554,7 +1832,7 @@ impl EditorWindow {
             return;
         };
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(session) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(session) = world.get_resource_mut::<EditorShellState>() else {
             // The shell has not claimed its session yet: try again next frame.
             self.recovered = Some(recovered);
             return;
@@ -1596,7 +1874,7 @@ impl EditorWindow {
             return;
         }
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(session) = world.get_resource::<EguiShellState>() else {
+        let Some(session) = world.get_resource::<EditorShellState>() else {
             return;
         };
         let selection = world
@@ -2417,6 +2695,14 @@ impl EditorWindow {
         snapshot.engine_assets = engine_asset_rows(engine.world(), &self.asset_entries);
         snapshot.standalone_types = self.standalone_types.clone();
         snapshot.asset_detail = self.asset_detail.clone();
+        // The scene views' cameras, so each viewport's navigation gizmo draws
+        // its axes from the camera that view actually draws with. The cameras
+        // are the executable's, so the shell can only learn them this way.
+        snapshot.scene_view_cameras = self
+            .cameras
+            .iter()
+            .map(crate::runner::scene_view_of)
+            .collect();
         snapshot.preferences = PreferencesView::from_document(
             &self.preferences_document,
             self.gizmo_project.as_deref(),
@@ -2506,6 +2792,120 @@ impl EditorWindow {
         }
     }
 
+    /// Carry out every camera request a scene view's navigation gizmo queued.
+    ///
+    /// The cameras are the executable's, so the shared drain cannot apply these:
+    /// they travel on [`PendingEditorCommands`] the way the focus requests do,
+    /// and are taken here. A request for a view that no longer exists is dropped
+    /// with one line rather than a panic.
+    fn apply_camera_requests(&mut self) {
+        let requests = {
+            let world = self.host.host_mut().engine_mut().world_mut();
+            world
+                .get_resource_mut::<PendingEditorCommands>()
+                .map(|pending| pending.take_scene_cameras())
+                .unwrap_or_default()
+        };
+        for (view_index, request) in requests {
+            let view = view_index as usize;
+            if view >= self.cameras.len() {
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    view = view_index,
+                    request = request.describe().as_str(),
+                    "[editor] navigation request refused: no such view"
+                );
+                continue;
+            }
+            match request {
+                SceneCameraRequest::SnapToAxis { axis } => self.snap_camera_to_axis(view, axis),
+                SceneCameraRequest::Orbit { delta_x, delta_y } => {
+                    self.apply_camera_gesture(view, CameraNavigation::Orbit, delta_x, delta_y)
+                }
+                SceneCameraRequest::Pan { delta_x, delta_y } => {
+                    self.apply_camera_gesture(view, CameraNavigation::Pan, delta_x, delta_y)
+                }
+                SceneCameraRequest::Zoom { lines } => {
+                    self.cameras[view].zoom(lines);
+                    self.camera_dirty[view] = true;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        orthographic = self.cameras[view].orthographic,
+                        "[editor] navigation zoom"
+                    );
+                }
+                SceneCameraRequest::ToggleProjection => {
+                    let camera = &mut self.cameras[view];
+                    camera.orthographic = !camera.orthographic;
+                    self.camera_dirty[view] = true;
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        view,
+                        orthographic = camera.orthographic,
+                        height = camera.orthographic_height,
+                        "[editor] navigation projection"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Starts the smooth view that carries `view` into `axis`'s orthographic
+    /// view.
+    fn snap_camera_to_axis(&mut self, view: usize, axis: navigation::NavigationAxis) {
+        let (yaw, pitch) = navigation::axis_view(axis);
+        let current = self.cameras[view];
+        let mut target = current;
+        // The top and bottom views look down the pole, so the yaw the view had
+        // is the one it keeps.
+        if !navigation::axis_keeps_yaw(axis) {
+            target.yaw = yaw;
+        }
+        target.pitch = pitch;
+        target.orthographic = true;
+        self.camera_snaps[view] = Some((
+            navigation::CameraSnap::new(current, target),
+            pill_core::platform::Instant::now(),
+        ));
+        self.camera_dirty[view] = true;
+        info!(
+            target: telemetry_target::EDITOR,
+            view,
+            axis = axis.name(),
+            seconds = navigation::SMOOTH_VIEW_SECONDS,
+            "[editor] navigation snap started"
+        );
+    }
+
+    /// Moves every view whose smooth view is still running toward its target,
+    /// and finishes the ones that landed.
+    ///
+    /// The progress comes from the clock rather than a frame count, so a slow
+    /// frame does not stretch the animation and a fast one does not cut it short.
+    fn advance_camera_snaps(&mut self) {
+        let now = pill_core::platform::Instant::now();
+        for view in 0..self.camera_snaps.len() {
+            let Some((snap, started)) = self.camera_snaps[view].as_mut() else {
+                continue;
+            };
+            let elapsed = now.duration_since(*started).as_secs_f32();
+            snap.progress = (elapsed / navigation::SMOOTH_VIEW_SECONDS).clamp(0.0, 1.0);
+            let (camera, landed) = snap.sample();
+            self.cameras[view] = camera;
+            self.camera_dirty[view] = true;
+            if landed {
+                self.camera_snaps[view] = None;
+                info!(
+                    target: telemetry_target::EDITOR,
+                    view,
+                    orthographic = self.cameras[view].orthographic,
+                    "[editor] navigation snap finished"
+                );
+            }
+        }
+    }
+
     /// Carry out every queued focus request: the selection moves to the asset
     /// and the Assets panel opens the folder that holds it.
     ///
@@ -2526,7 +2926,7 @@ impl EditorWindow {
             if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
                 selection.asset = Some(key.clone());
             }
-            if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
                 let folder = key
                     .rsplit_once('/')
                     .map(|(parent, _)| parent.to_string())
@@ -2769,7 +3169,7 @@ impl EditorWindow {
                     .host_mut()
                     .engine_mut()
                     .world_mut()
-                    .get_resource_mut::<EguiShellState>()
+                    .get_resource_mut::<EditorShellState>()
                 {
                     state.previews.clear();
                 }
@@ -2778,7 +3178,7 @@ impl EditorWindow {
                 .host_mut()
                 .engine_mut()
                 .world_mut()
-                .get_resource_mut::<EguiShellState>()
+                .get_resource_mut::<EditorShellState>()
             {
                 // Turning previews on asks again for everything a refusal left
                 // behind, so a tile refused while the switch was off does not
@@ -3097,6 +3497,10 @@ impl EditorWindow {
         self.theme_layers = merge.layers;
         self.theme_fonts = self.theme_watch.fonts.clone();
         self.theme_generation = self.theme_generation.wrapping_add(1);
+        // The window's own border is part of the look: it takes the new
+        // theme's line colour with every other edge.
+        let border = window_frame::border_for(&pill_editor_core::style::palette_of(&self.theme));
+        window_frame::apply(&self.window, border);
         info!(
             target: telemetry_target::EDITOR,
             layers = %layers_text(&self.theme_layers),
@@ -3456,7 +3860,7 @@ impl EditorWindow {
         // The tab's filters live in the shell session; applying them here means
         // this frame's snapshot already shows what the person just chose.
         let filters = world
-            .get_resource::<EguiShellState>()
+            .get_resource::<EditorShellState>()
             .map(|state| state.console_filters.clone());
         if let (Some(filters), Some(state)) = (filters, world.get_resource_mut::<ConsoleState>()) {
             if state.settings() != filters {
@@ -3709,7 +4113,7 @@ impl EditorWindow {
     /// Float a dock tab into its own egui window, through the shell's state.
     fn undock_tab(&mut self, tab: EditorTab) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "[editor] undock needs the shell module's state"
@@ -3744,7 +4148,7 @@ impl EditorWindow {
     /// a rectangle - and so do the suite's checks of the other tabs.
     fn activate_tab(&mut self, tab: EditorTab) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some(state) = world.get_resource_mut::<EguiShellState>() else {
+        let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
                 "[editor] tab activation needs the shell module's state"
@@ -3794,7 +4198,7 @@ impl EditorWindow {
     /// Drain what the shell pass asked for, from the frame it left.
     ///
     /// The pass raises its asks while it draws and `settle_pass` moves them
-    /// onto [`EguiShellFrame`]; this phase answers them after the pass and
+    /// onto [`EditorShellFrame`]; this phase answers them after the pass and
     /// before presentation: undo and redo through the scripted channel's own
     /// walk, a dock tab through the shared activation, a Problems row through
     /// [`Self::open_problem`], and a quit through the frame's flag.
@@ -3802,12 +4206,12 @@ impl EditorWindow {
         let (requests, quit_requested) = {
             let world = self.host.host_mut().engine_mut().world_mut();
             let quit_requested = world
-                .get_resource::<EguiShellFrame>()
+                .get_resource::<EditorShellFrame>()
                 .is_some_and(|frame| frame.quit_requested);
             // One take for every ask: the frame's value is cleared as a whole,
             // so no request is answered twice or left for the next frame.
             let requests = world
-                .get_resource_mut::<EguiShellFrame>()
+                .get_resource_mut::<EditorShellFrame>()
                 .map(|frame| frame.requests.drain())
                 .unwrap_or_default();
             (requests, quit_requested)
@@ -3828,6 +4232,12 @@ impl EditorWindow {
         for invocation in requests.invocations {
             self.invoke_command(invocation);
         }
+        // The caption strip's window controls. A drag or a resize hands the
+        // pointer to the platform's own loop, so it is applied last, after
+        // every other ask of the frame is in.
+        if !requests.window.is_empty() {
+            self.apply_window_controls(&requests.window);
+        }
         if quit_requested {
             info!(
                 target: telemetry_target::EDITOR,
@@ -3835,6 +4245,74 @@ impl EditorWindow {
             );
             if !self.hold_quit_for_unsaved_work() {
                 self.request_quit();
+            }
+        }
+    }
+
+    /// Applies the window controls the caption strip asked for.
+    ///
+    /// The shell draws the title strip, but the window is this executable's, so
+    /// each press arrives here: a drag starts the platform's own move loop,
+    /// which follows the pointer until the button is released; a resize starts
+    /// a drag the frame loop steps instead, so the UI keeps drawing while the
+    /// window changes size; and the three buttons minimize, maximize or
+    /// restore, and close.
+    ///
+    /// Close takes the same path as File > Quit Editor: unsaved module work
+    /// opens the quit prompt instead of ending the session.
+    fn apply_window_controls(&mut self, controls: &[WindowControl]) {
+        // The platform's move loop swallows the pointer until it is released,
+        // so only the first drag of a frame can be applied; a second would
+        // start a second loop in the same press.
+        let mut pointer_handed_over = false;
+        for control in controls {
+            match *control {
+                WindowControl::Drag => {
+                    if pointer_handed_over {
+                        continue;
+                    }
+                    pointer_handed_over = true;
+                    debug!(
+                        target: telemetry_target::EDITOR,
+                        "[editor] window drag"
+                    );
+                    if let Err(error) = self.window.drag_window() {
+                        warn!(
+                            target: telemetry_target::EDITOR,
+                            error = %error,
+                            "[editor] the window drag was refused"
+                        );
+                    }
+                }
+                WindowControl::Resize(edge) => self.begin_resize_drag(edge),
+                WindowControl::Minimize => {
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        control = "minimize",
+                        "[editor] window control"
+                    );
+                    self.window.set_minimized(true);
+                }
+                WindowControl::ToggleMaximize => {
+                    let maximized = self.window.is_maximized();
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        control = "maximize",
+                        maximized = !maximized,
+                        "[editor] window control"
+                    );
+                    self.window.set_maximized(!maximized);
+                }
+                WindowControl::Close => {
+                    info!(
+                        target: telemetry_target::EDITOR,
+                        control = "close",
+                        "[editor] window control"
+                    );
+                    if !self.hold_quit_for_unsaved_work() {
+                        self.request_quit();
+                    }
+                }
             }
         }
     }
@@ -3963,7 +4441,7 @@ impl EditorWindow {
                 .unwrap_or_default()
         };
         let world = self.host.host_mut().engine_mut().world_mut();
-        if let Some(state) = world.get_resource_mut::<EguiShellState>() {
+        if let Some(state) = world.get_resource_mut::<EditorShellState>() {
             state.dock.set_panel_ids(panel_ids);
             let surfaces = state.dock.state().surfaces_count();
             pill_editor_core::layout::save(&state.dock);
@@ -3982,6 +4460,60 @@ impl EditorWindow {
 // =============================================================================
 // Scene Views
 // =============================================================================
+
+/// The mark one badged entity shows.
+///
+/// The renderer draws it, so this is plain data: which cell of the sheet to
+/// sample, or the dot an entity no declaration covers gets.
+#[derive(Clone, Copy, Debug)]
+struct BadgeMark {
+    /// What the quad draws.
+    shape: IconShape,
+    /// The sheet's cell for the icon: left, top, right and bottom.
+    uv: [f32; 4],
+}
+
+/// What the pointer is doing with a badge this frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct BadgeState {
+    /// The badge the pointer is over.
+    hot: Option<Entity>,
+    /// The badge the pointer is pressing.
+    pressed: Option<Entity>,
+}
+
+/// How much of its colour an idle badge keeps.
+const IDLE_BADGE_BRIGHTNESS: f32 = 0.8;
+/// How much of its colour a badge under the pointer keeps.
+const HOVERED_BADGE_BRIGHTNESS: f32 = 1.0;
+/// How much of its colour a badge being pressed keeps: more than a hover, so
+/// the press is the brightest the mark ever is.
+const PRESSED_BADGE_BRIGHTNESS: f32 = 1.25;
+
+/// The style one badge is drawn in: the colour of its mark and how much of that
+/// colour it keeps.
+///
+/// A selected entity keeps the theme's danger colour whatever the pointer does;
+/// otherwise a press takes the accent, a hover the strong text colour and the
+/// rest the ordinary one. The brightness carries the rest of the state - an idle
+/// mark is the faintest, a hovered one full, a pressed one stronger still - so
+/// the pointer's answer reads even where two of those colours are close. The
+/// covered pass dims whichever it is.
+fn badge_style(state: &BadgeState, entity: Entity, selected: bool) -> ([f32; 4], f32) {
+    let (colour, brightness) = if selected {
+        (pill_editor_core::style::danger(), 1.0)
+    } else if state.pressed == Some(entity) {
+        (pill_editor_core::style::accent(), PRESSED_BADGE_BRIGHTNESS)
+    } else if state.hot == Some(entity) {
+        (
+            pill_editor_core::style::text_strong(),
+            HOVERED_BADGE_BRIGHTNESS,
+        )
+    } else {
+        (pill_editor_core::style::text(), IDLE_BADGE_BRIGHTNESS)
+    };
+    (pill_editor_core::style::linear(colour), brightness)
+}
 
 /// One scene view: its child window and its renderer surface.
 struct SceneView {
@@ -4234,6 +4766,8 @@ struct SurfaceWindow {
     /// reports are relative to it; a resize clears `placed` but never moves
     /// the window, so the origin survives that.
     origin: (i32, i32),
+    #[cfg(target_os = "macos")]
+    parent: Option<objc2::rc::Retained<objc2_app_kit::NSWindow>>,
 }
 
 impl SurfaceWindow {
@@ -4286,6 +4820,8 @@ impl SurfaceWindow {
                         visible: false,
                         placed: None,
                         origin: (0, 0),
+                        #[cfg(target_os = "macos")]
+                        parent: macos_child_window::appkit_window(main),
                     })
                 }
                 Err(error) => {
@@ -4312,6 +4848,8 @@ impl SurfaceWindow {
             visible: false,
             placed: None,
             origin: (0, 0),
+            #[cfg(target_os = "macos")]
+            parent: None,
         })
     }
 
@@ -4325,19 +4863,36 @@ impl SurfaceWindow {
     /// the position when the platform forced it to the detached fallback - it
     /// is its own top-level window then - and a docked child takes its origin
     /// from the rectangle's own corner.
-    fn place(&mut self, x: i32, y: i32, width: u32, height: u32, screen_owned: bool) {
+    fn place(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        screen_owned: bool,
+        screen_offset: (i32, i32),
+    ) {
         // A placement means the dock shows this window's tab again after a
         // switch or an undock; a hidden window still sits where it was, so
         // only the visibility changes.
         if !self.visible {
-            self.window.set_visible(true);
+            self.set_shown(true);
             self.visible = true;
         }
-        if self.placed == Some((x, y, width, height)) {
+        let screen_rect = (x + screen_offset.0, y + screen_offset.1, width, height);
+        if self.placed == Some(screen_rect) {
             return;
         }
-        if screen_owned || !self.detached {
+        if self.placed.map(|placed| (placed.2, placed.3)) != Some((width, height)) {
+            let _ = self
+                .window
+                .request_inner_size(PhysicalSize::new(width.max(1), height.max(1)));
+        }
+        if screen_owned {
             self.window.set_outer_position(PhysicalPosition::new(x, y));
+        } else if !self.detached {
+            self.window
+                .set_outer_position(PhysicalPosition::new(screen_rect.0, screen_rect.1));
         }
         // The client origin is what a pointer event from this window is
         // relative to: a docked child's is the rectangle's corner, and a
@@ -4351,10 +4906,25 @@ impl SurfaceWindow {
         } else if !self.detached {
             self.origin = (x, y);
         }
-        let _ = self
-            .window
-            .request_inner_size(PhysicalSize::new(width.max(1), height.max(1)));
-        self.placed = Some((x, y, width, height));
+        self.placed = Some(screen_rect);
+    }
+
+    /// Show or hide the window. A macOS child is ordered without becoming
+    /// key and re-attached, because winit's `set_visible` does neither.
+    fn set_shown(&self, shown: bool) {
+        #[cfg(target_os = "macos")]
+        if let (Some(parent), Some(child)) = (
+            &self.parent,
+            macos_child_window::appkit_window(&self.window),
+        ) {
+            if shown {
+                macos_child_window::show_child(parent, &child);
+            } else {
+                macos_child_window::hide_child(parent, &child);
+            }
+            return;
+        }
+        self.window.set_visible(shown);
     }
 
     /// Create a top-level window for a popped-out scene view: decorated, so the
@@ -4381,6 +4951,8 @@ impl SurfaceWindow {
             visible: false,
             placed: None,
             origin: (0, 0),
+            #[cfg(target_os = "macos")]
+            parent: None,
         })
     }
 
@@ -4388,7 +4960,7 @@ impl SurfaceWindow {
     /// paint in its rectangle.
     fn hide(&mut self) {
         if self.visible {
-            self.window.set_visible(false);
+            self.set_shown(false);
             self.visible = false;
         }
     }
@@ -4512,12 +5084,26 @@ fn offset_pointer(event: InputEvent, (delta_x, delta_y): (f32, f32)) -> InputEve
 /// camera as a camera transform, never a world entity.
 fn camera_binding(camera: &OrbitCamera) -> CameraBinding {
     CameraBinding::View {
-        camera: CameraComponent::default(),
+        camera: CameraComponent {
+            orthographic: camera.orthographic,
+            orthographic_height: camera.orthographic_height,
+            ..CameraComponent::default()
+        },
         transform: TransformComponent {
             translation: camera.eye(),
             rotation: camera.rotation(),
             ..Default::default()
         },
+    }
+}
+
+/// One orbit camera as the navigation gizmo reads it.
+fn scene_view_of(camera: &OrbitCamera) -> navigation::SceneCameraView {
+    navigation::SceneCameraView {
+        yaw: camera.yaw,
+        pitch: camera.pitch,
+        orthographic: camera.orthographic,
+        orthographic_height: camera.orthographic_height,
     }
 }
 
@@ -5469,6 +6055,83 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(snapshot.changed_fields(&titled), "scene");
+    }
+
+    /// A badge's style follows the pointer: idle is the faintest, a hover is
+    /// full, a press is stronger still, and the selection's colour answers
+    /// whatever the pointer does.
+    #[test]
+    fn a_badge_style_follows_the_pointer() {
+        let entity = Entity::from_raw(7, 0);
+        let other = Entity::from_raw(9, 0);
+        let idle = badge_style(&BadgeState::default(), entity, false);
+        let hovered = badge_style(
+            &BadgeState {
+                hot: Some(entity),
+                ..Default::default()
+            },
+            entity,
+            false,
+        );
+        let hovered_elsewhere = badge_style(
+            &BadgeState {
+                hot: Some(other),
+                ..Default::default()
+            },
+            entity,
+            false,
+        );
+        let pressed = badge_style(
+            &BadgeState {
+                hot: Some(entity),
+                pressed: Some(entity),
+            },
+            entity,
+            false,
+        );
+        assert_eq!(
+            hovered_elsewhere, idle,
+            "a badge the pointer is not over keeps its idle style"
+        );
+        assert_eq!(
+            idle.0,
+            pill_editor_core::style::linear(pill_editor_core::style::text())
+        );
+        assert!(
+            idle.1 < hovered.1 && hovered.1 < pressed.1,
+            "a hover brightens the mark and a press brightens it further: {} {} {}",
+            idle.1,
+            hovered.1,
+            pressed.1
+        );
+        assert_eq!(
+            hovered.0,
+            pill_editor_core::style::linear(pill_editor_core::style::text_strong())
+        );
+        assert_eq!(
+            pressed.0,
+            pill_editor_core::style::linear(pill_editor_core::style::accent())
+        );
+
+        // The selection outranks both, so a selected mark never changes colour
+        // under the pointer.
+        let selected = badge_style(&BadgeState::default(), entity, true);
+        let selected_pressed = badge_style(
+            &BadgeState {
+                hot: Some(entity),
+                pressed: Some(entity),
+            },
+            entity,
+            true,
+        );
+        assert_eq!(selected, selected_pressed, "the selected style wins");
+        assert_eq!(
+            selected.0,
+            pill_editor_core::style::linear(pill_editor_core::style::danger())
+        );
+
+        // A cleared hover returns the mark to the idle style.
+        assert_eq!(badge_style(&BadgeState::default(), entity, false), idle);
     }
 
     /// A state file is read when its metadata moves, and not before - the

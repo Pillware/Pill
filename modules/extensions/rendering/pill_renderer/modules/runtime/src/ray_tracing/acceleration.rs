@@ -42,6 +42,7 @@ use crate::{
     ray_tracing::{
         device::RawDevice,
         memory::{MemoryUse, RawBuffer},
+        reflection_pass::{self, ReflectionDispatch, ReflectionInstance},
         shadow_pass,
     },
     render_queue::RenderQueueItem,
@@ -110,6 +111,33 @@ impl InstanceRecord {
             acceleration_structure: mesh_address,
         }
     }
+}
+
+// =============================================================================
+// Reflection tables
+// =============================================================================
+
+/// What the reflection closest-hit reads: the pools a mesh's vertices and
+/// indices live in, and one entry per frame draw.
+///
+/// The shadows never needed this. A closest-hit has no vertex buffer bound for
+/// the mesh it hit and no material bind group, so the frame hands it both: a
+/// slice of a shared pool for the geometry, and the material's values in the
+/// instance record.
+struct ReflectionTables {
+    /// The pool: two `float4`s per vertex, the object-space position then the
+    /// object-space normal, every drawn mesh appended in queue order.
+    vertices: wgpu::Buffer,
+    /// The pool's indices, every drawn mesh appended in the same order.
+    indices: wgpu::Buffer,
+    /// One entry per draw; the top-level structure's custom index is the draw's
+    /// index in the frame.
+    instances: wgpu::Buffer,
+    /// How many entries `instances` holds.
+    instance_capacity: usize,
+    /// Where each mesh's vertices start (in `float4`s) and its indices start
+    /// (in indices).
+    slices: HashMap<RendererMeshHandle, (u32, u32)>,
 }
 
 // =============================================================================
@@ -310,6 +338,12 @@ pub(crate) struct RayTracingScene {
     /// The shadow pass: the raw pipeline its dispatch is recorded with. It is
     /// built by the first frame that traces.
     pass: Option<shadow_pass::ShadowPass>,
+    /// The reflection pass, built the same way and for the same reason.
+    reflection_pass: Option<reflection_pass::ReflectionPass>,
+    /// What the reflection closest-hit reads: the pools a mesh's vertices and
+    /// indices live in, and one entry per frame draw naming its slice and its
+    /// material. Built by the first frame that traces reflections.
+    reflection: Option<ReflectionTables>,
     /// Which slot of the ring the current frame's structure lives in.
     current_slot: Option<usize>,
     /// The current frame's top-level structure, which the dispatch binds.
@@ -349,6 +383,8 @@ impl RayTracingScene {
             mesh_scratch_size,
             retired: Vec::new(),
             pass: None,
+            reflection_pass: None,
+            reflection: None,
             current_slot: None,
             current_top_level: None,
         })
@@ -474,6 +510,17 @@ impl RayTracingScene {
         }
         self.retired = still_waiting;
 
+        // Step 6: The tables the reflection pass's closest-hit reads. A frame
+        // that cannot upload them still draws: the dispatch then reports that it
+        // has nothing to trace against, which is one line, not a lost frame.
+        if let Err(error) = self.upload_reflection_tables(device, queue, storage, queue_items) {
+            self.reflection = None;
+            pill_core::debug!(
+                target: crate::telemetry_target::RENDERING,
+                "reflections have no tables this frame: {error}"
+            );
+        }
+
         Ok(report)
     }
 
@@ -546,6 +593,253 @@ impl RayTracingScene {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Records one surface's reflection dispatch into `encoder`.
+    ///
+    /// The pass binds this frame's top-level structure, `colour` and the two
+    /// tables the closest-hit reads, then traces one ray per pixel. It runs
+    /// before the surface's raster passes, because the lit shaders read the
+    /// colour it writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the pipeline cannot be built, when this frame has
+    /// no structure, or when a buffer or a table has no Vulkan handle.
+    pub(crate) fn trace_reflections(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        surface: u32,
+        colour: &wgpu::Buffer,
+        size: (u32, u32),
+        inverse_view_projection: [[f32; 4]; 4],
+    ) -> Result<(), String> {
+        let slot = self
+            .current_slot
+            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
+        let top_level = self
+            .current_top_level
+            .ok_or_else(|| "this frame built no top-level structure".to_string())?;
+        let Some(tables) = self.reflection.as_ref() else {
+            return Err("this frame uploaded no reflection tables".to_string());
+        };
+        // SAFETY: every buffer is alive for the submission this encoder
+        // becomes, and both were built on the Vulkan backend.
+        let raw_colour = unsafe {
+            colour
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|guard| guard.raw_handle())
+        }
+        .ok_or_else(|| "the reflection buffer has no Vulkan handle".to_string())?;
+        // SAFETY: as above.
+        let raw_instances = unsafe {
+            tables
+                .instances
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|guard| guard.raw_handle())
+        }
+        .ok_or_else(|| "the reflection instance table has no Vulkan handle".to_string())?;
+        // SAFETY: as above.
+        let raw_pool = unsafe {
+            tables
+                .vertices
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|guard| guard.raw_handle())
+        }
+        .ok_or_else(|| "the reflection vertex pool has no Vulkan handle".to_string())?;
+        // SAFETY: as above.
+        let raw_indices = unsafe {
+            tables
+                .indices
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .map(|guard| guard.raw_handle())
+        }
+        .ok_or_else(|| "the reflection index pool has no Vulkan handle".to_string())?;
+
+        let mut pass = match self.reflection_pass.take() {
+            Some(pass) => pass,
+            None => reflection_pass::ReflectionPass::new(&self.raw)?,
+        };
+        let raw = &self.raw;
+        let mut failure: Option<String> = None;
+        // SAFETY: wgpu hands the raw encoder of a recording command encoder,
+        // and every buffer and structure bound here is alive for it.
+        unsafe {
+            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, ()>(|hal_encoder| {
+                let Some(hal_encoder) = hal_encoder else {
+                    failure = Some("the ray tracing path needs the Vulkan backend".to_string());
+                    return;
+                };
+                let command_buffer = hal_encoder.raw_handle();
+                let dispatch = ReflectionDispatch {
+                    colour: raw_colour,
+                    instances: raw_instances,
+                    pool: raw_pool,
+                    pool_indices: raw_indices,
+                    top_level,
+                    size,
+                    inverse_view_projection,
+                    surface,
+                    slot,
+                };
+                if let Err(error) = pass.record(raw, command_buffer, dispatch) {
+                    failure = Some(error);
+                    return;
+                }
+                // SAFETY: the command buffer is recording.
+                record_reflection_barrier(raw, command_buffer);
+            });
+        }
+        self.reflection_pass = Some(pass);
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Uploads what the reflection closest-hit reads for this frame: the pools
+    /// every mesh's vertices and indices live in, and one entry per draw.
+    ///
+    /// The pools are rebuilt whenever the frame draws a mesh the last build did
+    /// not, because a mesh's slice is its position in the buffer. The instance
+    /// table is rewritten every frame: a draw's material can change without the
+    /// geometry moving.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when a buffer cannot be created or written.
+    fn upload_reflection_tables(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        storage: &RendererResourceStorage,
+        queue_items: &[RenderQueueItem],
+    ) -> Result<(), String> {
+        // Step 1: Which meshes this frame draws, in queue order and once each.
+        let mut drawn: Vec<RendererMeshHandle> = Vec::new();
+        for item in queue_items {
+            if !drawn.contains(&item.mesh) {
+                drawn.push(item.mesh);
+            }
+        }
+
+        // Step 2: The pools, rebuilt when the drawn set changed. A frame that
+        // draws a mesh the pools do not hold would read another mesh's slice.
+        let rebuild_pools = self
+            .reflection
+            .as_ref()
+            .is_none_or(|tables| !drawn.iter().all(|mesh| tables.slices.contains_key(mesh)));
+        if rebuild_pools {
+            let mut vertices: Vec<[f32; 4]> = Vec::new();
+            let mut indices: Vec<u32> = Vec::new();
+            let mut slices: Vec<(RendererMeshHandle, u32, u32)> = Vec::new();
+            for handle in &drawn {
+                let Some(mesh) = storage.meshes.get(*handle) else {
+                    continue;
+                };
+                if mesh.reflection_vertices.is_empty() {
+                    continue;
+                }
+                let vertex_offset = vertices.len() as u32;
+                let index_offset = indices.len() as u32;
+                vertices.extend_from_slice(&mesh.reflection_vertices);
+                indices.extend_from_slice(&mesh.reflection_indices);
+                slices.push((*handle, vertex_offset, index_offset));
+            }
+            if vertices.is_empty() || indices.is_empty() {
+                return Err("no mesh in this frame carries reflection geometry".to_string());
+            }
+            let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("reflection_vertex_pool"),
+                size: (vertices.len() * std::mem::size_of::<[f32; 4]>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+            let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("reflection_index_pool"),
+                size: (indices.len() * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&indices));
+            // The instance table survives a pool rebuild: only its contents
+            // change with the frame's draws.
+            let (instances, instance_capacity) = match self.reflection.take() {
+                Some(tables) => (tables.instances, tables.instance_capacity),
+                None => {
+                    let capacity = queue_items.len().max(1);
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("reflection_instances"),
+                        size: (capacity * std::mem::size_of::<ReflectionInstance>()) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    (buffer, capacity)
+                }
+            };
+            let slices: HashMap<RendererMeshHandle, (u32, u32)> = slices
+                .into_iter()
+                .map(|(handle, vertex, index)| (handle, (vertex, index)))
+                .collect();
+            self.reflection = Some(ReflectionTables {
+                vertices: vertex_buffer,
+                indices: index_buffer,
+                instances,
+                instance_capacity,
+                slices,
+            });
+        }
+
+        // Step 3: One entry per draw, in the frame's order, because the
+        // top-level structure's custom index is the draw's index.
+        let mut entries: Vec<ReflectionInstance> = Vec::with_capacity(queue_items.len());
+        for item in queue_items {
+            let Some(tables) = self.reflection.as_ref() else {
+                return Err("the reflection tables went missing".to_string());
+            };
+            let (vertex_offset, index_offset) =
+                tables.slices.get(&item.mesh).copied().unwrap_or((0, 0));
+            let material = storage.materials.get(item.material);
+            let (base_color, metallic, roughness) = material
+                .map_or(([0.8, 0.8, 0.8, 1.0], 0.0, 1.0), |material| {
+                    (material.base_color, material.metallic, material.roughness)
+                });
+            entries.push(ReflectionInstance {
+                vertex_offset,
+                index_offset,
+                padding: [0, 0],
+                base_color,
+                metallic_roughness: [metallic, roughness],
+                reserved: [0, 0],
+            });
+        }
+
+        // Step 4: Grow the table when the frame draws more than it holds, then
+        // write this frame's entries.
+        let needed = entries.len().max(1);
+        if self
+            .reflection
+            .as_ref()
+            .is_none_or(|tables| tables.instance_capacity < needed)
+        {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("reflection_instances"),
+                size: (needed * std::mem::size_of::<ReflectionInstance>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if let Some(tables) = self.reflection.as_mut() {
+                tables.instances = buffer;
+                tables.instance_capacity = needed;
+            }
+        }
+        if let Some(tables) = self.reflection.as_ref() {
+            if !entries.is_empty() {
+                queue.write_buffer(&tables.instances, 0, bytemuck::cast_slice(&entries));
+            }
+        }
+        Ok(())
     }
 
     /// Creates the structure of one mesh, sized and ready to build.
@@ -940,6 +1234,41 @@ unsafe fn record_visibility_barrier(raw: &RawDevice, command_buffer: vk::Command
     }
 }
 
+/// Orders the reflection dispatch's colour writes before the fragment shaders
+/// that read them and the copy that reads them back.
+///
+/// The lit pass reads the colours as a storage buffer, which the shadow pass's
+/// barrier already covers, but the evidence line copies the buffer to a staging
+/// one - a transfer, which needs its own destination stage and access. Without
+/// it the copy may read the buffer's cleared contents instead of what the
+/// dispatch wrote.
+///
+/// # Safety
+///
+/// `command_buffer` must be recording.
+unsafe fn record_reflection_barrier(raw: &RawDevice, command_buffer: vk::CommandBuffer) {
+    let after_trace = vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::TRANSFER_WRITE,
+        );
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        raw.device().cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[after_trace],
+            &[],
+            &[],
+        );
+    }
+}
+
 impl Drop for RayTracingScene {
     /// Releases the shadow pass with the scene.
     ///
@@ -949,9 +1278,13 @@ impl Drop for RayTracingScene {
     /// for one renderer image and never outlives it.
     fn drop(&mut self) {
         let pass = self.pass.take();
+        let reflection_pass = self.reflection_pass.take();
         // SAFETY: the scene is dropped before the device it was built on.
         unsafe {
             if let Some(pass) = pass {
+                pass.destroy(&self.raw);
+            }
+            if let Some(pass) = reflection_pass {
                 pass.destroy(&self.raw);
             }
         }
