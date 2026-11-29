@@ -583,7 +583,11 @@ fn is_editor_anchor(package_name: &str) -> bool {
 /// Returns the frontend features the running host was built with.
 ///
 /// They pick the anchor's feature selection for a build that is anchored: an
-/// editor host, or a host started by the dioxus CLI.
+/// editor host, a windowed standalone host, or a host started by the dioxus
+/// CLI. Every feature that reaches the engine dylibs belongs here - `metrics`
+/// included, which turns on `pill_engine/metrics` - or the anchored module
+/// build resolves an engine the host does not run and the module cannot load.
+/// The caller only passes a name the anchor declares.
 fn host_posture_features() -> Vec<&'static str> {
     let mut features = vec!["dev", "development"];
     if cfg!(feature = "rendering") {
@@ -593,6 +597,9 @@ fn host_posture_features() -> Vec<&'static str> {
         features.push("profiling-fine");
     } else if cfg!(feature = "profiling") {
         features.push("profiling");
+    }
+    if cfg!(feature = "metrics") {
+        features.push("metrics");
     }
     features
 }

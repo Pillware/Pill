@@ -26,17 +26,15 @@ use std::f32::consts::PI;
 
 // External crates
 use pill_engine::{
-    component, pill_hot, system, tracing, Handle, Input, KeyCode, Query, Res, ResMut, Resource,
-    SystemError, World,
-};
-use pill_rendering::{
-    CameraComponent, Material, Mesh, MeshRendererComponent, TransformComponent,
+    component, system, tracing, Handle, Input, KeyCode, Query, Res, ResMut, Resource, SystemError,
+    World,
 };
 use pill_project_ui::GameUi;
+use pill_rendering::{CameraComponent, Material, Mesh, MeshRendererComponent, TransformComponent};
 use serde::{Deserialize, Serialize};
 
 /// How many pills drift through the field.
-pub const PILL_COUNT: usize = 200_000;
+pub const PILL_COUNT: usize = 100_000;
 
 /// Uniform scale of every pill.
 const PILL_SCALE: f32 = 0.35;

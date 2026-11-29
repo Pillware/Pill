@@ -31,7 +31,7 @@ namespace Pills;
 internal static class ProjectConstants
 {
     /// <summary>How many pills drift through the field.</summary>
-    internal const int PillCount = 200_000;
+    internal const int PillCount = 100_000;
 
     /// <summary>Uniform scale of every pill.</summary>
     internal const float PillScale = 0.35f;

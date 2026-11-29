@@ -1,4 +1,4 @@
-//! Two hundred thousand pills drift through a curl noise field. A free flying
+//! One hundred thousand pills drift through a curl noise field. A free flying
 //! camera watches them, and an in-game overlay tunes the field live.
 //!
 //! # Responsibilities
@@ -13,7 +13,7 @@
 //! override, so the loading code is a few calls in [`load_assets`] and in
 //! `init`, not a module of its own.
 //!
-//! Every other file holds at least one `#[pill_hot]` system. The generated
+//! Every other file holds at least one patchable `#[system]`. The generated
 //! fast patch builds a small crate from the edited file. It copies the file's
 //! top-level imports and links this library. Those files therefore must not
 //! name `crate::`: the components and the resource they share are re-exported
@@ -37,9 +37,7 @@ use std::path::{Path, PathBuf};
 use pill_engine::{
     pill_project, AssetImport, AssetLoader, AssetManager, Engine, Handle, MetadataPolicy, World,
 };
-use pill_rendering::{
-    config::pbr_pipeline, Material, Mesh, Texture, TextureImportSettings, TextureType,
-};
+use pill_rendering::{Material, Mesh, Texture, TextureImportSettings, TextureType};
 
 // The crate's own name, so a hot file can say `pills_rust::...` in its patch
 // crate too, where `crate::` means nothing.
@@ -99,14 +97,14 @@ pub fn init(engine: &mut Engine) -> u32 {
 /// Loads the pill mesh, the map the material binds and the material itself.
 ///
 /// The order matters. The material names its map by guid, so the map loads
-/// first, and it names a shader that comes from the PBR chain, so the chain
-/// installs first too. Every import can run again without harm, so a reload
-/// gets the assets that are already loaded.
+/// first; its shader comes from the PBR chain `pill_rendering::register`
+/// installed before this runs. Every import can run again without harm, so a
+/// reload gets the assets that are already loaded.
 ///
 /// # Errors
 ///
-/// Returns an error when the world has no asset manager, when a file or its
-/// metadata fails to load, or when the PBR chain does not install.
+/// Returns an error when the world has no asset manager, or when a file or
+/// its metadata fails to load.
 fn load_assets(
     world: &mut World,
 ) -> Result<(Handle<Mesh>, Handle<Material>), Box<dyn std::error::Error>> {
@@ -127,7 +125,6 @@ fn load_assets(
                 texture_type: TextureType::Color,
             }),
     )?;
-    pbr_pipeline::install(assets)?;
     let material = assets
         .import_standalone::<Material>(Path::new("materials/pill.material"))?
         .handle;
