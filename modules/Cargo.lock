@@ -1352,13 +1352,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_scene"
+name = "host_project_pills_rust"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.7",
+ "pill_core",
  "pill_engine",
  "pill_project_ui",
- "pill_renderer_api",
  "pill_rendering",
  "serde",
 ]
@@ -3105,6 +3105,14 @@ dependencies = [
 [[package]]
 name = "pill_shipping_bundle"
 version = "0.0.0"
+dependencies = [
+ "pill_assets",
+ "pill_embedded_renderer",
+ "pill_player",
+ "pill_renderer",
+ "pill_rendering",
+ "pills_rust",
+]
 
 [[package]]
 name = "pill_spline"
@@ -3223,6 +3231,18 @@ dependencies = [
  "web-sys",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "pills_rust"
+version = "0.1.0"
+dependencies = [
+ "glam 0.33.7",
+ "pill_core",
+ "pill_engine",
+ "pill_project_ui",
+ "pill_rendering",
+ "serde",
 ]
 
 [[package]]

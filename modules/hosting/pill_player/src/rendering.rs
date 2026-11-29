@@ -690,8 +690,9 @@ impl RenderingRuntime {
 
     /// Execute one ECS frame and present its resulting world to the surface.
     ///
-    /// The draw and the present are the frontend's share of a frame, so they
-    /// are added to the frame breakdown as one section when it is recording.
+    /// The draw and the present run after the frame the runtime measured, so
+    /// they are reported as their own metric (`engine.present_time_ms`) and, while
+    /// the breakdown is recording, as one section of it.
     ///
     /// # Errors
     ///
@@ -700,18 +701,23 @@ impl RenderingRuntime {
         // Step 1: Run the engine's frame, which fills the frame resource.
         self.runtime.run_frame_from(Instant::now());
         // Step 2: Draw what it left and hand back the answers the GPU finished.
-        // The clock is read only while the breakdown is recording.
-        let present_started_at = self
-            .runtime
-            .engine()
-            .frame_breakdown_enabled()
-            .then(Instant::now);
+        // The draw and the present run after the frame `run_frame_from`
+        // measured, so they are timed here whenever something reads the span:
+        // the `metrics` export, which reports it as `engine.present_time_ms`,
+        // and the frame breakdown, which lists it as one section.
+        let breakdown_enabled = self.runtime.engine().frame_breakdown_enabled();
+        let present_started_at =
+            (breakdown_enabled || cfg!(feature = "metrics")).then(Instant::now);
         self.attached_renderer
             .present(self.runtime.engine_mut().world_mut())?;
         if let Some(present_started_at) = present_started_at {
-            self.runtime
-                .engine_mut()
-                .record_frame_section("draw and present", present_started_at.elapsed());
+            let present_time = present_started_at.elapsed();
+            self.runtime.record_present_time(present_time);
+            if breakdown_enabled {
+                self.runtime
+                    .engine_mut()
+                    .record_frame_section("draw and present", present_time);
+            }
         }
         Ok(())
     }

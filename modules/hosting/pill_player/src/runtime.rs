@@ -175,6 +175,11 @@ pub struct Runtime {
     frame_errors: FrameErrorReporter,
     /// Frames per second, measured over a reporting window.
     statistics: FrameStatistics,
+    /// When the previous frame started, so the loop's period can be measured:
+    /// the span from one frame's start to the next. `None` until the first
+    /// frame runs, because there is no period before one.
+    #[cfg(feature = "metrics")]
+    last_frame_started_at: Option<Instant>,
     /// The `metrics` handles a frame records through, resolved on the first
     /// frame this runtime runs.
     #[cfg(feature = "metrics")]
@@ -204,6 +209,8 @@ impl Runtime {
             static_renderer: None,
             frame_errors: FrameErrorReporter::new(),
             statistics: FrameStatistics::new(),
+            #[cfg(feature = "metrics")]
+            last_frame_started_at: None,
             #[cfg(feature = "metrics")]
             frame_metrics: None,
         }
@@ -241,6 +248,17 @@ impl Runtime {
     /// rate a whole number would round away a few percent of the measurement.
     #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
     pub fn run_frame_from(&mut self, frame_start: Instant) {
+        // The loop's period, for `metrics`: from the previous frame's start to
+        // this one. It is the span `Time` hands the systems and the rate a
+        // frontend displays, and it covers the whole loop - this call, the
+        // draw and the present, and the wait for the next redraw - where
+        // `engine.frame_time_ms` covers only this call.
+        #[cfg(feature = "metrics")]
+        let loop_period_ms = self
+            .last_frame_started_at
+            .replace(frame_start)
+            .map(|previous| frame_start.duration_since(previous).as_secs_f64() * 1000.0);
+
         // Step 1: Execute one scheduler frame and report its failures.
         if let Err(errors) = self.engine.process_frame() {
             // Deferred command failures arrive as a batch, so join them into one
@@ -272,6 +290,7 @@ impl Runtime {
                 #[cfg(feature = "metrics")]
                 self.record_frame_metrics(
                     frame_start.elapsed().as_secs_f64() * 1000.0,
+                    loop_period_ms,
                     self.statistics.last_measured_fps(),
                 );
                 return;
@@ -282,6 +301,7 @@ impl Runtime {
         #[cfg(feature = "metrics")]
         self.record_frame_metrics(
             frame_start.elapsed().as_secs_f64() * 1000.0,
+            loop_period_ms,
             window.frames_per_second,
         );
 
@@ -290,7 +310,7 @@ impl Runtime {
         // and level the project's `logging:` settings control.
         info!(
             target: telemetry_target::ENGINE,
-            fps = %format_args!("{fps:.1}"),
+            fps = %format_args!("{:.1}", window.frames_per_second),
             entity_count,
             "Heartbeat",
         );
@@ -344,50 +364,87 @@ impl Runtime {
 
     /// Record one frame's numerical state into the shared metrics recorder.
     ///
-    /// The span measured here is the caller's: it runs from the `frame_start`
-    /// the frontend passed in to the end of this frame's systems, so work the
-    /// frontend did before the frame is part of it. The engine's own pass
-    /// records its span as `ecs.frame_time_ms` from inside
-    /// `Engine::process_frame`, so one name covers one span and neither
-    /// histogram mixes two meanings. The entity count is the engine's to
-    /// report, for the same reason: it describes the world that pass produced,
-    /// and the value is the same.
+    /// Each histogram covers one span, so no series mixes two meanings. This
+    /// call's span is the caller's: it runs from the `frame_start` the frontend
+    /// passed in to the end of this frame's systems, so work the frontend did
+    /// before the frame is part of it. The loop's period runs from the previous
+    /// frame's start to this one, so it also covers the draw and the present
+    /// that come after this call and the wait for the next redraw. The engine's
+    /// own pass records its span as `ecs.frame_time_ms` from inside
+    /// `Engine::process_frame`, and the windowed driver reports the draw and
+    /// present as `engine.present_time_ms`; see [`Self::record_present_time`].
+    ///
+    /// The entity count is the engine's to report, for the same reason: it
+    /// describes the world that pass produced, and the value is the same.
+    ///
+    /// `loop_period_ms` is `None` for the first frame, which has no previous
+    /// start to measure from.
     #[cfg(feature = "metrics")]
-    fn record_frame_metrics(&mut self, frame_time_ms: f64, fps: f64) {
+    fn record_frame_metrics(&mut self, frame_time_ms: f64, loop_period_ms: Option<f64>, fps: f64) {
         let handles = self
             .frame_metrics
             .get_or_insert_with(FrameMetricHandles::resolve);
         handles.frame_time.record(frame_time_ms);
+        if let Some(loop_period_ms) = loop_period_ms {
+            handles.loop_period.record(loop_period_ms);
+        }
         handles.frames_per_second.set(fps);
     }
+
+    /// Record how long the draw and the present took.
+    ///
+    /// A driver whose present happens after [`Self::run_frame_from`] returns
+    /// calls this with the span it measured: the draw and the present are
+    /// outside the frame that recorded, so nothing else accounts for the part
+    /// of the loop they take.
+    #[cfg(all(feature = "metrics", feature = "rendering"))]
+    pub fn record_present_time(&mut self, present_time: Duration) {
+        let handles = self
+            .frame_metrics
+            .get_or_insert_with(FrameMetricHandles::resolve);
+        handles.present_time.record(present_time.as_secs_f64() * 1000.0);
+    }
+
+    /// Nothing to record without the `metrics` feature; a windowed driver still
+    /// times the present, and this keeps that call unconditional.
+    #[cfg(all(not(feature = "metrics"), feature = "rendering"))]
+    pub fn record_present_time(&mut self, _present_time: Duration) {}
 }
 
 // =============================================================================
 // Frame Metric Handles
 // =============================================================================
 
-/// The two `metrics` handles a frame records through, resolved once.
+/// The `metrics` handles a frame records through, resolved once.
 ///
 /// A `metrics::histogram!(..)` or `metrics::gauge!(..)` call looks its name up
 /// in the global registry, which builds and hashes a key every time it runs.
-/// That is wasted work per frame for a handle that never changes, so both names
-/// are resolved on the first frame the `Runtime` runs - by then a frontend has
+/// That is wasted work per frame for a handle that never changes, so every name
+/// is resolved on the first frame the `Runtime` runs - by then a frontend has
 /// installed its recorder - and the handles are kept for the rest of its life.
 #[cfg(feature = "metrics")]
 struct FrameMetricHandles {
     /// The caller's frame time, from the start it passed in to the end of the
     /// systems.
     frame_time: metrics::Histogram,
+    /// The loop's period, from the previous frame's start to this one.
+    loop_period: metrics::Histogram,
+    /// The draw and the present a windowed driver does after the frame.
+    #[cfg(feature = "rendering")]
+    present_time: metrics::Histogram,
     /// The rate the reporting window measured.
     frames_per_second: metrics::Gauge,
 }
 
 #[cfg(feature = "metrics")]
 impl FrameMetricHandles {
-    /// Resolve both handles against the recorder installed right now.
+    /// Resolve every handle against the recorder installed right now.
     fn resolve() -> Self {
         Self {
             frame_time: metrics::histogram!("engine.frame_time_ms"),
+            loop_period: metrics::histogram!("engine.loop_period_ms"),
+            #[cfg(feature = "rendering")]
+            present_time: metrics::histogram!("engine.present_time_ms"),
             frames_per_second: metrics::gauge!("engine.fps"),
         }
     }
@@ -1228,10 +1285,12 @@ mod tests {
     /// One frame records one sample per metric, each under a name that says
     /// which span it measured.
     ///
-    /// Two spans exist and they are not the same number: the engine's own pass,
-    /// measured inside `Engine::process_frame`, and the caller's frame, which
-    /// also covers whatever the frontend did before handing the frame over.
-    /// One histogram carrying both mixes two meanings into one series.
+    /// The spans are not the same number: the engine's own pass, measured
+    /// inside `Engine::process_frame`; the caller's frame, from the start it
+    /// passed in to the end of the systems; the loop's period, from the
+    /// previous frame's start to this one; and the draw and the present, which
+    /// a windowed driver reports afterwards. One histogram carrying two of them
+    /// mixes two meanings into one series.
     #[cfg(feature = "metrics")]
     #[test]
     fn a_frame_records_one_sample_per_metric() {
@@ -1246,6 +1305,10 @@ mod tests {
 
         let mut runtime = Runtime::new();
         runtime.run_frame_from(Instant::now());
+        // The second frame is the first with a previous start to measure from.
+        runtime.run_frame_from(Instant::now());
+        #[cfg(feature = "rendering")]
+        runtime.record_present_time(Duration::from_millis(4));
 
         let counts = samples
             .lock()
@@ -1253,18 +1316,29 @@ mod tests {
             .clone();
         assert_eq!(
             counts.get("engine.frame_time_ms").copied().unwrap_or(0),
-            1,
-            "the frontend's frame is recorded once: {counts:?}"
+            2,
+            "the frontend's frame is recorded once per frame: {counts:?}"
         );
         assert_eq!(
             counts.get("ecs.frame_time_ms").copied().unwrap_or(0),
-            1,
+            2,
             "the engine's pass is recorded once, under its own name: {counts:?}"
         );
         assert_eq!(
             counts.get("ecs.entities").copied().unwrap_or(0),
+            2,
+            "the entity count is reported once per frame: {counts:?}"
+        );
+        assert_eq!(
+            counts.get("engine.loop_period_ms").copied().unwrap_or(0),
             1,
-            "the entity count is reported once: {counts:?}"
+            "the loop's period starts on the second frame, the first with a previous start: {counts:?}"
+        );
+        #[cfg(feature = "rendering")]
+        assert_eq!(
+            counts.get("engine.present_time_ms").copied().unwrap_or(0),
+            1,
+            "the draw and the present are recorded once per windowed frame: {counts:?}"
         );
     }
 

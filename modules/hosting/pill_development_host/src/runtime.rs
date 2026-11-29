@@ -1247,9 +1247,16 @@ impl RenderingHost {
             self.report_unsupported_render_data(data_extension.as_deref());
         }
         // Draw, then hand back the answers the GPU finished: one call, so the
-        // order cannot differ between the two windowed drivers.
+        // order cannot differ between the two windowed drivers. The draw and
+        // the present happen after the frame the runtime measured, so they are
+        // timed here and reported as `engine.present_time_ms`; one clock read
+        // per frame.
+        let present_started_at = Instant::now();
         self.attached_renderer
             .present(self.host.runtime.engine_mut().world_mut())?;
+        self.host
+            .runtime
+            .record_present_time(present_started_at.elapsed());
         self.scene_drawn_last_frame = true;
         Ok(())
     }

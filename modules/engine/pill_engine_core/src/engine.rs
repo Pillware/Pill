@@ -2127,10 +2127,12 @@ impl Engine {
         // Tracy or the logs.
         //
         // The time recorded here measures this pass only, which is why it is
-        // named beside the world numbers rather than as the frame time:
-        // `engine.frame_time_ms` is the frontend's frame, which also covers
-        // whatever it draws between two of these passes, so the two numbers
-        // differ.
+        // named beside the world numbers rather than as the frame time. The
+        // frontend's frame (`engine.frame_time_ms`) runs from the start it
+        // passed in to the end of this pass, and the loop's period
+        // (`engine.loop_period_ms`) is the whole span between two frame starts -
+        // it also covers the draw, the present and the wait for the next
+        // redraw - so the three numbers differ.
         #[cfg(feature = "metrics")]
         {
             metrics::gauge!("ecs.entities").set(self.world.entity_count() as f64);

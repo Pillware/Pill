@@ -9,14 +9,18 @@ REQUIREMENTS
 
 DESCRIPTION
     The windowed twin of `pills_iteration`: the same 100,000 pills, with the
-    renderer drawing every one. The host is built with `rendering,metrics`
-    and started with an uncapped present mode (`PILL_PRESENT_MODE=immediate`),
-    so a frame is the update plus the draw and nothing waits for vsync.
+    renderer drawing every one. The shipping binary is built with
+    `rendering,metrics` in a release profile - the project and its renderer
+    linked in, no development host - and started with an uncapped present mode
+    (`PILL_PRESENT_MODE=immediate`), so a frame is the update plus the draw and
+    nothing waits for vsync.
 
-    From the engine's metrics export, every window of frames records the mean,
-    p50, p95, p99 and worst frame time, the engine pass against the rest of
-    the frame (the renderer draws from a system, so its CPU side is inside
-    the engine pass) and the world's counts. With `PILL_GPU_PROFILE=1` set, the renderer also times each GPU
+    From the engine's metrics export, every window of frames records the loop's
+    period (one frame's start to the next: the rate the demo runs at), the
+    engine frame and the engine pass inside it, the draw and the present the
+    windowed driver times after the frame, the percentiles and the worst of
+    both the period and the engine frame, and the world's counts. With
+    `PILL_GPU_PROFILE=1` set, the renderer also times each GPU
     pass and prints a report every 120 frames; every report that arrives while
     frames are recorded is one sample of each pass, plus their sum, laid out
     as the GPU passes breakdown. The surface size the frames were drawn at is
@@ -28,13 +32,12 @@ DESCRIPTION
 
 USAGE
     python devops/benchmarks/bench_pills_windowed.py [shared options]
-        [--project DIR] [--profile dev|development-optimized]
-        [--window-seconds S] [--warmup-windows N] [--no-metrics]
-        [--keep-watchers] [--skip-build]
+        [--project DIR] [--profile release|release-fast]
+        [--window-seconds S] [--warmup-windows N] [--no-metrics] [--skip-build]
 
 EXAMPLE USAGE
     python devops/benchmarks/bench_pills_windowed.py
-    python devops/benchmarks/bench_pills_windowed.py --profile development-optimized --repetitions 15
+    python devops/benchmarks/bench_pills_windowed.py --profile release-fast --repetitions 15
     python devops/benchmarks/pill_lab.py run pills_windowed --compare-to previous
 
 --- SCRIPT ---

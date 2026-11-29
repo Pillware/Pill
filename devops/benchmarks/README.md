@@ -87,18 +87,22 @@ listing reads the store from disk.
 | `editor_startup` | `pill_editor` from spawn to its first presented frame: the same phases plus splash, renderer module, GPU and surface, splash hidden, and window created. It then quits through the scripted channel and times quit to exit. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
 | `hot_reload` | Real reversible edits (the reload suites' edit points), timed from the file write: a project reload, a module reload, and the module's cascade into the project. Each records the watcher's latency, the host's build/stage/load/init/migrate, what is left over (`rest`), and the crates cargo rebuilt. Every edited file is restored. | 5 edits per case + 1 warm-up |
 | `build_times` | A no-op `cargo build`, then the same build after touching `pill_engine_core/src/lib.rs` (`--touch name=path` for others, `--check` for `cargo check`). Every rebuilt unit's compile time comes from cargo's `--timings` report. | 3 rounds |
-| `pills_iteration` | `examples/pills/pills_rust`, 100,000 entities. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the mean, p50, p95, p99 and worst frame. It also records the engine pass against the rest of the frame, and the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced. `--windowed` adds the renderer, uncapped. Hot reload watchers are off. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
-| `pills_windowed` | The same pills demo in its window, with the renderer drawing every pill (built `rendering,metrics`, present mode uncapped). It records the same per-frame metrics, plus each GPU pass's time from the renderer's profiler (`PILL_GPU_PROFILE=1`, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
+| `pills_iteration` | `examples/pills/pills_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `build_shipping.py` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
+| `pills_windowed` | The same pills demo in its window and the same shipping posture, built `rendering,metrics` with the project's renderer linked in, present mode uncapped. It records the same per-frame metrics - the loop's period is the rate the window shows, and the draw and present is the rest of it the engine frame leaves out - plus each GPU pass's time from the renderer's profiler (`PILL_GPU_PROFILE=1`, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
 
 Shared flags on every benchmark: `--repetitions N`, `--label TEXT`,
 `--note TEXT`, `--compare-to SELECTOR`, `--no-save`, `--json`, `--verbose`
-(echo the driven process's output), `--timeout-scale F`. The host-driving
-benchmarks also take `--profile dev|development-optimized`, `--project DIR` and
-`--skip-build`. `pill_lab.py run <name> --help` lists everything.
+(echo the driven process's output), `--timeout-scale F`. Every host-driving
+benchmark also takes `--project DIR` and `--skip-build`; the pills benchmarks
+take `--profile release|release-fast`, the startup ones
+`--profile dev|development-optimized`.
 
-Measure performance work with `--profile development-optimized`. The `dev`
-profile is unoptimized, so a frame time measured there mostly reflects debug
-code.
+The pills benchmarks measure the **shipping** build on purpose: iteration is
+what a player's machine does, so it is a release profile with the project
+linked in (`release` by default, `release-fast` for throughput), and the same
+numbers from a development build measure debug code. The startup benchmarks
+measure **development** builds on purpose: they time the development host and
+the editor, which are development tools.
 
 ### Things to know
 
@@ -106,6 +110,12 @@ code.
   machine-wide host lock as the `devops/tests/` suites, and clears stray
   `pill_standalone` and `pill_editor` processes. A benchmark started while a
   suite runs waits for it.
+- **A pills run regenerates the shipping bundle.** The committed bundle is a
+  project-agnostic stub, so a measured run generates it from the project (that
+  is what `build_shipping.py` does), builds, measures, and puts the stub back
+  in a `finally`. Each run therefore relinks the shipping binary; use
+  `--skip-build` for repeats against the same build, and expect a generation
+  left behind only if the benchmark process itself is killed.
 - **Builds re-split the shared DLLs.** Building `pill_standalone` after
   `pill_editor` leaves the editor loading mismatched `pill_core.dll` copies.
   `editor_startup` therefore builds the editor right before it launches it, and
@@ -118,9 +128,16 @@ code.
 
 Log lines give a benchmark a few numbers per run. The engine's `metrics`
 recorder (`modules/engine/pill_core/src/metrics.rs`) sees every value: the
-frontend's frame time (`engine.frame_time_ms`), the engine pass
-(`ecs.frame_time_ms`), and the world gauges (`ecs.entities`,
+loop's period (`engine.loop_period_ms`, one frame's start to the next), the
+frontend's frame up to the end of the systems (`engine.frame_time_ms`), the
+draw and present a windowed driver does after it (`engine.present_time_ms`),
+the engine pass (`ecs.frame_time_ms`), and the world gauges (`ecs.entities`,
 `ecs.storage.archetypes`, `ecs.systems`, `ecs.components`).
+
+The three frame spans are different numbers and none of them can stand in for
+another: the period is the whole loop and only it gives the rate the demo runs
+at, the frontend's frame is the engine's work for one frame, and the engine
+pass is the systems inside that.
 
 Build a host with the `metrics` cargo feature
 (`cargo build -p pill_standalone --features metrics`) and start it with
