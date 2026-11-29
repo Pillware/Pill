@@ -103,9 +103,9 @@ EXCLUDED_DIRECTORY_NAMES = {
     "pill_standalone_temp",
     "build",
     # Third-party source the repository carries to patch one line (the
-    # `inventory` copy under `modules/vendor`). It is upstream's code, not
+    # `inventory` fork under `modules/forks`). It is upstream's code, not
     # ours to restyle.
-    "vendor",
+    "forks",
     # The host writes `host_module_*` wrappers and `host_project_*` members at
     # runtime; both are gitignored, the guard hook refuses edits to them, and
     # a git-ignored file can never reach the changed-files hook - so linting

@@ -402,7 +402,7 @@ pub fn report_declarations() -> DeclarationBaseline {
 /// An image with no components or no systems means `inventory`'s constructors
 /// were never emitted into `.init_array`; its project then fails at the first
 /// system spawn with no hint of why. The refusal names the cause instead, and
-/// the vendor patch that fixes it.
+/// the `inventory` fork that fixes it.
 ///
 /// # Errors
 ///
@@ -413,7 +413,7 @@ pub fn require_declarations() -> miette::Result<()> {
         return Err(miette::miette!(
             "the embedded image registered no components or systems: \
              inventory's .init_array constructors did not run \
-             (see modules/vendor/inventory/README.pill.md)"
+             (see modules/forks/inventory/README.pill.md)"
         ));
     }
     Ok(())

@@ -1,4 +1,7 @@
-# Vendored `inventory` 0.3.24
+# Forked `inventory` 0.3.24
+
+`modules/forks` is where the workspace keeps third-party source it carries
+itself and modifies; this is its first entry.
 
 `inventory` registers `#[component]`, `#[system]`, `#[resource]`, `#[asset]`
 and value-type submissions through `.init_array` constructors. Upstream marks
@@ -26,7 +29,7 @@ upstream's own manifest, kept as published.
 
 ```toml
 [patch.crates-io]
-inventory = { path = "vendor/inventory" }
+inventory = { path = "forks/inventory" }
 ```
 
 A patch applies to every dependent in the workspace, host builds included. On
