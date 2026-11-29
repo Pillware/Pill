@@ -1,6 +1,6 @@
 # pills
 
-Two hundred thousand pills drifting through a curl noise field, watched through
+One hundred thousand pills drifting through a curl noise field, watched through
 a free flying camera, with an in-game tuning overlay.
 
 The field is Bridson, Hourihan and Nordenstam's curl noise ("Curl Noise for

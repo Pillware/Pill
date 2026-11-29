@@ -1,4 +1,4 @@
-# Two hundred thousand pills drifting through a curl noise field, watched
+# One hundred thousand pills drifting through a curl noise field, watched
 # through a free flying camera, with an in-game tuning overlay.
 #
 # The Rust twin of `pills_csharp` runs the same field; the two projects differ
@@ -9,7 +9,7 @@
 name: "Pills"
 build_binary_name: "PillsRust"
 version: "0.1.0"
-description: "A curl noise field of two hundred thousand pills, in Rust."
+description: "A curl noise field of one hundred thousand pills, in Rust."
 
 modules:
   pill_rendering:

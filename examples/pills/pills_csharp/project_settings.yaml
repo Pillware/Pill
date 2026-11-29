@@ -1,4 +1,4 @@
-# Two hundred thousand pills drifting through a curl noise field, watched
+# One hundred thousand pills drifting through a curl noise field, watched
 # through a free flying camera, with an in-game tuning overlay.
 #
 # The managed twin of `pills_rust`: the same field and the same camera, written
@@ -8,7 +8,7 @@
 name: "Pills (C#)"
 build_binary_name: "PillsCsharp"
 version: "0.1.0"
-description: "A curl noise field of two hundred thousand pills, in C#."
+description: "A curl noise field of one hundred thousand pills, in C#."
 
 modules:
   pill_rendering:

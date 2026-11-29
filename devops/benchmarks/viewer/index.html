@@ -1,0 +1,26 @@
+<!doctype html>
+<!--
+  DESCRIPTION: The Pill Lab viewer's page. `pill_lab.py serve` serves it with
+  the JSON API it reads; it has no build step. Inter comes from Google Fonts
+  when the machine is online and falls back to the system font when it is not.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pill Lab</title>
+    <link rel="icon" href="https://pillengine.org/favicons/favicon.ico" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="page-wrapper">
+      <aside class="sidebar" id="sidebar"></aside>
+      <main class="main" id="main"></main>
+    </div>
+    <div class="tooltip" id="tooltip" role="tooltip" hidden></div>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

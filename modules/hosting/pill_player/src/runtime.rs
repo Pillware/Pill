@@ -236,9 +236,9 @@ impl Runtime {
     /// report it, and a caller with nothing before the frame passes
     /// `Instant::now()`. The statistics are logged here, roughly every three
     /// seconds, so every frontend reports them the same way; the line is
-    /// `Heartbeat | fps=… entity_count=…`, which the devops suites wait for.
-    /// When the engine records a frame breakdown, the block follows that line
-    /// and covers the same window.
+    /// `Heartbeat | fps=N.N entity_count=M`, which the devops suites wait for
+    /// and the benchmarks read. The rate keeps one decimal: at a low frame
+    /// rate a whole number would round away a few percent of the measurement.
     #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
     pub fn run_frame_from(&mut self, frame_start: Instant) {
         // Step 1: Execute one scheduler frame and report its failures.
@@ -290,7 +290,7 @@ impl Runtime {
         // and level the project's `logging:` settings control.
         info!(
             target: telemetry_target::ENGINE,
-            fps = %format_args!("{:.0}", window.frames_per_second),
+            fps = %format_args!("{fps:.1}"),
             entity_count,
             "Heartbeat",
         );

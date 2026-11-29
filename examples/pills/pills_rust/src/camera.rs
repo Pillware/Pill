@@ -20,9 +20,9 @@
 
 // External crates
 use glam::{EulerRot, Quat, Vec3};
-use pill_engine::{pill_hot, system, Input, KeyCode, MouseButton, Query, Res, SystemError, Time};
-use pill_rendering::{CameraComponent, TransformComponent};
+use pill_engine::{system, Input, KeyCode, MouseButton, Query, Res, SystemError, Time};
 use pill_project_ui::GameUi;
+use pill_rendering::{CameraComponent, TransformComponent};
 
 // Current crate
 use pills_rust::CameraMovementComponent;

@@ -24,7 +24,7 @@
 
 // External crates
 use pill_core::math::Vector2f;
-use pill_engine::{pill_hot, system, Input, KeyCode, Res, ResMut, SystemError, Time};
+use pill_engine::{system, Input, KeyCode, Res, ResMut, SystemError, Time};
 use pill_rendering::{DebugDepth, DebugDraw, DebugStyle};
 // The egui this engine uses, reached through the crate that re-exports it: a
 // project never depends on egui directly, so every artifact shares one copy.

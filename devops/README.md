@@ -5,6 +5,7 @@ All development tooling for Pill.
 ```
 devops/
 ├── tests/        things that assert    - each runs standalone
+├── benchmarks/   things that measure   - Pill Lab: benchmarks, stored runs, the viewer
 ├── core/         shared code every script imports
 ├── ci_cd/        the CI gate (verify.py), shipping builds and shell entry points
 ├── tools/        builders, probes and one-off repository tools
@@ -15,13 +16,24 @@ devops/
 same gate. The shell scripts in `ci_cd/` hold no check logic of their own; each
 locates the repository root and runs Python scripts in `tests/` or `tools/`.
 
-The dependency direction is one-way: `tests/` and `tools/` import `core/`.
-Nothing in `core/` imports upward.
+The dependency direction is one-way: `tests/`, `tools/` and `benchmarks/`
+import `core/`. Nothing in `core/` imports upward.
 
-Performance measurement (the Pill Lab CLI, the benchmark scripts and their
-stored measurements) lives in the untracked `local/devops/` tree. It is not
-part of this repository, so nothing here imports it and no tracked suite
-asserts on it.
+Performance measurement lives in `benchmarks/` (Pill Lab). One Python script
+per benchmark measures host and editor startup, hot reload latency, incremental
+build times and the pills demo's frame time. Every run is stored as one JSON
+file in the gitignored `benchmarks/measurements/`. `benchmarks/pill_lab.py`
+runs, lists and compares those runs, and serves the zero-build viewer:
+
+```powershell
+python devops/benchmarks/pill_lab.py run host_startup --label before
+python devops/benchmarks/pill_lab.py run host_startup --label after --compare-to previous
+python devops/benchmarks/pill_lab.py serve --open
+```
+
+No suite asserts on a measurement: timings are machine-specific, so a
+benchmark reports and a person or `compare --fail-on-regression` decides. See
+`benchmarks/README.md`.
 
 ## tests/
 

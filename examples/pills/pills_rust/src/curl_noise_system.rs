@@ -17,7 +17,7 @@
 
 // External crates
 use glam::Vec3;
-use pill_engine::{pill_hot, system, Query, Res, SystemError, Time};
+use pill_engine::{system, Query, Res, SystemError, Time};
 use pill_rendering::TransformComponent;
 
 // Current crate

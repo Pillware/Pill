@@ -5,29 +5,71 @@
 //! - Install one process-wide [`metrics::Recorder`] for the engine.
 //! - Forward gauges and histograms to Tracy plots when the `tracy` feature is
 //!   active, so repeated numbers appear as native Tracy graphs.
+//! - Export every value to a JSON-lines file when the process starts with
+//!   [`METRICS_EXPORT_ENVIRONMENT_VARIABLE`] set, so a tool outside the
+//!   process - a benchmark - can read them.
 //!
 //! # Design
 //!
 //! The host's telemetry setup calls [`install_metrics`] once. After that, the
 //! `metrics::gauge!`, `metrics::counter!` and `metrics::histogram!` macros
-//! record into this recorder from any crate.
+//! record into this recorder from any crate. Without an installed recorder
+//! the macros fall back to a no-op one, so installing this recorder is what
+//! makes their values go anywhere.
 //!
-//! The recorder keeps no copy of the values. A gauge `set` or a histogram
-//! sample reaches a Tracy plot when a profiler is connected, and goes nowhere
-//! otherwise, so nothing in the engine reads a metric back. Without an
-//! installed recorder the `metrics` macros fall back to a no-op one, so
-//! installing this recorder is what makes their values go anywhere. Plot
-//! names are cached, so the leaked `PlotName` is created once per metric name.
+//! A value goes to two optional places. A gauge `set` or a histogram sample
+//! reaches a Tracy plot when a profiler is connected; plot names are cached,
+//! so the leaked `PlotName` is created once per metric name. And when the
+//! export is on, every update lands in a per-metric cell that a background
+//! thread drains into the export file every [`EXPORT_FLUSH_INTERVAL`]:
+//!
+//! ```text
+//! {"format":"pill-metrics","version":1,"pid":4242,"flush_interval_ms":250}
+//! {"t":1.250,"metric":"engine.frame_time_ms","kind":"histogram","values":[16.61,16.70]}
+//! {"t":1.250,"metric":"ecs.entities","kind":"gauge","value":200001}
+//! {"t":1.250,"metric":"assets.loaded","kind":"counter","total":42}
+//! ```
+//!
+//! The file is only appended to, and each histogram line carries exactly the
+//! samples recorded since the previous flush, so a reader that remembers a
+//! byte offset reads exactly what was recorded after it. `t` is seconds since
+//! the export started. Nothing in the engine reads a value back; with the
+//! export off, the recorder keeps no values at all.
+//!
+//! The writer thread lives in `pill_core.dll`, which is never unloaded, and
+//! runs until the process exits.
 
 // Standard library
+use std::collections::BTreeMap;
 #[cfg(feature = "tracy")]
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::HashMap as PlotNameMap;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "tracy")]
-use std::sync::{Mutex, Weak};
+use std::sync::Weak;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 // External crates
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Recorder, SharedString, Unit};
+
+// Current crate
+use crate::platform::Instant;
+use crate::telemetry::telemetry_target;
+
+/// The environment variable naming the export file. Unset or empty leaves the
+/// export off; the file is created (or truncated) when the recorder installs.
+pub const METRICS_EXPORT_ENVIRONMENT_VARIABLE: &str = "PILL_METRICS_EXPORT";
+
+/// How often the writer thread appends the values recorded since its last
+/// pass. A reader waits at least this long before it trusts the file to hold
+/// a moment it is interested in.
+pub const EXPORT_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The format name and version of the export file's first line.
+const EXPORT_FORMAT_NAME: &str = "pill-metrics";
+const EXPORT_FORMAT_VERSION: u32 = 1;
 
 // =============================================================================
 // Types
@@ -37,7 +79,7 @@ use metrics::{Counter, Gauge, Histogram, Key, KeyName, Recorder, SharedString, U
 /// of plot names, and the flag that says whether forwarding to Tracy is on.
 #[cfg(feature = "tracy")]
 struct TracyForwardingState {
-    plot_names_by_metric_name: Mutex<HashMap<String, tracy_client::PlotName>>,
+    plot_names_by_metric_name: Mutex<PlotNameMap<String, tracy_client::PlotName>>,
     tracy_forwarding_enabled: bool,
 }
 
@@ -74,24 +116,181 @@ impl TracyForwardingState {
     }
 }
 
-/// The process-wide recorder: accepts every `metrics` update and forwards the
-/// ones Tracy can plot.
-///
-/// A gauge `set` and a histogram sample reach a Tracy plot when the `tracy`
-/// feature is on and a profiler is connected. Gauge increments, gauge
-/// decrements and every counter update are dropped.
+/// The kind of a metric, which decides how its export line is written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MetricKind {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+/// One metric's values since the export last wrote it.
+#[derive(Debug)]
+struct ExportCell {
+    kind: MetricKind,
+    /// Histogram samples recorded since the last flush, in order.
+    pending_samples: Vec<f64>,
+    /// The gauge's current value, once anything set it.
+    gauge_value: Option<f64>,
+    /// The counter's running total.
+    counter_total: u64,
+    /// Whether the gauge or counter changed since the last flush.
+    changed: bool,
+}
+
+impl ExportCell {
+    /// An empty cell of `kind`.
+    fn new(kind: MetricKind) -> Self {
+        Self {
+            kind,
+            pending_samples: Vec::new(),
+            gauge_value: None,
+            counter_total: 0,
+            changed: false,
+        }
+    }
+}
+
+/// The export store: one cell per metric, the file, and the export's clock.
+struct MetricsExport {
+    cells: Mutex<BTreeMap<String, Arc<Mutex<ExportCell>>>>,
+    file: Mutex<File>,
+    started: Instant,
+}
+
+impl MetricsExport {
+    /// Creates (or truncates) `path` and writes the format line.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the file cannot be created or written.
+    fn create(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        writeln!(
+            file,
+            "{{\"format\":\"{EXPORT_FORMAT_NAME}\",\"version\":{EXPORT_FORMAT_VERSION},\"pid\":{},\"flush_interval_ms\":{}}}",
+            std::process::id(),
+            EXPORT_FLUSH_INTERVAL.as_millis()
+        )?;
+        file.flush()?;
+        Ok(Self {
+            cells: Mutex::new(BTreeMap::new()),
+            file: Mutex::new(file),
+            started: Instant::now(),
+        })
+    }
+
+    /// The cell for `metric_name`, created on first use.
+    fn cell(&self, metric_name: String, kind: MetricKind) -> Arc<Mutex<ExportCell>> {
+        let mut cells = self
+            .cells
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cells
+            .entry(metric_name)
+            .or_insert_with(|| Arc::new(Mutex::new(ExportCell::new(kind))))
+            .clone()
+    }
+
+    /// Appends one line per metric that recorded something since the last
+    /// flush; returns how many lines it wrote.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the file cannot be written.
+    fn flush(&self) -> std::io::Result<usize> {
+        // Step 1: Take every cell's pending values under its own lock, so a
+        // recording thread waits for one cell at most and never for the file.
+        let seconds = self.started.elapsed().as_secs_f64();
+        let mut text = String::new();
+        let mut line_count = 0;
+        let cells: Vec<(String, Arc<Mutex<ExportCell>>)> = {
+            let cells = self
+                .cells
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cells
+                .iter()
+                .map(|(name, cell)| (name.clone(), cell.clone()))
+                .collect()
+        };
+        for (metric_name, cell) in cells {
+            let mut cell = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let quoted_name =
+                serde_json::to_string(&metric_name).unwrap_or_else(|_| "\"?\"".to_owned());
+            match cell.kind {
+                MetricKind::Histogram => {
+                    if cell.pending_samples.is_empty() {
+                        continue;
+                    }
+                    let samples = std::mem::take(&mut cell.pending_samples);
+                    let values: Vec<String> =
+                        samples.iter().map(|value| json_number(*value)).collect();
+                    text.push_str(&format!(
+                        "{{\"t\":{seconds:.3},\"metric\":{quoted_name},\"kind\":\"histogram\",\"values\":[{}]}}\n",
+                        values.join(",")
+                    ));
+                }
+                MetricKind::Gauge => {
+                    let Some(value) = cell.gauge_value.filter(|_| cell.changed) else {
+                        continue;
+                    };
+                    cell.changed = false;
+                    text.push_str(&format!(
+                        "{{\"t\":{seconds:.3},\"metric\":{quoted_name},\"kind\":\"gauge\",\"value\":{}}}\n",
+                        json_number(value)
+                    ));
+                }
+                MetricKind::Counter => {
+                    if !cell.changed {
+                        continue;
+                    }
+                    cell.changed = false;
+                    text.push_str(&format!(
+                        "{{\"t\":{seconds:.3},\"metric\":{quoted_name},\"kind\":\"counter\",\"total\":{}}}\n",
+                        cell.counter_total
+                    ));
+                }
+            }
+            line_count += 1;
+        }
+        // Step 2: Append the whole pass in one write, so a reader never sees
+        // half of a pass's lines.
+        if !text.is_empty() {
+            let mut file = self
+                .file
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+        }
+        Ok(line_count)
+    }
+}
+
+/// The process-wide recorder: accepts every `metrics` update, forwards the
+/// ones Tracy can plot, and exports every one when the export is on.
 ///
 /// It implements the full [`Recorder`] surface because the `metrics` crate
-/// requires one. It keeps no store: the only state it holds is the plot-name
-/// cache Tracy needs.
+/// requires one.
 #[derive(Clone)]
 pub struct EngineMetricsRecorder {
     #[cfg(feature = "tracy")]
     tracy_forwarding_state: Arc<TracyForwardingState>,
+    export: Option<Arc<MetricsExport>>,
 }
 
 impl EngineMetricsRecorder {
-    /// Creates a recorder with an empty plot-name cache.
+    /// Creates a recorder with an empty plot-name cache and no export.
     ///
     /// Without the `tracy` feature there is no cache, because nothing is
     /// forwarded.
@@ -99,10 +298,30 @@ impl EngineMetricsRecorder {
         Self {
             #[cfg(feature = "tracy")]
             tracy_forwarding_state: Arc::new(TracyForwardingState {
-                plot_names_by_metric_name: Mutex::new(HashMap::new()),
+                plot_names_by_metric_name: Mutex::new(PlotNameMap::new()),
                 tracy_forwarding_enabled: true,
             }),
+            export: None,
         }
+    }
+
+    /// Creates a recorder that also exports every value to `path`, and starts
+    /// the thread that writes them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the export file cannot be created, or the
+    /// writer thread cannot start.
+    pub fn with_export(path: &Path) -> std::io::Result<Self> {
+        let export = Arc::new(MetricsExport::create(path)?);
+        let writer_export = export.clone();
+        let reported_path = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("pill-metrics-export".to_owned())
+            .spawn(move || run_export_writer(&writer_export, &reported_path))?;
+        let mut recorder = Self::new();
+        recorder.export = Some(export);
+        Ok(recorder)
     }
 
     /// Installs this recorder as the process-wide metrics recorder.
@@ -112,6 +331,36 @@ impl EngineMetricsRecorder {
     /// Returns the recorder back when another recorder was already installed.
     pub fn try_install(self) -> Result<(), EngineMetricsRecorder> {
         metrics::set_global_recorder(self).map_err(|error| error.into_inner())
+    }
+
+    /// The handle for one metric: its export cell and its Tracy plot, each
+    /// present only when that destination is on.
+    fn handle(&self, key: &Key, kind: MetricKind) -> MetricHandle {
+        let export_cell = self
+            .export
+            .as_ref()
+            .map(|export| export.cell(metric_name_of(key), kind));
+        MetricHandle {
+            export_cell,
+            #[cfg(feature = "tracy")]
+            tracy_plot: (kind != MetricKind::Counter).then(|| TracyPlot {
+                metric_name: key.name().to_owned(),
+                tracy_forwarding_state: Arc::downgrade(&self.tracy_forwarding_state),
+            }),
+        }
+    }
+
+    /// Writes every pending value to the export file now; `Ok(0)` without an
+    /// export. The writer thread does this on its own; tests call it directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error when the export file cannot be written.
+    pub fn flush_export(&self) -> std::io::Result<usize> {
+        match &self.export {
+            Some(export) => export.flush(),
+            None => Ok(0),
+        }
     }
 }
 
@@ -127,104 +376,113 @@ impl Recorder for EngineMetricsRecorder {
     fn describe_histogram(&self, _key: KeyName, _unit: Option<Unit>, _description: SharedString) {}
 
     fn register_counter(&self, key: &Key, _metadata: &metrics::Metadata<'_>) -> Counter {
-        // Counters never reach a Tracy plot, so the counter handle drops every
-        // update whether the feature is on or off.
-        let _ = key;
-        Counter::from_arc(Arc::new(NullHandle))
+        Counter::from_arc(Arc::new(self.handle(key, MetricKind::Counter)))
     }
 
     fn register_gauge(&self, key: &Key, _metadata: &metrics::Metadata<'_>) -> Gauge {
-        #[cfg(feature = "tracy")]
-        {
-            Gauge::from_arc(Arc::new(TracyPlotGauge {
-                metric_name: key.name().to_owned(),
-                tracy_forwarding_state: Arc::downgrade(&self.tracy_forwarding_state),
-            }))
-        }
-        #[cfg(not(feature = "tracy"))]
-        {
-            let _ = key;
-            Gauge::from_arc(Arc::new(NullHandle))
-        }
+        Gauge::from_arc(Arc::new(self.handle(key, MetricKind::Gauge)))
     }
 
     fn register_histogram(&self, key: &Key, _metadata: &metrics::Metadata<'_>) -> Histogram {
-        #[cfg(feature = "tracy")]
-        {
-            Histogram::from_arc(Arc::new(TracyPlotHistogram {
-                metric_name: key.name().to_owned(),
-                tracy_forwarding_state: Arc::downgrade(&self.tracy_forwarding_state),
-            }))
-        }
-        #[cfg(not(feature = "tracy"))]
-        {
-            let _ = key;
-            Histogram::from_arc(Arc::new(NullHandle))
+        Histogram::from_arc(Arc::new(self.handle(key, MetricKind::Histogram)))
+    }
+}
+
+/// Where one metric's Tracy points go.
+#[cfg(feature = "tracy")]
+struct TracyPlot {
+    metric_name: String,
+    tracy_forwarding_state: Weak<TracyForwardingState>,
+}
+
+#[cfg(feature = "tracy")]
+impl TracyPlot {
+    /// Pushes `value` into the metric's plot when a profiler is connected.
+    fn emit(&self, value: f64) {
+        if let Some(tracy_forwarding_state) = self.tracy_forwarding_state.upgrade() {
+            tracy_forwarding_state.emit_tracy_plot(&self.metric_name, value);
         }
     }
 }
 
-/// A handle that drops every update.
+/// The handle every metric gets: it updates the export cell and the Tracy
+/// plot that are present, and does nothing when neither is.
 ///
-/// Counters get this handle in every build, and gauges and histograms get it
-/// when the `tracy` feature is off. The recorder keeps no copy of the values,
-/// so an update here is a call that does nothing. The handle exists because
-/// `metrics` asks for one every time a metric is registered.
-struct NullHandle;
-
-impl metrics::CounterFn for NullHandle {
-    fn increment(&self, _value: u64) {}
-    fn absolute(&self, _value: u64) {}
+/// Counters never reach a Tracy plot, and gauge increments and decrements
+/// reach the export only: a plot shows what was set, not a running sum.
+struct MetricHandle {
+    export_cell: Option<Arc<Mutex<ExportCell>>>,
+    #[cfg(feature = "tracy")]
+    tracy_plot: Option<TracyPlot>,
 }
 
-impl metrics::GaugeFn for NullHandle {
-    fn increment(&self, _value: f64) {}
-    fn decrement(&self, _value: f64) {}
-    fn set(&self, _value: f64) {}
-}
+impl MetricHandle {
+    /// Runs `update` on the export cell when there is one.
+    fn with_cell(&self, update: impl FnOnce(&mut ExportCell)) {
+        if let Some(cell) = &self.export_cell {
+            update(&mut cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        }
+    }
 
-impl metrics::HistogramFn for NullHandle {
-    fn record(&self, _value: f64) {}
-    fn record_many(&self, _value: f64, _count: usize) {}
-}
-
-/// The gauge handle that sends every `set` value to a Tracy plot.
-#[cfg(feature = "tracy")]
-struct TracyPlotGauge {
-    metric_name: String,
-    tracy_forwarding_state: Weak<TracyForwardingState>,
-}
-
-#[cfg(feature = "tracy")]
-impl metrics::GaugeFn for TracyPlotGauge {
-    fn increment(&self, _value: f64) {}
-    fn decrement(&self, _value: f64) {}
-    fn set(&self, value: f64) {
-        if let Some(tracy_forwarding_state) = self.tracy_forwarding_state.upgrade() {
-            tracy_forwarding_state.emit_tracy_plot(&self.metric_name, value);
+    /// Pushes `value` to the Tracy plot when there is one.
+    #[cfg_attr(not(feature = "tracy"), allow(unused_variables))]
+    fn plot(&self, value: f64) {
+        #[cfg(feature = "tracy")]
+        if let Some(tracy_plot) = &self.tracy_plot {
+            tracy_plot.emit(value);
         }
     }
 }
 
-/// The histogram handle that sends every recorded sample to a Tracy plot.
-#[cfg(feature = "tracy")]
-struct TracyPlotHistogram {
-    metric_name: String,
-    tracy_forwarding_state: Weak<TracyForwardingState>,
+impl metrics::CounterFn for MetricHandle {
+    fn increment(&self, value: u64) {
+        self.with_cell(|cell| {
+            cell.counter_total = cell.counter_total.saturating_add(value);
+            cell.changed = true;
+        });
+    }
+    fn absolute(&self, value: u64) {
+        self.with_cell(|cell| {
+            cell.counter_total = value;
+            cell.changed = true;
+        });
+    }
 }
 
-#[cfg(feature = "tracy")]
-impl metrics::HistogramFn for TracyPlotHistogram {
+impl metrics::GaugeFn for MetricHandle {
+    fn increment(&self, value: f64) {
+        self.with_cell(|cell| {
+            cell.gauge_value = Some(cell.gauge_value.unwrap_or(0.0) + value);
+            cell.changed = true;
+        });
+    }
+    fn decrement(&self, value: f64) {
+        self.with_cell(|cell| {
+            cell.gauge_value = Some(cell.gauge_value.unwrap_or(0.0) - value);
+            cell.changed = true;
+        });
+    }
+    fn set(&self, value: f64) {
+        self.with_cell(|cell| {
+            cell.gauge_value = Some(value);
+            cell.changed = true;
+        });
+        self.plot(value);
+    }
+}
+
+impl metrics::HistogramFn for MetricHandle {
     fn record(&self, value: f64) {
-        if let Some(tracy_forwarding_state) = self.tracy_forwarding_state.upgrade() {
-            tracy_forwarding_state.emit_tracy_plot(&self.metric_name, value);
-        }
+        self.with_cell(|cell| cell.pending_samples.push(value));
+        self.plot(value);
     }
     fn record_many(&self, value: f64, count: usize) {
-        if let Some(tracy_forwarding_state) = self.tracy_forwarding_state.upgrade() {
-            for _ in 0..count {
-                tracy_forwarding_state.emit_tracy_plot(&self.metric_name, value);
-            }
+        self.with_cell(|cell| {
+            cell.pending_samples
+                .extend(std::iter::repeat_n(value, count))
+        });
+        for _ in 0..count {
+            self.plot(value);
         }
     }
 }
@@ -252,12 +510,88 @@ fn sanitize_plot_name(metric_name: &str) -> String {
         .collect()
 }
 
+/// A metric's exported name: its key name, then its labels in braces.
+fn metric_name_of(key: &Key) -> String {
+    let mut labels: Vec<String> = key
+        .labels()
+        .map(|label| format!("{}={}", label.key(), label.value()))
+        .collect();
+    if labels.is_empty() {
+        return key.name().to_owned();
+    }
+    labels.sort();
+    format!("{}{{{}}}", key.name(), labels.join(","))
+}
+
+/// A JSON number for `value`; JSON has no NaN or infinity, so those are `null`.
+fn json_number(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value}")
+    } else {
+        "null".to_owned()
+    }
+}
+
+/// The export writer's loop: one flush every [`EXPORT_FLUSH_INTERVAL`] until
+/// the process exits. A failed write is reported once and the loop goes on, so
+/// a full disk does not take the process down with it.
+fn run_export_writer(export: &MetricsExport, path: &Path) {
+    let mut reported_failure = false;
+    loop {
+        std::thread::sleep(EXPORT_FLUSH_INTERVAL);
+        if let Err(error) = export.flush() {
+            if !reported_failure {
+                tracing::warn!(
+                    target: telemetry_target::ENGINE,
+                    path = %path.display(),
+                    %error,
+                    "metrics export cannot write"
+                );
+                reported_failure = true;
+            }
+        }
+    }
+}
+
+/// The export file the environment names, if any.
+fn export_path_from_environment() -> Option<PathBuf> {
+    let value = std::env::var(METRICS_EXPORT_ENVIRONMENT_VARIABLE).ok()?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
 /// Installs the engine metrics recorder process-wide.
 ///
-/// Returns `true` when the recorder was installed and `false` when another
-/// recorder was already installed, which then stays in place.
+/// With [`METRICS_EXPORT_ENVIRONMENT_VARIABLE`] set, the recorder also
+/// exports every value to that file; a file that cannot be created is
+/// reported and the recorder installs without the export. Returns `true` when
+/// the recorder was installed and `false` when another recorder was already
+/// installed, which then stays in place.
 pub fn install_metrics() -> bool {
-    install_metrics_with(EngineMetricsRecorder::new())
+    let recorder = match export_path_from_environment() {
+        Some(path) => match EngineMetricsRecorder::with_export(&path) {
+            Ok(recorder) => {
+                tracing::info!(
+                    target: telemetry_target::ENGINE,
+                    path = %path.display(),
+                    flush_interval_ms = EXPORT_FLUSH_INTERVAL.as_millis() as u64,
+                    "metrics export started"
+                );
+                recorder
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: telemetry_target::ENGINE,
+                    path = %path.display(),
+                    %error,
+                    "metrics export cannot start"
+                );
+                EngineMetricsRecorder::new()
+            }
+        },
+        None => EngineMetricsRecorder::new(),
+    };
+    install_metrics_with(recorder)
 }
 
 /// Installs a specific engine metrics recorder process-wide.
@@ -277,15 +611,13 @@ pub fn install_metrics_with(recorder: EngineMetricsRecorder) -> bool {
 mod tests {
     use super::*;
 
-    /// Every handle accepts every update, and nothing panics.
+    /// Every handle accepts every update without an export, and nothing panics.
     ///
-    /// The recorder keeps no copy of the values: a gauge `set` or a histogram
-    /// sample goes to a Tracy plot when a profiler is attached, and nowhere
-    /// otherwise. There is therefore no stored state for this test to read
-    /// back, so what it checks is that registering a handle and updating it
-    /// never panics.
+    /// Without the export the recorder keeps no copy of the values: a gauge
+    /// `set` or a histogram sample goes to a Tracy plot when a profiler is
+    /// attached, and nowhere otherwise.
     #[test]
-    fn handles_accept_every_update_and_keep_nothing() {
+    fn handles_accept_every_update_without_an_export() {
         use metrics::Level;
         let recorder = EngineMetricsRecorder::new();
         let metadata = metrics::Metadata::new("test", Level::INFO, None);
@@ -302,6 +634,72 @@ mod tests {
         let counter = recorder.register_counter(&Key::from_name("test.counter"), &metadata);
         counter.increment(3);
         counter.absolute(9);
+        assert_eq!(recorder.flush_export().expect("no export to fail"), 0);
+    }
+
+    /// The export writes the format line, then each histogram's new samples,
+    /// a changed gauge and a changed counter, and nothing for a quiet metric.
+    #[test]
+    fn export_appends_only_what_changed_since_the_last_flush() {
+        use metrics::Level;
+        let path = std::env::temp_dir().join(format!(
+            "pill_metrics_export_test_{}.jsonl",
+            std::process::id()
+        ));
+        let recorder =
+            EngineMetricsRecorder::with_export(&path).expect("the export file is creatable");
+        let metadata = metrics::Metadata::new("test", Level::INFO, None);
+
+        let histogram = recorder.register_histogram(&Key::from_name("test.frame_ms"), &metadata);
+        let gauge = recorder.register_gauge(&Key::from_name("test.entities"), &metadata);
+        let counter = recorder.register_counter(&Key::from_name("test.loads"), &metadata);
+        histogram.record(16.5);
+        histogram.record_many(17.0, 2);
+        gauge.set(200.0);
+        counter.increment(3);
+        assert_eq!(recorder.flush_export().expect("the first flush writes"), 3);
+        // A second flush with nothing new writes nothing.
+        assert_eq!(recorder.flush_export().expect("the quiet flush writes"), 0);
+        histogram.record(f64::NAN);
+        assert_eq!(recorder.flush_export().expect("the third flush writes"), 1);
+
+        let text = std::fs::read_to_string(&path).expect("the export file is readable");
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with("{\"format\":\"pill-metrics\",\"version\":1"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            text.contains(
+                "\"metric\":\"test.frame_ms\",\"kind\":\"histogram\",\"values\":[16.5,17,17]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"metric\":\"test.entities\",\"kind\":\"gauge\",\"value\":200"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"metric\":\"test.loads\",\"kind\":\"counter\",\"total\":3"),
+            "{text}"
+        );
+        assert!(text.contains("\"values\":[null]"), "{text}");
+        assert_eq!(lines.len(), 5, "{text}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Labels join the exported name in braces, sorted.
+    #[test]
+    fn labelled_metrics_carry_their_labels_in_the_name() {
+        let key = Key::from_parts(
+            "test.pass_ms",
+            vec![
+                metrics::Label::new("pass", "shadow"),
+                metrics::Label::new("api", "vulkan"),
+            ],
+        );
+        assert_eq!(metric_name_of(&key), "test.pass_ms{api=vulkan,pass=shadow}");
     }
 
     /// Sanitizing a metric name turns its punctuation into underscores.

@@ -422,6 +422,16 @@ def area_checks(paths: Sequence[str]) -> List[Check]:
     if has("devops/ci_cd/**", "devops/core/**"):
         selected.append(verify_check("fmt", "devops infrastructure changed"))
 
+    # The benchmarks assert nothing about the engine, but their statistics,
+    # verdicts and log parsers do have known answers; the self-test checks
+    # them in a second without building anything.
+    if has("devops/benchmarks/**"):
+        selected.append(Check(
+            label="pill-lab self-test",
+            command=("python", "devops/benchmarks/pill_lab.py", "self-test"),
+            reasons=["benchmarks changed"],
+        ))
+
     # Examples are projects, not library code: their suites need release
     # builds, so they are suggested rather than run.
     examples = has("examples/**")
@@ -470,6 +480,7 @@ RULE_GLOBS: List[Tuple[str, Tuple[str, ...]]] = [
     ("manifests", ("**/Cargo.toml", "modules/.cargo/config.toml", "modules/clippy.toml", "modules/about.toml")),
     ("devops-suites", ("devops/tests/**",)),
     ("devops-infrastructure", ("devops/ci_cd/**", "devops/core/**")),
+    ("benchmarks", ("devops/benchmarks/**",)),
     ("examples", ("examples/**",)),
 ]
 

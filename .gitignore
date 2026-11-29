@@ -85,9 +85,10 @@ AGENTS.md
 # `project_settings.yaml`, never committed.
 project_settings.local.yaml
 
-# Measurement and profiling output.
+# Measurement and profiling output. Pill Lab's measurements are machine
+# specific: each checkout keeps its own history.
 performance_benchmarks/cache/artifacts/
-/devops/pill_lab/measurements/
+/devops/benchmarks/measurements/
 
 # Scratch notes, probes and one-off data.
 /local/
