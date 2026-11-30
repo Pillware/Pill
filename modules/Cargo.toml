@@ -58,6 +58,20 @@ members = [
     # is a library the renderers link rather than a module anything loads.
     "extensions/rendering/pill_rendering_core/modules/runtime/data",
     "extensions/rendering/pill_rendering_core/modules/runtime/core",
+    # The shared shader sources both renderers draw with. It sits beside the
+    # two above and is not reached by the extension globs, so it is listed.
+    "extensions/rendering/pill_rendering_core/modules/runtime/shaders",
+    # The shading library generated shader code calls. A library beside the
+    # three above, like them not reached by the extension globs.
+    "extensions/rendering/pill_rendering_core/modules/runtime/shader_runtime",
+    "extensions/rendering/pill_rendering_core/modules/runtime/shader_translator",
+    # The built-in shaders as Rust the renderers call: written by the
+    # translator, linked by the processor renderer.
+    "extensions/rendering/pill_rendering_core/modules/runtime/shader_generated",
+    # The interpreter the development host runs an edited shader through. A
+    # host-side tool, not reached by the extension globs, and linked by no
+    # device build: it is the second crate allowed to read `naga`.
+    "extensions/rendering/pill_rendering_core/modules/runtime/dev_interpreter",
     # The host-generated `host_module_<crate>` wrappers, one per loaded
     # extension crate, in the `generated/` folder of the extension they wrap -
     # a grouped extension's wrappers live in its own `generated/` - and one per

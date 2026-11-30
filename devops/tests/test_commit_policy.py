@@ -2,25 +2,32 @@
 """
 Enforces the commit policy on the tree, or on the files a branch changed.
 
-PROTECTS: Only the documented example projects live under `examples/`, and no
-file a branch changed is larger than the policy allows - the same rules the
-pre-commit hook applies, so a clone that never enabled the hook is still caught
-by the gate and by CI.
+PROTECTS: Only the documented example projects live under `examples/`, no file a
+branch changed is larger than the policy allows, and nothing in the shipping
+bundle's scratch folder is tracked but the stub - the same rules the pre-commit
+hook applies, so a clone that never enabled the hook is still caught by the gate
+and by CI.
 TIER: build
 
 REQUIREMENTS
   - Python 3.8+
   - Git. The size half needs a base to diff against: `PILL_BASE_REF`, or an
     `origin/*` default branch. Without one it prints [SKIP] for that half and
-    still checks the example projects.
+    still checks the example projects and the bundle folder.
 
 DESCRIPTION
     Reads `devops/hooks/policy.env`, the single source of truth shared with
-    the pre-commit hook, and checks two things.
+    the pre-commit hook, and checks three things.
 
     Example projects: every tracked path under `examples/` must sit in one of
     the listed project folders. Files directly in `examples/` (the README) are
     not project folders and are left alone.
+
+    Shipping bundle: the only tracked paths in the bundle's folder may be the
+    stub's own files. A generation is the build artifact of one project, so
+    carrying one in the tree would let a shipping build type-check against
+    whichever project was generated last. The hook checks the index, which also
+    catches a path that is staged and then deleted before the gate runs.
 
     File size: every file the branch *added*, relative to the merge base with
     the base branch, must be at or under the limit. Added only: a changed file
@@ -99,6 +106,17 @@ def example_project_violations(allowed: List[str]) -> List[str]:
     return violations
 
 
+def bundle_violations(directory: str, stub_files: List[str]) -> List[str]:
+    """Tracked paths in the bundle's folder that are not the stub's own files."""
+    listed = run_git("ls-files", directory)
+    if listed.returncode != 0:
+        return []
+    allowed = {f"{directory}/{name}" for name in stub_files}
+    return [
+        path for path in listed.stdout.splitlines() if path and path not in allowed
+    ]
+
+
 def resolve_base() -> Optional[str]:
     """The ref the size check compares against, or None when there is none."""
     configured = os.environ.get("PILL_BASE_REF")
@@ -142,14 +160,26 @@ def main() -> int:
     policy = read_policy()
     limit_bytes = int(policy.get("SIZE_LIMIT_BYTES", "0"))
     allowed = policy.get("EXAMPLE_PROJECTS", "").split()
-    if limit_bytes <= 0 or not allowed:
-        print(f"[FAIL] {POLICY_FILE} does not name a size limit and example projects")
+    bundle_directory = policy.get("BUNDLE_DIRECTORY", "").strip("/")
+    bundle_stub_files = policy.get("BUNDLE_STUB_FILES", "").split()
+    if limit_bytes <= 0 or not allowed or not bundle_directory or not bundle_stub_files:
+        print(
+            f"[FAIL] {POLICY_FILE} does not name a size limit, example projects "
+            "and the shipping bundle's folder and stub"
+        )
         return 1
 
     print(f"[RUN] commit policy: example projects {', '.join(allowed)}")
     failures = []
     for path in example_project_violations(allowed):
         failures.append(f"{path} is in an example project that is not listed")
+
+    print(
+        f"[RUN] shipping bundle: nothing tracked in {bundle_directory} "
+        f"but {', '.join(bundle_stub_files)}"
+    )
+    for path in bundle_violations(bundle_directory, bundle_stub_files):
+        failures.append(f"{path} is in the shipping bundle's folder, which is build output")
 
     base = resolve_base()
     if base is None:

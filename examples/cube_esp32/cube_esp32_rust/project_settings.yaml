@@ -17,3 +17,49 @@ engine:
   frame_breakdown: true
 
 modules: {}
+
+# The two boards this example is measured on. Both are the same C6 with the
+# same panel; they differ only in the tier a material without its own request
+# draws at, which is what makes a flat-against-Gouraud comparison one build
+# apart. The panel is 240x280, so the profile's largest-surface limit is raised
+# from the 240x240 the built-in profile assumes.
+targets:
+  c6:
+    triple: riscv32imac-esp-espidf
+    renderer: pill_software_renderer
+    profile: esp32c6
+    profile_overrides:
+      max_resolution: [240, 280]
+  c6_gouraud:
+    triple: riscv32imac-esp-espidf
+    renderer: pill_software_renderer
+    profile: esp32c6
+    profile_overrides:
+      max_resolution: [240, 280]
+      default_tier: gouraud
+  # The same board with the frame handed over in bands instead of whole: the
+  # overlap a board without PSRAM can still have, and the one this example
+  # compares the whole-frame path against.
+  c6_strips:
+    triple: riscv32imac-esp-espidf
+    renderer: pill_software_renderer
+    profile: esp32c6
+    profile_overrides:
+      max_resolution: [240, 280]
+      double_buffering: internal_strips
+  # The S3, with and without PSRAM. One triple serves both, so the pair is told
+  # apart by the profile alone: `esp32s3` has no second buffer and
+  # `esp32s3_psram` both has one and draws per pixel, which is the comparison
+  # between the two boards this example exists to settle.
+  s3:
+    triple: xtensa-esp32s3-espidf
+    renderer: pill_software_renderer
+    profile: esp32s3
+    profile_overrides:
+      max_resolution: [240, 280]
+  s3_psram:
+    triple: xtensa-esp32s3-espidf
+    renderer: pill_software_renderer
+    profile: esp32s3_psram
+    profile_overrides:
+      max_resolution: [240, 280]

@@ -33,10 +33,15 @@
 //!
 //! # Wiring
 //!
-//! The pins are the ESP32-C6-DevKitC-1's, chosen clear of the strapping pins
-//! (4, 5, 8, 9, 15), the USB pins (12, 13) and UART0 (16, 17). GPIO 6 and 7 are
-//! the SPI2 pins the chip routes directly, which is what allows the fastest
-//! clock.
+//! GPIO 6 and 7 are the SPI2 pins the chip routes directly, which is what
+//! allows the fastest clock. The four control pins sit on 10, 9, 8 and 5, and
+//! three of those are strapping pins on the ESP32-C6-DevKitC-1: 9 is the BOOT
+//! button, 8 drives the RGB LED and is one of the pins that picks the boot
+//! mode, and 5 is a JTAG pin pulled down at reset. The panel's control lines
+//! are inputs, so they hold nothing while the chip reads those pins, and the
+//! driver only drives them once start-up has run. A panel module that pulls its
+//! own RST line down will keep the board in download mode, which is the one way
+//! this wiring can stop the app from running.
 //!
 //! | Panel | ESP32-C6 | Role                                   |
 //! | ----- | -------- | -------------------------------------- |
@@ -44,15 +49,16 @@
 //! | GND   | GND      | Ground                                 |
 //! | DIN   | GPIO 7   | SPI data (MOSI)                        |
 //! | CLK   | GPIO 6   | SPI clock                              |
-//! | CS    | GPIO 18  | Chip select, low while a write runs    |
-//! | DC    | GPIO 19  | Low for a command byte, high for data  |
-//! | RST   | GPIO 20  | Reset, low to reset                    |
-//! | BL    | GPIO 21  | Backlight, driven high                 |
+//! | CS    | GPIO 10  | Chip select, low while a write runs    |
+//! | DC    | GPIO 9   | Low for a command byte, high for data  |
+//! | RST   | GPIO 8   | Reset, low to reset                    |
+//! | BL    | GPIO 5   | Backlight, driven high                 |
 
 // External crates
 use pill_engine::{system, AssetManager, Engine, Query, Res, SystemError, Time, World};
 use pill_rendering::{
-    CameraComponent, Material, Mesh, MeshRendererComponent, MeshVertex, TransformComponent,
+    CameraComponent, DirectionalLightComponent, Material, Mesh, MeshRendererComponent, MeshVertex,
+    TransformComponent,
 };
 
 // =============================================================================
@@ -166,7 +172,28 @@ fn create_scene(world: &mut World) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
 
-    // Step 2: the cube, with its mesh and material added to the asset store.
+    // Step 2: the scene's light, aimed down and toward the camera the way the
+    // renderer's key light used to shine. A scene is lit only by what it
+    // declares, so without it the cube draws black.
+    if Query::<&DirectionalLightComponent>::new(world)
+        .iter_mut()
+        .next()
+        .is_none()
+    {
+        let travel_direction = glam::Vec3::new(-0.5, -0.6, -1.0).normalize();
+        let rotation = glam::Quat::from_rotation_arc(glam::Vec3::NEG_Z, travel_direction);
+        world
+            .create_entity()
+            .with(TransformComponent {
+                rotation: rotation.to_array(),
+                ..Default::default()
+            })
+            .with(DirectionalLightComponent::default())
+            .build()
+            .map_err(|error| error.to_string())?;
+    }
+
+    // Step 3: the cube, with its mesh and material added to the asset store.
     if Query::<&MeshRendererComponent>::new(world)
         .iter_mut()
         .next()
@@ -524,7 +551,7 @@ pub mod panel {
                 pins.gpio6,
                 pins.gpio7,
                 None::<AnyIOPin>,
-                Some(pins.gpio18),
+                Some(pins.gpio10),
                 &DriverConfig::new().dma(Dma::Auto(TRANSFER_BYTES)),
                 &Config::new()
                     .baudrate(Hertz(SPI_CLOCK_HERTZ))
@@ -532,9 +559,9 @@ pub mod panel {
                     .write_only(true)
                     .queue_size(QUEUED_TRANSFER_LIMIT),
             )?;
-            let data_command = PinDriver::output(pins.gpio19.downgrade_output())?;
-            let mut reset = PinDriver::output(pins.gpio20.downgrade_output())?;
-            let backlight = PinDriver::output(pins.gpio21.downgrade_output())?;
+            let data_command = PinDriver::output(pins.gpio9.downgrade_output())?;
+            let mut reset = PinDriver::output(pins.gpio8.downgrade_output())?;
+            let backlight = PinDriver::output(pins.gpio5.downgrade_output())?;
 
             // Step 2: the longest transfer this chip's bus takes, as a whole
             // number of words.
@@ -621,16 +648,21 @@ pub mod panel {
             Ok(())
         }
 
-        /// Sets the window to the whole glass and starts a memory write, so the
-        /// bytes that follow are pixels.
+        /// Sets the window to `rows` rows starting at `first_row`, and starts a
+        /// memory write, so the bytes that follow are pixels.
+        ///
+        /// A whole frame is `first_row` zero and every row; a band is one of the
+        /// slices the frame loop hands over so the panel can be drained while the
+        /// next slice is copied.
         ///
         /// # Errors
         ///
         /// Returns the ESP-IDF error of the first write that failed.
-        fn start_memory_write(&mut self) -> Result<(), EspError> {
+        fn start_memory_write(&mut self, first_row: u32, rows: u32) -> Result<(), EspError> {
             // The window, inclusive at both ends, in controller coordinates.
             let column_end = COLUMN_OFFSET + PANEL_WIDTH as u16 - 1;
-            let row_end = ROW_OFFSET + PANEL_HEIGHT as u16 - 1;
+            let row_start = ROW_OFFSET + first_row as u16;
+            let row_end = row_start + rows as u16 - 1;
             let [column_start_high, column_start_low] = COLUMN_OFFSET.to_be_bytes();
             let [column_end_high, column_end_low] = column_end.to_be_bytes();
             let [row_start_high, row_start_low] = ROW_OFFSET.to_be_bytes();
@@ -659,9 +691,9 @@ pub mod panel {
         ///
         /// Returns the ESP-IDF error of the first write that failed; the rest of
         /// the frame is not sent.
-        fn send_frame_blocking(&mut self, pixels: &[u16]) -> Result<(), EspError> {
-            self.start_memory_write()?;
-            let bytes: &[u8] = bytemuck::cast_slice(pixels);
+        fn send_frame_blocking(&mut self, frame: PanelFrame<'_>) -> Result<(), EspError> {
+            self.start_memory_write(frame.first_row, frame.height)?;
+            let bytes: &[u8] = bytemuck::cast_slice(frame.pixels);
             for transfer in bytes.chunks(self.transfer_bytes) {
                 self.spi.write(transfer)?;
             }
@@ -684,9 +716,9 @@ pub mod panel {
         ///
         /// `pixels` stays allocated and unchanged until
         /// [`Self::collect_transfers`] has returned.
-        unsafe fn queue_frame(&mut self, pixels: &[u16]) -> Result<(), EspError> {
-            self.start_memory_write()?;
-            let bytes: &[u8] = bytemuck::cast_slice(pixels);
+        unsafe fn queue_frame(&mut self, frame: PanelFrame<'_>) -> Result<(), EspError> {
+            self.start_memory_write(frame.first_row, frame.height)?;
+            let bytes: &[u8] = bytemuck::cast_slice(frame.pixels);
             let mut transfers = bytes.chunks(self.transfer_bytes);
             while let Some(transfer) = transfers.next() {
                 // SAFETY: `transfer` is part of `pixels`, which the caller keeps
@@ -717,7 +749,7 @@ pub mod panel {
         /// Returns the ESP-IDF error of the first write that failed; the rest of
         /// the frame is not sent.
         fn send_frame_swapped(&mut self, frame: PanelFrame<'_>) -> Result<(), EspError> {
-            self.start_memory_write()?;
+            self.start_memory_write(frame.first_row, frame.height)?;
             if self.staging.is_empty() {
                 self.staging = vec![0; STAGING_BYTES / 4];
             }
@@ -835,13 +867,17 @@ pub mod panel {
         }
 
         unsafe fn begin_present(&mut self, frame: PanelFrame<'_>) {
-            // Step 1: a frame of another size would be written across the wrong
-            // rows.
-            if frame.width != PANEL_WIDTH || frame.height != PANEL_HEIGHT {
+            // Step 1: a frame of another width, or rows that fall off the glass,
+            // would be written across the wrong rows.
+            if frame.width != PANEL_WIDTH
+                || frame.height == 0
+                || frame.first_row + frame.height > PANEL_HEIGHT
+            {
                 pill_engine::tracing::error!(
-                    "[cube_esp32] panel frame refused | width={} height={}",
+                    "[cube_esp32] panel frame refused | width={} height={} first_row={}",
                     frame.width,
-                    frame.height
+                    frame.height,
+                    frame.first_row
                 );
                 return;
             }
@@ -857,12 +893,19 @@ pub mod panel {
                     // unchanged until `finish_present` - which collects these
                     // transfers - returns; the next `begin_present` collects
                     // them first as well.
-                    unsafe { self.queue_frame(frame.pixels) }
+                    unsafe { self.queue_frame(frame) }
                 } else {
-                    self.send_frame_blocking(frame.pixels)
+                    self.send_frame_blocking(frame)
                 };
             }
             self.record_frame(result);
+        }
+
+        fn strip_rows(&self) -> Option<u32> {
+            // One band per queue entry, so a band is as many rows as the SPI
+            // driver's largest transfer holds.
+            let rows = (self.transfer_bytes / (PANEL_WIDTH as usize * 2)).clamp(1, 64);
+            Some(rows as u32)
         }
 
         fn finish_present(&mut self) {

@@ -99,8 +99,8 @@ pub use runtime::WindowedFrameDriver;
 /// The static-link contract a shipping bundle passes in.
 pub use static_project::{
     no_project_registration, report_declarations, require_declarations, ProjectBackend,
-    StaticLogging, StaticModule, StaticProject, StaticProjectBackend, StaticRenderer,
-    StaticRendererAttachFn,
+    StaticLogging, StaticModule, StaticProject, StaticProjectBackend, StaticRenderProfile,
+    StaticRenderer, StaticRendererAttachFn,
 };
 
 /// The telemetry stack, the logging settings a project applies to it, failure

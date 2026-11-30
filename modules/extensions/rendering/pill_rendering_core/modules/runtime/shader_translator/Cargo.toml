@@ -1,0 +1,41 @@
+[package]
+name = "pill_shader_translator"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+# The shader front end: it parses a built-in or project shader with naga and
+# says what its bindings are and how often each expression runs. A host-side
+# tool only - device builds never link it, which is why naga stays out of the
+# renderer's manifest.
+[lib]
+# Named after the crate rather than `lib.rs`, like every extension crate, so the
+# debugger's file-name fallback has one candidate.
+path = "src/pill_shader_translator.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+# The WGSL front end and its typed IR. Any 30 release: the GPU stack resolves
+# one already, so a shader the GPU accepts is a shader this reads.
+naga = { version = "30", features = ["wgsl-in"] }
+# The requirements and profiles the scan produces: the check itself lives there,
+# so the CLI, the build and the editor all read one vocabulary.
+pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
+# The asset files are the YAML the editor writes.
+serde_yaml = "0.9"
+# The resolved plan the check writes is JSON, which the bundle and the editor
+# both read.
+serde_json = "1"
+
+[[bin]]
+# The check the build and the editor run: `pill_shader_check check --project
+# <dir> --target <name>`.
+name = "pill_shader_check"
+path = "src/main.rs"
+
+[dev-dependencies]
+# The generated modules name this crate's vector and matrix types, and the test
+# that proves they compile includes them.
+pill_shader_runtime = { path = "../shader_runtime" }

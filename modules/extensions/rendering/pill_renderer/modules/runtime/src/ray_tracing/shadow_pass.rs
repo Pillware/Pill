@@ -66,9 +66,59 @@ const MAXIMUM_RECURSION_DEPTH: u32 = 1;
 // Push constants
 // =============================================================================
 
+/// The light values the two traced passes read, laid out as each stage's push
+/// block declares them after its own size and matrix.
+///
+/// Both stages read the same three vectors, so one struct and one conversion
+/// keep them together: the first directional light the frame carries, which is
+/// the light the traced mask follows, and the frame's summed ambient light.
+/// The traced passes read these through their push constants rather than
+/// binding the light block: their descriptor sets are created by hand, and a
+/// 128-byte push range needs no extra buffer kept alive across frames.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct RayTracingLights {
+    /// The unit vector from a surface toward the first directional light.
+    pub(crate) direction: [f32; 3],
+    /// That light's brightness.
+    pub(crate) intensity: f32,
+    /// That light's linear RGB colour.
+    pub(crate) colour: [f32; 3],
+    /// Unused; fills the vector, as the shader declares it.
+    pub(crate) reserved: f32,
+    /// The scene's summed ambient light, colour times intensity.
+    pub(crate) ambient: [f32; 3],
+    /// Unused; fills the vector, as the shader declares it.
+    pub(crate) ambient_reserved: f32,
+}
+
+impl RayTracingLights {
+    /// The values to trace with, taken from a frame's light block.
+    ///
+    /// A frame with no directional light gives the traced passes a black key
+    /// light, and a frame with no ambient light no fill: a scene that declares
+    /// no light is unlit in the traced picture too.
+    pub(crate) fn from_block(block: &pill_renderer_api::LightBlock) -> Self {
+        let directional = block
+            .directional
+            .first()
+            .copied()
+            .filter(|_| block.directional_count() > 0)
+            .unwrap_or_default();
+        Self {
+            direction: directional.direction,
+            intensity: directional.intensity,
+            colour: directional.colour,
+            reserved: 0.0,
+            ambient: [block.ambient[0], block.ambient[1], block.ambient[2]],
+            ambient_reserved: 0.0,
+        }
+    }
+}
+
 /// The values the ray generation stage reads for one dispatch, laid out as its
 /// `ShadowPush` declares them: the surface camera's inverse view-projection,
-/// then the mask's size.
+/// the mask's size, then the lights.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ShadowPushConstants {
@@ -80,6 +130,8 @@ pub(crate) struct ShadowPushConstants {
     pub(crate) mask_height: u32,
     /// Padding to the block's std140 size, which the shader declares too.
     pub(crate) reserved: [u32; 2],
+    /// The light the shadow rays travel toward.
+    pub(crate) lights: RayTracingLights,
 }
 
 /// What one surface's dispatch traces against and where its mask goes.
@@ -96,6 +148,8 @@ pub(crate) struct ShadowDispatch {
     pub(crate) surface: u32,
     /// Which slot of the frame ring the structure came from.
     pub(crate) slot: usize,
+    /// The frame's first directional light, which the shadow rays follow.
+    pub(crate) lights: RayTracingLights,
 }
 
 // =============================================================================
@@ -367,6 +421,7 @@ impl ShadowPass {
             mask_width: dispatch.size.0.max(1),
             mask_height: dispatch.size.1.max(1),
             reserved: [0, 0],
+            lights: dispatch.lights,
         };
         let push_bytes: &[u8] = bytemuck::bytes_of(&push);
         let device = raw.device();
@@ -579,8 +634,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_push_constant_block_holds_the_matrix_and_the_size() {
-        assert_eq!(mem::size_of::<ShadowPushConstants>(), 80);
+    fn a_push_constant_block_holds_the_matrix_the_size_and_the_light() {
+        // 64 bytes of matrix, 16 of size, 48 of lights: exactly the 128-byte
+        // range every Vulkan device guarantees push constants can hold.
+        assert_eq!(mem::size_of::<ShadowPushConstants>(), 128);
+        assert_eq!(mem::size_of::<RayTracingLights>(), 48);
+    }
+
+    #[test]
+    fn the_traced_passes_read_the_frames_first_light_and_its_ambient() {
+        let mut block = pill_renderer_api::LightBlock::new();
+        block.add_ambient([0.1, 0.2, 0.3], 2.0);
+        // No directional light yet: the traced key light is black.
+        let lights = RayTracingLights::from_block(&block);
+        assert_eq!(lights.intensity, 0.0);
+        assert_eq!(lights.colour, [0.0; 3]);
+        assert_eq!(lights.ambient, [0.2, 0.4, 0.6]);
+
+        block.push_directional(pill_renderer_api::DirectionalLightBlock {
+            direction: [0.0, 1.0, 0.0],
+            intensity: 3.0,
+            colour: [1.0, 0.9, 0.8],
+            casts_shadows: 1.0,
+        });
+        block.push_directional(pill_renderer_api::DirectionalLightBlock {
+            direction: [1.0, 0.0, 0.0],
+            intensity: 9.0,
+            colour: [0.0; 3],
+            casts_shadows: 1.0,
+        });
+        let lights = RayTracingLights::from_block(&block);
+        assert_eq!(lights.direction, [0.0, 1.0, 0.0]);
+        assert_eq!(lights.intensity, 3.0);
+        assert_eq!(lights.colour, [1.0, 0.9, 0.8]);
     }
 
     #[test]

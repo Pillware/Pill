@@ -107,6 +107,8 @@ pub(crate) struct ReflectionPushConstants {
     pub(crate) height: u32,
     /// Padding to the block's std140 size, which the shader declares too.
     pub(crate) reserved: [u32; 2],
+    /// The light the reflected hits are shaded with, and the ambient fill.
+    pub(crate) lights: super::shadow_pass::RayTracingLights,
 }
 
 /// What one surface's dispatch traces against and where its colour goes.
@@ -129,6 +131,8 @@ pub(crate) struct ReflectionDispatch {
     pub(crate) surface: u32,
     /// Which slot of the frame ring the structure came from.
     pub(crate) slot: usize,
+    /// The frame's lights, which the reflected hits are shaded with.
+    pub(crate) lights: super::shadow_pass::RayTracingLights,
 }
 
 // =============================================================================
@@ -409,6 +413,7 @@ impl ReflectionPass {
             width: dispatch.size.0.max(1),
             height: dispatch.size.1.max(1),
             reserved: [0, 0],
+            lights: dispatch.lights,
         };
         let push_bytes: &[u8] = bytemuck::bytes_of(&push);
         let device = raw.device();
@@ -557,5 +562,23 @@ impl ReflectionPass {
             }
             self.binding_table.destroy(raw);
         }
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The push block is the matrix, the buffer size and the lights: exactly
+    /// the 128-byte range every Vulkan device guarantees push constants can
+    /// hold, which is what makes them safe to carry the lights instead of a
+    /// bound buffer.
+    #[test]
+    fn a_push_constant_block_holds_the_matrix_the_size_and_the_lights() {
+        assert_eq!(mem::size_of::<ReflectionPushConstants>(), 128);
     }
 }

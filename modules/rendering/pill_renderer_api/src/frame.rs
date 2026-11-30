@@ -449,6 +449,10 @@ pub struct RenderFrame {
     /// The number of this frame, counting from one. It is packed into the
     /// engine parameters beside the clocks.
     pub sequence: u64,
+    /// The lights every lit surface is shaded with, filled from the world's
+    /// light components once per frame. A frame with no light in it shades
+    /// every surface black.
+    pub lights: crate::lights::LightBlock,
     /// The UI to draw over the frame: the draw lists that a game's or a tool's
     /// UI pass built this update, per surface, and the textures they sample. An
     /// empty value means no UI.
@@ -477,6 +481,7 @@ impl Default for RenderFrame {
             icon_sheet: None,
             icon_quads: BTreeMap::new(),
             sequence: 0,
+            lights: crate::lights::LightBlock::new(),
             ui: pill_ui_frame::UiFrame::default(),
         }
     }

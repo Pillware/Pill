@@ -1202,6 +1202,10 @@ PRINT_ALLOWED_PATH_FRAGMENTS = (
     "modules/frontends/pill_standalone/src/main.rs",
     "modules/frontends/pill_embedded/src/",
     "modules/editor/pill_editor/src/main.rs",
+    # The shader check's command writes the capability report a build shows its
+    # operator: the report is the command's output, and a build reads it from
+    # stdout beside the exit code that stops it.
+    "modules/extensions/rendering/pill_rendering_core/modules/runtime/shader_translator/src/main.rs",
 )
 
 

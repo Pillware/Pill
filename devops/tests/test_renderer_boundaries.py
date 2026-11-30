@@ -11,7 +11,7 @@ REQUIREMENTS: Python 3.11+ (standard library only).
 DESCRIPTION
     Each renderer names its data crate in its own manifest:
     `renderer_data = "<crate>"` under `[package.metadata.pill]`. Most are GPU
-    modules; a renderer that draws on the processor (`pill_embedded_renderer`,
+    modules; a renderer that draws on the processor (`pill_software_renderer`,
     which fills an RGB565 framebuffer) follows the same rules and is what rule
     1 keeps off wgpu. Both crates sit in an extension folder under
     `extensions/` - either directly, or inside a group folder, which holds

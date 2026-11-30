@@ -542,6 +542,7 @@ impl RayTracingScene {
         mask: &wgpu::Buffer,
         size: (u32, u32),
         inverse_view_projection: [[f32; 4]; 4],
+        lights: shadow_pass::RayTracingLights,
     ) -> Result<(), String> {
         let slot = self
             .current_slot
@@ -580,6 +581,7 @@ impl RayTracingScene {
                     inverse_view_projection,
                     surface,
                     slot,
+                    lights,
                 };
                 if let Err(error) = pass.record(raw, command_buffer, dispatch) {
                     failure = Some(error);
@@ -613,6 +615,7 @@ impl RayTracingScene {
         colour: &wgpu::Buffer,
         size: (u32, u32),
         inverse_view_projection: [[f32; 4]; 4],
+        lights: shadow_pass::RayTracingLights,
     ) -> Result<(), String> {
         let slot = self
             .current_slot
@@ -681,6 +684,7 @@ impl RayTracingScene {
                     inverse_view_projection,
                     surface,
                     slot,
+                    lights,
                 };
                 if let Err(error) = pass.record(raw, command_buffer, dispatch) {
                     failure = Some(error);

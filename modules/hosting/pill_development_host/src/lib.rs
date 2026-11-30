@@ -36,6 +36,8 @@ mod build_progress;
 /// Build commands for the project and its extensions, artifact staging and
 /// output-path resolution.
 mod build_runner;
+/// A project's `targets:` map: what each of its builds draws on.
+mod build_targets;
 /// Project and extension configuration shared by every host frontend.
 mod config;
 /// C# development tooling on top of `pill_csharp_bridge`: generates the C#

@@ -737,8 +737,9 @@ fn drawn_shader_key(material: &Material, chain_shader_key: Option<u64>) -> Optio
 /// built together and kept as one pair.
 ///
 /// The WGSL is the shipped pipeline's own text rather than a copy: the vertex
-/// stage comes from `res/shaders/common_shaders/default_vertex.wgsl` and the
-/// fragment from `res/shaders/simple_pipeline/default_lit_fragment.wgsl`.
+/// stage comes from `shaders/common_shaders/default_vertex.wgsl` in the shared
+/// shader crate and the fragment from
+/// `shaders/simple_pipeline/default_lit_fragment.wgsl` in the same crate.
 /// `simple_pipeline` names the same shader with the same declared slots, so a
 /// material written for this fallback draws there without being rebuilt.
 ///
@@ -776,8 +777,8 @@ fn install_default_material(
             RendererMesh::data_layout_descriptor(),
             Instance::data_layout_descriptor(),
         ],
-        crate::config::DEFAULT_VERTEX.embedded_source,
-        crate::config::simple_pipeline::DEFAULT_LIT_FRAGMENT.embedded_source,
+        crate::config::simple_pipeline::DEFAULT_VERTEX.source,
+        crate::config::simple_pipeline::DEFAULT_LIT_FRAGMENT.source,
         &parameter_slots,
         &texture_slots,
         &state

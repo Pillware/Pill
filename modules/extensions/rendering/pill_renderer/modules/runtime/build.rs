@@ -2,10 +2,9 @@
 //!
 //! # Responsibilities
 //!
-//! - Cook every HLSL source under `res/` (the shaders sit in `res/shaders/`)
-//!   to the WGSL the crate embeds. The cook is the same routine the
-//!   development host's shader watcher runs, over the same root, so a shader
-//!   is cooked the same way at build time and at run time.
+//! - Cook every HLSL source under `res/` to the SPIR-V the ray tracing passes
+//!   embed. The shaders the chain draws with are not here: they live in
+//!   `pill_rendering_shaders` and that crate's build script cooks them.
 //! - Tell cargo which directories, headers and sources to watch, so that a
 //!   shader edit rebuilds the crate.
 //!

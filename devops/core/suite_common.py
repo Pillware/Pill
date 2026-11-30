@@ -159,6 +159,9 @@ COUNTER_TICK_TOKEN = "counter tick"
 MIGRATION_START_TOKEN = "[persistence] Selective migration starting"
 MIGRATION_FINISHED_TOKEN = "[persistence] Selective migration finished"
 ROLLBACK_TOKEN = "rolling back"
+# The processor renderer drawing a shader it interpreted from the shader's own
+# text, which is what an edit to a shader looks like in a development host.
+INTERPRETED_SHADER_TOKEN = "material shader is interpreted from its own text"
 PANIC_TOKEN = "panicked at"
 ACCESS_VIOLATION_TOKEN = "STATUS_ACCESS_VIOLATION"
 

@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Declare this renderer's own components, one per submodule: the mesh
-//!   renderer and the directional light.
+//!   renderer and the two lights.
 //! - Re-export the scene types every renderer shares - the camera component and
 //!   the viewport rectangle from the renderer contract, the transform component
 //!   from the engine - so a game imports them all from here.
@@ -26,6 +26,7 @@
 //! it. The pinned strings do not spell this module's path; keep them verbatim
 //! instead of deriving a new one.
 
+mod ambient_light;
 mod directional_light;
 mod mesh_renderer;
 
@@ -35,6 +36,7 @@ use pill_engine::World;
 pub use pill_renderer_api::components::{CameraComponent, RenderViewport};
 
 // Current crate
+pub use ambient_light::AmbientLightComponent;
 pub use directional_light::DirectionalLightComponent;
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
 
@@ -47,7 +49,7 @@ pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
 ///
 /// The transform and the camera are registered first, through
 /// [`register_contract_components`](pill_renderer_api::components::register_contract_components).
-/// The mesh renderer and the directional light follow, through the
+/// The mesh renderer and the two lights follow, through the
 /// `__pill_register_*` functions their `PillComponent` derives generate. Those
 /// registrations give the C# mirror codegen and the editor each field's name
 /// and offset. Without one, neither of them can see a field.
@@ -55,6 +57,7 @@ pub fn register_components(world: &mut World) {
     pill_renderer_api::components::register_contract_components(world);
     mesh_renderer::register(world);
     directional_light::register(world);
+    ambient_light::register(world);
 }
 
 // =============================================================================
@@ -88,6 +91,10 @@ mod tests {
                 "DirectionalLightComponent",
                 ComponentId::of::<DirectionalLightComponent>(),
             ),
+            (
+                "AmbientLightComponent",
+                ComponentId::of::<AmbientLightComponent>(),
+            ),
         ];
         for (name, component_id) in components {
             let fields = world
@@ -106,12 +113,16 @@ mod tests {
                 .unwrap_or(0)
         };
         assert_eq!(field_count(ComponentId::of::<TransformComponent>()), 3);
-        assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 5);
+        // Seven since the camera gained its two orthographic fields; the
+        // declaration and the registration agree, which is what the hash test
+        // below proves.
+        assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 7);
         assert_eq!(field_count(ComponentId::of::<MeshRendererComponent>()), 2);
         assert_eq!(
             field_count(ComponentId::of::<DirectionalLightComponent>()),
-            2
+            3
         );
+        assert_eq!(field_count(ComponentId::of::<AmbientLightComponent>()), 2);
     }
 
     /// Each type declares the same schema hash its registration records. If the
@@ -146,6 +157,10 @@ mod tests {
             DirectionalLightComponent::declared_schema_hash(),
             registered_schema_hash(ComponentId::of::<DirectionalLightComponent>())
         );
+        assert_eq!(
+            AmbientLightComponent::declared_schema_hash(),
+            registered_schema_hash(ComponentId::of::<AmbientLightComponent>())
+        );
         assert!(TransformComponent::declared_schema_hash().is_some());
     }
 
@@ -172,6 +187,10 @@ mod tests {
             DirectionalLightComponent::shared_name(),
             Some("pill_rendering::DirectionalLightComponent")
         );
+        assert_eq!(
+            AmbientLightComponent::shared_name(),
+            Some("pill_rendering::AmbientLightComponent")
+        );
     }
 
     /// Each component also declares the name it was stored under before the
@@ -194,6 +213,10 @@ mod tests {
         assert_eq!(
             DirectionalLightComponent::former_shared_names(),
             ["pill_master_renderer::DirectionalLightComponent"]
+        );
+        assert_eq!(
+            AmbientLightComponent::former_shared_names(),
+            ["pill_master_renderer::AmbientLightComponent"]
         );
     }
 }

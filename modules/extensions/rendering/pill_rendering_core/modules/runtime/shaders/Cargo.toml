@@ -1,0 +1,38 @@
+[package]
+name = "pill_rendering_shaders"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+# The shader sources both renderers draw with: the shared headers, the lit,
+# fullscreen and skybox stages, and the built-in pipelines' sources. Neither
+# renderer depends on the other's crate to find its shaders, and the data crate
+# stays free of them (it ships no shaders and never links wgpu).
+[lib]
+# Named after the crate rather than `lib.rs`, like every extension crate, so the
+# debugger's file-name fallback has one candidate.
+path = "src/pill_rendering_shaders.rs"
+# `rlib` only: each renderer compiles it into its own image.
+crate-type = ["rlib"]
+
+[dependencies]
+# The asset store the shader root is declared with, so a shader is imported by
+# the path it lives at just like a project's.
+pill_engine = { path = "../../../../../../engine/pill_engine" }
+# The rendering data the built-in materials are written in: the `Shader` and
+# `Material` assets, imported from the files under `res/`.
+pill_rendering = { path = "../data" }
+# The uniform blocks are plain bytes a renderer copies into a buffer.
+bytemuck = { version = "1.4", features = ["derive"] }
+
+[build-dependencies]
+# Turns `res/shaders/**/*.hlsl` into the WGSL the GPU renderer embeds.
+pill_assets = { path = "../../../../../../assets/pill_assets" }
+
+[features]
+# Cook the shader tree and embed its stages. The GPU renderer and the
+# development host turn this on; a device build links the crate without it and
+# needs no `slangc`.
+wgsl = []

@@ -1,0 +1,26 @@
+# The ESP32-S3's own build settings, read after the shared ones in
+# `res/esp32/sdk_config`. Everything there that names no chip applies here too;
+# this file holds only what the S3 answers differently.
+
+# PSRAM, which this board has and the C6 does not. The module is the octal one
+# at 80 MHz on the dev boards; a quad part changes these two lines.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# Let the allocator place through PSRAM, or the renderer's second framebuffer
+# would never use it: `SPIRAM_MALLOC_ALWAYSINTERNAL` is the largest allocation
+# still taken from internal RAM, and a 240x280 frame is 134,400 bytes, far above
+# it. The small allocations a frame touches often stay internal, where they are
+# faster.
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+
+# The console on the pins the S3's dev boards route UART0 to, instead of the
+# C6's 16 and 17: the frame breakdown block is about 1.1 KB, and at the shared
+# 115200 it would hold the frame loop for 100 ms every three seconds.
+CONFIG_ESP_CONSOLE_UART_CUSTOM=y
+CONFIG_ESP_CONSOLE_UART_CUSTOM_NUM_0=y
+CONFIG_ESP_CONSOLE_UART_TX_GPIO=43
+CONFIG_ESP_CONSOLE_UART_RX_GPIO=44

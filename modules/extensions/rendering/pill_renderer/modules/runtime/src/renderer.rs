@@ -531,6 +531,10 @@ impl PillRenderer for Renderer {
             max_buffer_bytes: limits.max_buffer_size,
             hdr: false,
             consumed_components: crate::frame::consumed_component_names(),
+            // A GPU renderer's limits come from the device it acquired, not
+            // from a board profile: it reports a target's profile once a
+            // frontend hands it one.
+            profile: None,
         }
     }
 
@@ -1571,12 +1575,15 @@ impl State {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("reflection pass"),
                 });
+            let lights =
+                crate::ray_tracing::shadow_pass::RayTracingLights::from_block(&draw.frame.lights);
             let outcome = scene.trace_reflections(
                 &mut reflection_encoder,
                 surface,
                 &buffer,
                 size,
                 inverse_view_projection,
+                lights,
             );
             match outcome {
                 Ok(()) => {
@@ -1656,12 +1663,15 @@ impl State {
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("shadow pass"),
                 });
+            let lights =
+                crate::ray_tracing::shadow_pass::RayTracingLights::from_block(&draw.frame.lights);
             let outcome = scene.trace_shadows(
                 &mut shadow_encoder,
                 surface,
                 &buffer,
                 size,
                 inverse_view_projection,
+                lights,
             );
             match outcome {
                 Ok(()) => {
@@ -1747,6 +1757,7 @@ impl State {
                 frame.sequence as f32,
                 0.0,
             ],
+            &frame.lights,
         );
         let viewport = target
             .viewport
@@ -2402,6 +2413,14 @@ fn draw_asset_preview(
     // are shared with the surfaces, so the next frame writes them again before
     // anything of its own is drawn.
     let size = crate::preview::PREVIEW_SIZE;
+    // A preview is a picture of an asset, not of a scene: it keeps the lights
+    // the last surface frame uploaded, so the asset is lit the way the scene
+    // shows it.
+    let lights = renderer
+        .state
+        .renderer_resource_storage
+        .engine_parameters
+        .lights_data;
     renderer
         .state
         .renderer_resource_storage
@@ -2412,6 +2431,7 @@ fn draw_asset_preview(
             NO_FOG_COLOR,
             [size, size],
             [0.0, 0.0, 0.0, 0.0],
+            &lights,
         );
     let camera_handle = renderer.state.preview_camera;
     let Some(renderer_camera) = renderer

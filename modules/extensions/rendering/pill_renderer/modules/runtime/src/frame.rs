@@ -33,7 +33,10 @@ pub use pill_renderer_api::frame::{
 
 // Current crate
 use crate::{
-    components::{CameraComponent, MeshRendererComponent, TransformComponent},
+    components::{
+        AmbientLightComponent, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
+        TransformComponent,
+    },
     resources::RenderingManager,
 };
 
@@ -112,6 +115,10 @@ pub fn rendering_system(
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
+    mut lights: (
+        Query<(Entity, &TransformComponent, &DirectionalLightComponent)>,
+        Query<&AmbientLightComponent>,
+    ),
 ) -> Result<(), SystemError> {
     let Some(mut frame) = frame.get_mut() else {
         return Ok(());
@@ -170,6 +177,22 @@ pub fn rendering_system(
         .map(|manager| manager.append_pipelines().cloned().collect())
         .unwrap_or_default();
 
+    // The world's lights, in entity order. A query walks archetypes rather than
+    // entity ids, so the rows are sorted here: the light block keeps the first
+    // four, and which four a scene declares must not depend on storage order.
+    let mut directional_lights: Vec<(u64, TransformComponent, DirectionalLightComponent)> = lights
+        .0
+        .iter_mut()
+        .map(|(entity, transform, light)| (entity.id(), *transform, *light))
+        .collect();
+    directional_lights.sort_unstable_by_key(|(id, _, _)| *id);
+    let directional_lights: Vec<(TransformComponent, DirectionalLightComponent)> =
+        directional_lights
+            .into_iter()
+            .map(|(_, transform, light)| (transform, light))
+            .collect();
+    let ambient_lights: Vec<AmbientLightComponent> = lights.1.iter_mut().copied().collect();
+
     pill_rendering_core::frame::update_frame(
         &mut frame,
         pill_rendering_core::frame::FrameInput {
@@ -183,6 +206,8 @@ pub fn rendering_system(
             preview_requests,
             surface_cameras: surface_cameras.get(),
             ui,
+            directional_lights: &directional_lights,
+            ambient_lights: &ambient_lights,
         },
         cameras
             .iter_mut()

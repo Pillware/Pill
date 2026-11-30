@@ -2919,6 +2919,16 @@ fn declared_editor_frontend(directory: &Path) -> Option<String> {
     declared_pill_tag(directory, "editor_frontend")
 }
 
+/// The crate a renderer's manifest names as holding the shader sources it
+/// draws with, if any.
+///
+/// `shader_crate = "<crate>"` under `[package.metadata.pill]`. The host watches
+/// that crate's `res` for shader edits instead of the renderer's own tree,
+/// because the shaders both renderers draw with live there.
+pub(crate) fn declared_shader_crate(directory: &Path) -> Option<String> {
+    declared_pill_tag(directory, "shader_crate")
+}
+
 /// Resolves the project's own editor crate, when it has one.
 ///
 /// The crate is discovered by convention: `<project_path>/<package>_editor/`,

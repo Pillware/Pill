@@ -29,7 +29,10 @@ use std::pin::Pin;
 use pill_engine::AssetManager;
 
 // Current crate
-use crate::{RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId, SurfaceOptions};
+use crate::{
+    profile::RenderProfile, RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId,
+    SurfaceOptions,
+};
 
 // =============================================================================
 // FrameOutcome
@@ -82,6 +85,14 @@ pub struct RenderCapabilities {
     /// another renderer's data crate draws, for example. The list is empty for
     /// a renderer that reads nothing, like the headless stub.
     pub consumed_components: Vec<String>,
+    /// The target profile the renderer draws under, by name, when a build or a
+    /// frontend told it which board it is for; `None` when it was given none
+    /// and is drawing on whatever it was built for.
+    ///
+    /// A profile is what the target offers - its tiers, its budgets, its
+    /// limits - so this is what an editor shows beside "this project is for a
+    /// C6" and what a warning about a feature names.
+    pub profile: Option<String>,
 }
 
 // =============================================================================
@@ -188,6 +199,33 @@ pub struct PanelFrame<'a> {
     pub pixels: &'a [u16],
     /// The order each pixel's two bytes are stored in.
     pub byte_order: PixelByteOrder,
+    /// The panel row these pixels start at, for a frame handed over in bands.
+    ///
+    /// Zero for a whole frame, which is what every output that sends a frame in
+    /// one go sees. A frame sent in bands carries the height of its band and the
+    /// row it belongs at, so the output can address its window and write the
+    /// rows where they go instead of at the top.
+    pub first_row: u32,
+}
+
+impl<'a> PanelFrame<'a> {
+    /// The rows `first_row .. first_row + rows` of this frame, as a frame of
+    /// their own.
+    ///
+    /// A band of a band is a band of the frame it came from: the row it starts
+    /// at is added to the one this frame already carries.
+    pub fn band(&self, first_row: u32, rows: u32) -> PanelFrame<'a> {
+        let rows = rows.min(self.height.saturating_sub(first_row));
+        let start = (first_row as usize * self.width as usize).min(self.pixels.len());
+        let end = start + rows as usize * self.width as usize;
+        PanelFrame {
+            width: self.width,
+            height: rows,
+            pixels: &self.pixels[start..end.min(self.pixels.len())],
+            byte_order: self.byte_order,
+            first_row: self.first_row + first_row,
+        }
+    }
 }
 
 // =============================================================================
@@ -268,6 +306,30 @@ pub trait PillRenderer {
     /// behind it can say.
     fn capabilities(&self) -> RenderCapabilities {
         RenderCapabilities::default()
+    }
+
+    /// Draws from now on under the limits of the target this build was made
+    /// for.
+    ///
+    /// A frontend calls this once, right after the renderer is built, with the
+    /// profile its bundle carries: the target's built-in profile with the
+    /// limits the project overrode on it. A renderer whose device has no
+    /// profile to follow - a GPU backend reading its own limits from the
+    /// device - keeps the default, which ignores it.
+    fn apply_profile(&mut self, profile: &RenderProfile) {
+        let _ = profile;
+    }
+
+    /// Keeps a second framebuffer from now on, so a frame can be drawn while
+    /// the previous one is still being sent to the display.
+    ///
+    /// A renderer that can afford a second buffer implements this; the frontend
+    /// turns it on from the target's profile and then stops waiting for the
+    /// previous frame's transfer before it draws. The default ignores it, which
+    /// is right for a renderer that already owns two buffers - a GPU swapchain
+    /// - or one that cannot spare the memory.
+    fn enable_double_buffering(&mut self, enabled: bool) {
+        let _ = enabled;
     }
 
     /// Returns the statistics of the most recent frame that drew.

@@ -181,6 +181,18 @@ pub fn register(engine: &mut Engine) -> u32 {
         let _ = config::pbr_pipeline::install_pbr_shader(assets);
     }
 
+    // Step 2c: The three cheapest built-ins and the material each draws with.
+    // They are the engine's own content, so a project gets them without
+    // declaring anything, and a scene can name one by guid.
+    if let Some(assets) = engine.world_mut().get_resource_mut::<AssetManager>() {
+        if let Err(error) = pill_rendering_shaders::pipelines::builtin::install(assets) {
+            pill_core::warn!(
+                target: telemetry_target::RENDERING,
+                "the built-in unlit, lambert and toon materials were not installed: {error}"
+            );
+        }
+    }
+
     // Step 3: Install the sphere a material preview draws on and the material a
     // mesh preview draws with. Both are assets like any other, so the chain
     // draws them exactly as it draws a game's meshes: one instance, through its
@@ -330,12 +342,12 @@ fn install_preview_material(world: &mut World) {
 
 /// Declares the read-only roots this renderer's content lives under.
 ///
-/// This crate's own `res` holds the shader sources the chain's shaders are
-/// cooked from. The `.wgsl` beside each source is this crate's build product:
-/// the store answers it because a shader's stages are read from it by path, and
-/// the editor's tree leaves it out so a person sees only what they author. The
-/// materials those shaders draw with are `pill_rendering`'s, so its root is
-/// declared here too.
+/// The shared shader crate holds the sources the chain's shaders are cooked
+/// from, so its root is declared here for the shaders this renderer installs
+/// and for the headers a project shader includes. This crate keeps one tree of
+/// its own: the ray tracing stages, which are GPU-only and cooked to SPIR-V
+/// rather than WGSL. The materials those shaders draw with are
+/// `pill_rendering`'s, so its root is declared here too.
 ///
 /// Declaring the same root again is what a reload does, and it changes
 /// nothing. It is also what lets this crate's own tests read the same files a
@@ -352,37 +364,24 @@ fn declare_crate_roots() {
     // and a statically linked build do not.
     pill_rendering::declare_crate_roots();
 
+    // The built-in shaders and their headers. Both renderers draw with these,
+    // so the crate that owns them declares the root, not this renderer.
+    pill_rendering_shaders::declare_crate_roots();
+
     let resources_directory = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/res"));
     if resources_directory.is_dir() {
         pill_engine::asset_store::declare_module_root_hiding(
             MODULE_NAME,
             resources_directory,
             &[
-                "shaders/common_shaders/default_vertex.hlsl",
-                "shaders/common_shaders/include/common.hlsl",
-                "shaders/common_shaders/include/lit_common.hlsl",
-                "shaders/pbr_pipeline/include/pbr_surface.hlsl",
-                "shaders/pbr_pipeline/pbr_fragment.hlsl",
-                "shaders/pbr_pipeline/pbr_fragment.hlsl.meta",
-                "shaders/post_processing/bloom_composite_fragment.hlsl",
-                "shaders/post_processing/bloom_composite_fragment.hlsl.meta",
-                "shaders/post_processing/bloom_prefilter_fragment.hlsl",
-                "shaders/post_processing/bloom_prefilter_fragment.hlsl.meta",
-                "shaders/post_processing/fullscreen_vertex.hlsl",
-                "shaders/post_processing/lens_fragment.hlsl",
-                "shaders/post_processing/lens_fragment.hlsl.meta",
-                "shaders/post_processing/tonemap_fragment.hlsl",
-                "shaders/post_processing/tonemap_fragment.hlsl.meta",
-                "shaders/simple_pipeline/default_lit_fragment.hlsl",
-                "shaders/simple_pipeline/default_lit_fragment.hlsl.meta",
-                "shaders/skybox/include/skybox_common.hlsl",
-                "shaders/skybox/skybox_cubemap_fragment.hlsl",
-                "shaders/skybox/skybox_cubemap_fragment.hlsl.meta",
-                "shaders/skybox/skybox_equirect_fragment.hlsl",
-                "shaders/skybox/skybox_equirect_fragment.hlsl.meta",
-                "shaders/skybox/skybox_vertex.hlsl",
+                "shaders/raytracing/reflection_closesthit.hlsl",
+                "shaders/raytracing/reflection_miss.hlsl",
+                "shaders/raytracing/reflection_raygen.hlsl",
+                "shaders/raytracing/shadow_closesthit.hlsl",
+                "shaders/raytracing/shadow_miss.hlsl",
+                "shaders/raytracing/shadow_raygen.hlsl",
             ],
-            &["wgsl"],
+            &["spv"],
         );
     }
 }

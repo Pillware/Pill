@@ -29,10 +29,10 @@ are named once, at the top of `src/rotating_cube.rs`:
 | GND   | GND      | Ground                                |
 | DIN   | GPIO 7   | SPI data (MOSI)                       |
 | CLK   | GPIO 6   | SPI clock                             |
-| CS    | GPIO 18  | Chip select                           |
-| DC    | GPIO 19  | Low for a command byte, high for data |
-| RST   | GPIO 20  | Reset                                 |
-| BL    | GPIO 21  | Backlight, driven high                |
+| CS    | GPIO 10  | Chip select                           |
+| DC    | GPIO 9   | Low for a command byte, high for data |
+| RST   | GPIO 8   | Reset                                 |
+| BL    | GPIO 5   | Backlight, driven high                |
 
 ## Build the image
 

@@ -1741,11 +1741,12 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // directory, and its pack already carries these files.
     // A project with no renderer enabled declares no renderer shader tree:
     // there is no module to take the paths from.
-    if let Some(shader_tree_crate) = host_config.renderer.as_deref() {
-        let resources_directory = module_resources_directory(&workspace_root, shader_tree_crate);
+    if let Some(renderer) = host_config.renderer.as_deref() {
+        let (shader_tree_crate, resources_directory) =
+            renderer_shader_tree(&workspace_root, renderer);
         if resources_directory.is_dir() {
             pill_engine::asset_store::declare_module_root(
-                shader_tree_crate,
+                &shader_tree_crate,
                 resources_directory,
                 &[],
             );
@@ -2155,6 +2156,24 @@ fn module_resources_directory(workspace_root: &Path, module: &str) -> PathBuf {
         .join(crate::config::MODULE_RESOURCES_DIRECTORY)
 }
 
+/// The module whose `res` holds a renderer's shader sources, and that
+/// directory: the crate its manifest names through `shader_crate`, or the
+/// renderer itself when it names none.
+///
+/// The shaders both renderers draw with are shared, so they live in a crate of
+/// their own; a renderer that keeps its stages beside its code names no crate
+/// and is used directly. The module name matters as much as the directory:
+/// the root has to be declared under the name of the crate that owns it, or
+/// the editor lists the same files under two roots.
+fn renderer_shader_tree(workspace_root: &Path, renderer: &str) -> (String, PathBuf) {
+    let renderer_directory = workspace_root
+        .join(ExtensionConfig::located_workspace_member(workspace_root, renderer).crate_directory);
+    let shader_crate = crate::config::declared_shader_crate(&renderer_directory)
+        .unwrap_or_else(|| renderer.to_string());
+    let resources_directory = module_resources_directory(workspace_root, &shader_crate);
+    (shader_crate, resources_directory)
+}
+
 /// Start watching the renderer module's shader sources, when the host has a
 /// renderer and it has a `res/` directory.
 ///
@@ -2171,11 +2190,11 @@ fn start_shader_watcher(host: &DevHost) -> Option<crate::watchers::ShaderWatcher
         return None;
     }
     let renderer = host.renderer.clone()?;
-    // The tree the renderer cooks from, its `res` at the crate root. The build
-    // script and the watcher have to name the same directory, or a shader edit
-    // changes a file that nothing rebuilds, and the paths the watcher reports
-    // relative to it are the stages' asset paths.
-    let shaders_directory = module_resources_directory(&host.workspace_root, &renderer);
+    // The tree the shader crate cooks from, its `res` at the crate root. The
+    // build script and the watcher have to name the same directory, or a
+    // shader edit changes a file that nothing rebuilds, and the paths the
+    // watcher reports relative to it are the stages' asset paths.
+    let (_, shaders_directory) = renderer_shader_tree(&host.workspace_root, &renderer);
     match crate::watchers::ShaderWatcher::spawn(&renderer, shaders_directory, Vec::new()) {
         Ok(watcher) => watcher,
         Err(error) => {

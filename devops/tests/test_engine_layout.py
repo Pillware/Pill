@@ -54,6 +54,13 @@ DESCRIPTION
                         resolves from the host's own directory instead, and a
                         module built from a different feature set then cannot
                         import it.
+      8. naga         - only the host-side shader tools read a shader's WGSL:
+                        `pill_shader_translator`, which emits Rust from the
+                        IR, and `pill_dev_interpreter`, which evaluates it.
+                        Both are host crates no device posture compiles, so a
+                        third reader would put the WGSL front end and its
+                        typed IR into that crate's build, and a stale entry
+                        would hide the next one.
 
 USAGE
   python devops/tests/test_engine_layout.py [--root <repository>]
@@ -131,6 +138,23 @@ ENGINE_CORE_DYLIBS = ("pill_core", "pill_engine_core")
 SHARED_CORE_CRATE = "pill_core"
 SHARED_CORE_DIRECTORY = "engine/pill_core"
 DEV_ONLY_CRATES = ("notify", "libloading", "walkdir", "filetime")
+
+# The crates allowed to read a shader's WGSL on the host, by crate name and
+# directory under `modules/` (rule 8). The translator emits Rust from the IR;
+# the interpreter evaluates it. Neither is compiled into a device posture, which
+# is what keeps naga - the WGSL front end and its typed IR - out of a device
+# build's dependency graph. A crate not yet present is skipped.
+NAGA_CRATE = "naga"
+NAGA_HOST_TOOLS = (
+    (
+        "pill_shader_translator",
+        "extensions/rendering/pill_rendering_core/modules/runtime/shader_translator",
+    ),
+    (
+        "pill_dev_interpreter",
+        "extensions/rendering/pill_rendering_core/modules/runtime/dev_interpreter",
+    ),
+)
 
 
 # Walks every path dependency reachable from `start_directory`; returns the
@@ -293,6 +317,35 @@ def host_stems_failures(root):
     return found
 
 
+# Every break of rule 8: a crate other than the host-side shader tools that
+# depends on `naga`, or a tool that no longer depends on it. One rule, because
+# the allowlist only means something if both halves are checked: a third reader
+# would put the WGSL front end into whatever that crate is compiled into, and a
+# stale entry would hide the next one.
+def naga_failures(root):
+    found = []
+    declared = set()
+    for manifest in sorted((root / "modules").rglob("Cargo.toml")):
+        if any(part in ("target", "generated") for part in manifest.parts):
+            continue
+        try:
+            crate = Crate(manifest)
+        except ManifestError as error:
+            found.append(str(error))
+            continue
+        if not any(dependency.package == NAGA_CRATE for dependency in crate.dependencies()):
+            continue
+        declared.add(crate.name)
+        if crate.name not in {name for name, _ in NAGA_HOST_TOOLS}:
+            found.append(f"{crate.name}/Cargo.toml depends on `{NAGA_CRATE}`")
+    for name, relative in NAGA_HOST_TOOLS:
+        if not (root / "modules" / relative / "Cargo.toml").is_file():
+            continue
+        if name not in declared:
+            found.append(f"{name} no longer reads `{NAGA_CRATE}`, so it is not a host tool")
+    return found
+
+
 # Runs every rule against the repository at `root`; returns the failures.
 def check(root):
     core_directory = root / "modules" / ENGINE_FOLDER / CORE_CRATE
@@ -325,6 +378,10 @@ def check(root):
         f"staged dylibs: {failure} (the host stages every shared dylib)"
         for failure in host_stems_failures(root)
     )
+    failures.extend(
+        f"naga: {failure} (only the host-side shader tools read a shader's text)"
+        for failure in naga_failures(root)
+    )
     return failures
 
 
@@ -338,6 +395,8 @@ def write_crate(root, name, dependencies, source=""):
     for dependency in dependencies:
         if dependency == REGISTRY_CRATE:
             lines.append(f'{dependency} = "0.3"')
+        elif dependency == NAGA_CRATE:
+            lines.append(f'{dependency} = {{ version = "30", features = ["wgsl-in"] }}')
         else:
             lines.append(f'{dependency} = {{ path = "../{dependency}" }}')
     (directory / "Cargo.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -416,6 +475,12 @@ def self_test():
             },
             {},
             0,
+        ),
+        (
+            "naga outside the host-side shader tools fails",
+            {"pill_engine_core": [], "pill_software_renderer": ["naga"]},
+            {},
+            1,
         ),
     ]
     passed = True
@@ -524,7 +589,8 @@ def main():
         "  PASS  engine layout: the core does not link the facade, reads no registry, "
         "module-abi is gone, the shared UI dylibs are UI-independent dylibs, the "
         "shared core names no development-host crate, the UI kit is named only by "
-        "the two UI dylibs, and the host stages every shared dylib"
+        "the two UI dylibs, the host stages every shared dylib, and naga is read "
+        "only by the two host-side shader tools"
     )
     return 0
 

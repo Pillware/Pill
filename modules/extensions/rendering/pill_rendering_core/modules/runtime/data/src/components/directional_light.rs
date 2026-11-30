@@ -2,16 +2,18 @@
 //!
 //! # Responsibilities
 //!
-//! - Define [`DirectionalLightComponent`]: the colour and strength of the
-//!   scene's key light.
+//! - Define [`DirectionalLightComponent`]: the colour and strength of one
+//!   directional light, and whether it casts traced shadows.
 //!
 //! # Design
 //!
 //! The component is shared and persistable, so a scene keeps it and the C#
-//! side sees the same type. No shipped pass reads it - each pass writes its
-//! own lights into its shaders - so the values are stored but change nothing
-//! that is drawn. The shared name is written out in full rather than derived
-//! from the module path; [`crate::components`] explains why.
+//! side sees the same type. Both renderers read it: their frame builder puts
+//! the world's first four directional lights, in entity order, into the light
+//! block every lit shader reads. A light shines along its entity's own forward
+//! axis, so rotating the entity aims it. The shared name is written out in
+//! full rather than derived from the module path; [`crate::components`]
+//! explains why.
 
 // External crates
 use pill_engine::{component, World};
@@ -22,10 +24,11 @@ use pill_engine::{component, World};
 
 /// A directional light, described by the colour it emits and its strength.
 ///
-/// A project sets one to record the scene's key light in a standard shape, and
-/// the editor edits its fields live. The shipped passes do not read it - each
-/// writes its own lights into its shaders - so the value is saved with the
-/// scene and never drawn.
+/// The light has no position: it shines along its entity's forward axis, which
+/// is the rotation's `-Z`, so a scene aims one by rotating its entity. A project
+/// sets one to light the scene, and the editor edits its fields live. A scene
+/// with no directional light is lit only by its ambient light, and one with
+/// neither is black.
 #[component(
     shared = "pill_rendering::DirectionalLightComponent",
     former = "pill_master_renderer::DirectionalLightComponent",
@@ -39,6 +42,13 @@ pub struct DirectionalLightComponent {
     pub color: [f32; 3],
     /// Brightness of the light, multiplied into each colour channel.
     pub intensity: f32,
+    /// Whether the ray traced shadow pass honours this light.
+    ///
+    /// Only the first directional light in the scene is shadowed: the traced
+    /// mask has one value per pixel, built from that light's direction. The
+    /// field says whether that pass runs for it; a renderer that traces no rays
+    /// ignores it.
+    pub casts_shadows: bool,
 }
 
 impl Default for DirectionalLightComponent {
@@ -46,6 +56,7 @@ impl Default for DirectionalLightComponent {
         Self {
             color: [1.0; 3],
             intensity: 3.0,
+            casts_shadows: true,
         }
     }
 }

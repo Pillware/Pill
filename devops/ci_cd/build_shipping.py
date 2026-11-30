@@ -168,6 +168,25 @@ MISC_ARTIFACT_SUFFIXES = (".pdb", ".exp", ".lib")
 # and the generated bundle, and no development host.
 SHIPPING_FEATURE = "shipping"
 
+# The crate whose `check` command decides whether a target can draw what the
+# project uses, and the file its resolved plan is written to. The crate's own
+# manifest is named on the command line because a device build's workspace is
+# the frontend's, which does not hold the check: the manifest puts cargo in the
+# workspace that does, whichever directory the build was started from.
+SHADER_CHECK_PACKAGE = "pill_shader_translator"
+SHADER_CHECK_BIN = "pill_shader_check"
+SHADER_CHECK_MANIFEST = (
+    "modules/extensions/rendering/pill_rendering_core/modules/runtime/"
+    "shader_translator/Cargo.toml"
+)
+RESOLVED_PLAN_FILE = "resolved_plan.json"
+# Where the generated bundle lives, and what the generator leaves there for this
+# build to emit: one request per shader the check kept, and the module directory
+# their generated code lands in.
+SHIPPING_BUNDLE_DIRECTORY = Path("build") / "pill_shipping_bundle"
+SHADER_REQUEST_FILE_NAME = "shader_emit_requests.json"
+SHADER_MODULE_DIRECTORY = Path("src") / "project_shaders"
+
 # The `pill_embedded` feature that selects the ESP-IDF frontend: its entry
 # point, its runtime and its build script. One feature per SDK, each gating
 # one binary.
@@ -205,6 +224,19 @@ CHIP_BY_TARGET = {
 EMBEDDED_SDKCONFIG_DEFAULTS = (
     Path("modules") / "frontends" / "pill_embedded" / "res" / "esp32" / "sdk_config"
 )
+
+# The defaults only a chip needs, added after the shared file above for the chip
+# its own target builds for. The S3 carries PSRAM and puts its console on other
+# pins than the C6, and a board without PSRAM must not be built with it turned
+# on: a settings file for one chip would be wrong for the other.
+EMBEDDED_SDKCONFIG_CHIP_DEFAULTS = {
+    "esp32s3": Path("modules")
+    / "frontends"
+    / "pill_embedded"
+    / "res"
+    / "esp32s3"
+    / "sdk_config",
+}
 
 # The embedded target's partition layout. It has to travel with the defaults as an
 # absolute path (see `write_embedded_sdkconfig_defaults`), and it is copied into
@@ -494,6 +526,20 @@ def write_embedded_sdkconfig_defaults(
         return None
     overlay = target_directory / "pill-sdkconfig.defaults"
     content = settings.read_text(encoding="utf-8").rstrip("\n") + "\n"
+    # The chip's own settings come after the shared ones, so a value both name -
+    # the console pins, say - is read as the chip's. A chip with no file of its
+    # own is built from the shared settings alone.
+    chip_file = EMBEDDED_SDKCONFIG_CHIP_DEFAULTS.get(CHIP_BY_TARGET.get(target, ""))
+    if chip_file is not None:
+        chip_settings = repository_root / chip_file
+        if chip_settings.is_file():
+            content += "\n" + chip_settings.read_text(encoding="utf-8").rstrip("\n") + "\n"
+        else:
+            print(
+                f"  sdkconfig: {chip_file.as_posix()} is missing; {target} is built "
+                "from the shared settings alone",
+                file=sys.stderr,
+            )
     # Forward slashes: Kconfig reads `\` in a sdkconfig string as an escape, so a
     # Windows path written with backslashes arrives with its separators eaten.
     content += f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_csv.as_posix()}"\n'
@@ -1199,6 +1245,9 @@ class BuildRequest:
     local_project_settings: bool
     start_time: float
     target: Optional[str]
+    # The project's build target this build selected by name, or "" when it
+    # named a triple (or none) instead.
+    build_target: str = ""
 
     @property
     def profile_name(self) -> str:
@@ -1242,6 +1291,17 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         resolve_project_root(repository_root, project_path) if project_path else None
     )
     target = extract_target(arguments)
+    # A `--target` value may name one of the project's build targets instead of a
+    # triple. The map exists so two boards can share one triple - the ESP32-S3
+    # with and without PSRAM both build for `xtensa-esp32s3-espidf` - so a name
+    # is the only stable way to choose between them.
+    build_target_name = ""
+    if target and project_root is not None:
+        selected = declared_build_target(project_root, target)
+        if selected is not None:
+            build_target_name = target
+            target = build_target_triple(selected)
+            arguments = replace_target_argument(arguments, target)
     arguments = apply_shipping_host_default(arguments, project_root, target)
 
     requested_features = collect_requested_features(arguments)
@@ -1327,13 +1387,69 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         local_project_settings=local_project_settings,
         start_time=start_time,
         target=target,
+        build_target=build_target_name,
     )
+
+
+def run_capability_check(request: BuildRequest) -> int:
+    """Runs the target's capability check, returning its exit code.
+
+    The check is `pill_shader_check`, the same command the editor runs on save,
+    so the build, the editor and the device give one answer per project and
+    target. Its report goes straight to the console: a refusal must be readable
+    where the build was started. A project that declares no targets has no
+    profile to check against, and nothing to decide, so it passes.
+
+    The resolved plan is written beside the build's metadata, and the generator
+    carries it into the bundle.
+    """
+    if not request.build_target or request.project_root is None:
+        return 0
+    plan = request.repository_root / "build" / "build_meta" / RESOLVED_PLAN_FILE
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        "cargo",
+        "run",
+        "--quiet",
+        "--manifest-path",
+        str(request.repository_root / SHADER_CHECK_MANIFEST),
+        "--package",
+        SHADER_CHECK_PACKAGE,
+        "--bin",
+        SHADER_CHECK_BIN,
+        "--",
+        "check",
+        "--project",
+        str(request.project_root),
+        "--target",
+        request.build_target,
+        "--plan",
+        str(plan),
+    ]
+    print(f"$ {' '.join(command)}")
+    try:
+        completed = subprocess.run(command, cwd=str(request.workspace_directory))
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"error: the capability check did not run: {error}", file=sys.stderr)
+        return 1
+    return completed.returncode
 
 
 def generate_bundle(request: BuildRequest) -> int:
     """Regenerates the shipping bundle and records the binary name."""
     if not request.shipping:
         return 0
+    # The target's capability check runs here, before anything is generated or
+    # compiled: a requirement the target refuses must stop the build with the
+    # report, and a degraded one must get through with a warning, so the plan
+    # the bundle carries is one the build has already agreed with.
+    refused = run_capability_check(request)
+    if refused != 0:
+        print(
+            "error: the capability check stopped the build; see the report above",
+            file=sys.stderr,
+        )
+        return refused
     generator_script = (
         request.repository_root / "devops" / "tools" / "generate_shipping_bundle.py"
     )
@@ -1349,9 +1465,25 @@ def generate_bundle(request: BuildRequest) -> int:
         command += ["--feature", feature]
     if request.local_project_settings:
         command.append("--local_project_settings")
+    if request.build_target:
+        # The target the build chose by name; the bundle carries it as constants
+        # beside the logging section.
+        command += ["--build-target", request.build_target]
+        # The plan the check resolved for that target, which the bundle carries
+        # so the device draws what the build agreed to.
+        command += [
+            "--resolved-plan",
+            os.path.relpath(
+                request.repository_root / "build" / "build_meta" / RESOLVED_PLAN_FILE,
+                request.repository_root,
+            ),
+        ]
     generated = subprocess.run(command, cwd=str(request.repository_root))
     if generated.returncode != 0:
         return generated.returncode
+    emitted = emit_project_shaders(request)
+    if emitted != 0:
+        return emitted
     name_file = (
         request.repository_root / "build" / "build_meta" / "build_binary_name.txt"
     )
@@ -1363,6 +1495,66 @@ def generate_bundle(request: BuildRequest) -> int:
         )
         return 1
     request.build_binary_name = name_file.read_text(encoding="utf-8").strip()
+    return 0
+
+
+def emit_project_shaders(request: BuildRequest) -> int:
+    """Generates the code a bundle draws the project's own shaders from.
+
+    The generator leaves one request per shader the capability check kept; this
+    runs the translator over each of them, writing the module the bundle's
+    project-shader table names. A project whose check kept no shaders leaves an
+    empty list and nothing to emit.
+    """
+    if not request.shipping:
+        return 0
+    bundle_directory = request.repository_root / SHIPPING_BUNDLE_DIRECTORY
+    request_file = bundle_directory / SHADER_REQUEST_FILE_NAME
+    if not request_file.is_file():
+        return 0
+    requests = json.loads(request_file.read_text(encoding="utf-8"))
+    module_directory = bundle_directory / SHADER_MODULE_DIRECTORY
+    for entry in requests:
+        output = module_directory / f"{entry['module']}.rs"
+        command = [
+            "cargo",
+            "run",
+            "--quiet",
+            "--manifest-path",
+            str(request.repository_root / SHADER_CHECK_MANIFEST),
+            "--package",
+            SHADER_CHECK_PACKAGE,
+            "--bin",
+            SHADER_CHECK_BIN,
+            "--",
+            "emit",
+            "--name",
+            entry["asset_name"],
+            "--vertex",
+            entry["vertex"],
+            "--fragment",
+            entry["fragment"],
+            "--out",
+            str(output),
+        ]
+        print(f"$ {' '.join(command)}")
+        try:
+            completed = subprocess.run(
+                command, cwd=str(request.workspace_directory)
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            print(
+                f"error: the shader emit did not run: {error}",
+                file=sys.stderr,
+            )
+            return 1
+        if completed.returncode != 0:
+            print(
+                f"error: {entry['asset_name']} could not be translated into code "
+                "for this target",
+                file=sys.stderr,
+            )
+            return completed.returncode
     return 0
 
 
@@ -1665,6 +1857,48 @@ def extract_target(arguments: List[str]) -> Optional[str]:
         if argument.startswith("--target="):
             return argument[len("--target=") :]
     return None
+
+
+def declared_build_target(project_root: Path, name: str) -> Optional[Dict[str, object]]:
+    """Returns the project's `targets:` entry `name`, or None when the project
+    declares no target of that name.
+
+    The whole entry comes back rather than its triple, because a target may
+    build for the host and name no triple at all; only the caller can tell that
+    apart from a name that is not a target. The generator validates the entry
+    and writes it into the bundle, so a target's keys have one checker.
+    """
+    settings = load_project_settings(project_root)
+    targets = settings.get("targets")
+    entry = targets.get(name) if isinstance(targets, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def build_target_triple(entry: Dict[str, object]) -> Optional[str]:
+    """Returns the triple a target entry builds for, or None for the host."""
+    triple = entry.get("triple")
+    return triple.strip() if isinstance(triple, str) and triple.strip() else None
+
+
+def replace_target_argument(arguments: List[str], target: Optional[str]) -> List[str]:
+    """Returns `arguments` with `--target` naming `target`, or with the flag gone
+    when the target builds for the host.
+    """
+    result: List[str] = []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--target":
+            index += 2
+            continue
+        if argument.startswith("--target="):
+            index += 1
+            continue
+        result.append(argument)
+        index += 1
+    if target:
+        result += ["--target", target]
+    return result
 
 
 def write_license_notices(

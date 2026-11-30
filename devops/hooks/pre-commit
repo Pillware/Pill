@@ -3,8 +3,9 @@
 #
 # # Responsibilities
 #
-# - Refuses a staged shipping bundle that is a generation; only the
-#   project-agnostic stub may be committed.
+# - Refuses any staged path in the shipping bundle's folder except the
+#   project-agnostic stub's own two files, and a stub file that a generation
+#   has overwritten.
 # - Refuses a file the commit adds that is larger than the size limit.
 # - Refuses files under examples/ that are not one of the allowed example
 #   projects.
@@ -27,11 +28,10 @@ set -e
 # Constants
 # =============================================================================
 
-# The bundle crate. Each file is recognised by the marker its stub carries and a
-# generation does not, so a generated file is refused whatever it contains.
-BUNDLE_LIBRARY="build/pill_shipping_bundle/src/lib.rs"
+# The stub's markers. Each file is recognised by the marker its stub carries and
+# a generation does not, so a generated file is refused whatever it contains.
+# Its paths come from `BUNDLE_DIRECTORY` and `BUNDLE_STUB_FILES` in policy.env.
 BUNDLE_LIBRARY_MARKER="committed stub"
-BUNDLE_MANIFEST="build/pill_shipping_bundle/Cargo.toml"
 BUNDLE_MANIFEST_MARKER="committed face of the shipping bundle"
 
 # The policy beside this hook. It defines SIZE_LIMIT_BYTES and EXAMPLE_PROJECTS.
@@ -42,6 +42,7 @@ POLICY_FILE_NAME="policy.env"
 # =============================================================================
 
 # Set by the check that refused, so the closing line knows whether to fire.
+bundle_path_refused=0
 stub_refused=0
 size_refused=0
 examples_refused=0
@@ -73,6 +74,21 @@ MISSING
 # =============================================================================
 # Refusals
 # =============================================================================
+
+# Names the path in the bundle's folder that is not the stub, why the folder is
+# closed, and the two commands that put things back.
+refuse_bundle_path() {
+    cat >&2 <<EOF
+commit refused: $1 is in $BUNDLE_DIRECTORY, which is build output.
+  Nothing in that folder is committed except the project-agnostic stub the
+  shipping frontends declare as a path dependency ($BUNDLE_STUB_FILES). A
+  generation is the build artifact of one project, so committing it would let a
+  shipping build type-check - and ship - against whichever project happened to
+  be generated last, and the tree would carry that project's dependencies.
+  fix: python devops/tools/generate_shipping_bundle.py --restore-stub
+       git restore --staged "$1"
+EOF
+}
 
 # Names the file that broke the bundle rule, what the rule protects, and the one
 # command that puts the stub back.
@@ -119,16 +135,52 @@ EOF
 # Checks
 # =============================================================================
 
-# Refuses a staged bundle file that is a generation.
+# Refuses every staged path in the bundle's folder that is not one of the stub's
+# own files.
+#
+# Rename detection is off, so a path moved into or out of the folder shows the
+# side inside it, and a deletion is seen as the deletion it is.
+check_bundle_folder() {
+    # Step 1: list what the commit would add, change or remove.
+    staged=$(git diff --cached --no-renames --name-only)
+
+    # Step 2: anything in the folder other than a stub file is refused; the
+    # stub files themselves are checked against their markers below.
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        case "$path" in
+            "$BUNDLE_DIRECTORY"/*)
+                rest=${path#"$BUNDLE_DIRECTORY"/}
+                case " $BUNDLE_STUB_FILES " in
+                    *" $rest "*) ;;
+                    *)
+                        refuse_bundle_path "$path"
+                        bundle_path_refused=1
+                        ;;
+                esac
+                ;;
+        esac
+    done <<EOF
+$staged
+EOF
+}
+
+# Refuses a staged bundle file that is a generation, and the stub's own removal.
 #
 # Takes the path and the marker its stub carries. A path absent from the index
-# is not part of this commit and is skipped.
+# is part of this commit only when it is leaving the tree, which would take the
+# stub the frontends depend on with it.
 check_stub() {
     path="$1"
     marker="$2"
 
-    # Step 1: read the staged blob, which is what the commit would carry.
+    # Step 1: the stub leaving the tree is refused as well as a generation of
+    # it: the shipping frontends cannot resolve without the path it names.
     if ! git cat-file -e ":$path" 2>/dev/null; then
+        if git cat-file -e "HEAD:$path" 2>/dev/null; then
+            refuse_bundle_path "$path"
+            bundle_path_refused=1
+        fi
         return 0
     fi
 
@@ -197,12 +249,16 @@ EOF
 # =============================================================================
 
 load_policy
+BUNDLE_LIBRARY="$BUNDLE_DIRECTORY/src/lib.rs"
+BUNDLE_MANIFEST="$BUNDLE_DIRECTORY/Cargo.toml"
+check_bundle_folder
 check_stub "$BUNDLE_LIBRARY" "$BUNDLE_LIBRARY_MARKER"
 check_stub "$BUNDLE_MANIFEST" "$BUNDLE_MANIFEST_MARKER"
 check_size
 check_examples
 
-if [ "$stub_refused" -ne 0 ] || [ "$size_refused" -ne 0 ] || [ "$examples_refused" -ne 0 ]; then
+if [ "$bundle_path_refused" -ne 0 ] || [ "$stub_refused" -ne 0 ] \
+    || [ "$size_refused" -ne 0 ] || [ "$examples_refused" -ne 0 ]; then
     printf '\nNothing was committed. Every rule comes from devops/hooks/policy.env.\n' >&2
     exit 1
 fi

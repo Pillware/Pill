@@ -97,6 +97,30 @@ namespace pill_engine
             transform.Scale = new Vector3(scale);
             return transform;
         }
+
+        /// <summary>At the origin, turned so the forward axis <c>-Z</c> points along <paramref name="direction"/>, unit scale.</summary>
+        /// <remarks>
+        /// A directional light shines along its entity's forward axis, so this
+        /// is how a scene aims one: the light ends up travelling along
+        /// <paramref name="direction"/>.
+        /// </remarks>
+        public static TransformComponent Facing(Vector3 direction)
+        {
+            Vector3 from = -Vector3.UnitZ;
+            Vector3 to = Vector3.Normalize(direction);
+            float dot = Vector3.Dot(from, to);
+
+            var transform = Identity;
+            if (dot > 0.999999f)
+                transform.Rotation = Quaternion.Identity;
+            else if (dot < -0.999999f)
+                transform.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.PI);
+            else
+                transform.Rotation = Quaternion.CreateFromAxisAngle(
+                    Vector3.Normalize(Vector3.Cross(from, to)),
+                    MathF.Acos(Math.Clamp(dot, -1f, 1f)));
+            return transform;
+        }
     }
 }
 
@@ -112,10 +136,36 @@ namespace pill_rendering
             set => (Color0, Color1, Color2) = (value.X, value.Y, value.Z);
         }
 
-        /// <summary>A light of <paramref name="color"/> at <paramref name="intensity"/>.</summary>
+        /// <summary>A light of <paramref name="color"/> at <paramref name="intensity"/> that casts shadows.</summary>
+        /// <remarks>
+        /// The mirror stores a Rust <c>bool</c> as a raw byte, so the shadow
+        /// flag is written as <c>1</c>; a game that does not want the traced
+        /// pass on this light sets the field to <c>0</c> itself.
+        /// </remarks>
         public static DirectionalLightComponent From(Vector3 color, float intensity)
         {
             var light = default(DirectionalLightComponent);
+            light.Color = color;
+            light.Intensity = intensity;
+            light.CastsShadows = 1;
+            return light;
+        }
+    }
+
+    /// <summary>Conveniences over the generated <c>AmbientLightComponent</c> mirror.</summary>
+    public partial struct AmbientLightComponent
+    {
+        /// <summary>Fill light colour, linear RGB.</summary>
+        public Vector3 Color
+        {
+            readonly get => new(Color0, Color1, Color2);
+            set => (Color0, Color1, Color2) = (value.X, value.Y, value.Z);
+        }
+
+        /// <summary>A fill light of <paramref name="color"/> at <paramref name="intensity"/>.</summary>
+        public static AmbientLightComponent From(Vector3 color, float intensity)
+        {
+            var light = default(AmbientLightComponent);
             light.Color = color;
             light.Intensity = intensity;
             return light;

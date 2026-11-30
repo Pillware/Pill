@@ -139,6 +139,41 @@ pub struct StaticRenderer {
     /// module's own contract. This crate meets it by keeping the backend in a
     /// field declared before the window it was built on.
     pub attach: StaticRendererAttachFn,
+    /// The limits the build target gives this renderer, or `None` for a build
+    /// that named no target.
+    ///
+    /// The bundle carries the profile by name with the project's overrides, so
+    /// the numbers live in one place - the built-in profiles in
+    /// `pill_renderer_api` - and the renderer resolves them the same way the
+    /// host and the capability check do.
+    pub profile: Option<StaticRenderProfile>,
+}
+
+/// The profile a bundle's build target names, as the text its settings wrote.
+///
+/// Text rather than a [`pill_renderer_api::profile::RenderProfile`] because the
+/// bundle generator writes Rust source, not a dependency: it names the profile
+/// and the limits the project overrode on it, and the frontend resolves both.
+#[derive(Clone, Copy, Debug)]
+pub struct StaticRenderProfile {
+    /// The built-in profile's name, as `project_settings.yaml` spells it.
+    pub name: &'static str,
+    /// The limits the target overrides on it, as (limit, value) pairs.
+    pub overrides: &'static [(&'static str, &'static str)],
+}
+
+impl StaticRenderProfile {
+    /// The profile this describes, or `None` when no built-in has its name.
+    ///
+    /// Resolving is the only place an unknown profile name can be caught on a
+    /// device, where there is no build log to read: the renderer then keeps
+    /// its own limits and the frame still draws.
+    pub fn resolve(&self) -> Option<pill_renderer_api::profile::RenderProfile> {
+        let profile = pill_renderer_api::profile::built_in(self.name)?;
+        let overrides = pill_renderer_api::profile::ProfileOverride::from_pairs(self.overrides)
+            .unwrap_or_default();
+        Some(profile.with_override(&overrides))
+    }
 }
 
 /// `attach(window, width, height)`: a renderer backend being built on `window`.
@@ -504,6 +539,40 @@ pub(crate) fn test_project(backend: StaticProjectBackend) -> StaticProject {
 mod tests {
     use super::*;
     use pill_engine::{render_standalone, save_scene, AssetGuid, EntityId};
+
+    /// A bundle's named profile resolves to the built-in one with the limits the
+    /// project overrode on it, and a name no built-in has resolves to nothing.
+    #[test]
+    fn a_named_profile_resolves_with_the_projects_overrides() {
+        let named = StaticRenderProfile {
+            name: "esp32c6",
+            overrides: &[("default_tier", "gouraud"), ("max_resolution", "240x280")],
+        };
+        let resolved = named.resolve().expect("a built-in profile");
+        assert_eq!(resolved.name, "esp32c6");
+        assert_eq!(
+            resolved.default_tier,
+            pill_renderer_api::profile::ShadingTier::Gouraud
+        );
+        assert_eq!(resolved.max_resolution, (240, 280));
+        assert_eq!(
+            resolved.tiers,
+            [
+                pill_renderer_api::profile::ShadingTier::Flat,
+                pill_renderer_api::profile::ShadingTier::Gouraud
+            ],
+            "an override moves the default, not what the board can draw"
+        );
+
+        let misspelled = StaticRenderProfile {
+            name: "esp32c5",
+            overrides: &[],
+        };
+        assert!(
+            misspelled.resolve().is_none(),
+            "an unknown profile leaves the renderer's own limits"
+        );
+    }
 
     /// A module that registers nothing, for shape assertions.
     fn no_op(_engine: &mut Engine) -> u32 {

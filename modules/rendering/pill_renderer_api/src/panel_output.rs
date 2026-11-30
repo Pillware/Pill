@@ -100,6 +100,20 @@ pub trait PanelOutput: Send + 'static {
         self.present(frame);
     }
 
+    /// The most rows this output takes in one transfer, when it can address a
+    /// band of the panel.
+    ///
+    /// A display controller that writes a band needs its row window set for
+    /// that band, and finds the rows in [`PanelFrame::first_row`]. Returning
+    /// `Some(rows)` is what lets a target whose profile offers no second
+    /// framebuffer still overlap: the frame loop copies the frame out in bands
+    /// size `rows` and starts each band's transfer as the next one is copied,
+    /// so the panel drains one band while the processor fills the other. The
+    /// default is `None`, which means a frame is always handed over whole.
+    fn strip_rows(&self) -> Option<u32> {
+        None
+    }
+
     /// Waits until the panel has read every pixel of the frame
     /// [`Self::begin_present`] last started.
     ///
@@ -179,6 +193,15 @@ impl PanelOutputSlot {
             .unwrap_or_else(PoisonError::into_inner)
             .finish_present();
     }
+
+    /// The most rows the output takes in one transfer, when it can address a
+    /// band of the panel; see [`PanelOutput::strip_rows`].
+    pub fn strip_rows(&self) -> Option<u32> {
+        self.output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .strip_rows()
+    }
 }
 
 impl Resource for PanelOutputSlot {
@@ -190,6 +213,100 @@ impl Resource for PanelOutputSlot {
 
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::PanelOutputSlot")
+    }
+}
+
+// =============================================================================
+// StripHandover
+// =============================================================================
+
+/// Hands a finished frame to an output in bands, so the panel drains one band
+/// while the processor fills the next.
+///
+/// A target whose profile has no second framebuffer still has something to gain:
+/// copying the frame into two small buffers costs one pass over its pixels and
+/// saves a whole frame of RAM. What it buys is that the band being sent and the
+/// band being copied are different memory, so the copy of band `k + 1` runs while
+/// the panel is still reading band `k` - and the frame the renderer draws next is
+/// never the memory the panel is reading.
+///
+/// The bands are the output's own size ([`PanelOutput::strip_rows`]). A frame
+/// whose rows do not divide evenly ends with a shorter band, and a frame that
+/// fits in one band is handed over in one.
+///
+/// A buffer is only refilled when the output says its previous band is done,
+/// which is what makes the hand-over safe for any output, whether it queues its
+/// transfers or waits in the call: the pair of buffers alternates, and every
+/// second band begins by waiting for the one before it.
+pub struct StripHandover {
+    /// Rows per band, as the output asked for; at least one.
+    rows: u32,
+    /// The two staging buffers, alternating band by band.
+    buffers: [Vec<u16>; 2],
+    /// The buffer the next band is copied into.
+    next: usize,
+    /// Whether both buffers have been handed out, so the next reuse has to wait
+    /// for the transfer that read the older one.
+    both_used: bool,
+}
+
+impl StripHandover {
+    /// A handover that copies `rows` rows at a time.
+    pub fn new(rows: u32) -> Self {
+        Self {
+            rows: rows.max(1),
+            buffers: [Vec::new(), Vec::new()],
+            next: 0,
+            both_used: false,
+        }
+    }
+
+    /// The rows a band carries.
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    /// The bytes the two staging buffers hold, once they have been filled.
+    pub fn staging_bytes(&self) -> usize {
+        self.buffers
+            .iter()
+            .map(|buffer| buffer.len() * core::mem::size_of::<u16>())
+            .sum()
+    }
+
+    /// Copies `frame` out band by band, beginning each band's transfer once it
+    /// is copied.
+    ///
+    /// # Safety
+    ///
+    /// The output may read a band after the call returns. A buffer is refilled
+    /// only after [`PanelOutputSlot::finish_present`] has returned, and the
+    /// hand-over is dropped with its buffers, so nothing frees or rewrites the
+    /// pixels a transfer is reading.
+    pub unsafe fn present(&mut self, output: &PanelOutputSlot, frame: PanelFrame<'_>) {
+        let mut first_row = 0;
+        while first_row < frame.height {
+            // Step 1: a buffer that has already been handed out is only refilled
+            // once the output has finished with it.
+            if self.both_used {
+                output.finish_present();
+            }
+            let band = frame.band(first_row, self.rows);
+            let staging = &mut self.buffers[self.next];
+            staging.clear();
+            staging.extend_from_slice(band.pixels);
+            let copied = PanelFrame {
+                height: band.height,
+                pixels: staging,
+                ..band
+            };
+            // SAFETY: the buffer belongs to this hand-over and is not written
+            // again until `finish_present` has returned for this band.
+            unsafe { output.begin_present(copied) };
+            first_row += band.height;
+            self.next = (self.next + 1) % self.buffers.len();
+            self.both_used = self.both_used || self.next == 0;
+        }
     }
 }
 
@@ -237,11 +354,105 @@ mod tests {
                 height: 1,
                 pixels: &[first_pixel, 0],
                 byte_order: PixelByteOrder::native(),
+                first_row: 0,
             });
         }
         assert_eq!(
             *first_pixels.lock().unwrap_or_else(PoisonError::into_inner),
             [0x1234, 0xABCD]
+        );
+    }
+
+    /// An output that records what it was shown, band by band.
+    struct BandedOutput {
+        /// One entry per band begun: its first panel row, its row count and the
+        /// value of its first pixel.
+        bands: Arc<Mutex<Vec<(u32, u32, u16)>>>,
+        /// How many rows this output takes in one band.
+        rows: u32,
+    }
+
+    impl PanelOutput for BandedOutput {
+        fn size(&self) -> (u32, u32) {
+            (2, 8)
+        }
+
+        fn present(&mut self, frame: PanelFrame<'_>) {
+            self.bands
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((frame.first_row, frame.height, frame.pixels[0]));
+        }
+
+        unsafe fn begin_present(&mut self, frame: PanelFrame<'_>) {
+            self.present(frame);
+        }
+
+        fn strip_rows(&self) -> Option<u32> {
+            Some(self.rows)
+        }
+    }
+
+    /// A frame handed over in bands arrives in panel order, each band carrying
+    /// its own rows and the row it belongs at, with the last band short when the
+    /// panel's rows do not divide evenly.
+    #[test]
+    fn a_frame_is_handed_over_in_bands_of_the_outputs_own_size() {
+        let bands = Arc::new(Mutex::new(Vec::new()));
+        let slot = PanelOutputSlot::new(BandedOutput {
+            bands: Arc::clone(&bands),
+            rows: 2,
+        });
+        assert_eq!(slot.strip_rows(), Some(2));
+
+        // Rows of one value each, so a band's first pixel names its row.
+        let pixels: Vec<u16> = [10_u16, 11, 20, 21, 30, 31, 40, 41, 50, 51].to_vec();
+        let frame = PanelFrame {
+            width: 2,
+            height: 5,
+            pixels: &pixels,
+            byte_order: PixelByteOrder::native(),
+            first_row: 0,
+        };
+        let mut handover = StripHandover::new(2);
+        // SAFETY: `pixels` outlives the hand-over, and each band is copied into
+        // the hand-over's own buffer before it is begun.
+        unsafe { handover.present(&slot, frame) };
+
+        assert_eq!(
+            *bands.lock().unwrap_or_else(PoisonError::into_inner),
+            [(0, 2, 10), (2, 2, 30), (4, 1, 50)],
+            "the bands are in panel order and the last one holds the leftover row"
+        );
+        assert!(
+            handover.staging_bytes() <= 2 * 2 * 2 * core::mem::size_of::<u16>(),
+            "the two buffers hold a band each, not a frame: {} bytes",
+            handover.staging_bytes()
+        );
+    }
+
+    /// A band of a band is a band of the frame it came from, which is what lets
+    /// an output take a smaller band than the one it was given.
+    #[test]
+    fn a_band_keeps_the_row_it_belongs_at() {
+        let pixels: Vec<u16> = (0..12).collect();
+        let frame = PanelFrame {
+            width: 2,
+            height: 6,
+            pixels: &pixels,
+            byte_order: PixelByteOrder::native(),
+            first_row: 100,
+        };
+
+        let band = frame.band(2, 2);
+
+        assert_eq!((band.first_row, band.height), (102, 2));
+        assert_eq!(band.pixels, &pixels[4..8]);
+        let rest = frame.band(4, 8);
+        assert_eq!(
+            (rest.first_row, rest.height),
+            (104, 2),
+            "a band past the last row stops at it"
         );
     }
 
@@ -264,6 +475,7 @@ mod tests {
                 height: 1,
                 pixels: &pixels,
                 byte_order: PixelByteOrder::native(),
+                first_row: 0,
             });
         }
         assert_eq!(

@@ -7,6 +7,9 @@
 //! - Read the three slots the lit shaders agree on: the base colour
 //!   ([`base_colour`]), the map it multiplies ([`base_colour_texture`]) and the
 //!   roughness factor ([`roughness`]).
+//! - Read the two slots a processor renderer needs: whether to draw both sides
+//!   ([`double_sided`]) and the cheapest shading tier the material still looks
+//!   right at ([`softest_tier`]).
 //!
 //! # Design
 //!
@@ -34,6 +37,19 @@ pub const BASE_COLOUR_SLOT: &str = "pbr_base";
 
 /// The slot the lit shaders read the base colour map from.
 pub const BASE_COLOUR_TEXTURE_SLOT: &str = "base_color";
+
+/// The slot the simple-lit shader reads its normal map from.
+///
+/// A normal map holds directions rather than colour, so a renderer that samples
+/// it must not decode its texels as sRGB.
+pub const NORMAL_TEXTURE_SLOT: &str = "normal";
+
+/// The slot a material names the cheapest shading tier it still looks right at.
+///
+/// A processor renderer draws flat when it can and per pixel when it must, and
+/// this is how a material says which it needs: the tier's index in
+/// [`ShadingTier::ALL`](pill_renderer_api::ShadingTier::ALL), as a scalar.
+pub const SOFTWARE_TIER_SLOT: &str = "software_tier";
 
 /// The slot the lit shaders read the roughness factor from.
 pub const ROUGHNESS_SLOT: &str = "pbr_roughness";
@@ -102,6 +118,29 @@ pub fn double_sided(material: &Material) -> bool {
         material.parameters.get(DOUBLE_SIDED_SLOT),
         Some(MaterialParameter::Bool(true))
     )
+}
+
+/// The cheapest shading tier the material still looks right at, when it names
+/// one.
+///
+/// A material that needs a normal map or a ramp cannot be drawn flat, and one
+/// that is a single colour needs nothing finer: the slot lets the material say
+/// so instead of a renderer guessing from its shader. It is
+/// [`SOFTWARE_TIER_SLOT`] as a scalar, the tier's index in
+/// [`ShadingTier::ALL`](pill_renderer_api::ShadingTier::ALL); a value outside
+/// that range means the material said nothing.
+pub fn softest_tier(material: &Material) -> Option<pill_renderer_api::ShadingTier> {
+    let Some(MaterialParameter::Scalar(value)) = material.parameters.get(SOFTWARE_TIER_SLOT) else {
+        return None;
+    };
+    // A negative number truncates towards zero the way `as` does, which would
+    // read as the first tier instead of as no answer.
+    if !value.is_finite() || *value < 0.0 {
+        return None;
+    }
+    pill_renderer_api::ShadingTier::ALL
+        .get(*value as usize)
+        .copied()
 }
 
 // =============================================================================
@@ -192,5 +231,45 @@ mod tests {
 
         assert_eq!(base_colour(&material), NEUTRAL_COLOUR);
         assert_eq!(roughness(&material), NEUTRAL_ROUGHNESS);
+    }
+
+    /// A material names the cheapest tier it looks right at by the tier's
+    /// position; anything else - unset, another type, a number no tier has -
+    /// means it has no opinion.
+    #[test]
+    fn a_material_names_the_cheapest_tier_it_looks_right_at() {
+        use pill_renderer_api::ShadingTier;
+
+        assert_eq!(softest_tier(&material("unstated").build()), None);
+        for (position, tier) in ShadingTier::ALL.into_iter().enumerate() {
+            let stated = material("stated")
+                .scalar_parameter(SOFTWARE_TIER_SLOT, position as f32)
+                .build();
+            assert_eq!(softest_tier(&stated), Some(tier));
+        }
+        assert_eq!(
+            softest_tier(
+                &material("past-the-end")
+                    .scalar_parameter(SOFTWARE_TIER_SLOT, 3.0)
+                    .build()
+            ),
+            None
+        );
+        assert_eq!(
+            softest_tier(
+                &material("nowhere")
+                    .scalar_parameter(SOFTWARE_TIER_SLOT, -1.0)
+                    .build()
+            ),
+            None
+        );
+        assert_eq!(
+            softest_tier(
+                &material("miswired")
+                    .bool_parameter(SOFTWARE_TIER_SLOT, true)
+                    .build()
+            ),
+            None
+        );
     }
 }

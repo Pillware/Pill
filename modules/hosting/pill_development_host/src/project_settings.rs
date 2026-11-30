@@ -39,6 +39,8 @@ use pill_engine::{
     SettingDefault, SettingSpec, SettingsDocument, SettingsEnvironment, SettingsResolutionInput,
 };
 
+use crate::build_targets::BuildTarget;
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -292,6 +294,8 @@ pub struct ProjectSettings {
     /// The build options each enabled module's entry turns on, from
     /// `modules.<module>.build`.
     build_options: BTreeMap<String, BTreeMap<String, bool>>,
+    /// The project's `targets:` map, by the name each target chose.
+    build_targets: BTreeMap<String, BuildTarget>,
     /// `project_settings.yaml`, as read: the editor's tab shows which values
     /// come from here.
     project_document: SettingsDocument,
@@ -324,6 +328,7 @@ impl Default for ProjectSettings {
             enabled_modules: Vec::new(),
             disabled_modules: Vec::new(),
             build_options: BTreeMap::new(),
+            build_targets: BTreeMap::new(),
             project_document: SettingsDocument::empty(),
             local_document: SettingsDocument::empty(),
         }
@@ -432,6 +437,22 @@ impl ProjectSettings {
         let project_text = read_settings_text(&project_path)?;
         let metadata: ProjectMetadataFile = serde_yaml::from_str(&project_text).unwrap_or_default();
 
+        // Step 2b: the `targets:` map, which is not a scalar setting and so is
+        // read on its own. A broken entry names its target and its key instead
+        // of being dropped, because a misspelt profile would otherwise draw
+        // with another board's limits and say nothing.
+        let local_path = project_directory.join(PROJECT_SETTINGS_LOCAL_FILE);
+        let local_text = if local_path.is_file() {
+            read_settings_text(&local_path)?
+        } else {
+            String::new()
+        };
+        let build_targets = crate::build_targets::read_targets(&project_text, &local_text)
+            .map_err(|details| ConfigError::InvalidSettings {
+                path: project_path.display().to_string(),
+                details,
+            })?;
+
         // Step 3: which modules this project turns on, in its own order.
         let environment = SettingsEnvironment::from_process();
         let (enabled_modules, disabled_modules) = declared_modules(&project, &local, &environment);
@@ -494,16 +515,33 @@ impl ProjectSettings {
             );
         }
 
-        Ok(Self {
+        let settings = Self {
             name: metadata.name,
             build_binary_name: metadata.build_binary_name,
             resolved,
             build_options: declared_build_options(&enabled_modules, &project, &local, &environment),
+            build_targets,
             enabled_modules,
             disabled_modules,
             project_document: project,
             local_document: local,
-        })
+        };
+        for (name, target) in &settings.build_targets {
+            info!(
+                target: telemetry_target::ENGINE,
+                build_target = name.as_str(),
+                renderer = target.renderer.as_str(),
+                triple = target.triple.as_deref().unwrap_or("the host"),
+                tier = target
+                    .profile()
+                    .map(|profile| profile.default_tier.name())
+                    .unwrap_or("the renderer's own"),
+                fallbacks = target.accept_fallbacks.len(),
+                on_unsupported = target.on_unsupported.name(),
+                "the project declares this build target"
+            );
+        }
+        Ok(settings)
     }
 
     /// `project_settings.yaml`, as this run read it.

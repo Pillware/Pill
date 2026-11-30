@@ -58,8 +58,15 @@ pub mod frame;
 /// registry an editor reads, and the pass that runs them.
 pub mod gizmos;
 
+/// The lights a frame is drawn with, in the layout every lit shader reads.
+pub mod lights;
+
 /// Where a processor renderer's frames go when no window shows them.
 pub mod panel_output;
+
+/// What a target can draw: the shading tiers, the profile of each built-in
+/// board, and the findings a capability check reports.
+pub mod profile;
 
 /// A window's platform handles as plain data, for attaching a renderer to it.
 pub mod raw_window;
@@ -94,7 +101,17 @@ pub use gizmos::{
     GizmoFrame, GizmoOverrideDeclaration, GizmoOverrideEntry, GizmoOverrideMode, GizmoRegistry,
     GizmoSelection, GizmoVisibility, GizmoWhen,
 };
-pub use panel_output::{PanelOutput, PanelOutputSlot};
+pub use lights::{DirectionalLightBlock, LightBlock, DIRECTIONAL_LIGHT_CAPACITY};
+pub use panel_output::{PanelOutput, PanelOutputSlot, StripHandover};
+pub use profile::{
+    built_in, desktop_reference, esp32c6, esp32s3, esp32s3_psram, CapabilityFinding,
+    CapabilityOutcome, CapabilityReport, CheckResult, DoubleBuffering, Fallback, Filtering,
+    MaterialRequirement, OffscreenFormat, OffscreenMemory, OffscreenTarget, PassOutcome,
+    PassRequirement, PlannedMaterial, PlannedPass, PlannedTexture, ProfileOverride, RenderProfile,
+    Requirement, ResolvedPlan, SceneRequirement, ShaderFeatures, ShadingTier, SkyboxSupport,
+    StoredTextureFormat, TargetLimits, TextureRequirement, UnsupportedPolicy,
+    BUILT_IN_PROFILE_NAMES,
+};
 pub use raw_window::{RawWindowData, RawWindowKind};
 pub use reflections::RayTracedReflections;
 pub use shadows::RayTracedShadows;

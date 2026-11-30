@@ -45,8 +45,8 @@ use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::{AssetManager, Engine};
 use pill_renderer_api::{
-    FrameOutcome, PanelOutputSlot, PillRenderer, RawWindowData, RenderFrame, RendererError,
-    SurfaceId,
+    DoubleBuffering, FrameOutcome, PanelOutputSlot, PillRenderer, RawWindowData, RenderFrame,
+    RendererError, StripHandover, SurfaceId,
 };
 
 // Current crate
@@ -110,6 +110,12 @@ pub struct PanelRuntime {
     has_presented_scene: bool,
     /// Frames drawn since the last report of the rasterizer's pixel counts.
     frames_since_stats: u32,
+    /// Whether the renderer draws into a second framebuffer, so the frame loop
+    /// need not wait for the previous transfer before drawing.
+    overlapped: bool,
+    /// The banded handover this runtime sends frames through, when the target
+    /// has no second framebuffer but its panel takes bands.
+    handover: Option<StripHandover>,
 }
 
 impl PanelRuntime {
@@ -145,9 +151,13 @@ impl PanelRuntime {
             // Step 2: the panel may still be reading the previous frame out of
             // the renderer's buffer, and the draw is about to overwrite it. An
             // output that sent the frame before returning has nothing to wait
-            // for.
+            // for; neither has a renderer that draws into a second buffer, nor
+            // one whose frames leave through staging bands, because the panel
+            // is reading the staging and not the framebuffer.
             let wait_started = Instant::now();
-            output.finish_present();
+            if !self.overlapped && self.handover.is_none() {
+                output.finish_present();
+            }
             let wait_time = wait_started.elapsed();
             // Step 3: draw.
             let draw_started = Instant::now();
@@ -162,12 +172,18 @@ impl PanelRuntime {
                 return Ok(());
             };
             let present_started = Instant::now();
-            // SAFETY: the pixels are the renderer's own buffer, and this
-            // runtime owns the renderer. Nothing draws into, resizes or frees
-            // that buffer before `finish_present` returns: the next call of this
-            // function waits for it (step 2) before it renders, and `Drop` waits
-            // for it before the renderer goes.
-            unsafe { output.begin_present(panel_frame) };
+            match self.handover.as_mut() {
+                // SAFETY: a band is copied into the hand-over's own buffer, and
+                // that buffer is refilled only after the output has finished
+                // reading it.
+                Some(handover) => unsafe { handover.present(output, panel_frame) },
+                // SAFETY: the pixels are the renderer's own buffer, and this
+                // runtime owns the renderer. Nothing draws into, resizes or frees
+                // that buffer before `finish_present` returns: the next call of
+                // this function waits for it (step 2) before it renders, and
+                // `Drop` waits for it before the renderer goes.
+                None => unsafe { output.begin_present(panel_frame) },
+            }
             let present_time = present_started.elapsed();
             (wait_time, draw_time, present_time, frame.instances.len())
         };
@@ -327,6 +343,44 @@ pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, Re
     let mut renderer = pill_core::platform::futures::block_on(attach)?;
     renderer.resize_surface(SurfaceId::PRIMARY, width, height);
     renderer.set_panel_byte_order(byte_order);
+    // Step 4: where the build named a target, the renderer draws by that
+    // target's profile from the first frame: its tier and its budgets come from
+    // the board the image was made for, not from the renderer's own defaults.
+    // A bundle with no target keeps them, which is what a host without one
+    // wants.
+    let mut overlapped = false;
+    let mut handover = None;
+    if let Some(resolved) = runtime
+        .static_renderer_profile()
+        .and_then(|named| named.resolve())
+    {
+        // Which mechanism the target's profile chose decides how frames leave.
+        // A second framebuffer is the best case and needs nothing else; strips
+        // need a panel that takes bands, and an output that does not gets the
+        // whole-frame path it can serve.
+        let strips = resolved.double_buffering == DoubleBuffering::InternalStrips;
+        let band_rows = if strips {
+            runtime
+                .engine()
+                .world()
+                .get_resource::<PanelOutputSlot>()
+                .and_then(|output| output.strip_rows())
+        } else {
+            None
+        };
+        info!(
+            target: telemetry_target::RENDERING,
+            profile = %resolved.name,
+            tier = resolved.default_tier.name(),
+            double_buffering = ?resolved.double_buffering,
+            band_rows = band_rows,
+            "[panel] drawing under the target's profile"
+        );
+        renderer.apply_profile(&resolved);
+        overlapped = resolved.double_buffering == DoubleBuffering::PsramFramebuffer;
+        renderer.enable_double_buffering(overlapped);
+        handover = band_rows.map(StripHandover::new);
+    }
     info!(
         target: telemetry_target::RENDERING,
         width,
@@ -339,6 +393,8 @@ pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, Re
         renderer,
         has_presented_scene: false,
         frames_since_stats: 0,
+        overlapped,
+        handover,
     }))
 }
 

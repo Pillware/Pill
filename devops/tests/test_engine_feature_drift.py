@@ -283,6 +283,14 @@ def anchor_selection(anchor):
     return selection
 
 
+# Whether a crate's build resolves the engine facade. Every loaded module and
+# the data, core and shader crates do; the shading library (`pill_shader_runtime`)
+# is a plain library with no engine edge, and its layout under `modules/runtime`
+# is what puts it in the module list above.
+def links_engine(name):
+    return any(dependency.package == "pill_engine" for dependency in module_crate(name).linked())
+
+
 # The module build of `name`: the crate selected directly, with the features
 # its generated wrapper would enable and the engine features the host passes.
 # Measured through the crate, not the wrapper: the wrapper is gitignored and
@@ -337,6 +345,12 @@ def spawned_builds(frontend):
     _, engine_features, anchor, _ = FRONTENDS[frontend]
     builds = {}
     for module in module_names():
+        # A module whose build resolves no engine crate has no engine graph to
+        # drift: comparing it against a reference that carries the host's engine
+        # features would report those features leaving a tree that never had
+        # them. The shading library is that case, and its build is not measured.
+        if not links_engine(module):
+            continue
         builds[f"module {module}"] = module_selection(module, engine_features, anchor)
     for crate in rust_projects():
         selection = project_selection(crate, engine_features, anchor)

@@ -30,74 +30,18 @@ use crate::components::{CameraComponent, TransformComponent};
 // every renderer; only the GPU objects below belong to this one.
 pub use pill_rendering_core::camera::CameraParameters;
 
+// The traced-shadow and reflection blocks, and their off values, are shared:
+// both renderers read the same bytes, so the layout and its filler live next to
+// the HLSL header that declares them.
+use pill_rendering_shaders::layouts::{
+    ReflectionBlock as ReflectionParametersData, ShadowBlock as ShadowParametersData,
+};
+
 // =============================================================================
 // RendererCameraHandle
 // =============================================================================
 
 pill_core::define_slot_key!(RendererCameraHandle);
-
-// =============================================================================
-// ShadowParametersData
-// =============================================================================
-
-/// The shadow values the lit shaders read, laid out as
-/// `pbr_surface.hlsl`'s `ShadowParams` declares them: four 32-bit words, which
-/// is also a uniform buffer's minimum size.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-struct ShadowParametersData {
-    /// Whether the ray tracing pass ran for this surface.
-    enabled: u32,
-    /// How many pixels wide the mask is.
-    mask_width: u32,
-    /// How many pixels tall the mask is.
-    mask_height: u32,
-    /// Unused, so the structure fills a whole uniform slot.
-    reserved: u32,
-}
-
-impl ShadowParametersData {
-    /// The values of a surface whose shadows are not traced.
-    fn off() -> Self {
-        Self {
-            enabled: 0,
-            mask_width: 1,
-            mask_height: 1,
-            reserved: 0,
-        }
-    }
-}
-
-// =============================================================================
-// ReflectionParametersData
-// =============================================================================
-
-/// The reflection values the lit shaders read, laid out as
-/// `pbr_surface.hlsl`'s `ReflectionParams` declares them: four 32-bit words.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-struct ReflectionParametersData {
-    /// Whether the reflection pass ran for this surface.
-    enabled: u32,
-    /// How many pixels wide the reflection buffer is.
-    width: u32,
-    /// How many pixels tall the reflection buffer is.
-    height: u32,
-    /// Unused, so the structure fills a whole uniform slot.
-    reserved: u32,
-}
-
-impl ReflectionParametersData {
-    /// The values of a surface whose reflections are not traced.
-    fn off() -> Self {
-        Self {
-            enabled: 0,
-            width: 1,
-            height: 1,
-            reserved: 0,
-        }
-    }
-}
 
 // =============================================================================
 // RendererCamera

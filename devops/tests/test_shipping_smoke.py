@@ -101,8 +101,12 @@ PROJECT_TOKEN = "[project]"
 MODULE_TOKEN = "extension linked"
 
 # The embedded pack indexed by guid: the example ships one standalone
-# asset (`res/dwdw.render_pass`), so the index holds at least one record.
-PACK_DATABASE_PATTERN = re.compile(r"database indexed from the embedded pack\s+assets=([0-9]+)")
+# asset (`res/dwdw.render_pass`), so the index holds at least one record. The
+# log lays a line out as message then fields, separated by a pipe, so the
+# pattern takes either the separator or plain whitespace.
+PACK_DATABASE_PATTERN = re.compile(
+    r"database indexed from the embedded pack\s*(?:\|)?\s*assets=([0-9]+)"
+)
 
 # Anything here means the reload machinery was compiled in after all.
 FORBIDDEN_TOKENS = (

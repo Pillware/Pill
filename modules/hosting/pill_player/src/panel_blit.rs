@@ -295,6 +295,7 @@ mod tests {
             height: 1,
             pixels: &pixels,
             byte_order: pill_renderer_api::PixelByteOrder::native(),
+            first_row: 0,
         };
         let mut blit = PanelBlit {
             window: 0,
@@ -327,6 +328,7 @@ mod tests {
             height: 1,
             pixels: &pixels,
             byte_order,
+            first_row: 0,
         });
 
         assert_eq!(blit.pixels, [0x00_FF_00_00, 0x00_00_00_FF]);

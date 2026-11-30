@@ -235,6 +235,14 @@ impl Runtime {
         self.static_renderer
     }
 
+    /// The profile the build target gives the linked renderer, when the build
+    /// named a target and that target named a profile.
+    #[cfg(feature = "panel")]
+    pub(crate) fn static_renderer_profile(&self) -> Option<crate::StaticRenderProfile> {
+        self.static_renderer
+            .and_then(|(renderer, _)| renderer.profile)
+    }
+
     /// Run one scheduler frame and its reporting: systems, deferred commands,
     /// failure reporting, then the frame statistics.
     ///
@@ -402,7 +410,9 @@ impl Runtime {
         let handles = self
             .frame_metrics
             .get_or_insert_with(FrameMetricHandles::resolve);
-        handles.present_time.record(present_time.as_secs_f64() * 1000.0);
+        handles
+            .present_time
+            .record(present_time.as_secs_f64() * 1000.0);
     }
 
     /// Nothing to record without the `metrics` feature; a windowed driver still

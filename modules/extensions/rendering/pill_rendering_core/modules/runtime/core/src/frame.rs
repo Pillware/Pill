@@ -29,7 +29,7 @@
 
 // Standard library
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -37,9 +37,13 @@ use pill_core::{info, warn};
 use pill_engine::{AssetManager, Component, Entity, Handle};
 use pill_renderer_api::editor::{PickRequest, PreviewRequest, SelectionOutlines};
 use pill_renderer_api::frame::{PassTarget, RenderFrame, RenderInstance, ResolvedPass};
+use pill_renderer_api::lights::DirectionalLightBlock;
 use pill_renderer_api::{AppendPass, AssetKey, ChainSource, SurfaceCameras};
 use pill_rendering::assets::{asset_key, Material, Mesh, RenderingPipeline};
-use pill_rendering::components::{CameraComponent, MeshRendererComponent, TransformComponent};
+use pill_rendering::components::{
+    AmbientLightComponent, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
+    TransformComponent,
+};
 use pill_rendering::AppendPipeline;
 
 // =============================================================================
@@ -54,6 +58,13 @@ use pill_rendering::AppendPipeline;
 /// world this code last filled a frame from. A reload gives the image fresh
 /// statics, so the next frame logs which producer is feeding it again.
 static UI_PRODUCER: AtomicU8 = AtomicU8::new(PRODUCER_UNSET);
+
+/// Whether this renderer image has already said that a scene declares more
+/// directional lights than the light block holds.
+///
+/// The count is a fact about the world, not about one frame, so the log states
+/// it once per image instead of on every frame.
+static IGNORED_LIGHTS_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// No frame has been filled since this image started.
 const PRODUCER_UNSET: u8 = 0;
@@ -98,6 +109,13 @@ pub struct FrameInput<'a> {
     /// the frame's UI, even when it drew nothing; `None` means the world has
     /// none.
     pub ui: Option<pill_ui_frame::UiFrame>,
+    /// The directional lights the world declares, in entity order. Only the
+    /// first [`DIRECTIONAL_LIGHT_CAPACITY`](pill_renderer_api::DIRECTIONAL_LIGHT_CAPACITY)
+    /// reach the frame.
+    pub directional_lights: &'a [(TransformComponent, DirectionalLightComponent)],
+    /// The ambient lights the world declares. Their colours and intensities
+    /// are summed into one term.
+    pub ambient_lights: &'a [AmbientLightComponent],
 }
 
 // =============================================================================
@@ -345,6 +363,58 @@ pub fn collect_instances(
     }
 }
 
+/// Fills `block` from the lights the world declares.
+///
+/// The directional lights keep the order they arrive in, which the caller sorts
+/// by entity id, and only the first
+/// [`DIRECTIONAL_LIGHT_CAPACITY`](pill_renderer_api::DIRECTIONAL_LIGHT_CAPACITY)
+/// fit. Each light's direction is the unit vector from a surface toward it: its
+/// entity's forward axis (`-Z` rotated) reversed and normalised, so a light
+/// shines along its own forward axis. A rotation that is not finite or has no
+/// length reads as the identity, the same rule the instance matrix applies.
+///
+/// Ambient lights add up: each one contributes its colour times its intensity.
+/// A world with neither kind of light leaves the block empty, which shades
+/// every surface black.
+///
+/// Returns how many directional lights did not fit, so the caller can say so
+/// once instead of dropping them silently.
+pub fn fill_light_block(
+    block: &mut pill_renderer_api::LightBlock,
+    directional_lights: &[(TransformComponent, DirectionalLightComponent)],
+    ambient_lights: &[AmbientLightComponent],
+) -> usize {
+    *block = pill_renderer_api::LightBlock::new();
+    let mut overflow = 0;
+    for (transform, light) in directional_lights {
+        let block_light = DirectionalLightBlock {
+            direction: direction_toward_light(transform.rotation),
+            intensity: light.intensity,
+            colour: light.color,
+            casts_shadows: if light.casts_shadows { 1.0 } else { 0.0 },
+        };
+        if !block.push_directional(block_light) {
+            overflow += 1;
+        }
+    }
+    for light in ambient_lights {
+        block.add_ambient(light.color, light.intensity);
+    }
+    overflow
+}
+
+/// The unit vector from a surface toward a light turned to `rotation`.
+///
+/// A directional light shines along its entity's forward axis, which is `-Z`
+/// rotated; the direction shading needs is the one toward the light, so this is
+/// the entity's `+Z` axis, normalised.
+fn direction_toward_light(rotation: [f32; 4]) -> [f32; 3] {
+    let rotation = glam::Quat::from_array(pill_engine::common_components::rotation_or_identity(
+        rotation,
+    ));
+    (rotation * glam::Vec3::Z).normalize_or_zero().to_array()
+}
+
 /// Returns the shared names of the components a renderer's frame system reads.
 ///
 /// `RenderCapabilities::consumed_components` carries them. The host compares
@@ -356,6 +426,8 @@ pub fn consumed_component_names() -> Vec<String> {
         TransformComponent::shared_name(),
         CameraComponent::shared_name(),
         MeshRendererComponent::shared_name(),
+        DirectionalLightComponent::shared_name(),
+        AmbientLightComponent::shared_name(),
     ]
     .into_iter()
     .flatten()
@@ -419,6 +491,15 @@ pub fn update_frame(
 
     frame.instances.clear();
     collect_instances(assets, drawables, &mut frame.instances);
+
+    if fill_light_block(
+        &mut frame.lights,
+        input.directional_lights,
+        input.ambient_lights,
+    ) > 0
+    {
+        note_ignored_lights();
+    }
 
     let world_cameras: Vec<(Entity, CameraComponent, TransformComponent)> =
         cameras.into_iter().collect();
@@ -492,6 +573,19 @@ pub fn update_frame(
             frame.ui.clear();
             note_ui_producer(PRODUCER_NONE, "none");
         }
+    }
+}
+
+/// Says once that a scene declares more directional lights than the block
+/// holds, so the lights past the fourth are visibly ignored rather than
+/// silently dropped.
+fn note_ignored_lights() {
+    if !IGNORED_LIGHTS_REPORTED.swap(true, Ordering::Relaxed) {
+        warn!(
+            target: telemetry_target::RENDERING,
+            capacity = pill_renderer_api::DIRECTIONAL_LIGHT_CAPACITY,
+            "the scene declares more directional lights than the light block holds; the extra lights are ignored"
+        );
     }
 }
 
@@ -899,6 +993,8 @@ mod tests {
                 preview_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
+                directional_lights: &[],
+                ambient_lights: &[],
             },
             [],
             [],
@@ -921,6 +1017,8 @@ mod tests {
                 preview_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
+                directional_lights: &[],
+                ambient_lights: &[],
             },
             [],
             [],
@@ -950,6 +1048,8 @@ mod tests {
                 preview_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
+                directional_lights: &[],
+                ambient_lights: &[],
             }
         }
 
@@ -987,6 +1087,8 @@ mod tests {
                 preview_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
+                directional_lights: &[],
+                ambient_lights: &[],
             },
             [(entity, camera(0, true, 42.0), transform)],
             [],
@@ -1025,6 +1127,8 @@ mod tests {
                 preview_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
+                directional_lights: &[],
+                ambient_lights: &[],
             },
             [],
             [],
@@ -1061,6 +1165,8 @@ mod tests {
                 preview_requests: Vec::new(),
                 surface_cameras: None,
                 ui,
+                directional_lights: &[],
+                ambient_lights: &[],
             }
         }
 
@@ -1072,5 +1178,94 @@ mod tests {
             frame.ui.draws.is_empty(),
             "a world without a producer carries no UI"
         );
+    }
+
+    // =========================================================================
+    // Filling the lights
+    // =========================================================================
+
+    /// A transform with `rotation` and nothing else, which is all a light's
+    /// direction reads.
+    fn light_transform(rotation: [f32; 4]) -> TransformComponent {
+        TransformComponent {
+            translation: [0.0; 3],
+            rotation,
+            scale: [1.0; 3],
+        }
+    }
+
+    fn directional(intensity: f32, casts_shadows: bool) -> DirectionalLightComponent {
+        DirectionalLightComponent {
+            color: [1.0, 0.5, 0.25],
+            intensity,
+            casts_shadows,
+        }
+    }
+
+    /// The block keeps the first four directional lights in the order they were
+    /// handed over, and says how many were left out.
+    #[test]
+    fn the_light_block_keeps_the_first_four_lights_in_order() {
+        let lights: Vec<(TransformComponent, DirectionalLightComponent)> = (0..5)
+            .map(|index| {
+                (
+                    light_transform([0.0, 0.0, 0.0, 1.0]),
+                    directional(index as f32, index % 2 == 0),
+                )
+            })
+            .collect();
+        let mut block = pill_renderer_api::LightBlock::new();
+
+        assert_eq!(fill_light_block(&mut block, &lights, &[]), 1);
+        assert_eq!(block.directional_count(), 4);
+        for (index, light) in block.directional.iter().enumerate() {
+            assert_eq!(light.intensity, index as f32);
+            assert_eq!(light.casts_shadows, if index % 2 == 0 { 1.0 } else { 0.0 });
+        }
+    }
+
+    /// A light shines along its entity's forward axis, and the block carries
+    /// the opposite, unit-length direction: the one from a surface toward it.
+    #[test]
+    fn a_lights_direction_is_its_forward_axis_reversed_and_unit_length() {
+        // Turned a quarter about Y, the entity's forward axis `-Z` becomes
+        // `-X`, so the light shines along `-X` and is toward `+X`.
+        let rotation = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let mut block = pill_renderer_api::LightBlock::new();
+
+        fill_light_block(
+            &mut block,
+            &[(light_transform(rotation.to_array()), directional(1.0, true))],
+            &[],
+        );
+
+        let direction = block.directional[0].direction;
+        assert!((direction[0] - 1.0).abs() < 1e-6, "{direction:?}");
+        assert!(direction[1].abs() < 1e-6, "{direction:?}");
+        assert!(direction[2].abs() < 1e-6, "{direction:?}");
+    }
+
+    /// Ambient lights add up: each one contributes its colour times its
+    /// intensity, and the block carries both sums.
+    #[test]
+    fn ambient_lights_are_summed() {
+        let mut block = pill_renderer_api::LightBlock::new();
+
+        fill_light_block(
+            &mut block,
+            &[],
+            &[
+                AmbientLightComponent {
+                    color: [0.5, 0.25, 0.0],
+                    intensity: 2.0,
+                },
+                AmbientLightComponent {
+                    color: [0.1, 0.0, 0.2],
+                    intensity: 3.0,
+                },
+            ],
+        );
+
+        assert_eq!(block.ambient, [1.3, 0.5, 0.6, 5.0]);
     }
 }

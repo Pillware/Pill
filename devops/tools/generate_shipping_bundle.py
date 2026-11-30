@@ -95,11 +95,11 @@
 # --- SCRIPT ---
 
 # Standard library
+import json
 import os
 import sys
 import tomllib
 from pathlib import Path
-
 # Third-party
 import yaml
 
@@ -159,6 +159,12 @@ RENDERER_DATA_TAG = "renderer_data"
 # GPU renderer everywhere else. A renderer without the tag serves whatever
 # target the tagging ones leave over.
 RENDERER_TARGET_TAG = "renderer_target"
+# The manifest key, under `[package.metadata.pill]`, through which a renderer
+# names the crate that holds the shader sources it draws with. That crate's
+# `res` is packed beside the linked modules', so a shipped build can import the
+# built-in shaders the renderer's chain names; the crate itself is linked as a
+# dependency, not as a module.
+SHADER_CRATE_TAG = "shader_crate"
 # The requested feature that makes a shipping build windowed.
 RENDERING_FEATURE = "rendering"
 # The project's asset directory, packed into the binary when it exists, and the
@@ -171,6 +177,23 @@ ASSETS_DIRECTORY_NAME = "res"
 # names.
 MODULE_ROOT_DIRECTORY_NAMES = (ASSETS_DIRECTORY_NAME,)
 ASSETS_CRATE_DIRECTORY = Path("modules") / "assets" / "pill_assets"
+# The crate whose types the project-shader table is built from, and the crate
+# whose window and future types an attach entry point names. A bundle carries
+# both only when it generated code for the project's own shaders.
+SHADER_RUNTIME_CRATE_DIRECTORY = (
+    Path("modules")
+    / "extensions"
+    / "rendering"
+    / "pill_rendering_core"
+    / "modules"
+    / "runtime"
+    / "shader_runtime"
+)
+RENDERER_API_CRATE_DIRECTORY = Path("modules") / "rendering" / "pill_renderer_api"
+# The renderer that draws a project's own shader from code the build generated
+# for it. A GPU renderer builds its own pipelines from the shader sources the
+# pack carries, so only the processor renderer takes a table.
+PROJECT_SHADER_RENDERER = "pill_software_renderer"
 ASSET_PACK_FILE_NAME = "assets.pillpack"
 # Where a web bundle's build script packs it: beside the crate, because a
 # browser fetches it and must not carry it inside the module.
@@ -299,6 +322,47 @@ def cfg_predicate(cfg_expression: str) -> str:
     if text.startswith("cfg(") and text.endswith(")"):
         return text[len("cfg(") : -1].strip()
     return ""
+
+
+def declared_pill_tag(directory: Path, key: str):
+    """Returns `key` from `directory/Cargo.toml`'s `[package.metadata.pill]`,
+    or None when the directory holds no readable manifest or carries no tag."""
+    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        with manifest_path.open("rb") as handle:
+            manifest = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
+    tag = pill_metadata.get(key)
+    return tag if isinstance(tag, str) else None
+
+
+# Returns the crate `directory/Cargo.toml` names through `shader_crate` under
+# `[package.metadata.pill]`, or None when it names none.
+def declared_shader_crate(directory: Path):
+    return declared_pill_tag(directory, SHADER_CRATE_TAG)
+
+
+# Returns the asset roots of the shader crates the linked renderers name.
+#
+# The shader crate is a dependency of its renderer, so cargo links it into the
+# renderer's image; its `res` still has to ride the pack, because a shipped
+# build has no module directory to read a shader source from. A renderer that
+# names no shader crate contributes none.
+def renderer_shader_asset_roots(root: Path, renderers: list) -> list:
+    roots = []
+    for name in renderers:
+        shader_crate = declared_shader_crate(module_crate_directory(root, name))
+        if shader_crate is None:
+            continue
+        for directory_name in MODULE_ROOT_DIRECTORY_NAMES:
+            candidate = module_crate_directory(root, shader_crate) / directory_name
+            if candidate.is_dir() and candidate not in roots:
+                roots.append(candidate)
+    return roots
 
 
 # Returns the target `directory/Cargo.toml` tags a renderer as serving through
@@ -544,6 +608,55 @@ LOG_LEVELS = {"off", "error", "warn", "info", "debug", "trace"}
 # `pill_core::telemetry::TimestampFormat` reads them.
 TIMESTAMP_FORMATS = {"date_time", "time"}
 
+# The top-level key holding a project's build targets.
+BUILD_TARGETS_KEY = "targets"
+
+# The keys one target may carry. Every key inside a target belongs to this map,
+# so an unknown one is refused rather than ignored: a misspelt `profile` would
+# otherwise draw with another board's limits and say nothing.
+BUILD_TARGET_KEYS = frozenset(
+    (
+        "triple",
+        "renderer",
+        "profile",
+        "profile_overrides",
+        "accept_fallbacks",
+        "on_unsupported",
+    )
+)
+
+# The single limits a target may change on top of its profile, as
+# `pill_renderer_api::profile::ProfileOverride` reads them.
+PROFILE_OVERRIDE_KEYS = frozenset(
+    (
+        "default_tier",
+        "ram_budget_bytes",
+        "texture_ram_budget_bytes",
+        "max_extra_outputs",
+        "depth_bits",
+        "max_resolution",
+        "double_buffering",
+    )
+)
+
+# The ways a target may feed its panel, as
+# `pill_renderer_api::profile::DoubleBuffering` reads them. A target chooses one
+# because a board's measurement, not its profile, says which keeps up.
+DOUBLE_BUFFERING_MODES = ("unavailable", "psram_framebuffer", "internal_strips")
+
+# What a target does with a requirement its profile cannot meet, as
+# `pill_renderer_api::profile::UnsupportedPolicy` reads it.
+UNSUPPORTED_POLICIES = ("degrade", "refuse")
+
+# The tiers a profile override may name as the target's default.
+SHADING_TIERS = ("flat", "gouraud", "per_pixel")
+
+# The characters a target's name may use: it is written into generated Rust and
+# typed on a command line, so it stays identifier-shaped.
+BUILD_TARGET_NAME_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+
 
 def check_log_level(settings_path: Path, where: str, level) -> str:
     """Returns `level` lowercased, or raises ValueError naming `where`."""
@@ -646,6 +759,450 @@ def load_startup_scene(project_root: Path) -> str:
             "to a .scene file"
         )
     return text
+
+
+def load_build_targets(project_root: Path) -> dict:
+    """Loads the project's `targets:` map, validated, by the name each target chose.
+
+    The map is keyed by a name the project chooses rather than by the triple,
+    because two boards can share one triple: the ESP32-S3 with and without PSRAM
+    both build for `xtensa-esp32s3-espidf`. A project with no section has no
+    targets. Raises ValueError naming the target and the key that is wrong.
+    """
+    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
+    section = load_settings(project_root).get(BUILD_TARGETS_KEY) or {}
+    if not isinstance(section, dict):
+        raise ValueError(
+            f"{settings_path}: `{BUILD_TARGETS_KEY}:` must be a mapping of targets"
+        )
+    return {
+        str(name): check_build_target(settings_path, str(name), entry)
+        for name, entry in section.items()
+    }
+
+
+def load_build_target(project_root: Path, name: str):
+    """Returns the validated target called `name`, or None when a project
+    declares no target of that name.
+    """
+    return load_build_targets(project_root).get(name)
+
+
+def selected_build_target(project_root: Path, name: str):
+    """Returns the `(name, target)` pair a build selected, refusing an unknown
+    name: a build that asked for a target the project does not declare must not
+    quietly generate a bundle that carries none.
+    """
+    target = load_build_target(project_root, name)
+    if target is None:
+        raise ValueError(
+            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `{BUILD_TARGETS_KEY}:` "
+            f"declares no target `{name}`"
+        )
+    return (name, target)
+
+
+def check_build_target(settings_path: Path, name: str, entry) -> dict:
+    """Validates one entry of the `targets:` map and returns it normalised.
+
+    The keys are checked here because this generator is what writes the target
+    into the bundle; the profile's *name* is not, because the profiles live in
+    `pill_renderer_api` and the renderer there resolves the name it is given.
+    """
+    if not name or not set(name) <= BUILD_TARGET_NAME_CHARACTERS:
+        raise ValueError(
+            f"{settings_path}: `{BUILD_TARGETS_KEY}:` target `{name}` must be letters, "
+            "digits, `_` or `-`"
+        )
+    if not isinstance(entry, dict):
+        raise ValueError(f"{settings_path}: target `{name}` must be a mapping")
+    unknown = set(entry) - BUILD_TARGET_KEYS
+    if unknown:
+        raise ValueError(
+            f"{settings_path}: target `{name}` has unknown keys {sorted(unknown)}"
+        )
+    renderer = entry.get("renderer")
+    if not isinstance(renderer, str) or not renderer.strip():
+        raise ValueError(f"{settings_path}: target `{name}` names no renderer")
+    triple = entry.get("triple")
+    if triple is not None and (not isinstance(triple, str) or not triple.strip()):
+        raise ValueError(f"{settings_path}: target `{name}` names an empty triple")
+    profile = entry.get("profile")
+    if profile is not None and (not isinstance(profile, str) or not profile.strip()):
+        raise ValueError(f"{settings_path}: target `{name}` names an empty profile")
+    policy = entry.get("on_unsupported", UNSUPPORTED_POLICIES[0])
+    if policy not in UNSUPPORTED_POLICIES:
+        raise ValueError(
+            f"{settings_path}: target `{name}` has `on_unsupported: {policy}`; use "
+            + " or ".join(UNSUPPORTED_POLICIES)
+        )
+    fallbacks = entry.get("accept_fallbacks") or []
+    if not isinstance(fallbacks, list) or not all(
+        isinstance(item, str) for item in fallbacks
+    ):
+        raise ValueError(
+            f"{settings_path}: target `{name}` has `accept_fallbacks` that is not a "
+            "list of names"
+        )
+    overrides = entry.get("profile_overrides") or {}
+    if not isinstance(overrides, dict):
+        raise ValueError(
+            f"{settings_path}: target `{name}` has `profile_overrides` that is not a "
+            "mapping"
+        )
+    unknown = set(overrides) - PROFILE_OVERRIDE_KEYS
+    if unknown:
+        raise ValueError(
+            f"{settings_path}: target `{name}` overrides unknown limits {sorted(unknown)}"
+        )
+    if "default_tier" in overrides and overrides["default_tier"] not in SHADING_TIERS:
+        raise ValueError(
+            f"{settings_path}: target `{name}` has `default_tier: "
+            f"{overrides['default_tier']}`; use " + " or ".join(SHADING_TIERS)
+        )
+    if (
+        "double_buffering" in overrides
+        and overrides["double_buffering"] not in DOUBLE_BUFFERING_MODES
+    ):
+        raise ValueError(
+            f"{settings_path}: target `{name}` has `double_buffering: "
+            f"{overrides['double_buffering']}`; use " + " or ".join(DOUBLE_BUFFERING_MODES)
+        )
+    for key in (
+        "ram_budget_bytes",
+        "texture_ram_budget_bytes",
+        "max_extra_outputs",
+        "depth_bits",
+    ):
+        value = overrides.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                f"{settings_path}: target `{name}` has `{key}: {value}`; use a whole "
+                "number of zero or more"
+            )
+    resolution = overrides.get("max_resolution")
+    if resolution is not None:
+        if (
+            not isinstance(resolution, (list, tuple))
+            or len(resolution) != 2
+            or not all(
+                isinstance(value, int) and not isinstance(value, bool) and value > 0
+                for value in resolution
+            )
+        ):
+            raise ValueError(
+                f"{settings_path}: target `{name}` has `max_resolution: {resolution}`; "
+                "use [width, height]"
+            )
+    return {
+        "name": name,
+        "triple": triple.strip() if triple else None,
+        "renderer": renderer.strip(),
+        "profile": profile.strip() if profile else None,
+        "profile_overrides": dict(overrides),
+        "accept_fallbacks": list(fallbacks),
+        "on_unsupported": policy,
+    }
+
+
+def format_override_pair(key: str, value) -> str:
+    """One `profile_overrides` entry as the pair of strings a bundle carries.
+
+    `max_resolution` is a two-number list in the settings and travels as the
+    `WxH` text a person writes and the renderer parses; everything else is
+    already one value.
+    """
+    text = f"{value[0]}x{value[1]}" if key == "max_resolution" else str(value)
+    return f'("{key}", "{text}")'
+
+
+def build_static_profile_field(build_target) -> str:
+    """The `profile:` value a bundle's `StaticRenderer` carries.
+
+    A target that names a profile gives the renderer its limits from the first
+    frame, with the limits the project overrode on it; a target that names none,
+    and a build that named no target at all, leaves the renderer drawing by its
+    own defaults. Only the name and the overrides travel - the numbers stay in
+    `pill_renderer_api`, where the host, the editor and the capability check
+    read them too.
+    """
+    if build_target is None:
+        return "None"
+    _, target = build_target
+    name = target["profile"]
+    if name is None:
+        return "None"
+    overrides = ", ".join(
+        format_override_pair(key, value)
+        for key, value in sorted(target["profile_overrides"].items())
+    )
+    return f'Some(pill_player::StaticRenderProfile {{ name: "{name}", overrides: &[{overrides}] }})'
+
+
+def build_build_target_source(build_target) -> str:
+    """Renders the `build_target` module a bundle carries, or "" for none.
+
+    `build_target` is the `(name, target)` pair the build selected, or None. The
+    profile travels by name with the target's overrides, so the bundle holds one
+    spelling of the limits and the renderer resolves it with
+    `pill_renderer_api::profile::built_in` - the same function the host, the
+    editor and the check use.
+    """
+    if build_target is None:
+        return ""
+    name, target = build_target
+    profile = (
+        "None" if target["profile"] is None else f'Some("{target["profile"]}")'
+    )
+    triple = "None" if target["triple"] is None else f'Some("{target["triple"]}")'
+    fallbacks = ", ".join(f'"{item}"' for item in target["accept_fallbacks"])
+    overrides = ", ".join(
+        format_override_pair(key, value)
+        for key, value in sorted(target["profile_overrides"].items())
+    )
+    return "\n".join(
+        [
+            "/// The build target this bundle was generated for.",
+            "///",
+            "/// The renderer reads the profile by name and applies the overrides,",
+            "/// so a profile's limits are written in one place only.",
+            "pub mod build_target {",
+            "    /// The name the project gave this target.",
+            f'    pub const NAME: &str = "{name}";',
+            "    /// The renderer that draws on it.",
+            f'    pub const RENDERER: &str = "{target["renderer"]}";',
+            "    /// The triple it builds for, or `None` for the host.",
+            f"    pub const TRIPLE: Option<&str> = {triple};",
+            "    /// The profile it draws with, or `None` for the renderer's own.",
+            f"    pub const PROFILE: Option<&str> = {profile};",
+            "    /// The fallbacks it accepts beyond the ones allowed by default.",
+            f"    pub const ACCEPT_FALLBACKS: &[&str] = &[{fallbacks}];",
+            "    /// What it does with a requirement its profile cannot meet.",
+            f'    pub const ON_UNSUPPORTED: &str = "{target["on_unsupported"]}";',
+            "    /// The limits it changes on its profile, as (name, value) pairs.",
+            f"    pub const PROFILE_OVERRIDES: &[(&str, &str)] = &[{overrides}];",
+            "}",
+        ]
+    )
+
+
+def load_resolved_plan(root: Path, path: str) -> str:
+    """Returns the resolved plan's JSON, or "" when the build ran no check.
+
+    A path that names no file is an error rather than an empty plan: a build
+    that meant to carry one and did not would ship a bundle drawing something
+    other than what its check agreed to.
+    """
+    if not path:
+        return ""
+    plan = Path(path)
+    if not plan.is_absolute():
+        plan = root / plan
+    if not plan.is_file():
+        raise ValueError(f"the resolved plan {plan} does not exist")
+    return plan.read_text(encoding="utf-8").strip()
+
+
+def build_resolved_plan_source(plan_json) -> str:
+    """Renders the `resolved_plan` module a bundle carries, or "" for none.
+
+    `plan_json` is the text the capability check wrote, or None when the build
+    ran no check. The plan travels as JSON rather than as generated Rust so the
+    numbers and the ties between them stay exactly as the check wrote them; the
+    renderer parses it with the same types the check used. A raw string carries
+    it, and a plan with `"#` in it is refused rather than emitted broken.
+    """
+    if not plan_json:
+        return ""
+    if '"#' in plan_json:
+        raise ValueError("the resolved plan holds `\"#`, which the bundle cannot carry")
+    return "\n".join(
+        [
+            "/// The plan the capability check resolved for this target.",
+            "///",
+            "/// What each material draws at, what each pass does and how each",
+            "/// texture is stored, as JSON: the device draws exactly this.",
+            "pub mod resolved_plan {",
+            "    /// The plan, as the check wrote it.",
+            '    pub const JSON: &str = r#"' + plan_json + '"#;',
+            "}",
+        ]
+    )
+
+
+# The prefix the resolved plan puts in front of a shader's path: it names the
+# file from the project root, while the asset store names the same file from
+# `res`, which is the name a renderer looks it up by.
+PLAN_RES_PREFIX = ASSETS_DIRECTORY_NAME + "/"
+
+
+def plan_shader_names(plan_json):
+    """Returns the shader names the resolved plan keeps, in its order.
+
+    An empty plan, or one that lists no shaders, keeps none: a build then
+    generates no project shader code at all.
+    """
+    if not plan_json:
+        return []
+    plan = json.loads(plan_json)
+    names = plan.get("shaders") or []
+    if not isinstance(names, list):
+        raise ValueError("the resolved plan's `shaders` is not a list")
+    return [str(name) for name in names]
+
+
+def shader_asset_name(shader_name):
+    """The name a shader ships under, which is what a renderer looks it up by.
+
+    The plan names a shader by its source path from the project root
+    (`res/shaders/x_fragment.hlsl`); the asset store names the same file from
+    its `res` root.
+    """
+    if shader_name.startswith(PLAN_RES_PREFIX):
+        return shader_name[len(PLAN_RES_PREFIX) :]
+    return shader_name
+
+
+def shader_module_name(shader_name):
+    """The Rust module identifier one shader's generated code is written under."""
+    stem = Path(shader_name).name
+    for suffix in (".hlsl", ".wgsl"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    cleaned = "".join(character if character.isalnum() else "_" for character in stem)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = "shader_" + cleaned
+    return cleaned
+
+
+def build_project_shaders_source(shader_modules):
+    """Renders the `project_shaders` module a bundle carries, or "" for none.
+
+    `shader_modules` is one `(module, shader_name)` pair per shader this build
+    generated code for: the identifier its file was written under, and the name
+    the plan kept. Each module is a file beside the table, which is where the
+    build writes what the translator emitted; the table is what the renderer
+    looks a shader up in, by the name its asset carries.
+    """
+    if not shader_modules:
+        return ""
+    lines = [
+        "/// The code this build generated for the project's own shaders.",
+        "///",
+        "/// The renderer draws an instance through the entry whose name matches",
+        "/// its shader asset, and leaves a shader with no entry to the flat tier.",
+        "pub mod project_shaders {",
+    ]
+    for module, shader_name in shader_modules:
+        lines.append(f"    // The {shader_asset_name(shader_name)} shader.")
+        lines.append(f"    mod {module};")
+    lines += [
+        "",
+        "    /// One entry per shader, keyed by the name its asset carries.",
+        "    pub static SHADERS: &[pill_shader_runtime::GeneratedProjectShader] = &[",
+    ]
+    for module, shader_name in shader_modules:
+        lines += [
+            "        pill_shader_runtime::GeneratedProjectShader {",
+            f"            info: &{module}::SHADER_INFO,",
+            f"            fragment: {module}::fragment,",
+            "        },",
+        ]
+    lines += ["    ];", "}"]
+    return "\n".join(lines)
+
+
+def shader_emit_requests(root, plan_json, shader_roots=()):
+    """Returns one emit request per shader the resolved plan keeps.
+
+    A request names the shader's asset name, the two stage files the translator
+    reads and the module its output goes under. The fragment is the WGSL the
+    cook wrote beside the source; the vertex stage is the one the shader's
+    `.meta` names, which may live in the project's `res` or in a linked shader
+    crate's. A stage no root holds is an error rather than a shader drawn flat:
+    the build agreed to draw this shader when it kept it.
+    """
+    requests = []
+    for name in plan_shader_names(plan_json):
+        source = Path(root) / name
+        meta = source.with_suffix(source.suffix + ".meta")
+        if not meta.is_file():
+            raise ValueError(f"the plan keeps {name}, which has no .meta beside it")
+        settings = yaml.safe_load(meta.read_text(encoding="utf-8")) or {}
+        vertex_relative = (settings.get("settings") or {}).get("vertex")
+        if not vertex_relative:
+            raise ValueError(f"{meta} names no vertex stage")
+        fragment = source.with_suffix(".wgsl")
+        if not fragment.is_file():
+            raise ValueError(f"{name} has no cooked {fragment.name} beside it")
+        requests.append(
+            {
+                "asset_name": shader_asset_name(name),
+                "module": shader_module_name(name),
+                "vertex": find_stage_file(root, vertex_relative, shader_roots),
+                "fragment": fragment,
+            }
+        )
+    return requests
+
+
+def find_stage_file(root, relative, shader_roots=()):
+    """Returns the file `relative` names, searching the project before `shader_roots`.
+
+    A stage's path is written from an asset root, so the same name may be the
+    project's own file or one a linked shader crate ships. The project wins,
+    which is how the asset store resolves it too.
+    """
+    candidates = [Path(root) / ASSETS_DIRECTORY_NAME / relative]
+    candidates += [Path(shader_root) / relative for shader_root in shader_roots]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise ValueError(f"no asset root holds {relative}")
+
+
+# The file the build reads to know which shaders to emit, and the directory the
+# emitted modules land in: the table's `mod` lines resolve there.
+SHADER_REQUEST_FILE_NAME = "shader_emit_requests.json"
+SHADER_MODULE_DIRECTORY = Path("src") / "project_shaders"
+
+
+def write_shader_requests(
+    bundle_directory, project_root, plan_json, shader_modules, shader_roots
+):
+    """Writes the emit requests a build runs, and clears modules it left behind.
+
+    This generator does not run the translator: a build does, and it reads this
+    list to know what to emit and where each module goes. A bundle that keeps no
+    shaders gets an empty list and no module directory, so a stale module from an
+    earlier build cannot be linked by accident.
+    """
+    module_directory = bundle_directory / SHADER_MODULE_DIRECTORY
+    requests = []
+    if shader_modules:
+        requests = [
+            {
+                "asset_name": request["asset_name"],
+                "module": request["module"],
+                "vertex": str(request["vertex"]),
+                "fragment": str(request["fragment"]),
+            }
+            for request in shader_emit_requests(project_root, plan_json, shader_roots)
+        ]
+    kept = {f"{request['module']}.rs" for request in requests}
+    if module_directory.is_dir():
+        for stale in module_directory.glob("*.rs"):
+            if stale.name not in kept:
+                stale.unlink()
+    if requests:
+        module_directory.mkdir(parents=True, exist_ok=True)
+    write_if_changed(
+        bundle_directory / SHADER_REQUEST_FILE_NAME,
+        json.dumps(requests, indent=2) + "\n",
+    )
 
 
 def build_logging_literal(logging) -> str:
@@ -912,6 +1469,7 @@ def build_cargo_manifest(
     renderer_arms=None,
     renderer_features=None,
     packs_assets: bool = False,
+    shader_modules=None,
 ) -> str:
     """Builds the generated bundle's Cargo.toml text.
 
@@ -921,6 +1479,9 @@ def build_cargo_manifest(
     `renderer_features` maps a renderer crate to the feature names this build
     turns on in it, from `renderer_features_for_arms`.
     `packs_assets` adds the asset packer the bundle's build script runs.
+    `shader_modules` is one `(module, shader_name)` pair per project shader this
+    build generated code for; the bundle then depends on the crate its table is
+    typed with.
     """
     lines = [
         "[package]",
@@ -937,6 +1498,18 @@ def build_cargo_manifest(
         "pill_player = { path = "
         f'"{manifest_relative_path(bundle_directory, root / RUNTIME_CRATE_DIRECTORY)}" }}',
     ]
+    if shader_modules:
+        # The two crates the project-shader table is typed with: the values a
+        # generated shader is handed, and the window and future an attach entry
+        # point names.
+        lines.append(
+            "pill_shader_runtime = { path = "
+            f'"{manifest_relative_path(bundle_directory, root / SHADER_RUNTIME_CRATE_DIRECTORY)}" }}'
+        )
+        lines.append(
+            "pill_renderer_api = { path = "
+            f'"{manifest_relative_path(bundle_directory, root / RENDERER_API_CRATE_DIRECTORY)}" }}'
+        )
     if managed:
         # The C# bridge, whose backend starts the managed project.
         lines.append(
@@ -1140,6 +1713,9 @@ def build_library_source(
     frame_breakdown: bool = False,
     startup_scene: str = "",
     web: bool = False,
+    build_target=None,
+    resolved_plan_json: str = "",
+    shader_modules=None,
 ) -> str:
     """Builds the generated bundle's src/lib.rs text.
 
@@ -1152,6 +1728,12 @@ def build_library_source(
     `frame_breakdown` is the `frame_breakdown:` key, from `load_frame_breakdown`.
     `web` emits the browser posture's asset fields: a fetched pack instead of
     an embedded one.
+    `resolved_plan_json` is the plan the capability check wrote, or "" when the
+    build ran no check.
+    `shader_modules` is one `(module, shader_name)` pair per project shader this
+    build generated code for, from the plan; the bundle then carries the table
+    the renderer looks a project shader up in, and attaches through the
+    renderer's own project-shader entry point.
     """
     assets_responsibility = (
         [
@@ -1269,21 +1851,57 @@ def build_library_source(
     # device links no GPU crate and the desktop build links no display one.
     for cfg_expression, crate_name in renderer_arms:
         predicate = cfg_predicate(cfg_expression) if cfg_expression else ""
-        if predicate:
-            lines.append(f"    #[cfg({predicate})]")
+        attribute = f"    #[cfg({predicate})]" if predicate else None
+        if attribute:
+            lines.append(attribute)
         if crate_name is None:
             lines.append("    return None;")
             continue
+        # The processor renderer draws a project's own shader from the code this
+        # build generated for it, so its arm attaches through a wrapper that
+        # hands that code over. A GPU renderer builds its pipelines from the
+        # shader sources the pack carries and needs no table.
+        takes_table = bool(shader_modules) and crate_name == PROJECT_SHADER_RENDERER
+        if takes_table:
+            lines += [
+                "    /// Attaches the renderer that draws the project's own shaders",
+                "    /// from the code this build generated for them.",
+                "    ///",
+                "    /// # Safety",
+                "    ///",
+                "    /// The window must outlive the renderer built on it, which is",
+                "    /// what the renderer's own `attach` requires.",
+                "    unsafe fn project_shader_attach(",
+                "        window: pill_renderer_api::RawWindowData,",
+                "        width: u32,",
+                "        height: u32,",
+                "    ) -> pill_renderer_api::AttachFuture {",
+                "        // SAFETY: the caller of this function keeps the window alive",
+                "        // for as long as the renderer draws into it.",
+                "        unsafe {",
+                f"            {crate_name}::attach_with_project_shaders(",
+                "                window, width, height, &project_shaders::SHADERS,",
+                "            )",
+                "        }",
+                "    }",
+            ]
+            if attribute:
+                lines.append(attribute)
+        attach_entry = "project_shader_attach" if takes_table else f"{crate_name}::attach"
         lines += [
             "    return Some(StaticRenderer {",
             f"        init: {crate_name}::register,",
-            f"        attach: {crate_name}::attach,",
+            f"        attach: {attach_entry},",
+            f"        profile: {build_static_profile_field(build_target)},",
             "    });",
         ]
     if not renderer_arms:
         lines.append("    None")
+    lines.append("}")
+    project_shaders_source = build_project_shaders_source(shader_modules)
+    if project_shaders_source:
+        lines += ["", project_shaders_source]
     lines += [
-        "}",
         "",
         "/// The `logging:` section of `project_settings.yaml`.",
         # Skipped for the same reason as the module list: one generated line,
@@ -1292,6 +1910,12 @@ def build_library_source(
         f"const LOGGING: StaticLogging = {build_logging_literal(logging)};",
         "",
     ]
+    target_source = build_build_target_source(build_target)
+    if target_source:
+        lines += ["", target_source]
+    plan_source = build_resolved_plan_source(resolved_plan_json)
+    if plan_source:
+        lines += ["", plan_source]
     lines += [
         "",
         "/// The complete shipping project: modules first, then the project.",
@@ -1530,6 +2154,8 @@ def main() -> int:
     include_local = False
     editor_frontend = DEFAULT_EDITOR_FRONTEND
     rid = "win-x64"
+    build_target_name = ""
+    resolved_plan_path = ""
     positional = []
     index = 0
     while index < len(arguments):
@@ -1568,6 +2194,26 @@ def main() -> int:
             editor_frontend = arguments[index]
         elif argument.startswith("--editor-frontend="):
             editor_frontend = argument[len("--editor-frontend=") :]
+        elif argument == "--build-target":
+            # The target the build selected by name, from the project's
+            # `targets:` map; the bundle carries it as constants.
+            index += 1
+            if index >= len(arguments):
+                print("error: --build-target requires a name", file=sys.stderr)
+                return 2
+            build_target_name = arguments[index]
+        elif argument.startswith("--build-target="):
+            build_target_name = argument[len("--build-target=") :]
+        elif argument == "--resolved-plan":
+            # The plan the capability check wrote for that target; the bundle
+            # carries its JSON so the device draws what the build agreed to.
+            index += 1
+            if index >= len(arguments):
+                print("error: --resolved-plan requires a path", file=sys.stderr)
+                return 2
+            resolved_plan_path = arguments[index]
+        elif argument.startswith("--resolved-plan="):
+            resolved_plan_path = argument[len("--resolved-plan=") :]
         elif argument == "--rid":
             index += 1
             if index >= len(arguments):
@@ -1794,7 +2440,19 @@ def main() -> int:
     module_roots = module_asset_roots(
         root, modules + ([linked_renderer] if linked_renderer else [])
     )
+    # The shader sources a linked renderer draws with live in a crate of their
+    # own, which rides the same pack: the renderer's chain names those shaders
+    # by path, and a shipped build has no module directory to read them from.
+    linked_renderers = [name for _target, name in renderer_arms if name]
+    shader_roots = renderer_shader_asset_roots(root, linked_renderers)
+    module_roots += shader_roots
     packs_assets = assets_directory.is_dir() or bool(module_roots)
+    # The shaders the check kept become the code this build generates for them,
+    # and the table the renderer looks a project shader up in.
+    resolved_plan_json = load_resolved_plan(root, resolved_plan_path)
+    shader_modules = [
+        (shader_module_name(name), name) for name in plan_shader_names(resolved_plan_json)
+    ]
     cargo_manifest = build_cargo_manifest(
         bundle_directory,
         project_root,
@@ -1807,6 +2465,7 @@ def main() -> int:
         renderer_arms=renderer_arms,
         renderer_features=arm_features,
         packs_assets=packs_assets,
+        shader_modules=shader_modules,
     )
     library_source = build_library_source(
         package_name,
@@ -1826,11 +2485,25 @@ def main() -> int:
         frame_breakdown=load_frame_breakdown(project_root),
         startup_scene=load_startup_scene(project_root),
         web=web,
+        build_target=(
+            selected_build_target(project_root, build_target_name)
+            if build_target_name
+            else None
+        ),
+        resolved_plan_json=resolved_plan_json,
+        shader_modules=shader_modules,
     )
     wrote_manifest = write_if_changed(
         bundle_directory / PROJECT_MANIFEST_FILE_NAME, cargo_manifest
     )
     wrote_source = write_if_changed(bundle_directory / "src" / "lib.rs", library_source)
+    write_shader_requests(
+        bundle_directory,
+        project_root,
+        resolved_plan_json,
+        shader_modules,
+        shader_roots,
+    )
     # The build script exists only while there is a `res` to pack; a stale one
     # from the previous project would pack the wrong directory.
     build_script_path = bundle_directory / BUILD_SCRIPT_FILE_NAME
