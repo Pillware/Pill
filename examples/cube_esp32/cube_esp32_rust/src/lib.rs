@@ -3,43 +3,27 @@
 //! # Responsibilities
 //!
 //! - Log `hello` once, when the project starts.
-//! - Built with `rendering`, build the cube's mesh and material in code and add
-//!   the camera, the light and the cube to the world ([`setup`]), spin it every
-//!   frame ([`spin_cube_system`]), and register the ST7789 display the frames go
-//!   to ([`st7789_display_driver`]).
+//! - Built with `rendering`, add the camera, a light and the cube to the world
+//!   ([`setup`]), spin the cube every frame ([`spin_cube_system`]) and register
+//!   the ST7789 display the frames go to ([`st7789_display_driver`]).
 //!
 //! # Design
 //!
-//! Without `rendering` the board has no display output, so the serial console
-//! is the only thing a run shows. Every line starts with `[cube_esp32]`, which
-//! is how you find the project's own lines between ESP-IDF's boot log and the
-//! engine's.
+//! The frontend owns the renderer: each frame it draws into its own RGB565
+//! buffer and lends those pixels to the output registered here. This file says
+//! what to draw, never how a pixel reaches the glass.
 //!
-//! The renderer belongs to the frontend, not to this project. Each frame it
-//! draws the scene this world describes into its own RGB565 buffer, then lends
-//! those pixels to the output registered here. This file says what to draw; the
-//! display driver says how the pixels reach the glass, and never draws a pixel
-//! itself.
+//! Mesh and material are built in code, so the image needs no asset pack. No
+//! line is logged per frame - a console write would steal draw time - so the
+//! runtime's heartbeat and the frame breakdown carry the news instead.
 //!
-//! The project logs nothing per frame: a console write waits until its bytes
-//! are on the wire, so a line every frame costs the board time it could spend
-//! drawing. The runtime's heartbeat says
-//! the frame loop is alive, and the engine's frame breakdown says where the
-//! time goes, both on a slow beat.
-//!
-//! The mesh and the material are built in code rather than read from `res`, so
-//! the device image needs no asset pack and no file system.
-//!
-//! The display exists only in the device build (`target_os = "espidf"`). A
-//! desktop build with this feature still builds the scene, but registers no
-//! output, so nothing shows it; without the feature the project is only the
-//! greeting.
+//! Without `rendering` the project is only the greeting. The display also needs
+//! the device build (`target_os = "espidf"`): a desktop build draws nothing.
 
 // External crates
 use pill_engine::*;
 
-/// The renderer's components, assets and the panel output contract: what the
-/// `rendering` feature draws with.
+/// What the `rendering` feature draws with: components, assets, output contract.
 #[cfg(feature = "rendering")]
 use pill_engine::{system, AssetManager, Query, Res, SystemError, Time, World};
 #[cfg(feature = "rendering")]
@@ -52,11 +36,10 @@ use pill_rendering::{
 #[cfg(all(feature = "rendering", target_os = "espidf"))]
 pub mod st7789_display_driver;
 
-/// Logs the start-up greeting and, built with `rendering`, sets up the cube and
-/// its display.
+/// Logs the greeting and, built with `rendering`, sets up the cube and its
+/// display.
 ///
-/// Returns `0`, or `1` after logging why the cube or its display could not be
-/// set up. The host treats any non-zero status as a failed initialization.
+/// Returns `0`, or `1` after logging why setup failed.
 #[pill_project]
 pub fn init(engine: &mut Engine) -> u32 {
     tracing::info!("[cube_esp32] hello");
@@ -74,17 +57,16 @@ pub fn init(engine: &mut Engine) -> u32 {
 // Constants
 // =============================================================================
 
-/// Spin speed around X, Y and Z, in radians per second: the desktop cube's.
+/// Spin speed around X, Y and Z, in radians per second.
 #[cfg(feature = "rendering")]
 pub const SPIN_RATES_RADIANS_PER_SECOND: [f32; 3] = [0.6, 1.0, 0.3];
 
-/// Where the camera stands: on +Z, looking down -Z at the cube. Closer than the
-/// desktop cube's camera, so the cube fills more of a small panel.
+/// Where the camera stands: on +Z, looking down -Z, close enough to fill a
+/// small panel.
 #[cfg(feature = "rendering")]
 const CAMERA_TRANSLATION: [f32; 3] = [0.0, 0.0, 3.0];
 
-/// The cube's colour, as sRGB channels in `0.0..=1.0`: an orange that stays
-/// readable on a small panel in daylight.
+/// The cube's colour in sRGB, `0.0..=1.0`: orange, readable in daylight.
 #[cfg(feature = "rendering")]
 const CUBE_COLOUR: [f32; 3] = [1.0, 0.55, 0.1];
 
@@ -94,10 +76,8 @@ const BASE_COLOUR_SLOT: &str = "pbr_base";
 
 /// The six faces of the unit cube, as `(normal, tangent, bitangent)`.
 ///
-/// Each face's corners are its centre plus or minus half a tangent and half a
-/// bitangent. The tangent crossed with the bitangent is the normal, so the
-/// corners in the order [`cube_mesh`] takes them wind counter-clockwise when
-/// seen from outside.
+/// A face's corners sit half a tangent and half a bitangent away from its
+/// centre, in the winding [`cube_mesh`] expects.
 #[cfg(feature = "rendering")]
 const CUBE_FACES: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
     ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
@@ -112,17 +92,15 @@ const CUBE_FACES: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
 // Free Functions
 // =============================================================================
 
-/// Registers the renderer's data, adds the camera, the light and the cube, and,
-/// on the ESP32-C6, registers the display the frames go to.
+/// Registers the renderer's data, builds the scene, and on the board registers
+/// the display the frames go to.
 ///
 /// # Errors
 ///
-/// Returns why the scene could not be built - the world has no asset store, or
-/// an entity could not be created - or why the display did not start.
+/// Returns why the scene could not be built, or why the display did not start.
 #[cfg(feature = "rendering")]
 pub fn setup(engine: &mut Engine) -> Result<(), String> {
-    // Step 1: the renderer's components, asset types and the resources its
-    // frame system reads.
+    // Step 1: the renderer's components, assets and resources.
     let status = pill_rendering::register(engine);
     if status != 0 {
         return Err(format!(
@@ -142,15 +120,11 @@ pub fn setup(engine: &mut Engine) -> Result<(), String> {
         let display = St7789Display::take()
             .map_err(|error| format!("the ST7789 display did not start: {error}"))?;
         let transfer_bytes = display.transfer_bytes();
-        #[allow(unreachable_code)]
-        let transfer_bytes = display.transfer_bytes();
         engine
             .world_mut()
             .insert_resource(pill_rendering::PanelOutputSlot::new(display));
-        // The renderer's two buffers are allocated next, and each needs one
-        // free block of `width * height * 2` bytes, so the free heap and its
-        // longest block are what decide whether the display can run. The
-        // settings say how the frames will reach the glass.
+        // The renderer allocates its buffers next, each needing one free block
+        // of `width * height * 2` bytes: the heap below says whether it fits.
         let (free_bytes, largest_free_block_bytes) = free_heap();
         pill_engine::tracing::info!(
             "[cube_esp32] display ready | width={} height={} byte_order={:?} present_mode={:?} transfer_bytes={} free_heap_bytes={} largest_free_block_bytes={}",
@@ -167,15 +141,13 @@ pub fn setup(engine: &mut Engine) -> Result<(), String> {
 }
 
 /// Adds the camera, the light, then the cube with its mesh and material, unless
-/// the world already has them.
-///
-/// The check keeps a second `init` - what a desktop hot reload runs - from
-/// adding a second cube.
+/// the world already has them - a second `init`, as a desktop hot reload runs,
+/// then adds no second cube.
 ///
 /// # Errors
 ///
-/// Returns the engine's entity-creation error as text, or a message when the
-/// world has no `AssetManager` resource.
+/// Returns the entity-creation error as text, or a message when the world has no
+/// `AssetManager` resource.
 #[cfg(feature = "rendering")]
 fn create_scene(world: &mut World) -> Result<(), String> {
     // Step 1: the camera.
@@ -195,9 +167,8 @@ fn create_scene(world: &mut World) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
 
-    // Step 2: the scene's light, aimed down and toward the camera the way the
-    // renderer's key light used to shine. A scene is lit only by what it
-    // declares, so without it the cube draws black.
+    // Step 2: the scene's light, aimed down and toward the camera. A scene is
+    // lit only by what it declares, so without it the cube draws black.
     if Query::<&DirectionalLightComponent>::new(world)
         .iter_mut()
         .next()
@@ -246,16 +217,15 @@ fn create_scene(world: &mut World) -> Result<(), String> {
     Ok(())
 }
 
-/// The unit cube, centred on the origin: four corners and two triangles per
-/// face, so every face carries its own normal.
+/// The unit cube at the origin: four corners and two triangles per face, so
+/// each face has its own normal.
 #[cfg(feature = "rendering")]
 fn cube_mesh() -> Mesh {
     let mut vertices = Vec::with_capacity(CUBE_FACES.len() * 4);
     let mut indices = Vec::with_capacity(CUBE_FACES.len() * 6);
     for (normal, tangent, bitangent) in CUBE_FACES {
         let first_index = vertices.len() as u32;
-        // Corners counter-clockwise from the face's lower left, seen from
-        // outside, with the texture coordinates that go with them.
+        // Corners counter-clockwise from the lower left, seen from outside.
         for (tangent_side, bitangent_side, texture_coordinates) in [
             (-0.5, -0.5, [0.0, 1.0]),
             (0.5, -0.5, [1.0, 1.0]),
@@ -278,10 +248,8 @@ fn cube_mesh() -> Mesh {
     Mesh::from_data("cube", vertices, indices)
 }
 
-/// Spins every drawn entity around X, Y and Z.
-///
-/// The rotation is scaled by the time the frame took, so the cube turns at the
-/// same speed whatever frame rate the panel reaches.
+/// Spins every drawn entity around X, Y and Z, scaled by the frame's time, so
+/// the cube turns at the same speed whatever frame rate the board reaches.
 #[cfg(feature = "rendering")]
 #[system(name = "spin_cube")]
 fn spin_cube_system(

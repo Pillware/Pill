@@ -1,31 +1,26 @@
-# The cube example's ESP32-C6 build.
-#
-# No module is listed. A device image links the embedded renderer for its
-# target either way; built with the project's `rendering` feature, the project
-# registers the renderer's data itself and a panel to show the frames on.
-# Without it the only output is the log on the board's serial console.
+# The cube example's device build. No module is listed: the project registers
+# the renderer's data itself when built with `rendering`, and without it the
+# serial console is the only output.
 
 name: "Cube ESP32"
 build_binary_name: "CubeEsp32Rust"
 version: "0.1.0"
 description: "The cube example for the ESP32-C6: logs hello, and with rendering shows a rotating cube on an ST7789 panel."
 
-# Every few seconds the console gets a block with the frame's time and every
-# step's and system's share of it, which is what this example exists to show:
-# a board's frame rate, explained.
+# Every few seconds the console gets a block with the frame's time and each
+# step's and system's share of it.
 engine:
   frame_breakdown: true
 
 modules: {}
 
-# Every target below builds the same cube; they differ in which board the image
-# is built for and in the tier a material without its own request draws at,
-# which is what makes a flat-against-Gouraud comparison one build apart. `c6`,
-# `c6_xiao` and `s3_xiao` are the physical boards: the `board:` key names the
-# folder under `modules/frontends/pill_embedded/res/` whose settings the build
-# takes, and the project's `build.rs` reads the same name for the panel's pins.
-# The panel is 240x280, so the profile's largest-surface limit is raised from the
-# 240x240 the built-in profile assumes.
+# Every target builds the same cube; they differ in the board and in the tier a
+# material without its own request draws at, which makes a flat-against-Gouraud
+# comparison one build apart. `c6`, `c6_xiao` and `s3_xiao` are the physical
+# boards: `board:` names the folder under `modules/frontends/pill_embedded/res/`
+# the build takes its settings from, and `build.rs` reads the same name for the
+# pins. The panel is 240x280, so the profile's largest surface is raised from
+# the 240x240 it assumes.
 targets:
   c6:
     triple: riscv32imac-esp-espidf
@@ -34,10 +29,8 @@ targets:
     profile: esp32c6
     profile_overrides:
       max_resolution: [240, 280]
-  # The same chip on Seeed's XIAO ESP32C6: 4 MB of flash, one USB-C on the chip's
-  # own USB-Serial-JTAG, and the panel on the D pads. The board folder carries
-  # those differences, and the project's `build.rs` reads the same name to pick
-  # the pins its panel is wired to.
+  # Seeed's XIAO ESP32C6: 4 MB of flash and the panel on the D pads. The board
+  # folder carries those differences and the pins `build.rs` picks.
   c6_xiao:
     triple: riscv32imac-esp-espidf
     board: xiao_esp32c6
@@ -52,9 +45,8 @@ targets:
     profile_overrides:
       max_resolution: [240, 280]
       default_tier: gouraud
-  # The same board with the frame handed over in bands instead of whole: the
-  # overlap a board without PSRAM can still have, and the one this example
-  # compares the whole-frame path against.
+  # The same board handing the frame over in bands instead of whole, for the
+  # comparison against the whole-frame path.
   c6_strips:
     triple: riscv32imac-esp-espidf
     renderer: pill_software_renderer
@@ -62,10 +54,9 @@ targets:
     profile_overrides:
       max_resolution: [240, 280]
       double_buffering: internal_strips
-  # The S3, with and without PSRAM. One triple serves both, so the pair is told
-  # apart by the profile alone: `esp32s3` has no second buffer and
-  # `esp32s3_psram` both has one and draws per pixel, which is the comparison
-  # between the two boards this example exists to settle.
+  # The S3, with and without PSRAM: one triple, so the profile alone tells the
+  # pair apart. `esp32s3` has no second buffer, `esp32s3_psram` has one and draws
+  # per pixel.
   s3:
     triple: xtensa-esp32s3-espidf
     renderer: pill_software_renderer
@@ -78,12 +69,9 @@ targets:
     profile: esp32s3_psram
     profile_overrides:
       max_resolution: [240, 280]
-  # Seeed's XIAO ESP32S3: the same six `D` pads as the XIAO ESP32C6 and the same
-  # octal PSRAM the S3 settings assume, on 8 MB of flash. The board folder
-  # carries the console move and the partition layout, and `build.rs` reads the
-  # same name for the pins. Its profile is the PSRAM one: the second buffer is
-  # what lets the renderer draw a whole frame, where the plain S3 profile draws
-  # it in strips for a board with no room for two.
+  # Seeed's XIAO ESP32S3: the same six `D` pads as the C6 XIAO, 8 MB of flash and
+  # PSRAM. The board folder carries the console move and the partition layout.
+  # The PSRAM profile is the one that draws a whole frame rather than bands.
   s3_xiao:
     triple: xtensa-esp32s3-espidf
     board: xiao_esp32s3
