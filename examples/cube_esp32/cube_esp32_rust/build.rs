@@ -22,16 +22,36 @@ use std::env;
 /// The board this project draws on when the build names none.
 const DEFAULT_BOARD: &str = "ESP32-C6-DevKitC-1-N8";
 
+/// Every board whose panel wiring this project carries, with the `cfg` it sets.
+///
+/// One entry per folder under `modules/frontends/pill_embedded/res/` that this
+/// project is wired for; the driver selects its pins and SPI clock by these
+/// names. Adding a board means a folder, an entry here and a branch in the
+/// driver's `take`.
+const BOARD_WIRINGS: [(&str, &str); 3] = [
+    (DEFAULT_BOARD, "board_devkit_c6"),
+    ("xiao_esp32c6", "board_xiao_c6"),
+    ("xiao_esp32s3", "board_xiao_s3"),
+];
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PILL_EMBEDDED_BOARD");
-    println!("cargo::rustc-check-cfg=cfg(board_xiao)");
-    let board = env::var("PILL_EMBEDDED_BOARD").unwrap_or_default();
-    match board.trim() {
-        "" | DEFAULT_BOARD => {}
-        "xiao_esp32c6" => println!("cargo:rustc-cfg=board_xiao"),
-        other => panic!(
-            "the cube has no panel wiring for board '{other}'; it draws on \
-             {DEFAULT_BOARD} and xiao_esp32c6"
-        ),
+    for (_, configuration) in BOARD_WIRINGS {
+        println!("cargo::rustc-check-cfg=cfg({configuration})");
     }
+    let board = env::var("PILL_EMBEDDED_BOARD").unwrap_or_default();
+    let board = board.trim();
+    let board = if board.is_empty() {
+        DEFAULT_BOARD
+    } else {
+        board
+    };
+    let Some((_, configuration)) = BOARD_WIRINGS.iter().find(|(name, _)| *name == board) else {
+        let known: Vec<&str> = BOARD_WIRINGS.iter().map(|(name, _)| *name).collect();
+        panic!(
+            "the cube has no panel wiring for board '{board}'; it draws on {}",
+            known.join(", ")
+        );
+    };
+    println!("cargo:rustc-cfg={configuration}");
 }

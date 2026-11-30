@@ -71,6 +71,15 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+# The Xtensa backend cannot select an instruction in this crate at
+# `opt-level = "s"` or `1`: `rustc-LLVM ERROR: Cannot select: i32 =
+# Constant<-4096>`, inside its JPEG DCT (esp-rs/rust#275). It reaches every
+# ESP32-S3 image through the renderer's data crate, so that one crate is compiled
+# without optimisation, which the backend copes with; the rest of the image keeps
+# the profile above. Remove this when the esp-rs fork is fixed.
+[profile.release-embedded.package."image"]
+opt-level = 0
+
 # `inventory` marks its `.init_array` constructors only for a fixed list of
 # `target_os` values, and `espidf` is missing from it: an image without this
 # patched copy registers no components, systems or resources at all. The fork

@@ -538,10 +538,17 @@ macro_rules! __do_submit {
                         target_os = "linux",
                         target_os = "android",
                         target_os = "dragonfly",
-                        // Pill: the ESP-IDF device links `.init_array` like any
-                        // other ELF, but upstream's list leaves it out, so no
-                        // `#[component]`/`#[system]` constructor ever runs there.
-                        target_os = "espidf",
+                        // Pill: the ESP-IDF device registers through an ELF
+                        // constructor table, and which one depends on the
+                        // toolchain: ESP-IDF's linker scripts bracket
+                        // `.init_array` on RISC-V, whose gcc is built with
+                        // `--enable-initfini-array`, and `.ctors` on Xtensa,
+                        // whose gcc emits that section - `do_global_ctors` in
+                        // `components/esp_system/startup.c` reads whichever the
+                        // script of that chip brackets. Upstream's list names
+                        // neither, so no `#[component]`/`#[system]` constructor
+                        // ever ran on a device.
+                        all(target_os = "espidf", not(target_arch = "xtensa")),
                         target_os = "freebsd",
                         target_os = "haiku",
                         target_os = "illumos",
@@ -553,6 +560,10 @@ macro_rules! __do_submit {
                     )
                 ),
                 link_section = ".init_array",
+            )]
+            #[cfg_attr(
+                all(target_os = "espidf", target_arch = "xtensa"),
+                link_section = ".ctors",
             )]
             #[cfg_attr(
                 target_family = "wasm",

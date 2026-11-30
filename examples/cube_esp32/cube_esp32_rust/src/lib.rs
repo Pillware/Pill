@@ -142,6 +142,8 @@ pub fn setup(engine: &mut Engine) -> Result<(), String> {
         let display = St7789Display::take()
             .map_err(|error| format!("the ST7789 display did not start: {error}"))?;
         let transfer_bytes = display.transfer_bytes();
+        #[allow(unreachable_code)]
+        let transfer_bytes = display.transfer_bytes();
         engine
             .world_mut()
             .insert_resource(pill_rendering::PanelOutputSlot::new(display));

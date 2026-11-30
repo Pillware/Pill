@@ -12,16 +12,34 @@ not on it, so every constructor was dropped on the device: the image booted,
 
 ## The delta
 
-One line in `src/lib.rs`, in the `.init_array` `cfg_attr` list, next to the
+Two lines in `src/lib.rs`, in the `.init_array` `cfg_attr` list, next to the
 other ELF operating systems:
 
 ```rust
-target_os = "espidf",
+all(target_os = "espidf", not(target_arch = "xtensa")),
+```
+
+and a second arm beside it for the Xtensa chips:
+
+```rust
+#[cfg_attr(
+    all(target_os = "espidf", target_arch = "xtensa"),
+    link_section = ".ctors",
+)]
 ```
 
 Nothing else differs from the published crate. The source is the normalized
 `Cargo.toml` plus `src/` from `inventory-0.3.24.crate`; `Cargo.toml.orig` is
 upstream's own manifest, kept as published.
+
+Why two sections: `do_global_ctors` in ESP-IDF's `components/esp_system/startup.c`
+walks `__init_array_start..__init_array_end`, and each chip's linker script
+brackets those symbols around a different output section - `.init_array` on
+RISC-V, whose gcc is built with `--enable-initfini-array`, and `.ctors` on
+Xtensa, whose gcc emits that section instead. A constructor placed in the
+section the script does not bracket is linked into an orphan section that
+nothing calls: the ESP32-C6 image registered everything, and the ESP32-S3 image
+booted, logged and then stopped with "registered no components or systems".
 
 ## How it is wired
 

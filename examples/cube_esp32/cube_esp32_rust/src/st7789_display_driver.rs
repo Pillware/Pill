@@ -36,9 +36,9 @@
 //!
 //! # Wiring
 //!
-//! Two boards, kept side by side in [`St7789Display::take`] and chosen at
+//! Three boards, kept side by side in [`St7789Display::take`] and chosen at
 //! compile time by `build.rs` from `PILL_EMBEDDED_BOARD` - the same folder name
-//! that picks the board's SDK settings and partition layout. A third board is a
+//! that picks the board's SDK settings and partition layout. A further board is a
 //! folder under `modules/frontends/pill_embedded/res/` plus its pins there.
 //!
 //! **ESP32-C6-DevKitC-1-N8**, the default, wired by GPIO number:
@@ -49,10 +49,10 @@
 //! | GND   | GND      | Ground                                 |
 //! | DIN   | GPIO 7   | SPI data (MOSI)                        |
 //! | CLK   | GPIO 6   | SPI clock (the chip's own SPI2 pin)    |
-//! | CS    | GPIO 18  | Chip select, low while a write runs    |
-//! | DC    | GPIO 19  | Low for a command byte, high for data  |
-//! | RST   | GPIO 20  | Reset, low to reset                    |
-//! | BL    | GPIO 21  | Backlight, driven high                 |
+//! | CS    | GPIO 10  | Chip select, low while a write runs    |
+//! | DC    | GPIO 9   | Low for a command byte, high for data  |
+//! | RST   | GPIO 8   | Reset, low to reset                    |
+//! | BL    | GPIO 5   | Backlight, driven high                 |
 //!
 //! **Seeed Studio XIAO ESP32C6**, wired by its `D` labels: D6, D7, D8 and D9 are
 //! GPIO 16, 17, 19 and 20, so two of the bus pins sit on UART0's pads. The image
@@ -69,6 +69,22 @@
 //! | DC    | D9   | GPIO 20  | Low for a command byte, high for data |
 //! | RST   | D8   | GPIO 19  | Reset                                 |
 //! | BL    | D5   | GPIO 23  | Backlight, driven high                |
+//!
+//! **Seeed Studio XIAO ESP32S3**, the same six `D` pads - but on the S3's own
+//! pin map, where D6 and D7 are GPIO 43 and 44 and D8, D9 and D10 are GPIO 7, 8
+//! and 9. D6 and D7 are UART0's pads here too, so this board's image also keeps
+//! its console on USB-Serial-JTAG, and the clock runs through the GPIO matrix.
+//!
+//! | Panel | XIAO | ESP32-S3 | Role                                  |
+//! | ----- | ---- | -------- | ------------------------------------- |
+//! | VCC   | 3V3  | —        | Power                                 |
+//! | GND   | GND  | —        | Ground                                |
+//! | DIN   | D7   | GPIO 44  | SPI data (MOSI)                       |
+//! | CLK   | D6   | GPIO 43  | SPI clock                             |
+//! | CS    | D10  | GPIO 9   | Chip select                           |
+//! | DC    | D9   | GPIO 8   | Low for a command byte, high for data |
+//! | RST   | D8   | GPIO 7   | Reset                                 |
+//! | BL    | D5   | GPIO 6   | Backlight, driven high                |
 
 // Standard library
 use std::ptr;
@@ -80,8 +96,9 @@ use esp_idf_hal::peripherals::Peripherals;
 use esp_idf_hal::spi::config::{Config, DriverConfig, MODE_0};
 use esp_idf_hal::spi::{Dma, SpiDeviceDriver, SpiDriver};
 use esp_idf_hal::sys::{
-    esp, spi_bus_get_max_transaction_len, spi_device_get_trans_result, spi_device_queue_trans,
-    spi_host_device_t_SPI2_HOST, spi_transaction_t, spi_transaction_t__bindgen_ty_1, EspError,
+    esp, esp_rom_delay_us, spi_bus_get_max_transaction_len, spi_device_get_trans_result,
+    spi_device_queue_trans, spi_host_device_t_SPI2_HOST, spi_transaction_t,
+    spi_transaction_t__bindgen_ty_1, EspError,
 };
 use esp_idf_hal::units::Hertz;
 use pill_rendering::{PanelFrame, PanelOutput, PixelByteOrder};
@@ -120,24 +137,41 @@ pub enum PresentMode {
 }
 
 /// How this panel sends its frames.
+///
+/// Queued is the default: the frame is handed to the SPI DMA and the engine
+/// draws the next one while the panel receives it. The S3 board sends every
+/// frame blocking, because its renderer allocates the frames in PSRAM and the
+/// SPI peripheral's DMA cannot read PSRAM - it transfers zeros and the panel
+/// stays dark while the frame time looks right.
+#[cfg(not(board_xiao_s3))]
 pub const PRESENT_MODE: PresentMode = PresentMode::Queued;
+#[cfg(board_xiao_s3)]
+pub const PRESENT_MODE: PresentMode = PresentMode::Blocking;
 
 /// The SPI clock: the chip's 64 MHz on the DevKitC-1, whose bus pins are the
 /// SPI2 ones it routes directly.
-#[cfg(not(board_xiao))]
+#[cfg(board_devkit_c6)]
 const SPI_CLOCK_HERTZ: u32 = 64_000_000;
 
-/// The SPI clock on the XIAO: 10 MHz, because its bus pins are matrix-routed
-/// and 40 MHz on them left the panel backlit and blank - the start-up
-/// sequence arrived corrupted, so the controller never left its power-on
-/// state. 10 MHz draws.
+/// The SPI clock on the XIAO ESP32C6: 20 MHz, because its bus pins are
+/// matrix-routed and 40 MHz on them left the panel backlit and blank - the
+/// start-up sequence arrived corrupted, so the controller never left its
+/// power-on state. 20 MHz draws.
 ///
-/// A full 240x280 frame is 134,400 bytes, about 107 ms on the wire at this
+/// A full 240x280 frame is 134,400 bytes, about 54 ms on the wire at this
 /// clock, and that transfer is what sets the board's frame rate - drawing the
 /// frame costs 6 ms. Raise this in steps and watch for a blank or speckled
 /// picture; the transfer wait in the frame breakdown says what it buys.
-#[cfg(board_xiao)]
+#[cfg(board_xiao_c6)]
 const SPI_CLOCK_HERTZ: u32 = 20_000_000;
+
+/// The SPI clock on the XIAO ESP32S3: 10 MHz to start with, because its panel
+/// clock is D6, which is GPIO 43 - UART0's pad, so the bus goes through the
+/// GPIO matrix rather than the chip's own SPI pins, exactly as on the C6 XIAO.
+/// Raise it in steps there too: a clock the controller cannot follow corrupts
+/// the start-up sequence and leaves the panel backlit with nothing on it.
+#[cfg(board_xiao_s3)]
+const SPI_CLOCK_HERTZ: u32 = 10_000_000;
 
 /// The longest single SPI transfer the driver asks for, in bytes, and the
 /// DMA size the bus is set up with.
@@ -155,6 +189,15 @@ const TRANSFER_BYTES: usize = 32 * 1024;
 /// waits for the oldest to finish, so the frame still goes out whole, but
 /// less of it overlaps the next frame.
 const QUEUED_TRANSFER_LIMIT: usize = 8;
+
+/// How long the data/command line is given to settle around a command byte,
+/// in microseconds.
+///
+/// The line is switched while the clock is idle, and the controller samples it
+/// on the next clock edge. Without the wait, a parameter byte can be read as a
+/// command: the ESP32-S3 showed this as a window command that never took
+/// effect, with pixels landing in the previous window.
+const COMMAND_SETTLE_MICROS: u32 = 20;
 
 /// Bytes per write when a frame's byte order is not the panel's and every
 /// pixel is swapped through the staging buffer.
@@ -320,21 +363,21 @@ impl St7789Display {
     /// connected does not fail here: SPI writes are not acknowledged.
     pub fn take() -> Result<Self, EspError> {
         // Step 1: the bus and the pins of the board this image was built
-        // for. Both wirings are here, so neither board's build edits this
-        // file; `build.rs` picks one from `PILL_EMBEDDED_BOARD`. The device's
-        // queue holds as many transfers as the driver keeps in flight.
+        // for. Every wiring this project carries is here, so no board's build
+        // edits this file; `build.rs` picks one from `PILL_EMBEDDED_BOARD`. The
+        // device's queue holds as many transfers as the driver keeps in flight.
         let peripherals = Peripherals::take()?;
         let pins = peripherals.pins;
-        #[cfg(not(board_xiao))]
+        #[cfg(board_devkit_c6)]
         let (clock, data, chip_select, data_command_pin, reset_pin, backlight_pin) = (
             pins.gpio6.downgrade_output(),
             pins.gpio7.downgrade_output(),
-            pins.gpio18.downgrade_output(),
-            pins.gpio19.downgrade_output(),
-            pins.gpio20.downgrade_output(),
-            pins.gpio21.downgrade_output(),
+            pins.gpio10.downgrade_output(),
+            pins.gpio9.downgrade_output(),
+            pins.gpio8.downgrade_output(),
+            pins.gpio5.downgrade_output(),
         );
-        #[cfg(board_xiao)]
+        #[cfg(board_xiao_c6)]
         let (clock, data, chip_select, data_command_pin, reset_pin, backlight_pin) = (
             pins.gpio16.downgrade_output(),
             pins.gpio17.downgrade_output(),
@@ -342,6 +385,15 @@ impl St7789Display {
             pins.gpio20.downgrade_output(),
             pins.gpio19.downgrade_output(),
             pins.gpio23.downgrade_output(),
+        );
+        #[cfg(board_xiao_s3)]
+        let (clock, data, chip_select, data_command_pin, reset_pin, backlight_pin) = (
+            pins.gpio43.downgrade_output(),
+            pins.gpio44.downgrade_output(),
+            pins.gpio9.downgrade_output(),
+            pins.gpio8.downgrade_output(),
+            pins.gpio7.downgrade_output(),
+            pins.gpio6.downgrade_output(),
         );
         let spi = SpiDeviceDriver::new_single(
             peripherals.spi2,
@@ -403,6 +455,48 @@ impl St7789Display {
         self.transfer_bytes
     }
 
+    /// Switches the backlight off and on `count` times, a quarter second each
+    /// way, and leaves it on.
+    ///
+    /// The one pin whose effect is visible without the panel cooperating, so it
+    /// says whether this driver's pin writes reach the board at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ESP-IDF error of the first pin change that failed.
+    pub fn blink_backlight(&mut self, count: u32) -> Result<(), EspError> {
+        for _ in 0..count {
+            self._backlight.set_low()?;
+            FreeRtos::delay_ms(250);
+            self._backlight.set_high()?;
+            FreeRtos::delay_ms(250);
+        }
+        Ok(())
+    }
+
+    /// Fills the whole panel with one RGB565 colour, without the renderer.
+    ///
+    /// The bluntest wiring check: a panel that shows the colour has working
+    /// data, clock, chip-select, data/command and reset lines. Garbage instead
+    /// of a flat colour means the bytes are arriving but framed wrongly, and
+    /// nothing at all means they are not arriving. `fill(0xF800)` is red,
+    /// `0x07E0` green, `0x001F` blue.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ESP-IDF error of the first write that failed.
+    pub fn fill(&mut self, colour: u16) -> Result<(), EspError> {
+        let mut row = [0u8; DISPLAY_WIDTH as usize * 2];
+        for pixel in row.chunks_exact_mut(2) {
+            pixel.copy_from_slice(&colour.to_be_bytes());
+        }
+        self.start_memory_write(0, DISPLAY_HEIGHT)?;
+        for _ in 0..DISPLAY_HEIGHT {
+            self.spi.write(&row)?;
+        }
+        Ok(())
+    }
+
     /// Sends the start-up sequence: out of sleep, 16-bit pixels in the
     /// byte order the settings name, portrait, inverted for IPS glass,
     /// display on.
@@ -432,16 +526,37 @@ impl St7789Display {
 
     /// Sends one command byte, then its parameters as data.
     ///
+    /// Each switch of the data/command line waits a moment: the line has to
+    /// settle while the clock is idle, or the controller samples the wrong
+    /// level and reads a parameter as a command byte - which on this board
+    /// showed as a window command that never took effect, and pixels landing
+    /// in the previous window.
+    ///
     /// # Errors
     ///
     /// Returns the ESP-IDF error of the write or the pin change that failed.
     fn command(&mut self, command: u8, parameters: &[u8]) -> Result<(), EspError> {
         self.data_command.set_low()?;
         self.spi.write(&[command])?;
+        self.settle_command_line()?;
         if !parameters.is_empty() {
             self.data_command.set_high()?;
             self.spi.write(parameters)?;
+            self.settle_command_line()?;
         }
+        Ok(())
+    }
+
+    /// Waits the time the data/command line needs to settle.
+    ///
+    /// # Errors
+    ///
+    /// Currently always succeeds; the signature matches the callers so a
+    /// later busy-wait with a failure can be added in one place.
+    fn settle_command_line(&mut self) -> Result<(), EspError> {
+        // SAFETY: the ROM's busy-wait reads no memory and may be called
+        // from any context.
+        unsafe { esp_rom_delay_us(COMMAND_SETTLE_MICROS) };
         Ok(())
     }
 
@@ -481,8 +596,14 @@ impl St7789Display {
         self.data_command.set_high()
     }
 
-    /// Sends a frame stored in the panel's byte order straight from its
-    /// memory, waiting for each transfer.
+    /// Sends a frame stored in the panel's byte order by copying it through the
+    /// staging buffer, one transfer at a time, and waiting for each.
+    ///
+    /// The copy is what makes this path safe: the SPI peripheral's DMA cannot
+    /// read a frame the renderer allocated in PSRAM - it sends zeros, which
+    /// paints the panel black for the length of a real transfer - while the
+    /// staging buffer is small enough to stay in internal RAM. A board without
+    /// PSRAM pays one extra copy of the frame; a board with it needs the copy.
     ///
     /// # Errors
     ///
@@ -490,9 +611,14 @@ impl St7789Display {
     /// the frame is not sent.
     fn send_frame_blocking(&mut self, frame: PanelFrame<'_>) -> Result<(), EspError> {
         self.start_memory_write(frame.first_row, frame.height)?;
-        let bytes: &[u8] = bytemuck::cast_slice(frame.pixels);
-        for transfer in bytes.chunks(self.transfer_bytes) {
-            self.spi.write(transfer)?;
+        if self.staging.is_empty() {
+            self.staging = vec![0; STAGING_BYTES / 4];
+        }
+        let staging_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.staging);
+        let frame_bytes: &[u8] = bytemuck::cast_slice(frame.pixels);
+        for run in frame_bytes.chunks(STAGING_BYTES) {
+            staging_bytes[..run.len()].copy_from_slice(run);
+            self.spi.write(&staging_bytes[..run.len()])?;
         }
         Ok(())
     }

@@ -1,0 +1,18 @@
+# Embedded build settings for the Seeed Studio XIAO ESP32S3.
+#
+# The S3's own settings are `res/esp32s3/sdk_config`, layered under this file;
+# everything there that names no board applies here too, including the 8 MB flash
+# chip and the octal PSRAM this board also carries. Build for it with
+# `PILL_EMBEDDED_BOARD=xiao_esp32s3`, or with a target whose `board:` names it.
+
+# The console on the chip's own USB-Serial-JTAG rather than UART0. The panel is
+# wired to the D6 and D7 pads, which are GPIO 43 and 44 - UART0's pins on this
+# board - so every log byte sent there would arrive on the panel's clock line.
+# The board has one USB-C, which carries both the flash and this console; ROM
+# messages still go out on UART0 at boot, while the panel is held in reset.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# PSRAM is left to the chip settings (`res/esp32s3/sdk_config`), and its octal
+# part at 80 MHz is what this board answers to: IDF reports 8 MB and its memory
+# test passes. Quad mode does not - the chip reads back no ID at all
+# (0xffffff) - so a board file that overrides the mode breaks the boot.

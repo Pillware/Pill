@@ -20,29 +20,31 @@ no CLR.
 
 ## Wire the panel
 
-Only needed for `rendering`. Both wirings live in
+Only needed for `rendering`. Every wiring this example carries lives in
 `src/st7789_display_driver.rs`, picked by the target's `board:` key rather than
-by editing the file:
+by editing the file. The two XIAO boards are wired to the same six `D` pads; the
+GPIO behind each pad differs, which is what the third column of that table shows:
 
-| Panel | ESP32-C6-DevKitC-1 | XIAO ESP32C6 | Role                                  |
-| ----- | ------------------ | ------------ | ------------------------------------- |
-| VCC   | 3V3                | 3V3          | Power                                 |
-| GND   | GND                | GND          | Ground                                |
-| DIN   | GPIO 7             | D7 (GPIO 17) | SPI data (MOSI)                       |
-| CLK   | GPIO 6             | D6 (GPIO 16) | SPI clock                             |
-| CS    | GPIO 10            | D10 (GPIO 18)| Chip select                           |
-| DC    | GPIO 9             | D9 (GPIO 20) | Low for a command byte, high for data |
-| RST   | GPIO 8             | D8 (GPIO 19) | Reset                                 |
-| BL    | GPIO 5             | D5 (GPIO 23) | Backlight, driven high                |
+| Panel | ESP32-C6-DevKitC-1 | XIAO ESP32C6 | XIAO ESP32S3 | Role                                  |
+| ----- | ------------------ | ------------ | ------------ | ------------------------------------- |
+| VCC   | 3V3                | 3V3          | 3V3          | Power                                 |
+| GND   | GND                | GND          | GND          | Ground                                |
+| DIN   | GPIO 7             | D7 (GPIO 17) | D7 (GPIO 44) | SPI data (MOSI)                       |
+| CLK   | GPIO 6             | D6 (GPIO 16) | D6 (GPIO 43) | SPI clock                             |
+| CS    | GPIO 10            | D10 (GPIO 18)| D10 (GPIO 9) | Chip select                           |
+| DC    | GPIO 9             | D9 (GPIO 20) | D9 (GPIO 8)  | Low for a command byte, high for data |
+| RST   | GPIO 8             | D8 (GPIO 19) | D8 (GPIO 7)  | Reset                                 |
+| BL    | GPIO 5             | D5 (GPIO 23) | D5 (GPIO 6)  | Backlight, driven high                |
 
 On the DevKitC-1, GPIO 5, 8 and 9 are strapping pins, which the panel drives
 once the chip has booted.
 
-Two of the XIAO's pads are UART0's on the chip (GPIO 16 and 17), which is why
-that board's settings move the console to its USB-Serial-JTAG
-(`modules/frontends/pill_embedded/res/xiao_esp32c6/sdk_config`): every log line
-would otherwise arrive on the panel's clock line. Read the log on the same USB-C
-cable you flash through.
+Both XIAO boards put two of the panel's lines on pads the chip also uses for
+UART0 (GPIO 16 and 17 on the C6, GPIO 43 and 44 on the S3), which is why their
+settings files move the console to the chip's USB-Serial-JTAG
+(`modules/frontends/pill_embedded/res/xiao_esp32c6/sdk_config` and
+`res/xiao_esp32s3/sdk_config`): every log line would otherwise arrive on the
+panel's clock line. Read the log on the same USB-C cable you flash through.
 
 ## Build the image
 
@@ -64,6 +66,9 @@ python devops/ci_cd/build_shipping.py --project examples/cube_esp32/cube_esp32_r
 
 # The same on the XIAO ESP32C6.
 python devops/ci_cd/build_shipping.py --project examples/cube_esp32/cube_esp32_rust --target c6_xiao --features rendering
+
+# And on the XIAO ESP32S3, whose build needs the Xtensa toolchain (see below).
+python devops/ci_cd/build_shipping.py --project examples/cube_esp32/cube_esp32_rust --target s3_xiao --features rendering
 ```
 
 `--features rendering` turns on two features with one name: the project's own,
@@ -74,15 +79,32 @@ The target's `board:` key names a folder under
 `modules/frontends/pill_embedded/res/`, which carries the settings that board
 changes and its own partition layout, and the same name reaches the project's
 `build.rs` as `PILL_EMBEDDED_BOARD`, which picks the panel's pins. `c6` is the
-DevKitC-1 (8 MB flash, UART console at 921600); `c6_xiao` is the XIAO (4 MB
+DevKitC-1 (8 MB flash, UART console at 921600); `c6_xiao` is the C6 XIAO (4 MB
 flash, so the app sits in a 3 MB factory partition, console on the chip's own
-USB-Serial-JTAG). A board with no target yet is one `board:` line away, under a
-name you choose:
+USB-Serial-JTAG); `s3_xiao` is the S3 XIAO (8 MB flash, a 4 MB app and 3 MB of
+project space, the same console move, and the PSRAM renderer profile, whose
+second buffer lets it draw a whole frame instead of bands). A board with no
+target yet is one `board:` line away, under a name you choose:
 
 ```powershell
 $env:PILL_EMBEDDED_BOARD = "xiao_esp32c6"
 python devops/ci_cd/build_shipping.py --project examples/cube_esp32/cube_esp32_rust --target c6 --features rendering
 ```
+
+The S3 is Xtensa, not RISC-V, so its build needs the Xtensa compiler on `PATH`
+as well (`~/.espressif/tools/xtensa-esp32s3-elf/<version>/xtensa-esp32s3-elf/bin`,
+12.2.0 for ESP-IDF 5.1.3) and a `cargo +esp` toolchain that can generate Xtensa
+code. The espup toolchains from 1.94.0.0 to 1.95.0.0 cannot - their LLVM 21
+backs out with `rustc-LLVM ERROR: Cannot select` on this workspace
+(`esp-rs/rust#275`, `#277`, `#281`) - so the toolchain here is 1.93.0.0
+(`espup install --toolchain-version 1.93.0.0`) until the fork is fixed. On
+RISC-V either works, so the C6 targets are unaffected.
+
+Even on 1.93.0.0 one crate trips a second backend bug: `image`, which reaches
+every image through the renderer's data crate, dies on its JPEG DCT
+(`Cannot select: i32 = Constant<-4096>`). `modules/frontends/pill_embedded/Cargo.toml`
+therefore compiles that one crate at `opt-level = 0`; remove that override once
+the fork is fixed.
 
 The bundle lands in `examples/cube_esp32/cube_esp32_rust/build/<date>/` (or the
 folder `PILL_ARTIFACTS_DIR` names): the image `CubeEsp32Rust.elf`,
@@ -92,8 +114,9 @@ folder `PILL_ARTIFACTS_DIR` names): the image `CubeEsp32Rust.elf`,
 
 Flash the bundle's bootloader and partition table with the image, not the image
 alone, so the board runs the layout the build declared. Replace `COM4` with your
-board's port, and `--flash-size` with the board's flash chip (`8mb` for the
-DevKitC-1, `4mb` for the XIAO):
+board's port, `--chip` with the chip (`esp32c6`, or `esp32s3` for the S3 XIAO)
+and `--flash-size` with the board's flash chip (`8mb` for the DevKitC-1 and the
+S3 XIAO, `4mb` for the C6 XIAO):
 
 ```powershell
 $env:BUNDLE = "examples/cube_esp32/cube_esp32_rust/build/<date>"
@@ -103,8 +126,9 @@ espflash flash --before default-reset --chip esp32c6 --port COM4 --flash-size 8m
 A board that never ran a Pill image is erased once first:
 `espflash erase-flash --chip esp32c6 --port COM4 --before default-reset`.
 
-On the XIAO the console is the chip's own USB-Serial-JTAG, so `--monitor-baud`
-does not matter there — reading the port at 921600 simply works.
+On either XIAO the console is the chip's own USB-Serial-JTAG, so
+`--monitor-baud` does not matter there — reading the port at 921600 simply
+works.
 
 The console's UART runs at 921600 baud, not the usual 115200, so the frame
 loop waits less on the serial line
@@ -124,8 +148,8 @@ constants and nothing in the renderer:
 | Setting                 | Default          | What it decides                                                                                                   |
 | ----------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `DISPLAY_BYTE_ORDER`    | `HighByteFirst`  | The byte order the panel reads; the renderer stores its pixels in it, so a frame goes out with no copy. `LowByteFirst` also switches an ST7789 through RAMCTRL - check the colours, not every module honours it over SPI |
-| `PRESENT_MODE`          | `Queued`         | `Queued` hands the frame to the SPI DMA and lets the next frame start; `Blocking` waits for every transfer, for a chip or bus without DMA |
-| `SPI_CLOCK_HERTZ`       | 64 MHz / 20 MHz  | The SPI clock, one constant per board: the DevKitC-1's directly-routed bus pins take 64 MHz; the XIAO's matrix-routed ones 20 MHz, where 40 MHz left the panel blank. A clock the panel cannot follow corrupts the start-up sequence and leaves the panel backlit with nothing on it |
+| `PRESENT_MODE`          | `Queued`, `Blocking` on the S3 | `Queued` hands the frame to the SPI DMA and lets the next frame start; `Blocking` waits for every transfer, for a chip or bus without DMA, or for a board whose frames the DMA cannot read (the S3's live in PSRAM, so that board copies each frame through internal RAM and sends it blocking) |
+| `SPI_CLOCK_HERTZ`       | 64 / 20 / 10 MHz | The SPI clock, one constant per board: the DevKitC-1's directly-routed bus pins take 64 MHz, the C6 XIAO's matrix-routed ones 20 MHz (40 MHz there left the panel blank), and the S3 XIAO starts at 10 MHz, on a clock pin that also goes through the matrix. A clock the panel cannot follow corrupts the start-up sequence and leaves the panel backlit with nothing on it |
 | `TRANSFER_BYTES`        | 32 KB            | The longest single transfer; the driver uses the bus's own limit when that is smaller                            |
 | `QUEUED_TRANSFER_LIMIT` | 8                | Transfers kept in flight at once; a 240x280 frame in 32 KB transfers needs five                                  |
 
@@ -172,11 +196,13 @@ The engine guide's profiling page explains every row, beside its own filled-in
 block.
 
 On the ESP32-C6 the cube runs at about 50 frames a second on the DevKitC-1 and
-about 16 on the XIAO: drawing takes 5 to 6 ms at the flat tier the C6 profile
+about 16 on the C6 XIAO: drawing takes 5 to 6 ms at the flat tier the C6 profile
 defaults to, and nearly all of the rest of the frame is the picture on the wire.
 That transfer is 8 ms at 64 MHz, which the DevKitC-1 gets from its
-directly-routed bus pins, and 54 ms at the 20 MHz the XIAO's matrix-routed pins
-take — 40 MHz there left the panel backlit and blank. The cube
+directly-routed bus pins, and 54 ms at the 20 MHz the C6 XIAO's matrix-routed
+pins take — 40 MHz there left the panel backlit and blank. The S3 XIAO runs at
+about 8 frames a second at the 10 MHz it starts with, 106 ms of the frame on the
+wire; raise its clock in steps once the picture is right. The cube
 turns at the same speed whatever frame rate the board reaches, because the spin
 is scaled by each frame's time.
 
