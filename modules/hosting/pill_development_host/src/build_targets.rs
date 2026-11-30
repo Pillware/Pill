@@ -48,8 +48,8 @@ use serde::Deserialize;
 pub struct BuildTarget {
     /// The triple this target builds for, or `None` for the host.
     pub(crate) triple: Option<String>,
-    /// The board folder under `modules/frontends/pill_embedded/res/` whose
-    /// settings an embedded build of this target reads, or `None` for the
+    /// The board folder under `modules/frontends/pill_embedded/res/board_configs/`
+    /// whose settings an embedded build of this target reads, or `None` for the
     /// default board. A host target never names one.
     pub(crate) board: Option<String>,
     /// The renderer that draws on this target.

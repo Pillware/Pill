@@ -1,4 +1,7 @@
-# Embedded build settings for the shipping binary.
+# The shared embedded build settings, which are also the
+# ESP32-C6-DevKitC-1-N8 board's own. Every embedded build reads this file
+# first; a build for another board then layers that board's `sdk_config` over
+# it.
 #
 # The main task runs the whole start-up on one stack: telemetry, the embedded
 # asset pack, the ECS and the project. ESP-IDF's default 3.5 KB overflows

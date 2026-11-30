@@ -64,12 +64,14 @@
 #   refuses an output directory longer than 88 characters on Windows; the
 #   artifacts still land under the project.
 #
-#   Two boards of one chip differ in the flash chip and the console port, so the
-#   per-board settings live in a folder of their own under
-#   `modules/frontends/pill_embedded/res/`: `ESP32-C6-DevKitC-1-N8` is the C6 board
-#   this project is written for and the default, and `xiao_esp32c6` adds the
-#   settings the Seeed XIAO ESP32C6 changes to the chip's and carries its own
-#   partition layout. A target names its board with `board:` in
+#   Boards differ in the flash chip, the console port and PSRAM, so the per-board
+#   settings live in a folder of their own under
+#   `modules/frontends/pill_embedded/res/board_configs/`. `esp32_c6_devkitc_1_n8`
+#   (the ESP32-C6-DevKitC-1-N8) is the C6 board this project is written for and
+#   the default, and its settings are the shared ones every build starts from.
+#   Every other board (`xiao_esp32c6`, `xiao_esp32s3`, `xiao_esp32s3_psram`) adds
+#   what it changes over them and carries its own partition layout. A target
+#   names its board with `board:` in
 #   `project_settings.yaml`, and `PILL_EMBEDDED_BOARD` names one for a build with
 #   no target or overrides the target's.
 #
@@ -227,44 +229,29 @@ CHIP_BY_TARGET = {
     "xtensa-esp32s3-espidf": "esp32s3",
 }
 
-# The embedded build's SDK config defaults. Each board of a chip has a folder of
-# its own under `res/`, holding the settings that board changes and its partition
-# layout; `ESP32-C6-DevKitC-1-N8` is the C6 board this project is written for and
-# the default.
-EMBEDDED_SDKCONFIG_DEFAULTS = (
-    Path("modules")
-    / "frontends"
-    / "pill_embedded"
-    / "res"
-    / "ESP32-C6-DevKitC-1-N8"
-    / "sdk_config"
-)
-
-# The defaults only a chip needs, added after the shared file above for the chip
-# its own target builds for. The S3 carries PSRAM and puts its console on other
-# pins than the C6, and a board without PSRAM must not be built with it turned
-# on: a settings file for one chip would be wrong for the other.
-EMBEDDED_SDKCONFIG_CHIP_DEFAULTS = {
-    "esp32s3": Path("modules")
-    / "frontends"
-    / "pill_embedded"
-    / "res"
-    / "esp32s3"
-    / "sdk_config",
-}
-
-# The embedded target's partition layout. It has to travel with the defaults as an
-# absolute path (see `write_embedded_sdkconfig_defaults`), and it is copied into
-# the bundle so a bare board can be flashed from it, under the name it has here.
+# Where the board settings live. Each board has a folder of its own here, holding
+# its `sdk_config` and its partition layout (`memory_partitions_config.csv`); the
+# layout has to travel with the defaults as an absolute path (see
+# `write_embedded_sdkconfig_defaults`), and it is copied into the bundle so a bare
+# board can be flashed from it, under the name it has here.
 #
-# The folder under `res/` is the board: `ESP32-C6-DevKitC-1-N8` is the C6 board
-# this project is written for, whose 8 MB flash and UART console the shared
-# settings assume. A board that changes either names its folder in
-# `PILL_EMBEDDED_BOARD`, and its own `sdk_config` is layered over the chip's and
-# its own `memory_partitions_config.csv` replaces this one.
-EMBEDDED_RES_DIRECTORY = Path("modules") / "frontends" / "pill_embedded" / "res"
+# `esp32_c6_devkitc_1_n8` is the C6 board this project is written for and the
+# default, so its `sdk_config` holds the shared settings, including the 8 MB
+# flash and UART console they assume. Another board names its folder in
+# `PILL_EMBEDDED_BOARD`: its own `sdk_config` is layered over the shared settings
+# and its own layout replaces the default board's. Chip settings such as the S3's
+# PSRAM live in the board files of that chip, because a board without PSRAM must
+# not be built with it turned on.
+EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
+    Path("modules") / "frontends" / "pill_embedded" / "res" / "board_configs"
+)
 EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
-EMBEDDED_DEFAULT_BOARD = "ESP32-C6-DevKitC-1-N8"
+EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
+
+# The embedded build's shared SDK config defaults: the default board's own file.
+EMBEDDED_SDKCONFIG_DEFAULTS = (
+    EMBEDDED_BOARD_CONFIGS_DIRECTORY / EMBEDDED_DEFAULT_BOARD / "sdk_config"
+)
 
 # The variable ESP-IDF's own export scripts set that tells `esp-idf-sys` to build
 # against the caller's checkout. The compiler on `PATH`, the Python environment and
@@ -282,7 +269,7 @@ def embedded_board() -> str:
 
 def embedded_board_directory(repository_root: Path) -> Path:
     """The folder holding this board's settings, defaults file and layout."""
-    return repository_root / EMBEDDED_RES_DIRECTORY / embedded_board()
+    return repository_root / EMBEDDED_BOARD_CONFIGS_DIRECTORY / embedded_board()
 
 
 def embedded_partition_csv(repository_root: Path) -> Path:
@@ -628,22 +615,9 @@ def write_embedded_sdkconfig_defaults(
         return None
     overlay = target_directory / "pill-sdkconfig.defaults"
     content = settings.read_text(encoding="utf-8").rstrip("\n") + "\n"
-    # The chip's own settings come after the shared ones, so a value both name -
-    # the console pins, say - is read as the chip's. A chip with no file of its
-    # own is built from the shared settings alone.
-    chip_file = EMBEDDED_SDKCONFIG_CHIP_DEFAULTS.get(CHIP_BY_TARGET.get(target, ""))
-    if chip_file is not None:
-        chip_settings = repository_root / chip_file
-        if chip_settings.is_file():
-            content += "\n" + chip_settings.read_text(encoding="utf-8").rstrip("\n") + "\n"
-        else:
-            print(
-                f"  sdkconfig: {chip_file.as_posix()} is missing; {target} is built "
-                "from the shared settings alone",
-                file=sys.stderr,
-            )
-    # The board's settings come last of all, and only for a board that is not the
-    # default: the shared file is already the default board's own.
+    # The board's settings come after the shared ones, so a value both name - the
+    # console port, say - is read as the board's. Only a board that is not the
+    # default has a file to add: the shared file is already the default board's.
     board = embedded_board()
     if board != EMBEDDED_DEFAULT_BOARD:
         board_file = embedded_board_directory(repository_root) / "sdk_config"
@@ -2001,8 +1975,9 @@ def build_target_triple(entry: Dict[str, object]) -> Optional[str]:
 def select_board(entry: Dict[str, object]) -> None:
     """Points the build at the board a target names, unless the caller named one.
 
-    A target's `board:` is the folder under `modules/frontends/pill_embedded/res/`
-    whose `sdk_config` and layout the image is built with, and whose name reaches
+    A target's `board:` is the folder under
+    `modules/frontends/pill_embedded/res/board_configs/` whose `sdk_config` and
+    layout the image is built with, and whose name reaches
     the project's own build script as `PILL_EMBEDDED_BOARD` - that is how the
     project knows which pins its panel is wired to. The environment wins over the
     target, because it is the caller's deliberate override for one build.

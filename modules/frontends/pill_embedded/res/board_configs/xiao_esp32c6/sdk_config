@@ -1,6 +1,6 @@
 # Embedded build settings for the Seeed Studio XIAO ESP32C6.
 #
-# The C6's own settings are `res/ESP32-C6-DevKitC-1-N8/sdk_config`, layered under this file;
+# The C6's own settings are `../esp32_c6_devkitc_1_n8/sdk_config`, layered under this file;
 # this one changes the two things the board changes. Build for it with
 # `PILL_EMBEDDED_BOARD=xiao_esp32c6`.
 

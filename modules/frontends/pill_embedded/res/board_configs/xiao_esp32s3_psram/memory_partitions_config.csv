@@ -1,0 +1,14 @@
+# Partition layout of the shipping embedded image on the Seeed Studio XIAO
+# ESP32S3 with PSRAM turned on, on this board's 8 MB of flash. It is the same
+# layout as `../xiao_esp32s3`. Like the DevKitC-1 layout, it has one
+# factory app and no OTA (over-the-air update) slots. The app is 4 MB, as on the
+# DevKitC-1, so an image that links the embedded renderer fits. The data
+# partition is reserved for project content (asset packs and anything else the
+# finished project needs on the board). The last 960 KB of the flash stay
+# unused.
+#
+# Name,   Type, SubType, Offset,   Size,
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  4M,
+data,     data, spiffs,  0x410000, 3M,

@@ -33,8 +33,8 @@ means editing the file. Both XIAOs use the same six `D` pads:
 
 On the DevKitC-1, GPIO 5, 8 and 9 are strapping pins, driven by the panel once the
 chip has booted. Both XIAOs wire the panel onto UART0's pads (GPIO 16/17 and
-43/44), so their settings in `modules/frontends/pill_embedded/res/` move the
-console to USB-Serial-JTAG: read the log over the same USB-C cable you flash with.
+43/44), so their settings in `modules/frontends/pill_embedded/res/board_configs/`
+move the console to USB-Serial-JTAG: read the log over the same USB-C cable you flash with.
 
 ## Build the image
 
@@ -57,13 +57,15 @@ the XIAOs. `--features rendering` turns on two features of that name: the
 project's, which builds the cube and registers the panel, and the embedded
 frontend's, which attaches the renderer with no window and hands it every frame.
 
-A target's `board:` names a folder under `modules/frontends/pill_embedded/res/`
-with the board's settings and partition layout, and reaches the project's
+A target's `board:` names a folder under
+`modules/frontends/pill_embedded/res/board_configs/` with the board's settings and partition layout, and reaches the project's
 `build.rs` as `PILL_EMBEDDED_BOARD`, which picks the pins. `c6` is the DevKitC-1
 (8 MB flash, UART console at 921600), `c6_xiao` the C6 XIAO (4 MB, so a 3 MB app
 partition, console on USB-Serial-JTAG), `s3_xiao` the S3 XIAO (8 MB, a 4 MB app
 and 3 MB of project space, and the PSRAM profile whose second buffer draws whole
-frames rather than bands). A new board is a `board:` line plus its own folder;
+frames rather than bands). The S3 XIAO has two folders: `xiao_esp32s3` leaves its
+PSRAM off and `xiao_esp32s3_psram` turns it on. `s3` builds the first, `s3_psram`
+and `s3_xiao` the second. A new board is a `board:` line plus its own folder;
 `PILL_EMBEDDED_BOARD` set by hand overrides the target for one build.
 
 The bundle lands in the project's `build/<date>/`, or where

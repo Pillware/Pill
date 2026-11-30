@@ -32,7 +32,7 @@
 //! Three boards, chosen at compile time by `build.rs` from
 //! `PILL_EMBEDDED_BOARD` - the same name that picks the board's SDK settings and
 //! partition layout. A further board is a folder under
-//! `modules/frontends/pill_embedded/res/` plus its pins in
+//! `modules/frontends/pill_embedded/res/board_configs/` plus its pins in
 //! [`St7789Display::take`].
 //!
 //! **ESP32-C6-DevKitC-1-N8** (the default), by GPIO:

@@ -43,6 +43,7 @@ EXAMPLE USAGE
 """
 
 import importlib.util
+import os
 import shutil
 import sys
 import tempfile
@@ -547,24 +548,42 @@ def main() -> int:
             and 'pub const JSON: &str = r#"{"target": "board_c6"' in with_plan,
         )
 
-        # Each chip is built from the shared SDK settings plus its own: the S3
-        # turns PSRAM on and moves the console, and the C6 must not inherit any
-        # of it, because the C6 has no PSRAM to turn on.
-        def overlay_for(triple: str) -> str:
-            target_directory = root / f"overlay-{triple}"
-            written = build_shipping.write_embedded_sdkconfig_defaults(
-                build_targets.repository_root(), target_directory, triple, "release-embedded"
-            )
+        # Each board is built from the shared SDK settings plus its own: both S3
+        # XIAO folders move the console to USB, only the PSRAM one turns PSRAM
+        # on, and the default C6 board must not inherit any of it, because the
+        # C6 has no PSRAM.
+        def overlay_for(triple: str, board: str) -> str:
+            target_directory = root / f"overlay-{triple}-{board}"
+            previous_board = os.environ.get(build_shipping.EMBEDDED_BOARD_ENV)
+            os.environ[build_shipping.EMBEDDED_BOARD_ENV] = board
+            try:
+                written = build_shipping.write_embedded_sdkconfig_defaults(
+                    build_targets.repository_root(), target_directory, triple, "release-embedded"
+                )
+            finally:
+                # Restore the caller's board so later checks see their own.
+                if previous_board is None:
+                    os.environ.pop(build_shipping.EMBEDDED_BOARD_ENV, None)
+                else:
+                    os.environ[build_shipping.EMBEDDED_BOARD_ENV] = previous_board
             return written.read_text(encoding="utf-8") if written else ""
 
-        s3_overlay = overlay_for("xtensa-esp32s3-espidf")
-        c6_overlay = overlay_for("riscv32imac-esp-espidf")
+        s3_overlay = overlay_for("xtensa-esp32s3-espidf", "xiao_esp32s3")
+        s3_psram_overlay = overlay_for("xtensa-esp32s3-espidf", "xiao_esp32s3_psram")
+        c6_overlay = overlay_for("riscv32imac-esp-espidf", build_shipping.EMBEDDED_DEFAULT_BOARD)
         expect(
             failures,
-            "the S3 build turns PSRAM on and moves its console",
-            "CONFIG_SPIRAM=y" in s3_overlay
-            and "CONFIG_ESP_CONSOLE_UART_TX_GPIO=43" in s3_overlay
+            "the S3 XIAO build moves its console to USB and leaves PSRAM off",
+            "CONFIG_SPIRAM" not in s3_overlay
+            and "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y" in s3_overlay
             and "CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768" in s3_overlay,
+        )
+        expect(
+            failures,
+            "the S3 XIAO PSRAM build turns PSRAM on and moves its console to USB",
+            "CONFIG_SPIRAM=y" in s3_psram_overlay
+            and "CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y" in s3_psram_overlay
+            and "CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768" in s3_psram_overlay,
         )
         expect(
             failures,

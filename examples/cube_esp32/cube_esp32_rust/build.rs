@@ -7,9 +7,9 @@
 //!
 //! # Design
 //!
-//! A board is a folder under `modules/frontends/pill_embedded/res/` holding that
-//! board's SDK settings and partition layout, so its name is also the one place
-//! that says how the panel is wired. The same variable that chose those settings
+//! A board is a folder under `modules/frontends/pill_embedded/res/board_configs/`
+//! holding that board's SDK settings and partition layout, so its name is also
+//! the one place that says how the panel is wired. The same variable that chose those settings
 //! therefore chooses the pins, and a board this project has no wiring for stops
 //! the build instead of drawing through another board's pins.
 //!
@@ -20,18 +20,20 @@
 use std::env;
 
 /// The board this project draws on when the build names none.
-const DEFAULT_BOARD: &str = "ESP32-C6-DevKitC-1-N8";
+const DEFAULT_BOARD: &str = "esp32_c6_devkitc_1_n8";
 
 /// Every board whose panel wiring this project carries, with the `cfg` it sets.
 ///
-/// One entry per folder under `modules/frontends/pill_embedded/res/` that this
-/// project is wired for; the driver selects its pins and SPI clock by these
-/// names. Adding a board means a folder, an entry here and a branch in the
-/// driver's `take`.
-const BOARD_WIRINGS: [(&str, &str); 3] = [
+/// One entry per folder under `modules/frontends/pill_embedded/res/board_configs/`
+/// that this project is wired for; the driver selects its pins and SPI clock by
+/// these names. Adding a board means a folder, an entry here and a branch in the
+/// driver's `take`. Two folders for the same hardware, such as the S3 XIAO with
+/// and without PSRAM, share one `cfg` and so one branch.
+const BOARD_WIRINGS: [(&str, &str); 4] = [
     (DEFAULT_BOARD, "board_devkit_c6"),
     ("xiao_esp32c6", "board_xiao_c6"),
     ("xiao_esp32s3", "board_xiao_s3"),
+    ("xiao_esp32s3_psram", "board_xiao_s3"),
 ];
 
 fn main() {

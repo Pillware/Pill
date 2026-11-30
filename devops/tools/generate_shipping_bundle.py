@@ -629,7 +629,9 @@ BUILD_TARGET_KEYS = frozenset(
 # Where a board's settings live, relative to the repository root. A target names
 # a folder here; its `sdk_config` and `memory_partitions_config.csv` are what an
 # embedded build of that target reads.
-EMBEDDED_RES_DIRECTORY = Path("modules") / "frontends" / "pill_embedded" / "res"
+EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
+    Path("modules") / "frontends" / "pill_embedded" / "res" / "board_configs"
+)
 
 # The single limits a target may change on top of its profile, as
 # `pill_renderer_api::profile::ProfileOverride` reads them.
@@ -847,11 +849,11 @@ def check_build_target(settings_path: Path, name: str, entry) -> dict:
                 f"{settings_path}: target `{name}` names board `{board}` but builds for "
                 "the host, which reads no board settings"
             )
-        board_directory = repository_root() / EMBEDDED_RES_DIRECTORY / board
+        board_directory = repository_root() / EMBEDDED_BOARD_CONFIGS_DIRECTORY / board
         if not board_directory.is_dir():
             raise ValueError(
                 f"{settings_path}: target `{name}` names board `{board}`, and "
-                f"{(EMBEDDED_RES_DIRECTORY / board).as_posix()} does not exist"
+                f"{(EMBEDDED_BOARD_CONFIGS_DIRECTORY / board).as_posix()} does not exist"
             )
     profile = entry.get("profile")
     if profile is not None and (not isinstance(profile, str) or not profile.strip()):
