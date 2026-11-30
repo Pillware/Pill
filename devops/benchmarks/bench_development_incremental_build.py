@@ -28,14 +28,14 @@ DESCRIPTION
     editor again (the editor benchmark does) before launching it.
 
 USAGE
-    python devops/benchmarks/bench_build_times.py [shared options]
+    python devops/benchmarks/bench_development_incremental_build.py [shared options]
         [--package NAME] [--touch NAME=PATH ...] [--check] [--profile dev|development-optimized]
 
 EXAMPLE USAGE
-    python devops/benchmarks/bench_build_times.py
-    python devops/benchmarks/bench_build_times.py --check --repetitions 5
-    python devops/benchmarks/bench_build_times.py --touch player=modules/hosting/pill_player/src/lib.rs
-    python devops/benchmarks/pill_lab.py run build_times --compare-to previous
+    python devops/benchmarks/bench_development_incremental_build.py
+    python devops/benchmarks/bench_development_incremental_build.py --check --repetitions 5
+    python devops/benchmarks/bench_development_incremental_build.py --touch player=modules/hosting/pill_player/src/lib.rs
+    python devops/benchmarks/pill_lab.py run development_incremental_build --compare-to previous
 
 --- SCRIPT ---
 """
@@ -232,15 +232,15 @@ def run(context: runner.BenchmarkContext) -> None:
 
 
 DEFINITION = runner.BenchmarkDefinition(
-    name="build_times",
-    title="Build times",
+    name="development_incremental_build",
+    title="Development incremental build",
     description="No-op and incremental cargo builds after an engine edit, with every rebuilt crate's compile time.",
     run=run,
     add_arguments=add_arguments,
     default_repetitions=3,
     example_usage=(
-        "python devops/benchmarks/bench_build_times.py",
-        "python devops/benchmarks/bench_build_times.py --check --repetitions 5",
+        "python devops/benchmarks/bench_development_incremental_build.py",
+        "python devops/benchmarks/bench_development_incremental_build.py --check --repetitions 5",
     ),
 )
 

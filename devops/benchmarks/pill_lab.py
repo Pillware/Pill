@@ -10,9 +10,9 @@ DESCRIPTION
     One entry point over the benchmark scripts in this folder. Every
     `bench_<name>.py` is a benchmark; this CLI finds them by that name, so a
     new script needs no registration here. Each run writes one JSON file to
-    `devops/benchmarks/measurements/<name>/` (gitignored; the
-    `PILL_LAB_MEASUREMENTS` variable moves it), and every command below reads
-    that store.
+    `devops/benchmarks/measurements/<name>/` (gitignored), and every command
+    below reads that store. `--measurements-dir <folder>` on `run`, `list`,
+    `show`, `compare` and `serve` uses another folder as the store instead.
 
     Commands:
       benchmarks   list the benchmark scripts and what they measure
@@ -44,6 +44,8 @@ EXAMPLE USAGE
     python devops/benchmarks/pill_lab.py compare host_startup --baseline 3
     python devops/benchmarks/pill_lab.py compare hot_reload --format markdown
     python devops/benchmarks/pill_lab.py serve --open
+    python devops/benchmarks/pill_lab.py run development_clean_build_and_launch --measurements-dir D:/bench_results
+    python devops/benchmarks/pill_lab.py compare development_clean_build_and_launch --measurements-dir D:/bench_results
 
 --- SCRIPT ---
 """
@@ -59,7 +61,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Current package
 from benchmark_framework import comparison, registry, reporting, runner, storage  # noqa: E402
-from benchmark_framework.locations import measurements_root, repository_relative  # noqa: E402
+from benchmark_framework.locations import (  # noqa: E402
+    DEFAULT_MEASUREMENTS_ROOT,
+    MEASUREMENTS_DIRECTORY_OPTION,
+    measurements_root,
+    repository_relative,
+    use_measurements_root,
+)
 
 
 def command_benchmarks(arguments: argparse.Namespace) -> int:
@@ -85,9 +93,11 @@ def command_benchmarks(arguments: argparse.Namespace) -> int:
         )
         return 0
     print("\n  Pill Lab benchmarks\n")
+    # The name column is as wide as the longest name, so titles line up.
+    name_width = max((len(name) for name in definitions), default=20)
     for definition in definitions.values():
-        print(f"  {definition.name:<20} {definition.title}")
-        print(f"  {'':<20} {definition.description}")
+        print(f"  {definition.name:<{name_width}}  {definition.title}")
+        print(f"  {'':<{name_width}}  {definition.description}")
     for problem in problems:
         print(f"\n  [BROKEN] {problem['file']}: {problem['reason']}")
     print("\n  Run one: pill_lab.py run <name> [--help]")
@@ -235,6 +245,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     commands = parser.add_subparsers(dest="command", metavar="<command>")
+    # The store option every command that reads stored runs shares; `run`
+    # hands it to the benchmark, whose own parser takes it.
+    store_option = argparse.ArgumentParser(add_help=False)
+    store_option.add_argument(
+        MEASUREMENTS_DIRECTORY_OPTION,
+        dest="measurements_dir",
+        metavar="DIR",
+        default=None,
+        help=f"the measurement store to read (default: {repository_relative(DEFAULT_MEASUREMENTS_ROOT)})",
+    )
 
     benchmarks_parser = commands.add_parser("benchmarks", help="list the benchmark scripts")
     benchmarks_parser.add_argument("--json", action="store_true", help="print JSON")
@@ -250,13 +270,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("benchmark_arguments", nargs=argparse.REMAINDER, help="the benchmark's own arguments")
     run_parser.set_defaults(handler=command_run)
 
-    list_parser = commands.add_parser("list", help="the stored runs, newest first")
+    list_parser = commands.add_parser("list", help="the stored runs, newest first", parents=[store_option])
     list_parser.add_argument("benchmark", nargs="?", default=None, help="one benchmark only")
     list_parser.add_argument("--limit", type=int, default=10, help="runs shown per benchmark (default: 10)")
     list_parser.add_argument("--json", action="store_true", help="print JSON")
     list_parser.set_defaults(handler=command_list)
 
-    show_parser = commands.add_parser("show", help="one stored run's metrics")
+    show_parser = commands.add_parser("show", help="one stored run's metrics", parents=[store_option])
     show_parser.add_argument("benchmark")
     show_parser.add_argument("run", nargs="?", default="latest", help="latest, previous, an index or part of a run id")
     show_parser.add_argument("--json", action="store_true", help="print the stored document")
@@ -265,6 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     compare_parser = commands.add_parser(
         "compare",
         help="compare two stored runs",
+        parents=[store_option],
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Compares a run against a baseline, metric by metric. A change counts when the medians "
@@ -294,7 +315,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     compare_parser.set_defaults(handler=command_compare)
 
-    serve_parser = commands.add_parser("serve", help="start the Pill Lab viewer")
+    serve_parser = commands.add_parser(
+        "serve",
+        help="start the Pill Lab viewer",
+        description="Starts the viewer. With --measurements-dir it shows that store, and the runs "
+        "started from the page are stored there too.",
+        parents=[store_option],
+    )
     serve_parser.add_argument("--port", type=int, default=5180, help="default: 5180")
     serve_parser.add_argument("--open", action="store_true", help="open the viewer in a browser")
     serve_parser.set_defaults(handler=command_serve)
@@ -311,6 +338,8 @@ def main() -> int:
     if not getattr(arguments, "handler", None):
         parser.print_help()
         return 1
+    # `run` leaves the option to the benchmark's own parser.
+    use_measurements_root(getattr(arguments, "measurements_dir", None))
     try:
         return arguments.handler(arguments)
     except storage.StorageError as error:

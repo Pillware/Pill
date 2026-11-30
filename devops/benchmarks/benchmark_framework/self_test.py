@@ -15,7 +15,13 @@ DESCRIPTION
         few samples"; two overlapping noisy runs are "noise";
       * the log parsers read the real host lines they were written against;
       * the measurement recorder refuses an unknown unit, and a document it
-        builds validates.
+        builds validates;
+      * a cargo timings report reads into its units, their kinds, the
+        critical path and the per-kind sums a build benchmark records;
+      * build directories set aside for a cold build come back, and an
+        interrupted run's set-aside originals are restored first;
+      * `--measurements-dir` moves the store, a run's own folder sits beside
+        its file without being read as a run, and the default comes back.
 
 --- SCRIPT ---
 """
@@ -217,6 +223,145 @@ def check_metrics_export_reader() -> None:
         assert reader.read_new().records == []
 
 
+def check_cargo_timings() -> None:
+    """A timings report reads into units, kinds, a critical path and per-kind sums."""
+    from pathlib import Path
+
+    from .cargo_timings import CrateCatalogue, parse_report_text, record_build
+
+    # Four units in the shape cargo 1.100 writes: `serde` unblocks the bundle's
+    # build script, whose run unblocks the bundle, which unblocks the binary.
+    html = (
+        "<table><tr><td>Targets:</td><td>pill_standalone 0.1.0 ( pill_standalone \"bin\")</td></tr>"
+        "<tr><td>Profile:</td><td>release</td></tr><tr><td>Dirty units:</td><td>5</td></tr>"
+        "<tr><td>Max concurrency:</td><td>4 (jobs=4 ncpu=4)</td></tr>"
+        "<tr><td>Total time:</td><td>9.5s</td></tr></table>\n"
+        "<script>\nconst DURATION = 10;\nconst UNIT_DATA = [\n"
+        '{"i": 0, "name": "serde", "version": "1.0.0", "mode": "todo", "target": "", "start": 0.0,'
+        ' "duration": 2.0, "unblocked_units": [1], "unblocked_rmeta_units": []},\n'
+        '{"i": 1, "name": "pill_shipping_bundle", "version": "0.1.0", "mode": "todo", "target": " build-script",'
+        ' "start": 2.0, "duration": 0.5, "unblocked_units": [2], "unblocked_rmeta_units": []},\n'
+        '{"i": 2, "name": "pill_shipping_bundle", "version": "0.1.0", "mode": "run-custom-build",'
+        ' "target": " build-script (run)", "start": 2.5, "duration": 3.0, "unblocked_units": [3],'
+        ' "unblocked_rmeta_units": []},\n'
+        '{"i": 3, "name": "pill_shipping_bundle", "version": "0.1.0", "mode": "todo", "target": "", "start": 5.5,'
+        ' "duration": 1.0, "unblocked_units": [4], "unblocked_rmeta_units": []},\n'
+        '{"i": 4, "name": "pill_standalone", "version": "0.1.0", "mode": "todo",'
+        ' "target": " pill_standalone \\"bin\\"", "start": 6.5, "duration": 3.0, "unblocked_units": [],'
+        ' "unblocked_rmeta_units": []},\n'
+        '{"i": 5, "name": "pill_physics", "version": "0.1.0", "mode": "todo", "target": "", "start": 0.0,'
+        ' "duration": 4.0, "unblocked_units": [], "unblocked_rmeta_units": []}\n'
+        "];\n</script>\n"
+    )
+    report = parse_report_text(html, Path("cargo-timing-fixture.html"))
+    assert math.isclose(report.wall_seconds, 9.5) and report.dirty_unit_count == 5, report
+    assert report.target_packages() == ["pill_standalone"], report.target_packages()
+    names = [unit.display_name for unit in report.units]
+    assert names == [
+        "serde",
+        "pill_shipping_bundle (build script)",
+        "pill_shipping_bundle (build script run)",
+        "pill_shipping_bundle",
+        "pill_standalone (bin)",
+        "pill_physics",
+    ], names
+    assert math.isclose(report.summed_unit_seconds, 13.5)
+    chain = [unit.display_name for unit in report.critical_chain()]
+    assert chain == names[:5], chain
+
+    catalogue = CrateCatalogue(module_crates=["pill_shipping_bundle", "pill_physics"], engine_crates=["pill_standalone"])
+    assert catalogue.category("host_module_pill_audio") == "modules"
+    assert catalogue.category("serde") == "external" and catalogue.category("pill_standalone") == "engine"
+    recorder = measurement.MeasurementRecorder()
+    summary = record_build(recorder, report, "cold_cargo", "cold cargo build", catalogue)
+    samples = {metric["id"]: metric["samples"][0] for metric in recorder.metrics_document()}
+    assert samples["cold_cargo.wall"] == 9500.0 and samples["cold_cargo.unit_time"] == 13500.0, samples
+    assert samples["cold_cargo.unit_time.modules"] == 8500.0, samples
+    assert samples["cold_cargo.unit_time.engine"] == 3000.0 and samples["cold_cargo.unit_time.external"] == 2000.0
+    assert samples["cold_cargo.modules.pill_shipping_bundle_build_script_run"] == 3000.0, samples
+    assert samples["cold_cargo.external.serde_1_0_0"] == 2000.0, samples
+    assert recorder.attachments["builds"]["cold_cargo"][0] is summary
+    assert [entry["unit"] for entry in summary["critical_chain"]] == chain
+
+    # A crate compiled twice (for a proc macro and for the target) is one
+    # entry with both copies; a no-op build records its totals and nothing else.
+    from .cargo_timings import CompiledUnit, TimingsReport
+
+    twice = TimingsReport(Path("twice.html"), "", "dev", 6.0, 2, "", [
+        CompiledUnit(0, "syn", "3.0.5", "lib", 0.0, 2.0, ()),
+        CompiledUnit(1, "syn", "3.0.5", "lib", 0.5, 3.0, ()),
+    ])
+    recorder = measurement.MeasurementRecorder()
+    record_build(recorder, twice, "build", "build", catalogue)
+    documents = {metric["id"]: metric for metric in recorder.metrics_document()}
+    syn = documents["build.external.syn_3_0_5"]
+    assert syn["samples"] == [5000.0] and syn["label"] == "syn 3.0.5 (2 copies)", syn
+    recorder = measurement.MeasurementRecorder()
+    record_build(recorder, TimingsReport(Path("noop.html"), "", "dev", 0.2, 0, ""), "warm", "warm", catalogue)
+    assert [metric["id"] for metric in recorder.metrics_document()] == ["warm.wall", "warm.unit_time", "warm.units"]
+
+
+def check_cold_build_directories() -> None:
+    """Directories go aside and come back; an interrupted run's originals are restored first."""
+    import tempfile
+    from pathlib import Path
+
+    from .build_caches import SET_ASIDE_SUFFIX, ColdBuildDirectories
+
+    with tempfile.TemporaryDirectory() as root:
+        build = Path(root) / "debug"
+        missing = Path(root) / "hot"
+        (build / "deps").mkdir(parents=True)
+        (build / "deps" / "original.rlib").write_text("original", encoding="utf-8")
+        with ColdBuildDirectories([build, missing], log=lambda message: None) as directories:
+            assert not build.exists() and not missing.exists()
+            (build / "fresh.rlib").parent.mkdir(parents=True)
+            (build / "fresh.rlib").write_text("fresh", encoding="utf-8")
+            missing.mkdir()
+            directories.clear()
+            assert not build.exists() and not missing.exists()
+            build.mkdir()
+        assert (build / "deps" / "original.rlib").read_text(encoding="utf-8") == "original"
+        assert not missing.exists() and not (Path(root) / ("debug" + SET_ASIDE_SUFFIX)).exists()
+
+        # A run that died leaves its set-aside folder; the next one puts it back.
+        build.rename(Path(root) / ("debug" + SET_ASIDE_SUFFIX))
+        build.mkdir()
+        (build / "built_after_the_crash.rlib").write_text("cache", encoding="utf-8")
+        with ColdBuildDirectories([build], log=lambda message: None):
+            assert not build.exists()
+        assert (build / "deps" / "original.rlib").is_file()
+        assert not (build / "built_after_the_crash.rlib").exists()
+
+
+def check_measurements_directory_option() -> None:
+    """`--measurements-dir` moves the store, and a run's own folder sits beside its file."""
+    import tempfile
+    from pathlib import Path
+
+    from . import locations, runner, storage
+
+    definition = runner.BenchmarkDefinition(name="self_test", title="Self test", description="", run=lambda context: None)
+    with tempfile.TemporaryDirectory() as directory:
+        arguments = runner.build_parser(definition).parse_args(["--measurements-dir", directory])
+        locations.use_measurements_root(arguments.measurements_dir)
+        try:
+            store = Path(directory).resolve()
+            assert locations.measurements_root() == store and not locations.measurements_root_is_default()
+            context = runner.BenchmarkContext(definition, arguments, "self_test_2026-01-01_00-00-00")
+            output = context.output_directory()
+            assert output == store / "self_test" / "self_test_2026-01-01_00-00-00", output
+            (output / "report.html").write_text("<html></html>", encoding="utf-8")
+            # A run's folder is not a run: the listing reads the JSON files only.
+            assert storage.list_runs("self_test") == ({}, [])
+            context.discard_output_directory()
+            assert not output.exists() and not output.parent.exists(), "a discarded run left its folders"
+        finally:
+            locations.use_measurements_root(None)
+    assert locations.measurements_root() == locations.DEFAULT_MEASUREMENTS_ROOT
+    assert locations.measurements_root_is_default()
+
+
 CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("exact rank test", check_exact_rank_test),
     ("tied rank test", check_tied_rank_test),
@@ -226,6 +371,9 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("module spans", check_module_spans),
     ("measurement schema", check_measurement_schema),
     ("metrics export reader", check_metrics_export_reader),
+    ("cargo timings report", check_cargo_timings),
+    ("cold build directories", check_cold_build_directories),
+    ("measurements directory option", check_measurements_directory_option),
 ]
 
 

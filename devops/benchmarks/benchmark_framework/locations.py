@@ -11,16 +11,18 @@ DESCRIPTION
     lock) the functional suites use.
 
     The measurement store defaults to `devops/benchmarks/measurements/`, which
-    is gitignored: timings are machine-specific. `PILL_LAB_MEASUREMENTS` points
-    it elsewhere (a scratch directory for a trial run, a shared drive).
+    is gitignored: timings are machine-specific. `--measurements-dir <folder>`,
+    which every Pill Lab command takes, points one process at another store (a
+    scratch folder for a trial run, a shared drive); the command calls
+    `use_measurements_root` with it before it reads or writes anything.
 
 --- SCRIPT ---
 """
 
 # Standard library
-import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 # devops/benchmarks/benchmark_framework/locations.py -> devops/benchmarks
 BENCHMARKS_ROOT = Path(__file__).resolve().parent.parent
@@ -38,9 +40,11 @@ BENCHMARK_SCRIPT_GLOB = "bench_*.py"
 # command file); under the gitignored `local/` tree, never part of a result.
 SCRATCH_ROOT = REPOSITORY_ROOT / "local" / "pill_lab"
 
-# The environment variable that moves the measurement store.
-MEASUREMENTS_ENVIRONMENT_VARIABLE = "PILL_LAB_MEASUREMENTS"
+# The measurement store, and the option every command takes to move it.
 DEFAULT_MEASUREMENTS_ROOT = BENCHMARKS_ROOT / "measurements"
+MEASUREMENTS_DIRECTORY_OPTION = "--measurements-dir"
+# The store this process uses when a command named one; None means the default.
+_measurements_root_override: Optional[Path] = None
 
 # The shared `core` package lives in `devops/`; benchmarks import it for the
 # host postures and the project catalogue, exactly as the suites do.
@@ -48,12 +52,24 @@ if str(DEVOPS_ROOT) not in sys.path:
     sys.path.insert(0, str(DEVOPS_ROOT))
 
 
+def use_measurements_root(directory: Optional[str]) -> None:
+    """Points this process's measurement store at `directory`; None restores the default.
+
+    A relative path is taken from the working directory, like any path on a
+    command line.
+    """
+    global _measurements_root_override
+    _measurements_root_override = Path(directory).expanduser().resolve() if directory else None
+
+
 def measurements_root() -> Path:
-    """The directory measurements are stored in, honouring the override."""
-    override = os.environ.get(MEASUREMENTS_ENVIRONMENT_VARIABLE, "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    return DEFAULT_MEASUREMENTS_ROOT
+    """The directory measurements are stored in: the one a command named, or the default."""
+    return _measurements_root_override or DEFAULT_MEASUREMENTS_ROOT
+
+
+def measurements_root_is_default() -> bool:
+    """Whether no command moved the store, so a child process needs no option to find it."""
+    return _measurements_root_override is None
 
 
 def repository_relative(path: Path) -> str:

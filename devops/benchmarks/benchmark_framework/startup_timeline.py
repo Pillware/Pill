@@ -112,8 +112,13 @@ def record_milestones(
     breakdown_label: str,
     total_identifier: str,
     total_label: str,
+    identifier_prefix: str = "phase",
 ) -> None:
-    """Records one launch's phases, their breakdown and the spawn-to-last total."""
+    """Records one launch's phases, their breakdown and the spawn-to-last total.
+
+    Each phase's metric id is `<identifier_prefix>.<milestone>`; a benchmark
+    that times two kinds of run in one repetition gives each its own prefix.
+    """
     previous_time = 0.0
     phase_identifiers: List[str] = []
     last_found: Optional[float] = None
@@ -122,7 +127,7 @@ def record_milestones(
         if milestone.identifier not in times:
             continue
         end_time = times[milestone.identifier]
-        identifier = f"phase.{milestone.identifier}"
+        identifier = f"{identifier_prefix}.{milestone.identifier}"
         recorder.add_sample(
             identifier,
             max(0.0, end_time - previous_time),

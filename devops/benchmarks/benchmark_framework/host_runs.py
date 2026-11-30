@@ -91,12 +91,18 @@ def host_environment(
 
 
 @contextlib.contextmanager
-def exclusive_host() -> Iterator[None]:
-    """Holds the host lock for the block, with stray hosts and editors cleared first."""
+def exclusive_host(clear_stray_hosts: bool = True) -> Iterator[None]:
+    """Holds the host lock for the block, with stray hosts and editors cleared first.
+
+    A benchmark that launches no host or editor (a shipping build) passes
+    `clear_stray_hosts=False`: it still waits its turn behind a suite, but
+    leaves the editors a person has open alone.
+    """
     from core.suite_common import ensure_host_lock, kill_stale_hosts, release_host_lock
 
     ensure_host_lock()
-    kill_stale_hosts()
+    if clear_stray_hosts:
+        kill_stale_hosts()
     try:
         yield
     finally:

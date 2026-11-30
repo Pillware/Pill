@@ -9,11 +9,13 @@ devops/benchmarks/
 ├── bench_host_startup.py     one file per benchmark, found by its name
 ├── bench_editor_startup.py
 ├── bench_hot_reload.py
-├── bench_build_times.py
+├── bench_development_incremental_build.py
+├── bench_development_clean_build_and_launch.py
+├── bench_shipping_release_build.py
 ├── bench_pills_iteration.py
 ├── benchmark_framework/      what every benchmark shares
 ├── viewer/                   the web viewer: HTML, CSS, two JS modules, no build
-└── measurements/             the stored runs (gitignored, machine-specific)
+└── measurements/             the stored runs (gitignored, machine-specific; --measurements-dir moves it)
 ```
 
 Everything is standard-library Python 3.8+, and the viewer has no build step.
@@ -86,13 +88,16 @@ listing reads the store from disk.
 | `host_startup` | `pill_standalone` from spawn to `Entering project loop`, phase by phase: first output, engine start, the startup cargo batch, module loads. Each module's span splits into build step + staging + DLL load, registration, and watchers + patch arming. The host's own analytics table is recorded beside it. `--windowed` times the first frame too. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
 | `editor_startup` | `pill_editor` from spawn to its first presented frame: the same phases plus splash, renderer module, GPU and surface, splash hidden, and window created. It then quits through the scripted channel and times quit to exit. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
 | `hot_reload` | Real reversible edits (the reload suites' edit points), timed from the file write: a project reload, a module reload, and the module's cascade into the project. Each records the watcher's latency, the host's build/stage/load/init/migrate, what is left over (`rest`), and the crates cargo rebuilt. Every edited file is restored. | 5 edits per case + 1 warm-up |
-| `build_times` | A no-op `cargo build`, then the same build after touching `pill_engine_core/src/lib.rs` (`--touch name=path` for others, `--check` for `cargo check`). Every rebuilt unit's compile time comes from cargo's `--timings` report. | 3 rounds |
+| `development_incremental_build` | A no-op `cargo build`, then the same build after touching `pill_engine_core/src/lib.rs` (`--touch name=path` for others, `--check` for `cargo check`). Every rebuilt unit's compile time comes from cargo's `--timings` report. | 3 rounds |
+| `development_clean_build_and_launch` | From no build at all to a running editor: `pill_editor` built cold, then its first launch on a cold module build tree, to the first frame. Records the whole wait, the editor's build and every build the host starts during the launch (the startup batch compiling every module and the project, then the renderer module), each with its wall time, its summed unit time split into modules, engine crates and external crates, one metric per module and engine unit, the slowest external crates and the critical path (attached). Also the launch's phases, each module's span, the shader cook and the host's analytics. `--frontend standalone` (`--windowed`) measures the development host instead. | 3 repetitions, `devops/tests/projects/native` |
+| `shipping_release_build` | `build_shipping.py` for a project, `cold` (empty shipping cache) and `warm` (again, nothing changed): bundle generation, the `dotnet` build of a C# project, the cargo release build, copying the artifacts, the license notices and the report, from the script's own lines. The cargo build is broken down like `development_clean_build_and_launch`'s (the asset pack is `pill_shipping_bundle (build script run)`, the fat-LTO link `pill_standalone (bin)`), and the shipped executable's size is recorded. `--state`, `--windowed`, `--profile`, `--csharp-aot`. | 3 repetitions of cold + warm, `devops/tests/projects/native` |
 | `pills_iteration` | `examples/pills/pills_rust`, 100,000 entities. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the mean, p50, p95, p99 and worst frame. It also records the engine pass against the rest of the frame, and the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced. `--windowed` adds the renderer, uncapped. Hot reload watchers are off. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
 | `pills_windowed` | The same pills demo in its window, with the renderer drawing every pill (built `rendering,metrics`, present mode uncapped). It records the same per-frame metrics, plus each GPU pass's time from the renderer's profiler (`PILL_GPU_PROFILE=1`, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
 
 Shared flags on every benchmark: `--repetitions N`, `--label TEXT`,
 `--note TEXT`, `--compare-to SELECTOR`, `--no-save`, `--json`, `--verbose`
-(echo the driven process's output), `--timeout-scale F`. The host-driving
+(echo the driven process's output), `--timeout-scale F`,
+`--measurements-dir DIR` (the store, see [The measurement file](#the-measurement-file)). The host-driving
 benchmarks also take `--profile dev|development-optimized`, `--project DIR` and
 `--skip-build`. `pill_lab.py run <name> --help` lists everything.
 
@@ -109,10 +114,28 @@ code.
 - **Builds re-split the shared DLLs.** Building `pill_standalone` after
   `pill_editor` leaves the editor loading mismatched `pill_core.dll` copies.
   `editor_startup` therefore builds the editor right before it launches it, and
-  `build_times` warns that it leaves the editor stale.
+  `development_incremental_build` warns that it leaves the editor stale.
 - **Warm runs.** The startup benchmarks throw away one launch first, so the
   startup cargo batch is a no-op in every measured launch. `--no-warmup`
   measures the first launch too.
+- **Cold runs keep your build.** `development_clean_build_and_launch` and a
+  cold `shipping_release_build` need the build directories gone, so they
+  rename them to
+  `<name>.pill_lab_set_aside` (`modules/target/debug` and `modules/target/hot`;
+  the project's `build/build_meta/pill_build_data`), build from nothing,
+  delete what they built and rename the originals back. A run that was killed
+  leaves the `.pill_lab_set_aside` folders behind, and the next run puts them
+  back before it starts. Both need the disk space of one more build.
+- **Shipping leaves the tree as it was.** Generating the shipping bundle
+  rewrites `build/pill_shipping_bundle/` and `modules/Cargo.lock`;
+  `shipping_release_build` gives both their bytes from before the run back, and
+  deletes the dated artifact folders it created (`--keep-artifacts` keeps
+  them). It takes the host lock, but leaves running editors alone.
+- **Build reports.** Both build benchmarks copy every cargo timings report
+  they read beside the run's measurement, to
+  `<store>/<benchmark>/<run id>/repetition_<n>/` (under `local/pill_lab/`
+  with `--no-save`). The run's `attachments` name each copy, with every unit
+  and the critical path of each build.
 
 ### The engine's metrics export
 
@@ -146,9 +169,24 @@ the engine. Builds without the feature compile none of this.
 ## The measurement file
 
 One JSON file per run, never overwritten:
-`measurements/<benchmark>/<benchmark>_<YYYY-MM-DD_HH-MM-SS>.json`. Set
-`PILL_LAB_MEASUREMENTS` to keep the store somewhere else, for example a scratch
-directory for trial runs. Every benchmark writes the same shape:
+`measurements/<benchmark>/<benchmark>_<YYYY-MM-DD_HH-MM-SS>.json`. A run that
+keeps files of its own (the build benchmarks' cargo reports) puts them in a
+folder named after the run beside it.
+
+`--measurements-dir DIR` keeps the store somewhere else, for example a
+scratch directory for trial runs or a shared drive. Every benchmark and the
+`run`, `list`, `show`, `compare` and `serve` commands take it; a relative path
+is taken from the current directory. Pass the same folder to the commands
+that read the runs back, and to `serve`, whose page then starts its runs into
+that store too:
+
+```powershell
+python devops/benchmarks/pill_lab.py run development_clean_build_and_launch --label before --measurements-dir D:/bench_results
+python devops/benchmarks/pill_lab.py compare development_clean_build_and_launch --measurements-dir D:/bench_results
+python devops/benchmarks/pill_lab.py serve --open --measurements-dir D:/bench_results
+```
+
+Every benchmark writes the same shape:
 
 ```jsonc
 {
@@ -258,6 +296,11 @@ The framework already provides:
 - `host_logs`: parsers for the Heartbeat, `Hot reload finished`, the startup
   analytics table and cargo's rebuilt-crate lines.
 - `startup_timeline`: milestones, module spans and the host's analytics.
+- `cargo_timings`: reading a `cargo build --timings` report, sorting its
+  crates into modules, engine crates and external crates, and recording a
+  build from it.
+- `build_caches`: setting build directories aside for a cold build and
+  putting them back.
 
 Raise `processes.BenchmarkFailure` when a measurement cannot be taken. The run
 then stores nothing, so a partial run never shows up as a regression.

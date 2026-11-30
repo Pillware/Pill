@@ -19,6 +19,14 @@ DESCRIPTION
                         goes to stderr
       --verbose         echo the output of every process the benchmark drives
       --timeout-scale   multiply every timeout, for a slow machine
+      --measurements-dir DIR
+                        the store the run is written to and compared in
+                        (default: devops/benchmarks/measurements)
+
+    A run that keeps files beside its measurement (the build benchmarks copy
+    cargo's timing reports) writes them to `context.output_directory()`:
+    `<store>/<benchmark>/<run id>/`, or under `local/pill_lab/` with
+    `--no-save`. A failed run's folder is removed with it.
 
     The CLI (`pill_lab.py run <name>`) calls the same `main`, so the two ways
     of starting a benchmark take one code path and accept the same flags.
@@ -30,16 +38,26 @@ DESCRIPTION
 import argparse
 import contextlib
 import json
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 # Current package
 from . import comparison, reporting, storage
 from .environment import environment_snapshot, git_snapshot
-from .locations import REPOSITORY_ROOT, repository_relative
+from .locations import (
+    DEFAULT_MEASUREMENTS_ROOT,
+    MEASUREMENTS_DIRECTORY_OPTION,
+    REPOSITORY_ROOT,
+    SCRATCH_ROOT,
+    measurements_root,
+    repository_relative,
+    use_measurements_root,
+)
 from .measurement import FORMAT_NAME, SCHEMA_VERSION, MeasurementError, MeasurementRecorder
 from .processes import BenchmarkFailure
 
@@ -62,13 +80,36 @@ class BenchmarkDefinition:
 class BenchmarkContext:
     """What a benchmark's `run` receives: its arguments, the recorder and the console."""
 
-    def __init__(self, definition: BenchmarkDefinition, arguments: argparse.Namespace) -> None:
+    def __init__(self, definition: BenchmarkDefinition, arguments: argparse.Namespace, run_identifier: str) -> None:
         self.definition = definition
         self.arguments = arguments
+        self.run_identifier = run_identifier
         self.recorder = MeasurementRecorder()
         self.repetitions: int = arguments.repetitions
         self.timeout_scale: float = arguments.timeout_scale
         self.verbose: bool = arguments.verbose
+
+    def output_directory(self) -> Path:
+        """The folder for files this run keeps beside its measurement; created on first use.
+
+        `<store>/<benchmark>/<run id>/` for a stored run, so the files sit next
+        to the run's JSON in whatever store `--measurements-dir` names; under
+        `local/pill_lab/` with `--no-save`, which stores nothing.
+        """
+        root = SCRATCH_ROOT if self.arguments.no_save else measurements_root()
+        directory = root / self.definition.name / self.run_identifier
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def discard_output_directory(self) -> None:
+        """Removes the run's folder from the store, for a run that stored nothing."""
+        if self.arguments.no_save:
+            return
+        directory = measurements_root() / self.definition.name / self.run_identifier
+        shutil.rmtree(directory, ignore_errors=True)
+        # The benchmark's folder goes too when this run was the only thing in it.
+        with contextlib.suppress(OSError):
+            directory.parent.rmdir()
 
     def log(self, message: str = "") -> None:
         """Prints one progress line (to stderr when the run prints JSON)."""
@@ -118,6 +159,13 @@ def build_parser(definition: BenchmarkDefinition, program: Optional[str] = None)
     shared.add_argument("--json", action="store_true", help="print one result object on stdout")
     shared.add_argument("--verbose", action="store_true", help="echo the output of the processes driven")
     shared.add_argument("--timeout-scale", type=float, default=1.0, help="multiply every timeout (default: 1.0)")
+    shared.add_argument(
+        MEASUREMENTS_DIRECTORY_OPTION,
+        dest="measurements_dir",
+        metavar="DIR",
+        default=None,
+        help=f"the measurement store to write to and compare in (default: {repository_relative(DEFAULT_MEASUREMENTS_ROOT)})",
+    )
     definition.add_arguments(parser.add_argument_group(f"{definition.name} options"))
     return parser
 
@@ -142,7 +190,7 @@ def _measurement_document(
         "benchmark": definition.name,
         "title": definition.title,
         "description": definition.description,
-        "run_id": f"{definition.name}_{started_at.strftime('%Y-%m-%d_%H-%M-%S')}",
+        "run_id": context.run_identifier,
         "timestamp": started_at.isoformat(timespec="seconds"),
         "label": context.arguments.label,
         "parameters": parameters,
@@ -161,10 +209,19 @@ def _measurement_document(
 
 
 def _compare_after_run(document: Dict[str, Any], selector: str) -> Optional[Dict[str, Any]]:
-    """The comparison of the run just stored against the run `selector` names."""
+    """The comparison of the run just finished against the run `selector` names.
+
+    The selector is read against the stored runs with this one first, newest
+    first, exactly as `pill_lab.py compare` reads it: `previous` is the run
+    before this one. A run that was not stored (`--no-save`) still takes that
+    first place, so the selector means the same either way.
+    """
     runs, _ = storage.list_runs(document["benchmark"])
     entries = [entry for entry in runs.get(document["benchmark"], []) if entry["run_id"] != document["run_id"]]
+    entries.insert(0, {"run_id": document["run_id"], "label": document.get("label", "")})
     baseline_entry = storage.select_run(entries, selector)
+    if baseline_entry["run_id"] == document["run_id"]:
+        raise storage.StorageError(f"{selector!r} names this run itself; name an earlier one")
     baseline = storage.load_measurement(document["benchmark"], baseline_entry["run_id"])
     return comparison.compare_documents(document, baseline)
 
@@ -179,10 +236,12 @@ def execute(definition: BenchmarkDefinition, arguments: argparse.Namespace, argv
     if arguments.repetitions < 1:
         print("  [FAIL] --repetitions must be at least 1", file=sys.stderr)
         return 1
+    # Everything below reads and writes the store the command line named.
+    use_measurements_root(arguments.measurements_dir)
     real_stdout = sys.stdout
-    context = BenchmarkContext(definition, arguments)
     started_at = datetime.now().astimezone()
     started_clock = time.perf_counter()
+    context = BenchmarkContext(definition, arguments, f"{definition.name}_{started_at.strftime('%Y-%m-%d_%H-%M-%S')}")
     document: Optional[Dict[str, Any]] = None
     stored_path = None
     compared: Optional[Dict[str, Any]] = None
@@ -197,13 +256,16 @@ def execute(definition: BenchmarkDefinition, arguments: argparse.Namespace, argv
         try:
             definition.run(context)
         except KeyboardInterrupt:
+            context.discard_output_directory()
             print("\n  [ABORT] Interrupted; nothing was stored.")
             return 130
         except (BenchmarkFailure, MeasurementError, storage.StorageError) as error:
+            context.discard_output_directory()
             print(f"\n  [FAIL] {error}")
             print("  Nothing was stored.")
             return 1
         if context.recorder.sample_count() == 0:
+            context.discard_output_directory()
             print("\n  [FAIL] The benchmark recorded no samples; nothing was stored.")
             return 1
 
