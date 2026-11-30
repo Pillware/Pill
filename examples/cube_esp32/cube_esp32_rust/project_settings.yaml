@@ -18,14 +18,29 @@ engine:
 
 modules: {}
 
-# The two boards this example is measured on. Both are the same C6 with the
-# same panel; they differ only in the tier a material without its own request
-# draws at, which is what makes a flat-against-Gouraud comparison one build
-# apart. The panel is 240x280, so the profile's largest-surface limit is raised
-# from the 240x240 the built-in profile assumes.
+# Every target below builds the same cube; they differ in which board the image
+# is built for and in the tier a material without its own request draws at,
+# which is what makes a flat-against-Gouraud comparison one build apart. `c6`
+# and `c6_xiao` are the two physical boards: the `board:` key names the folder
+# under `modules/frontends/pill_embedded/res/` whose settings the build takes,
+# and the project's `build.rs` reads the same name for the panel's pins. The
+# panel is 240x280, so the profile's largest-surface limit is raised from the
+# 240x240 the built-in profile assumes.
 targets:
   c6:
     triple: riscv32imac-esp-espidf
+    board: ESP32-C6-DevKitC-1-N8
+    renderer: pill_software_renderer
+    profile: esp32c6
+    profile_overrides:
+      max_resolution: [240, 280]
+  # The same chip on Seeed's XIAO ESP32C6: 4 MB of flash, one USB-C on the chip's
+  # own USB-Serial-JTAG, and the panel on the D pads. The board folder carries
+  # those differences, and the project's `build.rs` reads the same name to pick
+  # the pins its panel is wired to.
+  c6_xiao:
+    triple: riscv32imac-esp-espidf
+    board: xiao_esp32c6
     renderer: pill_software_renderer
     profile: esp32c6
     profile_overrides:

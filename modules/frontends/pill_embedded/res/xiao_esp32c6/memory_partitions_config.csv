@@ -1,0 +1,10 @@
+# Partition layout of the shipping embedded image on the Seeed Studio XIAO
+# ESP32C6: the same one factory app and no OTA slots as the chip's own layout,
+# sized for this board's 4 MB of flash. The app is 3 MB because the image is about
+# 2.2 MB and there is no room to spare; 512 KB is left for project content.
+#
+# Name,   Type, SubType, Offset,   Size,
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  3M,
+data,     data, spiffs,  0x310000, 0x80000,

@@ -617,6 +617,7 @@ BUILD_TARGETS_KEY = "targets"
 BUILD_TARGET_KEYS = frozenset(
     (
         "triple",
+        "board",
         "renderer",
         "profile",
         "profile_overrides",
@@ -624,6 +625,11 @@ BUILD_TARGET_KEYS = frozenset(
         "on_unsupported",
     )
 )
+
+# Where a board's settings live, relative to the repository root. A target names
+# a folder here; its `sdk_config` and `memory_partitions_config.csv` are what an
+# embedded build of that target reads.
+EMBEDDED_RES_DIRECTORY = Path("modules") / "frontends" / "pill_embedded" / "res"
 
 # The single limits a target may change on top of its profile, as
 # `pill_renderer_api::profile::ProfileOverride` reads them.
@@ -827,6 +833,26 @@ def check_build_target(settings_path: Path, name: str, entry) -> dict:
     triple = entry.get("triple")
     if triple is not None and (not isinstance(triple, str) or not triple.strip()):
         raise ValueError(f"{settings_path}: target `{name}` names an empty triple")
+    board = entry.get("board")
+    if board is not None:
+        if not isinstance(board, str) or not board.strip():
+            raise ValueError(f"{settings_path}: target `{name}` names an empty board")
+        if not set(board) <= BUILD_TARGET_NAME_CHARACTERS:
+            raise ValueError(
+                f"{settings_path}: target `{name}` names board `{board}`; a board is a "
+                "folder of letters, digits, `_` or `-`"
+            )
+        if triple is None:
+            raise ValueError(
+                f"{settings_path}: target `{name}` names board `{board}` but builds for "
+                "the host, which reads no board settings"
+            )
+        board_directory = repository_root() / EMBEDDED_RES_DIRECTORY / board
+        if not board_directory.is_dir():
+            raise ValueError(
+                f"{settings_path}: target `{name}` names board `{board}`, and "
+                f"{(EMBEDDED_RES_DIRECTORY / board).as_posix()} does not exist"
+            )
     profile = entry.get("profile")
     if profile is not None and (not isinstance(profile, str) or not profile.strip()):
         raise ValueError(f"{settings_path}: target `{name}` names an empty profile")
@@ -899,6 +925,7 @@ def check_build_target(settings_path: Path, name: str, entry) -> dict:
     return {
         "name": name,
         "triple": triple.strip() if triple else None,
+        "board": board.strip() if board else None,
         "renderer": renderer.strip(),
         "profile": profile.strip() if profile else None,
         "profile_overrides": dict(overrides),

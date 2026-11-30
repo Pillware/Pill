@@ -64,6 +64,15 @@
 #   refuses an output directory longer than 88 characters on Windows; the
 #   artifacts still land under the project.
 #
+#   Two boards of one chip differ in the flash chip and the console port, so the
+#   per-board settings live in a folder of their own under
+#   `modules/frontends/pill_embedded/res/`: `ESP32-C6-DevKitC-1-N8` is the C6 board
+#   this project is written for and the default, and `xiao_esp32c6` adds the
+#   settings the Seeed XIAO ESP32C6 changes to the chip's and carries its own
+#   partition layout. A target names its board with `board:` in
+#   `project_settings.yaml`, and `PILL_EMBEDDED_BOARD` names one for a build with
+#   no target or overrides the target's.
+#
 #   A shipping host build also writes the third-party license notices into
 #   `licenses/` beside the binary (devops/tools/generate_third_party_licenses.py:
 #   every crate compiled in, the Rust standard library and, with --csharp-aot,
@@ -218,11 +227,17 @@ CHIP_BY_TARGET = {
     "xtensa-esp32s3-espidf": "esp32s3",
 }
 
-# The embedded build's SDK config defaults: the settings the image needs and the
-# ESP-IDF defaults do not carry, such as the main task's stack size, the flash
-# size and the choice of a custom partition table.
+# The embedded build's SDK config defaults. Each board of a chip has a folder of
+# its own under `res/`, holding the settings that board changes and its partition
+# layout; `ESP32-C6-DevKitC-1-N8` is the C6 board this project is written for and
+# the default.
 EMBEDDED_SDKCONFIG_DEFAULTS = (
-    Path("modules") / "frontends" / "pill_embedded" / "res" / "esp32" / "sdk_config"
+    Path("modules")
+    / "frontends"
+    / "pill_embedded"
+    / "res"
+    / "ESP32-C6-DevKitC-1-N8"
+    / "sdk_config"
 )
 
 # The defaults only a chip needs, added after the shared file above for the chip
@@ -241,14 +256,100 @@ EMBEDDED_SDKCONFIG_CHIP_DEFAULTS = {
 # The embedded target's partition layout. It has to travel with the defaults as an
 # absolute path (see `write_embedded_sdkconfig_defaults`), and it is copied into
 # the bundle so a bare board can be flashed from it, under the name it has here.
-EMBEDDED_PARTITION_CSV = (
-    Path("modules")
-    / "frontends"
-    / "pill_embedded"
-    / "res"
-    / "esp32"
-    / "memory_partitions_config.csv"
-)
+#
+# The folder under `res/` is the board: `ESP32-C6-DevKitC-1-N8` is the C6 board
+# this project is written for, whose 8 MB flash and UART console the shared
+# settings assume. A board that changes either names its folder in
+# `PILL_EMBEDDED_BOARD`, and its own `sdk_config` is layered over the chip's and
+# its own `memory_partitions_config.csv` replaces this one.
+EMBEDDED_RES_DIRECTORY = Path("modules") / "frontends" / "pill_embedded" / "res"
+EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
+EMBEDDED_DEFAULT_BOARD = "ESP32-C6-DevKitC-1-N8"
+
+# The variable ESP-IDF's own export scripts set that tells `esp-idf-sys` to build
+# against the caller's checkout. The compiler on `PATH`, the Python environment and
+# `ESP_IDF_VERSION` come from that same export; without the path `esp-idf-sys`
+# downloads an ESP-IDF of its own and configures that.
+ESP_IDF_PATH_ENV = "IDF_PATH"
+# The name some of this repository's own scripts accept as a synonym.
+ESP_IDF_PATH_ALIAS_ENV = "ESP_IDF_PATH"
+
+
+def embedded_board() -> str:
+    """The board folder an embedded build reads its settings from."""
+    return os.environ.get(EMBEDDED_BOARD_ENV, "").strip() or EMBEDDED_DEFAULT_BOARD
+
+
+def embedded_board_directory(repository_root: Path) -> Path:
+    """The folder holding this board's settings, defaults file and layout."""
+    return repository_root / EMBEDDED_RES_DIRECTORY / embedded_board()
+
+
+def embedded_partition_csv(repository_root: Path) -> Path:
+    """The partition layout an embedded build flashes, for this board."""
+    return embedded_board_directory(repository_root) / "memory_partitions_config.csv"
+
+
+def require_esp_idf_environment(target: str) -> None:
+    """Refuses an embedded build whose shell has no ESP-IDF exported.
+
+    `esp-idf-sys` pins no version of its own: pointed at nothing, it downloads the
+    newest ESP-IDF it knows and configures the image with that, which is not the
+    release this repository's settings are written for and needs a newer compiler
+    than the machine usually has. The mismatch surfaces minutes later, inside CMake,
+    so the build stops here and names the export instead.
+    """
+    for variable in (ESP_IDF_PATH_ENV, ESP_IDF_PATH_ALIAS_ENV):
+        if os.environ.get(variable, "").strip():
+            return
+    raise BuildRequestError(
+        f"{target} builds against the ESP-IDF in your environment, and no shell "
+        f"export names one: without `{ESP_IDF_PATH_ENV}`, `esp-idf-sys` downloads "
+        "an ESP-IDF of its own and then fails on its compiler version. Export "
+        "ESP-IDF's environment first (`export.ps1` or `export.bat`), and run this "
+        "build from that same shell."
+    )
+
+
+def esp_idf_output_directories(
+    target_directory: Path, target: str, profile_name: str
+) -> List[Path]:
+    """The `esp-idf-sys` output directories an embedded build of this target uses."""
+    build_root = target_directory / target / profile_name / "build"
+    return sorted(build_root.glob("esp-idf-sys-*/out"))
+
+
+def drop_foreign_esp_idf_builds(
+    target_directory: Path, target: str, profile_name: str
+) -> None:
+    """Drops an output directory configured against an ESP-IDF the caller does not use.
+
+    `esp-idf-sys` keeps one output directory and reuses the CMake cache inside it.
+    A build that ran without `IDF_PATH` left that cache pointing at a downloaded
+    ESP-IDF, and every later build with the exported one then refuses to configure
+    over it. The cache records the toolchain file it was configured with, which
+    sits inside the ESP-IDF it belongs to, so the directory goes when that is not
+    the checkout the environment names.
+    """
+    idf_path = os.environ.get(ESP_IDF_PATH_ENV, "").strip()
+    if not idf_path:
+        return
+    idf_directory = Path(idf_path)
+    for output in esp_idf_output_directories(target_directory, target, profile_name):
+        cache = output / "build" / "CMakeCache.txt"
+        if not cache.is_file():
+            continue
+        toolchain = next(
+            (
+                line.split("=", 1)[1].strip()
+                for line in cache.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.startswith("CMAKE_TOOLCHAIN_FILE:") and "=" in line
+            ),
+            "",
+        )
+        if toolchain and idf_directory not in Path(toolchain).parents:
+            shutil.rmtree(output)
+            print(f"  esp-idf: dropped {output}, it was configured against another ESP-IDF")
 
 # The embedded frontend's crate: its own workspace, excluded from `modules/`,
 # because its only code links an embedded SDK that a host build cannot resolve.
@@ -516,10 +617,11 @@ def write_embedded_sdkconfig_defaults(
     flash size and partition table would keep winning.
     """
     settings = repository_root / EMBEDDED_SDKCONFIG_DEFAULTS
-    partition_csv = repository_root / EMBEDDED_PARTITION_CSV
+    partition_csv = embedded_partition_csv(repository_root)
     if not settings.is_file() or not partition_csv.is_file():
         print(
-            f"  sdkconfig: {EMBEDDED_SDKCONFIG_DEFAULTS} or {EMBEDDED_PARTITION_CSV} "
+            f"  sdkconfig: {EMBEDDED_SDKCONFIG_DEFAULTS} or "
+            f"{partition_csv.relative_to(repository_root).as_posix()} "
             "is missing; the build falls back to ESP-IDF's defaults",
             file=sys.stderr,
         )
@@ -540,6 +642,20 @@ def write_embedded_sdkconfig_defaults(
                 "from the shared settings alone",
                 file=sys.stderr,
             )
+    # The board's settings come last of all, and only for a board that is not the
+    # default: the shared file is already the default board's own.
+    board = embedded_board()
+    if board != EMBEDDED_DEFAULT_BOARD:
+        board_file = embedded_board_directory(repository_root) / "sdk_config"
+        if board_file.is_file():
+            content += "\n" + board_file.read_text(encoding="utf-8").rstrip("\n") + "\n"
+        else:
+            print(
+                f"  sdkconfig: {board_file} is missing; {target} is built for the "
+                f"default board '{EMBEDDED_DEFAULT_BOARD}' instead",
+                file=sys.stderr,
+            )
+    print(f"  board: {board}")
     # Forward slashes: Kconfig reads `\` in a sdkconfig string as an escape, so a
     # Windows path written with backslashes arrives with its separators eaten.
     content += f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_csv.as_posix()}"\n'
@@ -575,6 +691,7 @@ def embedded_cargo_environment(
     # own target spec names the bare gcc, which cannot read those arguments.
     triple_key = target.upper().replace("-", "_")
     environment[f"CARGO_TARGET_{triple_key}_LINKER"] = "ldproxy"
+    drop_foreign_esp_idf_builds(target_directory, target, profile_name)
     # The image's own ESP-IDF settings; the caller's environment wins.
     if "ESP_IDF_SDKCONFIG_DEFAULTS" in os.environ:
         print("  sdkconfig: the caller's ESP_IDF_SDKCONFIG_DEFAULTS is used as is")
@@ -1302,6 +1419,7 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
             build_target_name = target
             target = build_target_triple(selected)
             arguments = replace_target_argument(arguments, target)
+            select_board(selected)
     arguments = apply_shipping_host_default(arguments, project_root, target)
 
     requested_features = collect_requested_features(arguments)
@@ -1828,7 +1946,7 @@ def copy_and_prune_artifacts(
         request.profile_name,
         request.target,
         partition_csv=(
-            request.repository_root / EMBEDDED_PARTITION_CSV
+            embedded_partition_csv(request.repository_root)
             if is_embedded_target(request.target)
             else None
         ),
@@ -1878,6 +1996,28 @@ def build_target_triple(entry: Dict[str, object]) -> Optional[str]:
     """Returns the triple a target entry builds for, or None for the host."""
     triple = entry.get("triple")
     return triple.strip() if isinstance(triple, str) and triple.strip() else None
+
+
+def select_board(entry: Dict[str, object]) -> None:
+    """Points the build at the board a target names, unless the caller named one.
+
+    A target's `board:` is the folder under `modules/frontends/pill_embedded/res/`
+    whose `sdk_config` and layout the image is built with, and whose name reaches
+    the project's own build script as `PILL_EMBEDDED_BOARD` - that is how the
+    project knows which pins its panel is wired to. The environment wins over the
+    target, because it is the caller's deliberate override for one build.
+    """
+    board = entry.get("board")
+    if not isinstance(board, str) or not board.strip():
+        return
+    board = board.strip()
+    named = os.environ.get(EMBEDDED_BOARD_ENV, "").strip()
+    if named and named != board:
+        print(
+            f"  board: {named} from {EMBEDDED_BOARD_ENV}, over the target's '{board}'"
+        )
+        return
+    os.environ[EMBEDDED_BOARD_ENV] = board
 
 
 def replace_target_argument(arguments: List[str], target: Optional[str]) -> List[str]:
@@ -2065,6 +2205,8 @@ def main() -> int:
     """Runs the cargo build in the release profile with `RUSTFLAGS` cleared."""
     try:
         request = resolve_build_request(sys.argv[1:])
+        if is_embedded_target(request.target):
+            require_esp_idf_environment(request.target)
     except BuildRequestError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

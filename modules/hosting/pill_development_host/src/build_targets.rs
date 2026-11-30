@@ -48,6 +48,10 @@ use serde::Deserialize;
 pub struct BuildTarget {
     /// The triple this target builds for, or `None` for the host.
     pub(crate) triple: Option<String>,
+    /// The board folder under `modules/frontends/pill_embedded/res/` whose
+    /// settings an embedded build of this target reads, or `None` for the
+    /// default board. A host target never names one.
+    pub(crate) board: Option<String>,
     /// The renderer that draws on this target.
     pub(crate) renderer: String,
     /// The profile's name, or `None` for the renderer's own default.
@@ -89,6 +93,8 @@ struct TargetsSection {
 struct RawBuildTarget {
     #[serde(default)]
     triple: Option<String>,
+    #[serde(default)]
+    board: Option<String>,
     #[serde(default)]
     renderer: Option<String>,
     #[serde(default)]
@@ -149,6 +155,17 @@ fn validate(name: &str, value: serde_yaml::Value) -> Result<BuildTarget, String>
             return Err(format!("target '{name}': names an empty triple"));
         }
     }
+    if let Some(board) = &raw.board {
+        if board.trim().is_empty() {
+            return Err(format!("target '{name}': names an empty board"));
+        }
+        if raw.triple.is_none() {
+            return Err(format!(
+                "target '{name}': names board '{board}' but builds for the host, \
+                 which reads no board settings"
+            ));
+        }
+    }
     let profile_name = match raw.profile {
         Some(profile) => {
             if built_in(&profile).is_none() {
@@ -165,6 +182,7 @@ fn validate(name: &str, value: serde_yaml::Value) -> Result<BuildTarget, String>
         .map_err(|error| format!("target '{name}': {error}"))?;
     Ok(BuildTarget {
         triple: raw.triple,
+        board: raw.board,
         renderer,
         profile_name,
         profile_overrides: raw.profile_overrides,
@@ -210,6 +228,42 @@ targets:
         assert_eq!(targets["board_s3"].profile_name.as_deref(), Some("esp32s3"));
         assert_eq!(targets["desktop"].triple, None);
         assert_eq!(targets["desktop"].profile(), None);
+    }
+
+    /// A device target may name the board whose settings it is built with, and a
+    /// host target that names one is refused: a host build reads no flash layout
+    /// and no console pins.
+    #[test]
+    fn a_board_is_read_only_by_a_target_that_builds_for_a_device() {
+        let targets = read_targets(
+            r#"
+targets:
+  c6_xiao:
+    triple: riscv32imac-esp-espidf
+    board: xiao_esp32c6
+    renderer: pill_software_renderer
+    profile: esp32c6
+  desktop:
+    renderer: pill_renderer
+"#,
+            "",
+        )
+        .expect("two targets");
+        assert_eq!(targets["c6_xiao"].board.as_deref(), Some("xiao_esp32c6"));
+        assert_eq!(targets["desktop"].board, None);
+
+        let error = read_targets(
+            r#"
+targets:
+  desktop:
+    board: xiao_esp32c6
+    renderer: pill_renderer
+"#,
+            "",
+        )
+        .expect_err("a host target with a board");
+        assert!(error.contains("desktop"), "{error}");
+        assert!(error.contains("host"), "{error}");
     }
 
     /// A profile resolves with the target's own limits applied.

@@ -165,6 +165,44 @@ def main() -> int:
             "board_c6" in message and "tier" in message,
         )
 
+        # A board is the folder whose SDK settings an embedded build reads, so a
+        # device target may name one and a host target may not.
+        message = refusal(
+            build_targets,
+            "targets:\n  board_c6:\n    renderer: x\n    board: xiao_esp32c6\n",
+            root / "board-on-host",
+        )
+        expect(
+            failures,
+            "a board on a target that builds for the host is refused",
+            "board_c6" in message and "host" in message,
+        )
+
+        message = refusal(
+            build_targets,
+            "targets:\n  board_c6:\n    triple: riscv32imac-esp-espidf\n"
+            "    renderer: x\n    board: not-a-board\n",
+            root / "missing-board",
+        )
+        expect(
+            failures,
+            "a board folder that does not exist is refused by name",
+            "board_c6" in message and "not-a-board" in message,
+        )
+
+        devkit = build_targets.load_build_targets(
+            write_project(
+                root / "board-declared",
+                "targets:\n  board_c6:\n    triple: riscv32imac-esp-espidf\n"
+                "    renderer: x\n    board: xiao_esp32c6\n",
+            )
+        )
+        expect(
+            failures,
+            "a device target keeps the board it names",
+            devkit["board_c6"]["board"] == "xiao_esp32c6",
+        )
+
         message = refusal(
             build_targets,
             "targets:\n  board_c6:\n    renderer: x\n    on_unsupported: warn\n",

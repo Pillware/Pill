@@ -1,5 +1,6 @@
 # The ESP32-S3's own build settings, read after the shared ones in
-# `res/esp32/sdk_config`. Everything there that names no chip applies here too;
+# The C6's own settings are `res/ESP32-C6-DevKitC-1-N8/sdk_config`. Everything
+# there that names no chip applies here too;
 # this file holds only what the S3 answers differently.
 
 # PSRAM, which this board has and the C6 does not. The module is the octal one

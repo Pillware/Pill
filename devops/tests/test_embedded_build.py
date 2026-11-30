@@ -12,10 +12,12 @@ REQUIREMENTS
   - Python 3.8+
   - The espup `esp` Rust toolchain, `ldproxy` and `espflash` on PATH, and
     ESP-IDF 5.1.3 with the RISC-V toolchain `esp-idf-sys` builds with. Either
-    export ESP-IDF's environment before the run, or set `ESP_IDF_PATH` and
-    `IDF_TOOLS_PATH` (the directory holding `tools/` and `python_env/`).
-    Without the first two this suite prints [SKIP] and exits 0; a missing
-    toolchain fails in `esp-idf-sys`, which is the build's own message.
+    export ESP-IDF's environment before the run, or set `IDF_PATH` (the
+    checkout; the build refuses without it) and `IDF_TOOLS_PATH` (the directory
+    holding `tools/` and `python_env/`).
+    Without the esp toolchain and `IDF_PATH` this suite prints [SKIP] and exits
+    0; a missing toolchain fails in `esp-idf-sys`, which is the build's own
+    message.
 
 DESCRIPTION
     Runs `devops/ci_cd/build_shipping.py` for `riscv32imac-esp-espidf` on the
@@ -96,9 +98,9 @@ def skip_reason() -> str:
     """Why this machine cannot build the image, or an empty string."""
     if not has_esp_toolchain():
         return "the espup `esp` toolchain is not installed (rustup toolchain list)"
-    idf_path = os.environ.get("ESP_IDF_PATH", "")
+    idf_path = os.environ.get("IDF_PATH", "") or os.environ.get("ESP_IDF_PATH", "")
     if not idf_path:
-        return f"ESP_IDF_PATH is not set (point it at an ESP-IDF {IDF_VERSION} checkout)"
+        return f"IDF_PATH is not set (point it at an ESP-IDF {IDF_VERSION} checkout)"
     if not Path(idf_path).is_dir():
         return f"ESP_IDF_PATH points at {idf_path}, which is not a directory"
     return ""

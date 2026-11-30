@@ -11,7 +11,8 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 # Draw a rotating cube with the linked renderer and send every frame to a
-# 240x280 ST7789 panel over SPI (`src/rotating_cube.rs`). Only the ESP32-C6
+# 240x280 ST7789 panel over SPI (`src/lib.rs` draws it,
+# `src/st7789_display_driver.rs` puts it on the glass). Only the ESP32-C6
 # image drives the panel; a desktop build compiles the scene and nothing shows
 # it. `build_shipping.py --features rendering` turns this on together with the
 # embedded frontend's own `rendering` feature.
