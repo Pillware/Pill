@@ -1,0 +1,17 @@
+<Project>
+
+  <!--
+    Captures how the project was compiled so the host's in-process compiler can
+    replay the argument list on a reload. The host injects this file and passes
+    ProvideCommandLineArgs=true; the capture lands in obj, where the host looks.
+  -->
+  <Target Name="PillCaptureCompilerArguments"
+          AfterTargets="CoreCompile"
+          Condition="'@(CscCommandLineArgs)' != ''">
+    <WriteLinesToFile File="$(MSBuildProjectDirectory)\obj\pill_compiler_args.rsp"
+                      Lines="@(CscCommandLineArgs)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+  </Target>
+
+</Project>

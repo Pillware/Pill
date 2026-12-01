@@ -101,7 +101,7 @@ pub(crate) const CSHARP_COMPILER_OUTPUT_SUBDIRECTORY: &str =
 /// Workspace-relative MSBuild file that captures a project's compiler command
 /// line, injected into a managed project's build.
 pub(crate) const CSHARP_COMPILER_ARGUMENTS_TARGETS: &str =
-    "csharp/pill_csharp_compiler/build/PillCaptureCompilerArgs.targets";
+    "csharp/pill_csharp_compiler/PillCaptureCompilerArgs.targets";
 
 /// File the capture target writes inside a managed project's `obj` directory.
 ///
@@ -109,6 +109,13 @@ pub(crate) const CSHARP_COMPILER_ARGUMENTS_TARGETS: &str =
 /// MSBuild derives the directory from the project it builds, and the host
 /// derives the same path from the project's output directory.
 pub(crate) const CSHARP_COMPILER_ARGUMENTS_FILE: &str = "pill_compiler_args.rsp";
+
+/// Workspace-relative directory holding the in-process compiler's sources.
+pub(crate) const CSHARP_COMPILER_SOURCE_DIRECTORY: &str = "csharp/pill_csharp_compiler/src";
+
+/// Workspace-relative file holding the one Roslyn version the compiler and the
+/// components it loads are built against.
+pub(crate) const CSHARP_ROSLYN_PROPS: &str = "csharp/Roslyn.props";
 
 /// Workspace-relative directory holding one folder per extension.
 ///
