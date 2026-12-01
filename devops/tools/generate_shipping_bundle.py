@@ -640,6 +640,7 @@ PROFILE_OVERRIDE_KEYS = frozenset(
         "default_tier",
         "ram_budget_bytes",
         "texture_ram_budget_bytes",
+        "surface_budget_bytes",
         "max_extra_outputs",
         "depth_bits",
         "max_resolution",
@@ -899,6 +900,7 @@ def check_build_target(settings_path: Path, name: str, entry) -> dict:
     for key in (
         "ram_budget_bytes",
         "texture_ram_budget_bytes",
+        "surface_budget_bytes",
         "max_extra_outputs",
         "depth_bits",
     ):

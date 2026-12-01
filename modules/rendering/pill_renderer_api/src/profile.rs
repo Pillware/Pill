@@ -221,6 +221,17 @@ pub const HEAP_RESERVE_BYTES: u64 = 16 * 1024;
 /// is taken from, because it is the worst moment rather than the best.
 pub const C6_MEASURED_FREE_HEAP_BYTES: u64 = 32_928;
 
+/// The largest contiguous run the ESP32-C6 reported with the cube, in bytes.
+///
+/// Measured at panel readiness, before the renderer asked for its framebuffer:
+/// with the cube's mesh baked into the image the board left 278 KB contiguous,
+/// which held the two 134,400-byte buffers the 240x280 panel needs. The same
+/// board with an OBJ decoded at start-up left a 188 KB block instead and the
+/// second buffer could not be found, so this figure belongs to the project that
+/// was measured - a project that allocates before the renderer starts declares
+/// its own number on top of the profile.
+pub const C6_MEASURED_SURFACE_BUDGET_BYTES: u64 = 278 * 1024;
+
 /// The RAM budget a heap capture implies.
 ///
 /// `free_heap_bytes` is what the board reported with rendering on. The answer
@@ -352,6 +363,9 @@ pub struct ProfileOverride {
     pub ram_budget_bytes: Option<u64>,
     /// The part of the RAM budget textures may use, in bytes.
     pub texture_ram_budget_bytes: Option<u64>,
+    /// The largest run of free memory the renderer's own surface must fit in,
+    /// in bytes.
+    pub surface_budget_bytes: Option<u64>,
     /// How many colour outputs a pass may write beside its target.
     pub max_extra_outputs: Option<u8>,
     /// How many bits the depth buffer has.
@@ -394,6 +408,9 @@ impl ProfileOverride {
                 "texture_ram_budget_bytes" => {
                     overrides.texture_ram_budget_bytes =
                         Some(value.parse().map_err(|_| unparsed())?);
+                }
+                "surface_budget_bytes" => {
+                    overrides.surface_budget_bytes = Some(value.parse().map_err(|_| unparsed())?);
                 }
                 "max_extra_outputs" => {
                     overrides.max_extra_outputs = Some(value.parse().map_err(|_| unparsed())?);
@@ -468,6 +485,16 @@ pub struct RenderProfile {
     /// The part of the RAM budget textures may use, in bytes, once a board has
     /// been measured.
     pub texture_ram_budget_bytes: Option<u64>,
+    /// The largest run of free memory the renderer's own surface must fit in, in
+    /// bytes, once a board has been measured.
+    ///
+    /// The surface is two `u16` buffers of [`Self::max_resolution`] - the
+    /// framebuffer and the depth buffer - and the renderer takes both at
+    /// start-up, so both have to come out of one contiguous run. A capture at
+    /// panel readiness, before the renderer asks for either, is what measures
+    /// that run; a project that allocates before the renderer starts declares
+    /// its own number through [`ProfileOverride::surface_budget_bytes`].
+    pub surface_budget_bytes: Option<u64>,
     /// The share of the flash an image may take, in permille of the app
     /// partition: 900 for the 90% gate.
     pub flash_use_limit_permille: u16,
@@ -525,6 +552,9 @@ impl RenderProfile {
         }
         if let Some(budget) = overrides.texture_ram_budget_bytes {
             profile.texture_ram_budget_bytes = Some(budget);
+        }
+        if let Some(budget) = overrides.surface_budget_bytes {
+            profile.surface_budget_bytes = Some(budget);
         }
         if let Some(outputs) = overrides.max_extra_outputs {
             profile.max_extra_outputs = outputs;
@@ -585,6 +615,7 @@ pub fn esp32c6() -> RenderProfile {
         offscreen_memory: OffscreenMemory::Unavailable,
         ram_budget_bytes: Some(measured_ram_budget(C6_MEASURED_FREE_HEAP_BYTES)),
         texture_ram_budget_bytes: Some(8 * 1024),
+        surface_budget_bytes: Some(C6_MEASURED_SURFACE_BUDGET_BYTES),
         flash_use_limit_permille: 900,
         double_buffering: DoubleBuffering::Unavailable,
         max_extra_outputs: 0,
@@ -617,6 +648,7 @@ pub fn esp32s3() -> RenderProfile {
         // board reports them.
         ram_budget_bytes: None,
         texture_ram_budget_bytes: None,
+        surface_budget_bytes: None,
         ..esp32c6()
     }
 }
@@ -673,6 +705,7 @@ pub fn desktop_reference() -> RenderProfile {
         offscreen_memory: OffscreenMemory::Internal,
         ram_budget_bytes: None,
         texture_ram_budget_bytes: None,
+        surface_budget_bytes: None,
         flash_use_limit_permille: 900,
         double_buffering: DoubleBuffering::Unavailable,
         max_extra_outputs: 4,
@@ -1034,6 +1067,17 @@ pub struct CheckResult {
     pub plan: ResolvedPlan,
 }
 
+/// How many bytes the renderer's own surface takes at a pixel size.
+///
+/// Two `u16` per pixel: the packed RGB565 colour buffer and the depth buffer
+/// that goes with it. Both are taken at start-up, which is why they are weighed
+/// together against one contiguous run rather than as separate limits.
+fn surface_bytes(width: u32, height: u32) -> u64 {
+    let pixels = u64::from(width) * u64::from(height);
+    // Two buffers of one u16 per pixel.
+    pixels * 4
+}
+
 impl TargetLimits {
     /// A target that takes every fallback allowed by default and warns.
     pub fn new(profile: RenderProfile) -> Self {
@@ -1096,7 +1140,49 @@ impl TargetLimits {
                 Requirement::Scene(scene) => self.check_scene(scene, &mut report),
             }
         }
+        self.check_surface(&mut report);
         CheckResult { report, plan }
+    }
+
+    /// The surface the target draws at: its two frame-sized buffers against the
+    /// profile's surface budget.
+    ///
+    /// The renderer takes a framebuffer and a depth buffer, one packed RGB565
+    /// `u16` and one depth `u16` per pixel, and both at start-up - so both have
+    /// to come out of one contiguous run of free memory. The budget is the
+    /// largest such run a board measured before the renderer asked for either,
+    /// and a profile nobody has measured carries none: the bytes are reported,
+    /// and nothing is refused.
+    ///
+    /// The rule is conservative on purpose. Two allocations can sometimes share
+    /// a fragmented heap that no single run could hold whole, so this refuses a
+    /// project that might have run; it never passes one that cannot.
+    fn check_surface(&self, report: &mut CapabilityReport) {
+        let (width, height) = self.profile.max_resolution;
+        let bytes = surface_bytes(width, height);
+        let detail =
+            format!("{width}x{height} needs {bytes} bytes for its framebuffer and depth buffer");
+        let Some(budget) = self.profile.surface_budget_bytes else {
+            report.push(
+                "surface",
+                CapabilityOutcome::Supported,
+                format!("{detail}; the profile has no contiguous run measured"),
+            );
+            return;
+        };
+        if bytes > budget {
+            report.push(
+                "surface",
+                CapabilityOutcome::Refused,
+                format!("{detail}; the profile's largest run is {budget}"),
+            );
+            return;
+        }
+        report.push(
+            "surface",
+            CapabilityOutcome::Supported,
+            format!("{detail}; the profile's largest run is {budget}"),
+        );
     }
 
     /// One pass: its kind, its offscreen target and how much of it the profile
@@ -1511,6 +1597,7 @@ mod tests {
             ("default_tier", "gouraud"),
             ("max_resolution", "240x280"),
             ("texture_ram_budget_bytes", "65536"),
+            ("surface_budget_bytes", "196608"),
             ("double_buffering", "internal_strips"),
         ])
         .expect("the pairs a bundle writes");
@@ -1518,6 +1605,11 @@ mod tests {
         assert_eq!(overrides.default_tier, Some(ShadingTier::Gouraud));
         assert_eq!(overrides.max_resolution, Some((240, 280)));
         assert_eq!(overrides.texture_ram_budget_bytes, Some(65_536));
+        assert_eq!(
+            overrides.surface_budget_bytes,
+            Some(196_608),
+            "a project that allocates before the renderer says what its surface has left"
+        );
         assert_eq!(
             overrides.double_buffering,
             Some(DoubleBuffering::InternalStrips),
@@ -1632,6 +1724,30 @@ mod tests {
         );
     }
 
+    /// The C6's surface budget is the contiguous run its own board reported, and
+    /// it holds the surface of the panel that board draws on.
+    #[test]
+    fn the_c6s_surface_budget_is_the_run_its_board_reported() {
+        let c6 = esp32c6();
+        assert_eq!(
+            c6.surface_budget_bytes,
+            Some(C6_MEASURED_SURFACE_BUDGET_BYTES)
+        );
+        // The two u16 buffers the renderer takes at start-up, at the cube's
+        // 240x280 panel.
+        let cube_surface: u64 = 240 * 280 * 2 * 2;
+        assert!(
+            C6_MEASURED_SURFACE_BUDGET_BYTES >= cube_surface,
+            "the cube's {cube_surface} bytes did not fit the run {}",
+            C6_MEASURED_SURFACE_BUDGET_BYTES
+        );
+        assert_eq!(
+            desktop_reference().surface_budget_bytes,
+            None,
+            "a machine nobody has measured carries no contiguous run"
+        );
+    }
+
     /// A board's measured budgets stay on that board: the S3 profiles build on
     /// the C6's vocabulary but not on its capture, so they carry no budgets
     /// until an S3 reports them.
@@ -1644,7 +1760,90 @@ mod tests {
                 profile.texture_ram_budget_bytes, None,
                 "{name} inherited a texture budget"
             );
+            assert_eq!(
+                profile.surface_budget_bytes, None,
+                "{name} inherited the C6's contiguous run"
+            );
         }
+    }
+
+    /// The surface the target draws at is weighed against the profile's
+    /// contiguous run, so the pair of buffers that aborted a board is refused
+    /// before the build instead of on the device.
+    #[test]
+    fn a_surface_that_cannot_fit_its_profiles_run_is_refused() {
+        let recorded = RenderProfile {
+            max_resolution: (240, 280),
+            surface_budget_bytes: Some(188 * 1024),
+            ..esp32c6()
+        };
+        let result = TargetLimits::new(recorded).check("board_c6", &[]);
+        let finding = result.report.findings.last().expect("the surface finding");
+
+        assert_eq!(finding.asset, "surface");
+        assert_eq!(finding.outcome, CapabilityOutcome::Refused);
+        assert!(
+            finding.detail.contains("268800") && finding.detail.contains("192512"),
+            "the finding names the bytes and the run: {}",
+            finding.detail
+        );
+        assert!(
+            result.report.is_refused(),
+            "a surface that cannot fit stops the build"
+        );
+
+        let cube = RenderProfile {
+            max_resolution: (240, 280),
+            ..esp32c6()
+        };
+        let fits = TargetLimits::new(cube).check("board_c6", &[]);
+        assert_eq!(
+            fits.report.findings[0].outcome,
+            CapabilityOutcome::Supported,
+            "the panel the C6 board really draws fitted: {}",
+            fits.report.findings[0].detail
+        );
+    }
+
+    /// A profile nobody has measured has no run to weigh the surface against: the
+    /// bytes are reported and nothing is refused.
+    #[test]
+    fn an_unmeasured_profile_reports_the_surface_and_refuses_nothing() {
+        let result = TargetLimits::new(desktop_reference()).check("desktop", &[]);
+        let finding = &result.report.findings[0];
+
+        assert_eq!(finding.asset, "surface");
+        assert_eq!(finding.outcome, CapabilityOutcome::Supported);
+        assert!(
+            finding.detail.contains("640x480") && finding.detail.contains("no contiguous run"),
+            "the finding says what the surface needs and that nothing measured it: {}",
+            finding.detail
+        );
+        assert!(!result.report.is_refused());
+    }
+
+    /// The surface is the last finding, so every requirement keeps the place it
+    /// was given in and a report reads asset by asset.
+    #[test]
+    fn the_surface_finding_follows_the_requirements() {
+        let result = TargetLimits::new(esp32c6()).check(
+            "board_c6",
+            &[Requirement::Scene(SceneRequirement {
+                asset: "scenes/lit.scene".to_string(),
+                directional_lights: 1,
+                skybox: false,
+                traced_shadows: false,
+                traced_reflections: false,
+            })],
+        );
+
+        let assets: Vec<&str> = result
+            .report
+            .findings
+            .iter()
+            .map(|finding| finding.asset.as_str())
+            .collect();
+        assert_eq!(assets, ["scenes/lit.scene", "surface"]);
     }
 
     #[test]

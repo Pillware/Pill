@@ -71,6 +71,7 @@ targets:
     profile_overrides:
       default_tier: gouraud
       max_resolution: [240, 280]
+      surface_budget_bytes: 262144
   board_c6:
     triple: riscv32imac-esp-espidf
     renderer: pill_software_renderer
@@ -218,6 +219,18 @@ def main() -> int:
         message = refusal(
             build_targets,
             "targets:\n  board_c6:\n    renderer: x\n    profile_overrides:\n"
+            "      surface_budget_bytes: lots\n",
+            root / "surface-budget-not-a-number",
+        )
+        expect(
+            failures,
+            "a surface budget that is not a number is refused with the limit",
+            "board_c6" in message and "surface_budget_bytes" in message,
+        )
+
+        message = refusal(
+            build_targets,
+            "targets:\n  board_c6:\n    renderer: x\n    profile_overrides:\n"
             "      default_tier: pixel\n",
             root / "unknown-tier",
         )
@@ -266,7 +279,8 @@ def main() -> int:
             "the generated module carries the profile and its overrides",
             'pub const PROFILE: Option<&str> = Some("esp32s3_psram");' in source
             and '("default_tier", "gouraud")' in source
-            and '("max_resolution", "240x280")' in source,
+            and '("max_resolution", "240x280")' in source
+            and '("surface_budget_bytes", "262144")' in source,
         )
         expect(
             failures,

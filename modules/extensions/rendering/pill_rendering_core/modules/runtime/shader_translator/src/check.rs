@@ -500,6 +500,7 @@ fn profile_override(value: Option<&serde_yaml::Value>) -> Result<ProfileOverride
     let number = |key: &str| value.get(key).and_then(|value| value.as_u64());
     overrides.ram_budget_bytes = number("ram_budget_bytes");
     overrides.texture_ram_budget_bytes = number("texture_ram_budget_bytes");
+    overrides.surface_budget_bytes = number("surface_budget_bytes");
     overrides.max_extra_outputs =
         number("max_extra_outputs").map(|outputs| outputs.min(u64::from(u8::MAX)) as u8);
     overrides.depth_bits = number("depth_bits").map(|bits| bits.min(u64::from(u8::MAX)) as u8);
@@ -749,13 +750,18 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             "target",
             &[(
                 "project_settings.yaml",
-                "targets:\n  board:\n    renderer: pill_software_renderer\n    profile: esp32c6\n    profile_overrides:\n      default_tier: gouraud\n      max_resolution: [160, 120]\n    accept_fallbacks: [tier_capped]\n    on_unsupported: refuse\n",
+                "targets:\n  board:\n    renderer: pill_software_renderer\n    profile: esp32c6\n    profile_overrides:\n      default_tier: gouraud\n      max_resolution: [160, 120]\n      surface_budget_bytes: 196608\n    accept_fallbacks: [tier_capped]\n    on_unsupported: refuse\n",
             )],
         );
 
         let target = target_limits(&project.root, "board").expect("the declared target");
         assert_eq!(target.profile.max_resolution, (160, 120));
         assert_eq!(target.profile.default_tier, ShadingTier::Gouraud);
+        assert_eq!(
+            target.profile.surface_budget_bytes,
+            Some(196_608),
+            "the target's own contiguous run replaces the board's measured one"
+        );
         assert_eq!(target.accept_fallbacks, [Fallback::TierCapped]);
         assert_eq!(target.on_unsupported, UnsupportedPolicy::Refuse);
 
