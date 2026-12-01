@@ -85,7 +85,7 @@ impl EditorWindow {
                 frame = self.frame_index,
                 overlay_frames = overlay_frame_count,
                 idle_frame_millis = idle_frame_millis_max,
-                "[editor] frame heartbeat"
+                "frame heartbeat"
             );
         }
     }
@@ -302,7 +302,7 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         views = self.cameras.len(),
-                        "[editor] play restored the cameras"
+                        "play restored the cameras"
                     );
                 }
             }
@@ -370,7 +370,7 @@ impl EditorWindow {
             if self.started.elapsed().as_secs_f64() >= seconds {
                 info!(
                     target: telemetry_target::EDITOR,
-                    "[editor] test deadline reached; quitting"
+                    "test deadline reached; quitting"
                 );
                 self.request_quit();
             }
@@ -419,7 +419,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 poll_millis = pill_editor_core::cadence::IDLE_POLL.as_millis() as u64,
                 frame_millis,
-                "[editor] frame idle"
+                "frame idle"
             );
         }
         self.polling = polling;

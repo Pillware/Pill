@@ -102,7 +102,7 @@ BUILD_SCRIPT = REPOSITORY_ROOT / "devops" / "tools" / "build_web.py"
 
 # Tokens the page's console must show.
 PACK_TOKEN = "mounted the fetched asset pack"
-FIRST_FRAME_TOKEN = "[render] First frame: Presented; camera=true"
+FIRST_FRAME_TOKEN = "First frame: Presented; camera=true"
 FRAME_TOKEN = "Heartbeat"
 # The pack the page fetches, and the window of a `res` file the module must not
 # contain: a browser build keeps its assets out of the wasm.
@@ -144,7 +144,7 @@ PLAY_PLAYING_TOKEN = 'mode="playing"'
 PLAY_RESTORED_TOKEN = "restore_epoch=1"
 # The editor page's own frame report, which stands in for the game posture's
 # project statistics line in the frame check.
-EDITOR_FRAME_TOKEN = "[editor] web frame"
+EDITOR_FRAME_TOKEN = "web frame"
 EDITOR_PLAY_LINES = (
     "dump play",
     "command editor.play",

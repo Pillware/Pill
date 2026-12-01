@@ -659,7 +659,7 @@ pub fn run_frame(
             paused = snapshot.paused,
             detail = detail_entity.as_str(),
             detail_components,
-            "[editor] egui shell rows"
+            "egui shell rows"
         );
     }
     // The first frame of a shell generation claims every egui context the
@@ -722,7 +722,7 @@ pub fn run_frame(
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     tab = "game",
-                    "[editor] play focused the game tab"
+                    "play focused the game tab"
                 );
             }
         } else if let Some(tab) = state.tab_before_play.take() {
@@ -730,7 +730,7 @@ pub fn run_frame(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name(),
-                "[editor] play restored the tab"
+                "play restored the tab"
             );
         }
     }
@@ -891,7 +891,7 @@ pub fn run_frame(
                             slot,
                             window = request.id.as_str(),
                             modal = request.modal,
-                            "[editor] panel window opened"
+                            "panel window opened"
                         );
                         windows.open(&source, slot, &request)
                     }
@@ -900,7 +900,7 @@ pub fn run_frame(
                             target: telemetry_target::EDITOR,
                             slot,
                             window = id.as_str(),
-                            "[editor] panel window closed"
+                            "panel window closed"
                         );
                         windows.close(&source, &id)
                     }
@@ -970,7 +970,7 @@ pub fn run_frame(
             target: telemetry_target::EDITOR,
             frames = frame_index,
             ui_us = ui_micros,
-            "[editor] egui frame"
+            "egui frame"
         );
     }
 }
@@ -1052,7 +1052,7 @@ pub fn run_popout_passes(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name().as_str(),
-                "[editor] popout returned"
+                "popout returned"
             );
         }
     }
@@ -1290,7 +1290,7 @@ pub fn draw_module_panel(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, sl
             micros,
             budget = PANEL_BUDGET_MICROS,
             frames = PANEL_BUDGET_FRAMES,
-            "[editor] module panel over budget"
+            "module panel over budget"
         );
     }
 }

@@ -441,12 +441,12 @@ def check_editor_waits_read_from_an_offset() -> None:
     if session.find(r"boot line") is None:
         fail("find must search the whole log")
     with session.log_path.open("ab") as log:
-        log.write(b"[editor] second token\n")
-    if session.wait(regex.escape("[editor] second token"), 5.0, "second", length) != len(
+        log.write(b"second token\n")
+    if session.wait(regex.escape("second token"), 5.0, "second", length) != len(
         session.read_log()
     ):
         fail("wait after an offset must find the line written later")
-    if session.wait_token("[editor] second token", 5.0, "escaped", length) <= length:
+    if session.wait_token("second token", 5.0, "escaped", length) <= length:
         fail("wait_token must find the token after the offset")
 
 

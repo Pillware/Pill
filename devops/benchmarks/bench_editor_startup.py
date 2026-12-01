@@ -115,13 +115,13 @@ MILESTONES = [
     Milestone(
         "splash_hidden",
         "until the splash hides",
-        "[editor] splash hidden",
+        "splash hidden",
         "The editor's own setup that finishes behind the splash.",
     ),
     Milestone(
         "window_created",
         "until the window is created",
-        "[editor] window created",
+        "window created",
         "The editor window, its scene and game surfaces.",
     ),
     Milestone(

@@ -1279,7 +1279,7 @@ mod tests {
             tracing::info!(
                 target: telemetry_target::EDITOR,
                 posture = "loading",
-                "[editor] splash shown"
+                "splash shown"
             );
         });
         let output = captured.lock().unwrap().clone();

@@ -72,7 +72,7 @@ pub fn palette_window(
             pill_core::warn!(
                 target: telemetry_target::EDITOR,
                 command = row.id.as_str(),
-                "[editor] command has no action"
+                "command has no action"
             );
         }
         pill_core::info!(
@@ -80,7 +80,7 @@ pub fn palette_window(
             query = palette.query.as_str(),
             matches = rows.len(),
             first = rows.first().map_or("", |row| row.title.as_str()),
-            "[editor] palette query"
+            "palette query"
         );
     }
     // Step 3: Draw the window, and follow the keys and clicks it reports.
@@ -159,7 +159,7 @@ pub fn palette_window(
             y = rect.min.y,
             width = rect.width(),
             height = rect.height(),
-            "[editor] palette rect"
+            "palette rect"
         );
     }
     if std::mem::take(&mut palette.run_requested) {
@@ -187,7 +187,7 @@ pub fn run_selected(
     pill_core::info!(
         target: telemetry_target::EDITOR,
         command = row.id.as_str(),
-        "[editor] palette closed"
+        "palette closed"
     );
     match action {
         Some(action) => run_menu_action("palette", label.as_str(), action, session, viewer),
@@ -197,7 +197,7 @@ pub fn run_selected(
         None => pill_core::warn!(
             target: telemetry_target::EDITOR,
             command = row.id.as_str(),
-            "[editor] command has no action"
+            "command has no action"
         ),
     }
 }

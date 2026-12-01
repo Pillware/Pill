@@ -357,7 +357,7 @@ pub(super) fn apply(
                 component = component.as_str(),
                 field = field.as_str(),
                 asset = reference.as_deref().unwrap_or("none"),
-                "[editor] asset reference set"
+                "asset reference set"
             );
             Ok(CommandOutcome::inverse(EditorCommand::SetField {
                 entity: *entity,
@@ -414,7 +414,7 @@ pub(super) fn apply(
                 reference = reference
                     .map(EntityListEntry::display_of)
                     .unwrap_or_else(|| "none".to_owned()),
-                "[editor] entity reference set"
+                "entity reference set"
             );
             Ok(CommandOutcome::inverse(EditorCommand::SetField {
                 entity: *entity,
@@ -516,7 +516,7 @@ pub(super) fn apply(
                 entity = %entity,
                 kind = kind.as_str(),
                 elements = moves.len(),
-                "[editor] element transforms written"
+                "element transforms written"
             );
             Ok(CommandOutcome::inverse(
                 EditorCommand::SetElementTransforms {
@@ -568,7 +568,7 @@ pub(super) fn apply(
                 entity = %entity,
                 kind = kind.as_str(),
                 elements = inserted.len(),
-                "[editor] elements inserted"
+                "elements inserted"
             );
             Ok(CommandOutcome::inverse(EditorCommand::RemoveElements {
                 entity: *entity,
@@ -617,7 +617,7 @@ pub(super) fn apply(
                 entity = %entity,
                 kind = kind.as_str(),
                 elements = count,
-                "[editor] elements removed"
+                "elements removed"
             );
             Ok(CommandOutcome::inverse(EditorCommand::InsertElements {
                 entity: *entity,

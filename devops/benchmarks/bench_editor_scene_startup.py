@@ -157,13 +157,13 @@ def scene_milestones(surface_id: int) -> Sequence[Milestone]:
         Milestone(
             "splash_hidden",
             "until the splash hides",
-            "[editor] splash hidden",
+            "splash hidden",
             "The editor's own setup that finishes behind the splash.",
         ),
         Milestone(
             "game_surface",
             "the game viewport's surface",
-            "[editor] game surface attached",
+            "game surface attached",
             "Attaching the surface the project draws through.",
         ),
         Milestone(
@@ -175,13 +175,13 @@ def scene_milestones(surface_id: int) -> Sequence[Milestone]:
         Milestone(
             "window_created",
             "until the window is created",
-            "[editor] window created",
+            "window created",
             "The editor window's own setup, after its surfaces are attached.",
         ),
         Milestone(
             "shell_session",
             "the shell's first UI session",
-            "[editor] shell context claimed",
+            "shell context claimed",
             "The icon sheet, the panels, the preferences, the key bindings and the asset listing.",
         ),
         Milestone(
@@ -284,7 +284,7 @@ def record_quit_phases(
     closing = lines[closing_index]
     hidden = None
     for line in lines[closing_index + 1:]:
-        if "[editor] splash hidden" in line.text:
+        if "splash hidden" in line.text:
             hidden = line
     identifiers = []
     notice = closing.milliseconds - quit_requested_seconds * 1000.0

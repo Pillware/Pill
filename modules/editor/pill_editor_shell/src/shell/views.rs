@@ -212,7 +212,7 @@ pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: u
                 min_y = rect.min.y,
                 max_x = rect.max.x,
                 max_y = rect.max.y,
-                "[editor] scene badge rect"
+                "scene badge rect"
             );
         }
         if response.clicked() {
@@ -226,7 +226,7 @@ pub fn scene_badges(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view: u
         pill_core::info!(
             target: telemetry_target::EDITOR,
             entity = %entity,
-            "[editor] scene badge"
+            "scene badge"
         );
     }
 }

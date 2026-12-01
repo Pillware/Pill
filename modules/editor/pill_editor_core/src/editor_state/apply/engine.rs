@@ -157,7 +157,7 @@ pub(super) fn apply(
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     space = label,
-                    "[editor] gizmo space"
+                    "gizmo space"
                 );
             }
             remember_active_space(world, space, tool_frame);
@@ -186,7 +186,7 @@ pub(super) fn apply(
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     enabled = *enabled,
-                    "[editor] scene grid"
+                    "scene grid"
                 );
             }
             Ok(CommandOutcome::plain())
@@ -206,7 +206,7 @@ pub(super) fn apply(
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     enabled = *enabled,
-                    "[editor] gizmos"
+                    "gizmos"
                 );
             }
             Ok(CommandOutcome::plain())
@@ -220,7 +220,7 @@ pub(super) fn apply(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 tool = tool.as_deref().unwrap_or("none"),
-                "[editor] tool activated"
+                "tool activated"
             );
             Ok(CommandOutcome::plain())
         }
@@ -236,7 +236,7 @@ pub(super) fn apply(
                     target: telemetry_target::EDITOR,
                     gizmo_type = type_name.as_str(),
                     visible = *visible,
-                    "[editor] gizmo type"
+                    "gizmo type"
                 );
             }
             Ok(CommandOutcome::plain())
@@ -271,7 +271,7 @@ pub(super) fn apply(
                     pill_core::info!(
                         target: telemetry_target::EDITOR,
                         mode = "playing",
-                        "[editor] play toggled"
+                        "play toggled"
                     );
                     Ok(CommandOutcome::plain())
                 }
@@ -282,7 +282,7 @@ pub(super) fn apply(
                         target: telemetry_target::EDITOR,
                         mode = "editing",
                         reason = %reason,
-                        "[editor] play toggled"
+                        "play toggled"
                     );
                     push_play_refusal_notice(engine.world_mut(), &reason);
                     Err(reason)
@@ -300,7 +300,7 @@ pub(super) fn apply(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 mode = "editing",
-                "[editor] play toggled"
+                "play toggled"
             );
             Ok(CommandOutcome::plain())
         }

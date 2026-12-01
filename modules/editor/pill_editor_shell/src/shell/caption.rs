@@ -315,7 +315,7 @@ pub fn caption_edges(
                     pill_core::debug!(
                         target: telemetry_target::EDITOR,
                         edge = edge.name(),
-                        "[editor] window resize"
+                        "window resize"
                     );
                     viewer.requests.window_control(WindowControl::Resize(edge));
                 }

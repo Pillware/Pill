@@ -128,7 +128,7 @@ impl TextureMirror {
                         let Some(mirrored_texture) = self.textures.get_mut(texture_id) else {
                             pill_core::warn!(
                                 target: telemetry_target::UI,
-                                "[ui] a texture patch arrived before its whole image"
+                                "a texture patch arrived before its whole image"
                             );
                             continue;
                         };
@@ -139,7 +139,7 @@ impl TextureMirror {
                         {
                             pill_core::warn!(
                                 target: telemetry_target::UI,
-                                "[ui] a texture patch fell outside the mirrored image"
+                                "a texture patch fell outside the mirrored image"
                             );
                             continue;
                         }

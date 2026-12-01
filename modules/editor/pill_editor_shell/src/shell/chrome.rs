@@ -163,7 +163,7 @@ pub fn report_selection_change(
         target: telemetry_target::EDITOR,
         entity = %entity,
         count = selection.entities().len(),
-        "[editor] selection changed"
+        "selection changed"
     );
     true
 }
@@ -178,7 +178,7 @@ pub fn select_asset(selection: &mut EditorSelection, path: &str) -> bool {
     pill_core::info!(
         target: telemetry_target::EDITOR,
         path,
-        "[editor] asset selected"
+        "asset selected"
     );
     true
 }
@@ -207,7 +207,7 @@ pub fn apply_tab_redock(dock: &mut DockState<EditorTab>, surface: SurfaceIndex) 
     pill_core::info!(
         target: telemetry_target::EDITOR,
         count = tabs.len(),
-        "[editor] tabs redocked"
+        "tabs redocked"
     );
 }
 
@@ -227,7 +227,7 @@ pub fn log_context_menu(area: &str) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
         area,
-        "[editor] context menu"
+        "context menu"
     );
 }
 

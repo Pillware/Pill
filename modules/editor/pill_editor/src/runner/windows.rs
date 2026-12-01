@@ -143,7 +143,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             edge = edge.name(),
-            "[editor] window resize drag started"
+            "window resize drag started"
         );
     }
 
@@ -205,7 +205,7 @@ impl EditorWindow {
             reason,
             width = size.width,
             height = size.height,
-            "[editor] window resize drag ended"
+            "window resize drag ended"
         );
     }
 
@@ -259,7 +259,7 @@ impl EditorWindow {
             width,
             height,
             view,
-            "[editor] scene surface resized"
+            "scene surface resized"
         );
     }
 
@@ -280,7 +280,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             width,
             height,
-            "[editor] game surface resized"
+            "game surface resized"
         );
     }
 
@@ -320,7 +320,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     view = view_index,
                     surface = scene.surface_id.0,
-                    "[editor] scene view opened"
+                    "scene view opened"
                 );
                 self.views.push(Some(scene));
             } else {
@@ -364,7 +364,7 @@ impl EditorWindow {
                 y = top,
                 width,
                 height,
-                "[editor] scene view placed at the default rectangle"
+                "scene view placed at the default rectangle"
             );
         }
         scene
@@ -407,7 +407,7 @@ impl EditorWindow {
                         target: telemetry_target::EDITOR,
                         view,
                         error = %error,
-                        "[editor] popped-out scene window refused"
+                        "popped-out scene window refused"
                     );
                     return;
                 }
@@ -445,7 +445,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 view,
                 error = %error,
-                "[editor] scene view redock refused"
+                "scene view redock refused"
             ),
         }
     }
@@ -645,7 +645,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             view,
-            "[editor] active viewport"
+            "active viewport"
         );
     }
 
@@ -681,7 +681,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     tab = tab.as_str(),
-                    "[editor] popout closed"
+                    "popout closed"
                 );
             }
         }
@@ -742,7 +742,7 @@ impl EditorWindow {
                         info!(
                             target: telemetry_target::EDITOR,
                             tab = frame.tab.as_str(),
-                            "[editor] popout presented"
+                            "popout presented"
                         );
                     }
                 }
@@ -750,7 +750,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     tab = frame.tab.as_str(),
                     error = %error,
-                    "[editor] popout frame failed"
+                    "popout frame failed"
                 ),
             }
         }
@@ -769,7 +769,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     tab,
                     error = %error,
-                    "[editor] popout window refused"
+                    "popout window refused"
                 );
                 return;
             }
@@ -790,7 +790,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     tab,
                     error = %error,
-                    "[editor] popout surface refused"
+                    "popout surface refused"
                 );
                 return;
             }
@@ -805,7 +805,7 @@ impl EditorWindow {
             tab,
             width = size.width,
             height = size.height,
-            "[editor] popout opened"
+            "popout opened"
         );
         self.popouts.insert(
             tab.to_string(),
@@ -874,7 +874,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             tab,
-            "[editor] popout closed"
+            "popout closed"
         );
     }
 
@@ -1023,7 +1023,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 pointer = wants_pointer,
                 keyboard = wants_keyboard,
-                "[editor] egui input claims changed"
+                "egui input claims changed"
             );
             self.claimed_pointer = wants_pointer;
             self.claimed_keyboard = wants_keyboard;
@@ -1046,12 +1046,12 @@ impl EditorWindow {
                 Ok(()) => info!(
                     target: telemetry_target::EDITOR,
                     bytes = text.len(),
-                    "[editor] clipboard written"
+                    "clipboard written"
                 ),
                 Err(message) => warn!(
                     target: telemetry_target::EDITOR,
                     error = message.as_str(),
-                    "[editor] clipboard write failed"
+                    "clipboard write failed"
                 ),
             }
         }
@@ -1078,7 +1078,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 error = %error,
-                "[editor] overlay frame failed"
+                "overlay frame failed"
             );
         }
         // The popped-out windows' events have been through their passes, so
@@ -1111,7 +1111,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 module = SHELL_MODULE_NAME,
                 problems = self.notices.problems.len(),
-                "[editor] safe mode"
+                "safe mode"
             );
         }
         let logical_width = self.size.0 as f32 / self.scale_factor;
@@ -1215,7 +1215,7 @@ impl EditorWindow {
             Ok(overlay) => {
                 info!(
                     target: telemetry_target::EDITOR,
-                    "[editor] composition overlay created"
+                    "composition overlay created"
                 );
                 self.overlay = Some(overlay);
             }
@@ -1223,7 +1223,7 @@ impl EditorWindow {
                 warn!(
                     target: telemetry_target::EDITOR,
                     error = %error,
-                    "[editor] composition overlay still unavailable"
+                    "composition overlay still unavailable"
                 );
             }
         }
@@ -1241,7 +1241,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     module = SHELL_MODULE_NAME,
-                    "[editor] safe mode retry requested"
+                    "safe mode retry requested"
                 );
                 // The next frame looks the shell up again; a generation that
                 // loaded in the meantime takes over without another step.
@@ -1251,7 +1251,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 module = SHELL_MODULE_NAME,
                 error = error.as_str(),
-                "[editor] safe mode retry failed"
+                "safe mode retry failed"
             ),
         }
     }
@@ -1267,7 +1267,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 icon = format!("{icon:?}").as_str(),
-                "[editor] cursor icon"
+                "cursor icon"
             );
             self.last_cursor = icon;
         }
@@ -1311,7 +1311,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 allowed,
-                "[editor] ime allowed changed"
+                "ime allowed changed"
             );
         }
         if !allowed {
@@ -1330,7 +1330,7 @@ impl EditorWindow {
                     y = rect.y,
                     width = rect.width,
                     height = rect.height,
-                    "[editor] ime cursor area"
+                    "ime cursor area"
                 );
             }
         }

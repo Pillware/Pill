@@ -535,7 +535,7 @@ impl AttachedRenderer {
                 passes_with_draws = metrics.passes_with_draws,
                 passes = metrics.passes,
                 instances = frame.instances.len(),
-                "[render] frame draws"
+                "frame draws"
             );
         }
         // Step 3: Report the first frame that presented with draw calls. A
@@ -556,7 +556,7 @@ impl AttachedRenderer {
                 instance_bytes = metrics.instance_bytes,
                 prepare_micros = metrics.prepare_micros,
                 submit_micros = metrics.submit_micros,
-                "[render] First frame: {outcome:?}; camera={}; instances={}",
+                "First frame: {outcome:?}; camera={}; instances={}",
                 frame
                     .surface_views
                     .contains_key(&pill_renderer_api::SurfaceId::PRIMARY),

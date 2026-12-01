@@ -812,7 +812,7 @@ pub fn apply_theme(
             contexts,
             accent = %theme.palette.accent.hex(),
             corner = theme.shape.corner_radius,
-            "[editor] theme applied"
+            "theme applied"
         );
     }
     // Step 3: install `theme` and its fonts on this context. The signature is
@@ -824,7 +824,7 @@ pub fn apply_theme(
         pill_core::info!(
             target: telemetry_target::EDITOR,
             signature = %signature,
-            "[editor] fonts installed"
+            "fonts installed"
         );
     }
 }

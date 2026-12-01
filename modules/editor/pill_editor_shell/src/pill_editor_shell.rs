@@ -148,7 +148,7 @@ pub fn register(engine: &mut Engine) -> u32 {
     // Note: the egui editor's end-to-end suite looks for this exact line.
     pill_core::info!(
         target: telemetry_target::EDITOR,
-        "[editor] pill_editor_shell loaded"
+        "pill_editor_shell loaded"
     );
     0
 }

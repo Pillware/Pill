@@ -175,7 +175,7 @@ impl HookSession {
                             entity = %entity,
                             field = view.field_name,
                             reason = reason.as_str(),
-                            "[editor] hook refused"
+                            "hook refused"
                         );
                         return false;
                     }

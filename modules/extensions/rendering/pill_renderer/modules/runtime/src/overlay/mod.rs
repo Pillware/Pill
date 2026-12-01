@@ -1101,7 +1101,7 @@ impl Overlay {
                 drawn = icon_report.0,
                 covered = icon_report.1,
                 sheet,
-                "[render] icon quads"
+                "icon quads"
             );
         }
         if let Some(grid_cell_size) = grid {

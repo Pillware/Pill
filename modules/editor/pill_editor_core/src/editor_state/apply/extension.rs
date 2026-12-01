@@ -58,7 +58,7 @@ pub(super) fn apply(
                 channel = channel.as_str(),
                 subject = subject.as_str(),
                 bytes = payload.len(),
-                "[editor] extension edit queued"
+                "extension edit queued"
             );
             Ok(CommandOutcome::inverse(EditorCommand::ExtensionEdit {
                 channel: channel.clone(),

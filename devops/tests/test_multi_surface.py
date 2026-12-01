@@ -57,10 +57,10 @@ GPU_MODULE_SOURCE = (
     MODULES_ROOT / "extensions" / "rendering" / "pill_renderer" / "modules" / "runtime" / "src" / "pill_renderer.rs"
 )
 
-PRIMARY_FIRST_FRAME_TOKEN = "[render] First frame"
+PRIMARY_FIRST_FRAME_TOKEN = "First frame"
 SECOND_VIEW_OPENED_TOKEN = "[second view] opened as surface 1"
 SURFACE_ATTACHED_TOKEN = "surface 1 attached"
-SURFACE_PRESENTED_TOKEN = "[render] surface 1 first frame presented"
+SURFACE_PRESENTED_TOKEN = "surface 1 first frame presented"
 RENDERER_REATTACHED_TOKEN = "renderer reattached to the window"
 SURFACE_REATTACHED_TOKEN = "surface 1 reattached to the new renderer"
 SECOND_VIEW_CLOSED_TOKEN = "[second view] closed"

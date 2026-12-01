@@ -379,7 +379,7 @@ pub fn reference_list_entry_row(
                         target: telemetry_target::EDITOR,
                         slot = key,
                         target = field.target.as_str(),
-                        "[editor] settings reference picker"
+                        "settings reference picker"
                     );
                 }
                 button_rect = Some(button.rect);
@@ -418,7 +418,7 @@ pub fn reference_list_entry_row(
         pill_core::info!(
             target: telemetry_target::EDITOR,
             slot = key,
-            "[editor] settings list entry removed"
+            "settings list entry removed"
         );
     }
     if let Some(reference) = chosen {
@@ -574,7 +574,7 @@ pub fn list_drag_update(
         family,
         from = released.index,
         to = insert_at_index,
-        "[editor] settings list reordered"
+        "settings list reordered"
     );
 }
 
@@ -645,7 +645,7 @@ pub fn remember_list_row_rect(
         min_y = rect.min.y,
         max_x = rect.max.x,
         max_y = rect.max.y,
-        "[editor] settings list row rect"
+        "settings list row rect"
     );
 }
 
@@ -1016,7 +1016,7 @@ pub fn reference_row(
                 target: telemetry_target::EDITOR,
                 slot = key,
                 target = field.target.as_str(),
-                "[editor] settings reference picker"
+                "settings reference picker"
             );
         }
         button_rect = Some(response.rect);
@@ -1134,7 +1134,7 @@ pub fn reference_picker(
                                 pill_core::info!(
                                     target: telemetry_target::EDITOR,
                                     path = candidate.path.as_str(),
-                                    "[editor] asset focused"
+                                    "asset focused"
                                 );
                             } else if focus.clicked() {
                                 walk.pending.focus_asset(candidate.key());
@@ -1209,7 +1209,7 @@ pub fn settings_commit(
             target: telemetry_target::EDITOR,
             key,
             error = message.as_str(),
-            "[editor] asset settings edit refused"
+            "asset settings edit refused"
         );
         return;
     }

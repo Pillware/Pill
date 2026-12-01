@@ -304,7 +304,7 @@ fn read_open() -> Result<Option<String>, String> {
             warn!(
                 target: telemetry_target::EDITOR,
                 bytes = bytes,
-                "[editor] clipboard refused: the block carries no terminator"
+                "clipboard refused: the block carries no terminator"
             );
             continue;
         }

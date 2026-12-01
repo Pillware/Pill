@@ -78,7 +78,7 @@ impl EditorWindow {
                         target: telemetry_target::EDITOR,
                         path = path.as_str(),
                         id = image.id,
-                        "[editor] preview refused"
+                        "preview refused"
                     );
                     continue;
                 }
@@ -96,7 +96,7 @@ impl EditorWindow {
                     path = path.as_str(),
                     width = image.width,
                     height = image.height,
-                    "[editor] preview ready"
+                    "preview ready"
                 );
             }
         }
@@ -161,7 +161,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     path = key.as_str(),
-                    "[editor] preview skipped"
+                    "preview skipped"
                 );
             }
         }
@@ -190,7 +190,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             path = path.as_str(),
             id,
-            "[editor] preview requested"
+            "preview requested"
         );
     }
 
@@ -343,7 +343,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 count = self.asset_entries.len(),
                 types = self.standalone_types.len(),
-                "[editor] asset listing refreshed"
+                "asset listing refreshed"
             );
         }
         listing_changed
@@ -616,7 +616,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             path = %path.display(),
             folder = folder.as_str(),
-            "[editor] drop preview"
+            "drop preview"
         );
         self.push_toast(NoticeLevel::Note, format!("drop {file_name} into {folder}"));
     }
@@ -626,7 +626,7 @@ impl EditorWindow {
         if self.drop_preview.take().is_some() {
             info!(
                 target: telemetry_target::EDITOR,
-                "[editor] drop preview cancelled"
+                "drop preview cancelled"
             );
         }
     }
@@ -664,7 +664,7 @@ impl EditorWindow {
         else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] drop refused: the host knows no asset directory"
+                "drop refused: the host knows no asset directory"
             );
             self.push_toast(
                 NoticeLevel::Warning,
@@ -679,7 +679,7 @@ impl EditorWindow {
                 warn!(
                     target: telemetry_target::EDITOR,
                     folder = folder.as_str(),
-                    "[editor] drop refused: {message}"
+                    "drop refused: {message}"
                 );
                 self.push_toast(NoticeLevel::Warning, format!("drop refused: {message}"));
                 return;
@@ -698,7 +698,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     path = %path.display(),
-                    "[editor] drop refused: folder"
+                    "drop refused: folder"
                 );
                 self.push_toast(
                     NoticeLevel::Warning,
@@ -733,7 +733,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             count = sources.len(),
             folder = folder.as_str(),
-            "[editor] files dropped"
+            "files dropped"
         );
         self.push_toast(
             NoticeLevel::Note,
@@ -826,7 +826,7 @@ fn load_preview_asset(
         info!(
             target: telemetry_target::EDITOR,
             error = error.as_str(),
-            "[editor] preview asset not loaded"
+            "preview asset not loaded"
         );
     }
 }

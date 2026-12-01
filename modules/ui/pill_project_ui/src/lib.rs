@@ -227,7 +227,7 @@ impl GameUi {
             pill_core::info!(
                 target: telemetry_target::ENGINE,
                 signature = %self.font_signature,
-                "[ui] fonts installed"
+                "fonts installed"
             );
         }
         self.applied = theme.clone();
@@ -245,7 +245,7 @@ impl GameUi {
             generation = self.generation,
             accent = %theme.palette.accent.hex(),
             corner = theme.shape.corner_radius,
-            "[ui] theme applied"
+            "theme applied"
         );
     }
 
@@ -280,7 +280,7 @@ impl GameUi {
             Err(error) => {
                 pill_core::warn!(
                     target: telemetry_target::ENGINE,
-                    "[ui] theme refused: {error}"
+                    "theme refused: {error}"
                 );
             }
         }
@@ -508,7 +508,7 @@ pub fn install_with_theme(engine: &mut Engine, install: ThemeInstall) {
                 Err(error) => {
                     pill_core::warn!(
                         target: telemetry_target::ENGINE,
-                        "[ui] theme refused: {error}"
+                        "theme refused: {error}"
                     );
                     override_path = None;
                 }
@@ -527,7 +527,7 @@ pub fn install_with_theme(engine: &mut Engine, install: ThemeInstall) {
                         Err(error) => {
                             pill_core::warn!(
                                 target: telemetry_target::ENGINE,
-                                "[ui] theme refused: {error}"
+                                "theme refused: {error}"
                             );
                             None
                         }
@@ -582,7 +582,7 @@ fn resolve_fonts(world: &mut pill_engine_core::World, theme: &Theme) -> Resolved
             }
             Err(message) => pill_core::warn!(
                 target: telemetry_target::ENGINE,
-                "[ui] font refused: {message}"
+                "font refused: {message}"
             ),
         }
     }
