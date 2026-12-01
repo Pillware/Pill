@@ -139,12 +139,18 @@ class MeasurementRecorder:
         metric_identifiers: Sequence[str],
         unit: str = "ms",
         total_metric_identifier: Optional[str] = None,
+        parent_metric_identifier: Optional[str] = None,
         description: str = "",
     ) -> None:
         """Declares a breakdown, or appends phases to an existing one.
 
         Phases already listed keep their place, so a benchmark that discovers
         its phases while it runs can call this once per phase it sees.
+
+        A report nests the breakdown's phases under `parent_metric_identifier`,
+        or under the total when there is one: a breakdown of one total's phases
+        needs no parent, while a breakdown that re-splits a phase's span from
+        the outside (`module loads` into its modules) names that phase.
         """
         existing = self._breakdowns.get(identifier)
         if existing is None:
@@ -155,6 +161,7 @@ class MeasurementRecorder:
                 "description": description,
                 "metric_ids": [],
                 "total_metric_id": total_metric_identifier,
+                "parent_metric_id": parent_metric_identifier,
             }
             self._breakdowns[identifier] = existing
         for metric_identifier in metric_identifiers:
@@ -162,6 +169,8 @@ class MeasurementRecorder:
                 existing["metric_ids"].append(metric_identifier)
         if total_metric_identifier is not None:
             existing["total_metric_id"] = total_metric_identifier
+        if parent_metric_identifier is not None:
+            existing["parent_metric_id"] = parent_metric_identifier
 
     def parameter(self, name: str, value: Any) -> None:
         """Records one input of the run (repetitions, project, profile)."""

@@ -43,6 +43,9 @@
     --radius-md: 10px;
     --radius-lg: 12px;
     --radius-xl: 16px;
+
+    /* A data table row's vertical padding, which a fold animates to zero. */
+    --cell-padding-block: 9px;
     --radius-full: 9999px;
 
     --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.3);
@@ -907,6 +910,42 @@ code,
 .banner ul {
     margin: 6px 0 0 18px;
 }
+/* The log-token verdict: drift is a warning, a clean set a quiet confirmation. */
+.banner.drift-banner li {
+    margin-bottom: 8px;
+}
+.log-token-label {
+    font-weight: 600;
+}
+.log-token-where {
+    opacity: 0.75;
+}
+.log-token-pattern {
+    display: block;
+    margin-top: 2px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    opacity: 0.85;
+    word-break: break-all;
+}
+.log-token-description {
+    display: block;
+    font-size: 11px;
+    opacity: 0.75;
+    margin-top: 2px;
+}
+.log-tokens {
+    margin-bottom: 22px;
+    font-size: 12px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.log-tokens-mark {
+    color: var(--improved);
+    font-weight: 700;
+}
 .banner.improved-banner {
     border-color: rgba(46, 204, 113, 0.25);
     background: var(--improved-bg);
@@ -923,6 +962,45 @@ code,
     font-weight: 800;
     letter-spacing: -0.02em;
     margin-bottom: 4px;
+}
+/* A section whose heading carries a control on the right. */
+.section > .section-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 4px;
+}
+.section > .section-heading h2 {
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+}
+.view-toggle {
+    display: inline-flex;
+    border: 1px solid var(--border-default);
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--surface-base);
+    flex: none;
+}
+.view-toggle button {
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    padding: 4px 12px;
+    cursor: pointer;
+}
+.view-toggle button:hover {
+    color: var(--text-secondary);
+}
+.view-toggle button.active {
+    background: var(--glass-hover);
+    color: var(--text-brand);
 }
 .section > .section-hint {
     color: var(--text-muted);
@@ -943,7 +1021,7 @@ code,
 }
 .data-table th,
 .data-table td {
-    padding: 9px 14px;
+    padding: var(--cell-padding-block, 9px) 14px;
     text-align: left;
     border-bottom: 1px solid var(--border-subtle);
     vertical-align: middle;
@@ -956,6 +1034,40 @@ code,
     letter-spacing: 0.05em;
     background: var(--surface-base);
     white-space: nowrap;
+}
+/* The all-metrics tree names every column's width itself (a `colgroup`), so a
+   row appearing or disappearing cannot re-flow the columns beside it: folding a
+   group must not slide the numbers sideways. */
+.data-table.metrics-table {
+    table-layout: fixed;
+}
+.data-table.metrics-table th.numeric {
+    text-align: right;
+}
+/* An indented row sits on a surface 10% darker than the row it belongs to, so
+   the nesting reads without leaning on the indent alone. Black at 1 - 0.9^depth
+   over the table's own surface is exactly that, one step at a time. */
+.data-table.metrics-table tbody tr[data-depth="1"] {
+    background-color: rgba(0, 0, 0, 0.1);
+}
+.data-table.metrics-table tbody tr[data-depth="2"] {
+    background-color: rgba(0, 0, 0, 0.19);
+}
+.data-table.metrics-table tbody tr[data-depth="3"] {
+    background-color: rgba(0, 0, 0, 0.271);
+}
+.data-table.metrics-table tbody tr[data-depth="4"] {
+    background-color: rgba(0, 0, 0, 0.344);
+}
+.data-table.metrics-table tbody tr[data-depth="5"] {
+    background-color: rgba(0, 0, 0, 0.41);
+}
+.data-table.metrics-table tbody tr[data-depth="6"] {
+    background-color: rgba(0, 0, 0, 0.469);
+}
+/* The pointer's highlight is laid over the nesting tint, not in place of it. */
+.data-table.metrics-table tbody tr:hover {
+    background-image: linear-gradient(var(--glass-hover), var(--glass-hover));
 }
 .data-table tr:last-child td {
     border-bottom: none;
@@ -973,15 +1085,127 @@ code,
     color: var(--text-muted);
     font-weight: 600;
 }
+.data-table .metric-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+}
+/* The name is a button of its own: it opens the metric's card, while the rest
+   of the row's left side folds the row. */
 .data-table .metric-link {
     display: inline-flex;
     align-items: center;
     gap: 7px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    text-align: left;
     color: var(--text-secondary);
     cursor: pointer;
 }
 .data-table .metric-link:hover {
     color: var(--text-brand);
+}
+.data-table .metric-link:focus-visible {
+    outline: 1px solid var(--text-brand);
+    outline-offset: 2px;
+    border-radius: 3px;
+}
+/* A breakdown's label, before the phases it heads in the tree. */
+.data-table .metric-section {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+/* A tree row's fold mark; a leaf keeps the same width so names line up. */
+.tree-chevron {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+}
+.tree-chevron-mark {
+    width: 0;
+    height: 0;
+    border-left: 7px solid currentColor;
+    border-top: 6px solid transparent;
+    border-bottom: 6px solid transparent;
+    transition: transform 0.12s ease;
+    transform-origin: 32% 50%;
+}
+.tree-chevron.open .tree-chevron-mark {
+    transform: rotate(90deg);
+}
+.tree-chevron-gap {
+    display: inline-block;
+    width: 22px;
+    flex: none;
+}
+
+/* Only a row that folds answers a click on its background (its rank cell and
+   the space beside its name); the name itself is the row's link to its card,
+   so the strip around it never navigates. */
+.data-table tbody tr.foldable-row > td:first-child,
+.data-table tbody tr.foldable-row > td:nth-child(2) {
+    cursor: pointer;
+}
+.data-table tbody tr.lead-row:hover > td:nth-child(2) .metric-section {
+    color: var(--text-secondary);
+}
+.data-table tbody tr.lead-row:hover .tree-chevron {
+    color: var(--text-secondary);
+}
+
+/* A fold closes its rows before the table is redrawn, and an unfold grows the
+   revealed ones back one after another. The row's height comes from its cells,
+   so the app script animates each cell's content wrapper (`.cell-clip`) from
+   its measured height to zero while the padding closes behind it. */
+.cell-clip {
+    display: block;
+    min-width: 0;
+}
+/* The row's own padding is part of its height, so the app script animates it on
+   the same delay as that row's content (see `closeRowsAnimated`); this only
+   marks a row that is closing. */
+.data-table tbody tr.tree-row-closing > td {
+    padding-top: 0;
+    padding-bottom: 0;
+}
+
+/* The tree's own fold controls, under the table. */
+.tree-footer {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 10px;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.tree-footer button {
+    border: 1px solid var(--border-default);
+    background: var(--surface-base);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 11px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+}
+.tree-footer button:hover {
+    color: var(--text-secondary);
+    background: var(--glass-hover);
 }
 .table-scroll {
     overflow-x: auto;

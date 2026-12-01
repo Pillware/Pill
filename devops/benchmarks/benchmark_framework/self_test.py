@@ -14,6 +14,8 @@ DESCRIPTION
         samples is a regression; the same shift over three samples is "too
         few samples"; two overlapping noisy runs are "noise";
       * the log parsers read the real host lines they were written against;
+      * a run's log tokens are counted launch by launch, the ones that never
+        appeared are named in the report, and a clean set says so;
       * the measurement recorder refuses an unknown unit, and a document it
         builds validates;
       * a cargo timings report reads into its units, their kinds, the
@@ -32,7 +34,7 @@ import random
 from typing import Callable, List, Tuple
 
 # Current package
-from . import comparison, host_logs, measurement, statistics
+from . import comparison, host_logs, log_tokens, measurement, reporting, statistics
 from .processes import TimedLine
 from .startup_timeline import module_spans
 
@@ -170,6 +172,46 @@ def check_module_spans() -> None:
     first, second = spans
     assert math.isclose(first.ended - first.started, 330.0) and math.isclose(first.registered, 390.0)
     assert math.isclose(second.registered, 3000.0) and math.isclose(second.ended, 3010.0)
+
+
+def check_log_tokens() -> None:
+    """A ledger counts the launches each token appeared in, and names the ones that did not."""
+    texts = [
+        (100.0, 'module build started | step=1 steps=2 module="pill_rendering"'),
+        (380.0, 'module DLL loaded successfully | module="pill_rendering" abi_version=1'),
+        (390.0, "loadable artifact loaded | module=\"pill_rendering\" owner=1 kind=\"extension\""),
+    ]
+    lines = [TimedLine(index, seconds / 1000.0, text) for index, (seconds, text) in enumerate(texts)]
+    tokens = [
+        log_tokens.LogToken("build", "the build step", log_tokens.re.compile(r"module build started")),
+        log_tokens.LogToken("registered", "the registration", log_tokens.re.compile("loadable artifact loaded|watching for source changes")),
+        log_tokens.LogToken("analytics", "the analytics table", "BUILD / LINK / HOT-RELOAD ANALYTICS"),
+    ]
+    ledger = log_tokens.LogTokenLedger()
+    assert [token.identifier for token in ledger.check(lines, tokens)] == ["analytics"]
+    assert [token.identifier for token in ledger.check(lines, tokens)] == ["analytics"]
+    assert [token.identifier for token in ledger.missing()] == ["analytics"]
+
+    recorder = measurement.MeasurementRecorder()
+    recorder.add_sample("phase", 10.0, label="phase", unit="ms")
+    ledger.commit(recorder)
+    document = {"metrics": recorder.metrics_document(), "attachments": recorder.attachments}
+    missing_metric = next(metric for metric in document["metrics"] if metric["id"] == "log_tokens.missing")
+    assert missing_metric["samples"] == [1.0, 1.0], missing_metric["samples"]
+    report = document["attachments"]["log_tokens"]
+    assert report["declared"] == 3 and [token["id"] for token in report["missing"]] == ["analytics"]
+    assert report["missing"][0]["launches_missing"] == 2
+
+    # The report says so plainly, and a clean ledger says the contract held.
+    text = reporting.render_log_tokens(report)
+    assert "2 of 3 matched" in text and "the analytics table" in text, text
+    complete = lines + [TimedLine(3, 0.5, "BUILD / LINK / HOT-RELOAD ANALYTICS | startup")]
+    clean = log_tokens.LogTokenLedger()
+    clean.check(complete, tokens)
+    clean.check(complete, tokens)
+    assert clean.missing() == [], [token.identifier for token in clean.missing()]
+    assert "3 of 3 log tokens matched" in clean.summary(), clean.summary()
+    assert reporting.render_log_tokens(clean.attachment()).startswith("  log tokens: 3 of 3 matched")
 
 
 def check_measurement_schema() -> None:
@@ -369,6 +411,7 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("comparison verdicts", check_verdicts),
     ("log parsers", check_parsers),
     ("module spans", check_module_spans),
+    ("log tokens", check_log_tokens),
     ("measurement schema", check_measurement_schema),
     ("metrics export reader", check_metrics_export_reader),
     ("cargo timings report", check_cargo_timings),

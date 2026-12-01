@@ -305,7 +305,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--threshold", type=float, default=comparison.NOISE_THRESHOLD, help="noise threshold as a fraction"
     )
     compare_parser.add_argument("--format", choices=("text", "markdown"), default="text")
-    compare_parser.add_argument("--top", type=int, default=25, help="rows shown; 0 shows all (default: 25)")
+    compare_parser.add_argument(
+        "--top",
+        type=int,
+        default=None,
+        help="show the loudest N changes (in verdict order) instead of the whole tree; 0 shows the tree (default: the tree)",
+    )
     compare_parser.add_argument("--json", action="store_true", help="print the comparison document")
     compare_parser.add_argument("--fail-on-regression", action="store_true", help="exit 2 on a significant regression")
     compare_parser.add_argument(

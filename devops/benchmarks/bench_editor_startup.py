@@ -78,6 +78,7 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     record_host_analytics,
     record_milestones,
     record_module_spans,
+    startup_log_tokens,
 )
 
 DEFAULT_PROJECT = "devops/tests/projects/native"
@@ -219,6 +220,7 @@ def run(context: runner.BenchmarkContext) -> None:
                 total_identifier="spawn_to_first_frame",
                 total_label="spawn to first frame",
             )
+            context.check_log_tokens(lines, startup_log_tokens(MILESTONES))
             recorder.add_sample(
                 "quit_to_exit",
                 shutdown_milliseconds,

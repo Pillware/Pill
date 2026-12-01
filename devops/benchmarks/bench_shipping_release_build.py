@@ -92,6 +92,7 @@ from benchmark_framework.cargo_timings import (  # noqa: E402
 from benchmark_framework.host_runs import exclusive_host, resolve_project  # noqa: E402
 from benchmark_framework.locations import REPOSITORY_ROOT, repository_relative  # noqa: E402
 from benchmark_framework.processes import BenchmarkFailure, TimedProcess  # noqa: E402
+from benchmark_framework.log_tokens import milestone_token  # noqa: E402
 from benchmark_framework.startup_timeline import Milestone, milestone_times, record_milestones  # noqa: E402
 
 DEFAULT_PROJECT = "devops/tests/projects/native"
@@ -263,6 +264,8 @@ def _shipping_build(
 
     times = milestone_times(lines, milestones)
     times[PROCESS_EXIT.identifier] = exited_seconds * 1000.0
+    # Every milestone but the exit (which has no line of its own) is a token.
+    context.check_log_tokens(lines, [milestone_token(m) for m in milestones if m is not PROCESS_EXIT])
     record_milestones(
         context.recorder,
         milestones,

@@ -74,6 +74,7 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     record_host_analytics,
     record_milestones,
     record_module_spans,
+    startup_log_tokens,
 )
 
 DEFAULT_PROJECT = "devops/tests/projects/native"
@@ -158,6 +159,9 @@ def run(context: runner.BenchmarkContext) -> None:
                 total_identifier="spawn_to_ready",
                 total_label="spawn to ready",
             )
+            # A headless host presents no frame, so only its own phases are expected.
+            expected = MILESTONES if arguments.windowed else [m for m in MILESTONES if m is not FIRST_FRAME]
+            context.check_log_tokens(lines, startup_log_tokens(expected))
             record_module_spans(recorder, module_spans(lines))
             heading_indices = [
                 position for position, line in enumerate(lines) if ANALYTICS_HEADING_TOKEN in line.text

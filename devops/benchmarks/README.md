@@ -8,6 +8,7 @@ devops/benchmarks/
 ├── pill_lab.py               the CLI: run, list, show, compare, serve, self-test
 ├── bench_host_startup.py     one file per benchmark, found by its name
 ├── bench_editor_startup.py
+├── bench_editor_scene_startup.py
 ├── bench_hot_reload.py
 ├── bench_development_incremental_build.py
 ├── bench_development_clean_build_and_launch.py
@@ -64,11 +65,35 @@ dashboard:
     breaks when the setups differ);
   - the run panel: type arguments and press **Run**, and the output streams
     into its terminal;
-  - headline tiles, a regression banner, the headline bar chart, one card per
-    breakdown with its phase bar, the history of every stored run, and a table
-    of all metrics;
-  - one collapsible card per metric, with Samples, Distribution and History
+  - headline tiles, the log-token verdict (below), a regression banner, the
+    headline bar chart, one card per breakdown with its phase bar, the history
+    of every stored run, and a table of all metrics;  - one collapsible card per metric, with Samples, Distribution and History
     charts and its statistics.
+
+The all-metrics table has a **Tree / List** switch above it, the same choice
+`show` prints: Tree nests each total's phases under it (and a phase's own
+breakdown under the phase) in the order the run produced them; List is the flat
+one-row-per-metric table. In Tree mode a row that has phases under it carries a
+chevron, and clicking the chevron or the space around it in the row's left strip
+folds those phases away or opens them again - the fold shrinks each cell's
+content and padding to nothing, the group's rows following one another a few
+milliseconds apart so the block closes as one movement rather than every nested
+parent collapsing on its own; the unfold grows the revealed rows back over
+200 ms, one row every 12 ms. Both are skipped when the browser reports
+`prefers-reduced-motion`. A row's **name is the only thing that links to its
+card** - it is a button, tinted brand red under the pointer, in both modes -
+while the background beside it only folds (and a row with nothing under it does
+not answer a click on its background at all). The table's columns are given
+fixed widths, so a row coming or going never slides the numbers sideways (a
+narrow window scrolls the table instead of squeezing it). Roots keep their
+numbers while a group is folded, so a folded tree still lines up. Under the
+table, Collapse all rows closes the **top-level groups only**, leaving whatever
+was opened inside them as it was - reopening one brings its contents back the
+way the reader left them - and Expand all rows opens everything; a count beside
+it says how many rows a fold is hiding. The
+choice is remembered in the browser. A run recorded before breakdowns carried
+their parents prints its loose sections at the end of the tree; a new run of
+that benchmark nests them.
 
 When a run passes, the page shows the new run against the one you were looking
 at.
@@ -87,6 +112,7 @@ listing reads the store from disk.
 | --- | --- | --- |
 | `host_startup` | `pill_standalone` from spawn to `Entering project loop`, phase by phase: first output, engine start, the startup cargo batch, module loads. Each module's span splits into build step + staging + DLL load, registration, and watchers + patch arming. The host's own analytics table is recorded beside it. `--windowed` times the first frame too. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
 | `editor_startup` | `pill_editor` from spawn to its first presented frame: the same phases plus splash, renderer module, GPU and surface, splash hidden, and window created. It then quits through the scripted channel and times quit to exit. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
+| `editor_scene_startup` | The cached counterpart of `editor_startup`, aimed at one surface: it launches the existing `pill_editor` (nothing is built; `--build` rebuilds first) and records `spawn to scene viewport first frame`, from the spawn to the frame the renderer presents on the first scene view's surface (found through `[editor] scene surface attached surface=<id>` and that surface's `first frame presented` line). The startup is 15 consecutive phases: the executable's start, the editor's window and posture, the engine's start, the splash appearing, the one cargo batch, the modules, the renderer module, the GPU adapter, the surface, the splash hiding, the game surface, the scene surface, the window, the shell's first UI session, and the scene's first frame. Beside them it records the per-module spans, those spans summed by phase (build/stage/load, registration, watchers), the host's analytics, and the shutdown split into the quit being noticed, the modules unloading and the exit. A warm-up launch makes the host's startup cargo batch a no-op, so the measured launches are a returning user's start. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
 | `hot_reload` | Real reversible edits (the reload suites' edit points), timed from the file write: a project reload, a module reload, and the module's cascade into the project. Each records the watcher's latency, the host's build/stage/load/init/migrate, what is left over (`rest`), and the crates cargo rebuilt. Every edited file is restored. | 5 edits per case + 1 warm-up |
 | `development_incremental_build` | A no-op `cargo build`, then the same build after touching `pill_engine_core/src/lib.rs` (`--touch name=path` for others, `--check` for `cargo check`). Every rebuilt unit's compile time comes from cargo's `--timings` report. | 3 rounds |
 | `development_clean_build_and_launch` | From no build at all to a running editor: `pill_editor` built cold, then its first launch on a cold module build tree, to the first frame. Records the whole wait, the editor's build and every build the host starts during the launch (the startup batch compiling every module and the project, then the renderer module), each with its wall time, its summed unit time split into modules, engine crates and external crates, one metric per module and engine unit, the slowest external crates and the critical path (attached). Also the launch's phases, each module's span, the shader cook and the host's analytics. `--frontend standalone` (`--windowed`) measures the development host instead. | 3 repetitions, `devops/tests/projects/native` |
@@ -115,6 +141,8 @@ code.
   `pill_editor` leaves the editor loading mismatched `pill_core.dll` copies.
   `editor_startup` therefore builds the editor right before it launches it, and
   `development_incremental_build` warns that it leaves the editor stale.
+  `editor_scene_startup` builds nothing by default and runs the binary that is
+  already there, so run it right after an editor build or pass its `--build`.
 - **Warm runs.** The startup benchmarks throw away one launch first, so the
   startup cargo batch is a no-op in every measured launch. `--no-warmup`
   measures the first launch too.
@@ -209,8 +237,10 @@ Every benchmark writes the same shape:
     }
   ],
   "breakdowns": [
-    { "id": "module_loads", "label": "Module loads", "unit": "ms",
-      "metric_ids": ["module.pill_rendering.total", ...], "total_metric_id": null }
+    { "id": "module_loads", "label": "Modules in load order", "unit": "ms",
+      "metric_ids": ["module.pill_rendering.total", ...],
+      "total_metric_id": null,
+      "parent_metric_id": "phase.module_loads" }
   ],
   "attachments": { }                          // free-form extra data
 }
@@ -222,6 +252,68 @@ entity count, a crate count). A breakdown lists metrics that happen one after
 another, and the viewer lays their medians end to end. Because every
 benchmark shares this shape, the CLI and the viewer contain no code for any
 particular benchmark.
+
+`parent_metric_id` is where a breakdown sits in a report's tree: the metric it
+splits from the outside (the modules the `module loads` phase loaded name
+`phase.module_loads`). A breakdown of one total's own phases needs only
+`total_metric_id`, and its phases hang under that total. `show`, and the table
+`run` prints at the end, are that tree: each total, its phases under it in the
+order the launch produced them, and each phase's own breakdown under the phase.
+`compare` prints the same tree, with a `regressed:` line above it; `--top N`
+shows the loudest N changes instead, in verdict order.
+
+## Log tokens: what the numbers were read from
+
+Every number comes from a line the engine printed, so a renamed or dropped line
+is not a small thing: the phase it marks silently folds into the phase before
+it, and the metric keeps its name with a different meaning. A measurement that
+hides this reads as an improvement.
+
+A benchmark therefore declares the lines it reads as **log tokens**
+(`benchmark_framework/log_tokens.py`) and hands each finished launch's output to
+`context.check_log_tokens(lines, tokens)`. The runner writes the verdict into
+the measurement whatever the benchmark did:
+
+- `log_tokens.missing`, one sample per launch: how many of the tokens were
+  absent. Zero means the contract the numbers rest on held; `better` is lower,
+  so a comparison flags a run that started losing lines.
+- the `log_tokens` attachment: how many launches ran, and for each missing
+  token its label, the pattern it looks for, which it feeds, and how many
+  launches lacked it.
+- a note naming the missing tokens, so a listing shows it too.
+
+The run report ends with the verdict, the report of a clean run confirming it:
+
+```
+  log tokens: 14 of 14 matched (the log lines this benchmark reads are unchanged)
+```
+
+and a drifted one naming what went:
+
+```
+  log tokens: 8 of 9 matched — these did not appear, so the phases they mark may have drifted:
+    - the analytics table  [2 of 2 launch(es)]
+        pattern: BUILD / LINK / HOT-RELOAD ANALYTICS
+        The per-module build, stage, load and init times the host reports.
+```
+
+The viewer shows the same thing above the headline tiles: a quiet line when
+everything matched, an amber banner listing each missing token with its pattern
+when not. Which benchmarks check what: the startup family (`host_startup`,
+`editor_startup`, `editor_scene_startup`,
+`development_clean_build_and_launch`) checks its milestones plus the module-span
+and analytics lines; `hot_reload` checks the lines each reload's phases and
+bodies come from; `shipping_release_build` checks its build's milestones;
+`pills_iteration` and `pills_windowed` check the project loop and, with
+`--no-metrics`, the Heartbeat. `development_incremental_build` reads cargo's
+timings reports rather than log lines, so it declares none — and a run that
+declares none records no verdict, so nothing claims a check it did not do.
+
+A token is matched anywhere in the launch's output, not at a position: the order
+a benchmark reads its own timeline in is that benchmark's business. Write the
+pattern as a substring, or compile it when a line may be one of several
+(`re.compile("loadable artifact loaded|watching for source changes")`) — a plain
+string is a substring, so regex syntax in it is literal.
 
 ## How runs are compared
 
@@ -296,6 +388,9 @@ The framework already provides:
 - `host_logs`: parsers for the Heartbeat, `Hot reload finished`, the startup
   analytics table and cargo's rebuilt-crate lines.
 - `startup_timeline`: milestones, module spans and the host's analytics.
+- `log_tokens`: the lines a benchmark reads, checked launch by launch so a
+  drifted line is reported instead of silently changing what a metric means
+  (`context.check_log_tokens(lines, startup_log_tokens(MILESTONES))`).
 - `cargo_timings`: reading a `cargo build --timings` report, sorting its
   crates into modules, engine crates and external crates, and recording a
   build from it.

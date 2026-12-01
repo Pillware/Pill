@@ -225,6 +225,10 @@ def compare_documents(
         ),
         "counts": counts,
         "metrics": rows,
+        "breakdowns": current.get("breakdowns") or [],
+        # What the current run's numbers were read from, for a report that says
+        # when a line the comparison rests on has gone.
+        "log_tokens": (current.get("attachments") or {}).get("log_tokens"),
     }
 
 
