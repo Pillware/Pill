@@ -215,6 +215,12 @@ mod tests {
         "../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/unlit_fragment.wgsl"
     );
 
+    /// The lambert shader's own text, whose generated code is the lit oracle the
+    /// conformance corpus compares its lighting rewrites against.
+    const LAMBERT: &str = include_str!(
+        "../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/lambert_fragment.wgsl"
+    );
+
     /// Four texels a sample can land on: red, green, blue and white.
     const TEXELS: [u16; 4] = [0xF800, 0x07E0, 0x001F, 0xFFFF];
 
@@ -470,5 +476,334 @@ mod tests {
             crate::framebuffer::pack_rgb565_linear(1.0, 0.0, 0.0),
             "the interpreted draw is not the texel the edited shader returns"
         );
+    }
+
+    /// The conformance corpus: shaders the generated stage and the interpreter
+    /// must draw alike, beyond the untouched built-ins.
+    ///
+    /// Each entry is a built-in whose generated code is the oracle and another
+    /// text of the same shader that means the same maths. The two draws are
+    /// compared pixel by pixel, within the tolerance stated below.
+    mod conformance {
+        use super::*;
+        use crate::shaded::{self, Draw, Shading};
+        use pill_renderer_api::lights::{DirectionalLightBlock, LightBlock};
+        use pill_renderer_api::{CullMode, RenderViewport, ShadingTier};
+        use pill_shader_generated::GeneratedShader;
+        use pill_shader_runtime::Texture2d;
+
+        /// The one tolerance the corpus allows, in steps of an RGB565 channel.
+        ///
+        /// The panel stores 5 bits of red and blue and 6 of green, so one step
+        /// is the smallest difference the picture can show. The two
+        /// implementations run different code for the same maths - the
+        /// translator's emitted statements against the interpreter's evaluation
+        /// of the text - and float rounding may differ in the last bit; anything
+        /// that survives the quantisation to RGB565 either is invisible on the
+        /// panel or is a real disagreement.
+        const TOLERANCE_STEPS: i32 = 1;
+
+        /// The three channels of a packed RGB565 pixel, at their own widths.
+        fn channels(pixel: u16) -> (i32, i32, i32) {
+            (
+                i32::from((pixel >> 11) & 0x1F),
+                i32::from((pixel >> 5) & 0x3F),
+                i32::from(pixel & 0x1F),
+            )
+        }
+
+        /// Whether two pixels are the same picture within the tolerance.
+        fn within_tolerance(left: u16, right: u16) -> bool {
+            let (left_red, left_green, left_blue) = channels(left);
+            let (right_red, right_green, right_blue) = channels(right);
+            (left_red - right_red).abs() <= TOLERANCE_STEPS
+                && (left_green - right_green).abs() <= TOLERANCE_STEPS
+                && (left_blue - right_blue).abs() <= TOLERANCE_STEPS
+        }
+
+        /// The first pixel where the two panels disagree, described so a failure
+        /// names the pixel and both colours; `None` when they agree.
+        fn first_disagreement(generated: &[u16], interpreted: &[u16]) -> Option<String> {
+            if generated.len() != interpreted.len() {
+                return Some(format!(
+                    "the panels differ in size: {} against {}",
+                    generated.len(),
+                    interpreted.len()
+                ));
+            }
+            for (index, (left, right)) in generated.iter().zip(interpreted).enumerate() {
+                if !within_tolerance(*left, *right) {
+                    let column = index % 16;
+                    let row = index / 16;
+                    return Some(format!(
+                        "pixel ({column}, {row}) is {left:#06x} generated against {right:#06x} interpreted"
+                    ));
+                }
+            }
+            None
+        }
+
+        /// The asset path a built-in's fragment shader lives at, which is how the
+        /// interpreter recognises the shader a text belongs to.
+        fn built_in_asset(base: GeneratedShader) -> &'static str {
+            match base {
+                GeneratedShader::Unlit => "shaders/builtin_shaders/unlit_fragment.hlsl",
+                GeneratedShader::Lambert => "shaders/builtin_shaders/lambert_fragment.hlsl",
+                GeneratedShader::Toon => "shaders/builtin_shaders/toon_fragment.hlsl",
+                GeneratedShader::SimpleLit => "shaders/builtin_shaders/simple_lit_fragment.hlsl",
+            }
+        }
+
+        /// The light rig every corpus draw uses: one white directional light
+        /// along +z, which is the way the corners' normals point, over a little
+        /// ambient. The unlit entries ignore it; the lambert entry's lighting sum
+        /// reads it and is thereby lit rather than black.
+        fn light_rig() -> LightBlock {
+            let mut lights = LightBlock::new();
+            let pushed = lights.push_directional(DirectionalLightBlock {
+                direction: [0.0, 0.0, 1.0],
+                intensity: 1.0,
+                colour: [1.0, 1.0, 1.0],
+                casts_shadows: 0.0,
+            });
+            assert!(pushed, "the rig has room for one light");
+            lights.add_ambient([0.1, 0.1, 0.1], 1.0);
+            lights
+        }
+
+        /// Draws one triangle of `base`'s shader through both implementations -
+        /// the generated stage on the built-in's own code, the interpreter on
+        /// `text` - and returns the two panels' pixels: the generated stage first,
+        /// the interpreted text second.
+        ///
+        /// The inputs are fixed and the same for every entry: a two by two texel
+        /// map of red, green, blue and white, a tint whose three channels are all
+        /// inside 0..=1, and the light rig above. An entry may therefore be an
+        /// equivalence that holds for these inputs rather than for all of them,
+        /// and says so in its `why`.
+        fn draw_both_ways(base: GeneratedShader, text: &str) -> (Vec<u16>, Vec<u16>) {
+            let mut assets = AssetManager::new();
+            let key = shader_with(&mut assets, built_in_asset(base), text);
+            let mut shaders = InterpretedShaders::default();
+            let program = shaders
+                .program(&assets, key)
+                .expect("the corpus text is interpreted, not the generated stage");
+
+            let texture = Texture2d::new(2, 2, &TEXELS);
+            let lights = light_rig();
+            let draw = Draw {
+                camera_position: Vec3::new(0.0, 0.0, 0.0),
+                view_projection: Mat4::identity(),
+                tint: Vec4::new(0.8, 0.6, 0.4, 1.0),
+                specularity: 0.0,
+                material: None,
+                slots: &[],
+                lights: &lights,
+                texture,
+                normal_texture: shaded::neutral_normal_texture(),
+                fog_colour: Vec3::new(0.0, 0.0, 0.0),
+                fog_density: 0.0,
+            };
+            let corners = [
+                corner(1.0, 1.0, 16.0, 16.0, Vec2::new(0.0, 0.0)),
+                corner(15.0, 1.0, 16.0, 16.0, Vec2::new(1.0, 0.0)),
+                corner(1.0, 15.0, 16.0, 16.0, Vec2::new(0.0, 1.0)),
+            ];
+            let viewport = RenderViewport {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            };
+            let draw_with = |shading| {
+                let (mut framebuffer, mut depth) = panel(16, 16);
+                let written = shaded::draw_triangle(
+                    &mut framebuffer,
+                    &mut depth,
+                    viewport,
+                    corners,
+                    CullMode::None,
+                    true,
+                    shading,
+                    ShadingTier::PerPixel,
+                    &draw,
+                );
+                assert!(written > 0, "the triangle wrote no pixel");
+                framebuffer
+            };
+            let generated = draw_with(Shading::generated(base));
+            let interpreted_draw = shaded::InterpretedDraw::new(base, program.as_ref(), &draw);
+            let interpreted = draw_with(Shading::Interpreted(&interpreted_draw));
+            assert!(
+                is_informative(&generated),
+                "the draw painted one colour ({}), so a disagreement could not show",
+                generated.pixels()[0]
+            );
+            (generated.pixels().to_vec(), interpreted.pixels().to_vec())
+        }
+
+        /// Whether a drawn panel carries more than one colour and is not black
+        /// all over, which is what makes it worth comparing.
+        fn is_informative(panel: &crate::framebuffer::Framebuffer) -> bool {
+            let pixels = panel.pixels();
+            pixels.iter().any(|pixel| *pixel != 0) && pixels.iter().any(|pixel| *pixel != pixels[0])
+        }
+
+        /// An equivalent rewrite of the unlit shader - the same multiply in the
+        /// other order - draws the generated stage's picture within the
+        /// tolerance, which is what a corpus entry asserts.
+        #[test]
+        fn an_equivalent_rewrite_draws_the_same_pixels() {
+            let rewrite = UNLIT.replace(
+                "sampled_0.xyz * material_0.tint_0.xyz",
+                "material_0.tint_0.xyz * sampled_0.xyz",
+            );
+            assert_ne!(
+                rewrite, UNLIT,
+                "the rewrite changed nothing, so the draw would run the generated stage"
+            );
+
+            let (generated, interpreted) = draw_both_ways(GeneratedShader::Unlit, &rewrite);
+
+            assert_eq!(
+                first_disagreement(&generated, &interpreted),
+                None,
+                "the two implementations disagree on an equivalent rewrite"
+            );
+        }
+
+        /// The comparison catches a rewrite that changes the picture, so a corpus
+        /// entry cannot pass by never running: dropping the tint multiply is the
+        /// edit the interpreter's own test proves changes the output.
+        #[test]
+        fn a_rewrite_that_changes_the_picture_is_caught() {
+            let changed = UNLIT.replace("sampled_0.xyz * material_0.tint_0.xyz", "sampled_0.xyz");
+
+            let (generated, interpreted) = draw_both_ways(GeneratedShader::Unlit, &changed);
+
+            assert!(
+                first_disagreement(&generated, &interpreted).is_some(),
+                "a rewrite that changes the picture compared equal"
+            );
+        }
+
+        /// One corpus entry: a built-in whose generated code is the oracle, and a
+        /// rewrite of that shader's text which must draw the same picture.
+        struct Entry {
+            /// What the rewrite writes differently, used in the failure message.
+            name: &'static str,
+            /// The built-in the generated stage draws.
+            base: GeneratedShader,
+            /// The same shader, written another way.
+            text: String,
+            /// Why the rewrite cannot change the picture under this draw's inputs.
+            why: &'static str,
+        }
+
+        /// `source` with `from` written as `to`, insisting the text was found, so
+        /// an entry cannot silently compare a shader against itself.
+        fn rewritten(source: &str, from: &str, to: &str) -> String {
+            let text = source.replace(from, to);
+            assert_ne!(
+                text, source,
+                "the rewrite of '{from}' found nothing to change, so the entry would draw the built-in"
+            );
+            text
+        }
+
+        /// The corpus: rewrites of the built-in shaders that the generated stage
+        /// and the interpreter must draw alike.
+        ///
+        /// Each entry names one construct the two implementations must agree on -
+        /// commutativity, a swizzle spelling, a function that does nothing to its
+        /// input, a mixture that lands on one end - in the unlit shader and in the
+        /// lit one, so a disagreement names the construct rather than the shader.
+        /// The entries that lean on the draw's values say which values they need.
+        fn corpus() -> Vec<Entry> {
+            let tinted = "sampled_0.xyz * material_0.tint_0.xyz";
+            let albedo = "sampled_0.xyz * material_0.base_color_0.xyz";
+            vec![
+                Entry {
+                    name: "the tint multiply in the other order",
+                    base: GeneratedShader::Unlit,
+                    text: rewritten(UNLIT, tinted, "material_0.tint_0.xyz * sampled_0.xyz"),
+                    why: "float multiplication is exact in either order",
+                },
+                Entry {
+                    name: "the swizzle spelled rgb",
+                    base: GeneratedShader::Unlit,
+                    text: rewritten(UNLIT, "sampled_0.xyz", "sampled_0.rgb"),
+                    why: "rgb and xyz name the same three components in the same order",
+                },
+                Entry {
+                    name: "a multiply by one",
+                    base: GeneratedShader::Unlit,
+                    text: rewritten(
+                        UNLIT,
+                        tinted,
+                        "sampled_0.xyz * vec3<f32>(1.0) * material_0.tint_0.xyz",
+                    ),
+                    why: "multiplying by one is exact, so the product is unchanged",
+                },
+                Entry {
+                    name: "a saturate over a product already in range",
+                    base: GeneratedShader::Unlit,
+                    text: rewritten(UNLIT, tinted, &format!("saturate({tinted})")),
+                    why: "both factors are colour channels in 0..=1, so the product is in range",
+                },
+                Entry {
+                    name: "a clamp over a product already in range",
+                    base: GeneratedShader::Unlit,
+                    text: rewritten(
+                        UNLIT,
+                        tinted,
+                        &format!("clamp({tinted}, vec3<f32>(0.0), vec3<f32>(1.0))"),
+                    ),
+                    why: "both factors are colour channels in 0..=1, so the clamp returns the product",
+                },
+                Entry {
+                    name: "a mix weighted all the way to its second argument",
+                    base: GeneratedShader::Unlit,
+                    text: rewritten(
+                        UNLIT,
+                        tinted,
+                        &format!("mix(vec3<f32>(0.0), {tinted}, vec3<f32>(1.0))"),
+                    ),
+                    why: "mixed from zero, one times the value is the value",
+                },
+                Entry {
+                    name: "the lambert albedo multiply in the other order",
+                    base: GeneratedShader::Lambert,
+                    text: rewritten(LAMBERT, albedo, "material_0.base_color_0.xyz * sampled_0.xyz"),
+                    why: "float multiplication is exact in either order, so the lit sum sees the same albedo",
+                },
+            ]
+        }
+
+        /// Every corpus entry draws the generated stage's picture within the
+        /// tolerance. This is the corpus's whole claim: one place where a rewrite
+        /// of a built-in shader is held to the same pixels, whichever
+        /// implementation runs it.
+        #[test]
+        fn every_corpus_entry_draws_what_the_generated_stage_draws() {
+            let entries = corpus();
+            assert!(
+                entries.len() >= 5,
+                "the corpus holds {} entries, too few to cover the constructs",
+                entries.len()
+            );
+
+            for entry in &entries {
+                let (generated, interpreted) = draw_both_ways(entry.base, &entry.text);
+
+                assert_eq!(
+                    first_disagreement(&generated, &interpreted),
+                    None,
+                    "the corpus entry '{}' disagrees, although {}",
+                    entry.name,
+                    entry.why
+                );
+            }
+        }
     }
 }
