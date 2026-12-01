@@ -362,7 +362,7 @@ impl OverlaySurface {
             if let Err(error) = composition.commit() {
                 pill_core::warn!(
                     target: telemetry_target::EDITOR,
-                    "[editor] overlay commit failed after resize: {error}"
+                    "overlay commit failed after resize: {error}"
                 );
             }
         }

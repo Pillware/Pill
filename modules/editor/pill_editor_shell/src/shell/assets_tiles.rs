@@ -119,7 +119,7 @@ pub fn remember_tile_rect(browser: &mut ProjectBrowser, path: &str, rect: egui::
         min_y = rect.min.y,
         max_x = rect.max.x,
         max_y = rect.max.y,
-        "[editor] assets tile rect"
+        "assets tile rect"
     );
 }
 
@@ -146,7 +146,7 @@ pub fn remember_tree_row_rect(browser: &mut ProjectBrowser, path: &str, rect: eg
         min_y = rect.min.y,
         max_x = rect.max.x,
         max_y = rect.max.y,
-        "[editor] assets tree row rect"
+        "assets tree row rect"
     );
 }
 
@@ -164,7 +164,7 @@ pub fn remember_pane_rect(browser: &mut ProjectBrowser, rect: egui::Rect) {
         min_y = rect.min.y,
         max_x = rect.max.x,
         max_y = rect.max.y,
-        "[editor] assets pane rect"
+        "assets pane rect"
     );
 }
 
@@ -351,7 +351,7 @@ pub fn asset_tile(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 path = row.path.as_str(),
-                "[editor] drag out requested"
+                "drag out requested"
             );
         }
     }
@@ -518,7 +518,7 @@ pub fn asset_container_menu(
         pill_core::info!(
             target: telemetry_target::EDITOR,
             path = folder,
-            "[editor] reveal queued"
+            "reveal queued"
         );
         ui.close();
     }

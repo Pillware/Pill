@@ -54,6 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Current package
 from benchmark_framework import runner  # noqa: E402
 from benchmark_framework.host_logs import (  # noqa: E402
+    HOT_RELOAD_FINISHED_PATTERN,
     STARTUP_TOKEN,
     TOTAL_RELOAD_PATTERN,
     parse_crates_rebuilt,
@@ -67,6 +68,7 @@ from benchmark_framework.host_runs import (  # noqa: E402
     host_environment,
 )
 from benchmark_framework.locations import MODULES_ROOT, repository_relative  # noqa: E402
+from benchmark_framework.log_tokens import LogToken  # noqa: E402
 from benchmark_framework.measurement import MeasurementRecorder  # noqa: E402
 from benchmark_framework.processes import BenchmarkFailure, TimedLine, TimedProcess  # noqa: E402
 
@@ -82,6 +84,42 @@ CASCADE_TOTAL_PATTERN = re.compile(r"Total cascaded reload duration")
 # The extension whose edit the module case times; the native project embeds it.
 SPLINE_MODULE = "pill_spline"
 CASE_NAMES = ("project_reload", "module_reload")
+
+# The lines a reload's numbers come from. A reload that stops printing one of
+# them still ends at its total line, so the phases it feeds would silently keep
+# their names with different meanings.
+LOG_TOKENS = {
+    "build_started": LogToken(
+        "build_started",
+        "the reload's first build line",
+        BUILD_STARTED_PATTERN,
+        "Where the watcher's detection ends and the host's build begins.",
+    ),
+    "finished": LogToken(
+        "hot_reload_finished",
+        "the host's phase line",
+        HOT_RELOAD_FINISHED_PATTERN,
+        "Splits one reload into build, stage, load, init and migrate.",
+    ),
+    "total": LogToken(
+        "reload_total",
+        "the host's total duration line",
+        TOTAL_RELOAD_PATTERN,
+        "The end of a project reload.",
+    ),
+    "module_complete": LogToken(
+        "module_complete",
+        "the module's completion line",
+        MODULE_COMPLETE_TOKEN,
+        "The end of a module's own reload, before the project it cascades into.",
+    ),
+    "cascade_total": LogToken(
+        "cascade_total",
+        "the cascade's total line",
+        CASCADE_TOTAL_PATTERN,
+        "The end of the project reload a module edit cascades into.",
+    ),
+}
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -294,6 +332,7 @@ def _run_project_reload(
     )
     lines = process.lines(anchor)
     rebuilt = _rebuilt_crates(lines)
+    context.check_log_tokens(lines, [LOG_TOKENS[name] for name in ("build_started", "finished", "total")])
     if record:
         event = _last_event_for(_finished_events(lines), project_package)
         _record_case(context.recorder, "project_reload", "Project reload", wall, detection, [(None, event)], rebuilt)
@@ -330,6 +369,10 @@ def _run_module_reload(
     lines = process.lines(anchor)
     events = _finished_events(lines)
     rebuilt = _rebuilt_crates(lines)
+    context.check_log_tokens(
+        lines,
+        [LOG_TOKENS[name] for name in ("build_started", "finished", "module_complete", "cascade_total")],
+    )
     if record:
         module_event = _last_event_for(events, SPLINE_MODULE)
         project_event = _last_event_for(events, project_package)

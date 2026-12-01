@@ -77,7 +77,7 @@ pub fn toolbox_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view
             view,
             x = origin.x,
             y = origin.y,
-            "[editor] toolbox moved"
+            "toolbox moved"
         );
     }
     // Step 3: Paint the panel's background and its title, then draw its rows.
@@ -119,7 +119,7 @@ pub fn toolbox_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view
                 target: telemetry_target::EDITOR,
                 view,
                 item = item.name(&state),
-                "[editor] toolbox click"
+                "toolbox click"
             );
         }
     }
@@ -150,7 +150,7 @@ pub fn toolbox_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view
                 target: telemetry_target::EDITOR,
                 view,
                 item = command.id.as_str(),
-                "[editor] toolbox click"
+                "toolbox click"
             );
         }
     }
@@ -167,7 +167,7 @@ pub fn toolbox_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view
             y = panel.min.y,
             width = panel.width(),
             height = panel.height(),
-            "[editor] toolbox rect"
+            "toolbox rect"
         );
         for (item, rect) in std::iter::once(("handle", handle))
             .chain(
@@ -191,7 +191,7 @@ pub fn toolbox_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, view
                 y = rect.min.y,
                 width = rect.width(),
                 height = rect.height(),
-                "[editor] toolbox item"
+                "toolbox item"
             );
         }
     }

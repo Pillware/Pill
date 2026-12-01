@@ -102,7 +102,7 @@ pub fn write(document: &RecoveryDocument) -> bool {
             pill_core::warn!(
                 target: telemetry_target::EDITOR,
                 reason = message.as_str(),
-                "[editor] recovery write failed"
+                "recovery write failed"
             );
             false
         }
@@ -123,7 +123,7 @@ pub fn read() -> Option<RecoveryDocument> {
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 version = document.version,
-                "[editor] recovery document ignored"
+                "recovery document ignored"
             );
             let _ = std::fs::remove_file(&path);
             None
@@ -132,7 +132,7 @@ pub fn read() -> Option<RecoveryDocument> {
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 reason = %error,
-                "[editor] recovery document ignored"
+                "recovery document ignored"
             );
             let _ = std::fs::remove_file(&path);
             None
@@ -147,13 +147,13 @@ pub fn remove() {
     match std::fs::remove_file(&path) {
         Ok(()) => pill_core::info!(
             target: telemetry_target::EDITOR,
-            "[editor] recovery document removed"
+            "recovery document removed"
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => pill_core::warn!(
             target: telemetry_target::EDITOR,
             reason = %error,
-            "[editor] recovery document could not be removed"
+            "recovery document could not be removed"
         ),
     }
 }

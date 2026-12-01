@@ -114,6 +114,7 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     record_host_analytics,
     record_milestones,
     record_module_spans,
+    startup_log_tokens,
 )
 
 BENCHMARK_NAME = "development_clean_build_and_launch"
@@ -405,6 +406,16 @@ def run(context: runner.BenchmarkContext) -> None:
                 _record_build_report(context, report, identifier, label, catalogue, report_directory)
             record_module_spans(recorder, module_spans(lines))
             _record_launch_lines(recorder, lines)
+            # The lines this launch's phases and spans are read from. A headless
+            # host presents no frame, so its first-frame line is only expected
+            # of a posture that asks for one.
+            expects_first_frame = is_editor or arguments.windowed
+            context.check_log_tokens(
+                lines,
+                startup_log_tokens(
+                    [milestone for milestone in milestones if milestone.identifier != "first_frame" or expects_first_frame]
+                ),
+            )
             context.progress(
                 repetition,
                 f"build {build_milliseconds / 1000.0:.1f} s + launch to {ready_label} "

@@ -160,7 +160,7 @@ pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, v
             target: telemetry_target::EDITOR,
             view,
             request = request.describe().as_str(),
-            "[editor] navigation click"
+            "navigation click"
         );
     }
     // Step 6: The figure's rectangles belong to the UI, and the log reports them
@@ -177,7 +177,7 @@ pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, v
             y = layout.circle.min.y,
             width = layout.circle.width(),
             height = layout.circle.height(),
-            "[editor] navigation gizmo"
+            "navigation gizmo"
         );
         for ball in layout.balls.iter().filter(|ball| ball.visible) {
             let centre = layout.centre + ball.offset;
@@ -189,7 +189,7 @@ pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, v
                 y = centre.y,
                 width = navigation::NAVIGATION_BALL_RADIUS * 2.0,
                 height = navigation::NAVIGATION_BALL_RADIUS * 2.0,
-                "[editor] navigation item"
+                "navigation item"
             );
         }
         for (row, rect) in &layout.rows {
@@ -201,7 +201,7 @@ pub fn navigation_overlay(viewer: &mut EditorTabViewer<'_>, ui: &mut egui::Ui, v
                 y = rect.min.y,
                 width = rect.width(),
                 height = rect.height(),
-                "[editor] navigation item"
+                "navigation item"
             );
         }
     }

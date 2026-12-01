@@ -68,7 +68,7 @@ pub fn preferences_tab(
                     pill_core::info!(
                         target: telemetry_target::EDITOR,
                         enabled,
-                        "[editor] preference applied"
+                        "preference applied"
                     );
                 }
                 continue;
@@ -100,7 +100,7 @@ pub fn preferences_tab(
             *draft = None;
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                "[editor] preferences save queued"
+                "preferences save queued"
             );
         }
         if cancel {
@@ -109,7 +109,7 @@ pub fn preferences_tab(
             *draft = None;
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                "[editor] preferences cancel"
+                "preferences cancel"
             );
         }
         // Step 3: The project's name and remembered gizmo, the active gizmo,
@@ -236,7 +236,7 @@ pub fn preferences_tab(
                             target: telemetry_target::EDITOR,
                             gizmo_type = gizmo_type.type_name.as_str(),
                             visible,
-                            "[editor] gizmo type row"
+                            "gizmo type row"
                         );
                     }
                 },

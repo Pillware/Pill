@@ -113,7 +113,7 @@ pub(crate) fn push(notice: HostNotice) {
     pill_core::info!(
         target: telemetry_target::ENGINE,
         kind = notice_kind_log_name(&notice),
-        "[editor] host notice"
+        "host notice"
     );
     // Step 2: Add the notice to the queue, dropping the oldest one when the
     // queue is full.

@@ -71,7 +71,7 @@ pub(super) fn apply(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 keys = written_key_count,
-                "[editor] preferences saved"
+                "preferences saved"
             );
             Ok(CommandOutcome::plain())
         }
@@ -93,7 +93,7 @@ pub(super) fn apply(
                 target: telemetry_target::EDITOR,
                 setting = path.as_str(),
                 local = *local,
-                "[editor] project setting written"
+                "project setting written"
             );
             Ok(CommandOutcome::plain())
         }
@@ -107,7 +107,7 @@ pub(super) fn apply(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 setting = path.as_str(),
-                "[editor] project setting reset"
+                "project setting reset"
             );
             Ok(CommandOutcome::plain())
         }
@@ -117,7 +117,7 @@ pub(super) fn apply(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 entities = removed_entity_count,
-                "[editor] scene new"
+                "scene new"
             );
             Ok(CommandOutcome::plain())
         }

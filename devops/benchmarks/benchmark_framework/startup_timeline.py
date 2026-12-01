@@ -36,7 +36,13 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Union
 
 # Current package
-from .host_logs import MODULE_BUILD_STARTED_PATTERN, STARTUP_TOKEN
+from .host_logs import (
+    ANALYTICS_HEADING_TOKEN,
+    MODULE_BUILD_STARTED_PATTERN,
+    MODULE_DLL_LOADED_TOKEN,
+    STARTUP_TOKEN,
+)
+from .log_tokens import LogToken, milestone_token
 from .measurement import MeasurementRecorder
 from .processes import TimedLine
 
@@ -79,6 +85,44 @@ MODULE_LOADS = Milestone(
     STARTUP_TOKEN,
     "Staging, loading, registering and watching every module, then the project.",
 )
+# The metric `record_milestones` gives the module-loads milestone; the module
+# spans hang under it in a report's tree.
+MODULE_LOADS_PHASE_IDENTIFIER = "phase.module_loads"
+
+# The lines the module spans and the host analytics are read from, beside the
+# milestones a benchmark waits for. A missing one is drift, not a quiet no-op:
+# the next module's build start ends the previous module's span.
+STARTUP_LOG_TOKENS = [
+    LogToken(
+        "module_build_started",
+        "a module's build step",
+        MODULE_BUILD_STARTED_PATTERN,
+        "Each module's span begins and the previous one ends at this line.",
+    ),
+    LogToken(
+        "module_dll_loaded",
+        "a module's DLL loaded",
+        MODULE_DLL_LOADED_TOKEN,
+        "Splits a module's span into what it prepared and what it registered.",
+    ),
+    LogToken(
+        "module_registered",
+        "a module's registration",
+        re.compile(r"loadable artifact loaded|watching for source changes"),
+        "The end of a module's registration; the project's own span ends here instead of at its DLL.",
+    ),
+    LogToken(
+        "startup_analytics",
+        "the host's analytics table",
+        ANALYTICS_HEADING_TOKEN,
+        "The per-module build, stage, load and init times the host reports.",
+    ),
+]
+
+
+def startup_log_tokens(milestones: Sequence[Milestone]) -> list:
+    """The log tokens a startup benchmark reads: its milestones and the module-span lines."""
+    return [milestone_token(milestone) for milestone in milestones] + list(STARTUP_LOG_TOKENS)
 
 
 def milestone_times(lines: Sequence[TimedLine], milestones: Sequence[Milestone]) -> Dict[str, float]:
@@ -215,8 +259,17 @@ def module_spans(lines: Sequence[TimedLine]) -> List[ModuleSpan]:
     return spans
 
 
-def record_module_spans(recorder: MeasurementRecorder, spans: Sequence[ModuleSpan]) -> None:
-    """Records each module's total, prepare, register and settle times, plus the breakdown."""
+def record_module_spans(
+    recorder: MeasurementRecorder,
+    spans: Sequence[ModuleSpan],
+    parent_metric_identifier: Optional[str] = MODULE_LOADS_PHASE_IDENTIFIER,
+) -> None:
+    """Records each module's total, prepare, register and settle times, plus the breakdown.
+
+    The modules hang under the module-loads phase `record_milestones` recorded,
+    so a report's tree shows them inside the phase they are the inside of. A
+    benchmark whose milestones use another prefix passes its own identifier.
+    """
     totals: List[str] = []
     # Four metrics per module, declared in load order.
     for span in spans:
@@ -232,6 +285,7 @@ def record_module_spans(recorder: MeasurementRecorder, spans: Sequence[ModuleSpa
             description="From the module's build step to the next module's (or the project loop).",
         )
         totals.append(total_identifier)
+        parts: List[str] = []
         if span.dll_loaded is not None:
             recorder.add_sample(
                 f"module.{span.module}.prepare",
@@ -246,6 +300,7 @@ def record_module_spans(recorder: MeasurementRecorder, spans: Sequence[ModuleSpa
                     "host's own `stage` and `load` figures cover only part of this span."
                 ),
             )
+            parts.append(f"module.{span.module}.prepare")
             if span.registered is not None:
                 recorder.add_sample(
                     f"module.{span.module}.register",
@@ -265,11 +320,22 @@ def record_module_spans(recorder: MeasurementRecorder, spans: Sequence[ModuleSpa
                     group=group,
                     description="What follows registration: the source watcher and the hot patch session.",
                 )
+                parts.extend((f"module.{span.module}.register", f"module.{span.module}.settle"))
+        if parts:
+            # The module's span split into its own parts, for a report's tree.
+            recorder.breakdown(
+                f"module.{span.module}.parts",
+                f"{span.module}'s parts",
+                parts,
+                total_metric_identifier=total_identifier,
+                description="One module's span split into what it prepared, registered and settled.",
+            )
     if totals:
         recorder.breakdown(
             "module_loads",
-            "Module loads",
+            "Modules in load order",
             totals,
+            parent_metric_identifier=parent_metric_identifier,
             description="Each module's span, in the order the host loaded them.",
         )
 

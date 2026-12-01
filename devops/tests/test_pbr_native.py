@@ -83,7 +83,7 @@ def main():
             deadline = time.monotonic() + args.timeout
             while time.monotonic() < deadline:
                 text = log_path.read_text(encoding="utf-8", errors="replace")
-                if "[render] First frame: Presented; camera=true" in text:
+                if "First frame: Presented; camera=true" in text:
                     break
                 if process.poll() is not None:
                     raise RuntimeError(f"frontend exited {process.returncode} before presenting\n{text[-6000:]}")

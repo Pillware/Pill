@@ -480,7 +480,7 @@ impl PreviewRenderer {
             dropped = dropped.len(),
             bytes = self.texture_sources.bytes,
             cache = "source",
-            "[render] preview cache trimmed"
+            "preview cache trimmed"
         );
     }
 
@@ -615,7 +615,7 @@ impl PreviewRenderer {
                 pill_core::warn!(
                     target: telemetry_target::RENDERING,
                     request = id,
-                    "[render] preview readback failed; the request is refused"
+                    "preview readback failed; the request is refused"
                 );
                 self.in_flight_request_id = None;
                 self.refuse(id);

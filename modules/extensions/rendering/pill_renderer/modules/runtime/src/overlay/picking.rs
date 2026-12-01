@@ -190,7 +190,7 @@ impl PickReadback {
                     pill_core::warn!(
                         target: telemetry_target::RENDERING,
                         requests = requests.len(),
-                        "[render] pick readback failed; its requests answer nothing"
+                        "pick readback failed; its requests answer nothing"
                     );
                     self.finished_answers
                         .extend(answer_every_request_with_nothing(requests));

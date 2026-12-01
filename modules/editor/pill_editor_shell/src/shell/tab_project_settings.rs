@@ -182,7 +182,7 @@ pub fn queue_write(
         target: telemetry_target::EDITOR,
         setting = row.full_path.as_str(),
         local,
-        "[editor] project setting edit queued"
+        "project setting edit queued"
     );
 }
 

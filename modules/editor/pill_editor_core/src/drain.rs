@@ -126,7 +126,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                 target: telemetry_target::EDITOR,
                 count = batch.commands.len(),
                 failed = failed_command_count,
-                "[editor] engine commands applied"
+                "engine commands applied"
             );
             // The selection follows what happened on disk, not what was asked
             // for. A refused move or delete must leave the selection on the file
@@ -157,7 +157,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                     target: telemetry_target::EDITOR,
                     index,
                     error = %message,
-                    "[editor] command failed"
+                    "command failed"
                 );
             }
             // A history step is popped before its commands run, so a failed
@@ -178,7 +178,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                             direction = direction.name(),
                             undo = history.undo_depth(),
                             redo = history.redo_depth(),
-                            "[editor] history {} failed",
+                            "history {} failed",
                             direction.name()
                         );
                     }
@@ -202,7 +202,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                     target: telemetry_target::EDITOR,
                     previous = %previous,
                     assigned = %assigned,
-                    "[editor] history remap"
+                    "history remap"
                 );
             }
             // An edit batch becomes one undo step, unless it failed or could not
@@ -227,7 +227,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                         label = batch.label.as_str(),
                         steps = pushed.steps,
                         coalesced = pushed.coalesced,
-                        "[editor] history push"
+                        "history push"
                     );
                 }
             }
@@ -249,7 +249,7 @@ pub fn apply_pending(engine: &mut Engine, now_millis: u64) -> DrainOutcome {
                 target: telemetry_target::EDITOR,
                 rounds = hook_rounds,
                 batches = queued.len(),
-                "[editor] hook commands dropped"
+                "hook commands dropped"
             );
             break;
         }
@@ -299,7 +299,7 @@ fn expand_element_menu(engine: &mut Engine, batch: &mut crate::commands::Pending
                 target: telemetry_target::EDITOR,
                 item = item.as_str(),
                 error = "no element selection names a subject",
-                "[editor] element menu refused"
+                "element menu refused"
             );
             expanded.push(command);
             continue;
@@ -313,7 +313,7 @@ fn expand_element_menu(engine: &mut Engine, batch: &mut crate::commands::Pending
                     target: telemetry_target::EDITOR,
                     item = item.as_str(),
                     commands = commands.len(),
-                    "[editor] element menu ran"
+                    "element menu ran"
                 );
                 expanded.extend(commands);
             }
@@ -322,7 +322,7 @@ fn expand_element_menu(engine: &mut Engine, batch: &mut crate::commands::Pending
                     target: telemetry_target::EDITOR,
                     item = item.as_str(),
                     error = reason.as_str(),
-                    "[editor] element menu refused"
+                    "element menu refused"
                 );
                 expanded.push(command);
             }
@@ -369,7 +369,7 @@ fn follow_selection(
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     path = to.as_str(),
-                    "[editor] selection followed the move"
+                    "selection followed the move"
                 );
             }
             EditorCommand::DeleteAssetFile { path }
@@ -379,7 +379,7 @@ fn follow_selection(
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     path = path.as_str(),
-                    "[editor] selection cleared with the delete"
+                    "selection cleared with the delete"
                 );
             }
             // A create always takes the selection: the new file is what the
@@ -392,7 +392,7 @@ fn follow_selection(
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     path = created.as_str(),
-                    "[editor] selection followed the create"
+                    "selection followed the create"
                 );
             }
             _ => {}
@@ -486,7 +486,7 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             direction = direction_name,
-            "[editor] history step without a command queue"
+            "history step without a command queue"
         );
         return HistoryOutcome::NoQueue;
     }
@@ -502,7 +502,7 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
     let Some(history_entry) = history_entry else {
         pill_core::info!(
             target: telemetry_target::EDITOR,
-            "[editor] history {} empty",
+            "history {} empty",
             direction_name
         );
         return HistoryOutcome::Empty;
@@ -531,7 +531,7 @@ pub fn step_history(engine: &mut Engine, direction: HistoryDirection) -> History
         target: telemetry_target::EDITOR,
         label = label.as_str(),
         remaining = remaining_step_count,
-        "[editor] history {}",
+        "history {}",
         direction_name
     );
     HistoryOutcome::Queued {
@@ -571,7 +571,7 @@ pub fn prune_history(engine: &mut Engine) -> usize {
             target: telemetry_target::EDITOR,
             dropped = dropped_entry_count,
             steps = step_count,
-            "[editor] history pruned"
+            "history pruned"
         );
     }
     dropped_entry_count

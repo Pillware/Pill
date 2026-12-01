@@ -78,6 +78,7 @@ from benchmark_framework.host_runs import (  # noqa: E402
     resolve_project,
 )
 from benchmark_framework.locations import MODULES_ROOT, SCRATCH_ROOT, repository_relative  # noqa: E402
+from benchmark_framework.log_tokens import LogToken  # noqa: E402
 from benchmark_framework.measurement import MeasurementRecorder  # noqa: E402
 from benchmark_framework.metrics_export import EXPORT_ENVIRONMENT_VARIABLE, MetricsExportReader, MetricsWindow  # noqa: E402
 from benchmark_framework.processes import BenchmarkFailure, TimedProcess  # noqa: E402
@@ -413,6 +414,22 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                 recording_started_at_line = _measure_with_heartbeat(context, process, loop_line.index)
             if windowed:
                 _record_rendering(context, process, recording_started_at_line)
+            # The lines this run's numbers came from. A `--no-metrics` run reads
+            # every frame from the Heartbeat; a GPU report is optional and noted
+            # by `_record_rendering` when it does not arrive, so it is not a token.
+            tokens = [
+                LogToken("project_loop", "the project loop", STARTUP_TOKEN, "The moment the measured frames begin."),
+            ]
+            if not use_metrics:
+                tokens.append(
+                    LogToken(
+                        "heartbeat",
+                        "the host's Heartbeat line",
+                        HEARTBEAT_PATTERN,
+                        "Every frame of a `--no-metrics` run is read from these windows.",
+                    )
+                )
+            context.check_log_tokens(process.lines(), tokens)
             recorder.add_sample(
                 "spawn_to_project_loop",
                 loop_line.milliseconds,

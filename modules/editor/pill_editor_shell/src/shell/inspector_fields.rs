@@ -129,7 +129,7 @@ macro_rules! log_row_once {
                 target: telemetry_target::EDITOR,
                 component = $type_name,
                 $($field)*
-                "[editor] inspector row kind={}",
+                "inspector row kind={}",
                 $kind
             );
         }
@@ -575,7 +575,7 @@ pub fn inspector_asset_row(
             field = row_input.field,
             asset_type = row_input.asset_type.unwrap_or_default(),
             asset = text.as_str(),
-            "[editor] inspector row kind=asset"
+            "inspector row kind=asset"
         );
     }
 
@@ -633,7 +633,7 @@ pub fn inspector_asset_row(
                     field = row_input.field,
                     asset_type = row_input.asset_type.unwrap_or_default(),
                     asset = dragged.as_str(),
-                    "[editor] asset drop refused: wrong asset type"
+                    "asset drop refused: wrong asset type"
                 );
             }
         }
@@ -817,7 +817,7 @@ pub fn inspector_entity_row(
             component = type_name,
             field = row_input.field,
             reference = text.as_str(),
-            "[editor] inspector row kind=entity"
+            "inspector row kind=entity"
         );
     }
 
@@ -998,7 +998,7 @@ pub fn remember_entity_row_rect(
         min_y = rect.min.y,
         max_x = rect.max.x,
         max_y = rect.max.y,
-        "[editor] inspector entity row rect"
+        "inspector entity row rect"
     );
 }
 
@@ -1061,7 +1061,7 @@ pub fn remember_asset_row_rect(
         min_y = rect.min.y,
         max_x = rect.max.x,
         max_y = rect.max.y,
-        "[editor] inspector asset row rect"
+        "inspector asset row rect"
     );
 }
 

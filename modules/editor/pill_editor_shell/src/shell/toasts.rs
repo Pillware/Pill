@@ -71,7 +71,7 @@ pub fn push_notices(state: &mut EditorShellState, notices: &EditorNotices) {
             target: telemetry_target::EDITOR,
             seq = event.seq,
             level = event.level.name(),
-            "[editor] toast queued"
+            "toast queued"
         );
         newest_seq = Some(event.seq);
     }
@@ -161,7 +161,7 @@ pub fn draw_toasts(
                 y = rect.min.y,
                 width = rect.width(),
                 height = rect.height(),
-                "[editor] toast"
+                "toast"
             );
         }
     }

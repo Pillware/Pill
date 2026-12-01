@@ -220,7 +220,7 @@ pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
             target: telemetry_target::EDITOR,
             path = absolute_path,
             reason = %error,
-            "[editor] drag out target not resolvable"
+            "drag out target not resolvable"
         );
         return DragOutOutcome::Failed;
     }
@@ -236,7 +236,7 @@ pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 path = absolute_path,
-                "[editor] drag out prepared"
+                "drag out prepared"
             );
             // `DoDragDrop` only asks the drop source whether to continue when
             // input arrives, so a drag started without the button held would
@@ -252,7 +252,7 @@ pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
                 target: telemetry_target::EDITOR,
                 path = absolute_path,
                 reason = %error,
-                "[editor] drag out data object refused"
+                "drag out data object refused"
             );
             DragOutOutcome::Failed
         }
@@ -296,7 +296,7 @@ fn run_modal_drag(data_object: windows::Win32::System::Com::IDataObject) -> Drag
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             reason = %windows::core::Error::from_hresult(drag_result),
-            "[editor] drag out refused by OLE"
+            "drag out refused by OLE"
         );
         DragOutOutcome::Failed
     } else if effect.0 == 0 {
@@ -328,7 +328,7 @@ fn initialize_ole() -> bool {
                 pill_core::warn!(
                     target: telemetry_target::EDITOR,
                     reason = %error,
-                    "[editor] drag out needs OLE, which this thread refused"
+                    "drag out needs OLE, which this thread refused"
                 );
                 false
             }

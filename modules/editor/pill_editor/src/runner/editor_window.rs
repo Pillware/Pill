@@ -615,7 +615,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 window_surface = matches!(overlay.mode(), OverlayMode::Window),
                 floating = matches!(overlay.mode(), OverlayMode::Floating),
-                "[editor] overlay posture"
+                "overlay posture"
             );
         }
         // Step 4: the game viewport's window first - it carries the primary
@@ -628,7 +628,7 @@ impl EditorWindow {
                 warn!(
                     target: telemetry_target::EDITOR,
                     error = %error,
-                    "[editor] game view window refused; the primary surface stays on the main window"
+                    "game view window refused; the primary surface stays on the main window"
                 )
             })
             .ok();
@@ -693,7 +693,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     modules = pill_development_host::startup_progress::snapshot().modules.len(),
                     frames = drawn_frames.get(),
-                    "[editor] splash hidden"
+                    "splash hidden"
                 );
             }
             (host, overlay, egui_renderer)
@@ -719,7 +719,7 @@ impl EditorWindow {
             detached = game_surface.as_ref().is_some_and(|game| game.detached),
             width = primary_size.0,
             height = primary_size.1,
-            "[editor] game surface attached"
+            "game surface attached"
         );
         // The gizmo tool's starting state: the project's own
         // remembered choice, the file's last-used values, or the defaults.
@@ -941,13 +941,13 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         variable = pill_editor_core::cadence::CONTINUOUS_REDRAW_ENV,
-                        "[editor] redraw continuous"
+                        "redraw continuous"
                     );
                 } else {
                     info!(
                         target: telemetry_target::EDITOR,
                         idle_poll_ms = pill_editor_core::cadence::IDLE_POLL.as_millis() as u64,
-                        "[editor] redraw on demand"
+                        "redraw on demand"
                     );
                 }
                 cadence
@@ -973,7 +973,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             width = size.0,
             height = size.1,
-            "[editor] window created"
+            "window created"
         );
         Ok(editor)
     }
@@ -1044,7 +1044,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 modules = pill_development_host::startup_progress::snapshot().modules.len(),
-                "[editor] splash hidden"
+                "splash hidden"
             );
         }
         drop(window);

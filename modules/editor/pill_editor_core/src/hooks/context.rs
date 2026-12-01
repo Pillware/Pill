@@ -140,7 +140,7 @@ impl HookQueue {
         pill_core::debug!(
             target: telemetry_target::EDITOR,
             source,
-            "[editor] hook command dropped"
+            "hook command dropped"
         );
     }
 

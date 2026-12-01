@@ -55,7 +55,7 @@ pub fn remember_hierarchy_row_rect(
         min_y = rect.min.y,
         max_x = rect.max.x,
         max_y = rect.max.y,
-        "[editor] hierarchy row rect"
+        "hierarchy row rect"
     );
 }
 
@@ -138,7 +138,7 @@ pub fn remember_entity_row_icons(
         entity = %entity,
         count = icons.len(),
         icons = strip.as_str(),
-        "[editor] entity row icons"
+        "entity row icons"
     );
 }
 
@@ -164,7 +164,7 @@ pub fn entity_menu_items(
         pending.push_recorded(vec![command], label, None);
         pill_core::info!(
             target: telemetry_target::EDITOR,
-            "[editor] new entity queued"
+            "new entity queued"
         );
         ui.close();
     }
@@ -178,7 +178,7 @@ pub fn entity_menu_items(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
-                "[editor] delete entity queued"
+                "delete entity queued"
             );
             ui.close();
         }

@@ -102,7 +102,7 @@ def packages_of(selection: List[str]) -> Set[str]:
     """
     completed = subprocess.run(
         [
-            "cargo", "tree", "--locked", "--target", TARGET,
+            "cargo", "--color", "never", "tree", "--locked", "--target", TARGET,
             "-e", "normal,build",
             "--prefix", "depth", "-f", "{p}", *selection,
         ],

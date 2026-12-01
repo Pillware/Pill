@@ -181,13 +181,13 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     axis = gizmo_axis_name(axis),
                     dotted,
-                    "[editor] gizmo guides"
+                    "gizmo guides"
                 ),
                 None => info!(
                     target: telemetry_target::EDITOR,
                     guides = guide_kind.is_some(),
                     dotted,
-                    "[editor] gizmo guides"
+                    "gizmo guides"
                 ),
             }
         }
@@ -218,7 +218,7 @@ impl EditorWindow {
                     y,
                     handles = geometry.lines.len() + geometry.triangles.len(),
                     snapped = gizmo_settings.snap,
-                    "[editor] gizmo anchor"
+                    "gizmo anchor"
                 );
             }
         }
@@ -274,7 +274,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             mode = gizmo_mode_name(mode),
-            "[editor] gizmo tool"
+            "gizmo tool"
         );
     }
 
@@ -369,7 +369,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 handle,
-                "[editor] gizmo drag refused: unknown handle"
+                "gizmo drag refused: unknown handle"
             );
             return;
         };
@@ -422,7 +422,7 @@ impl EditorWindow {
                 else {
                     warn!(
                         target: telemetry_target::EDITOR,
-                        "[editor] gizmo drag refused: the ray is parallel to the ring"
+                        "gizmo drag refused: the ray is parallel to the ring"
                     );
                     return;
                 };
@@ -434,7 +434,7 @@ impl EditorWindow {
                 else {
                     warn!(
                         target: telemetry_target::EDITOR,
-                        "[editor] gizmo drag refused: the ray is parallel to the axis"
+                        "gizmo drag refused: the ray is parallel to the axis"
                     );
                     return;
                 };
@@ -449,7 +449,7 @@ impl EditorWindow {
                 else {
                     warn!(
                         target: telemetry_target::EDITOR,
-                        "[editor] gizmo drag refused: the ray is parallel to the plane"
+                        "gizmo drag refused: the ray is parallel to the plane"
                     );
                     return;
                 };
@@ -485,7 +485,7 @@ impl EditorWindow {
                 plane = gizmo_plane_name(first, second),
                 entity = %entity,
                 handle,
-                "[editor] gizmo drag started"
+                "gizmo drag started"
             ),
             None => info!(
                 target: telemetry_target::EDITOR,
@@ -493,7 +493,7 @@ impl EditorWindow {
                 axis = gizmo_axis_name(kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 entity = %entity,
                 handle,
-                "[editor] gizmo drag started"
+                "gizmo drag started"
             ),
         }
     }
@@ -828,7 +828,7 @@ impl EditorWindow {
                     field = %transform_field,
                     index,
                     error = %error,
-                    "[editor] gizmo write refused"
+                    "gizmo write refused"
                 );
                 written = false;
             }
@@ -894,7 +894,7 @@ impl EditorWindow {
                 entity = %drag.entity,
                 kind = kind.as_str(),
                 elements = moves.len(),
-                "[editor] element drag recorded"
+                "element drag recorded"
             );
             return;
         }
@@ -932,7 +932,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             entity = %drag.entity,
             field = %transform_field,
-            "[editor] gizmo drag recorded"
+            "gizmo drag recorded"
         );
     }
 
@@ -953,14 +953,14 @@ impl EditorWindow {
                 entity = %drag.entity,
                 value = ?value,
                 snapped = gizmo_settings.snap,
-                "[editor] gizmo drag ended"
+                "gizmo drag ended"
             ),
             (Some((first, second)), None) => info!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
                 plane = gizmo_plane_name(first, second),
                 entity = %drag.entity,
-                "[editor] gizmo drag ended without a move"
+                "gizmo drag ended without a move"
             ),
             (None, Some(value)) => info!(
                 target: telemetry_target::EDITOR,
@@ -969,14 +969,14 @@ impl EditorWindow {
                 entity = %drag.entity,
                 value = ?value,
                 snapped = gizmo_settings.snap,
-                "[editor] gizmo drag ended"
+                "gizmo drag ended"
             ),
             (None, None) => info!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(mode),
                 axis = gizmo_axis_name(drag.kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 entity = %drag.entity,
-                "[editor] gizmo drag ended without a move"
+                "gizmo drag ended without a move"
             ),
         }
         self.record_gizmo_drag(&drag, mode);
@@ -1012,14 +1012,14 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 entity = %drag.entity,
-                "[editor] gizmo drag restore failed"
+                "gizmo drag restore failed"
             );
         }
         info!(
             target: telemetry_target::EDITOR,
             mode = gizmo_mode_name(gizmo_drag_mode(drag.kind)),
             entity = %drag.entity,
-            "[editor] gizmo drag canceled"
+            "gizmo drag canceled"
         );
         self.set_hovered_handle(drag.view, None);
     }
@@ -1031,7 +1031,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 reason,
-                "[editor] camera navigation canceled"
+                "camera navigation canceled"
             );
         }
         self.cancel_gizmo_drag();
@@ -1057,21 +1057,21 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 handle,
-                "[editor] gizmo drag refused: unknown handle"
+                "gizmo drag refused: unknown handle"
             );
             return;
         };
         if self.gizmo_drag.is_some() {
             debug!(
                 target: telemetry_target::EDITOR,
-                "[editor] gizmo drag refused: one is already in flight"
+                "gizmo drag refused: one is already in flight"
             );
             return;
         }
         let Some(view) = self.visible_scene_view() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] gizmo drag refused: no scene view is visible"
+                "gizmo drag refused: no scene view is visible"
             );
             return;
         };
@@ -1087,7 +1087,7 @@ impl EditorWindow {
             let Some(entity) = selected_entity else {
                 warn!(
                     target: telemetry_target::EDITOR,
-                    "[editor] gizmo drag refused: nothing is selected"
+                    "gizmo drag refused: nothing is selected"
                 );
                 return;
             };
@@ -1095,7 +1095,7 @@ impl EditorWindow {
                 warn!(
                     target: telemetry_target::EDITOR,
                     entity = %entity,
-                    "[editor] gizmo drag refused: the entity has no transform"
+                    "gizmo drag refused: the entity has no transform"
                 );
                 return;
             };
@@ -1138,7 +1138,7 @@ impl EditorWindow {
         let Some((x, y)) = self.project_to_screen_in(view, grab_point) else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] gizmo drag refused: the handle is behind the camera"
+                "gizmo drag refused: the handle is behind the camera"
             );
             return;
         };
@@ -1153,14 +1153,14 @@ impl EditorWindow {
                 plane = gizmo_plane_name(first, second),
                 x,
                 y,
-                "[editor] gizmo drag press"
+                "gizmo drag press"
             ),
             None => info!(
                 target: telemetry_target::EDITOR,
                 axis = gizmo_axis_name(kind.axis().map(|(_, axis)| axis).unwrap_or(0)),
                 x,
                 y,
-                "[editor] gizmo drag press"
+                "gizmo drag press"
             ),
         }
         // The press pixel projects onto the handle's own geometry, but a

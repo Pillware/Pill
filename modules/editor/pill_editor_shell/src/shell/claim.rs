@@ -80,7 +80,7 @@ pub fn claim_shell_context(
         entries = context_claim.main_entries,
         windows = session.popout_contexts.len(),
         cleared = context_claim.popout_windows,
-        "[editor] shell context claimed"
+        "shell context claimed"
     );
     Some(context_claim)
 }
@@ -106,7 +106,7 @@ pub fn claim_context_once(claimed: &AtomicBool, context: &egui::Context) -> bool
     pill_core::info!(
         target: telemetry_target::EDITOR,
         entries = entry_count,
-        "[editor] shell context claimed"
+        "shell context claimed"
     );
     true
 }

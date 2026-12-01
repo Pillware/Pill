@@ -212,14 +212,14 @@ fn note_default_shader(world: &mut World) {
     let Some(guid) = default_shader_guid(world) else {
         pill_core::info!(
             target: telemetry_target::RENDERING,
-            "[render] a created file names no default shader: the chain names none this store holds"
+            "a created file names no default shader: the chain names none this store holds"
         );
         return;
     };
     pill_core::info!(
         target: telemetry_target::RENDERING,
         guid = %guid,
-        "[render] a created material or pass names the chain's shader"
+        "a created material or pass names the chain's shader"
     );
     if let Some(default_shader) = world.get_resource_mut::<DefaultShader>() {
         default_shader.guid = Some(guid);

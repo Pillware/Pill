@@ -71,7 +71,7 @@ pub fn menu_bar(
                     y = bar_rect.min.y,
                     width = bar_rect.width(),
                     height = bar_rect.height(),
-                    "[editor] menu bar rect"
+                    "menu bar rect"
                 );
             }
             // Step 2: Draw the mark and the titles, logging each title's
@@ -107,7 +107,7 @@ pub fn menu_bar(
                             y = title_response.rect.min.y,
                             width = title_response.rect.width(),
                             height = title_response.rect.height(),
-                            "[editor] menu item rect"
+                            "menu item rect"
                         );
                     }
                 }
@@ -124,7 +124,7 @@ pub fn menu_bar(
                     pill_core::info!(
                         target: telemetry_target::EDITOR,
                         menu = menu.name(),
-                        "[editor] menu opened"
+                        "menu opened"
                     );
                 }
             } else {
@@ -276,7 +276,7 @@ pub fn play_toolbar(
             y = group_rect.min.y,
             width = group_rect.width(),
             height = group_rect.height(),
-            "[editor] play toolbar rect"
+            "play toolbar rect"
         );
     }
     claim_pointer(group_rect, &mut viewer.overlay_regions);
@@ -300,7 +300,7 @@ pub fn run_play_control(control: &str, command: EditorCommand, viewer: &mut Edit
     pill_core::info!(
         target: telemetry_target::EDITOR,
         control,
-        "[editor] play control"
+        "play control"
     );
 }
 
@@ -343,7 +343,7 @@ pub fn menu_body(
                         y = row_response.rect.min.y,
                         width = row_response.rect.width(),
                         height = row_response.rect.height(),
-                        "[editor] menu entry rect"
+                        "menu entry rect"
                     );
                 }
                 if row_response.clicked() {
@@ -440,7 +440,7 @@ pub fn run_menu_action(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 command = invocation.id.as_str(),
-                "[editor] command requested"
+                "command requested"
             );
             viewer.requests.invoke(invocation);
         }
@@ -465,7 +465,7 @@ pub fn run_menu_action(
                     pill_editor_core::clipboard::ClipboardAction::Paste => "paste",
                 },
                 payload = payload_summary.as_deref().unwrap_or("nothing"),
-                "[editor] clipboard queued"
+                "clipboard queued"
             );
         }
     }
@@ -474,7 +474,7 @@ pub fn run_menu_action(
         target: telemetry_target::EDITOR,
         menu = menu_name,
         label,
-        "[editor] menu action"
+        "menu action"
     );
 }
 

@@ -45,7 +45,7 @@ fn reject_scripted_command(command: &str, reason: &str) {
         target: telemetry_target::EDITOR,
         command,
         reason,
-        "[editor] scripted command rejected"
+        "scripted command rejected"
     );
 }
 
@@ -128,7 +128,7 @@ impl EditorWindow {
                     from_y = from.1,
                     to_x = to.0,
                     to_y = to.1,
-                    "[editor] pointer drag injected"
+                    "pointer drag injected"
                 );
             }
         }
@@ -703,7 +703,7 @@ impl EditorWindow {
                 width,
                 height,
                 visible = scene.window.visible,
-                "[editor] scene view rect"
+                "scene view rect"
             );
         }
         if let Some(game) = &self.game_surface {
@@ -715,7 +715,7 @@ impl EditorWindow {
                 width,
                 height,
                 visible = game.visible,
-                "[editor] game view rect"
+                "game view rect"
             );
         }
     }
@@ -864,7 +864,7 @@ impl EditorWindow {
         let Some(shell_state) = world.get_resource::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] dump needs the shell module's state"
+                "dump needs the shell module's state"
             );
             return;
         };
@@ -872,7 +872,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             surfaces,
-            "[editor] egui dock dump"
+            "egui dock dump"
         );
         // One line per leaf, so a suite can tell a restored layout from the
         // default. A leaf line names the tabs its group holds and which one is
@@ -905,7 +905,7 @@ impl EditorWindow {
                 node,
                 active = %active,
                 tabs = %tabs,
-                "[editor] egui dock leaf"
+                "egui dock leaf"
             );
         }
         // Popped-out tabs are not in the tree, so they get their own lines.
@@ -920,7 +920,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.as_str(),
-                "[editor] egui dock popout"
+                "egui dock popout"
             );
         }
     }
@@ -1078,7 +1078,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             x,
             y,
-            "[editor] click injected"
+            "click injected"
         );
         // Step 2: A click inside a visible scene viewport activates that view
         // and asks what is under the point, through the same press a window
@@ -1098,7 +1098,7 @@ impl EditorWindow {
                     view,
                     x,
                     y,
-                    "[editor] scene view click"
+                    "scene view click"
                 );
                 // A scripted click is a press and a release in one command.
                 // The pick answers later, with the button already up, so a
@@ -1155,7 +1155,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             chord = chord.label().as_str(),
-            "[editor] key injected"
+            "key injected"
         );
         // Step 2: Run the command the chord stands for. A real press runs the
         // same one: the command the keybinding registry resolves, with the
@@ -1191,7 +1191,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             x,
             y,
-            "[editor] right click injected"
+            "right click injected"
         );
     }
 
@@ -1271,7 +1271,7 @@ impl EditorWindow {
     pub(super) fn run_scripted(&mut self, line: &str, command: ScriptedCommand) {
         match command {
             ScriptedCommand::Quit => {
-                info!(target: telemetry_target::EDITOR, "[editor] quit requested");
+                info!(target: telemetry_target::EDITOR, "quit requested");
                 self.request_quit();
             }
             ScriptedCommand::Undock(tab) => self.undock_tab(tab),
@@ -1300,7 +1300,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     path = path.as_str(),
-                    "[editor] reveal queued"
+                    "reveal queued"
                 );
             }
             ScriptedCommand::PickReference {
@@ -1323,7 +1323,7 @@ impl EditorWindow {
                             key = key.as_str(),
                             candidate = candidate.as_str(),
                             guid = guid.as_str(),
-                            "[editor] reference pick queued"
+                            "reference pick queued"
                         );
                         self.pick_reference(&asset, &key, &guid);
                     }
@@ -1600,7 +1600,7 @@ impl EditorWindow {
         let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] browser navigation needs the shell module's state"
+                "browser navigation needs the shell module's state"
             );
             return;
         };
@@ -1608,7 +1608,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 folder,
-                "[editor] browser folder unchanged"
+                "browser folder unchanged"
             );
         }
     }
@@ -1627,7 +1627,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             view,
             navigation = camera_navigation_name(navigation),
-            "[editor] camera gesture applied"
+            "camera gesture applied"
         );
     }
 
@@ -1666,7 +1666,7 @@ impl EditorWindow {
                 ClipboardAction::Paste => "paste",
             },
             payload = summary.as_deref().unwrap_or("nothing"),
-            "[editor] clipboard queued"
+            "clipboard queued"
         );
     }
 
@@ -1703,7 +1703,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             component = component.as_str(),
             add,
-            "[editor] component edit queued"
+            "component edit queued"
         );
         Ok(())
     }
@@ -1715,7 +1715,7 @@ impl EditorWindow {
             debug!(
                 target: telemetry_target::EDITOR,
                 level,
-                "[editor] console filter ignored"
+                "console filter ignored"
             );
             return;
         };
@@ -1726,7 +1726,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             level,
-            "[editor] console filter"
+            "console filter"
         );
     }
 
@@ -1740,7 +1740,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             search = text.as_str(),
-            "[editor] console search"
+            "console search"
         );
     }
 
@@ -1756,7 +1756,7 @@ impl EditorWindow {
                 }
                 None => warn!(
                     target: telemetry_target::EDITOR,
-                    "[editor] dialog set without an open dialog"
+                    "dialog set without an open dialog"
                 ),
             }
         }
@@ -1779,7 +1779,7 @@ impl EditorWindow {
         else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] dialog set without an open create dialog"
+                "dialog set without an open create dialog"
             );
             return;
         };
@@ -1787,7 +1787,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             type_name,
-            "[editor] dialog type chosen"
+            "dialog type chosen"
         );
     }
 
@@ -1808,7 +1808,7 @@ impl EditorWindow {
         if dialog.is_none() {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] dialog submit without an open dialog"
+                "dialog submit without an open dialog"
             );
             return;
         }
@@ -1889,7 +1889,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             setting = path,
-            "[editor] project setting reset queued"
+            "project setting reset queued"
         );
         Ok(())
     }
@@ -1941,7 +1941,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             key,
             value,
-            "[editor] preference edit queued"
+            "preference edit queued"
         );
     }
 
@@ -1980,7 +1980,7 @@ impl EditorWindow {
             setting = path,
             value,
             local,
-            "[editor] project setting edit queued"
+            "project setting edit queued"
         );
         Ok(())
     }
@@ -2020,7 +2020,7 @@ impl EditorWindow {
             resource,
             field,
             value = value_text,
-            "[editor] resource edit queued"
+            "resource edit queued"
         );
         Ok(())
     }
@@ -2079,7 +2079,7 @@ impl EditorWindow {
             component = component.as_str(),
             field,
             entities = written_command_count,
-            "[editor] selection field edit queued"
+            "selection field edit queued"
         );
         Ok(())
     }
@@ -2123,7 +2123,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             index,
             enabled,
-            "[editor] system edit queued"
+            "system edit queued"
         );
     }
 
@@ -2138,7 +2138,7 @@ impl EditorWindow {
         }
         info!(
             target: telemetry_target::EDITOR,
-            "[editor] new entity queued"
+            "new entity queued"
         );
     }
 
@@ -2162,7 +2162,7 @@ impl EditorWindow {
         let Some(entity) = entity else {
             info!(
                 target: telemetry_target::EDITOR,
-                "[editor] delete entity skipped nothing selected"
+                "delete entity skipped nothing selected"
             );
             return;
         };
@@ -2174,7 +2174,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             entity = %entity,
-            "[editor] delete entity queued"
+            "delete entity queued"
         );
     }
 
@@ -2225,7 +2225,7 @@ impl EditorWindow {
             x = translation[0],
             y = translation[1],
             z = translation[2],
-            "[editor] element nudge queued"
+            "element nudge queued"
         );
         Ok(())
     }
@@ -2270,7 +2270,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             entity = %entity,
             item,
-            "[editor] element menu queued"
+            "element menu queued"
         );
         Ok(())
     }
@@ -2371,7 +2371,7 @@ impl EditorWindow {
             entity = %entity,
             kind = kind.as_str(),
             count = selected.len(),
-            "[editor] delete elements queued"
+            "delete elements queued"
         );
         true
     }
@@ -2401,7 +2401,7 @@ impl EditorWindow {
                     entity = %entity,
                     kind = kind.as_str(),
                     key = name,
-                    "[editor] element key consumed"
+                    "element key consumed"
                 );
                 true
             }
@@ -2414,7 +2414,7 @@ impl EditorWindow {
                     kind = kind.as_str(),
                     key = name,
                     commands = count,
-                    "[editor] element key commands queued"
+                    "element key commands queued"
                 );
                 true
             }
@@ -2439,7 +2439,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 mode = gizmo_mode_name(gizmo_settings.mode),
-                "[editor] plane handles belong to the translate tool"
+                "plane handles belong to the translate tool"
             );
             return None;
         }
@@ -2503,7 +2503,7 @@ impl EditorWindow {
             view,
             x,
             y,
-            "[editor] hover injected"
+            "hover injected"
         );
         Ok(())
     }
@@ -2523,7 +2523,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             x,
             y,
-            "[editor] pointer hovered"
+            "pointer hovered"
         );
     }
 
@@ -2550,7 +2550,7 @@ impl EditorWindow {
         let Some((tab, has_room)) = scene_view_choice else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] scene view needs the shell module's state"
+                "scene view needs the shell module's state"
             );
             return Ok(());
         };
@@ -2565,7 +2565,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             tab = tab.name().as_str(),
             view = tab.scene_view().unwrap_or_default(),
-            "[editor] scene view added"
+            "scene view added"
         );
         Ok(())
     }
@@ -2590,7 +2590,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     query = shell_state.palette.query.as_str(),
-                    "[editor] palette opened"
+                    "palette opened"
                 );
             }
             PaletteRequest::Run => shell_state.palette.run_requested = true,
@@ -2599,7 +2599,7 @@ impl EditorWindow {
                 shell_state.palette.run_requested = false;
                 info!(
                     target: telemetry_target::EDITOR,
-                    "[editor] palette dismissed"
+                    "palette dismissed"
                 );
             }
         }
@@ -2652,7 +2652,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             command = id,
             target = command_target_label(&resolved).as_str(),
-            "[editor] command invoked"
+            "command invoked"
         );
         Ok(())
     }
@@ -2699,7 +2699,7 @@ impl EditorWindow {
                 component,
                 field,
                 value,
-                "[editor] panel field queued"
+                "panel field queued"
             );
         }
         Ok(())
@@ -2716,7 +2716,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 source,
                 restored = 0,
-                "[editor] panel source restored"
+                "panel source restored"
             );
             return;
         }
@@ -2751,7 +2751,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             source,
             restored,
-            "[editor] panel source restored"
+            "panel source restored"
         );
     }
 
@@ -2767,7 +2767,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             source,
             dropped,
-            "[editor] panel source unloaded"
+            "panel source unloaded"
         );
     }
 
@@ -2781,7 +2781,7 @@ impl EditorWindow {
         let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] panel window request needs the shell module's state"
+                "panel window request needs the shell module's state"
             );
             return;
         };
@@ -2790,7 +2790,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             slot,
             window = id,
-            "[editor] panel window requested"
+            "panel window requested"
         );
     }
 
@@ -2806,7 +2806,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             paused = !paused,
-            "[editor] pause toggled"
+            "pause toggled"
         );
     }
 
@@ -2888,7 +2888,7 @@ impl EditorWindow {
         let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] popout needs the shell module's state"
+                "popout needs the shell module's state"
             );
             return Ok(());
         };
@@ -2902,7 +2902,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 tab = tab.name().as_str(),
                 redock,
-                "[editor] popout moved"
+                "popout moved"
             );
         } else {
             return Err(format!(
@@ -2924,7 +2924,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             index,
-            "[editor] problem open scripted"
+            "problem open scripted"
         );
         self.open_problem(index);
     }
@@ -2958,7 +2958,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             path,
-            "[editor] asset selected"
+            "asset selected"
         );
     }
 
@@ -3023,7 +3023,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             entity = %entity,
             count,
-            "[editor] selection changed"
+            "selection changed"
         );
         Ok(())
     }
@@ -3151,7 +3151,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             entity = %owner,
             count,
-            "[editor] element selection queued"
+            "element selection queued"
         );
         Ok(())
     }
@@ -3194,7 +3194,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             tool = active.as_deref().unwrap_or("none"),
-            "[editor] tool activated"
+            "tool activated"
         );
         Ok(())
     }
@@ -3268,7 +3268,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             resource = resource_name,
-            "[editor] resource selection queued"
+            "resource selection queued"
         );
     }
 
@@ -3279,7 +3279,7 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push(vec![EditorCommand::StepOnce]);
         }
-        info!(target: telemetry_target::EDITOR, "[editor] step queued");
+        info!(target: telemetry_target::EDITOR, "step queued");
     }
 
     /// Runs `extensions on|off`: registers or drops the fixture tool's two
@@ -3297,7 +3297,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             enabled,
             extensions = registered,
-            "[editor] tool extensions"
+            "tool extensions"
         );
     }
 
@@ -3391,7 +3391,7 @@ impl EditorWindow {
             from_y = from.1,
             to_x = to.0,
             to_y = to.1,
-            "[editor] pointer drag queued"
+            "pointer drag queued"
         );
         Ok(())
     }

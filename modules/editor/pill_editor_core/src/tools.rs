@@ -1074,7 +1074,7 @@ impl ToolRegistry {
                 chord = chord.as_str(),
                 extensions = names.as_str(),
                 winner = binding_extensions[0].name.as_str(),
-                "[editor] tool extension key conflict"
+                "tool extension key conflict"
             );
         }
     }

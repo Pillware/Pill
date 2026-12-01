@@ -143,7 +143,7 @@ impl ProjectBrowser {
         pill_core::info!(
             target: telemetry_target::EDITOR,
             path = self.folder.as_str(),
-            "[editor] browser folder"
+            "browser folder"
         );
         true
     }

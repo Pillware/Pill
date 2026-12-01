@@ -59,6 +59,7 @@ from .locations import (
     use_measurements_root,
 )
 from .measurement import FORMAT_NAME, SCHEMA_VERSION, MeasurementError, MeasurementRecorder
+from .log_tokens import LogTokenLedger
 from .processes import BenchmarkFailure
 
 
@@ -85,9 +86,20 @@ class BenchmarkContext:
         self.arguments = arguments
         self.run_identifier = run_identifier
         self.recorder = MeasurementRecorder()
+        # The log lines the benchmark's numbers come from, checked launch by launch.
+        self.log_tokens = LogTokenLedger()
         self.repetitions: int = arguments.repetitions
         self.timeout_scale: float = arguments.timeout_scale
         self.verbose: bool = arguments.verbose
+
+    def check_log_tokens(self, lines: Sequence[Any], tokens: Sequence[Any]) -> List[Any]:
+        """Checks one process's lines against the log tokens the benchmark reads.
+
+        Every benchmark records what it read, so a run says whether the lines it
+        depends on were all there; the result lands in the report and in the
+        measurement's `log_tokens` attachment.
+        """
+        return self.log_tokens.check(lines, tokens)
 
     def output_directory(self) -> Path:
         """The folder for files this run keeps beside its measurement; created on first use.
@@ -269,6 +281,8 @@ def execute(definition: BenchmarkDefinition, arguments: argparse.Namespace, argv
             print("\n  [FAIL] The benchmark recorded no samples; nothing was stored.")
             return 1
 
+        # What the benchmark read, and what was not there to read.
+        context.log_tokens.commit(context.recorder)
         duration_seconds = time.perf_counter() - started_clock
         document = _measurement_document(
             definition, context, started_at, duration_seconds, argv, git, environment

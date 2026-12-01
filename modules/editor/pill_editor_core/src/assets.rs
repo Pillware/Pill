@@ -157,7 +157,7 @@ pub fn open_create(
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             folder,
-            "[editor] create refused: a module's resources are read-only"
+            "create refused: a module's resources are read-only"
         );
         return;
     }
@@ -177,7 +177,7 @@ pub fn open_create(
         target: telemetry_target::EDITOR,
         dialog = "create",
         folder = folder.as_str(),
-        "[editor] asset dialog opened"
+        "asset dialog opened"
     );
 }
 
@@ -203,7 +203,7 @@ pub fn open_create_scene(
     else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            "[editor] no scene type is registered"
+            "no scene type is registered"
         );
         return;
     };
@@ -220,7 +220,7 @@ pub fn open_create_scene(
     pill_core::info!(
         target: telemetry_target::EDITOR,
         dialog = "create scene",
-        "[editor] asset dialog opened"
+        "asset dialog opened"
     );
 }
 
@@ -276,7 +276,7 @@ pub fn open_rename(
     let Some(row) = selected_row(selection, assets).filter(|row| !browser::is_folder(row)) else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            "[editor] rename asset needs a selected file"
+            "rename asset needs a selected file"
         );
         return;
     };
@@ -290,7 +290,7 @@ pub fn open_rename(
         target: telemetry_target::EDITOR,
         dialog = "rename",
         from = row.path.as_str(),
-        "[editor] asset dialog opened"
+        "asset dialog opened"
     );
 }
 
@@ -316,14 +316,14 @@ pub fn submit_create(
     else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            "[editor] create asset without its dialog"
+            "create asset without its dialog"
         );
         return false;
     };
     if type_name.is_empty() || name.trim().is_empty() {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            "[editor] create asset needs a type and a name"
+            "create asset needs a type and a name"
         );
         return false;
     }
@@ -364,7 +364,7 @@ pub fn submit_create(
         target: telemetry_target::EDITOR,
         type_name = type_name.as_str(),
         name = name.as_str(),
-        "[editor] asset create queued"
+        "asset create queued"
     );
     close_dialog(dialog, "create");
     true
@@ -395,7 +395,7 @@ pub fn submit_rename(
     let Some(AssetDialog::Rename { from, name }) = dialog.as_ref() else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            "[editor] rename asset without its dialog"
+            "rename asset without its dialog"
         );
         return false;
     };
@@ -404,7 +404,7 @@ pub fn submit_rename(
     if from.is_empty() || typed_name.is_empty() {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            "[editor] rename asset needs a name"
+            "rename asset needs a name"
         );
         return false;
     }
@@ -412,7 +412,7 @@ pub fn submit_rename(
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             name = typed_name.as_str(),
-            "[editor] rename asset refuses a path separator"
+            "rename asset refuses a path separator"
         );
         return false;
     }
@@ -453,7 +453,7 @@ pub fn submit_rename(
         target: telemetry_target::EDITOR,
         from = from.as_str(),
         to = to.as_str(),
-        "[editor] asset rename queued"
+        "asset rename queued"
     );
     close_dialog(dialog, "rename");
     true
@@ -472,7 +472,7 @@ pub fn cancel(dialog: &mut Option<AssetDialog>) -> bool {
     pill_core::info!(
         target: telemetry_target::EDITOR,
         dialog = dialog_kind,
-        "[editor] asset dialog closed"
+        "asset dialog closed"
     );
     true
 }
@@ -489,7 +489,7 @@ pub fn queue_delete(pending: &mut PendingEditorCommands, path: &str) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
         path,
-        "[editor] asset delete queued"
+        "asset delete queued"
     );
 }
 
@@ -506,7 +506,7 @@ pub fn queue_write_meta(pending: &mut PendingEditorCommands, path: &str) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
         path,
-        "[editor] asset meta queued"
+        "asset meta queued"
     );
 }
 
@@ -527,7 +527,7 @@ pub fn queue_move(pending: &mut PendingEditorCommands, from: &str, to: &str) {
         target: telemetry_target::EDITOR,
         from,
         to,
-        "[editor] asset move queued"
+        "asset move queued"
     );
 }
 
@@ -571,7 +571,7 @@ pub fn delete_selection(
     let Some(row) = selected_row(selection, assets).filter(|row| !browser::is_folder(row)) else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            "[editor] delete asset needs a selected file"
+            "delete asset needs a selected file"
         );
         return false;
     };
@@ -580,7 +580,7 @@ pub fn delete_selection(
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             path = row.key().as_str(),
-            "[editor] delete refused: a module's resources are read-only"
+            "delete refused: a module's resources are read-only"
         );
         return false;
     }
@@ -603,7 +603,7 @@ pub fn write_meta_selection(
     let Some(row) = selected_row(selection, assets).filter(|row| takes_meta_write(row)) else {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            "[editor] write asset meta needs a sourced file without one"
+            "write asset meta needs a sourced file without one"
         );
         return false;
     };
@@ -613,7 +613,7 @@ pub fn write_meta_selection(
         pill_core::warn!(
             target: telemetry_target::EDITOR,
             path = row.key().as_str(),
-            "[editor] meta refused: a module's resources are read-only"
+            "meta refused: a module's resources are read-only"
         );
         return false;
     }
@@ -733,7 +733,7 @@ fn close_dialog(dialog: &mut Option<AssetDialog>, dialog_kind: &str) {
     pill_core::info!(
         target: telemetry_target::EDITOR,
         dialog = dialog_kind,
-        "[editor] asset dialog closed"
+        "asset dialog closed"
     );
 }
 

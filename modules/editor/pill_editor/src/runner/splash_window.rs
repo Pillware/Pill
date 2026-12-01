@@ -188,7 +188,7 @@ impl SplashWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 error = %error,
-                "[editor] splash frame failed"
+                "splash frame failed"
             );
             return;
         }
@@ -198,7 +198,7 @@ impl SplashWindow {
                 target: telemetry_target::EDITOR,
                 posture = posture_name(progress.posture),
                 modules = progress.modules.len(),
-                "[editor] splash shown"
+                "splash shown"
             );
         }
         // The line under the bar, once per change: what the splash tells the
@@ -210,7 +210,7 @@ impl SplashWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 text = %message,
-                "[editor] splash message"
+                "splash message"
             );
         }
     }
