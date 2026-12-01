@@ -67,7 +67,7 @@ const CSHARP_RUNTIME_ASSEMBLY_NAME: &str = "csharp_runtime";
 const CSHARP_RUNTIME_PROJECT_SUBDIRECTORY: &str = "csharp/pill_csharp_runtime";
 
 /// Target framework the managed project and the runtime are built for.
-const CSHARP_TARGET_FRAMEWORK: &str = "net8.0";
+const CSHARP_TARGET_FRAMEWORK: &str = "net10.0";
 
 /// Opt-in variable selecting the MSBuild configuration of the managed project
 /// build: `Release` (the default) or `Debug`.
@@ -96,7 +96,7 @@ pub(crate) const CSHARP_COMPILER_ASSEMBLY_NAME: &str = "pill_csharp_compiler";
 
 /// Workspace-relative output directory of the in-process C# compiler.
 pub(crate) const CSHARP_COMPILER_OUTPUT_SUBDIRECTORY: &str =
-    "csharp/pill_csharp_compiler/bin/Release/net8.0";
+    "csharp/pill_csharp_compiler/bin/Release/net10.0";
 
 /// Workspace-relative MSBuild file that captures a project's compiler command
 /// line, injected into a managed project's build.
@@ -3258,9 +3258,9 @@ serde = { version = "1", features = ["derive"] }
             build_environment: Vec::new(),
             backend: ProjectModuleBackend::CSharp(CSharpModuleConfig::new(
                 "csharp_runtime",
-                "csharp/pill_csharp_runtime/bin/Release/net8.0",
+                "csharp/pill_csharp_runtime/bin/Release/net10.0",
                 "project_cs",
-                "project_cs/bin/Release/net8.0",
+                "project_cs/bin/Release/net10.0",
             )),
         }
     }

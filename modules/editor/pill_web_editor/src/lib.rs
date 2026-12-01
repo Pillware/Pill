@@ -851,6 +851,7 @@ fn scripted_name(command: &ScriptedCommand) -> &'static str {
         ScriptedCommand::SceneOpen(_) => "scene open",
         ScriptedCommand::SceneSave(_) => "scene save",
         ScriptedCommand::DialogSetName(_) => "dialog set name",
+        ScriptedCommand::DialogSetType(_) => "dialog set type",
         ScriptedCommand::DialogSubmit => "dialog submit",
         ScriptedCommand::EditAsset(_) => "edit asset",
         ScriptedCommand::PickEntity { .. } => "pick entity",

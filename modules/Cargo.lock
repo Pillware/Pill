@@ -1156,6 +1156,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_module_pill_embedded_renderer"
+version = "0.1.0"
+dependencies = [
+ "pill_embedded_renderer",
+ "pill_engine",
+]
+
+[[package]]
 name = "host_module_pill_physics"
 version = "0.1.0"
 dependencies = [

@@ -10,7 +10,7 @@
     part that must not drift - see Roslyn.props for why.
 
     NOT named Directory.Build.props, deliberately. This file sits beside
-    csharp_runtime.csproj, which targets net8.0 and is not a Roslyn component;
+    csharp_runtime.csproj, which targets net10.0 and is not a Roslyn component;
     an auto-imported props file here would retarget it to netstandard2.0. Being
     reached only by an explicit <Import> is what keeps it off everything that
     is not a component.

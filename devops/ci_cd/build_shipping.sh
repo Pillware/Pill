@@ -348,10 +348,10 @@ if [[ -n "${artifacts_directory}" ]]; then
     if [[ ${managed_project} -eq 1 && -n "${managed_manifest:-}" ]]; then
         managed_assembly_name="$(basename "${managed_manifest}" .csproj)"
         for source in \
-            "${project_root}/bin/Release/net8.0/${managed_assembly_name}.dll" \
-            "${project_root}/bin/Release/net8.0/${managed_assembly_name}.pdb" \
-            "${workspace_directory}/csharp/pill_csharp_runtime/bin/Release/net8.0/csharp_runtime.dll" \
-            "${workspace_directory}/csharp/pill_csharp_runtime/bin/Release/net8.0/csharp_runtime.runtimeconfig.json"; do
+            "${project_root}/bin/Release/net10.0/${managed_assembly_name}.dll" \
+            "${project_root}/bin/Release/net10.0/${managed_assembly_name}.pdb" \
+            "${workspace_directory}/csharp/pill_csharp_runtime/bin/Release/net10.0/csharp_runtime.dll" \
+            "${workspace_directory}/csharp/pill_csharp_runtime/bin/Release/net10.0/csharp_runtime.runtimeconfig.json"; do
             if [[ -f "${source}" ]]; then
                 cp -f "${source}" "${artifacts_directory}/"
                 echo "  artifact: $(basename "${source}")"

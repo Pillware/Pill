@@ -106,7 +106,7 @@ mod tests {
                 .unwrap_or(0)
         };
         assert_eq!(field_count(ComponentId::of::<TransformComponent>()), 3);
-        assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 5);
+        assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 7);
         assert_eq!(field_count(ComponentId::of::<MeshRendererComponent>()), 2);
         assert_eq!(
             field_count(ComponentId::of::<DirectionalLightComponent>()),

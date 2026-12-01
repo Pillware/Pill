@@ -20,7 +20,7 @@
 #      every build of the renderer fails.
 #   4. Smart App Control, which blocks LoadLibrary of the DLLs the host
 #      compiles at runtime for hot reload (os error 4551).
-#   5. An optional VS Code debugging setup: the editor, the .NET 8 SDK and the
+#   5. An optional VS Code debugging setup: the editor, the .NET 10 SDK and the
 #      extensions the launch profiles depend on.
 #   6. The offline cargo registry cache, so `cargo build --offline` never waits
 #      on the registry during a reload.
@@ -289,12 +289,12 @@ function Install-SlangCompiler {
     Write-Success "Slang shader compiler $($script:SlangVersion) installed."
 }
 
-function Test-DotNet8Sdk {
+function Test-DotNet10Sdk {
     if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
         return $false
     }
     $sdks = @(dotnet --list-sdks 2>$null)
-    return ($sdks -match '^8\.')
+    return ($sdks -match '^10\.')
 }
 
 function Install-VsCodeAndDotNetFallbacks {
@@ -318,15 +318,15 @@ function Install-VsCodeAndDotNetFallbacks {
         Write-Success 'Visual Studio Code installed.'
     }
 
-    if (Test-DotNet8Sdk) {
-        Write-Success '.NET 8 SDK is already installed.'
+    if (Test-DotNet10Sdk) {
+        Write-Success '.NET 10 SDK is already installed.'
     }
     else {
         $dotnetInstaller = Join-Path ([IO.Path]::GetTempPath()) 'dotnet-install.ps1'
         Write-Detail 'Downloading the official .NET SDK installer because Winget installation is unavailable...'
         Invoke-WebRequest -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $dotnetInstaller
         try {
-            & $dotnetInstaller -Channel 8.0 -InstallDir (Join-Path $env:USERPROFILE '.dotnet')
+            & $dotnetInstaller -Channel 10.0 -InstallDir (Join-Path $env:USERPROFILE '.dotnet')
             if ($LASTEXITCODE -ne 0) {
                 throw "dotnet-install failed with exit code $LASTEXITCODE."
             }
@@ -335,7 +335,7 @@ function Install-VsCodeAndDotNetFallbacks {
             Remove-Item -LiteralPath $dotnetInstaller -Force -ErrorAction SilentlyContinue
         }
         Add-UserPathEntry -Directory (Join-Path $env:USERPROFILE '.dotnet')
-        Write-Success '.NET 8 SDK installed.'
+        Write-Success '.NET 10 SDK installed.'
     }
 }
 
@@ -369,7 +369,7 @@ function Show-SetupOverview {
     Write-Host '                        the renderer builds.'
     Write-Host '  4. Smart App Control  Check that it is off. Nothing is installed: it can only be'
     Write-Host '                        turned off by hand in Windows Security, and the script says how.'
-    Write-Host '  5. VS Code debugging  Optional. Install VS Code, the .NET 8 SDK, the dotnet-trace'
+    Write-Host '  5. VS Code debugging  Optional. Install VS Code, the .NET 10 SDK, the dotnet-trace'
     Write-Host '                        tool and these extensions: rust-analyzer, C/C++, C#, C# Dev Kit,'
     Write-Host '                        Hex Editor, Even Better TOML and CodeLLDB.'
     Write-Host '  6. Cargo cache        Download every crate dependency once (cargo fetch), so offline'
@@ -515,7 +515,7 @@ try {
         if ($script:WingetEnabled) {
             try {
                 Install-WingetPackage -Id 'Microsoft.VisualStudioCode'
-                Install-WingetPackage -Id 'Microsoft.DotNet.SDK.8'
+                Install-WingetPackage -Id 'Microsoft.DotNet.SDK.10'
             }
             catch {
                 Write-Caution "Winget installation was blocked: $($_.Exception.Message)"

@@ -6,7 +6,7 @@ TIER: build
 
 REQUIREMENTS
   - Python 3.8+
-  - .NET SDK 8 on PATH
+  - .NET SDK 10 on PATH
   - Run from the repository root or anywhere (paths are resolved from __file__)
 
 DESCRIPTION

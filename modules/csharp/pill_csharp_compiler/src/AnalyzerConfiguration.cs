@@ -10,8 +10,8 @@
 // Roslyn exposes the analyzer-config machinery (AnalyzerConfigSet) publicly but
 // keeps csc's own adapters internal, so the four small types here exist only to
 // bridge that gap. Without them the compilation would still succeed, but every
-// severity configured in an .editorconfig or in the SDK's
-// analysislevel_8_default.globalconfig would be ignored - a hot reload would
+// severity configured in an .editorconfig or in the SDK's own analysis-level
+// globalconfig would be ignored - a hot reload would
 // then disagree with the build about which rules are errors, which is exactly
 // the class of divergence this whole path must not introduce.
 

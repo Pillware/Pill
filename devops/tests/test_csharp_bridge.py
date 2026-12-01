@@ -8,7 +8,7 @@ SETS: hot-reload
 REQUIREMENTS
   - Python 3.8+
   - Rust toolchain (cargo) on PATH
-  - .NET SDK 8 on PATH (the host runs `dotnet build` for the managed project)
+  - .NET SDK 10 on PATH (the host runs `dotnet build` for the managed project)
   - Run from the repository root or anywhere (paths are resolved from __file__)
 
 DESCRIPTION

@@ -191,8 +191,8 @@ WEB_CANVAS_ID = "pill-canvas"
 # host derives the same four values in `csharp_from_manifest`; a shipping build
 # has no project path to read, so the generator states them instead.
 CSHARP_RUNTIME_ASSEMBLY_NAME = "csharp_runtime"
-CSHARP_RUNTIME_OUTPUT_SUBDIRECTORY = "csharp/pill_csharp_runtime/bin/Release/net8.0"
-CSHARP_TARGET_FRAMEWORK = "net8.0"
+CSHARP_RUNTIME_OUTPUT_SUBDIRECTORY = "csharp/pill_csharp_runtime/bin/Release/net10.0"
+CSHARP_TARGET_FRAMEWORK = "net10.0"
 # The engine workspace root, against which the managed config's output
 # subdirectories are resolved (the workspace manifest globs `modules/*`).
 WORKSPACE_DIRECTORY = Path("modules")
