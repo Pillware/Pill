@@ -3,7 +3,8 @@
 Engine feature drift check: every build the development hosts run resolves the
 engine dylibs' dependency trees exactly as the host does.
 
-PROTECTS: Every build the host spawns resolves the same engine features as the host itself.
+PROTECTS: Every build the host spawns resolves the same engine features as the host itself,
+          and every `pill_core` feature pin still reaches the crate it pins.
 TIER: static
 
 REQUIREMENTS: Python 3.8+, cargo on PATH (runs `cargo tree --offline`).
@@ -52,7 +53,8 @@ DESCRIPTION
 
 USAGE
   python devops/tests/test_engine_feature_drift.py [--verbose]
-    --verbose  list the builds behind each reported difference
+    --verbose  list the builds behind each reported difference, and say what
+               each feature pin is declared for
 
 EXAMPLE USAGE
   python devops/tests/test_engine_feature_drift.py
@@ -150,6 +152,38 @@ FRONTENDS = {
 # One `cargo tree --prefix depth -f "{p}|{f}"` line: depth, package, features.
 TREE_LINE = re.compile(r"^(\d+)(\S+ v\S+)(?: \([^)]*\))?(?: \(\*\))?\|(.*)$")
 
+# The crates `pill_core` names only to pin their features; its manifest says
+# "None of these crates is used directly". `glam` is not here because the crate
+# uses it. A pin only stabilizes a symbol hash for a crate that is in the
+# dylib's target-side tree by some other path - one that is not is compile cost
+# and nothing else, which is how four of these outlived their reason.
+PILL_CORE_PINS = (
+    "ahash",
+    "approx",
+    "bytemuck",
+    "crossbeam-utils",
+    "either",
+    "libm",
+    "memchr",
+    "num-traits",
+    "serde_core",
+    "smallvec",
+)
+
+PILL_CORE_MANIFEST = MODULES / "engine" / "pill_core" / "Cargo.toml"
+
+# The postures the pins are measured in: the editor, whose stack unions the
+# most features onto the dylibs, and `pill_core` with every feature on.
+PIN_POSTURES = (
+    ("editor", ["-p", "pill_editor"]),
+    ("all features", ["-p", "pill_core", "--all-features"]),
+)
+
+# One `cargo tree --prefix depth -f "{p}"` line: depth, then the package, which
+# carries a local path for a workspace crate and `(proc-macro)` for one of
+# those.
+PIN_TREE_LINE = re.compile(r"^(\d+)(\S+ v\S+)(?: \([^)]*\))?(?: \(\*\))?$")
+
 
 class TreeError(Exception):
     """A `cargo tree` invocation that failed."""
@@ -179,6 +213,98 @@ def dylib_tree(dylib, selection):
         if inside:
             packages.setdefault(package, set()).update(feature for feature in features.split(",") if feature)
     return packages
+
+
+# The dependency names `pill_core`'s manifest declares, so a pin the manifest
+# dropped cannot stay in `PILL_CORE_PINS` and quietly pass.
+def declared_dependencies():
+    names = set()
+    for line in PILL_CORE_MANIFEST.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"^([A-Za-z0-9_-]+)\s*=", line)
+        if match:
+            names.add(match.group(1))
+    return names
+
+
+# One posture's whole graph as (edges, roots, pill_core packages, proc-macro
+# packages), read from a single `cargo tree` without deduplication so every
+# path is visible.
+def posture_graph(selection):
+    completed = subprocess.run(
+        ["cargo", "tree", "--offline", "--no-dedupe", "-e", "normal", "--prefix", "depth", "-f", "{p}", *selection],
+        cwd=str(MODULES), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if completed.returncode != 0:
+        raise TreeError(f"cargo tree failed for {selection}:\n{completed.stderr[-800:]}")
+    edges, roots, proc_macros, stack = {}, [], set(), []
+    packages = set()
+    for line in completed.stdout.splitlines():
+        match = PIN_TREE_LINE.match(line.strip())
+        if not match:
+            continue
+        depth, package = int(match.group(1)), match.group(2)
+        if " (proc-macro)" in line:
+            proc_macros.add(package)
+        stack = stack[:depth]
+        packages.add(package)
+        if depth == 0:
+            roots.append(package)
+        elif stack:
+            edges.setdefault(stack[-1], set()).add(package)
+        stack.append(package)
+    if not roots or not packages:
+        raise TreeError(f"cargo tree printed no root for {selection}")
+    pill_core_packages = {package for package in packages if crate_name(package) == "pill_core"}
+    if not pill_core_packages:
+        raise TreeError(f"cargo tree printed no pill_core for {selection}")
+    return edges, roots, pill_core_packages, proc_macros
+
+
+# The pins a posture still reaches, as {pin: [crate names from the tree root]}.
+# The walk skips the edge `pill_core` draws to a pin - that edge is the pin
+# itself, so a pin earns its place only when some other crate in the same
+# build asks for that crate - and stops at a proc macro's subtree, which
+# builds for the host, not the target.
+def reached_pins(edges, roots, pill_core_packages, proc_macros):
+    reached, seen = {}, set(roots)
+    frontier = [(root, [crate_name(root)]) for root in roots]
+    while frontier:
+        package, path = frontier.pop(0)
+        if package in proc_macros:
+            continue
+        for child in sorted(edges.get(package, ())):
+            name = crate_name(child)
+            if package in pill_core_packages and name in PILL_CORE_PINS:
+                continue
+            if child in seen:
+                continue
+            seen.add(child)
+            child_path = path + [name]
+            if name in PILL_CORE_PINS and name not in reached:
+                reached[name] = child_path
+            frontier.append((child, child_path))
+    return reached
+
+
+# The package line's crate name, without its version or path.
+def crate_name(package):
+    return package.split(" ")[0]
+
+
+# The pins of `pill_core` and the crate path that still needs each, measured in
+# every posture `PIN_POSTURES` names. Returns (live, dead, undeclared), where
+# `live` maps a pin to (posture, path) and `dead` lists the pins no posture
+# reaches.
+def pin_report():
+    live, reached_anywhere = {}, set()
+    for posture, selection in PIN_POSTURES:
+        for pin, path in reached_pins(*posture_graph(selection)).items():
+            reached_anywhere.add(pin)
+            live.setdefault(pin, (posture, path))
+    declared = declared_dependencies()
+    dead = [pin for pin in PILL_CORE_PINS if pin not in reached_anywhere]
+    undeclared = [pin for pin in PILL_CORE_PINS if pin not in declared]
+    return live, dead, undeclared
 
 
 # Every crate built as a loadable module, as {package: manifest}: the crates
@@ -414,6 +540,7 @@ def main():
                     measured_count += 1
                     for package, description in differences(reference, dylib_tree(dylib, build)).items():
                         drift.setdefault((dylib, package, description), []).append(f"{label} ({frontend})")
+        live_pins, dead_pins, undeclared_pins = pin_report()
     except TreeError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -428,9 +555,18 @@ def main():
         print(f"  FAIL  {dylib}: {package} {description} ({len(builds)} build(s))")
         if verbose:
             print(f"        from: {', '.join(builds)}")
-    if drift:
+    for pin, (posture, path) in sorted(live_pins.items()):
+        print(f"  pin   {pin}: {' -> '.join(path)} ({posture})")
+        if verbose:
+            print(f"        declared for its features alone; reached through the path above")
+    for pin in dead_pins:
+        print(f"  FAIL  pin {pin} reaches nothing in {' or '.join(posture for posture, _ in PIN_POSTURES)}")
+    for pin in undeclared_pins:
+        print(f"  FAIL  pin {pin} is not a dependency of {PILL_CORE_MANIFEST.relative_to(REPOSITORY)}")
+    if drift or dead_pins or undeclared_pins:
         return 1
     print(f"  PASS  {', '.join(ALL_DYLIBS)} resolve identically in every spawned build")
+    print(f"  PASS  all {len(PILL_CORE_PINS)} pill_core pins still reach their crate")
     return 0
 
 

@@ -23,6 +23,7 @@
 //! handle's generation above its index, so one `u64` tells a cache which asset
 //! is meant and which version of it a resource was built from.
 
+mod image_decode;
 mod material;
 mod mesh;
 mod render_pass;
@@ -39,6 +40,7 @@ use pill_engine::{Asset, Handle};
 pub use pill_renderer_api::frame::{CullMode, MaterialParameter, PassKind, PassTarget};
 
 // Current crate
+pub use image_decode::{decode_image, decode_rgba8, DecodedImage};
 pub use material::{
     neutral_material_parameters, new_material_parameters, Material, MaterialBuilder,
     MaterialDocument, MaterialTexture, DEFAULT_MATERIAL_PATH,

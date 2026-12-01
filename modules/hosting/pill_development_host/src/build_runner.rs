@@ -1933,10 +1933,17 @@ fn stage_build_outputs(
 /// A wrapper build compiles the extension as a dependency, so its rlib sits under
 /// the build's `deps` directory. It is either metadata-hashed or in the unhashed
 /// workspace-member slot, whichever this cargo version uses, and some
-/// configurations also leave a copy in the profile root. The host stages the
-/// newest one, which the last build that compiled the crate produced; a patch
-/// links it to reach the module's types. Returns `None` when the build wrote
-/// none, which leaves the per-function fast path idle for that module.
+/// configurations also leave a copy in the profile root. A crate the host builds
+/// with its own `--out-dir` — every reloadable module crate, the editor shell
+/// among them — writes its rlib into `build/<crate>/<hash>/out/` instead, and
+/// its `deps` entries are then whatever an older build left behind. Both places
+/// are searched: staging the leftover is invisible until a patch compile rejects
+/// it, and `error[E0514]` names the crate rather than the artifact.
+///
+/// The host stages the newest one, which the last build that compiled the crate
+/// produced; a patch links it to reach the module's types. Returns `None` when
+/// the build wrote none, which leaves the per-function fast path idle for that
+/// module.
 pub(crate) fn newest_extension_rlib(build_directory: &Path, package_name: &str) -> Option<PathBuf> {
     let library_name = package_name.replace('-', "_");
     let mut newest_rlib: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -1951,7 +1958,11 @@ pub(crate) fn newest_extension_rlib(build_directory: &Path, package_name: &str) 
             newest_rlib = Some((modified, path));
         }
     };
-    if let Ok(entries) = std::fs::read_dir(build_directory.join("deps")) {
+    // One directory's worth of rlibs, keeping only this crate's own.
+    let mut consider_directory = |directory: &Path| {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -1966,9 +1977,79 @@ pub(crate) fn newest_extension_rlib(build_directory: &Path, package_name: &str) 
                 consider_candidate(path);
             }
         }
+    };
+    consider_directory(&build_directory.join("deps"));
+    // Every `--out-dir` this crate was built into: the hash in the path moves
+    // with the crate's configuration, so each one is worth a look.
+    if let Ok(entries) = std::fs::read_dir(build_directory.join("build").join(&library_name)) {
+        for entry in entries.flatten() {
+            consider_directory(&entry.path().join("out"));
+        }
     }
     consider_candidate(build_directory.join(format!("lib{library_name}.rlib")));
     newest_rlib.map(|(_, path)| path)
+}
+
+/// Returns the rlib in `directory` that belongs to `package_name`, if any.
+///
+/// The counterpart of [`newest_extension_rlib`] for a caller that already knows
+/// which directory the build wrote to: the captured compiler line names its
+/// `--out-dir`, and the rlib in *that* directory is the one the replayed line
+/// was compiled against. A different `build/<crate>/<hash>/out` is a different
+/// configuration - the metadata hashes differ - and linking one against the
+/// other fails as `error[E0463]` naming the module rather than the artifact.
+pub(crate) fn extension_rlib_in(directory: &Path, package_name: &str) -> Option<PathBuf> {
+    let library_name = package_name.replace('-', "_");
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let entries = std::fs::read_dir(directory).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let stem = file_name
+            .strip_prefix("lib")
+            .unwrap_or(file_name)
+            .strip_suffix(".rlib")
+            .unwrap_or(file_name);
+        if stem != library_name && !stem.starts_with(&format!("{library_name}-")) {
+            continue;
+        }
+        let Ok(modified) = std::fs::metadata(&path).and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+            newest = Some((modified, path));
+        }
+    }
+    newest.map(|(_, path)| path)
+}
+
+/// Reads the `--out-dir` the cached compiler line for `package` names.
+///
+/// The cache is written by the build that produced the flags the patch will
+/// replay (`hot_patch::compile::flags_cache_path`). Its first line is the cache
+/// version, the second the build command, the third the compiler, and the
+/// arguments follow one per line. Returns `None` when the file is missing,
+/// unreadable, or carries a different version, which leaves the caller on the
+/// newest-rlib search.
+pub(crate) fn cached_patch_out_dir(workspace_root: &Path, package: &str) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(crate::hot_patch::flags_cache_path(workspace_root, package))
+        .ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != crate::hot_patch::compile::CACHE_FORMAT_VERSION {
+        return None;
+    }
+    // The build command and the compiler line sit in between.
+    lines.next()?;
+    lines.next()?;
+    let mut arguments = lines.peekable();
+    while let Some(argument) = arguments.next() {
+        if argument == "--out-dir" {
+            return arguments.next().map(PathBuf::from);
+        }
+    }
+    None
 }
 
 /// The directory where the shared per-crate dependency rlibs are staged for
@@ -2408,10 +2489,22 @@ pub(crate) fn build_extension(
     // compiles the extension as a dependency, so its rlib sits in the build's
     // `deps` directory under its metadata hash or, for a workspace member, its
     // plain name. The newest one comes from the build that just ran.
-    let rlib_build_output = newest_extension_rlib(
-        &workspace_root.join(cargo_module_output_subdirectory()),
-        &extension_config.name,
-    );
+    //
+    // The cached compiler line names the `--out-dir` the patch will replay, and
+    // that is the directory whose rlib the patch is compiled against. Taking the
+    // newest rlib anywhere can pick a different configuration - a different
+    // `build/<crate>/<hash>/out` - whose metadata hashes do not match the
+    // replayed `--extern` set, which fails as `error[E0463]` naming the module.
+    // So that directory wins when it holds one, and the newest-rlib search is
+    // the fallback for a module whose flags were never captured.
+    let rlib_build_output = cached_patch_out_dir(workspace_root, &extension_config.name)
+        .and_then(|out_dir| extension_rlib_in(&out_dir, &extension_config.name))
+        .or_else(|| {
+            newest_extension_rlib(
+                &workspace_root.join(cargo_module_output_subdirectory()),
+                &extension_config.name,
+            )
+        });
     let rlib_output = workspace_root
         .join(&extension_config.output_subdirectory)
         .join(format!("lib{}.rlib", extension_config.name));
@@ -3028,6 +3121,97 @@ dependency = { path = "../dependency" }
         assert!(line.args.contains(&"--edition=2021".to_string()));
     }
 
+    /// A crate built with the host's own `--out-dir` writes its rlib into
+    /// `build/<crate>/<hash>/out/`, and its `deps` entries can be leftovers from
+    /// an older build. Staging one of those makes every patch for the module
+    /// fail to compile, so the newest rlib has to win across both places.
+    #[test]
+    fn an_out_dir_rlib_wins_over_an_older_deps_leftover() {
+        let root = std::env::temp_dir().join(format!("pill-extension-rlib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let deps = root.join("deps");
+        let out = root
+            .join("build")
+            .join("pill_editor_shell")
+            .join("94d70")
+            .join("out");
+        std::fs::create_dir_all(&deps).expect("the deps directory is creatable");
+        std::fs::create_dir_all(&out).expect("the out directory is creatable");
+        let leftover = deps.join("libpill_editor_shell-3ee991cd191da859.rlib");
+        let fresh = out.join("libpill_editor_shell-94d7025345637f11.rlib");
+        std::fs::write(&leftover, b"old").expect("the leftover is writable");
+        std::fs::write(&fresh, b"new").expect("the fresh rlib is writable");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&fresh)
+            .expect("the fresh rlib opens")
+            .set_modified(later)
+            .expect("the modification time is settable");
+
+        let found = newest_extension_rlib(&root, "pill_editor_shell");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            found.as_deref(),
+            Some(fresh.as_path()),
+            "the rlib a build wrote into its out directory has to win over an older deps leftover"
+        );
+    }
+    /// The rlib has to come from the `--out-dir` the cached compiler line names,
+    /// not merely from the newest one: two `build/<crate>/<hash>/out` directories
+    /// are two configurations whose metadata hashes do not mix, and linking the
+    /// wrong one fails as `error[E0463]` naming the module.
+    #[test]
+    fn the_cached_out_dir_decides_which_rlib_is_staged() {
+        let root = std::env::temp_dir().join(format!("pill-cached-outdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let wanted = root
+            .join("build")
+            .join("pill_test")
+            .join("aaaa")
+            .join("out");
+        let newer = root
+            .join("build")
+            .join("pill_test")
+            .join("bbbb")
+            .join("out");
+        std::fs::create_dir_all(&wanted).expect("the wanted out directory is creatable");
+        std::fs::create_dir_all(&newer).expect("the newer out directory is creatable");
+        let captured = wanted.join("libpill_test-aaaa1111aaaa1111.rlib");
+        let other = newer.join("libpill_test-bbbb2222bbbb2222.rlib");
+        std::fs::write(&captured, b"captured").expect("the captured rlib is writable");
+        std::fs::write(&other, b"other").expect("the other rlib is writable");
+        // The other directory is newer, so only the cache can prefer the first.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&other)
+            .expect("the other rlib opens")
+            .set_modified(later)
+            .expect("the modification time is settable");
+
+        let flags_directory = root
+            .join(crate::config::MODULE_BUILD_TARGET_DIRECTORY)
+            .join("hotpatch-flags");
+        std::fs::create_dir_all(&flags_directory).expect("the flags directory is creatable");
+        let flags = format!(
+            "{}\ncargo build --package host_module_pill_test\nrustc.exe\n--crate-name\npill_test\n--out-dir\n{}\n",
+            crate::hot_patch::compile::CACHE_FORMAT_VERSION,
+            wanted.display()
+        );
+        std::fs::write(flags_directory.join("pill_test.flags"), flags)
+            .expect("the flags cache is writable");
+
+        let out_dir = cached_patch_out_dir(&root, "pill_test");
+        let found = extension_rlib_in(&out_dir.expect("the cache names an out dir"), "pill_test");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            found.as_deref(),
+            Some(captured.as_path()),
+            "the rlib beside the captured --out-dir has to be the one staged"
+        );
+    }
     /// The startup batch compiles several crates in one invocation, cold on a
     /// first start, so it gets more wall-clock time than one module's incremental
     /// build. One cap for both would kill a fresh checkout's batch.

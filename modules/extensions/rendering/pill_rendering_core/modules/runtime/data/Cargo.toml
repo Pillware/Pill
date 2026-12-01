@@ -38,15 +38,14 @@ bytemuck = { version = "1.4", features = ["derive"] }
 # The shaders' slot tables: name-keyed like a map, with the declaration order
 # the uniform buffer packs in. `indexmap` is `ordermap`'s current name.
 indexmap = "2"
-# `jpeg` alongside `png`: a project may ship its PBR maps as JPEG, and
-# re-encoding them to PNG would multiply their size for no gain in fidelity.
-# `hdr` reads Radiance environment maps for skyboxes, whose values run past
-# what an 8-bit image can hold.
-image = { version = "0.25", default-features = false, features = [
-    "jpeg",
-    "png",
-    "hdr",
-] }
+# A texture asset is a PNG, a JPEG or a Radiance HDR file, and each gets its
+# own decoder instead of one crate that carries every codec. A project may ship
+# its PBR maps as JPEG, and re-encoding them to PNG would multiply their size
+# for no gain in fidelity. Radiance's reader is this crate's own
+# (`assets/image_decode`), because its values run past what an 8-bit image can
+# hold and no maintained decoder fits.
+png = "0.18"
+zune-jpeg = "0.5"
 # Half floats: equirect and cubemap textures upload as `Rgba16Float`, the widest
 # format every backend can filter, so their texels are packed to `f16` here.
 half = "2"

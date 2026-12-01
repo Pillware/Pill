@@ -24,8 +24,14 @@ pill_engine = { path = "../../engine/pill_engine" }
 pill_renderer_api = { path = "../../rendering/pill_renderer_api" }
 tracing = "0.1"
 # The start-up system report (`system_specs`). Here, not in the engine core:
-# see that module for why.
-sysinfo = "0.39"
+# see that module for why. Only `system` and `disk` are asked for: they are
+# every API that report reads, and the defaults would add the `component`,
+# `network` and `user` features, which bring WMI, COM, OLE, RPC and the
+# networking bindings into the `windows` crate every executable links. That
+# crate is on the critical path of a clean editor build, and these three
+# features were most of the time it took (the dependency report measured
+# 27 s down to 17 s for `windows` alone).
+sysinfo = { version = "0.39", default-features = false, features = ["system", "disk"] }
 metrics = { version = "0.24", optional = true }
 
 [features]

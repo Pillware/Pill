@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Implement [`PillStyle`](crate::style::PillStyle) for `&str`, colored and
-//!   bold through the `colored` crate on native targets.
+//!   bold through the crate's own ANSI styling on native targets.
 //! - Provide the same methods on `wasm32` as plain text, with a name still put
 //!   in quotation marks.
 //!
@@ -18,24 +18,24 @@
 // PillStyle for &str (native, colored)
 // =============================================================================
 
-/// Applies ANSI styling on native targets through the `colored` crate.
+/// Applies ANSI styling on native targets through [`crate::platform::ansi`].
 ///
 /// Each method colors the text for its role. Module objects, errors, warnings
 /// and debug messages also become bold.
 ///
-/// The `colored` crate writes the escape codes only when it decides the output
-/// is a terminal, so text redirected to a file usually comes back plain.
+/// The styling writes escape codes only when the process decided the output is
+/// a terminal, so text redirected to a file usually comes back plain.
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::style::PillStyle for &str {
     /// Colors a large module object (Engine, Renderer, Window, and so on) and
     /// makes it bold.
     #[inline]
     fn module_object_style(self) -> String {
-        use colored::Colorize;
-        self.color(colored::Color::TrueColor {
-            r: 180,
-            g: 25,
-            b: 100,
+        use crate::platform::ansi::{Colorize, TextColor};
+        self.color(TextColor::Rgb {
+            red: 180,
+            green: 25,
+            blue: 100,
         })
         .bold()
         .to_string()
@@ -44,18 +44,18 @@ impl crate::style::PillStyle for &str {
     /// Colors a general object (Scene, Component, System, Resource, and so on).
     #[inline]
     fn general_object_style(self) -> String {
-        use colored::Colorize;
-        self.color(colored::Color::BrightCyan).to_string()
+        use crate::platform::ansi::Colorize;
+        self.cyan().to_string()
     }
 
     /// Colors a specific object (CameraComponent, Texture, Mesh, and so on).
     #[inline]
     fn specific_object_style(self) -> String {
-        use colored::Colorize;
-        self.color(colored::Color::TrueColor {
-            r: 95,
-            g: 210,
-            b: 90,
+        use crate::platform::ansi::{Colorize, TextColor};
+        self.color(TextColor::Rgb {
+            red: 95,
+            green: 210,
+            blue: 90,
         })
         .to_string()
     }
@@ -63,12 +63,12 @@ impl crate::style::PillStyle for &str {
     /// Puts a name in quotation marks and colors the quoted text.
     #[inline]
     fn name_style(self) -> String {
-        use colored::Colorize;
+        use crate::platform::ansi::{Colorize, TextColor};
         format!("\"{}\"", self)
-            .color(colored::Color::TrueColor {
-                r: 190,
-                g: 220,
-                b: 160,
+            .color(TextColor::Rgb {
+                red: 190,
+                green: 220,
+                blue: 160,
             })
             .to_string()
     }
@@ -76,22 +76,22 @@ impl crate::style::PillStyle for &str {
     /// Colors an error message and makes it bold.
     #[inline]
     fn error_style(self) -> String {
-        use colored::Colorize;
-        self.color(colored::Color::Red).bold().to_string()
+        use crate::platform::ansi::Colorize;
+        self.red().bold().to_string()
     }
 
     /// Colors a warning message and makes it bold.
     #[inline]
     fn warn_style(self) -> String {
-        use colored::Colorize;
-        self.color(colored::Color::Yellow).bold().to_string()
+        use crate::platform::ansi::Colorize;
+        self.yellow().bold().to_string()
     }
 
     /// Colors a debug message and makes it bold.
     #[inline]
     fn debug_style(self) -> String {
-        use colored::Colorize;
-        self.color(colored::Color::Blue).bold().to_string()
+        use crate::platform::ansi::Colorize;
+        self.blue().bold().to_string()
     }
 }
 

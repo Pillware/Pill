@@ -22,7 +22,7 @@
 //! thread owning the boundary is used.
 
 // Standard library
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 // External crates
@@ -142,6 +142,41 @@ pub(crate) fn build_attempt(mut attempt: PatchAttempt) -> (PatchAttempt, Vec<Bod
     (attempt, body_outcomes)
 }
 
+/// The one-line detail a refused compile reports.
+///
+/// The artifacts matter as much as the compiler's own words: a patch that
+/// fails to link a staged rlib leaves no trace of *which* rlib it used, and
+/// `error[E0514]` / `error[E0463]` both name the crate being patched rather
+/// than the artifact, so the staged dependency directory is appended to every
+/// refusal. That is what turns "the patch does not compile" into a path
+/// someone can inspect.
+fn compile_refusal_detail(
+    first_error_line: &str,
+    linker_failure_line: Option<&str>,
+    package: &str,
+    staged_dependencies: Option<&Path>,
+) -> String {
+    let cause = match linker_failure_line {
+        Some(linker_failure_line) => format!("{first_error_line} - {linker_failure_line}"),
+        // `can't find crate for <this crate>` names the crate being patched,
+        // which reads as though its rlib is missing. The rlib is there; it no
+        // longer matches the dependency rlibs the replayed line points at,
+        // because one of them was rebuilt.
+        None if first_error_line.contains("E0463") && first_error_line.contains(package) => {
+            format!(
+                "{first_error_line} - the staged rlib no longer matches the dependency \
+                 rlibs it links against; a crate `{package}` depends on was \
+                 rebuilt after it was staged"
+            )
+        }
+        None => first_error_line.to_string(),
+    };
+    match staged_dependencies {
+        Some(directory) => format!("{cause} (staged dependencies: {})", directory.display()),
+        None => cause,
+    }
+}
+
 /// Runs the replayed compiler over one body and loads what it produces.
 ///
 /// # Errors
@@ -185,21 +220,12 @@ fn build_body(body: &PreparedBody) -> Result<BuiltBody, PatchRefusal> {
             .find(|line| line.starts_with("error"))
             .unwrap_or("rustc rejected the generated patch");
         let package = body.package.as_str();
-        let detail = match linker_failure_line {
-            Some(linker_failure_line) => format!("{first_error_line} - {linker_failure_line}"),
-            // `can't find crate for <this crate>` names the crate being
-            // patched, which reads as though its rlib is missing. The rlib is
-            // there; it no longer matches the dependency rlibs the replayed
-            // line points at, because one of them was rebuilt.
-            None if first_error_line.contains("E0463") && first_error_line.contains(package) => {
-                format!(
-                    "{first_error_line} - the staged rlib no longer matches the dependency \
-                     rlibs it links against; a crate `{package}` depends on was \
-                     rebuilt after it was staged"
-                )
-            }
-            None => first_error_line.to_string(),
-        };
+        let detail = compile_refusal_detail(
+            first_error_line,
+            linker_failure_line,
+            package,
+            staged_dependencies,
+        );
         // The exact command, so a failure can be reproduced by hand instead
         // of guessed at. DEBUG because it is long and only wanted once
         // something has already gone wrong.
@@ -255,4 +281,55 @@ fn build_body(body: &PreparedBody) -> Result<BuiltBody, PatchRefusal> {
         compile_ms,
         load_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refused compile has to say which staged dependency set it linked: the
+    /// compiler's own message names the crate being patched, never the
+    /// artifact, so without the directory a stale staging is invisible.
+    #[test]
+    fn a_refusal_names_the_staged_dependency_directory() {
+        let staged = Path::new("modules/target/hot/deps");
+        let detail = compile_refusal_detail(
+            "error[E0514]: found crate `pill_editor_shell` compiled by an incompatible version of rustc",
+            None,
+            "pill_editor_shell",
+            Some(staged),
+        );
+        assert!(detail.contains("E0514"), "{detail}");
+        assert!(
+            detail.contains("modules/target/hot/deps"),
+            "the refusal has to name the staged dependencies: {detail}"
+        );
+    }
+
+    /// The `E0463` reading stays as it was, plus the directory.
+    #[test]
+    fn a_missing_crate_refusal_explains_the_stale_staging() {
+        let detail = compile_refusal_detail(
+            "error[E0463]: can't find crate for `pill_editor_shell`",
+            None,
+            "pill_editor_shell",
+            Some(Path::new("modules/target/hot/deps")),
+        );
+        assert!(detail.contains("rebuilt after it was staged"), "{detail}");
+        assert!(detail.contains("modules/target/hot/deps"), "{detail}");
+    }
+
+    /// A linker line still wins, and the directory is appended to it too.
+    #[test]
+    fn a_linker_failure_keeps_its_own_line() {
+        let detail = compile_refusal_detail(
+            "error: linking with `rust-lld` failed",
+            Some("rust-lld: error: undefined symbol: foo"),
+            "pill_editor_shell",
+            Some(Path::new("modules/target/hot/deps")),
+        );
+        assert!(detail.starts_with("error: linking with"), "{detail}");
+        assert!(detail.contains("undefined symbol: foo"), "{detail}");
+        assert!(detail.contains("modules/target/hot/deps"), "{detail}");
+    }
 }

@@ -44,9 +44,9 @@
 #[cfg(windows)]
 use pill_core::telemetry::telemetry_target;
 #[cfg(windows)]
-use windows::core::implement;
+use windows::core::{implement, BOOL};
 #[cfg(windows)]
-use windows::Win32::Foundation::{BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK};
+use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK};
 #[cfg(windows)]
 use windows::Win32::System::Com::CoTaskMemFree;
 #[cfg(windows)]

@@ -21,9 +21,22 @@ pill_editor_core = { path = "../pill_editor_core" }
 # The game frontend's start-up and canvas helpers, shared so the two browser
 # frontends cannot diverge.
 pill_web = { path = "../../frontends/pill_web" }
-egui-wgpu = "0.36.2"
+# The browser editor draws through WebGPU on its canvas, so the GL backend's
+# `webgl` switch and the native default set are not asked for: the backends are
+# named, and the egui painter is built without `wgpu/default`.
+egui-wgpu = { version = "0.36.2", default-features = false, features = [
+    "fragile-send-sync-non-atomic-wasm",
+] }
 # The device the editor's UI canvas is drawn through.
-wgpu = "30.0.0"
+wgpu = { version = "30.0.0", default-features = false, features = [
+    "std",
+    "parking_lot",
+    "dx12",
+    "metal",
+    "vulkan",
+    "wgsl",
+    "webgpu",
+] }
 # The canvases' windows and the browser's event loop.
 winit = "0.30"
 # The canvases' keyboard and mouse events as engine input events.

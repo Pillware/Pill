@@ -149,10 +149,10 @@ impl SettingsValue {
     ///
     /// Returns a message when the value is a YAML tag or carries nothing a
     /// setting can hold.
-    pub fn from_yaml(value: serde_yaml::Value) -> Result<Self, String> {
+    pub fn from_yaml(value: serde_norway::Value) -> Result<Self, String> {
         match value {
-            serde_yaml::Value::Bool(flag) => Ok(SettingsValue::Bool(flag)),
-            serde_yaml::Value::Number(number) => {
+            serde_norway::Value::Bool(flag) => Ok(SettingsValue::Bool(flag)),
+            serde_norway::Value::Number(number) => {
                 if let Some(integer) = number.as_i64() {
                     Ok(SettingsValue::Integer(integer))
                 } else if let Some(float) = number.as_f64() {
@@ -161,47 +161,47 @@ impl SettingsValue {
                     Err(format!("{number} is not a number a setting can hold"))
                 }
             }
-            serde_yaml::Value::String(text) => Ok(SettingsValue::Text(text)),
-            serde_yaml::Value::Sequence(items) => {
+            serde_norway::Value::String(text) => Ok(SettingsValue::Text(text)),
+            serde_norway::Value::Sequence(items) => {
                 let mut values = Vec::with_capacity(items.len());
                 for item in items {
                     values.push(Self::from_yaml(item)?);
                 }
                 Ok(SettingsValue::List(values))
             }
-            serde_yaml::Value::Mapping(mapping) => {
+            serde_norway::Value::Mapping(mapping) => {
                 let mut table = BTreeMap::new();
                 for (key, item) in mapping {
-                    let serde_yaml::Value::String(key) = key else {
+                    let serde_norway::Value::String(key) = key else {
                         return Err("a table key must be text".to_string());
                     };
                     table.insert(key, Self::from_yaml(item)?);
                 }
                 Ok(SettingsValue::Table(table))
             }
-            serde_yaml::Value::Null => Err("the value is empty".to_string()),
-            serde_yaml::Value::Tagged(tagged) => {
+            serde_norway::Value::Null => Err("the value is empty".to_string()),
+            serde_norway::Value::Tagged(tagged) => {
                 Err(format!("the tag `{}` is not a setting", tagged.tag))
             }
         }
     }
 
     /// The YAML value this setting is written as.
-    pub fn to_yaml(&self) -> serde_yaml::Value {
+    pub fn to_yaml(&self) -> serde_norway::Value {
         match self {
-            SettingsValue::Bool(flag) => serde_yaml::Value::Bool(*flag),
-            SettingsValue::Integer(integer) => serde_yaml::Value::Number((*integer).into()),
+            SettingsValue::Bool(flag) => serde_norway::Value::Bool(*flag),
+            SettingsValue::Integer(integer) => serde_norway::Value::Number((*integer).into()),
             SettingsValue::Float(float) => {
-                serde_yaml::Value::Number(serde_yaml::Number::from(*float))
+                serde_norway::Value::Number(serde_norway::Number::from(*float))
             }
-            SettingsValue::Text(text) => serde_yaml::Value::String(text.clone()),
+            SettingsValue::Text(text) => serde_norway::Value::String(text.clone()),
             SettingsValue::List(items) => {
-                serde_yaml::Value::Sequence(items.iter().map(SettingsValue::to_yaml).collect())
+                serde_norway::Value::Sequence(items.iter().map(SettingsValue::to_yaml).collect())
             }
-            SettingsValue::Table(table) => serde_yaml::Value::Mapping(
+            SettingsValue::Table(table) => serde_norway::Value::Mapping(
                 table
                     .iter()
-                    .map(|(key, value)| (serde_yaml::Value::String(key.clone()), value.to_yaml()))
+                    .map(|(key, value)| (serde_norway::Value::String(key.clone()), value.to_yaml()))
                     .collect(),
             ),
         }
@@ -897,7 +897,7 @@ impl SettingsDocument {
     /// Returns a message when the text is not valid YAML, when the top level
     /// is not a mapping, or when a `modules:` entry is not a mapping.
     pub fn from_yaml_text(text: &str) -> Result<Self, SettingsDocumentError> {
-        let value: serde_yaml::Value = serde_yaml::from_str(text)
+        let value: serde_norway::Value = serde_norway::from_str(text)
             .map_err(|error| SettingsDocumentError::new(format!("not valid YAML: {error}")))?;
         Self::from_yaml_value(value)
     }
@@ -909,19 +909,19 @@ impl SettingsDocument {
     /// Returns a message when the value is not a mapping, when a `modules:`
     /// entry is not a mapping, or when an entry holds something a document
     /// cannot.
-    pub fn from_yaml_value(value: serde_yaml::Value) -> Result<Self, SettingsDocumentError> {
+    pub fn from_yaml_value(value: serde_norway::Value) -> Result<Self, SettingsDocumentError> {
         // A file holding only comments parses to nothing; it sets nothing.
         if value.is_null() {
             return Ok(Self::empty());
         }
-        let serde_yaml::Value::Mapping(mapping) = value else {
+        let serde_norway::Value::Mapping(mapping) = value else {
             return Err(SettingsDocumentError::new(
                 "the top level is not a mapping of settings",
             ));
         };
         let mut document = Self::empty();
         for (key, item) in mapping {
-            let serde_yaml::Value::String(key) = key else {
+            let serde_norway::Value::String(key) = key else {
                 return Err(SettingsDocumentError::new(
                     "a top-level key is not text".to_string(),
                 ));
@@ -931,9 +931,9 @@ impl SettingsDocument {
                 // the same as an empty mapping, so a project that lists none has
                 // one spelling fewer to get wrong.
                 let modules = match item {
-                    serde_yaml::Value::Mapping(modules) => modules,
-                    serde_yaml::Value::Sequence(entries) if entries.is_empty() => {
-                        serde_yaml::Mapping::new()
+                    serde_norway::Value::Mapping(modules) => modules,
+                    serde_norway::Value::Sequence(entries) if entries.is_empty() => {
+                        serde_norway::Mapping::new()
                     }
                     _ => {
                         return Err(SettingsDocumentError::new(
@@ -942,7 +942,7 @@ impl SettingsDocument {
                     }
                 };
                 for (module, settings) in modules {
-                    let serde_yaml::Value::String(module) = module else {
+                    let serde_norway::Value::String(module) = module else {
                         return Err(SettingsDocumentError::new(
                             "a module name is not text".to_string(),
                         ));
@@ -959,7 +959,7 @@ impl SettingsDocument {
             if PROJECT_METADATA_KEYS.contains(&key.as_str()) {
                 continue;
             }
-            if matches!(item, serde_yaml::Value::Mapping(_)) {
+            if matches!(item, serde_norway::Value::Mapping(_)) {
                 let item = drop_empty_values(item);
                 let settings = SettingsValue::from_yaml(item)
                     .map_err(|error| SettingsDocumentError::new(format!("{key}: {error}")))?;
@@ -1026,22 +1026,22 @@ impl SettingsDocument {
 ///
 /// `theme:` with no value reads as null, and a person writing that means "not
 /// set", not "a value of no kind".
-fn drop_empty_values(value: serde_yaml::Value) -> serde_yaml::Value {
+fn drop_empty_values(value: serde_norway::Value) -> serde_norway::Value {
     match value {
-        serde_yaml::Value::Mapping(mapping) => serde_yaml::Value::Mapping(
+        serde_norway::Value::Mapping(mapping) => serde_norway::Value::Mapping(
             mapping
                 .into_iter()
                 .filter_map(|(key, item)| match item {
-                    serde_yaml::Value::Null => None,
+                    serde_norway::Value::Null => None,
                     other => Some((key, drop_empty_values(other))),
                 })
                 .collect(),
         ),
-        serde_yaml::Value::Sequence(items) => serde_yaml::Value::Sequence(
+        serde_norway::Value::Sequence(items) => serde_norway::Value::Sequence(
             items
                 .into_iter()
                 .filter_map(|item| match item {
-                    serde_yaml::Value::Null => None,
+                    serde_norway::Value::Null => None,
                     other => Some(drop_empty_values(other)),
                 })
                 .collect(),

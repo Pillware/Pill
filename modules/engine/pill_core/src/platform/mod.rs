@@ -9,7 +9,8 @@
 //!   console on the web.
 //! - Provide the calls that run a future: block on native, spawn on the web.
 //! - Provide the terminal styling implementation for `&str`: colored on
-//!   native, plain on the web.
+//!   native, plain on the web, and the ANSI styling every log line uses
+//!   ([`ansi`]).
 //!
 //! # Design
 //!
@@ -25,6 +26,8 @@
 //! code that compiles on native would fail only once the game runs in a
 //! browser.
 
+/// ANSI styling of log lines and terminal messages.
+pub mod ansi;
 /// Monotonic time and wall-clock time.
 pub mod clock;
 /// Running futures: block on native, spawn on the web.

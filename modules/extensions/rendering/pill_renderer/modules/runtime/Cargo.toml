@@ -29,7 +29,15 @@ thiserror = "2"
 miette = { version = "7", features = ["derive"] }
 glam = { version = "0.33", features = ["serde", "bytemuck"] }
 bytemuck = { version = "1.4", features = ["derive"] }
-wgpu = "30.0.0"
+wgpu = { version = "30.0.0", default-features = false, features = [
+    "std",
+    "parking_lot",
+    "dx12",
+    "metal",
+    "vulkan",
+    "wgsl",
+    "webgpu",
+] }
 # Raw Vulkan, for the acceleration structures wgpu keeps private and the ray
 # tracing passes it does not expose. Pinned to the version wgpu-hal 30 links, so
 # the `ash::Device` it hands out is the same type as the one used here. It is
@@ -39,7 +47,9 @@ ash = { version = "0.38", optional = true }
 # A texture preview decodes the file the tile names: a project brings a
 # texture in under its own asset name, and a file nothing loaded still
 # previews (W-0049 Stage 11).
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "hdr"] }
+# The preview of a texture file nothing loaded yet decodes through the data
+# crate's own reader (`pill_rendering::decode_rgba8`), so this crate needs no
+# image codec of its own.
 # The GPU caches key their slot tables the way the shader assets do.
 indexmap = "2"
 # The renderer contract: the backend trait this crate implements, the frame it

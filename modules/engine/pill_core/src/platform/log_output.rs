@@ -15,13 +15,48 @@
 //! subscriber from these items, so its own code is the same everywhere.
 
 // Standard library
-use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::{File, OpenOptions};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{mpsc, Arc};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::JoinHandle;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 // External crates
 #[cfg(target_arch = "wasm32")]
 use tracing::{Level, Metadata};
-#[cfg(target_arch = "wasm32")]
 use tracing_subscriber::fmt::MakeWriter;
+
+// Current crate
+#[cfg(not(target_arch = "wasm32"))]
+use crate::platform::Instant;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Lines the writer may queue before a log call has to wait for the file
+/// thread. The queue exists so a slow disk never stalls a frame until it is
+/// this deep.
+#[cfg(not(target_arch = "wasm32"))]
+const PENDING_LINE_CAPACITY: usize = 64 * 1024;
+
+/// How long the file thread waits for a line before checking the shutdown
+/// flag. It sets the upper bound on how long a guard drop waits for the thread.
+#[cfg(not(target_arch = "wasm32"))]
+const WRITE_IDLE_POLL: Duration = Duration::from_millis(200);
+
+/// How often the file thread re-reads the date to decide whether the log rolls
+/// over to a new file.
+#[cfg(not(target_arch = "wasm32"))]
+const DATE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 // =============================================================================
 // Types
@@ -35,10 +70,9 @@ pub type TerminalWriter = fn() -> std::io::Stdout;
 #[cfg(target_arch = "wasm32")]
 pub type TerminalWriter = ConsoleWriter;
 
-/// The file writer on native: a non-blocking writer over a log that is split
-/// into one file per day.
+/// The file writer on native: a background thread over one file per day.
 #[cfg(not(target_arch = "wasm32"))]
-pub type FileWriter = tracing_appender::non_blocking::NonBlocking;
+pub type FileWriter = DailyFileWriter;
 
 /// The file writer on the web, which has no filesystem: writing goes to a sink
 /// that discards everything.
@@ -48,11 +82,107 @@ pub type FileWriter = fn() -> std::io::Sink;
 /// Keeps the file writer's background thread alive. Dropping it writes out the
 /// lines still waiting in the buffer.
 #[cfg(not(target_arch = "wasm32"))]
-pub type FileGuard = tracing_appender::non_blocking::WorkerGuard;
+pub type FileGuard = DailyFileGuard;
 
 /// The web has no file writer, so there is nothing to keep alive.
 #[cfg(target_arch = "wasm32")]
 pub type FileGuard = ();
+
+/// Hands log bytes to the thread that writes them, so a log call never waits
+/// for the disk.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub struct DailyFileWriter {
+    sender: mpsc::SyncSender<Vec<u8>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Write for DailyFileWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // A closed receiver means the guard is gone, so the run is ending and
+        // the line has nowhere to go. Reporting that as an error would have
+        // the formatter print to a broken layer; dropping it is quiet and
+        // correct.
+        let _ = self.sender.send(bytes.to_vec());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'writer> MakeWriter<'writer> for DailyFileWriter {
+    type Writer = DailyFileWriter;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Stops the file thread and waits for the queued lines to reach the file.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct DailyFileGuard {
+    shutdown: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for DailyFileGuard {
+    fn drop(&mut self) {
+        // Step 1: Tell the thread to stop after draining what is already
+        // queued.
+        self.shutdown.store(true, Ordering::Release);
+        // Step 2: Wait for it, so the last lines are on disk before the
+        // process exits.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The thread that owns the open file and writes the queued lines into it.
+#[cfg(not(target_arch = "wasm32"))]
+struct DailyFileThread {
+    directory: PathBuf,
+    file_name: String,
+    today: Arc<dyn Fn() -> String + Send + Sync>,
+    current_date: String,
+    file: BufWriter<File>,
+    last_date_check_at: Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DailyFileThread {
+    /// Writes one queued slice, rolling to a new file when the date changed.
+    fn write_line(&mut self, bytes: &[u8]) {
+        self.roll_over_if_the_date_changed();
+        // A full disk or a vanished directory cannot be reported from here, and
+        // a log line is never worth stopping the engine for.
+        let _ = self.file.write_all(bytes);
+        let _ = self.file.flush();
+    }
+
+    /// Reopens the file under the current date when that date has moved on.
+    fn roll_over_if_the_date_changed(&mut self) {
+        // Reading and formatting the date on every line would cost more than
+        // the write itself, so it is re-read at most once a second.
+        if self.last_date_check_at.elapsed() < DATE_CHECK_INTERVAL {
+            return;
+        }
+        self.last_date_check_at = Instant::now();
+        let today = (self.today)();
+        if today == self.current_date {
+            return;
+        }
+        if let Ok(file) = open_daily_file(&self.directory, &self.file_name, &today) {
+            self.file = file;
+            self.current_date = today;
+        }
+    }
+}
 
 /// The browser console, used as the terminal layer's `tracing` writer.
 ///
@@ -157,17 +287,184 @@ pub fn open_file_output(
     directory: &Path,
     file_name: &str,
 ) -> Result<(FileWriter, FileGuard), String> {
-    let appender = tracing_appender::rolling::RollingFileAppender::builder()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix(file_name)
-        .build(directory)
-        .map_err(|error| {
-            format!(
-                "cannot open log file `{file_name}` in `{}`: {error}",
-                directory.display()
-            )
-        })?;
-    Ok(tracing_appender::non_blocking(appender))
+    spawn_file_thread(
+        directory.to_path_buf(),
+        file_name.to_string(),
+        Arc::new(today_date),
+    )
+}
+
+/// Starts the thread that owns the daily log file, after opening today's file
+/// so a directory or permission problem is reported to the caller.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_file_thread(
+    directory: PathBuf,
+    file_name: String,
+    today: Arc<dyn Fn() -> String + Send + Sync>,
+) -> Result<(FileWriter, FileGuard), String> {
+    // Step 1: Create the directory and open today's file eagerly, so a bad
+    // path or a permission problem is an error at startup instead of a silent
+    // log.
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        format!(
+            "cannot create the log directory `{}`: {error}",
+            directory.display()
+        )
+    })?;
+    let current_date = today();
+    let file = open_daily_file(&directory, &file_name, &current_date).map_err(|error| {
+        format!(
+            "cannot open log file `{file_name}` in `{}`: {error}",
+            directory.display()
+        )
+    })?;
+    // Step 2: Start the thread that owns the file and receives the lines.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown = Arc::clone(&shutdown);
+    let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(PENDING_LINE_CAPACITY);
+    let mut thread_state = DailyFileThread {
+        directory,
+        file_name,
+        today,
+        current_date,
+        file,
+        last_date_check_at: Instant::now(),
+    };
+    let worker = std::thread::Builder::new()
+        .name("pill-log-file".to_string())
+        .spawn(move || {
+            // Step 1: Write every queued line until the guard asks to stop. The
+            // receive times out so the shutdown flag is seen even while no
+            // line arrives.
+            while !worker_shutdown.load(Ordering::Acquire) {
+                match receiver.recv_timeout(WRITE_IDLE_POLL) {
+                    Ok(bytes) => thread_state.write_line(&bytes),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            // Step 2: Drain what is still queued, then let the file close as
+            // the thread's state is dropped.
+            while let Ok(bytes) = receiver.try_recv() {
+                thread_state.write_line(&bytes);
+            }
+            let _ = thread_state.file.flush();
+        })
+        .map_err(|error| format!("cannot start the log file thread: {error}"))?;
+    Ok((
+        DailyFileWriter { sender },
+        DailyFileGuard {
+            shutdown,
+            worker: Some(worker),
+        },
+    ))
+}
+
+/// Opens (or creates) the file for one date and returns a buffered handle.
+///
+/// # Errors
+///
+/// Returns the I/O failure when the file cannot be created or opened: a
+/// missing directory, a permission problem, or a full disk.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_daily_file(
+    directory: &Path,
+    file_name: &str,
+    date: &str,
+) -> std::io::Result<BufWriter<File>> {
+    let path = directory.join(format!("{file_name}.{date}"));
+    let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    Ok(BufWriter::new(file))
+}
+
+/// Today's local date in the form the file name carries (`YYYY-MM-DD`).
+#[cfg(not(target_arch = "wasm32"))]
+fn today_date() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A fresh directory under the system temp folder, named after the test.
+    fn temporary_directory(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "pill-log-output-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).expect("the temporary directory must be creatable");
+        directory
+    }
+
+    /// Lines queued before the guard is dropped are all in the file after it.
+    #[test]
+    fn dropping_the_guard_writes_the_queued_lines() {
+        let directory = temporary_directory("flush");
+        let (mut writer, guard) =
+            open_file_output(&directory, "engine.log").expect("the log file must open");
+        writer.write_all(b"one\n").expect("a line must queue");
+        writer.write_all(b"two\n").expect("a line must queue");
+        drop(guard);
+
+        let path = directory.join(format!("engine.log.{}", today_date()));
+        let written = std::fs::read_to_string(&path).expect("the log file must exist");
+        assert_eq!(written, "one\ntwo\n");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A line written after the date changed goes to the new day's file.
+    #[test]
+    fn a_new_date_starts_a_new_file() {
+        let directory = temporary_directory("roll");
+        let date = Arc::new(Mutex::new("2026-01-01".to_string()));
+        let today = {
+            let date = Arc::clone(&date);
+            Arc::new(move || date.lock().expect("the date is not poisoned").clone())
+        };
+        let (mut writer, guard) =
+            spawn_file_thread(directory.clone(), "engine.log".to_string(), today)
+                .expect("the log file must open");
+        writer.write_all(b"before\n").expect("a line must queue");
+        // The thread re-reads the date at most once a second, so the change is
+        // seen only after that interval.
+        std::thread::sleep(DATE_CHECK_INTERVAL + Duration::from_millis(100));
+        *date.lock().expect("the date is not poisoned") = "2026-01-02".to_string();
+        writer.write_all(b"after\n").expect("a line must queue");
+        drop(guard);
+
+        let first = std::fs::read_to_string(directory.join("engine.log.2026-01-01"))
+            .expect("the first day's file must exist");
+        let second = std::fs::read_to_string(directory.join("engine.log.2026-01-02"))
+            .expect("the second day's file must exist");
+        assert_eq!(first, "before\n");
+        assert_eq!(second, "after\n");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A directory that cannot be created is reported instead of silently
+    /// dropping the log.
+    #[test]
+    fn an_unusable_directory_is_an_error() {
+        let handle = temporary_directory("missing");
+        // A file where the directory should be: creating the directory can
+        // only fail.
+        let blocked = handle.join("engine.log");
+        std::fs::write(&blocked, b"").expect("the placeholder file must be writable");
+        let error = open_file_output(&blocked, "engine.log")
+            .expect_err("opening a log under a plain file must fail");
+        assert!(error.contains("cannot create the log directory"), "{error}");
+        let _ = std::fs::remove_dir_all(&handle);
+    }
 }
 
 /// Opens the file writer, which the web does not have.

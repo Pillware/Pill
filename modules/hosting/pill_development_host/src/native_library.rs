@@ -906,8 +906,6 @@ pub(crate) struct NativeLibrary {
     /// and the managed runtime's method table.
     field_accessor_count: Option<FieldAccessorCountFn>,
     copy_field_accessors: Option<CopyFieldAccessorsFn>,
-    /// Temporary copy backing this library; deleted when the library drops.
-    temporary_path: PathBuf,
 }
 
 /// A copied artifact path that deletes itself if the load never takes it over.
@@ -1141,31 +1139,25 @@ impl NativeLibrary {
         // the module the build produced. A file that is not a loadable library
         // only makes `load` return `LoadFailed`, because the mapping and the
         // required export are both checked there.
-        let native_library = unsafe {
-            Self::load(
-                temporary_copy.path(),
-                temporary_copy.path().to_path_buf(),
-                module_name,
-                isolated_engine,
-            )
-        }
-        .inspect_err(|_| {
-            // The staged engine dylibs go with the copy when this attempt asked
-            // for isolation. A dylib a live library maps cannot be deleted on
-            // Windows, so a removal failure is ignored: another module may
-            // already be using it, and the next attempt stages a fresh copy
-            // either way.
-            if isolated_engine {
-                for stem in ENGINE_DYLIB_STEMS {
-                    let _ = std::fs::remove_file(
-                        generation_directory.join(engine_dylib_file_name(stem)),
-                    );
-                }
-            }
-        })
-        .map_err(|error| {
-            diagnose_load_failure(error, temporary_copy.path(), workspace_root, module_name)
-        })?;
+        let native_library =
+            unsafe { Self::load(temporary_copy.path(), module_name, isolated_engine) }
+                .inspect_err(|_| {
+                    // The staged engine dylibs go with the copy when this attempt asked
+                    // for isolation. A dylib a live library maps cannot be deleted on
+                    // Windows, so a removal failure is ignored: another module may
+                    // already be using it, and the next attempt stages a fresh copy
+                    // either way.
+                    if isolated_engine {
+                        for stem in ENGINE_DYLIB_STEMS {
+                            let _ = std::fs::remove_file(
+                                generation_directory.join(engine_dylib_file_name(stem)),
+                            );
+                        }
+                    }
+                })
+                .map_err(|error| {
+                    diagnose_load_failure(error, temporary_copy.path(), workspace_root, module_name)
+                })?;
         temporary_copy.disarm();
         analytics::record_load(module_name, load_started.elapsed().as_secs_f64() * 1000.0);
         info!(
@@ -1382,10 +1374,10 @@ impl NativeLibrary {
 
     /// Loads the staged module at `path` and resolves its required exports.
     ///
-    /// `temporary_path` is that same file, kept so the returned `NativeLibrary`
-    /// can delete the copy when it drops. `module_name` labels the artifact in
-    /// errors. `isolated_engine` records whether the module loads against
-    /// engine dylibs staged beside it.
+    /// The copy stays on disk: the module image is never unmapped, so the file
+    /// behind it cannot be deleted (see the `Drop` impl). `module_name` labels
+    /// the artifact in errors. `isolated_engine` records whether the module
+    /// loads against engine dylibs staged beside it.
     ///
     /// # Safety
     ///
@@ -1393,7 +1385,6 @@ impl NativeLibrary {
     /// export uses the expected C ABI.
     unsafe fn load(
         path: &Path,
-        temporary_path: PathBuf,
         module_name: &str,
         isolated_engine: bool,
     ) -> Result<Self, LibraryError> {
@@ -1576,7 +1567,6 @@ impl NativeLibrary {
             copy_mirror_methods,
             field_accessor_count,
             copy_field_accessors,
-            temporary_path,
         })
     }
 
@@ -1810,23 +1800,29 @@ impl NativeLibrary {
 }
 
 impl Drop for NativeLibrary {
-    /// Unmaps the module and deletes its temporary copy together with the
-    /// directory it was staged in.
+    /// Leaves the image mapped for the rest of the process.
     ///
-    /// The library handle is dropped explicitly before the file is removed,
-    /// because Windows refuses to delete a file that is still mapped into the
-    /// process. A cleanup failure is logged as a warning rather than ignored.
+    /// Every other path in the host already keeps a module image rather than
+    /// risk freeing one something still points into: retired generations
+    /// stay mapped for the life of the process, a failed generation is retired
+    /// instead of unloaded, and a refused first load stays mapped too. The drop
+    /// at shutdown was the one exception, and it is not a safe one. The engine
+    /// holds addresses taken from the image - exported entry points, component
+    /// tables, the renderer's own vtables - and code outside this host also
+    /// holds some: a graphics API releases its objects while the process exits,
+    /// through vtables that live in the module that created them. Freeing the
+    /// image there turns any of those into a crash at exit, and the editor did
+    /// crash that way in `pill_renderer.dll` after every module had been
+    /// reported released (`0xC0000005`, one fixed offset, on the menu's quit).
+    ///
+    /// Keeping it costs nothing the process can use: the host is going away, so
+    /// the memory is reclaimed with it, and the staged copy - which cannot be
+    /// deleted while mapped - is removed by the startup sweep of a directory
+    /// whose process is gone ([`staging_directories_to_evict`]).
     fn drop(&mut self) {
-        // A stale call into code that is about to be freed shows up as a crash
-        // in this drop, so the image is named before it is unmapped. The last
-        // line printed then identifies which image the process died in.
-        info!(
-            target: telemetry_target::HOT_RELOAD,
-            path = %self.temporary_path.display(),
-            "unmapping module copy"
-        );
-        drop(self.library.take());
-        remove_temporary_file(&self.temporary_path);
+        if let Some(library) = self.library.take() {
+            std::mem::forget(library);
+        }
     }
 }
 
@@ -1836,9 +1832,10 @@ impl Drop for NativeLibrary {
 
 /// Deletes one temporary copy and the generation directory it was staged in.
 ///
-/// Both [`NativeLibrary`]'s `Drop` and [`TemporaryCopy`]'s call this: they
-/// remove the same kind of file for the same reason, and a failure has to be
-/// reported in the same way from either one.
+/// Only [`TemporaryCopy`] calls this: it is the guard that owns a copy whose
+/// load never happened. A copy a live library maps is left on disk - the file
+/// cannot be deleted while mapped, and the startup sweep removes it once the
+/// process that staged it is gone.
 fn remove_temporary_file(path: &Path) {
     if let Err(error) = std::fs::remove_file(path) {
         warn!(

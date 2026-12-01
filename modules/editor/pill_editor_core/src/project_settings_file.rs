@@ -32,7 +32,7 @@
 use std::ops::Range;
 
 // External crates
-use serde_yaml::Value;
+use serde_norway::Value;
 
 // =============================================================================
 // Constants
@@ -388,14 +388,14 @@ fn render_value(value_text: &str) -> String {
     if trimmed.is_empty() {
         return "\"\"".to_string();
     }
-    let value = match serde_yaml::from_str::<Value>(trimmed) {
+    let value = match serde_norway::from_str::<Value>(trimmed) {
         Ok(value @ (Value::Bool(_) | Value::Number(_) | Value::Sequence(_))) => value,
         // A plain string, an inline table, or a document the reader refused
         // (`a: b`, a stray bracket): store the typed text as text rather than
         // failing the save.
         _ => Value::String(trimmed.to_string()),
     };
-    let rendered = serde_yaml::to_string(&value).unwrap_or_else(|_| trimmed.to_string());
+    let rendered = serde_norway::to_string(&value).unwrap_or_else(|_| trimmed.to_string());
     rendered.trim_end().to_string()
 }
 

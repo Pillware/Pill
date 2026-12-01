@@ -64,12 +64,13 @@ pub use pill_renderer_api::{RayTracedReflections, RayTracedShadows};
 
 // Current crate
 pub use assets::{
-    load_shipped_texture, neutral_material_parameters, new_material_parameters, Material,
-    MaterialBuilder, MaterialDocument, MaterialTexture, Mesh, MeshImportSettings, MeshVertex,
-    PipelinePass, PipelinePassDocument, RenderPass, RenderPassDocument, RenderingPipeline,
-    RenderingPipelineDocument, Shader, ShaderBuilder, ShaderImportSettings, ShaderParameterSlot,
-    ShaderParameterType, ShaderTextureKind, ShaderTextureSlot, Texture, TextureImportSettings,
-    TextureType, DEFAULT_COLOR_TEXTURE, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE,
+    decode_image, decode_rgba8, load_shipped_texture, neutral_material_parameters,
+    new_material_parameters, DecodedImage, Material, MaterialBuilder, MaterialDocument,
+    MaterialTexture, Mesh, MeshImportSettings, MeshVertex, PipelinePass, PipelinePassDocument,
+    RenderPass, RenderPassDocument, RenderingPipeline, RenderingPipelineDocument, Shader,
+    ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
+    ShaderTextureKind, ShaderTextureSlot, Texture, TextureImportSettings, TextureType,
+    DEFAULT_COLOR_TEXTURE, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE,
 };
 pub use components::*;
 pub use rendering_manager::{AppendPipeline, RenderingManager};
@@ -303,9 +304,19 @@ mod tests {
         let asset_root_directory =
             std::env::temp_dir().join(format!("pill_data_registry_{}", std::process::id()));
         std::fs::create_dir_all(&asset_root_directory).unwrap();
-        image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
-            .save(asset_root_directory.join("pixel.png"))
-            .unwrap();
+        {
+            let mut png_bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().expect("the PNG header writes");
+                writer
+                    .write_image_data(&[1, 2, 3, 255])
+                    .expect("the PNG pixel writes");
+            }
+            std::fs::write(asset_root_directory.join("pixel.png"), png_bytes).unwrap();
+        }
         std::fs::write(
             asset_root_directory.join("triangle.obj"),
             "v 0 0 0
