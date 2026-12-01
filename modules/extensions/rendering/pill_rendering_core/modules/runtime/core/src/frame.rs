@@ -594,7 +594,7 @@ fn note_ui_producer(producer: u8, producer_name: &str) {
     if UI_PRODUCER.swap(producer, Ordering::Relaxed) != producer {
         info!(
             target: telemetry_target::UI,
-            "[ui] producer={producer_name}"
+            "producer={producer_name}"
         );
     }
 }

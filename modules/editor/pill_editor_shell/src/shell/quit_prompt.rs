@@ -97,7 +97,7 @@ pub fn quit_prompt_window(context: &egui::Context, unsaved_work: &mut UnsavedWor
     pill_core::info!(
         target: telemetry_target::EDITOR,
         answer = ?answer,
-        "[editor] quit prompt answered"
+        "quit prompt answered"
     );
     unsaved_work.answer(answer);
 }

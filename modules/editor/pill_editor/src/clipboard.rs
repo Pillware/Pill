@@ -117,7 +117,8 @@ pub fn write(text: &str) -> Result<(), String> {
     let owner_window = HWND::default();
     // SAFETY: `owner_window` is a null handle, which the API documents as
     // associating the clipboard with the calling process rather than a window.
-    unsafe { OpenClipboard(owner_window) }.map_err(|error| format!("open clipboard: {error}"))?;
+    unsafe { OpenClipboard(Some(owner_window)) }
+        .map_err(|error| format!("open clipboard: {error}"))?;
     // Step 2: write both copies while it is open, then close it whatever the
     // write did.
     let write_open_result = write_open(text, format);
@@ -172,7 +173,7 @@ fn set_one(text: &str, format: u32) -> Result<(), String> {
     if target.is_null() {
         // SAFETY: `handle` is an allocation this call owns and no other
         // reference to it exists.
-        let _ = unsafe { GlobalFree(handle) };
+        let _ = unsafe { GlobalFree(Some(handle)) };
         return Err("clipboard allocation could not be locked".to_string());
     }
     // SAFETY: the destination is the locked allocation, `bytes` long, and the
@@ -182,12 +183,12 @@ fn set_one(text: &str, format: u32) -> Result<(), String> {
     let _ = unsafe { GlobalUnlock(HGLOBAL(handle.0)) };
     // SAFETY: the clipboard is open (the caller holds it); on success it takes
     // ownership of `handle`, so this call must not free it afterwards.
-    match unsafe { SetClipboardData(format, windows::Win32::Foundation::HANDLE(handle.0)) } {
+    match unsafe { SetClipboardData(format, Some(windows::Win32::Foundation::HANDLE(handle.0))) } {
         Ok(_) => Ok(()),
         Err(error) => {
             // SAFETY: `handle` is still this call's allocation because the
             // clipboard refused it.
-            let _ = unsafe { GlobalFree(handle) };
+            let _ = unsafe { GlobalFree(Some(handle)) };
             Err(format!("clipboard data: {error}"))
         }
     }
@@ -216,7 +217,7 @@ pub fn read() -> Result<Option<String>, String> {
         // SAFETY: `owner_window` is a null handle, the documented form for
         // reading the clipboard from a process without a window that owns the
         // data.
-        match unsafe { OpenClipboard(owner_window) } {
+        match unsafe { OpenClipboard(Some(owner_window)) } {
             Ok(()) => {
                 // Step 2: read while it is open, then close it on every path.
                 let read_open_result = read_open();
@@ -303,7 +304,7 @@ fn read_open() -> Result<Option<String>, String> {
             warn!(
                 target: telemetry_target::EDITOR,
                 bytes = bytes,
-                "[editor] clipboard refused: the block carries no terminator"
+                "clipboard refused: the block carries no terminator"
             );
             continue;
         }
@@ -574,7 +575,7 @@ mod tests {
         let format = payload_format_id().expect("the payload format registers");
         // SAFETY: `HWND::default()` is the null owner, the documented form for
         // a process without a clipboard-owning window.
-        unsafe { OpenClipboard(HWND::default()) }.expect("the clipboard opens");
+        unsafe { OpenClipboard(Some(HWND::default())) }.expect("the clipboard opens");
         // SAFETY: the clipboard is open and this call owns it.
         unsafe { EmptyClipboard() }.expect("the clipboard empties");
         let bytes = units * std::mem::size_of::<u16>();
@@ -592,7 +593,7 @@ mod tests {
         // SAFETY: the lock was taken above on this handle and is released once.
         let _ = unsafe { GlobalUnlock(HGLOBAL(handle.0)) };
         // SAFETY: the clipboard is open and takes ownership of the block.
-        unsafe { SetClipboardData(format, windows::Win32::Foundation::HANDLE(handle.0)) }
+        unsafe { SetClipboardData(format, Some(windows::Win32::Foundation::HANDLE(handle.0))) }
             .expect("the block is accepted");
         // SAFETY: the clipboard is open exactly once here.
         let _ = unsafe { CloseClipboard() };

@@ -62,7 +62,7 @@ pub(super) fn apply(
                     pill_core::info!(
                         target: telemetry_target::EDITOR,
                         entity = %entity,
-                        "[editor] selection command dropped; the entity no longer exists"
+                        "selection command dropped; the entity no longer exists"
                     );
                 }
             }
@@ -127,7 +127,7 @@ pub(super) fn apply(
                     .map(|entity| entity.to_string())
                     .unwrap_or_else(|| "none".to_string())
                     .as_str(),
-                "[editor] elements selected"
+                "elements selected"
             );
             notify_element_change(world, &previous_elements);
             Ok(CommandOutcome::inverse(previous))
@@ -162,7 +162,7 @@ pub(super) fn apply(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 resource = resource.as_deref().unwrap_or("none"),
-                "[editor] resource selected"
+                "resource selected"
             );
             Ok(CommandOutcome::inverse(EditorCommand::RestoreSelection {
                 entities: previous_entities,
@@ -210,7 +210,7 @@ pub(super) fn apply(
                     .as_str(),
                 resource = resource.as_deref().unwrap_or("none"),
                 entities = selection.entities().len(),
-                "[editor] selection restored"
+                "selection restored"
             );
             notify_element_change(world, &previous_elements);
             Ok(CommandOutcome::inverse(previous_selection_command))
@@ -235,7 +235,7 @@ pub(super) fn apply(
                 entity = %entity,
                 component = component.as_str(),
                 field = field.as_str(),
-                "[editor] inspector entity pick armed"
+                "inspector entity pick armed"
             );
             Ok(CommandOutcome::plain())
         }

@@ -10,3 +10,8 @@ name = "pill_shipping_bundle"
 version = "0.0.0"
 edition = "2021"
 build = false
+
+# Not a member of the engine workspace - it is `pill_standalone`'s optional
+# path dependency - so there are no workspace lints to inherit. The empty table
+# is the explicit opt-out Cargo asks for.
+[lints]

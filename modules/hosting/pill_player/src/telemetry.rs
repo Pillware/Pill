@@ -434,13 +434,7 @@ mod tests {
             LoggingSettings::from_text(None, None, None, &[("engine::rendering", "debug")])
                 .unwrap();
 
-        let rendered = format!(
-            "{}",
-            settings
-                .terminal_logging_config()
-                .build_env_filter()
-                .unwrap()
-        );
+        let rendered = format!("{}", settings.terminal_logging_config().build_targets());
 
         assert!(rendered.contains("engine::rendering=debug"), "{rendered}");
         assert!(!rendered.contains("engine::rendering=info"), "{rendered}");
@@ -456,17 +450,11 @@ mod tests {
     fn a_level_replaces_every_engine_default() {
         let settings = LoggingSettings::from_text(Some("debug"), None, None, &[]).unwrap();
 
-        let rendered = format!(
-            "{}",
-            settings
-                .terminal_logging_config()
-                .build_env_filter()
-                .unwrap()
-        );
+        let filter = settings.terminal_logging_config().build_targets();
 
-        assert!(!rendered.contains("engine::"), "{rendered}");
-        assert!(rendered.contains("wgpu=warn"), "{rendered}");
-        assert!(rendered.contains("debug"), "{rendered}");
+        assert!(filter.would_enable("engine::rendering", &tracing::Level::DEBUG));
+        assert!(!filter.would_enable("wgpu", &tracing::Level::INFO));
+        assert!(filter.would_enable("wgpu", &tracing::Level::WARN));
     }
 
     #[test]

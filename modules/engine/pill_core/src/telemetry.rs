@@ -5,7 +5,7 @@
 //!
 //! - Define the static tracing targets: developer logs (`engine::dev`), engine
 //!   logs (`engine::*`) and the profiling lanes (`profile::*`).
-//! - Turn a [`LoggingConfig`] into a strict `EnvFilter`, and hand out reload
+//! - Turn a [`LoggingConfig`] into a `Targets` filter, and hand out reload
 //!   handles so a filter can be replaced while the host runs.
 //! - Own the [`EngineTerminalFormatter`], which decides how a line looks:
 //!   level, target, message, fields, timestamp and source location.
@@ -38,11 +38,12 @@ use std::sync::{Arc, OnceLock};
 
 // External crates
 /// Text styling (`.cyan()`, `.bold()`, ...) for [`log_block_colored`] lines,
-/// re-exported so a caller needs no `colored` dependency of its own.
-pub use colored::Colorize;
+/// re-exported so a caller needs no styling dependency of its own.
+pub use crate::platform::ansi::Colorize;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_log::NormalizeEvent;
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::layer::SubscriberExt;
@@ -50,9 +51,10 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer as _;
-use tracing_subscriber::{EnvFilter, Registry};
+use tracing_subscriber::Registry;
 
 // Current crate
+use crate::platform::ansi::{should_colour, StyledText};
 use crate::platform::clock;
 use crate::platform::log_output::{self, FileGuard, FileWriter, TerminalWriter};
 use crate::platform::styling::TERMINAL_ANSI;
@@ -116,12 +118,12 @@ pub const FIELD_SEPARATOR: &str = " | ";
 // Logging Configuration
 // =============================================================================
 
-/// Per-target logging levels expressed as strict `EnvFilter` directives.
+/// Per-target logging levels expressed as a `Targets` filter.
 ///
 /// A configuration holds one baseline level and a list of per-target
-/// overrides. [`LoggingConfig::build_env_filter`] parses both strictly: an
-/// invalid directive is a configuration error, never a silent fallback to
-/// `INFO`.
+/// overrides. [`LoggingConfig::build_targets`] turns both into the filter
+/// directly: the levels are already typed, so nothing is parsed and no
+/// directive can be rejected.
 #[derive(Debug, Clone)]
 pub struct LoggingConfig {
     /// Baseline level applied before any target-specific directive.
@@ -178,13 +180,7 @@ impl LoggingConfig {
             .with_directive("naga", LevelFilter::WARN)
     }
 
-    /// Build a strict [`EnvFilter`] from this configuration.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TelemetryError::InvalidFilter`] when the baseline level
-    /// cannot form a filter, and [`TelemetryError::InvalidDirective`] when any
-    /// configured directive fails to parse.
+    /// Build a [`Targets`] filter from this configuration.
     ///
     /// # Examples
     ///
@@ -194,27 +190,15 @@ impl LoggingConfig {
     ///
     /// let logging_config = LoggingConfig::new()
     ///     .with_directive("engine::ecs", LevelFilter::DEBUG);
-    /// let filter = logging_config.build_env_filter().expect("directive must parse");
+    /// let filter = logging_config.build_targets();
+    /// assert!(filter.would_enable("engine::ecs", &pill_core::tracing::Level::DEBUG));
     /// ```
-    pub fn build_env_filter(&self) -> Result<EnvFilter, TelemetryError> {
-        let mut filter = EnvFilter::try_new(self.baseline.to_string()).map_err(|source| {
-            TelemetryError::InvalidFilter {
-                filter: self.baseline.to_string(),
-                source: Box::new(source),
-            }
-        })?;
+    pub fn build_targets(&self) -> Targets {
+        let mut filter = Targets::new().with_default(self.baseline);
         for (target, level) in &self.directives {
-            let directive = format!("{target}={level}");
-            let directive =
-                directive
-                    .parse()
-                    .map_err(|source| TelemetryError::InvalidDirective {
-                        directive: directive.clone(),
-                        source: Box::new(source),
-                    })?;
-            filter = filter.add_directive(directive);
+            filter = filter.with_target(target.clone(), *level);
         }
-        Ok(filter)
+        filter
     }
 }
 
@@ -422,7 +406,7 @@ where
         // A message may carry color codes (see `log_block_colored`). They reach
         // only a layer that shows colors - an interactive terminal - and are
         // stripped for the file layer and for piped output, which the suites read.
-        if !(accepts_ansi && colored::control::SHOULD_COLORIZE.should_colorize()) {
+        if !accepts_ansi {
             visitor.message = strip_color_codes(&visitor.message);
         }
         // A message with a line break is a block (see `log_block`): its first
@@ -582,7 +566,7 @@ type TerminalLayer = tracing_subscriber::filter::Filtered<
         EngineTerminalFormatter,
         TerminalWriter,
     >,
-    reload::Layer<EnvFilter, Registry>,
+    reload::Layer<Targets, Registry>,
     Registry,
 >;
 
@@ -597,7 +581,7 @@ type FileLayer = tracing_subscriber::filter::Filtered<
         EngineTerminalFormatter,
         FileWriter,
     >,
-    reload::Layer<EnvFilter, TerminalStack>,
+    reload::Layer<Targets, TerminalStack>,
     TerminalStack,
 >;
 
@@ -606,7 +590,7 @@ type FileLayer = tracing_subscriber::filter::Filtered<
 type FileLayerArtifacts = (
     Option<FileLayer>,
     Option<Arc<FileGuard>>,
-    Option<reload::Handle<EnvFilter, TerminalStack>>,
+    Option<reload::Handle<Targets, TerminalStack>>,
 );
 
 /// Configures and installs the engine's telemetry subscriber stack.
@@ -744,12 +728,11 @@ impl TelemetryBuilder {
     ///
     /// # Errors
     ///
-    /// Returns what [`LoggingConfig::build_env_filter`] reports for an invalid
-    /// filter, and [`TelemetryError::FileOutput`] when the log file cannot be
+    /// Returns [`TelemetryError::FileOutput`] when the log file cannot be
     /// opened.
     fn install(self) -> Result<TelemetryHandles, TelemetryError> {
         // Step 1: Build the terminal layer with its own reloadable filter.
-        let terminal_filter = self.logging.build_env_filter()?;
+        let terminal_filter = self.logging.build_targets();
         let (terminal_reload, terminal_handle) = reload::Layer::new(terminal_filter);
         let terminal_layer: TerminalLayer = tracing_subscriber::fmt::layer()
             .with_writer(log_output::terminal_writer())
@@ -762,9 +745,9 @@ impl TelemetryBuilder {
         // same position.
         let (file_layer, file_guard, file_handle): FileLayerArtifacts = match self.file_logging {
             Some((file_logging_config, directory)) => {
-                let file_filter = file_logging_config.build_env_filter()?;
+                let file_filter = file_logging_config.build_targets();
                 let (file_reload, file_handle) =
-                    reload::Layer::<EnvFilter, TerminalStack>::new(file_filter);
+                    reload::Layer::<Targets, TerminalStack>::new(file_filter);
                 let (writer, file_guard) =
                     log_output::open_file_output(&directory, "engine.log")
                         .map_err(|message| TelemetryError::FileOutput { message })?;
@@ -782,24 +765,9 @@ impl TelemetryBuilder {
         // targets and controlled independently of terminal verbosity.
         #[cfg(feature = "tracy")]
         let tracy_layer = if self.tracy_enabled {
-            let mut tracy_filter = EnvFilter::default();
-            tracy_filter = tracy_filter.add_directive(
-                format!("{PROFILE_COARSE_TARGET}=trace")
-                    .parse()
-                    .map_err(|source| TelemetryError::InvalidDirective {
-                        directive: format!("{PROFILE_COARSE_TARGET}=trace"),
-                        source: Box::new(source),
-                    })?,
-            );
+            let mut tracy_filter = Targets::new().with_target(PROFILE_COARSE_TARGET, Level::TRACE);
             if self.fine_profiling_enabled {
-                tracy_filter = tracy_filter.add_directive(
-                    format!("{PROFILE_FINE_TARGET}=trace")
-                        .parse()
-                        .map_err(|source| TelemetryError::InvalidDirective {
-                            directive: format!("{PROFILE_FINE_TARGET}=trace"),
-                            source: Box::new(source),
-                        })?,
-                );
+                tracy_filter = tracy_filter.with_target(PROFILE_FINE_TARGET, Level::TRACE);
             }
             Some(tracing_tracy::TracyLayer::default().with_filter(tracy_filter))
         } else {
@@ -853,9 +821,9 @@ impl TelemetryBuilder {
 #[derive(Debug, Clone)]
 pub struct TelemetryHandles {
     /// Reload handle for the terminal logging filter.
-    logging_filter: reload::Handle<EnvFilter, Registry>,
+    logging_filter: reload::Handle<Targets, Registry>,
     /// Reload handle for the file logging filter, when a file layer exists.
-    file_filter: Option<reload::Handle<EnvFilter, TerminalStack>>,
+    file_filter: Option<reload::Handle<Targets, TerminalStack>>,
     /// Keeps the file writer alive for the app lifetime.
     _file_guard: Option<Arc<FileGuard>>,
 }
@@ -865,15 +833,13 @@ impl TelemetryHandles {
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError::InvalidFilter`] when the baseline level cannot
-    /// form a filter, [`TelemetryError::InvalidDirective`] when a directive of
-    /// the configuration cannot be parsed, or [`TelemetryError::Reload`] when
-    /// the reload itself fails. The previous filter stays active either way.
+    /// Returns [`TelemetryError::Reload`] when the reload itself fails. The
+    /// previous filter stays active either way.
     pub fn reload_logging_config(
         &self,
         logging_config: &LoggingConfig,
     ) -> Result<(), TelemetryError> {
-        reload_filter(&self.logging_filter, logging_config.build_env_filter()?)
+        reload_filter(&self.logging_filter, logging_config.build_targets())
     }
 
     /// Reload the file logging filter from a [`LoggingConfig`]. Does nothing
@@ -889,7 +855,7 @@ impl TelemetryHandles {
         let Some(handle) = &self.file_filter else {
             return Ok(());
         };
-        reload_filter(handle, file_logging_config.build_env_filter()?)
+        reload_filter(handle, file_logging_config.build_targets())
     }
 }
 
@@ -903,26 +869,6 @@ impl TelemetryHandles {
 /// the failure, so a caller can show a precise message.
 #[derive(Debug, thiserror::Error)]
 pub enum TelemetryError {
-    /// A complete `RUST_LOG`-style filter string could not be parsed.
-    #[error("invalid logging filter `{filter}`: {source}")]
-    InvalidFilter {
-        /// The rejected filter string.
-        filter: String,
-        /// The underlying parse error.
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-
-    /// One `target=level` directive could not be parsed.
-    #[error("invalid logging directive `{directive}`: {source}")]
-    InvalidDirective {
-        /// The rejected directive.
-        directive: String,
-        /// The underlying parse error.
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-
     /// A live filter reload failed.
     #[error("failed to reload the logging filter: {error}")]
     Reload {
@@ -1093,15 +1039,16 @@ const MODULE_FIELD_NAMES: &[&str] = &["module", "extension"];
 ///   skips. The module only logs such unknown-value notices.
 const IGNORED_LOG_TARGETS: &[&str] = &["wgpu_hal::vulkan::conv"];
 
-/// Applies `style` to `text` when the writer accepts ANSI escapes, and returns
-/// the text unchanged otherwise.
-fn paint(
-    accepts_ansi: bool,
-    text: &str,
-    style: impl FnOnce(&str) -> colored::ColoredString,
-) -> String {
-    if accepts_ansi {
-        style(text).to_string()
+/// Applies `style` to `text` when the writer accepts ANSI escapes and the
+/// process writes to a terminal, and returns the text unchanged otherwise.
+///
+/// Both halves are needed. The layer knows whether it was built for escapes,
+/// and the terminal layer is always built for them, so on its own it would put
+/// escape codes into a log that was redirected to a file - which is what the
+/// suites read and match on.
+fn paint(accepts_ansi: bool, text: &str, style: impl FnOnce(&str) -> StyledText) -> String {
+    if accepts_ansi && should_colour() {
+        style(text).to_ansi_string()
     } else {
         text.to_string()
     }
@@ -1117,8 +1064,8 @@ fn paint(
 /// Returns [`TelemetryError::Reload`] when the subscriber refuses the new
 /// filter; the old filter stays active.
 fn reload_filter<S>(
-    handle: &reload::Handle<EnvFilter, S>,
-    filter: EnvFilter,
+    handle: &reload::Handle<Targets, S>,
+    filter: Targets,
 ) -> Result<(), TelemetryError> {
     handle
         .reload(filter)
@@ -1138,22 +1085,22 @@ mod tests {
     /// The default engine configuration builds a strict, usable filter.
     #[test]
     fn default_engine_config_builds_a_strict_filter() {
-        let filter = LoggingConfig::default_engine()
-            .build_env_filter()
-            .expect("default directives must be valid");
+        let filter = LoggingConfig::default_engine().build_targets();
         let rendered = format!("{filter}");
         assert!(rendered.contains("engine::dev"));
         assert!(rendered.contains("engine::rendering"));
         assert!(rendered.contains("wgpu"));
     }
 
-    /// Invalid directives are rejected instead of silently ignored.
+    /// An empty configuration keeps its baseline level for every target.
     #[test]
-    fn invalid_directives_are_rejected() {
+    fn the_baseline_level_applies_to_every_target() {
         use tracing::level_filters::LevelFilter;
-        // A target containing a second `=` cannot form a directive.
-        let logging_config = LoggingConfig::new().with_directive("a=b=c", LevelFilter::INFO);
-        assert!(logging_config.build_env_filter().is_err());
+        let filter = LoggingConfig::new()
+            .with_baseline(LevelFilter::WARN)
+            .build_targets();
+        assert!(filter.would_enable("any::target", &Level::WARN));
+        assert!(!filter.would_enable("any::target", &Level::INFO));
     }
 
     /// The terminal formatter renders level, target, and message text.
@@ -1308,6 +1255,38 @@ mod tests {
         tracing::subscriber::with_default(subscriber, emit);
         let output = captured.lock().unwrap().clone();
         output
+    }
+
+    /// A layer built for escapes still writes plain text when the process
+    /// output is not a terminal, so a redirected log stays matchable by the
+    /// suites.
+    #[test]
+    fn an_ansi_layer_writes_plain_text_without_a_terminal() {
+        if should_colour() {
+            // A developer running the tests from a terminal sees colour, and
+            // this expectation does not apply.
+            return;
+        }
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(String::new()));
+        let writer = CapturingMakeWriter(Arc::clone(&captured));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_ansi(true)
+                .event_format(EngineTerminalFormatter::new().without_timestamps()),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: telemetry_target::EDITOR,
+                posture = "loading",
+                "splash shown"
+            );
+        });
+        let output = captured.lock().unwrap().clone();
+        assert!(output.contains(r#"posture="loading""#), "{output:?}");
+        assert!(!output.contains('\u{1b}'), "{output:?}");
     }
 
     /// A plain block renders exactly: heading inline, body below, nothing
@@ -1473,21 +1452,20 @@ mod tests {
         use tracing::level_filters::LevelFilter;
         let filter = LoggingConfig::default_engine()
             .with_directive("engine::rendering", LevelFilter::DEBUG)
-            .build_env_filter()
-            .unwrap();
+            .build_targets();
         let rendered = format!("{filter}");
         assert!(rendered.contains("engine::rendering=debug"), "{rendered}");
         assert!(!rendered.contains("engine::rendering=info"), "{rendered}");
     }
 
-    /// A fresh `LoggingConfig` parses and emits a filter string.
+    /// A fresh `LoggingConfig` builds a filter naming every directive.
     #[test]
-    fn logging_config_round_trips_through_env_filter() {
+    fn logging_config_round_trips_through_targets() {
         use tracing::level_filters::LevelFilter;
         let logging_config = LoggingConfig::new()
             .with_directive("engine::rendering", LevelFilter::DEBUG)
             .with_directive("wgpu", LevelFilter::WARN);
-        let filter = logging_config.build_env_filter().unwrap();
+        let filter = logging_config.build_targets();
         let rendered = format!("{filter}");
         assert!(rendered.contains("engine::rendering"));
         assert!(rendered.contains("wgpu"));
@@ -1540,8 +1518,7 @@ mod tests {
         );
     }
 
-    /// The reload handles reject invalid filters strictly and, with a file
-    /// layer installed, reload the file filter too.
+    /// The reload handles work for the terminal and file layers at once.
     ///
     /// This test and the concurrency test both install the process-wide
     /// subscriber, so both use a file layer and either may be the one that
@@ -1563,14 +1540,11 @@ mod tests {
             .expect("telemetry install should succeed");
         assert!(handles.file_filter.is_some());
 
-        // A valid configuration reloads both layers; an unparsable directive is
-        // refused and leaves the live filters alone.
-        assert!(handles.reload_logging_config(&LoggingConfig::new()).is_ok());
-        assert!(handles.reload_file_config(&LoggingConfig::new()).is_ok());
-        let broken =
-            LoggingConfig::new().with_directive("a=b=c", tracing::level_filters::LevelFilter::INFO);
-        assert!(handles.reload_logging_config(&broken).is_err());
-        assert!(handles.reload_file_config(&broken).is_err());
+        // A second configuration reloads both layers.
+        let narrower =
+            LoggingConfig::new().with_baseline(tracing::level_filters::LevelFilter::WARN);
+        assert!(handles.reload_logging_config(&narrower).is_ok());
+        assert!(handles.reload_file_config(&narrower).is_ok());
         let _ = std::fs::remove_dir_all(directory);
     }
 

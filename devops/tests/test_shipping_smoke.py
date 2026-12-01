@@ -90,7 +90,8 @@ SHIPPING_BINARY = (
     / ("pill_standalone.exe" if os.name == "nt" else "pill_standalone")
 )
 
-# The host prints this once it is running frames: `Heartbeat | fps=… entity_count=…`.
+# The player's frame-statistics line (`Heartbeat | fps=… entity_count=…`),
+# printed once the loop is running frames.
 FRAME_TOKEN = "Heartbeat"
 
 # The example project's own output, which only appears if `project::init` ran

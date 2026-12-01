@@ -75,9 +75,9 @@ PROJECT_SOURCE = THEMED_PROJECT_LIB_RS
 HOST_POSTURE = HOST_DEV_HOT_PATCH
 
 # Host log lines this suite asserts on (`pill_project_ui`, `pill_ui_kit`).
-FONTS_INSTALLED_TOKEN = "[ui] fonts installed"
-THEME_APPLIED_TOKEN = "[ui] theme applied"
-THEME_REFUSED_TOKEN = "[ui] theme refused"
+FONTS_INSTALLED_TOKEN = "fonts installed"
+THEME_APPLIED_TOKEN = "theme applied"
+THEME_REFUSED_TOKEN = "theme refused"
 
 APPLIED_PATTERN = re.compile(
     log_layout.message_then_fields_pattern(

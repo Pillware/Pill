@@ -167,7 +167,7 @@ pub fn open_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> 
         components = scene_load.components,
         unknown_components = scene_load.unknown_components.len(),
         unresolved_references = scene_load.unresolved_references,
-        "[editor] scene opened"
+        "scene opened"
     );
     Ok(scene_load)
 }
@@ -227,7 +227,7 @@ pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene,
             target: telemetry_target::EDITOR,
             count = save_report.skipped_fields.len(),
             fields = save_report.skipped_fields.join(", ").as_str(),
-            "[editor] scene fields not written"
+            "scene fields not written"
         );
     }
     // A component the field layer cannot reach is left out of the file, so
@@ -238,7 +238,7 @@ pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene,
             target: telemetry_target::EDITOR,
             count = save_report.skipped_components.len(),
             components = save_report.skipped_components.join(", ").as_str(),
-            "[editor] scene components not written"
+            "scene components not written"
         );
     }
 
@@ -288,7 +288,7 @@ pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene,
         guid = %saved_scene.guid,
         entities = document.entities.len(),
         components = save_report.components,
-        "[editor] scene saved"
+        "scene saved"
     );
     Ok(saved_scene)
 }

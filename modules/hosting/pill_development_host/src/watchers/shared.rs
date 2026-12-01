@@ -645,4 +645,59 @@ mod tests {
             b"src/caf\xe9.rs"
         ))));
     }
+
+    /// A save inside a subdirectory of the watched tree has to reach the
+    /// reload trigger, not only a save beside the watch root: the editor shell
+    /// keeps its tab sources one level down (`src/shell/tab_entities.rs`) and
+    /// a live patch for them is what the editor's own suite waits for.
+    #[test]
+    fn a_save_in_a_subdirectory_reaches_the_trigger() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+        // `Instant` is the module's `pill_core::platform::Instant`: the workspace
+        // bans `std::time::Instant` outside the platform layer, and a test is no
+        // exception.
+        use std::time::Duration;
+
+        let root =
+            std::env::temp_dir().join(format!("pill-watcher-recursive-{}", std::process::id()));
+        let nested = root.join("shell");
+        std::fs::create_dir_all(&nested).expect("the temporary tree is creatable");
+        let source = nested.join("tab_entities.rs");
+        std::fs::write(&source, "fn tab() {}\n").expect("the source file is writable");
+
+        let generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = Arc::clone(&generation);
+        let accept_root = root.clone();
+        spawn_settled_watcher(
+            root.clone(),
+            "recursive-probe",
+            "file watcher error",
+            is_relevant_event,
+            move |path| is_relevant_path(path, &accept_root),
+            move |_root, _paths| {
+                worker_generation.fetch_add(1, Ordering::Release);
+                true
+            },
+        )
+        .expect("the watcher starts over an existing tree");
+
+        // A save reaches the watcher through the platform's own notification
+        // queue, so the assertion polls instead of asserting once.
+        std::fs::write(&source, "fn tab() { /* edited */ }\n")
+            .expect("the source file is writable");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if generation.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let fired = generation.load(Ordering::Acquire);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            fired > 0,
+            "a save in a subdirectory of the watched tree has to start a reload"
+        );
+    }
 }

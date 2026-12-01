@@ -146,7 +146,7 @@ fn load(png: &[u8]) -> Option<Icon> {
             warn!(
                 target: telemetry_target::EDITOR,
                 reason = %reason,
-                "[editor] the window icon did not load"
+                "the window icon did not load"
             );
             None
         }
@@ -242,7 +242,7 @@ mod macos_dock_icon {
         let Some(main_thread) = MainThreadMarker::new() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] the dock icon was not set: the call is off the main thread"
+                "the dock icon was not set: the call is off the main thread"
             );
             return;
         };
@@ -252,7 +252,7 @@ mod macos_dock_icon {
         let Some(icon_image) = NSImage::initWithData(NSImage::alloc(), &icon_data) else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] the dock icon was not set: AppKit could not read the embedded icns"
+                "the dock icon was not set: AppKit could not read the embedded icns"
             );
             return;
         };
@@ -265,7 +265,7 @@ mod macos_dock_icon {
         unsafe { application.setApplicationIconImage(Some(&icon_image)) };
         debug!(
             target: telemetry_target::EDITOR,
-            "[editor] dock icon set"
+            "dock icon set"
         );
     }
 }
@@ -392,17 +392,17 @@ mod wayland_icon {
         match send_toplevel_icon(wayland_display.display, toplevel_pointer) {
             Ok(ToplevelIconOutcome::Sent) => debug!(
                 target: telemetry_target::EDITOR,
-                "[editor] wayland toplevel icon set"
+                "wayland toplevel icon set"
             ),
             Ok(ToplevelIconOutcome::NotOffered) => debug!(
                 target: telemetry_target::EDITOR,
                 app_id = APPLICATION_ID,
-                "[editor] the compositor offers no toplevel icons; the desktop entry for the app id names the icon"
+                "the compositor offers no toplevel icons; the desktop entry for the app id names the icon"
             ),
             Err(reason) => warn!(
                 target: telemetry_target::EDITOR,
                 reason = %reason,
-                "[editor] the wayland toplevel icon was not set"
+                "the wayland toplevel icon was not set"
             ),
         }
     }
@@ -559,7 +559,7 @@ mod wayland_icon {
                 target: telemetry_target::EDITOR,
                 path = %file_path.display(),
                 error = %error,
-                "[editor] the icon's shared memory file stays until the session ends"
+                "the icon's shared memory file stays until the session ends"
             );
         }
         // Step 3: the pixels, which the compositor maps from the descriptor.

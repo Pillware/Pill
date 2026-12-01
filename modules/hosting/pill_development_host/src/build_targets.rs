@@ -84,7 +84,7 @@ impl BuildTarget {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct TargetsSection {
-    targets: BTreeMap<String, serde_yaml::Value>,
+    targets: BTreeMap<String, serde_norway::Value>,
 }
 
 /// One target as the file spells it, before validation.
@@ -133,7 +133,7 @@ fn parse_section(text: &str) -> Result<BTreeMap<String, BuildTarget>, String> {
         return Ok(BTreeMap::new());
     }
     let section: TargetsSection =
-        serde_yaml::from_str(text).map_err(|error| format!("targets: {error}"))?;
+        serde_norway::from_str(text).map_err(|error| format!("targets: {error}"))?;
     let mut targets = BTreeMap::new();
     for (name, value) in section.targets {
         let target = validate(&name, value)?;
@@ -143,9 +143,9 @@ fn parse_section(text: &str) -> Result<BTreeMap<String, BuildTarget>, String> {
 }
 
 /// Validates one target's raw values.
-fn validate(name: &str, value: serde_yaml::Value) -> Result<BuildTarget, String> {
+fn validate(name: &str, value: serde_norway::Value) -> Result<BuildTarget, String> {
     let raw: RawBuildTarget =
-        serde_yaml::from_value(value).map_err(|error| format!("target '{name}': {error}"))?;
+        serde_norway::from_value(value).map_err(|error| format!("target '{name}': {error}"))?;
     let renderer = match raw.renderer {
         Some(renderer) if !renderer.trim().is_empty() => renderer,
         _ => return Err(format!("target '{name}': names no renderer")),

@@ -762,7 +762,7 @@ impl PillRenderer for Renderer {
                         target.presented = true;
                         info!(
                             target: telemetry_target::RENDERING,
-                            "[render] surface {id} first frame presented"
+                            "surface {id} first frame presented"
                         );
                     }
                 }
@@ -1250,7 +1250,7 @@ impl State {
             self.frames_since_ui_report = 0;
             info!(
                 target: telemetry_target::UI,
-                "[ui] surface={} draws={} vertices={}",
+                "surface={} draws={} vertices={}",
                 surface_id,
                 draw_count,
                 vertex_count
@@ -2234,7 +2234,7 @@ fn record_preview(renderer: &mut Renderer, frame: &RenderFrame, assets_manager: 
                     target: telemetry_target::RENDERING,
                     id = request.id,
                     reason,
-                    "[render] preview not drawn"
+                    "preview not drawn"
                 );
             } else {
                 continue;
@@ -2402,7 +2402,7 @@ fn draw_asset_preview(
         id,
         asset = asset_label,
         shader = shader_name,
-        "[render] preview drew"
+        "preview drew"
     );
     renderer.state.mesh_drawer.upload_instances(
         &renderer.state.device,

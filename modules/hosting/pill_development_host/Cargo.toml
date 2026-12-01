@@ -53,11 +53,11 @@ renderer_dependency_graph = { package = "pill_renderer", path = "../../extension
 libloading = "0.8"
 # The source and shader watchers, and the cooker the shader watcher runs - the
 # one the renderer's build script runs, so a runtime cook matches the build's.
-notify = "6"
+notify = "8"
 pill_assets = { path = "../../assets/pill_assets" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+serde_norway = "0.9"
 # TOML parsing and editing for the generated workspace-member manifest and for
 # reading a project's own Cargo.toml. A real parser replaces the string surgery
 # that used to model tables, renames and arrays by hand.

@@ -89,7 +89,7 @@ mod platform {
         let Some(hwnd) = super::hwnd(window) else {
             debug!(
                 target: telemetry_target::EDITOR,
-                "[editor] the window's frame was skipped: it has no HWND"
+                "the window's frame was skipped: it has no HWND"
             );
             return;
         };
@@ -105,7 +105,7 @@ mod platform {
             debug!(
                 target: telemetry_target::EDITOR,
                 error = %error,
-                "[editor] the window's corners stay square"
+                "the window's corners stay square"
             );
         }
         // Step 2: the one-pixel border, in the theme's own line colour.
@@ -114,13 +114,13 @@ mod platform {
             debug!(
                 target: telemetry_target::EDITOR,
                 error = %error,
-                "[editor] the window keeps no border"
+                "the window keeps no border"
             );
         }
         debug!(
             target: telemetry_target::EDITOR,
             border = %format!("#{:02x}{:02x}{:02x}", border.r(), border.g(), border.b()),
-            "[editor] window frame applied"
+            "window frame applied"
         );
     }
 

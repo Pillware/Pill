@@ -69,7 +69,7 @@ fn init_telemetry() -> pill_core::telemetry::capture::LogBuffer {
     {
         // This message cannot go through the logger, because it reports that
         // the logger itself did not install.
-        eprintln!("[editor] telemetry setup failed: {error}");
+        eprintln!("telemetry setup failed: {error}");
     }
     log_buffer
 }

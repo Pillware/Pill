@@ -435,7 +435,8 @@ impl ProjectSettings {
         let (project, local) = read_documents(project_directory)?;
         let project_path = project_directory.join(PROJECT_SETTINGS_FILE);
         let project_text = read_settings_text(&project_path)?;
-        let metadata: ProjectMetadataFile = serde_yaml::from_str(&project_text).unwrap_or_default();
+        let metadata: ProjectMetadataFile =
+            serde_norway::from_str(&project_text).unwrap_or_default();
 
         // Step 2b: the `targets:` map, which is not a scalar setting and so is
         // read on its own. A broken entry names its target and its key instead

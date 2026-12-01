@@ -618,7 +618,7 @@ fn fixture_press(
                 target: telemetry_target::EDITOR,
                 element,
                 selected = selected.len(),
-                "[editor] element press taken by the fixture"
+                "element press taken by the fixture"
             );
             tools::PressResponse::Consume
         }
@@ -658,7 +658,7 @@ fn fixture_selection_changed(entity: Entity, previous: &[u64], current: &[u64], 
         entity = %entity,
         before = previous.len(),
         after = current.len(),
-        "[editor] fixture selection changed"
+        "fixture selection changed"
     );
 }
 

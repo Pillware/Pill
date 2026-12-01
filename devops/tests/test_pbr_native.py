@@ -61,10 +61,10 @@ def main():
     def wait_for_frame_statistic(seen: int, timeout: float) -> bool:
         """True once the frontend logs a frame-statistic line past `seen`.
 
-        `Heartbeat | fps=… entity_count=…` is printed every few seconds while
-        the loop presents, and the shipping smoke test waits for it too. It is
-        the only success-side token the frontend emits, so it is what shows the
-        resize did not kill it.
+        `Heartbeat | fps=… entity_count=…` is printed by the player every few
+        seconds while the loop presents, and the shipping smoke test waits for
+        it too. It is the only success-side token the loop emits, so it is what
+        shows the resize did not kill it.
         """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -83,7 +83,7 @@ def main():
             deadline = time.monotonic() + args.timeout
             while time.monotonic() < deadline:
                 text = log_path.read_text(encoding="utf-8", errors="replace")
-                if "[render] First frame: Presented; camera=true" in text:
+                if "First frame: Presented; camera=true" in text:
                     break
                 if process.poll() is not None:
                     raise RuntimeError(f"frontend exited {process.returncode} before presenting\n{text[-6000:]}")

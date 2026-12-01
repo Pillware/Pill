@@ -35,7 +35,6 @@
 
 // Standard library
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
 use std::time::SystemTime;
 
 // External crates
@@ -429,10 +428,11 @@ impl PreviewRenderer {
         if let Some(view) = self.texture_sources.fresh_value(path, modified) {
             return Some((view, self.sampler.clone()));
         }
-        let decoded = image::open(Path::new(path)).ok()?.to_rgba8();
+        let source_bytes = std::fs::read(path).ok()?;
+        let (pixels, width, height) = pill_rendering::decode_rgba8(&source_bytes).ok()?;
         let size = wgpu::Extent3d {
-            width: decoded.width(),
-            height: decoded.height(),
+            width,
+            height,
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -452,11 +452,11 @@ impl PreviewRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            decoded.as_raw(),
+            &pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(decoded.width() * 4),
-                rows_per_image: Some(decoded.height()),
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
             },
             size,
         );
@@ -480,7 +480,7 @@ impl PreviewRenderer {
             dropped = dropped.len(),
             bytes = self.texture_sources.bytes,
             cache = "source",
-            "[render] preview cache trimmed"
+            "preview cache trimmed"
         );
     }
 
@@ -615,7 +615,7 @@ impl PreviewRenderer {
                 pill_core::warn!(
                     target: telemetry_target::RENDERING,
                     request = id,
-                    "[render] preview readback failed; the request is refused"
+                    "preview readback failed; the request is refused"
                 );
                 self.in_flight_request_id = None;
                 self.refuse(id);

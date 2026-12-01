@@ -196,19 +196,19 @@ fn guid_of(path: &Path) -> Option<String> {
 /// A guid is hex, so a value of only digits reads back as a number: both forms
 /// name the same asset, and a scan that took only one would miss half the
 /// guids in a project.
-fn guid_text(value: Option<&serde_yaml::Value>) -> Option<String> {
+fn guid_text(value: Option<&serde_norway::Value>) -> Option<String> {
     match value? {
-        serde_yaml::Value::String(text) if !text.is_empty() => Some(text.clone()),
-        serde_yaml::Value::Number(number) => Some(number.to_string()),
+        serde_norway::Value::String(text) if !text.is_empty() => Some(text.clone()),
+        serde_norway::Value::Number(number) => Some(number.to_string()),
         _ => None,
     }
 }
 
 /// One asset file, read as YAML.
-fn read_asset(path: &Path) -> Result<serde_yaml::Value, String> {
+fn read_asset(path: &Path) -> Result<serde_norway::Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("{} does not read: {error}", path.display()))?;
-    serde_yaml::from_str(&text)
+    serde_norway::from_str(&text)
         .map_err(|error| format!("{} does not parse: {error}", path.display()))
 }
 
@@ -274,7 +274,7 @@ fn scan_pass(
 ) -> Result<(), String> {
     let value = read_asset(path)?;
     let asset = value.get("asset");
-    if asset.and_then(|asset| asset.get("enabled")) == Some(&serde_yaml::Value::Bool(false)) {
+    if asset.and_then(|asset| asset.get("enabled")) == Some(&serde_norway::Value::Bool(false)) {
         scan.notes.push(format!(
             "{}: the pass is switched off, so it asks for nothing",
             relative(assets, path)
@@ -441,7 +441,7 @@ pub fn target_limits(project_root: &Path, name: &str) -> Result<TargetDefinition
     let settings = project_root.join("project_settings.yaml");
     let text = std::fs::read_to_string(&settings)
         .map_err(|error| format!("{} does not read: {error}", settings.display()))?;
-    let value: serde_yaml::Value = serde_yaml::from_str(&text)
+    let value: serde_norway::Value = serde_norway::from_str(&text)
         .map_err(|error| format!("{} does not parse: {error}", settings.display()))?;
     let target = value
         .get("targets")
@@ -465,7 +465,7 @@ pub fn target_limits(project_root: &Path, name: &str) -> Result<TargetDefinition
     })?;
     let overrides = profile_override(target.get("profile_overrides"))?;
     let accept_fallbacks = match target.get("accept_fallbacks") {
-        Some(serde_yaml::Value::Sequence(names)) => names
+        Some(serde_norway::Value::Sequence(names)) => names
             .iter()
             .map(|name| {
                 name.as_str()
@@ -492,7 +492,7 @@ pub fn target_limits(project_root: &Path, name: &str) -> Result<TargetDefinition
 }
 
 /// The single limits a target changes on its profile.
-fn profile_override(value: Option<&serde_yaml::Value>) -> Result<ProfileOverride, String> {
+fn profile_override(value: Option<&serde_norway::Value>) -> Result<ProfileOverride, String> {
     let mut overrides = ProfileOverride::default();
     let Some(value) = value else {
         return Ok(overrides);

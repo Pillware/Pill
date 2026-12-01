@@ -117,7 +117,7 @@ pub fn settle_pass(
             pill_core::info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name().as_str(),
-                "[editor] popout moved"
+                "popout moved"
             );
         }
     }
@@ -140,14 +140,14 @@ pub fn settle_pass(
                 target: telemetry_target::EDITOR,
                 tab = tab.name().as_str(),
                 view = tab.scene_view().unwrap_or_default(),
-                "[editor] scene view added"
+                "scene view added"
             );
             viewer.requests.pending_tab = Some(tab);
         } else {
             pill_core::warn!(
                 target: telemetry_target::EDITOR,
                 limit = pill_editor_core::boundary::SCENE_VIEWS_MAX,
-                "[editor] scene view refused: the view limit is reached"
+                "scene view refused: the view limit is reached"
             );
         }
     }

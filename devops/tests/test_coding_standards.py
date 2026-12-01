@@ -2257,13 +2257,13 @@ def self_test() -> int:
         (
             "a field named message fails",
             "modules/hosting/acme/src/lib.rs",
-            'warn!(target: telemetry_target::EDITOR, message = text.as_str(), "[editor] command failed");\n',
+            'warn!(target: telemetry_target::EDITOR, message = text.as_str(), "command failed");\n',
             1,
         ),
         (
             "a field whose name ends in message passes",
             "modules/hosting/acme/src/lib.rs",
-            'warn!(target: telemetry_target::EDITOR, error_message = text.as_str(), "[editor] command failed");\n',
+            'warn!(target: telemetry_target::EDITOR, error_message = text.as_str(), "command failed");\n',
             0,
         ),
         (

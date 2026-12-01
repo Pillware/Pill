@@ -69,17 +69,15 @@ pub const EAR_SEPARATION: f32 = 1.0;
 /// does restore.
 #[resource(play_state = "keep")]
 pub struct AudioManager {
-    /// The output stream. Nothing reads it after construction, but dropping it
-    /// silences every sink, so it is held for its lifetime alone.
-    _stream: rodio::OutputStream,
-    /// Handle used to build sinks against the stream. Also handed out by
-    /// [`AudioManager::stream_handle`].
-    stream_handle: rodio::OutputStreamHandle,
-    /// Non-positional sinks, indexed by the sink index a source stores in
+    /// The output device's sink. Nothing reads it after construction, but
+    /// dropping it silences every player, so it is held for its lifetime
+    /// alone.
+    _stream: rodio::MixerDeviceSink,
+    /// Non-positional players, indexed by the sink index a source stores in
     /// [`AudioSourceComponent::sink`].
-    ambient_sinks: Vec<rodio::Sink>,
-    /// Positional sinks, indexed the same way.
-    spatial_sinks: Vec<rodio::SpatialSink>,
+    ambient_sinks: Vec<rodio::Player>,
+    /// Positional players, indexed the same way.
+    spatial_sinks: Vec<rodio::SpatialPlayer>,
     /// Indices of the ambient sinks that no source holds.
     free_ambient_sink_indices: Vec<u32>,
     /// Indices of the spatial sinks that no source holds.
@@ -234,25 +232,22 @@ impl AudioManager {
     /// manager, and [`crate::audio_system`] only drains queued sound loads.
     pub fn new(ambient_sink_count: usize, spatial_sink_count: usize) -> Option<Self> {
         // Step 1: Open the default output device.
-        let (stream, stream_handle) = rodio::OutputStream::try_default().ok()?;
+        let stream = rodio::DeviceSinkBuilder::open_default_sink().ok()?;
 
-        // Step 2: Build one sink per voice in each pool.
+        // Step 2: Build one player per voice in each pool.
         let mut ambient_sinks = Vec::with_capacity(ambient_sink_count);
         for _ in 0..ambient_sink_count {
-            ambient_sinks.push(rodio::Sink::try_new(&stream_handle).ok()?);
+            ambient_sinks.push(rodio::Player::connect_new(stream.mixer()));
         }
 
         let mut spatial_sinks = Vec::with_capacity(spatial_sink_count);
         for _ in 0..spatial_sink_count {
-            spatial_sinks.push(
-                rodio::SpatialSink::try_new(
-                    &stream_handle,
-                    [0.0, 0.0, 0.0],
-                    [-EAR_SEPARATION, 0.0, 0.0],
-                    [EAR_SEPARATION, 0.0, 0.0],
-                )
-                .ok()?,
-            );
+            spatial_sinks.push(rodio::SpatialPlayer::connect_new(
+                stream.mixer(),
+                [0.0, 0.0, 0.0],
+                [-EAR_SEPARATION, 0.0, 0.0],
+                [EAR_SEPARATION, 0.0, 0.0],
+            ));
         }
 
         // Step 3: Fill the free lists back to front, so `pop` hands out index
@@ -262,7 +257,6 @@ impl AudioManager {
 
         Some(Self {
             _stream: stream,
-            stream_handle,
             ambient_sinks,
             spatial_sinks,
             free_ambient_sink_indices,
@@ -342,11 +336,11 @@ impl AudioManager {
             SoundType::Ambient => self
                 .ambient_sinks
                 .get(sink_index as usize)
-                .is_none_or(rodio::Sink::empty),
+                .is_none_or(rodio::Player::empty),
             SoundType::Spatial => self
                 .spatial_sinks
                 .get(sink_index as usize)
-                .is_none_or(rodio::SpatialSink::empty),
+                .is_none_or(rodio::SpatialPlayer::empty),
         }
     }
 
@@ -433,11 +427,6 @@ impl AudioManager {
             pooled_sink.set_left_ear_position(left_ear_position);
             pooled_sink.set_right_ear_position(right_ear_position);
         }
-    }
-
-    /// Returns the stream handle, for code that builds its own sinks.
-    pub fn stream_handle(&self) -> &rodio::OutputStreamHandle {
-        &self.stream_handle
     }
 
     /// Returns how many sinks of each kind are unassigned, as

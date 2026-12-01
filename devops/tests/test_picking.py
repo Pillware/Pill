@@ -57,7 +57,7 @@ CENTER_HIT_TOKEN = "[pick test] center: Entity("
 CORNER_TOKEN = "[pick test] corner:"
 CORNER_NOTHING_TOKEN = "[pick test] corner: Nothing"
 OUTLINED_TOKEN = "[pick test] outlined"
-FRAME_STATISTICS_TOKEN = "FPS"
+FRAME_STATISTICS_TOKEN = "Heartbeat"
 GPU_ERROR_TOKEN = "GPU error"
 
 STARTUP_TIMEOUT = 600

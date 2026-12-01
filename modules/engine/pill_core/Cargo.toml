@@ -52,7 +52,7 @@ pill_core_macros = { path = "../pill_core_macros" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
-colored = "2"
+miette = { version = "7", features = ["derive"] }
 # The local date and time in log lines. `clock` reads the time zone on every
 # target; the web build adds `wasmbind` below to read it from the browser.
 chrono = { version = "0.4", default-features = false, features = [
@@ -75,14 +75,18 @@ rayon = "1.10"
 # `SubscriberInitExt::init`; the bridge is owned explicitly in the telemetry
 # builder instead, so it is installed exactly once and its failure is reported
 # as a no-op rather than a panic.
+#
+# The filter is `Targets`, not `EnvFilter`: `LoggingConfig` holds typed levels
+# and turns them into targets directly, so nothing parses a directive string
+# and the regex engine (`regex-automata`, `regex-syntax`, `matchers`) that
+# `env-filter` needs is not compiled. `json` is off for the same reason: no
+# layer emits JSON and nothing here asks for it.
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "smallvec",
     "fmt",
     "ansi",
     "std",
     "registry",
-    "env-filter",
-    "json",
 ] }
 tracing-tracy = { version = "0.11", optional = true }
 tracy-client = { version = "0.18", optional = true }
@@ -96,12 +100,16 @@ metrics = { version = "0.24", optional = true }
 # could not be found". Requesting here every feature any host, module or project
 # build adds keeps pill_core's resolution identical in all of them, so the host
 # does not need the renderer crates in its own graph. None of these crates is
-# used directly. Measured with `local/temp/pill_core_feature_union.py`; extend
-# the list if a new module adds a feature to pill_core's tree. The editor is
-# the other source: the egui editor's stack (W-0017) unions `serde`'s `rc`,
-# `ahash`'s `no-rng`+`serde` and `ttf-parser`'s `gvar-alloc`; the retired
-# dioxus editor used to union `either/std`, `proc-macro2`'s `span-locations`,
-# `syn`'s `full`+`visit-mut` and `time/macros`, which stay pinned.
+# used directly.
+#
+# A pin only stabilizes anything when another crate in the build asks for the
+# same crate; one nothing else reaches is compile cost and nothing else.
+# `test_engine_feature_drift.py` reports a pin that reaches nothing by any path
+# other than the one this manifest draws, and names the crate path that keeps
+# each live pin alive. The editor's stack unions `serde`'s `rc`, `smallvec`'s
+# four features and `ahash`'s `no-rng`+`serde`; the retired dioxus editor's
+# `either/std`, `proc-macro2`'s `span-locations`, `syn`'s `full`+`visit-mut`
+# and `time`'s `macros` pins reached nothing and are gone.
 bytemuck = { version = "1", features = [
     "aarch64_simd",
     "derive",
@@ -109,26 +117,25 @@ bytemuck = { version = "1", features = [
     "min_const_generics",
     "wasm_simd",
 ] }
+# `ahash` stays because the egui editor's stack asks for `no-rng` + `serde`
+# while a module or game build reaches the same crate through `epaint` without
+# them. Removing this pin is measured, not guessed: with it gone the drift
+# check reports `ahash` differing in `pill_engine_core`, `pill_ui_frame` and
+# `pill_ui_theme` in 42 builds per posture.
 ahash = { version = "0.8", features = ["no-rng", "serde"] }
-# `bitflags` and `miniz_oxide` joined on 2026-11-06, from the same incident: a
-# windowed host and a module build resolved them differently and every module
-# failed to load on Linux with `undefined symbol` (the diagnosis then named the
-# two `libpill_core.so` builds). `bitflags/serde` comes from the UI/renderer
-# stack the host links and a module build does not; `miniz_oxide/simd` is
-# reached from `miette` -> `backtrace`, and only the host's graph asked for it.
-# Both are portable, so they are pinned everywhere. `simd-adler32` is the
-# optional dependency `miniz_oxide/simd` turns on: `miniz_oxide` asks for it
-# with `default-features = false`, while the host's graph asks for it with its
-# defaults, so it is pinned with them too.
-bitflags = { version = "2", features = ["serde"] }
-miniz_oxide = { version = "0.8", features = ["simd"] }
-simd-adler32 = "0.3"
+# `bitflags`, `miniz_oxide` and `simd-adler32` were pinned on 2026-11-06 after
+# a Linux-only drift, when `miette`'s `backtrace` and the UI stack reached them
+# differently in a host and a module build. Neither crate is in this dylib's
+# target-side tree any more - the graphical `miette` renderer left, and nothing
+# else here pulls them - so `dependency_survey.py pins` reports all three as
+# reaching nothing and cargo's own `unused_dependencies` lint names two of
+# them. They are removed rather than kept: a pin only stabilizes a symbol hash
+# for a crate that is in the tree by some other path.
 crossbeam-utils = "0.8"
 either = { version = "1", features = ["std", "use_std"] }
 libm = { version = "0.2", features = ["arch"] }
 memchr = "2"
 num-traits = { version = "0.2", features = ["i128", "libm", "std"] }
-proc-macro2 = { version = "1", features = ["span-locations"] }
 serde_core = { version = "1", features = ["alloc"] }
 # `const_new` joined in W-0004 Stage 7, when `pill_ui`'s icon tree reached it
 # through `kurbo` and the host posture included `pill_ui` while a module build
@@ -145,9 +152,6 @@ smallvec = { version = "1", features = [
     "serde",
     "union",
 ] }
-syn = { version = "3", features = ["full", "visit-mut"] }
-time = { version = "0.3", features = ["macros"] }
-ttf-parser = { version = "0.25", features = ["gvar-alloc", "no-std-float"] }
 
 # Three `windows-sys` pins (0.59, 0.60, 0.61) stood here until 2026-10-06;
 # they are gone for cost, not for drift: `test_engine_feature_drift.py` passes
@@ -155,7 +159,7 @@ ttf-parser = { version = "0.25", features = ["gvar-alloc", "no-std-float"] }
 # all. Every hot patch links this crate's dylib, and each pinned version made
 # rustc generate one import library per DLL its features name - 68 per patch
 # link against 24 through the crates that genuinely use windows-sys
-# (colored -> 0.59; terminal_size, nu-ansi-term, winapi-util -> 0.61). That
+# (nu-ansi-term and winapi-util -> 0.61). That
 # cost ~100-160 ms of `rustc` link setup on every patch. Before re-adding any
 # pin here, count the `_imports_indirect.lib` entries in a patch link and keep
 # it near 24.
@@ -166,30 +170,26 @@ ttf-parser = { version = "0.25", features = ["gvar-alloc", "no-std-float"] }
 # one stopped, and the drift check failed. The feature alone costs nothing -
 # it names `kernel32`, which the rest of this tree already links - while the
 # whole version would cost the 68 import libraries above.
+#
+# Three more features joined for the same reason when the development host
+# moved to `notify` 8: its Windows watcher asks for `Win32_System_IO`,
+# `Win32_System_Threading` and `Win32_System_WindowsProgramming`, and without
+# them the host's `windows-sys` resolution drifted from a module build's (the
+# drift check named all three on `pill_core` and four dependents). They name
+# `kernel32` too.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }
 
-# `miette`'s `fancy` feature pulls `terminal_size`, whose `rustix` call has no
-# implementation for `espidf` targets. The device keeps the graphical handler
-# (`fancy-base` is shared) but drops the terminal-size and backtrace probes.
-[target.'cfg(target_os = "espidf")'.dependencies]
-miette = { version = "7", features = ["derive", "fancy-no-syscall"] }
-
-[target.'cfg(not(target_os = "espidf"))'.dependencies]
-miette = { version = "7", features = ["derive", "fancy"] }
-
-# The platform layer (`src/platform`) on native: the rolling log file and
-# blocking on a future.
+# The platform layer (`src/platform`) on native: blocking on a future. The
+# rolling log file is written by this crate itself (`platform/log_output`), so
+# no logging appender and no second date library are compiled here.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
-
-# The daily rolling log file needs `symlink`, which the ESP-IDF C runtime does
-# not provide, so the device shares the web's no-file path (see
-# `platform::log_output`).
-[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "espidf")))'.dependencies]
-tracing-appender = "0.2"
 
 # The Unix half of the feature pin, added on 2026-11-06 for the Linux-only
 # drift that made every module fail to load with `undefined symbol`.
@@ -203,6 +203,11 @@ tracing-appender = "0.2"
 # named symbols the host's copies do not export. Naming the union here makes
 # every Unix posture resolve the same build. None of these crates is used
 # directly.
+#
+# This table is `cfg(unix)` on purpose: the two crates are Linux's, and in the
+# `cfg(not(target_arch = "wasm32"))` table they were also built for Windows,
+# where they pin nothing and only cost compile time.
+[target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", features = ["extra_traits"] }
 rustix = { version = "1", features = [
     "event",

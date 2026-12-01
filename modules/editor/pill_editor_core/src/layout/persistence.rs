@@ -105,7 +105,7 @@ fn load_from_path(path: &Path) -> EditorDock {
                     path = %path.display(),
                     from = previous_schema_version,
                     to = LAYOUT_SCHEMA_VERSION,
-                    "[editor] layout migrated"
+                    "layout migrated"
                 );
                 dock
             }
@@ -183,7 +183,7 @@ fn reset_layout(path: &Path, reason: &str) {
         target: telemetry_target::EDITOR,
         path = %path.display(),
         reason,
-        "[editor] layout reset"
+        "layout reset"
     );
 }
 

@@ -145,7 +145,7 @@ pub fn panel_windows(
                     target: telemetry_target::EDITOR,
                     window = window.id.as_str(),
                     accepted,
-                    "[editor] panel modal answered"
+                    "panel modal answered"
                 );
                 window_session.answer = Some(PanelWindowAnswer {
                     window: window.id.clone(),

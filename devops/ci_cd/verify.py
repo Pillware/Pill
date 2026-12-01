@@ -445,6 +445,18 @@ STEPS: List[Step] = [
         paths=["Cargo.toml", "*/Cargo.toml", "Cargo.lock", "*/Cargo.lock", "modules/.cargo/*"],
     ),
     Step(
+        "crate-budget",
+        "External crate budget (each posture against its recorded set)",
+        # Static: reads `cargo tree --locked` for four postures and compares
+        # them with `devops/tests/crate_budget.json`. A new dependency fails
+        # here and is named, so it reaches the review as a line rather than as
+        # a slower build nobody attributed.
+        [[PYTHON, "devops/tests/test_crate_budget.py"]],
+        working_directory=REPOSITORY_ROOT,
+        quick=True,
+        paths=["Cargo.toml", "*/Cargo.toml", "Cargo.lock", "*/Cargo.lock"],
+    ),
+    Step(
         "extension-examples",
         "Extension examples (every one builds and runs headless)",
         # Discovery is the same glob the build sweep reads, and an empty

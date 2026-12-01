@@ -481,7 +481,7 @@ impl WebEditorApplication {
                 frames = self.frame_index,
                 entities,
                 systems,
-                "[editor] web frame"
+                "web frame"
             );
         }
         scene_window.request_redraw();
@@ -623,7 +623,7 @@ fn run_scripted_lines(engine: &mut pill_engine_core::Engine, lines: &[String]) {
                 target: telemetry_target::EDITOR,
                 command = line.as_str(),
                 reason = error.reason.as_str(),
-                "[editor] scripted command rejected"
+                "scripted command rejected"
             ),
         }
     }
@@ -657,7 +657,7 @@ fn run_scripted_command(
             info!(
                 target: telemetry_target::EDITOR,
                 paused = !paused,
-                "[editor] pause toggled"
+                "pause toggled"
             );
         }
         ScriptedCommand::Step => {
@@ -667,7 +667,7 @@ fn run_scripted_command(
             {
                 pending_commands.push(vec![EditorCommand::StepOnce]);
             }
-            info!(target: telemetry_target::EDITOR, "[editor] step queued");
+            info!(target: telemetry_target::EDITOR, "step queued");
         }
         ScriptedCommand::Play => queue_play_command(engine, EditorCommand::EnterPlay),
         ScriptedCommand::Stop => queue_play_command(engine, EditorCommand::ExitPlay),
@@ -686,7 +686,7 @@ fn run_scripted_command(
             {
                 pending_commands.push_recorded(vec![command], label, None);
             }
-            info!(target: telemetry_target::EDITOR, "[editor] new entity queued");
+            info!(target: telemetry_target::EDITOR, "new entity queued");
         }
         ScriptedCommand::EntityDelete => {
             let (entity, asset) = engine
@@ -697,7 +697,7 @@ fn run_scripted_command(
             let Some(entity) = entity else {
                 info!(
                     target: telemetry_target::EDITOR,
-                    "[editor] delete entity skipped nothing selected"
+                    "delete entity skipped nothing selected"
                 );
                 return;
             };
@@ -711,7 +711,7 @@ fn run_scripted_command(
             info!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
-                "[editor] delete entity queued"
+                "delete entity queued"
             );
         }
         ScriptedCommand::GizmoTool(mode) => {
@@ -765,7 +765,7 @@ fn run_scripted_command(
                 target: telemetry_target::EDITOR,
                 entities,
                 systems,
-                "[editor] web rows"
+                "web rows"
             );
         }
         other => refuse_in_browser(line, &other),
@@ -784,7 +784,7 @@ fn queue_play_command(engine: &mut pill_engine_core::Engine, command: EditorComm
     {
         pending_commands.push(vec![command]);
     }
-    info!(target: telemetry_target::EDITOR, "[editor] play control queued");
+    info!(target: telemetry_target::EDITOR, "play control queued");
 }
 
 /// Refuse a command this posture cannot run, naming the line and its verb so
@@ -798,7 +798,7 @@ fn refuse_in_browser(line: &str, command: &ScriptedCommand) {
         target: telemetry_target::EDITOR,
         command = line,
         reason = reason.as_str(),
-        "[editor] scripted command rejected"
+        "scripted command rejected"
     );
 }
 

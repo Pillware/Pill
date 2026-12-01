@@ -1798,7 +1798,7 @@ fn warn_left_behind(left_behind_paths: &[String]) {
     pill_core::warn!(
         target: telemetry_target::EDITOR,
         paths = left_behind_paths.join(","),
-        "[editor] rollback left files behind"
+        "rollback left files behind"
     );
 }
 

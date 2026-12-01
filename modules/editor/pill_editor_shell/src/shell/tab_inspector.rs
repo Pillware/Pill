@@ -154,7 +154,7 @@ pub fn inspector_tab(
                 pill_core::info!(
                     target: telemetry_target::EDITOR,
                     asset = detail.key().as_str(),
-                    "[editor] inspector row kind=asset-read-only"
+                    "inspector row kind=asset-read-only"
                 );
             }
             ui.label(
@@ -254,7 +254,7 @@ pub fn inspector_header(
                     y = button.rect.min.y,
                     width = button.rect.width(),
                     height = button.rect.height(),
-                    "[editor] inspector add rect"
+                    "inspector add rect"
                 );
             }
             if button.clicked() {
@@ -262,7 +262,7 @@ pub fn inspector_header(
                 if session.add_open {
                     pill_core::info!(
                         target: telemetry_target::EDITOR,
-                        "[editor] inspector add opened"
+                        "inspector add opened"
                     );
                 }
             }
@@ -288,7 +288,7 @@ pub fn inspector_header(
                 height = rect.height(),
                 icon = icon_width,
                 font = font_size,
-                "[editor] inspector header"
+                "inspector header"
             );
         }
     }
@@ -349,7 +349,7 @@ pub fn inspector_add_popup(
                                     y = response.rect.min.y,
                                     width = response.rect.width(),
                                     height = response.rect.height(),
-                                    "[editor] inspector add entry"
+                                    "inspector add entry"
                                 );
                             }
                             if response.clicked() {
@@ -458,7 +458,7 @@ pub fn entity_inspector(
                 target: telemetry_target::EDITOR,
                 component = component.type_name.as_str(),
                 collapsed = !collapsed,
-                "[editor] inspector section"
+                "inspector section"
             );
         }
         if collapsed {
@@ -583,7 +583,7 @@ pub fn inspector_section_header(
             y = rect.min.y,
             width = rect.width(),
             height = rect.height(),
-            "[editor] inspector section rect"
+            "inspector section rect"
         );
     }
     let response = ui

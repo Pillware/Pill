@@ -25,7 +25,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The asset file format (`.meta` sidecars and standalone asset documents).
 # Already in the workspace through the development host's project settings.
-serde_yaml = "0.9"
+# A maintained fork of the YAML library: the same `Value` model, the same
+# `from_str`/`to_string` calls and the same backend, but a crate that is still
+# released (`serde_yaml` upstream is deprecated).
+serde_norway = "0.9"
 thiserror = "2"
 miette = { version = "7", features = ["derive"] }
 tracing = "0.1"
@@ -38,7 +41,7 @@ tracing = "0.1"
 # features onto. Not used directly.
 zerocopy = { version = "0.8", features = ["derive"] }
 
-# Pin: `serde_yaml` pulls `indexmap` -> `hashbrown` into this dylib's tree.
+# Pin: `serde_norway` pulls `indexmap` -> `hashbrown` into this dylib's tree.
 # A windowed host also reaches `hashbrown` through `wgpu`, which turns its
 # default features on; a module build without that crate would compile it
 # plain, and the two copies of this dylib would export different names.

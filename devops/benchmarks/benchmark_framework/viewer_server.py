@@ -46,7 +46,15 @@ from urllib.parse import parse_qs, urlparse
 
 # Current package
 from . import comparison, registry, storage
-from .locations import CLI_SCRIPT, REPOSITORY_ROOT, VIEWER_ROOT, measurements_root, repository_relative
+from .locations import (
+    CLI_SCRIPT,
+    MEASUREMENTS_DIRECTORY_OPTION,
+    REPOSITORY_ROOT,
+    VIEWER_ROOT,
+    measurements_root,
+    measurements_root_is_default,
+    repository_relative,
+)
 
 # How much of a job's output the server keeps; the page only shows the tail.
 MAXIMUM_JOB_OUTPUT_CHARACTERS = 4_000_000
@@ -62,6 +70,9 @@ class Job:
         self.benchmark = benchmark
         self.arguments = arguments
         self.command = [sys.executable, "-u", str(CLI_SCRIPT), "run", benchmark, *arguments]
+        # A run started from the page is stored where the viewer looks.
+        if not measurements_root_is_default():
+            self.command += [MEASUREMENTS_DIRECTORY_OPTION, str(measurements_root())]
         self.state = "running"
         self.exit_code: Optional[int] = None
         self.started = time.time()

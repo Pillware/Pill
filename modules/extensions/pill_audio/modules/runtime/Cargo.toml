@@ -35,4 +35,15 @@ serde = { version = "1", features = ["derive"] }
 # decided by whether it loads this module, so a second switch inside the crate
 # would only be a way for the two to disagree. A project that wants no audio
 # stack in its dependency graph leaves the module out.
-rodio = "0.20"
+#
+# The default feature set also compiles MP4/AAC decoding, the recording side of
+# `cpal` and a dither stage; this extension plays the four formats in
+# `SUPPORTED_AUDIO_FORMATS` and records nothing, so the features name exactly
+# those four.
+rodio = { version = "0.23", default-features = false, features = [
+    "playback",
+    "flac",
+    "mp3",
+    "vorbis",
+    "wav",
+] }

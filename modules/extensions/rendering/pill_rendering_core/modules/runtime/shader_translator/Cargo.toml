@@ -24,7 +24,7 @@ naga = { version = "30", features = ["wgsl-in"] }
 # so the CLI, the build and the editor all read one vocabulary.
 pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
 # The asset files are the YAML the editor writes.
-serde_yaml = "0.9"
+serde_norway = "0.9"
 # The resolved plan the check writes is JSON, which the bundle and the editor
 # both read.
 serde_json = "1"

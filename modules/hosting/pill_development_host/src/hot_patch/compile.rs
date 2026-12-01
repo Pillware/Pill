@@ -40,7 +40,7 @@ use std::time::Duration;
 /// earlier tokenizer is captured again instead of replayed. Nothing else in the
 /// cache key can notice the change: fixing the parser leaves the manifests, the
 /// lockfile and the build command exactly as they were.
-const CACHE_FORMAT_VERSION: &str = "pill-hotpatch-flags-v3";
+pub(crate) const CACHE_FORMAT_VERSION: &str = "pill-hotpatch-flags-v3";
 
 /// The longest time one flag capture may take before it gives up.
 ///
@@ -314,6 +314,36 @@ impl CargoRustcLine {
         command
     }
 
+    /// Returns the directories the recorded `--extern` entries point into, in
+    /// the order they appear and without repeats.
+    ///
+    /// Cargo leaves the direct dependencies out of the `-L` list, because the
+    /// compiler it captured named them itself. A loaded rlib's own direct
+    /// dependencies are not in that position, so [`Self::replay_args`] adds
+    /// these directories back as search paths.
+    fn extern_search_directories(&self) -> Vec<String> {
+        let mut directories: Vec<String> = Vec::new();
+        let mut index = 0;
+        while index < self.args.len() {
+            if self.args[index] != "--extern" || index + 1 >= self.args.len() {
+                index += 1;
+                continue;
+            }
+            let entry = &self.args[index + 1];
+            index += 2;
+            let Some((_name, path)) = entry.split_once('=') else {
+                continue;
+            };
+            let Some((directory, _file_name)) = path.rsplit_once(is_path_separator) else {
+                continue;
+            };
+            if !directories.iter().any(|existing| existing == directory) {
+                directories.push(directory.to_string());
+            }
+        }
+        directories
+    }
+
     /// Returns the arguments `replay` passes to `rustc`. Tests use it, and it
     /// can be logged to show the exact command line.
     ///
@@ -336,7 +366,8 @@ impl CargoRustcLine {
         let mut arguments = Vec::with_capacity(self.args.len() + 8);
         let mut index = 0;
 
-        // Step 1: Put the staged dependency directory ahead of cargo's own.
+        // Step 1: Put the staged dependency directory, and the directories the
+        // recorded `--extern` entries live in, ahead of cargo's own paths.
         //
         // This must come before every path cargo recorded, so rustc finds the
         // staged copies first. It is a different job from redirecting
@@ -347,9 +378,28 @@ impl CargoRustcLine {
         // finds whichever variant was written there last, rejects it, and
         // reports `error[E0463]: can't find crate for <the module>`. That blames
         // the module instead of the dependency that actually moved.
-        if let Some(directory) = staged_dependencies {
+        //
+        // Cargo records a `-L dependency=` entry for the crates the compiled
+        // crate does not name itself, and only `--extern` for the ones it does.
+        // A patch never compiles the module, it loads its rlib, so the module's
+        // own `--extern` dependencies have to be resolvable by search - and an
+        // `--extern` entry is not enough for that: rustc reports
+        // `error[E0463]: can't find crate for <dependency> which <module>
+        // depends on` even though the very directory it was pointed at holds a
+        // crate with the right hash. Listing those directories as search paths
+        // too is what makes the module rlib load.
+        let mut search_directories: Vec<String> = staged_dependencies
+            .map(|directory| directory.display().to_string())
+            .into_iter()
+            .collect();
+        for directory in self.extern_search_directories() {
+            if !search_directories.contains(&directory) {
+                search_directories.push(directory);
+            }
+        }
+        for directory in search_directories {
             arguments.push("-L".to_string());
-            arguments.push(format!("dependency={}", directory.display()));
+            arguments.push(format!("dependency={directory}"));
         }
 
         // Step 2: Replay the recorded tokens, dropping what is replaced below.
@@ -611,6 +661,15 @@ fn patch_linker_value(codegen_value: &str) -> String {
     format!("linker={PATCH_LINKER}")
 }
 
+/// Reports whether a character separates path components.
+///
+/// Captured cargo paths come from the platform that built the module, so both
+/// separators are accepted wherever a directory is taken off a path - the
+/// invocation a patch replays is the one recorded there, not one built here.
+fn is_path_separator(character: char) -> bool {
+    character == '\\' || character == '/'
+}
+
 /// Points one `--extern name=path` entry at the artifact a patch can use.
 ///
 /// First, a metadata-only entry (`.rmeta`) is pointed at the `.rlib` beside it:
@@ -619,9 +678,14 @@ fn patch_linker_value(codegen_value: &str) -> String {
 ///
 /// Second, a shared per-crate slot is pointed at its staged copy, when that copy
 /// exists. Only a `.rlib` whose filename has no `-<16 hex digits>` metadata
-/// suffix counts as shared. Everything else is returned unchanged, including
-/// entries this cannot parse: an entry it cannot read is linked from its
-/// original path, which loses the redirect instead of breaking the command
+/// suffix counts as shared. The staged copy is looked for in the dependency
+/// directory first and then beside it, because that is where a module's *own*
+/// rlib is staged (`target/hot/lib<module>.rlib` next to `target/hot/deps`):
+/// the module rlib is a shared slot too, and leaving it unredirected means the
+/// patch links whatever path cargo captured - a leftover an older toolchain
+/// wrote, which fails as `error[E0514]`. Everything else is returned unchanged,
+/// including entries this cannot parse: an entry it cannot read is linked from
+/// its original path, which loses the redirect instead of breaking the command
 /// line.
 fn redirect_extern(extern_entry: &str, staged_dependencies: &Path) -> String {
     let Some((name, path)) = extern_entry.split_once('=') else {
@@ -644,11 +708,17 @@ fn redirect_extern(extern_entry: &str, staged_dependencies: &Path) -> String {
     if !crate::build_runner::is_shared_slot_rlib(file_name) {
         return format!("{name}={path}");
     }
-    let staged_path = staged_dependencies.join(file_name);
-    if !staged_path.is_file() {
-        return format!("{name}={path}");
+    let in_dependencies = staged_dependencies.join(file_name);
+    if in_dependencies.is_file() {
+        return format!("{name}={}", in_dependencies.display());
     }
-    format!("{name}={}", staged_path.display())
+    if let Some(staging_root) = staged_dependencies.parent() {
+        let beside_dependencies = staging_root.join(file_name);
+        if beside_dependencies.is_file() {
+            return format!("{name}={}", beside_dependencies.display());
+        }
+    }
+    format!("{name}={path}")
 }
 
 /// Updates a file's modification time without changing its contents.
@@ -1183,6 +1253,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
     }
 
+    /// A module's own rlib is a shared slot too, and the host stages it beside
+    /// the dependency directory rather than inside it
+    /// (`target/hot/lib<module>.rlib` next to `target/hot/deps`). Without that
+    /// second place the entry keeps cargo's captured path, which can be a
+    /// leftover an older toolchain wrote - the `error[E0514]` the editor shell
+    /// patches hit.
+    #[test]
+    fn a_module_rlib_beside_the_staging_directory_is_redirected() {
+        let staging_root = ScratchDirectory::new("module_rlib_beside_test");
+        let dependencies = staging_root.join("deps");
+        std::fs::create_dir_all(&dependencies).expect("the deps directory is creatable");
+        std::fs::write(staging_root.join("libpill_test.rlib"), b"staged")
+            .expect("the staged module rlib is writable");
+        let captured = cargo_deps_directory().join("libpill_test.rlib");
+
+        let redirected =
+            redirect_extern(&format!("pill_test={}", captured.display()), &dependencies);
+        let _ = std::fs::remove_dir_all(&staging_root);
+
+        assert_eq!(
+            redirected,
+            format!(
+                "pill_test={}",
+                staging_root.join("libpill_test.rlib").display()
+            ),
+            "the staged module rlib beside the dependency directory has to win over the captured path"
+        );
+    }
+
     /// The redirect reaches `replay_args`, which is where it has to happen.
     #[test]
     fn replay_redirects_a_staged_dependency() {
@@ -1224,6 +1323,62 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&staged_directory);
+    }
+
+    /// The module rlib is loaded, never compiled, so its own direct
+    /// dependencies have to be found by searching the directories its `--extern`
+    /// entries came from.
+    ///
+    /// Cargo lists `-L dependency=` only for the crates the compiled crate does
+    /// not name itself; a direct dependency arrives as `--extern` alone. Without
+    /// those directories on the search path rustc refuses to load the module and
+    /// reports `error[E0463]: can't find crate for <dependency> which <module>
+    /// depends on`, even when the entry it was handed points into that very
+    /// directory - which is how every editor shell patch failed to compile.
+    #[test]
+    fn replay_searches_the_directories_the_extern_entries_came_from() {
+        let mut line = parsed_cargo_line();
+        let engine_directory = "D:\\proj\\target\\hot\\build\\pill_engine\\aaaa1111\\out";
+        let serde_directory = "D:\\proj\\target\\hot\\build\\serde_json\\bbbb2222\\out";
+        for argument in &mut line.args {
+            if argument.starts_with("pill_engine=") {
+                *argument =
+                    format!("pill_engine={engine_directory}\\libpill_engine-aaaa1111.rmeta");
+            }
+            if argument.starts_with("serde=") {
+                *argument = format!("serde={serde_directory}\\libserde-bbbb2222.rmeta");
+            }
+        }
+
+        let arguments = line.replay_args(
+            Path::new("patch.rs"),
+            Path::new("patch.dll"),
+            "pill_hotpatch_1",
+            &[],
+            None,
+        );
+        let joined = arguments.join(" ");
+        let engine_search = joined
+            .find(&format!("-L dependency={engine_directory}"))
+            .unwrap_or_else(|| panic!("the patch has to search the engine directory: {joined}"));
+        let serde_search = joined
+            .find(&format!("-L dependency={serde_directory}"))
+            .unwrap_or_else(|| panic!("the patch has to search the serde directory: {joined}"));
+        let recorded_search = joined
+            .find("dependency=D:\\proj\\target\\debug\\deps")
+            .expect("the recorded search path survives");
+
+        assert!(
+            engine_search < recorded_search && serde_search < recorded_search,
+            "the extern directories have to be searched before cargo's own: {joined}"
+        );
+        assert_eq!(
+            joined
+                .matches(&format!("dependency={engine_directory}"))
+                .count(),
+            1,
+            "an extern directory is searched once, however many entries name it: {joined}"
+        );
     }
 
     #[test]

@@ -311,7 +311,7 @@ fn choose_display_backend() {
                 warn!(
                     target: telemetry_target::EDITOR,
                     variable = WAYLAND_ENV,
-                    "[editor] wayland cannot place or nest the scene views; a docked view will not follow the window"
+                    "wayland cannot place or nest the scene views; a docked view will not follow the window"
                 );
             }
             return;
@@ -328,7 +328,7 @@ fn choose_display_backend() {
         info!(
             target: telemetry_target::EDITOR,
             variable = WAYLAND_ENV,
-            "[editor] running on x11: wayland cannot place or nest the scene views"
+            "running on x11: wayland cannot place or nest the scene views"
         );
     }
 }
@@ -355,7 +355,7 @@ fn create_overlay(
         warn!(
             target: telemetry_target::EDITOR,
             variable = NO_OVERLAY_ENV,
-            "[editor] no overlay posture: the UI is drawn on the window surface"
+            "no overlay posture: the UI is drawn on the window surface"
         );
         return create_window_overlay(instance, adapter, device, window, size);
     }
@@ -380,7 +380,7 @@ fn create_overlay(
                 warn!(
                     target: telemetry_target::EDITOR,
                     error = %error,
-                    "[editor] the floating overlay was refused; drawing the UI on the window surface"
+                    "the floating overlay was refused; drawing the UI on the window surface"
                 );
                 create_window_overlay(instance, adapter, device, window, size)
             }
@@ -400,7 +400,7 @@ fn create_overlay(
             warn!(
                 target: telemetry_target::EDITOR,
                 error = %error,
-                "[editor] composition overlay unavailable; drawing the UI on the window surface"
+                "composition overlay unavailable; drawing the UI on the window surface"
             );
             create_window_overlay(instance, adapter, device, window, size)
         }
@@ -472,7 +472,7 @@ fn create_window_overlay(
             warn!(
                 target: telemetry_target::EDITOR,
                 error = %error,
-                "[editor] window surface overlay unavailable; the UI will not be drawn"
+                "window surface overlay unavailable; the UI will not be drawn"
             );
             None
         }
@@ -540,7 +540,7 @@ impl ApplicationHandler for EditorApplication {
                 pill_core::error!(
                     target: telemetry_target::EDITOR,
                     error = %error,
-                    "[editor] window creation failed"
+                    "window creation failed"
                 );
                 event_loop.exit();
             }
@@ -646,7 +646,7 @@ impl ApplicationHandler for EditorApplication {
                         pill_core::error!(
                             target: telemetry_target::EDITOR,
                             error = %error,
-                            "[editor] frame failed"
+                            "frame failed"
                         );
                         event_loop.exit();
                     }
@@ -958,7 +958,7 @@ impl EditorWindow {
                         view,
                         handle,
                         path = "handle",
-                        "[editor] gizmo press"
+                        "gizmo press"
                     );
                     self.set_hovered_handle(view, Some(handle));
                     self.begin_gizmo_drag(view, handle, x, y);
@@ -982,7 +982,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 view,
                 handle,
-                "[editor] element press refused: the handle belongs to no element"
+                "element press refused: the handle belongs to no element"
             );
             return;
         };
@@ -994,7 +994,7 @@ impl EditorWindow {
             element = target.element,
             kind = target.kind.as_str(),
             handle,
-            "[editor] element press"
+            "element press"
         );
         self.apply_element_click(target, click);
     }
@@ -1021,7 +1021,7 @@ impl EditorWindow {
             y = physical_y,
             id,
             path = "pick",
-            "[editor] pick requested"
+            "pick requested"
         );
     }
 
@@ -1067,7 +1067,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             view,
             navigation = camera_navigation_name(navigation),
-            "[editor] camera navigation started"
+            "camera navigation started"
         );
     }
 
@@ -1113,7 +1113,7 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         view,
-                        "[editor] navigation auto perspective"
+                        "navigation auto perspective"
                     );
                 }
                 camera.orbit(delta_x, delta_y)
@@ -1142,7 +1142,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             view = drag.view,
             navigation = camera_navigation_name(drag.navigation),
-            "[editor] camera navigation ended"
+            "camera navigation ended"
         );
     }
 
@@ -1155,7 +1155,7 @@ impl EditorWindow {
             view,
             lines,
             distance = self.cameras[view].distance,
-            "[editor] camera zoom"
+            "camera zoom"
         );
     }
 
@@ -1208,23 +1208,23 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 view,
                 handle,
-                "[editor] element hover handle"
+                "element hover handle"
             ),
             Some(handle) => info!(
                 target: telemetry_target::EDITOR,
                 view,
                 handle,
-                "[editor] gizmo hover handle"
+                "gizmo hover handle"
             ),
             None if was_element => info!(
                 target: telemetry_target::EDITOR,
                 view,
-                "[editor] element hover none"
+                "element hover none"
             ),
             None => info!(
                 target: telemetry_target::EDITOR,
                 view,
-                "[editor] gizmo hover none"
+                "gizmo hover none"
             ),
         }
     }
@@ -1379,7 +1379,7 @@ impl EditorWindow {
                         info!(
                             target: telemetry_target::EDITOR,
                             handle,
-                            "[editor] scene pick handle"
+                            "scene pick handle"
                         );
                         self.synthetic_gizmo_press =
                             Some((result.request.x as f32, result.request.y as f32));
@@ -1399,7 +1399,7 @@ impl EditorWindow {
                     self.synthetic_gizmo_view = None;
                     warn!(
                         target: telemetry_target::EDITOR,
-                        "[editor] gizmo drag refused: the press point hit no handle"
+                        "gizmo drag refused: the press point hit no handle"
                     );
                 }
                 continue;
@@ -1419,7 +1419,7 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         entity = %entity,
-                        "[editor] scene pick entity"
+                        "scene pick entity"
                     );
                     // An armed Inspector row takes the click as its reference
                     // and leaves the selection alone: the person is naming a
@@ -1446,7 +1446,7 @@ impl EditorWindow {
                             target: telemetry_target::EDITOR,
                             component = armed_request.component.as_str(),
                             field = armed_request.field.as_str(),
-                            "[editor] inspector entity pick answered"
+                            "inspector entity pick answered"
                         );
                     } else if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
                         if selection.primary() != Some(entity) || selection.entities().len() != 1 {
@@ -1458,7 +1458,7 @@ impl EditorWindow {
                             info!(
                                 target: telemetry_target::EDITOR,
                                 entity = %entity,
-                                "[editor] selection changed"
+                                "selection changed"
                             );
                         }
                     }
@@ -1466,7 +1466,7 @@ impl EditorWindow {
                 PickHit::Nothing => {
                     info!(
                         target: telemetry_target::EDITOR,
-                        "[editor] scene pick nothing"
+                        "scene pick nothing"
                     );
                     if let Some(selection) = world.get_resource_mut::<EditorSelection>() {
                         selection.clear_entities();
@@ -1484,7 +1484,7 @@ impl EditorWindow {
                             handle,
                             element = target.element,
                             kind = target.kind.as_str(),
-                            "[editor] scene pick element"
+                            "scene pick element"
                         );
                         element_press = Some(target);
                         continue;
@@ -1492,7 +1492,7 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         handle,
-                        "[editor] scene pick handle"
+                        "scene pick handle"
                     );
                     // The drag begins while the button is still held: the
                     // press asked the pick, and the answer starts the
@@ -1505,7 +1505,7 @@ impl EditorWindow {
                         info!(
                             target: telemetry_target::EDITOR,
                             handle,
-                            "[editor] gizmo drag skipped: the press was released"
+                            "gizmo drag skipped: the press was released"
                         );
                     }
                 }
@@ -1528,7 +1528,7 @@ impl EditorWindow {
                 } else {
                     warn!(
                         target: telemetry_target::EDITOR,
-                        "[editor] gizmo drag refused the scripted press"
+                        "gizmo drag refused the scripted press"
                     );
                 }
             }
@@ -1630,11 +1630,11 @@ impl EditorWindow {
                 width = sheet.width(),
                 height = sheet.height(),
                 revision = sheet.revision(),
-                "[editor] icon sheet built"
+                "icon sheet built"
             ),
             None => pill_core::warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] icon sheet refused: the vendored faces did not load"
+                "icon sheet refused: the vendored faces did not load"
             ),
         }
     }
@@ -1720,7 +1720,7 @@ impl EditorWindow {
             hot = %label(state.hot),
             hot_brightness = brightness(state.hot),
             pressed = %label(state.pressed),
-            "[editor] badge state"
+            "badge state"
         );
     }
 
@@ -1770,7 +1770,7 @@ impl EditorWindow {
             surfaces,
             quads = count,
             sheet = self.icon_sheet.is_some(),
-            "[editor] icon quads"
+            "icon quads"
         );
     }
 
@@ -1860,7 +1860,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             surfaces,
             entities = restored_entity_count,
-            "[editor] recovered editor state after an unclean exit"
+            "recovered editor state after an unclean exit"
         );
     }
 
@@ -1927,11 +1927,11 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 entity = %entity,
                 count = selected.len(),
-                "[editor] outline set"
+                "outline set"
             ),
             None => info!(
                 target: telemetry_target::EDITOR,
-                "[editor] outline cleared"
+                "outline cleared"
             ),
         }
     }
@@ -1959,7 +1959,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 count = selected.len(),
-                "[editor] gizmo selection"
+                "gizmo selection"
             );
         }
     }
@@ -2000,7 +2000,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 command = command.as_str(),
-                "[editor] shortcut ran"
+                "shortcut ran"
             );
             match action {
                 CommandAction::GizmoTool(mode) => self.set_gizmo_tool(mode),
@@ -2073,7 +2073,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 path,
-                "[editor] asset settings edit refused"
+                "asset settings edit refused"
             );
             return;
         };
@@ -2102,7 +2102,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 key,
-                "[editor] asset settings edit refused"
+                "asset settings edit refused"
             );
             return;
         };
@@ -2114,7 +2114,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 key,
                 error = message.as_str(),
-                "[editor] asset settings edit refused"
+                "asset settings edit refused"
             );
             return;
         }
@@ -2152,7 +2152,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 owner = registration.owner.as_str(),
                 commands = count,
-                "[editor] command registered"
+                "command registered"
             );
         }
         // Step 2: bind the draw functions to the same markers, so a place
@@ -2172,7 +2172,7 @@ impl EditorWindow {
                 command = request.id,
                 slot = request.slot.name(),
                 source = request.source,
-                "[editor] command draw registered"
+                "command draw registered"
             );
         }
         // Step 3: forget the sets whose module is gone. The built-ins belong
@@ -2186,7 +2186,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     dropped,
-                    "[editor] command draw dropped"
+                    "command draw dropped"
                 );
             }
         }
@@ -2203,7 +2203,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 owner = owner.as_str(),
-                "[editor] command owner dropped"
+                "command owner dropped"
             );
         }
     }
@@ -2224,7 +2224,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             command = id.as_str(),
             target = target.as_str(),
-            "[editor] command invoked"
+            "command invoked"
         );
     }
 
@@ -2268,7 +2268,7 @@ impl EditorWindow {
                 id = request.id,
                 slot,
                 source = request.source,
-                "[editor] panel registered"
+                "panel registered"
             );
             match self
                 .panel_requests
@@ -2304,13 +2304,13 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     bytes = text.len(),
                     writer = crate::clipboard::process_id(),
-                    "[editor] clipboard written"
+                    "clipboard written"
                 ),
                 Err(message) => {
                     warn!(
                         target: telemetry_target::EDITOR,
                         error = message.as_str(),
-                        "[editor] clipboard write failed"
+                        "clipboard write failed"
                     );
                     self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
                 }
@@ -2335,7 +2335,7 @@ impl EditorWindow {
                 warn!(
                     target: telemetry_target::EDITOR,
                     error = message.as_str(),
-                    "[editor] clipboard read failed"
+                    "clipboard read failed"
                 );
                 self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
                 return;
@@ -2352,7 +2352,7 @@ impl EditorWindow {
                 warn!(
                     target: telemetry_target::EDITOR,
                     error = message.as_str(),
-                    "[editor] clipboard payload refused"
+                    "clipboard payload refused"
                 );
                 self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
                 return;
@@ -2372,7 +2372,7 @@ impl EditorWindow {
                 warn!(
                     target: telemetry_target::EDITOR,
                     error = message.as_str(),
-                    "[editor] clipboard paste refused"
+                    "clipboard paste refused"
                 );
                 self.push_toast(NoticeLevel::Warning, format!("clipboard: {message}"));
                 return;
@@ -2394,7 +2394,7 @@ impl EditorWindow {
             label = plan.label.as_str(),
             skipped = plan.skipped.len(),
             reader = crate::clipboard::process_id(),
-            "[editor] clipboard pasted"
+            "clipboard pasted"
         );
         if !plan.skipped.is_empty() {
             let message = format!("skipped {}", plan.skipped.join(", "));
@@ -2440,7 +2440,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 source = request.source(),
                 event = request.event().name(),
-                "[editor] hook registered"
+                "hook registered"
             );
         }
     }
@@ -2489,7 +2489,7 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         dropped,
-                        "[editor] command invocation dropped"
+                        "command invocation dropped"
                     );
                 }
             }
@@ -2504,7 +2504,7 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         entity = %entity,
-                        "[editor] panel selected an entity"
+                        "panel selected an entity"
                     );
                 }
                 // The recorded edit path every inspector row takes, so a
@@ -2528,7 +2528,7 @@ impl EditorWindow {
                 PanelCommand::Log(text) => info!(
                     target: telemetry_target::EDITOR,
                     text = text.as_str(),
-                    "[editor] panel log"
+                    "panel log"
                 ),
                 PanelCommand::Notify { warning, text } => {
                     let level = if warning {
@@ -2555,7 +2555,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 component,
-                "[editor] panel field write: no such component"
+                "panel field write: no such component"
             );
             return;
         };
@@ -2566,7 +2566,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     component = component.as_str(),
                     field,
-                    "[editor] panel field write: no such field"
+                    "panel field write: no such field"
                 );
                 return;
             }
@@ -2581,7 +2581,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     field,
                     error = message.as_str(),
-                    "[editor] panel field write: value not understood"
+                    "panel field write: value not understood"
                 );
                 return;
             }
@@ -2594,7 +2594,7 @@ impl EditorWindow {
             component = component.as_str(),
             field,
             value = value_text,
-            "[editor] panel wrote a field"
+            "panel wrote a field"
         );
     }
 
@@ -2616,7 +2616,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 component = component.as_str(),
                 field,
-                "[editor] panel element write: no such field"
+                "panel element write: no such field"
             );
             return;
         };
@@ -2631,7 +2631,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     field,
                     error = message.as_str(),
-                    "[editor] panel element write: value not understood"
+                    "panel element write: value not understood"
                 );
                 return;
             }
@@ -2645,7 +2645,7 @@ impl EditorWindow {
             field,
             index,
             value = value_text,
-            "[editor] panel wrote an array element"
+            "panel wrote an array element"
         );
     }
 
@@ -2756,7 +2756,7 @@ impl EditorWindow {
             debug!(
                 target: telemetry_target::EDITOR,
                 fields = changed_fields.as_str(),
-                "[editor] snapshot changed"
+                "snapshot changed"
             );
         }
         if let Some(resource) = engine.world_mut().get_resource_mut::<EditorSnapshot>() {
@@ -2813,7 +2813,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     view = view_index,
                     request = request.describe().as_str(),
-                    "[editor] navigation request refused: no such view"
+                    "navigation request refused: no such view"
                 );
                 continue;
             }
@@ -2832,7 +2832,7 @@ impl EditorWindow {
                         target: telemetry_target::EDITOR,
                         view,
                         orthographic = self.cameras[view].orthographic,
-                        "[editor] navigation zoom"
+                        "navigation zoom"
                     );
                 }
                 SceneCameraRequest::ToggleProjection => {
@@ -2844,7 +2844,7 @@ impl EditorWindow {
                         view,
                         orthographic = camera.orthographic,
                         height = camera.orthographic_height,
-                        "[editor] navigation projection"
+                        "navigation projection"
                     );
                 }
             }
@@ -2874,7 +2874,7 @@ impl EditorWindow {
             view,
             axis = axis.name(),
             seconds = navigation::SMOOTH_VIEW_SECONDS,
-            "[editor] navigation snap started"
+            "navigation snap started"
         );
     }
 
@@ -2900,7 +2900,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     view,
                     orthographic = self.cameras[view].orthographic,
-                    "[editor] navigation snap finished"
+                    "navigation snap finished"
                 );
             }
         }
@@ -2936,7 +2936,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 path = key.as_str(),
-                "[editor] asset focused in the panel"
+                "asset focused in the panel"
             );
         }
     }
@@ -2969,7 +2969,7 @@ impl EditorWindow {
                 warn!(
                     target: telemetry_target::EDITOR,
                     path = path.as_str(),
-                    "[editor] reveal refused: the host knows no asset directory"
+                    "reveal refused: the host knows no asset directory"
                 );
             }
             return;
@@ -2989,14 +2989,14 @@ impl EditorWindow {
                         target: telemetry_target::EDITOR,
                         path = path.as_str(),
                         target = %target.display(),
-                        "[editor] reveal"
+                        "reveal"
                     );
                 }
                 Err(message) => warn!(
                     target: telemetry_target::EDITOR,
                     path = path.as_str(),
                     error = message.as_str(),
-                    "[editor] reveal refused"
+                    "reveal refused"
                 ),
             }
         }
@@ -3033,12 +3033,12 @@ impl EditorWindow {
                 project = project_key.as_str(),
                 mode = ?gizmo_settings.mode,
                 snap = gizmo_settings.snap,
-                "[editor] gizmo preferences written"
+                "gizmo preferences written"
             ),
             Err(error) => warn!(
                 target: telemetry_target::EDITOR,
                 error = error.as_str(),
-                "[editor] gizmo preferences write failed"
+                "gizmo preferences write failed"
             ),
         }
     }
@@ -3081,12 +3081,12 @@ impl EditorWindow {
             Ok(()) => info!(
                 target: telemetry_target::EDITOR,
                 hidden = hidden_types.len(),
-                "[editor] gizmo visibility written"
+                "gizmo visibility written"
             ),
             Err(error) => warn!(
                 target: telemetry_target::EDITOR,
                 error = error.as_str(),
-                "[editor] gizmo visibility write failed"
+                "gizmo visibility write failed"
             ),
         }
     }
@@ -3126,7 +3126,7 @@ impl EditorWindow {
                     warn!(
                         target: telemetry_target::EDITOR,
                         error = message.as_str(),
-                        "[editor] preferences refused"
+                        "preferences refused"
                     );
                     serde_json::Map::new()
                 }
@@ -3142,7 +3142,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 preset = %keymap,
-                "[editor] camera keymap"
+                "camera keymap"
             );
         }
         // The gizmo's hit radius is a preference: the hover and the
@@ -3153,7 +3153,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 hit_radius,
-                "[editor] gizmo hit radius"
+                "gizmo hit radius"
             );
         }
         // Asset previews are the preference's to switch:
@@ -3188,7 +3188,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 enabled = render_previews,
-                "[editor] asset previews"
+                "asset previews"
             );
         }
         // Step 3: Apply the history limits and the snapping steps.
@@ -3205,14 +3205,14 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 step_cap,
                 memory_mb,
-                "[editor] preferences applied"
+                "preferences applied"
             );
             if trim_outcome.trimmed > 0 {
                 info!(
                     target: telemetry_target::EDITOR,
                     dropped = trim_outcome.trimmed,
                     reason = ?trim_outcome.trim_reason,
-                    "[editor] history trimmed"
+                    "history trimmed"
                 );
             }
         }
@@ -3250,7 +3250,7 @@ impl EditorWindow {
                         target: telemetry_target::EDITOR,
                         gizmo_type = %type_name,
                         visible,
-                        "[editor] gizmo type"
+                        "gizmo type"
                     );
                 }
             }
@@ -3299,7 +3299,7 @@ impl EditorWindow {
                 self.theme_watch.legacy_logged = Some(name.clone());
                 warn!(
                     target: telemetry_target::EDITOR,
-                    "[editor] theme name '{name}' is not a file; no user layer"
+                    "theme name '{name}' is not a file; no user layer"
                 );
             }
         }
@@ -3342,7 +3342,7 @@ impl EditorWindow {
                     {
                         warn!(
                             target: telemetry_target::EDITOR,
-                            "[editor] theme refused layer=project: {message}"
+                            "theme refused layer=project: {message}"
                         );
                     }
                 }
@@ -3416,7 +3416,7 @@ impl EditorWindow {
                         if self.theme_watch.is_new_refusal("user", &refusal) {
                             warn!(
                                 target: telemetry_target::EDITOR,
-                                "[editor] theme refused layer=user: {refusal}"
+                                "theme refused layer=user: {refusal}"
                             );
                         }
                         None
@@ -3427,7 +3427,7 @@ impl EditorWindow {
                     if self.theme_watch.is_new_refusal("user", &refusal) {
                         warn!(
                             target: telemetry_target::EDITOR,
-                            "[editor] theme refused layer=user: {refusal}"
+                            "theme refused layer=user: {refusal}"
                         );
                     }
                     None
@@ -3471,7 +3471,7 @@ impl EditorWindow {
             if self.theme_watch.is_new_refusal(&slot, &message.to_string()) {
                 warn!(
                     target: telemetry_target::EDITOR,
-                    "[editor] theme refused layer={layer}: {message}"
+                    "theme refused layer={layer}: {message}"
                 );
             }
         }
@@ -3505,7 +3505,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             layers = %layers_text(&self.theme_layers),
             generation = self.theme_generation,
-            "[editor] theme resolved"
+            "theme resolved"
         );
     }
 
@@ -3618,7 +3618,7 @@ impl EditorWindow {
                 if self.theme_watch.is_new_refusal(&slot, &refusal) {
                     warn!(
                         target: telemetry_target::EDITOR,
-                        "[editor] font refused: {refusal}"
+                        "font refused: {refusal}"
                     );
                 }
                 None
@@ -3687,7 +3687,7 @@ impl EditorWindow {
                     if self.theme_watch.is_new_refusal("project", &refusal) {
                         warn!(
                             target: telemetry_target::EDITOR,
-                            "[editor] theme refused layer=project: {refusal}"
+                            "theme refused layer=project: {refusal}"
                         );
                     }
                     return None;
@@ -3703,7 +3703,7 @@ impl EditorWindow {
                 if self.theme_watch.is_new_refusal("project", &refusal) {
                     warn!(
                         target: telemetry_target::EDITOR,
-                        "[editor] theme refused layer=project: {refusal}"
+                        "theme refused layer=project: {refusal}"
                     );
                 }
                 return None;
@@ -3762,7 +3762,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             preset = %preset,
             overrides,
-            "[editor] keybindings applied"
+            "keybindings applied"
         );
         // Each problem and each conflicting chord is also a toast: a
         // rebinding that silently stops working is exactly what the overlay
@@ -3771,7 +3771,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 error = problem.as_str(),
-                "[editor] keybinding not applied"
+                "keybinding not applied"
             );
             self.push_toast(NoticeLevel::Warning, problem);
         }
@@ -3780,7 +3780,7 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 chord = chord.as_str(),
                 commands = commands.as_str(),
-                "[editor] keybinding conflict"
+                "keybinding conflict"
             );
             self.push_toast(
                 NoticeLevel::Warning,
@@ -3804,7 +3804,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             index,
             problems = self.notices.problems.len(),
-            "[editor] problem open requested"
+            "problem open requested"
         );
         let Some(problem) = self.notices.problems.get(index).cloned() else {
             return;
@@ -3836,13 +3836,13 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 command = command.as_str(),
                 target = target.as_str(),
-                "[editor] problem opened"
+                "problem opened"
             ),
             Err(error) => warn!(
                 target: telemetry_target::EDITOR,
                 command = command.as_str(),
                 error = %error,
-                "[editor] problem open failed"
+                "problem open failed"
             ),
         }
     }
@@ -3903,7 +3903,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             title = title.as_str(),
-            "[editor] scene title"
+            "scene title"
         );
         self.scene_title = title;
     }
@@ -3926,7 +3926,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 path,
-                "[editor] drag out refused: no asset directory"
+                "drag out refused: no asset directory"
             );
             return;
         };
@@ -3944,25 +3944,25 @@ impl EditorWindow {
                 target: telemetry_target::EDITOR,
                 path = %absolute.display(),
                 effect = effect.code(),
-                "[editor] drag out finished"
+                "drag out finished"
             ),
             crate::drag_out::DragOutOutcome::Cancelled => info!(
                 target: telemetry_target::EDITOR,
                 path = %absolute.display(),
-                "[editor] drag out cancelled"
+                "drag out cancelled"
             ),
             // A drag needs the pointer's button down; without it the modal
             // loop would never see the input that ends it.
             crate::drag_out::DragOutOutcome::NoButtonHeld => info!(
                 target: telemetry_target::EDITOR,
                 path = %absolute.display(),
-                "[editor] drag out skipped: no button held"
+                "drag out skipped: no button held"
             ),
             // Only the Windows shell hands a file to the OS as a drag source.
             crate::drag_out::DragOutOutcome::Unsupported => info!(
                 target: telemetry_target::EDITOR,
                 path = %absolute.display(),
-                "[editor] drag out skipped: this platform has no file drag source"
+                "drag out skipped: this platform has no file drag source"
             ),
             crate::drag_out::DragOutOutcome::Failed => {}
         }
@@ -3987,7 +3987,7 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             count = notices.len(),
-            "[editor] notices drained"
+            "notices drained"
         );
         // Step 2: Turn each notice into a toast, and a failure into Problems
         // rows for its module.
@@ -4009,7 +4009,7 @@ impl EditorWindow {
                             file = row.problem.file.as_deref().unwrap_or(""),
                             line = row.problem.line.unwrap_or(0),
                             text = row.problem.message.as_str(),
-                            "[editor] problem"
+                            "problem"
                         );
                     }
                     self.notices.problems.extend(rows);
@@ -4033,7 +4033,7 @@ impl EditorWindow {
                         info!(
                             target: telemetry_target::EDITOR,
                             module = module.as_str(),
-                            "[editor] panel source reloaded"
+                            "panel source reloaded"
                         );
                     }
                 }
@@ -4084,7 +4084,7 @@ impl EditorWindow {
             Some(resource) => *resource = self.notices.clone(),
             None => warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] notices resource missing"
+                "notices resource missing"
             ),
         }
     }
@@ -4105,7 +4105,7 @@ impl EditorWindow {
             Some(resource) => *resource = self.notices.clone(),
             None => warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] notices resource missing"
+                "notices resource missing"
             ),
         }
     }
@@ -4116,7 +4116,7 @@ impl EditorWindow {
         let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] undock needs the shell module's state"
+                "undock needs the shell module's state"
             );
             return;
         };
@@ -4128,7 +4128,7 @@ impl EditorWindow {
             warn!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name(),
-                "[editor] undock needs the tab in the dock"
+                "undock needs the tab in the dock"
             );
             return;
         };
@@ -4138,7 +4138,7 @@ impl EditorWindow {
             target: telemetry_target::EDITOR,
             tab = tab.name(),
             surface = index.0,
-            "[editor] tab undocked"
+            "tab undocked"
         );
     }
 
@@ -4151,7 +4151,7 @@ impl EditorWindow {
         let Some(state) = world.get_resource_mut::<EditorShellState>() else {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] tab activation needs the shell module's state"
+                "tab activation needs the shell module's state"
             );
             return;
         };
@@ -4159,7 +4159,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name(),
-                "[editor] tab activated"
+                "tab activated"
             );
         } else if tab.module_slot().is_some() {
             // A module panel starts outside the dock: the layout is the user's,
@@ -4169,7 +4169,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name(),
-                "[editor] module tab docked"
+                "module tab docked"
             );
         } else if tab.scene_view().is_some() {
             // A scene view's tab is docked the moment it is asked for: a view
@@ -4179,7 +4179,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name(),
-                "[editor] scene tab docked"
+                "scene tab docked"
             );
         } else {
             // The menu named a tab the dock no longer holds: a panel the
@@ -4190,7 +4190,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name(),
-                "[editor] tab docked"
+                "tab docked"
             );
         }
     }
@@ -4241,7 +4241,7 @@ impl EditorWindow {
         if quit_requested {
             info!(
                 target: telemetry_target::EDITOR,
-                "[editor] quit requested"
+                "quit requested"
             );
             if !self.hold_quit_for_unsaved_work() {
                 self.request_quit();
@@ -4274,13 +4274,13 @@ impl EditorWindow {
                     pointer_handed_over = true;
                     debug!(
                         target: telemetry_target::EDITOR,
-                        "[editor] window drag"
+                        "window drag"
                     );
                     if let Err(error) = self.window.drag_window() {
                         warn!(
                             target: telemetry_target::EDITOR,
                             error = %error,
-                            "[editor] the window drag was refused"
+                            "the window drag was refused"
                         );
                     }
                 }
@@ -4289,7 +4289,7 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         control = "minimize",
-                        "[editor] window control"
+                        "window control"
                     );
                     self.window.set_minimized(true);
                 }
@@ -4299,7 +4299,7 @@ impl EditorWindow {
                         target: telemetry_target::EDITOR,
                         control = "maximize",
                         maximized = !maximized,
-                        "[editor] window control"
+                        "window control"
                     );
                     self.window.set_maximized(!maximized);
                 }
@@ -4307,7 +4307,7 @@ impl EditorWindow {
                     info!(
                         target: telemetry_target::EDITOR,
                         control = "close",
-                        "[editor] window control"
+                        "window control"
                     );
                     if !self.hold_quit_for_unsaved_work() {
                         self.request_quit();
@@ -4336,7 +4336,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 items = unsaved_work.items().len(),
-                "[editor] quit held for unsaved work"
+                "quit held for unsaved work"
             );
         }
         true
@@ -4365,14 +4365,14 @@ impl EditorWindow {
         // Step 1: the answer the person gave this frame.
         let next_prompt = match (answer, prompt) {
             (Some(QuitAnswer::Cancel), _) => {
-                info!(target: telemetry_target::EDITOR, "[editor] quit cancelled");
+                info!(target: telemetry_target::EDITOR, "quit cancelled");
                 QuitPromptState::Closed
             }
             (Some(QuitAnswer::QuitWithoutSaving), _) => {
                 info!(
                     target: telemetry_target::EDITOR,
                     items = unsaved_labels.len(),
-                    "[editor] quit without saving"
+                    "quit without saving"
                 );
                 self.request_quit();
                 QuitPromptState::Closed
@@ -4381,7 +4381,7 @@ impl EditorWindow {
                 info!(
                     target: telemetry_target::EDITOR,
                     items = unsaved_labels.len(),
-                    "[editor] saving before quit"
+                    "saving before quit"
                 );
                 let world = self.host.host_mut().engine_mut().world_mut();
                 if let Some(unsaved_work) = world.get_resource_mut::<UnsavedWork>() {
@@ -4393,7 +4393,7 @@ impl EditorWindow {
             // gives up with a toast when the modules do not finish.
             (None, QuitPromptState::Saving { frames_waited }) => {
                 if !has_unsaved {
-                    info!(target: telemetry_target::EDITOR, "[editor] saved; quitting");
+                    info!(target: telemetry_target::EDITOR, "saved; quitting");
                     self.request_quit();
                     QuitPromptState::Closed
                 } else if frames_waited >= QUIT_SAVE_WAIT_FRAMES {
@@ -4448,7 +4448,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 surfaces,
-                "[editor] layout saved"
+                "layout saved"
             );
         }
         // The run is ending on purpose: there is nothing left to recover.
@@ -4544,7 +4544,7 @@ impl SceneView {
                 warn!(
                     target: telemetry_target::EDITOR,
                     error = %error,
-                    "[editor] scene view window refused"
+                    "scene view window refused"
                 )
             })
             .ok()?;
@@ -4578,14 +4578,14 @@ impl SceneView {
                         target: telemetry_target::EDITOR,
                         surface = self.surface_id.0,
                         popped = self.popped,
-                        "[editor] scene view rebound"
+                        "scene view rebound"
                     );
                 } else {
                     info!(
                         target: telemetry_target::EDITOR,
                         surface = self.surface_id.0,
                         detached = self.window.detached,
-                        "[editor] scene surface attached"
+                        "scene surface attached"
                     );
                 }
             }
@@ -4593,7 +4593,7 @@ impl SceneView {
                 target: telemetry_target::EDITOR,
                 surface = self.surface_id.0,
                 error = %error,
-                "[editor] scene surface refused; the scene view stays empty"
+                "scene surface refused; the scene view stays empty"
             ),
         }
     }
@@ -4808,7 +4808,7 @@ impl SurfaceWindow {
         if force_detached {
             warn!(
                 target: telemetry_target::EDITOR,
-                "[editor] child {kind} window forced off; using the detached fallback"
+                "child {kind} window forced off; using the detached fallback"
             );
         }
         if let Some(child_attributes) = child_attributes {
@@ -4828,7 +4828,7 @@ impl SurfaceWindow {
                     warn!(
                         target: telemetry_target::EDITOR,
                         error = %error,
-                        "[editor] child {kind} window refused, using the detached fallback"
+                        "child {kind} window refused, using the detached fallback"
                     );
                 }
             }

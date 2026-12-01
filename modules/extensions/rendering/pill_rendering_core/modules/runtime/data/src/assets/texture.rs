@@ -236,36 +236,46 @@ impl Texture {
     /// crate can decode.
     fn decode(name: String, texture_type: TextureType, bytes: &[u8]) -> AssetLoadResult<Self> {
         // Step 1: Decode the file, keeping the texture's name for the error.
-        let image = image::load_from_memory(bytes).map_err(|error| AssetLoadError::Decode {
-            label: name.clone(),
-            detail: error.to_string(),
-        })?;
+        let decoded =
+            super::image_decode::decode_image(bytes).map_err(|detail| AssetLoadError::Decode {
+                label: name.clone(),
+                detail,
+            })?;
         // Step 2: An 8-bit colour or normal map is stored as RGBA8 texels.
-        if !texture_type.is_high_dynamic_range() {
-            let image = image.to_rgba8();
-            let (width, height) = image.dimensions();
-            return Self::from_rgba(name, texture_type, image.into_raw(), width, height);
-        }
-
-        // Step 3: An environment is stored as linear half floats. An 8-bit
-        // image holds sRGB-encoded values, and reading those as linear light
-        // would brighten every midtone, so the colour channels are converted. A
-        // float image (Radiance HDR) already holds linear values.
-        let is_float_source = matches!(
-            image.color(),
-            image::ColorType::Rgb32F | image::ColorType::Rgba32F
-        );
-        let image = image.to_rgba32f();
-        let (width, height) = image.dimensions();
-        let mut texels = image.into_raw();
-        if !is_float_source {
-            for texel in texels.as_chunks_mut::<4>().0 {
-                for channel in &mut texel[..3] {
-                    *channel = srgb_to_linear(*channel);
+        // An environment is stored as linear half floats: an 8-bit image holds
+        // sRGB-encoded values, and reading those as linear light would
+        // brighten every midtone, so its colour channels are converted; a
+        // Radiance file already holds linear values.
+        match decoded {
+            super::image_decode::DecodedImage::Rgba8 {
+                pixels,
+                width,
+                height,
+            } => {
+                if !texture_type.is_high_dynamic_range() {
+                    return Self::from_rgba(name, texture_type, pixels, width, height);
                 }
+                let texels: Vec<f32> = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|texel| {
+                        [
+                            srgb_to_linear(f32::from(texel[0]) / 255.0),
+                            srgb_to_linear(f32::from(texel[1]) / 255.0),
+                            srgb_to_linear(f32::from(texel[2]) / 255.0),
+                            f32::from(texel[3]) / 255.0,
+                        ]
+                    })
+                    .collect();
+                Self::from_rgba_f32(name, texture_type, &texels, width, height)
             }
+            super::image_decode::DecodedImage::LinearF32 {
+                pixels,
+                width,
+                height,
+            } => Self::from_rgba_f32(name, texture_type, &pixels, width, height),
         }
-        Self::from_rgba_f32(name, texture_type, &texels, width, height)
     }
 
     /// Wraps a texel buffer as a texture and checks it against the declared
@@ -562,12 +572,15 @@ mod tests {
     /// A 1x1 PNG, encoded in the test so no fixture file is needed.
     fn one_pixel_png() -> Vec<u8> {
         let mut bytes = Vec::new();
-        image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]))
-            .write_to(
-                &mut std::io::Cursor::new(&mut bytes),
-                image::ImageFormat::Png,
-            )
-            .unwrap();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("the PNG header writes");
+            writer
+                .write_image_data(&[10, 20, 30, 255])
+                .expect("the PNG pixel writes");
+        }
         bytes
     }
 
@@ -672,10 +685,7 @@ mod tests {
     /// A Radiance file keeps values above 1.0, which is why skies are HDR.
     #[test]
     fn a_radiance_file_keeps_its_range() {
-        let mut bytes = Vec::new();
-        image::codecs::hdr::HdrEncoder::new(&mut bytes)
-            .encode(&[image::Rgb([8.0f32, 0.5, 0.25]); 2], 2, 1)
-            .unwrap();
+        let bytes = super::super::image_decode::encode_radiance(&[[8.0, 0.5, 0.25]; 2], 2, 1);
         let settings = TextureImportSettings {
             placement: TexturePlacement::Auto,
             texture_type: TextureType::Equirect,

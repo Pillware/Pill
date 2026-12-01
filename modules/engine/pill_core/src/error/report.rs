@@ -120,23 +120,20 @@ where
     }
 }
 
-/// Prints a report in the terminal, using miette's graphical layout over the
-/// engine's diagnostic data.
+/// Prints a report as plain text: the code, the styled message, the help line
+/// and the cause chain.
 ///
 /// The styled message is set up by [`engine_report`], which wraps the error in
 /// [`StyledDiagnosticProxy`] before miette turns it into a report.
-#[derive(Debug)]
-pub struct EngineReportHandler {
-    graphical_report_handler: miette::GraphicalReportHandler,
-}
-
-impl Default for EngineReportHandler {
-    fn default() -> Self {
-        Self {
-            graphical_report_handler: miette::GraphicalReportHandler::new(),
-        }
-    }
-}
+///
+/// # Design
+///
+/// No engine error carries a source span or a label, so the graphical layout,
+/// which exists to draw those, is not needed. What a reader does need is kept:
+/// the stable code, the message, the help line an error may define, and every
+/// cause down the chain.
+#[derive(Debug, Default)]
+pub struct EngineReportHandler {}
 
 impl miette::ReportHandler for EngineReportHandler {
     fn debug(
@@ -144,7 +141,32 @@ impl miette::ReportHandler for EngineReportHandler {
         error: &dyn miette::Diagnostic,
         formatter: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
-        self.graphical_report_handler.debug(error, formatter)
+        // Step 1: The code heads the report on its own line, so a terminal
+        // shows `Error: <code>` first and the message under it.
+        if let Some(code) = error.code() {
+            writeln!(formatter, "{code}")?;
+            writeln!(formatter)?;
+        }
+        // Step 2: The message, under its severity.
+        let severity = error.severity().unwrap_or(miette::Severity::Error);
+        let severity_label = match severity {
+            miette::Severity::Advice => "advice",
+            miette::Severity::Warning => "warning",
+            miette::Severity::Error => "error",
+        };
+        write!(formatter, "  {severity_label}: {error}")?;
+        // Step 3: The help line an error defines, when it has one.
+        if let Some(help) = error.help() {
+            write!(formatter, "\n  help: {help}")?;
+        }
+        // Step 4: Every cause, innermost boundary first, so the reader can
+        // follow an I/O or build failure down to its origin.
+        let mut cause = std::error::Error::source(error);
+        while let Some(current_cause) = cause {
+            write!(formatter, "\n  caused by: {current_cause}")?;
+            cause = current_cause.source();
+        }
+        Ok(())
     }
 }
 
@@ -176,4 +198,64 @@ where
     E: EngineMessage + miette::Diagnostic + Send + Sync + 'static,
 {
     miette::Report::new(StyledDiagnosticProxy::new(error))
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miette::ReportHandler;
+
+    /// Formats one diagnostic through the engine handler, the way `main`
+    /// returning an `Err` does.
+    fn render_report(diagnostic: &dyn miette::Diagnostic) -> String {
+        struct HandlerOutput<'diagnostic>(&'diagnostic dyn miette::Diagnostic);
+
+        impl fmt::Debug for HandlerOutput<'_> {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                EngineReportHandler::default().debug(self.0, formatter)
+            }
+        }
+
+        format!("{:?}", HandlerOutput(diagnostic))
+    }
+
+    /// The report keeps the stable code, the message and the help line an
+    /// error defines.
+    #[test]
+    fn report_keeps_code_message_and_help() {
+        let error = ModuleError::AbiVersionMismatch {
+            module: "pill_spline".to_string(),
+            module_version: 3,
+            host_version: 4,
+        };
+        let report = render_report(&error);
+        assert!(report.contains("host::module"), "{report}");
+        assert!(report.contains("pill_spline"), "{report}");
+        assert!(
+            report.contains("help: rebuild the module against the current engine sources"),
+            "{report}"
+        );
+    }
+
+    /// The report walks the cause chain, so an I/O failure names its origin.
+    #[test]
+    fn report_keeps_the_cause_chain() {
+        let error = ConfigError::ProjectManifestReadFailed {
+            path: "Cargo.toml".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "the file is missing"),
+        };
+        let report = render_report(&error);
+        assert!(
+            report.contains("failed to read project manifest"),
+            "{report}"
+        );
+        assert!(
+            report.contains("caused by: the file is missing"),
+            "{report}"
+        );
+    }
 }

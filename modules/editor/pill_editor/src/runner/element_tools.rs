@@ -187,7 +187,7 @@ impl EditorWindow {
                 entity = %entity,
                 kind_count = kinds.len(),
                 handles = handles.len(),
-                "[editor] element handles"
+                "element handles"
             );
             for (element, (_, x, y, selected)) in handles.iter().zip(&landed) {
                 info!(
@@ -199,7 +199,7 @@ impl EditorWindow {
                     x,
                     y,
                     selected,
-                    "[editor] element handle"
+                    "element handle"
                 );
             }
         }
@@ -312,7 +312,7 @@ impl EditorWindow {
                     target: telemetry_target::EDITOR,
                     entity = %target.entity,
                     element = target.element,
-                    "[editor] element press consumed"
+                    "element press consumed"
                 );
                 return;
             }
@@ -331,7 +331,7 @@ impl EditorWindow {
                     entity = %target.entity,
                     element = target.element,
                     count,
-                    "[editor] element press selected"
+                    "element press selected"
                 );
                 return;
             }
@@ -343,7 +343,7 @@ impl EditorWindow {
                     entity = %target.entity,
                     element = target.element,
                     commands = count,
-                    "[editor] element press commands queued"
+                    "element press commands queued"
                 );
                 return;
             }
@@ -361,7 +361,7 @@ impl EditorWindow {
                     entity = %target.entity,
                     kind = target.kind.as_str(),
                     reason = %refusal,
-                    "[editor] element selection refused"
+                    "element selection refused"
                 );
                 return;
             }
@@ -378,7 +378,7 @@ impl EditorWindow {
             count,
             shift = click == SelectionClick::Range,
             add = click == SelectionClick::Add,
-            "[editor] element clicked"
+            "element clicked"
         );
     }
 
@@ -431,7 +431,7 @@ impl EditorWindow {
             to_x = to.0,
             to_y = to.1,
             state = "started",
-            "[editor] element marquee"
+            "element marquee"
         );
     }
 
@@ -480,7 +480,7 @@ impl EditorWindow {
             view = drag.view,
             count,
             state = "released",
-            "[editor] element marquee"
+            "element marquee"
         );
     }
 
@@ -492,7 +492,7 @@ impl EditorWindow {
                 view = drag.view,
                 reason,
                 state = "canceled",
-                "[editor] element marquee"
+                "element marquee"
             );
         }
     }

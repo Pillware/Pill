@@ -403,6 +403,6 @@ pub fn remember_command_rect(
         y = rect.min.y,
         width = rect.width(),
         height = rect.height(),
-        "[editor] command button rect"
+        "command button rect"
     );
 }

@@ -1524,6 +1524,9 @@ def build_cargo_manifest(
         # (it is gitignored, so restoring the stub does not remove it).
         *([] if packs_assets else ["build = false"]),
         "",
+        "# Explicit opt-out for workspace lints.",
+        "[lints]",
+        "",
         "[dependencies]",
         # The runtime, so the table can name StaticModule / StaticProjectBackend.
         "pill_player = { path = "
@@ -2106,6 +2109,11 @@ name = "pill_shipping_bundle"
 version = "0.0.0"
 edition = "2021"
 build = false
+
+# Not a member of the engine workspace - it is `pill_standalone`'s optional
+# path dependency - so there are no workspace lints to inherit. The empty table
+# is the explicit opt-out Cargo asks for.
+[lints]
 """
 
 STUB_LIBRARY_SOURCE = """\

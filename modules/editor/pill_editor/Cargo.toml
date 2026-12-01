@@ -44,12 +44,27 @@ pill_input = { path = "../../frontends/pill_input", features = ["winit"] }
 # The editor's own renderer for its UI: the executable owns its wgpu device
 # and presents the editor with it (D8, D19). The same wgpu the renderer
 # module uses - a second version in one process would bring a second copy of
-# its global types.
-wgpu = "30.0.0"
+# its global types. The backends are named one by one because the default set
+# compiles the GL backend everywhere; the editor asks for DX12 on Windows and
+# Metal on macOS, and only the Linux build below adds GL.
+wgpu = { version = "30.0.0", default-features = false, features = [
+    "std",
+    "parking_lot",
+    "dx12",
+    "metal",
+    "vulkan",
+    "wgsl",
+    "webgpu",
+] }
 # egui's wgpu painter: it draws the shell's frame meshes into the
 # composition overlay's swapchain. Pinned to the egui family's version; it
-# resolves the same `wgpu` 25 the line above pins.
-egui-wgpu = "0.36.2"
+# resolves the same `wgpu` the line above pins. Its defaults would turn on
+# `wgpu/default` and `wgpu/webgl` again, so only the two switches this crate
+# needs are named.
+egui-wgpu = { version = "0.36.2", default-features = false, features = [
+    "fragile-send-sync-non-atomic-wasm",
+    "macos-window-resize-jitter-fix",
+] }
 # The egui editor's shared core: the boundary resources both this executable
 # and the reloadable egui shell module speak, the egui and docking libraries
 # the shell draws with, the docking layout, the shared selection and the
@@ -77,10 +92,10 @@ png = "0.18"
 # The composition overlay and the popup placement (Stage 21, D23/D24): the
 # DirectComposition device, target and visual that put the overlay above the
 # scene's child window, and the monitor work area the popups flip inside.
-# Pinned to the version wgpu-hal's DX12 backend uses, so the visual pointer
-# it takes and the one this crate hands it are the same COM interface.
-windows = { version = "0.58", features = [
-    "implement",
+# The same major as `wgpu-hal`'s DX12 backend, so the visual pointer it takes
+# and the one this crate hands it are the same COM interface, and one
+# `windows` family is built instead of two.
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
@@ -96,7 +111,22 @@ windows = { version = "0.58", features = [
 ] }
 # The `#[implement]` macro's generated code names `windows_core` directly, so
 # the crate it lives in has to be nameable here.
-windows-core = "0.58"
+windows-core = "0.62"
+
+# The Linux editor is the one posture that may select the GL backend, so the
+# feature is added here and nowhere else; cargo unions it with the feature list
+# above on that target.
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30.0.0", default-features = false, features = [
+    "std",
+    "parking_lot",
+    "dx12",
+    "metal",
+    "vulkan",
+    "wgsl",
+    "webgpu",
+    "gles",
+] }
 
 [features]
 # Tracy profiling for the editor's own code: the UI refresh path carries zones

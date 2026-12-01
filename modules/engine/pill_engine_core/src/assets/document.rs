@@ -34,7 +34,7 @@ use serde::Serialize;
 ///
 /// A message saying the bytes are not a YAML document.
 pub fn parse(bytes: &[u8]) -> Result<serde_json::Value, String> {
-    serde_yaml::from_slice(bytes).map_err(|error| format!("not valid YAML: {error}"))
+    serde_norway::from_slice(bytes).map_err(|error| format!("not valid YAML: {error}"))
 }
 
 /// Renders `document` as the YAML text an asset file holds.
@@ -50,7 +50,7 @@ pub fn render<T>(document: &T) -> Result<Vec<u8>, String>
 where
     T: Serialize + ?Sized,
 {
-    let text = serde_yaml::to_string(document)
+    let text = serde_norway::to_string(document)
         .map_err(|error| format!("the document cannot be written as YAML: {error}"))?;
     let text = text.strip_prefix("---\n").unwrap_or(&text);
     let mut bytes = text.trim_end_matches('\n').as_bytes().to_vec();
