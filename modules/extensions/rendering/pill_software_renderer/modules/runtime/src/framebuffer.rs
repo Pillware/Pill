@@ -56,7 +56,7 @@
 use std::sync::OnceLock;
 
 // External crates
-use pill_renderer_api::PixelByteOrder;
+use pill_renderer_api::{PixelByteOrder, RendererError};
 use pill_rendering::color_space::{
     linear_to_srgb_table, srgb_to_linear, srgb_to_linear_table, SRGB_ENCODE_STEPS,
     SRGB_FIVE_BIT_STEPS, SRGB_SIX_BIT_STEPS,
@@ -140,22 +140,42 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     /// Allocates a framebuffer of `width` by `height` pixels, filled with
-    /// black.
+    /// black, or reports the failure.
     ///
     /// Both dimensions are raised to at least one pixel. A zero-sized buffer
     /// would force a special case into every index calculation, and no display
     /// has a zero-pixel axis.
-    pub fn new(width: u32, height: u32) -> Self {
+    ///
+    /// The pixels are the largest allocation the renderer takes, so a board
+    /// that cannot find them has to be told rather than ended: the failure is
+    /// [`RendererError::Other`] naming the size.
+    pub fn try_new(width: u32, height: u32) -> Result<Self, RendererError> {
         let width = width.max(1);
         let height = height.max(1);
         let pixel_count = width as usize * height as usize;
-        Self {
-            pixels: vec![0; pixel_count],
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(pixel_count)
+            .map_err(|error| surface_allocation_failed("framebuffer", width, height, error))?;
+        pixels.resize(pixel_count, 0);
+        Ok(Self {
+            pixels,
             width,
             height,
             byte_order: PixelByteOrder::native(),
             bytes: Vec::new(),
-        }
+        })
+    }
+
+    /// Allocates a framebuffer of `width` by `height` pixels, filled with
+    /// black.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the allocation fails. Every path a board can take uses
+    /// [`Self::try_new`] instead, which reports the failure.
+    pub fn new(width: u32, height: u32) -> Self {
+        Self::try_new(width, height).unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// The order every pixel's two bytes are stored in.
@@ -191,23 +211,37 @@ impl Framebuffer {
         self.height
     }
 
-    /// Resizes the buffer, reallocating only when a dimension changes.
+    /// Resizes the buffer, or reports the failure and leaves it as it was.
     ///
-    /// Pixels are not preserved. The next render clears and repaints every
-    /// pixel anyway, so copying the old contents would only waste time.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    /// Pixels are not preserved. They are dropped only after the new size is
+    /// allocated, so a failure keeps the old frame and its dimensions.
+    pub fn try_resize(&mut self, width: u32, height: u32) -> Result<(), RendererError> {
         let width = width.max(1);
         let height = height.max(1);
         if width == self.width && height == self.height {
-            return;
+            return Ok(());
         }
         let pixel_count = width as usize * height as usize;
+        self.pixels
+            .try_reserve_exact(pixel_count)
+            .map_err(|error| surface_allocation_failed("framebuffer", width, height, error))?;
         self.width = width;
         self.height = height;
         self.pixels.clear();
         self.pixels.resize(pixel_count, 0);
         // The byte view is sized again by the next call that asks for it.
         self.bytes = Vec::new();
+        Ok(())
+    }
+
+    /// Resizes the buffer, reallocating only when a dimension changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the allocation fails; [`Self::try_resize`] reports it.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.try_resize(width, height)
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     /// Overwrites every pixel with one packed colour.
@@ -356,14 +390,19 @@ impl Framebuffer {
     }
 
     /// Returns the finished frame as little-endian RGB565 bytes, whatever order
-    /// the pixels are stored in.
+    /// the pixels are stored in, or `None` when the byte view cannot be
+    /// allocated.
     ///
     /// The slice is `width * height * 2` bytes long and borrows `self`, so the
     /// framebuffer cannot change while it is in use. The first call allocates
     /// the byte view; later calls reuse it. A display driver usually wants
     /// [`Self::pixels`] instead, stored in its own order, which costs no copy.
-    pub fn as_rgb565_le(&mut self) -> &[u8] {
-        self.bytes.resize(self.pixels.len() * BYTES_PER_PIXEL, 0);
+    pub fn try_as_rgb565_le(&mut self) -> Option<&[u8]> {
+        let byte_count = self.pixels.len() * BYTES_PER_PIXEL;
+        if self.bytes.len() != byte_count {
+            self.bytes.try_reserve_exact(byte_count).ok()?;
+            self.bytes.resize(byte_count, 0);
+        }
         let byte_order = self.byte_order;
         for (pixel, chunk) in self
             .pixels
@@ -372,7 +411,35 @@ impl Framebuffer {
         {
             chunk.copy_from_slice(&byte_order.from_stored(*pixel).to_le_bytes());
         }
+        Some(&self.bytes)
+    }
+
+    /// Returns the finished frame as little-endian RGB565 bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the byte view cannot be allocated; [`Self::try_as_rgb565_le`]
+    /// reports it instead.
+    pub fn as_rgb565_le(&mut self) -> &[u8] {
+        if self.try_as_rgb565_le().is_none() {
+            panic!("could not allocate the framebuffer's byte view");
+        }
         &self.bytes
+    }
+}
+
+/// The error a surface that could not be allocated reports.
+///
+/// `what` names the buffer and the size says which surface asked for it, so the
+/// line a device logs is actionable on its own.
+pub(crate) fn surface_allocation_failed(
+    what: &str,
+    width: u32,
+    height: u32,
+    error: std::collections::TryReserveError,
+) -> RendererError {
+    RendererError::Other {
+        detail: format!("could not allocate a {width}x{height} {what}: {error}"),
     }
 }
 
@@ -723,6 +790,21 @@ mod tests {
     fn zero_dimensions_are_promoted_to_one_pixel() {
         let framebuffer = Framebuffer::new(0, 0);
         assert_eq!((framebuffer.width(), framebuffer.height()), (1, 1));
+    }
+
+    /// A resize that cannot be allocated leaves the frame and its dimensions as
+    /// they were, instead of ending the process.
+    #[test]
+    fn a_resize_that_cannot_be_allocated_keeps_the_old_frame() {
+        let mut framebuffer = Framebuffer::new(2, 1);
+        framebuffer.clear(pack_rgb565(1.0, 0.0, 0.0));
+        let before = framebuffer.pixels().to_vec();
+
+        let outcome = framebuffer.try_resize(u32::MAX, u32::MAX);
+
+        assert!(outcome.is_err(), "an impossible resize was accepted");
+        assert_eq!((framebuffer.width(), framebuffer.height()), (2, 1));
+        assert_eq!(framebuffer.pixels(), before.as_slice());
     }
 
     /// A framebuffer told to store pixels high byte first puts the high byte

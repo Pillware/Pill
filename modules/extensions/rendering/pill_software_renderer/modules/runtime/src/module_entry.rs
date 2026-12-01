@@ -72,16 +72,23 @@ pub unsafe extern "C" fn attach_to_window(
     // handle numbers.
     let window = unsafe { *window };
     let attach_attempt = catch_unwind(AssertUnwindSafe(|| {
-        SoftwareRenderer::new(panel_for_attach(window, width, height))
+        SoftwareRenderer::try_new(panel_for_attach(window, width, height))
     }));
     // Step 3: Hand the renderer back as an opaque pointer, or log and return
-    // null. Building the renderer has no fallible step, so a panic is the only
-    // way an attach fails today; a renderer whose construction can fail adds an
-    // arm here and logs it.
+    // null. Two things fail: a surface the board could not allocate, which the
+    // renderer reports, and a panic, which the catch above turns into the same
+    // null answer.
     match attach_attempt {
-        Ok(renderer) => {
+        Ok(Ok(renderer)) => {
             let renderer_backend: Box<dyn PillRenderer> = Box::new(renderer);
             Box::into_raw(Box::new(renderer_backend)).cast()
+        }
+        Ok(Err(error)) => {
+            pill_core::error!(
+                target: telemetry_target::ENGINE,
+                "the software renderer could not build its surface: {error}"
+            );
+            std::ptr::null_mut()
         }
         Err(_) => {
             pill_core::error!(

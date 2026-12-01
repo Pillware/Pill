@@ -173,8 +173,9 @@ pub fn init(engine: &mut Engine) -> u32 {
 ///
 /// # Errors
 ///
-/// The future never fails today: building the renderer has no fallible step
-/// while it draws into its own framebuffer.
+/// The future fails when the renderer's framebuffer or depth buffer cannot be
+/// allocated, which is the one step that can fail while it draws into its own
+/// memory.
 ///
 /// # Safety
 ///
@@ -186,7 +187,8 @@ pub unsafe fn attach(
     height: u32,
 ) -> pill_renderer_api::AttachFuture {
     Box::pin(async move {
-        let renderer = SoftwareRenderer::new(renderer::panel_for_attach(window, width, height));
+        let renderer =
+            SoftwareRenderer::try_new(renderer::panel_for_attach(window, width, height))?;
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
     })
 }
@@ -201,7 +203,8 @@ pub unsafe fn attach(
 ///
 /// # Errors
 ///
-/// The future never fails today, for the reason [`attach`] gives.
+/// The future fails when a surface buffer cannot be allocated, for the reason
+/// [`attach`] gives.
 ///
 /// # Safety
 ///
@@ -214,7 +217,8 @@ pub unsafe fn attach_with_project_shaders(
     shaders: &'static [pill_shader_runtime::GeneratedProjectShader],
 ) -> pill_renderer_api::AttachFuture {
     Box::pin(async move {
-        let mut renderer = SoftwareRenderer::new(renderer::panel_for_attach(window, width, height));
+        let mut renderer =
+            SoftwareRenderer::try_new(renderer::panel_for_attach(window, width, height))?;
         renderer.set_project_shaders(shaders);
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
     })
@@ -264,5 +268,28 @@ mod tests {
             .filter(|snapshot| snapshot.name == "rendering")
             .count();
         assert_eq!(registered, 1, "the rendering system is registered once");
+    }
+
+    /// An attach that cannot allocate its surface reports the failure, which is
+    /// the whole point of the attach returning a future of a `Result`.
+    #[test]
+    fn an_attach_that_cannot_allocate_its_surface_reports_it() {
+        // SAFETY: a panel window names no window, so there is nothing that has
+        // to outlive the renderer.
+        let attached = pill_core::platform::futures::block_on(unsafe {
+            attach(
+                pill_renderer_api::RawWindowData::panel(),
+                u32::MAX,
+                u32::MAX,
+            )
+        });
+        let error = match attached {
+            Ok(_) => panic!("an impossible surface was attached"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("allocate"),
+            "the error does not say what failed: {error}"
+        );
     }
 }

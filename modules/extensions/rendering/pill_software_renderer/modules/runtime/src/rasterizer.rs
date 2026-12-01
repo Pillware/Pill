@@ -59,7 +59,7 @@ use pill_engine::{Asset, AssetManager, Handle};
 use pill_renderer_api::lights::LightBlock;
 use pill_renderer_api::profile::{Filtering, RenderProfile};
 use pill_renderer_api::{
-    AssetKey, CullMode, PixelByteOrder, RenderInstance, RenderViewport, ShadingTier,
+    AssetKey, CullMode, PixelByteOrder, RenderInstance, RenderViewport, RendererError, ShadingTier,
 };
 use pill_rendering::assets::{Material, Mesh};
 use pill_rendering_core::instance::model_rows;
@@ -68,7 +68,7 @@ use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{GeneratedProjectShader, Vec2, Vec3, Vec4};
 
 // Current crate
-use crate::framebuffer::{pack_rgb565_linear, Framebuffer};
+use crate::framebuffer::{pack_rgb565_linear, surface_allocation_failed, Framebuffer};
 use crate::shaded;
 use crate::texture_cache::{CachedTexture, TextureCache};
 
@@ -549,9 +549,20 @@ impl SceneRasterizer {
     /// frame scatters small allocations through the heap, is what leaves a
     /// free block long enough for it.
     pub fn for_framebuffer(framebuffer: &Framebuffer) -> Self {
+        Self::try_for_framebuffer(framebuffer).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Builds a rasterizer whose depth buffer matches `framebuffer`, or reports
+    /// the failure of the depth buffer's allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::Other`] naming the depth buffer and the surface
+    /// size when the allocation fails; no rasterizer is built.
+    pub fn try_for_framebuffer(framebuffer: &Framebuffer) -> Result<Self, RendererError> {
         let mut rasterizer = Self::new();
-        rasterizer.ensure_depth(framebuffer);
-        rasterizer
+        rasterizer.try_ensure_depth(framebuffer)?;
+        Ok(rasterizer)
     }
 
     /// Draws `pass`'s instances into `framebuffer`.
@@ -956,12 +967,35 @@ impl SceneRasterizer {
 
     /// Sizes the depth buffer to a framebuffer, reallocating only when the
     /// size changed.
-    fn ensure_depth(&mut self, framebuffer: &Framebuffer) {
-        let pixel_count = framebuffer.width() as usize * framebuffer.height() as usize;
+    ///
+    /// The new buffer is reserved before the old one is dropped, so a failure
+    /// leaves the depth buffer as it was.
+    fn try_ensure_depth(&mut self, framebuffer: &Framebuffer) -> Result<(), RendererError> {
+        let width = framebuffer.width();
+        let height = framebuffer.height();
+        let pixel_count = width as usize * height as usize;
         if self.depth.len() != pixel_count {
+            self.depth
+                .try_reserve_exact(pixel_count)
+                .map_err(|error| surface_allocation_failed("depth buffer", width, height, error))?;
             self.depth.clear();
             self.depth.resize(pixel_count, DEPTH_AT_FAR_PLANE);
         }
+        Ok(())
+    }
+
+    /// Sizes the depth buffer to a framebuffer, reallocating only when the
+    /// size changed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the depth buffer cannot be allocated. The draw paths call
+    /// this after construction or a resize made the two sizes agree, so it only
+    /// allocates if that invariant broke; [`Self::try_ensure_depth`] is the
+    /// reporting form.
+    fn ensure_depth(&mut self, framebuffer: &Framebuffer) {
+        self.try_ensure_depth(framebuffer)
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     /// Fills one projected triangle, keeping the nearer pixel wherever two

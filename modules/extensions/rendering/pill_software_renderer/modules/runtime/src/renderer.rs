@@ -236,17 +236,24 @@ impl SoftwareRenderer {
     ///
     /// The window starts as the panel, so a frame can be drawn before a
     /// frontend reports a resize.
-    pub fn new(panel: PanelSize) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::Other`] naming the buffer and the surface size
+    /// when the framebuffer or the depth buffer cannot be allocated. A board
+    /// with too little heap for the pair reports that instead of ending the
+    /// process, which is what a plain `vec!` would do.
+    pub fn try_new(panel: PanelSize) -> Result<Self, RendererError> {
         let panel = PanelSize {
             width: panel.width.max(1),
             height: panel.height.max(1),
         };
         // The framebuffer and the depth buffer are taken one after the other,
         // so the two largest allocations find long free blocks.
-        let framebuffer = Framebuffer::new(panel.width, panel.height);
-        let rasterizer = SceneRasterizer::for_framebuffer(&framebuffer);
+        let framebuffer = Framebuffer::try_new(panel.width, panel.height)?;
+        let rasterizer = SceneRasterizer::try_for_framebuffer(&framebuffer)?;
         let window_size = (framebuffer.width(), framebuffer.height());
-        Self {
+        Ok(Self {
             panel,
             framebuffer,
             spare: None,
@@ -260,7 +267,17 @@ impl SoftwareRenderer {
             reported_passes: BTreeSet::new(),
             frame_number: 0,
             target_scratch: Vec::new(),
-        }
+        })
+    }
+
+    /// Builds a renderer for a panel of the given resolution.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a surface buffer cannot be allocated. The attach paths use
+    /// [`Self::try_new`], which reports the failure.
+    pub fn new(panel: PanelSize) -> Self {
+        Self::try_new(panel).unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// The panel's resolution.
@@ -333,12 +350,27 @@ impl SoftwareRenderer {
     /// again.
     ///
     /// [`DoubleBuffering`]: pill_renderer_api::profile::DoubleBuffering
+    ///
+    /// A second frame that cannot be allocated leaves the renderer drawing into
+    /// one buffer, and says so once: a board that has no room for it can still
+    /// draw, just not overlapped.
     pub fn enable_double_buffering(&mut self, enabled: bool) {
         if !enabled {
             self.spare = None;
             return;
         }
-        let mut spare = Framebuffer::new(self.framebuffer.width(), self.framebuffer.height());
+        let mut spare =
+            match Framebuffer::try_new(self.framebuffer.width(), self.framebuffer.height()) {
+                Ok(spare) => spare,
+                Err(error) => {
+                    warn!(
+                        target: telemetry_target::RENDERING,
+                        "the second framebuffer could not be allocated, drawing into one: {error}"
+                    );
+                    self.spare = None;
+                    return;
+                }
+            };
         spare.set_byte_order(self.framebuffer.byte_order());
         self.spare = Some(spare);
     }
@@ -2859,5 +2891,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A surface no machine can allocate is reported, not a process end: the
+    /// framebuffer and the depth buffer are sized from the panel, so a failed
+    /// allocation has to come back as an error the attach can log.
+    #[test]
+    fn a_surface_that_cannot_be_allocated_is_reported() {
+        let outcome = SoftwareRenderer::try_new(PanelSize {
+            width: u32::MAX,
+            height: u32::MAX,
+        });
+        let error = match outcome {
+            Err(error) => error,
+            Ok(_) => panic!("an impossible surface was accepted"),
+        };
+        assert!(
+            error.to_string().contains("allocate"),
+            "the error does not say what failed: {error}"
+        );
     }
 }
