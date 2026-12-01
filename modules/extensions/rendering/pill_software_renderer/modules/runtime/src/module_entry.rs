@@ -34,7 +34,7 @@ use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::{PillRenderer, RawWindowData};
 
 // Current crate
-use crate::renderer::{panel_for_attach, EmbeddedRenderer};
+use crate::renderer::{panel_for_attach, SoftwareRenderer};
 
 /// Builds a renderer for the window `window` describes.
 ///
@@ -72,27 +72,21 @@ pub unsafe extern "C" fn attach_to_window(
     // handle numbers.
     let window = unsafe { *window };
     let attach_attempt = catch_unwind(AssertUnwindSafe(|| {
-        let renderer = EmbeddedRenderer::new(panel_for_attach(window, width, height));
-        Ok::<EmbeddedRenderer, pill_renderer_api::RendererError>(renderer)
+        SoftwareRenderer::new(panel_for_attach(window, width, height))
     }));
     // Step 3: Hand the renderer back as an opaque pointer, or log and return
-    // null.
+    // null. Building the renderer has no fallible step, so a panic is the only
+    // way an attach fails today; a renderer whose construction can fail adds an
+    // arm here and logs it.
     match attach_attempt {
-        Ok(Ok(renderer)) => {
+        Ok(renderer) => {
             let renderer_backend: Box<dyn PillRenderer> = Box::new(renderer);
             Box::into_raw(Box::new(renderer_backend)).cast()
-        }
-        Ok(Err(error)) => {
-            pill_core::error!(
-                target: telemetry_target::ENGINE,
-                "the embedded renderer could not attach to the window: {error}"
-            );
-            std::ptr::null_mut()
         }
         Err(_) => {
             pill_core::error!(
                 target: telemetry_target::ENGINE,
-                "the embedded renderer panicked while attaching to the window"
+                "the software renderer panicked while attaching to the window"
             );
             std::ptr::null_mut()
         }
@@ -122,7 +116,7 @@ pub unsafe extern "C" fn detach_backend(backend: *mut c_void) {
     if catch_unwind(AssertUnwindSafe(|| drop(renderer_backend))).is_err() {
         pill_core::error!(
             target: telemetry_target::ENGINE,
-            "the embedded renderer panicked while detaching"
+            "the software renderer panicked while detaching"
         );
     }
 }

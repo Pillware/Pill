@@ -1,11 +1,13 @@
-//! The CPU renderer: draws a frame's meshes into an RGB565 framebuffer at the
-//! panel's resolution, with no graphics stack behind it.
+//! The software renderer: a [`PillRenderer`] with no graphics device behind it,
+//! which draws a frame's meshes into an RGB565 framebuffer at the panel's
+//! resolution. Every other header here names it this and points back to this
+//! paragraph.
 //!
 //! # Responsibilities
 //!
-//! - Implement the renderer contract ([`PillRenderer`]) on the processor
-//!   ([`renderer::EmbeddedRenderer`]): resize, viewport, frame submission,
-//!   asset invalidation, capabilities and statistics.
+//! - Implement the renderer contract ([`PillRenderer`]) with no graphics device
+//!   behind it ([`renderer::SoftwareRenderer`]): resize, viewport, frame
+//!   submission, asset invalidation, capabilities and statistics.
 //! - Draw the frame's instances flat-shaded and textured, depth-tested, into
 //!   packed RGB565 pixels ([`rasterizer::SceneRasterizer`]).
 //! - Own the panel's framebuffer and its byte view ([`framebuffer`]).
@@ -81,7 +83,7 @@ pub mod rasterizer;
 /// The offscreen colour targets a chain renders into.
 pub mod targets;
 
-/// The embedded renderer itself: the contract implementation and the panel's
+/// The software renderer itself: the contract implementation and the panel's
 /// resolution.
 pub mod renderer;
 
@@ -111,7 +113,7 @@ pub mod components {
 // renderer and its panel without the module path.
 pub use cubemap::{CachedCubemap, CubemapCache};
 pub use framebuffer::{pack_rgb565, unpack_rgb565, Framebuffer};
-pub use renderer::{EmbeddedRenderer, PanelSize, DEFAULT_PANEL_SIZE};
+pub use renderer::{PanelSize, SoftwareRenderer, DEFAULT_PANEL_SIZE};
 pub use targets::{offscreen_allowance, RenderTarget, TargetAllowance, TargetStore};
 pub use texture_cache::{CachedTexture, TextureCache};
 pub use ui::UiRasterizer;
@@ -140,7 +142,7 @@ use pill_engine::{pill_module, Engine};
 /// previous one.
 ///
 /// It registers no components or asset types, and installs no pipeline: the
-/// data crate declares them before this module loads, and a processor renderer
+/// data crate declares them before this module loads, and the software renderer
 /// draws whatever chain the project selected, through its own rasterizer. What
 /// it declares is the materials the frame's materials come from.
 pub fn register(_engine: &mut Engine) -> u32 {
@@ -184,7 +186,7 @@ pub unsafe fn attach(
     height: u32,
 ) -> pill_renderer_api::AttachFuture {
     Box::pin(async move {
-        let renderer = EmbeddedRenderer::new(renderer::panel_for_attach(window, width, height));
+        let renderer = SoftwareRenderer::new(renderer::panel_for_attach(window, width, height));
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
     })
 }
@@ -212,7 +214,7 @@ pub unsafe fn attach_with_project_shaders(
     shaders: &'static [pill_shader_runtime::GeneratedProjectShader],
 ) -> pill_renderer_api::AttachFuture {
     Box::pin(async move {
-        let mut renderer = EmbeddedRenderer::new(renderer::panel_for_attach(window, width, height));
+        let mut renderer = SoftwareRenderer::new(renderer::panel_for_attach(window, width, height));
         renderer.set_project_shaders(shaders);
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
     })

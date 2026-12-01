@@ -1,4 +1,4 @@
-//! The embedded renderer's proof project: a textured quad, a light, a UI panel
+//! The software renderer's proof project: a textured quad, a light, a UI panel
 //! and debug lines, drawn on the processor at panel resolution.
 //!
 //! # Responsibilities

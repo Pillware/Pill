@@ -1,10 +1,11 @@
-//! The embedded renderer: a [`PillRenderer`] that draws on the processor into
-//! an RGB565 panel.
+//! The software renderer's struct: the [`PillRenderer`] implementation and the
+//! panel it draws into. What the renderer is, and the memory it costs, is
+//! stated once in the crate root's header.
 //!
 //! # Responsibilities
 //!
 //! - Own the panel's framebuffer and the rasterizer that fills it
-//!   ([`EmbeddedRenderer`]).
+//!   ([`SoftwareRenderer`]).
 //! - Turn the frame's primary camera into the matrices the rasterizer draws
 //!   through, at the panel's aspect ratio.
 //! - Implement the renderer contract: resize, viewport, frame submission,
@@ -18,9 +19,16 @@
 //! therefore looks the same on a 240x240 panel and in a 960x960 window, which
 //! is the point of a preview.
 //!
+//! A project's chain may also render into offscreen colour targets
+//! ([`crate::targets`]) before its last pass writes the panel: each target is
+//! sized from the panel and the pass that names it, in `RGBA8` or `RGBA16F`,
+//! and costs nothing on a profile that allows no offscreen memory. The panel is
+//! the only surface the renderer shows; the targets are where the passes in
+//! front of it draw.
+//!
 //! `resize_surface` records the window's size, because a surface the frontend
 //! minimized draws nothing, but it never changes the panel. The panel comes
-//! from [`EmbeddedRenderer::new`], defaulting to the 240x240 ST7789 the first
+//! from [`SoftwareRenderer::new`], defaulting to the 240x240 ST7789 the first
 //! device build targets; an attach with no window takes it from the attach's
 //! own size instead ([`panel_for_attach`]).
 //!
@@ -176,11 +184,11 @@ pub fn panel_for_attach(window: RawWindowData, width: u32, height: u32) -> Panel
 }
 
 // =============================================================================
-// EmbeddedRenderer
+// SoftwareRenderer
 // =============================================================================
 
 /// Draws a frame's meshes into an RGB565 framebuffer, on the processor.
-pub struct EmbeddedRenderer {
+pub struct SoftwareRenderer {
     /// The panel's resolution, which the framebuffer is sized to.
     panel: PanelSize,
     /// The frame being drawn.
@@ -218,8 +226,13 @@ pub struct EmbeddedRenderer {
     target_scratch: Vec<u16>,
 }
 
-impl EmbeddedRenderer {
+impl SoftwareRenderer {
     /// Builds a renderer for a panel of the given resolution.
+    ///
+    /// An axis of zero is raised to one pixel: the framebuffer and the depth
+    /// buffer are sized from the panel, and an empty one cannot be allocated.
+    /// A frontend that has no display yet takes its size from the attach
+    /// instead ([`panel_for_attach`]).
     ///
     /// The window starts as the panel, so a frame can be drawn before a
     /// frontend reports a resize.
@@ -633,13 +646,13 @@ impl EmbeddedRenderer {
     }
 }
 
-impl Default for EmbeddedRenderer {
+impl Default for SoftwareRenderer {
     fn default() -> Self {
         Self::new(DEFAULT_PANEL_SIZE)
     }
 }
 
-impl PillRenderer for EmbeddedRenderer {
+impl PillRenderer for SoftwareRenderer {
     fn capabilities(&self) -> RenderCapabilities {
         RenderCapabilities {
             // A processor reads a texture straight from memory, so the only
@@ -894,7 +907,7 @@ mod tests {
     }
 
     /// The colour channels of one panel pixel.
-    fn channels(renderer: &EmbeddedRenderer, x: u32, y: u32) -> (f32, f32, f32) {
+    fn channels(renderer: &SoftwareRenderer, x: u32, y: u32) -> (f32, f32, f32) {
         crate::framebuffer::unpack_rgb565(
             renderer
                 .framebuffer()
@@ -1077,7 +1090,7 @@ mod tests {
     /// pointing away from the camera.
     fn lit_scene(tier: ShadingTier, softest: Option<ShadingTier>) -> Vec<u16> {
         let (assets, mesh, material) = lit_assets(softest);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(tier);
         draw_lit(&mut renderer, &assets, mesh, material)
     }
@@ -1086,7 +1099,7 @@ mod tests {
     /// how a shipped image decides the tier.
     fn lit_scene_under(profile: &RenderProfile) -> Vec<u16> {
         let (assets, mesh, material) = lit_assets(None);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.apply_profile(profile);
         draw_lit(&mut renderer, &assets, mesh, material)
     }
@@ -1140,7 +1153,7 @@ mod tests {
 
     /// Draws the lit scene once through `renderer` and returns its pixels.
     fn draw_lit(
-        renderer: &mut EmbeddedRenderer,
+        renderer: &mut SoftwareRenderer,
         assets: &AssetManager,
         mesh: Handle<Mesh>,
         material: Handle<Material>,
@@ -1240,7 +1253,7 @@ mod tests {
         material.shader = shader;
         let material = assets.add_named("lambert", material).expect("a free name");
 
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(ceiling);
         renderer.set_plan(&pill_renderer_api::profile::ResolvedPlan {
             target: "board".to_string(),
@@ -1327,7 +1340,7 @@ mod tests {
     /// tier, which is what a host without a target does.
     #[test]
     fn a_renderer_without_a_plan_reports_no_profile() {
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
 
         assert_eq!(renderer.capabilities().profile, None);
         renderer.set_shading_tier(ShadingTier::PerPixel);
@@ -1359,7 +1372,7 @@ mod tests {
     /// the log and of `capabilities()` sees what the frame draws under.
     #[test]
     fn a_bundle_profile_is_reported_as_the_renderers_profile() {
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         let mut profile = pill_renderer_api::profile::esp32c6();
         profile.default_tier = ShadingTier::Gouraud;
 
@@ -1374,7 +1387,7 @@ mod tests {
     /// request.
     #[test]
     fn a_profile_that_cannot_draw_gouraud_is_asked_only_for_flat() {
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         let mut profile = pill_renderer_api::profile::esp32c6();
         profile.tiers = vec![ShadingTier::Flat];
         profile.default_tier = ShadingTier::Gouraud;
@@ -1390,7 +1403,7 @@ mod tests {
     #[test]
     fn two_geometry_passes_draw_into_their_own_targets() {
         let (assets, mesh, material) = lit_assets(None);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
         let mut frame = frame_with(vec![instance(
             mesh,
@@ -1447,7 +1460,7 @@ mod tests {
         let (assets, mesh, material) = lit_assets(None);
         let instance = instance(mesh, material, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
 
-        let mut presented = EmbeddedRenderer::default();
+        let mut presented = SoftwareRenderer::default();
         presented.apply_profile(&pill_renderer_api::profile::desktop_reference());
         let mut frame = frame_with(vec![instance]);
         frame.passes = vec![pass_writing_offscreen("bloom", 1), pass_writing_surface()];
@@ -1473,7 +1486,7 @@ mod tests {
     fn a_pass_draws_the_side_its_cull_setting_names() {
         let (assets, mesh, material) = lit_assets(None);
         let instance = instance(mesh, material, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         let mut frame = frame_with(vec![instance]);
         let mut pass = pass_writing_surface();
         pass.settings.cull = pill_renderer_api::CullMode::Front;
@@ -1494,7 +1507,7 @@ mod tests {
     /// renderer says so once for it rather than every frame.
     #[test]
     fn a_material_without_generated_code_says_so_once() {
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(ShadingTier::PerPixel);
         let mut assets = AssetManager::new();
         let mesh = assets
@@ -1529,7 +1542,7 @@ mod tests {
     #[test]
     fn a_fullscreen_pass_is_skipped_and_reported_once() {
         let (assets, mesh, material) = lit_assets(None);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
         let mut bloom = pass_writing_offscreen("bloom", 2);
         bloom.settings.kind = PassKind::Fullscreen;
@@ -1570,7 +1583,7 @@ mod tests {
     /// neither leaves the renderer as it was.
     #[test]
     fn the_profile_decides_the_filtering_and_the_mip_chain() {
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         assert!(
             !renderer.textures.mipmaps(),
             "a renderer given no profile keeps one level"
@@ -1592,7 +1605,7 @@ mod tests {
     fn a_fullscreen_pass_writes_its_shaders_colour_to_its_target() {
         let mut assets = AssetManager::new();
         let key = shader_key(&mut assets, "shaders/builtin_shaders/unlit_fragment.hlsl");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
         let mut pass = pass_writing_offscreen("screen", 1);
         pass.settings.kind = PassKind::Fullscreen;
@@ -1634,7 +1647,7 @@ mod tests {
             materials::BASE_COLOUR_TEXTURE_SLOT.to_owned(),
             "albedo".to_owned(),
         );
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
         let mut frame = frame_with(vec![instance(
             mesh,
@@ -1669,7 +1682,7 @@ mod tests {
     fn target_scale_sizes_a_fullscreen_pass_and_never_a_geometry_pass() {
         let mut assets = AssetManager::new();
         let key = shader_key(&mut assets, "shaders/builtin_shaders/unlit_fragment.hlsl");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
         let mut half = pass_writing_offscreen("half", 2);
         half.settings.kind = PassKind::Fullscreen;
@@ -1714,7 +1727,7 @@ mod tests {
         profile.skybox = SkyboxSupport::ClearOrGradient;
         let mut sky = pass_writing_offscreen("sky", 1);
         sky.settings.kind = PassKind::Skybox;
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.apply_profile(&profile);
         let mut frame = frame_with(vec![instance(
             mesh,
@@ -1753,7 +1766,7 @@ mod tests {
         let mut frame = frame_with(Vec::new());
         frame.passes.push(pass_writing_offscreen("bloom", 2));
 
-        let mut device = EmbeddedRenderer::default();
+        let mut device = SoftwareRenderer::default();
         device.apply_profile(&pill_renderer_api::profile::esp32c6());
         assert_eq!(
             device.render(&frame, &assets).expect("the frame is drawn"),
@@ -1764,7 +1777,7 @@ mod tests {
             "a profile with no offscreen memory allocated a target"
         );
 
-        let mut desktop = EmbeddedRenderer::default();
+        let mut desktop = SoftwareRenderer::default();
         desktop.apply_profile(&pill_renderer_api::profile::desktop_reference());
         assert_eq!(
             desktop.render(&frame, &assets).expect("the frame is drawn"),
@@ -1786,7 +1799,7 @@ mod tests {
     #[test]
     fn a_second_framebuffer_alternates_so_the_last_frame_can_still_be_read() {
         let (assets, mesh, material) = lit_assets(None);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.enable_double_buffering(true);
         assert!(renderer.double_buffering());
 
@@ -1814,7 +1827,7 @@ mod tests {
     #[test]
     fn the_second_framebuffer_reads_its_pixels_in_the_panels_order() {
         let (assets, mesh, material) = lit_assets(None);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.enable_double_buffering(true);
         renderer.set_panel_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
 
@@ -1891,7 +1904,7 @@ mod tests {
         let material = assets
             .add_named("white", painted("white", [1.0; 3]))
             .expect("a free name");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
 
         let outcome = renderer
             .render(
@@ -1926,7 +1939,7 @@ mod tests {
             .expect("a free name");
         let material =
             material_with_shader(&mut assets, "shaders/builtin_shaders/unlit_fragment.hlsl");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(ShadingTier::PerPixel);
 
         let outcome = renderer
@@ -1988,7 +2001,7 @@ mod tests {
             let mut material = painted("green", [0.0, 1.0, 0.0]);
             material.shader = shader;
             let material = assets.add_named("green", material).expect("a free name");
-            let mut renderer = EmbeddedRenderer::default();
+            let mut renderer = SoftwareRenderer::default();
             renderer.set_shading_tier(ShadingTier::PerPixel);
             let outcome = renderer
                 .render(
@@ -2055,9 +2068,9 @@ mod tests {
             [0.0, 0.0, 0.0, 1.0],
         )]);
 
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(ShadingTier::PerPixel);
-        let drawn = |renderer: &mut EmbeddedRenderer, assets: &AssetManager| {
+        let drawn = |renderer: &mut SoftwareRenderer, assets: &AssetManager| {
             let outcome = renderer
                 .render(&frame, assets)
                 .expect("a frame from a camera");
@@ -2127,7 +2140,7 @@ mod tests {
         material.shader = shader;
         let material = assets.add_named("red", material).expect("a free name");
 
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(ShadingTier::PerPixel);
         renderer.set_project_shaders(&SHADERS);
         let outcome = renderer
@@ -2181,7 +2194,7 @@ mod tests {
         material.shader = shader;
         let material = assets.add_named("green", material).expect("a free name");
 
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(ShadingTier::PerPixel);
         let outcome = renderer
             .render(
@@ -2206,7 +2219,7 @@ mod tests {
     /// a frame still renders when the processor cannot run its shader.
     #[test]
     fn a_material_without_generated_code_still_draws() {
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(ShadingTier::PerPixel);
         let mut assets = AssetManager::new();
         let mesh = assets
@@ -2242,7 +2255,7 @@ mod tests {
             &mut assets,
             "shaders/simple_pipeline/default_lit_fragment.hlsl",
         );
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(tier);
         draw_lit(&mut renderer, &assets, mesh, material)
     }
@@ -2287,7 +2300,7 @@ mod tests {
                     .build(),
             )
             .expect("a free name");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
 
         renderer
             .render(
@@ -2312,7 +2325,7 @@ mod tests {
 
     #[test]
     fn the_panel_stays_at_its_resolution_whatever_the_window_size() {
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
 
         renderer.resize_surface(SurfaceId::PRIMARY, 960, 720);
 
@@ -2324,7 +2337,7 @@ mod tests {
     #[test]
     fn a_frame_without_a_camera_is_skipped() {
         let assets = AssetManager::new();
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         let frame = RenderFrame::default();
 
         let outcome = renderer.render(&frame, &assets).expect("a skipped frame");
@@ -2342,7 +2355,7 @@ mod tests {
         let material = assets
             .add_named("white", painted("white", [1.0; 3]))
             .expect("a free name");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
 
         renderer
             .render(
@@ -2394,7 +2407,7 @@ mod tests {
         let material = assets
             .add_named("white", painted("white", [1.0; 3]))
             .expect("a free name");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         renderer.resize_surface(SurfaceId::PRIMARY, 0, 0);
         let frame = frame_with(vec![instance(
             mesh,
@@ -2428,7 +2441,7 @@ mod tests {
                     .build(),
             )
             .expect("a free name");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
 
         renderer
             .render(
@@ -2479,7 +2492,7 @@ mod tests {
         let material = assets
             .add_named("white", painted("white", [1.0; 3]))
             .expect("a free name");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         let instances = vec![
             instance(mesh, material, [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
             instance(mesh, material, [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
@@ -2505,7 +2518,7 @@ mod tests {
         let material = assets
             .add_named("white", painted("white", [1.0; 3]))
             .expect("a free name");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         // The second triangle is turned 45 degrees about X, which tilts its
         // face away from the key light's direction.
         let turned = glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_4).to_array();
@@ -2553,7 +2566,7 @@ mod tests {
             } else {
                 vec![near, far]
             };
-            let mut renderer = EmbeddedRenderer::default();
+            let mut renderer = SoftwareRenderer::default();
 
             renderer
                 .render(&frame_with(instances), &assets)
@@ -2584,7 +2597,7 @@ mod tests {
                     .build(),
             )
             .expect("a free name");
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
         let frame = frame_with(vec![instance(
             mesh,
             material,
@@ -2604,7 +2617,7 @@ mod tests {
 
     #[test]
     fn the_consumed_components_are_the_ones_the_frame_needs() {
-        let renderer = EmbeddedRenderer::default();
+        let renderer = SoftwareRenderer::default();
 
         let consumed = renderer.capabilities().consumed_components;
 
@@ -2707,7 +2720,7 @@ mod tests {
             .add_named("white", painted("white", [1.0; 3]))
             .expect("a free name");
         let frame = frame_with_everything(mesh, material);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
 
         let outcome = renderer
             .render(&frame, &assets)
@@ -2738,7 +2751,7 @@ mod tests {
             .add_named("white", painted("white", [1.0; 3]))
             .expect("a free name");
         let frame = frame_with_everything(mesh, material);
-        let mut renderer = EmbeddedRenderer::default();
+        let mut renderer = SoftwareRenderer::default();
 
         renderer
             .render(&frame, &assets)
@@ -2813,8 +2826,8 @@ mod tests {
         ];
 
         for frame in &frames {
-            let mut native = EmbeddedRenderer::default();
-            let mut high_byte_first = EmbeddedRenderer::default();
+            let mut native = SoftwareRenderer::default();
+            let mut high_byte_first = SoftwareRenderer::default();
             high_byte_first.set_panel_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
             native
                 .render(frame, &assets)

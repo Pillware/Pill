@@ -1,4 +1,4 @@
-//! The embedded renderer's frame system: it gathers what the world holds and
+//! The software renderer's frame system: it gathers what the world holds and
 //! hands it to `pill_rendering_core`, which builds the frame.
 //!
 //! # Responsibilities
@@ -13,7 +13,7 @@
 //!
 //! # Design
 //!
-//! This is the CPU renderer's half of the same contract the GPU renderer
+//! This is the software renderer's half of the same contract the GPU renderer
 //! implements: the frame building itself lives in `pill_rendering_core`, and
 //! this module only knows which resources exist in the world and how a query
 //! hands its rows over. Each renderer declares its own system, so no module
@@ -116,7 +116,7 @@ pub fn rendering_system(
         .get()
         .cloned()
         .unwrap_or_else(pill_renderer_api::editor::SelectionOutlines::default);
-    // Pick requests are taken but never answered: a processor renderer has no
+    // Pick requests are taken but never answered: the software renderer has no
     // pick buffer, which is why it reports no pick results.
     let pick_requests = pick_requests
         .get_mut()

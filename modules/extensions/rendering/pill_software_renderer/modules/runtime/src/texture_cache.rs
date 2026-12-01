@@ -358,8 +358,8 @@ fn mip_chain(texels: &[u16], width: u32, height: u32) -> Vec<Vec<u16>> {
 /// The packed copies of the textures a frame samples.
 ///
 /// Entries are never removed while the renderer draws: a texture that leaves
-/// the frame is forgotten only by [`TextureCache::clear`], which
-/// [`crate::EmbeddedRenderer::invalidate_assets`] calls. The list is short - a
+/// the frame is forgotten only by [`TextureCache::clear`], which the renderer's
+/// `invalidate_assets` calls. The list is short - a
 /// scene samples the maps its materials name - so a linear search costs less
 /// than the bookkeeping of a hash map.
 ///

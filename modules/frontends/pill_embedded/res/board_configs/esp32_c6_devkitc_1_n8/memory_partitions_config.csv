@@ -3,7 +3,7 @@
 # there is one factory app and no OTA (over-the-air update) slots. The data
 # partition is reserved for project content (asset packs and anything else the
 # finished project needs on the board). The factory app is 4 MB so an image that
-# links the embedded renderer fits: the renderer alone takes a project with no
+# links the software renderer fits: the renderer alone takes a project with no
 # modules past 2 MB. About 3 MB of the flash stays unused.
 #
 # Name,   Type, SubType, Offset,   Size,
