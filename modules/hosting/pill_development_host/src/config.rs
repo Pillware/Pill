@@ -2534,6 +2534,18 @@ fn materialize_host_project_member(
         }
     }
 
+    // Step 3d: Inherit the engine workspace's lint policy.
+    //
+    // The member is the package Cargo compiles, so it is what the workspace
+    // lints apply to; a project manifest that says nothing about lints would
+    // otherwise warn that it inherits none of them. A project that declares
+    // lints of its own keeps them.
+    if !document.contains_key("lints") {
+        let mut lints = Table::new();
+        lints.insert("workspace", value(true));
+        document.insert("lints", Item::Table(lints));
+    }
+
     let generated_manifest = document.to_string();
 
     // Step 4: Write the generated member, replacing any previous generation.
@@ -4606,6 +4618,21 @@ mod host_project_member_validation_tests {
         materialize_host_project_member(&root, "project", "project").unwrap();
 
         assert!(member_directory(&root).join("Cargo.toml").is_file());
+    }
+
+    #[test]
+    fn inherits_the_workspace_lints() {
+        let root = workspace("inherits_lints", "../real_dependency");
+        std::fs::create_dir_all(root.join("real_dependency")).unwrap();
+
+        materialize_host_project_member(&root, "project", "project").unwrap();
+
+        let generated =
+            std::fs::read_to_string(member_directory(&root).join("Cargo.toml")).unwrap();
+        assert!(
+            generated.contains("[lints]\nworkspace = true"),
+            "the member takes the engine workspace's lint policy: {generated}"
+        );
     }
 
     #[test]

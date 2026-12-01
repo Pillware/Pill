@@ -10,3 +10,6 @@ name = "pill_shipping_bundle"
 version = "0.0.0"
 edition = "2021"
 build = false
+
+# Explicit opt-out for workspace lints.
+[lints]

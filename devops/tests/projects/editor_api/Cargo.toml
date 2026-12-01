@@ -15,4 +15,7 @@ pill_engine = { path = "../../../../modules/engine/pill_engine" }
 pill_rendering = { path = "../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
+# Explicit opt-out for workspace lints.
+[lints]
+
 [features]
