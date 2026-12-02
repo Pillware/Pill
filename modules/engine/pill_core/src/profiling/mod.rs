@@ -36,6 +36,8 @@
 pub mod call_site;
 /// The one guard every profiling zone enters through.
 mod guard;
+/// The scope-profiling level a call site resolves to, and its configuration.
+pub mod level;
 /// The `profile_*` macros.
 mod macros;
 /// The scope recorder, compiled into `metrics` builds.
@@ -58,6 +60,7 @@ pub use call_site::{CallSite, Lane};
 #[cfg(not(any(feature = "profiling-fine", feature = "metrics")))]
 pub use guard::NoZone;
 pub use guard::ScopeGuard;
+pub use level::{ScopeDecision, ScopeLevel, ScopeProfilingConfiguration};
 pub use scope_name::ScopeName;
 pub use tracy_backend::*;
 
@@ -155,39 +158,93 @@ pub struct GpuStatistics {
 // The Switch
 // =============================================================================
 
-/// Applies the `engine.scope_profiling` value to the recorder.
+/// Applies a project's scope-profiling table and logs what it applied.
+///
+/// The level gates every call site that no target matches, and each target
+/// gates the module path it names and everything below it. The recorder is set
+/// to the same level, so the export reports what the table asked for, and a
+/// build with no recorder only logs that nothing will be recorded into it.
+///
+/// # Examples
+///
+/// ```
+/// use pill_core::profiling::{apply_scope_profiling_configuration, ScopeLevel};
+///
+/// apply_scope_profiling_configuration(pill_core::profiling::ScopeProfilingConfiguration::new(
+///     ScopeLevel::Standard,
+///     Vec::new(),
+/// ));
+/// ```
+pub fn apply_scope_profiling_configuration(configuration: ScopeProfilingConfiguration) {
+    let level = configuration.level();
+    let target_count = configuration.targets().len();
+    crate::info!(
+        target: "engine",
+        "scope profiling | level={} targets={}",
+        level.as_str(),
+        target_count
+    );
+    for (target, target_level) in configuration.targets() {
+        crate::info!(
+            target: "engine",
+            "scope profiling | target={} level={}",
+            target,
+            target_level.as_str()
+        );
+    }
+    #[cfg(feature = "metrics")]
+    recorder::set_recording_level(level);
+    level::apply(configuration);
+}
+
+/// Removes any scope-profiling configuration, leaving each backend to its own
+/// gate.
+pub fn clear_scope_profiling() {
+    level::clear();
+    #[cfg(feature = "metrics")]
+    recorder::set_recording_level(ScopeLevel::Off);
+    crate::info!(target: "engine", "scope profiling | level=off");
+}
+
+/// Applies the `engine.scope_profiling` value to the profiling front.
+///
+/// The value is one level: `off`, `standard` or `detailed`. `off` removes any
+/// configuration, which is what a process with no setting runs: the recorder
+/// stays off and Tracy keeps its own gate. A level configures every call site
+/// with no targets; a host that reads a target table calls
+/// [`apply_scope_profiling_configuration`] with one instead.
 ///
 /// Returns `false` when the value names no level, or when this build has no
 /// recorder. A non-`off` value with no recorder logs a warning that nothing
 /// will record.
 pub fn apply_scope_profiling(value: &str) -> bool {
+    let Some(level) = ScopeLevel::parse(value) else {
+        crate::warn!(
+            target: "engine",
+            "scope profiling | unknown level={} (use off, standard or detailed)",
+            value
+        );
+        return false;
+    };
+    if level == ScopeLevel::Off {
+        // A process that names `off` runs what a process that names nothing
+        // runs: nothing records, and no backend is narrowed. A project that
+        // writes `level: off` in the table asks for a configured `off`
+        // instead, through [`apply_scope_profiling_configuration`].
+        clear_scope_profiling();
+        return true;
+    }
+    apply_scope_profiling_configuration(ScopeProfilingConfiguration::new(level, Vec::new()));
     #[cfg(feature = "metrics")]
     {
-        let Some(level) = recorder::RecordingLevel::parse(value) else {
-            crate::warn!(
-                target: "engine",
-                "scope profiling | unknown level={} (use off, coarse or fine)",
-                value
-            );
-            return false;
-        };
-        recorder::set_recording_level(level);
-        crate::info!(
-            target: "engine",
-            "scope profiling | level={}",
-            level.as_str()
-        );
         true
     }
     #[cfg(not(feature = "metrics"))]
     {
-        if value.trim().eq_ignore_ascii_case("off") {
-            return true;
-        }
         crate::warn!(
             target: "engine",
             "scope profiling | level={} requested, but this build has no recorder (metrics feature)",
-            value
+            level.as_str()
         );
         false
     }

@@ -814,7 +814,7 @@ mod tests {
         ));
         let recorder =
             EngineMetricsRecorder::with_export(&path).expect("the export file is creatable");
-        recorder::set_recording_level(RecordingLevel::Coarse);
+        recorder::set_recording_level(RecordingLevel::Standard);
         recorder::begin_frame();
         let token = recorder::enter(
             &ZONE,

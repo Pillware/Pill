@@ -84,3 +84,50 @@ fn a_second_zone_in_one_function_keeps_its_own_id() {
     let elsewhere = SAME_LINE_ELSEWHERE.resolve();
     assert_ne!(first, elsewhere);
 }
+
+/// A call site resolves its decision once, keeps it while the generation holds,
+/// and resolves again after the configuration moves.
+#[test]
+fn a_call_site_resolves_its_decision_once_per_generation() {
+    let _lock = crate::profiling::level::test_lock();
+    crate::profiling::level::clear();
+
+    let before = SECOND.zone_decision();
+    assert_eq!(before, crate::profiling::level::ScopeDecision::Unset);
+    let resolved_generation = SECOND.cached_decision_generation();
+    assert_eq!(
+        resolved_generation,
+        crate::profiling::level::generation(),
+        "the decision is tagged with the generation it was resolved under"
+    );
+    assert_eq!(
+        SECOND.zone_decision(),
+        before,
+        "the second entry answers from the cache"
+    );
+    assert_eq!(
+        SECOND.cached_decision_generation(),
+        resolved_generation,
+        "nothing re-resolved"
+    );
+
+    crate::profiling::level::apply(crate::profiling::level::ScopeProfilingConfiguration::new(
+        crate::profiling::level::ScopeLevel::Standard,
+        Vec::new(),
+    ));
+    assert_ne!(
+        SECOND.cached_decision_generation(),
+        crate::profiling::level::generation(),
+        "a new configuration leaves the cached decision stale"
+    );
+    assert_eq!(
+        SECOND.zone_decision(),
+        crate::profiling::level::ScopeDecision::Standard,
+        "the next entry resolves against the new configuration"
+    );
+    assert_eq!(
+        SECOND.cached_decision_generation(),
+        crate::profiling::level::generation()
+    );
+    crate::profiling::level::clear();
+}

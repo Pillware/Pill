@@ -41,41 +41,16 @@ use crate::profiling::scope_name::ScopeName;
 // =============================================================================
 
 /// How much of the profiling front the recorder measures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecordingLevel {
-    /// Nothing records.
-    Off,
-    /// The coarse lane records: zones that run a bounded number of times per
-    /// frame.
-    Coarse,
-    /// Both lanes record, including the per-entity fine zones.
-    Fine,
-}
-
-impl RecordingLevel {
-    /// Parses the `engine.scope_profiling` value.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "coarse" => Some(Self::Coarse),
-            "fine" => Some(Self::Fine),
-            _ => None,
-        }
-    }
-
-    /// The value as the settings spell it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Coarse => "coarse",
-            Self::Fine => "fine",
-        }
-    }
-}
+///
+/// The levels themselves live beside the configuration
+/// ([`ScopeLevel`](crate::profiling::level::ScopeLevel)), because a call site
+/// resolves one with or without a recorder compiled in; the recorder is one of
+/// the two backends that obey it.
+pub use crate::profiling::level::ScopeLevel as RecordingLevel;
 
 const OFF: u8 = 0;
-const COARSE: u8 = 1;
-const FINE: u8 = 2;
+const STANDARD: u8 = 1;
+const DETAILED: u8 = 2;
 
 static LEVEL: AtomicU8 = AtomicU8::new(OFF);
 
@@ -86,8 +61,8 @@ static LEVEL: AtomicU8 = AtomicU8::new(OFF);
 pub fn set_recording_level(level: RecordingLevel) {
     let encoded = match level {
         RecordingLevel::Off => OFF,
-        RecordingLevel::Coarse => COARSE,
-        RecordingLevel::Fine => FINE,
+        RecordingLevel::Standard => STANDARD,
+        RecordingLevel::Detailed => DETAILED,
     };
     LEVEL.store(encoded, Ordering::Release);
     if level == RecordingLevel::Off {
@@ -100,8 +75,8 @@ pub fn set_recording_level(level: RecordingLevel) {
 /// The level the recorder is running at.
 pub fn recording_level() -> RecordingLevel {
     match LEVEL.load(Ordering::Acquire) {
-        COARSE => RecordingLevel::Coarse,
-        FINE => RecordingLevel::Fine,
+        STANDARD => RecordingLevel::Standard,
+        DETAILED => RecordingLevel::Detailed,
         _ => RecordingLevel::Off,
     }
 }
@@ -111,8 +86,8 @@ pub fn recording_level() -> RecordingLevel {
 pub fn wants(lane: Lane) -> bool {
     let level = LEVEL.load(Ordering::Acquire);
     match lane {
-        Lane::Coarse => level >= COARSE,
-        Lane::Fine => level >= FINE,
+        Lane::Coarse => level >= STANDARD,
+        Lane::Fine => level >= DETAILED,
     }
 }
 

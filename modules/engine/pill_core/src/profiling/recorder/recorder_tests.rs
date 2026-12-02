@@ -10,6 +10,8 @@
 // Current crate
 use super::*;
 use crate::profiling::call_site::{CallSite, Lane};
+use crate::profiling::guard::ScopeGuard;
+use crate::profiling::level::{self, ScopeLevel, ScopeProfilingConfiguration};
 
 static OUTER: CallSite = CallSite::new(
     "recorder test outer",
@@ -52,9 +54,54 @@ fn name(text: &str) -> ScopeName {
     ScopeName::intern(text)
 }
 
+/// The level names are `off`, `standard` and `detailed`, and each one spells
+/// back what it parsed.
+#[test]
+fn the_levels_are_off_standard_and_detailed() {
+    for level in [
+        RecordingLevel::Off,
+        RecordingLevel::Standard,
+        RecordingLevel::Detailed,
+    ] {
+        assert_eq!(
+            RecordingLevel::parse(level.as_str()),
+            Some(level),
+            "{} parses back to itself",
+            level.as_str()
+        );
+    }
+    assert_eq!(
+        RecordingLevel::parse("  DETAILED "),
+        Some(RecordingLevel::Detailed)
+    );
+    for former in ["coarse", "fine"] {
+        assert_eq!(
+            RecordingLevel::parse(former),
+            None,
+            "`{former}` is no longer a level name"
+        );
+    }
+}
+
+/// `standard` records the coarse lane and not the fine one; `detailed` records
+/// both.
+#[test]
+fn the_levels_select_their_lanes() {
+    let _lock = test_lock();
+    set_recording_level(RecordingLevel::Standard);
+    assert!(wants(Lane::Coarse));
+    assert!(!wants(Lane::Fine));
+    set_recording_level(RecordingLevel::Detailed);
+    assert!(wants(Lane::Coarse));
+    assert!(wants(Lane::Fine));
+    set_recording_level(RecordingLevel::Off);
+    assert!(!wants(Lane::Coarse));
+    assert!(!wants(Lane::Fine));
+}
+
 #[test]
 fn nesting_sets_self_time_and_calls() {
-    let _lock = begin(RecordingLevel::Coarse);
+    let _lock = begin(RecordingLevel::Standard);
     let outer =
         enter(&OUTER, name("recorder test outer name"), Lane::Coarse).expect("outer records");
     let inner =
@@ -89,7 +136,7 @@ fn nesting_sets_self_time_and_calls() {
 
 #[test]
 fn an_out_of_order_end_closes_the_zones_above_it() {
-    let _lock = begin(RecordingLevel::Coarse);
+    let _lock = begin(RecordingLevel::Standard);
     let outer = enter(&OUTER, name("recorder test order outer"), Lane::Coarse).expect("outer");
     let _inner = enter(&INNER, name("recorder test order inner"), Lane::Coarse).expect("inner");
     // The managed path can end an earlier zone first; both must close.
@@ -103,7 +150,7 @@ fn an_out_of_order_end_closes_the_zones_above_it() {
 
 #[test]
 fn a_worker_root_is_tagged_as_another_thread() {
-    let _lock = begin(RecordingLevel::Coarse);
+    let _lock = begin(RecordingLevel::Standard);
     std::thread::spawn(|| {
         let token = enter(&WORKER, name("recorder test worker name"), Lane::Coarse);
         if let Some(token) = token {
@@ -142,7 +189,7 @@ fn nothing_records_while_the_switch_is_off() {
 
 #[test]
 fn a_zone_still_open_at_the_boundary_carries_over() {
-    let _lock = begin(RecordingLevel::Coarse);
+    let _lock = begin(RecordingLevel::Standard);
     let token = enter(&OUTER, name("recorder test carried"), Lane::Coarse).expect("open");
     end_frame();
     let open_frame = took_frame().expect("the boundary still hands a frame over");
@@ -157,4 +204,54 @@ fn a_zone_still_open_at_the_boundary_carries_over() {
         .nodes
         .iter()
         .any(|node| node.call_site == OUTER.id()));
+}
+
+/// Two call sites in different modules, one of them silenced by a target.
+static SILENCED_SITE: CallSite = CallSite::new(
+    "recorder test silenced",
+    "recorder_test_silenced_module",
+    "tests.rs",
+    20,
+    1,
+    0,
+    Lane::Coarse,
+);
+static RECORDED_SITE: CallSite = CallSite::new(
+    "recorder test recorded",
+    "recorder_test_recorded_module",
+    "tests.rs",
+    21,
+    1,
+    0,
+    Lane::Coarse,
+);
+
+#[test]
+fn a_call_site_set_to_off_records_nothing_while_another_records() {
+    let _level_lock = level::test_lock();
+    let _lock = begin(RecordingLevel::Standard);
+    level::apply(ScopeProfilingConfiguration::new(
+        ScopeLevel::Standard,
+        vec![("recorder_test_silenced_module".to_string(), ScopeLevel::Off)],
+    ));
+    let recorded = ScopeGuard::enter(&RECORDED_SITE);
+    let silenced = ScopeGuard::enter(&SILENCED_SITE);
+    drop(silenced);
+    drop(recorded);
+    end_frame();
+    let frame = took_frame().expect("the recorded zone hands a frame over");
+    level::clear();
+
+    assert!(
+        frame
+            .nodes
+            .iter()
+            .any(|node| node.call_site == RECORDED_SITE.id()),
+        "the call site the target lets through records its node"
+    );
+    assert_eq!(
+        SILENCED_SITE.id(),
+        0,
+        "a silenced call site is decided before it interns, so it never reaches a backend"
+    );
 }

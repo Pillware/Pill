@@ -91,7 +91,7 @@ HEARTBEAT_TIMEOUT_SECONDS = 60.0
 # The renderer's switch for timing every GPU pass.
 GPU_PROFILE_ENVIRONMENT_VARIABLE = "PILL_GPU_PROFILE"
 # The scope recorder's switch and its span stream.
-SCOPE_PROFILING_ENVIRONMENT_VARIABLE = "PILL__ENGINE__SCOPE_PROFILING"
+SCOPE_PROFILING_ENVIRONMENT_VARIABLE = "PILL__ENGINE__SCOPE_PROFILING__LEVEL"
 SPAN_EXPORT_ENVIRONMENT_VARIABLE = "PILL_SPAN_EXPORT"
 # The histograms the engine records every frame.
 FRAME_METRIC = "engine.frame_time_ms"
@@ -549,7 +549,7 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("source", "metrics export" if use_metrics else "heartbeat")
     use_scopes = use_metrics and not arguments.no_scopes
-    recorder.parameter("scope_profiling", "coarse" if use_scopes else "off")
+    recorder.parameter("scope_profiling", "standard" if use_scopes else "off")
     recorder.parameter("window_seconds", arguments.window_seconds if use_metrics else 3.0)
     recorder.parameter("warmup_windows", arguments.warmup_windows)
     recorder.parameter("watchers", arguments.keep_watchers)
@@ -569,7 +569,7 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     if use_scopes:
         span_path = SCRATCH_ROOT / scratch_name / "spans.jsonl"
         span_path.unlink(missing_ok=True)
-        extra[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = "coarse"
+        extra[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = "standard"
         extra[SPAN_EXPORT_ENVIRONMENT_VARIABLE] = str(span_path)
     environment = host_environment(project, quiet=not arguments.keep_watchers, extra=extra)
 

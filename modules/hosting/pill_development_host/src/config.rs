@@ -39,7 +39,9 @@ use pill_csharp_bridge::CSharpModuleConfig;
 use toml_edit::{value, DocumentMut, Item, Table, Value};
 
 // Current crate
-use crate::project_settings::{EditorSettings, ProjectSettings, PROJECT_SETTINGS_FILE};
+use crate::project_settings::{
+    EditorSettings, ProjectSettings, ScopeProfilingSettings, PROJECT_SETTINGS_FILE,
+};
 
 // =============================================================================
 // Constants
@@ -635,9 +637,10 @@ pub struct HostConfig {
     /// project's own `init`.
     pub startup_scene: Option<String>,
 
-    /// The settings' `engine.scope_profiling:` key: what the scope recorder
-    /// measures, `off`, `coarse` or `fine`. Applied before the engine starts.
-    pub scope_profiling: String,
+    /// The settings' `engine.scope_profiling:` table: the level scope
+    /// profiling records for every zone, and the per-module targets applied
+    /// after it. `None` leaves the recorder off and Tracy's own gate alone.
+    pub scope_profiling: Option<ScopeProfilingSettings>,
 
     /// The project's `res` directory, which asset paths are relative to;
     /// `None` when the configuration was not read from a project directory.
@@ -906,8 +909,7 @@ impl HostConfig {
 
         let logging = settings.logging().validate(&settings_path)?;
         let startup_scene = Self::validate_startup_scene(settings.startup_scene(), &settings_path)?;
-        let scope_profiling =
-            Self::validate_scope_profiling(settings.scope_profiling(), &settings_path)?;
+        let scope_profiling = settings.scope_profiling().validate(&settings_path)?;
         let editor = settings.editor();
         Ok(Self {
             name: project_name,
@@ -936,27 +938,6 @@ impl HostConfig {
             settings,
             wrappers,
         })
-    }
-
-    /// The settings' `engine.scope_profiling:` value, checked to name a
-    /// recording level.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ConfigError::InvalidScopeProfilingLevel`] for any value other
-    /// than `off`, `coarse` or `fine`.
-    fn validate_scope_profiling(
-        setting: &str,
-        settings_path: &Path,
-    ) -> Result<String, ConfigError> {
-        let normalized = setting.trim().to_ascii_lowercase();
-        match normalized.as_str() {
-            "off" | "coarse" | "fine" => Ok(normalized),
-            _ => Err(ConfigError::InvalidScopeProfilingLevel {
-                path: settings_path.display().to_string(),
-                level: setting.to_string(),
-            }),
-        }
     }
 
     /// The settings' `startup_scene:` value, checked to be a relative path to
@@ -1332,7 +1313,7 @@ impl From<ProjectModuleConfig> for HostConfig {
             logging: pill_player::LoggingSettings::default(),
             shipping_debug_draw: false,
             startup_scene: None,
-            scope_profiling: String::from("off"),
+            scope_profiling: None,
             asset_directory: None,
             project_editor: None,
             editor: EditorSettings::default(),
@@ -3351,26 +3332,6 @@ serde = { version = "1", features = ["derive"] }
         assert_eq!(settings.build_binary_name.as_deref(), Some("BouncingBalls"));
         assert_eq!(settings.enabled_modules, ["pill_spline", "pill_test"]);
         assert!(!settings.hot_reloading());
-    }
-
-    /// The `engine.scope_profiling:` key names one recording level and refuses
-    /// anything else by the value it was given.
-    #[test]
-    fn the_scope_profiling_key_names_a_level() {
-        let settings_directory = temp_root().join("project_settings_scope_profiling");
-        let settings_path = settings_directory.join("project_settings.yaml");
-        assert_eq!(
-            HostConfig::validate_scope_profiling("Coarse", &settings_path).unwrap(),
-            "coarse"
-        );
-        assert_eq!(
-            HostConfig::validate_scope_profiling("off", &settings_path).unwrap(),
-            "off"
-        );
-        assert!(
-            HostConfig::validate_scope_profiling("loud", &settings_path).is_err(),
-            "an unknown level is refused"
-        );
     }
 
     /// The `startup_scene:` key reads a relative `.scene` path and refuses

@@ -28,6 +28,12 @@ use std::fmt::Arguments;
 
 // Current crate
 use crate::profiling::call_site::{CallSite, Lane};
+#[cfg(any(
+    feature = "profiling",
+    feature = "profiling-minimal",
+    feature = "metrics"
+))]
+use crate::profiling::level::ScopeDecision;
 use crate::profiling::scope_name::ScopeName;
 
 // =============================================================================
@@ -87,7 +93,7 @@ impl ScopeGuard {
     /// site is a `static`.
     #[inline(never)]
     pub fn enter_colored(call_site: &'static CallSite, color: u32) -> Self {
-        if !backend_wanted(call_site.lane()) {
+        if !backend_wanted_for(call_site.zone_decision(), call_site.lane()) {
             return Self::empty();
         }
         let name = ScopeName::from_static_label(call_site.name());
@@ -103,7 +109,7 @@ impl ScopeGuard {
     /// Opens a zone under an interned name, drawn in `color`.
     #[inline(never)]
     pub fn enter_named_colored(call_site: &'static CallSite, name: ScopeName, color: u32) -> Self {
-        if !backend_wanted(call_site.lane()) {
+        if !backend_wanted_for(call_site.zone_decision(), call_site.lane()) {
             return Self::empty();
         }
         Self::open(call_site, name, color)
@@ -123,7 +129,7 @@ impl ScopeGuard {
         color: u32,
         build_name: impl FnOnce() -> String,
     ) -> Self {
-        if !backend_wanted(call_site.lane()) {
+        if !backend_wanted_for(call_site.zone_decision(), call_site.lane()) {
             return Self::empty();
         }
         let name = ScopeName::intern(&build_name());
@@ -138,7 +144,7 @@ impl ScopeGuard {
     #[doc(hidden)]
     #[inline(never)]
     pub fn new_dynamic(name: &str, _function: &str, _file: &str, _line: u32) -> Self {
-        if !backend_wanted(Lane::Coarse) {
+        if !backend_wanted_for(MANAGED_CALL_SITE.zone_decision(), Lane::Coarse) {
             return Self::empty();
         }
         let name = ScopeName::intern(name);
@@ -277,13 +283,23 @@ impl Drop for ScopeGuard {
 }
 
 /// Whether any backend wants a zone on `lane`.
+/// Whether any backend wants a zone on `lane`, given the decision its call
+/// site resolved.
+///
+/// A configured decision is the whole answer for the recorder, and it narrows
+/// Tracy: a module set to `off` draws no Tracy zone either. With nothing
+/// configured the two backends answer for themselves, exactly as they did
+/// before scope profiling had a table.
 #[cfg(any(
     feature = "profiling",
     feature = "profiling-minimal",
     feature = "metrics"
 ))]
 #[inline(never)]
-fn backend_wanted(lane: Lane) -> bool {
+fn backend_wanted_for(decision: ScopeDecision, lane: Lane) -> bool {
+    if !decision.allows(lane) {
+        return false;
+    }
     let tracy = {
         #[cfg(any(feature = "profiling", feature = "profiling-minimal"))]
         {
@@ -297,7 +313,13 @@ fn backend_wanted(lane: Lane) -> bool {
     let recorder = {
         #[cfg(feature = "metrics")]
         {
-            crate::profiling::recorder::wants(lane)
+            match decision.level() {
+                // The call site's level already says yes, so the recorder takes
+                // it; with nothing configured the recorder's own switch
+                // answers.
+                Some(_) => true,
+                None => crate::profiling::recorder::wants(lane),
+            }
         }
         #[cfg(not(feature = "metrics"))]
         {
@@ -310,14 +332,19 @@ fn backend_wanted(lane: Lane) -> bool {
 /// Whether a zone on `lane` would reach any backend right now.
 ///
 /// A caller that pays for a zone before entering it - the C# bridge copies a
-/// managed name - asks this first.
+/// managed name - asks this first. It has no call site, so a configured
+/// default level answers, and with nothing configured the backends answer for
+/// themselves.
 #[cfg(any(
     feature = "profiling",
     feature = "profiling-minimal",
     feature = "metrics"
 ))]
 pub(crate) fn zone_wanted(lane: Lane) -> bool {
-    backend_wanted(lane)
+    crate::profiling::level::default_decision().map_or_else(
+        || backend_wanted_for(ScopeDecision::Unset, lane),
+        |level| backend_wanted_for(ScopeDecision::from_level(level), lane),
+    )
 }
 
 /// No backend is compiled in, so no zone is wanted.

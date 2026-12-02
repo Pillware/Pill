@@ -195,8 +195,18 @@ Every system that ran is in the export as
 
 ### The scope tree
 
-`PILL__ENGINE__SCOPE_PROFILING=coarse` (the `engine.scope_profiling` setting,
-`off` by default) makes the same export carry the frame's tree of zones:
+`PILL__ENGINE__SCOPE_PROFILING__LEVEL=standard` (the `level:` of the
+`engine.scope_profiling` table, unset by default) makes the same export carry
+the frame's tree of zones. The benchmark's own project writes:
+
+```yaml
+engine:
+  scope_profiling:
+    level: standard
+    targets:                       # optional: a level per module path
+      pill_renderer: off
+```
+
 
 ```
 {"t":1.25,"kind":"scope_node","node":17,"parent":4,"name":"system: curl_noise",
@@ -206,8 +216,8 @@ Every system that ran is in the export as
 ```
 
 A `scope_node` line is written once per node; every `scope` line carries one
-inclusive, self and calls value per frame the flush covered. `fine` records the
-per-entity zones too. `PILL_SPAN_EXPORT=<file>` writes each zone as a span
+inclusive, self and calls value per frame the flush covered. `detailed` records
+the per-entity zones too. `PILL_SPAN_EXPORT=<file>` writes each zone as a span
 line, after a call-site table and a thread table that are written once.
 
 `pills_iteration` and `pills_windowed` record one metric per node (inclusive

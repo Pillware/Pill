@@ -27,6 +27,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+// Current crate
+use crate::profiling::level::{self, ScopeDecision};
+
 // =============================================================================
 // Lane
 // =============================================================================
@@ -72,6 +75,7 @@ pub struct CallSite {
     color: u32,
     lane: Lane,
     id: AtomicU32,
+    zone: AtomicU32,
 }
 
 impl CallSite {
@@ -94,6 +98,7 @@ impl CallSite {
             color,
             lane,
             id: AtomicU32::new(0),
+            zone: AtomicU32::new(0),
         }
     }
 
@@ -139,6 +144,40 @@ impl CallSite {
     /// The interned id, or `0` before the first entry.
     pub fn id(&self) -> u32 {
         self.id.load(Ordering::Acquire)
+    }
+
+    /// What this zone asks of the backends, resolved once per configuration.
+    ///
+    /// The cached answer is tagged with the configuration generation it was
+    /// resolved under, so an entry costs one relaxed load and a replaced
+    /// configuration is picked up on the next entry. Resolution itself runs in
+    /// this crate, behind a lock only on a miss.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn zone_decision(&'static self) -> ScopeDecision {
+        let cached = self.zone.load(Ordering::Relaxed);
+        if cached >> 2 == level::generation() {
+            return ScopeDecision::from_bits(cached);
+        }
+        self.resolve_zone_decision()
+    }
+
+    /// The generation the cached decision was resolved under, for the tests
+    /// that prove a call site resolves once.
+    #[cfg(test)]
+    pub(crate) fn cached_decision_generation(&self) -> u32 {
+        self.zone.load(Ordering::Relaxed) >> 2
+    }
+
+    #[allow(dead_code)]
+    #[inline(never)]
+    fn resolve_zone_decision(&'static self) -> ScopeDecision {
+        let decision = level::resolve(self.function);
+        self.zone.store(
+            level::generation() << 2 | decision.bits(),
+            Ordering::Release,
+        );
+        decision
     }
 
     /// Returns the interned id, interning the call site on first use.

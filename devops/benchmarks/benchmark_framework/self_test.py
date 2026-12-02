@@ -97,10 +97,10 @@ def check_verdicts() -> None:
     assert higher["verdict"] == "improved", higher
     assert comparison.compare_metric(_metric("a", base), None)["verdict"] == "only_current"
     # A comparison across two scope levels warns; one within a level does not.
-    coarse = {"benchmark": "x", "parameters": {"scope_profiling": "coarse"}, "metrics": []}
+    standard = {"benchmark": "x", "parameters": {"scope_profiling": "standard"}, "metrics": []}
     off = {"benchmark": "x", "parameters": {"scope_profiling": "off"}, "metrics": []}
-    assert comparison.compare_documents(coarse, off)["level_warning"]
-    assert comparison.compare_documents(coarse, dict(coarse))["level_warning"] is None
+    assert comparison.compare_documents(standard, off)["level_warning"]
+    assert comparison.compare_documents(standard, dict(standard))["level_warning"] is None
 
 
 def check_parsers() -> None:
@@ -273,7 +273,7 @@ def check_metrics_export_reader() -> None:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(
                 '{"t":0.25,"kind":"scope_node","node":1,"parent":0,"name":"frame",'
-                '"function":"f","file":"x.rs","line":1,"lane":"coarse","root":"frame"}\n'
+                '"function":"f","file":"x.rs","line":1,"lane":"standard","root":"frame"}\n'
             )
         warmup = reader.read_new()
         assert [node["node"] for node in warmup.scope_nodes()] == [1], warmup.scope_nodes()
