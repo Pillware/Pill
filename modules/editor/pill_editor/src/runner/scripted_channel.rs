@@ -2455,7 +2455,6 @@ impl EditorWindow {
         if self.gizmo_drag.is_none() {
             return Err("gizmo release needs a drag in flight".to_string());
         }
-        self.synthetic_gizmo_press = None;
         self.end_gizmo_drag();
         Ok(())
     }

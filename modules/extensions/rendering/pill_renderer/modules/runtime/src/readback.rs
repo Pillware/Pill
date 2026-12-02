@@ -172,11 +172,6 @@ impl MappedReadback {
         }
     }
 
-    /// The buffer, for the copies a frame records into it.
-    pub(crate) fn buffer(&self) -> &Buffer {
-        &self.buffer
-    }
-
     /// Asks for the map, unless one is already under way.
     pub(crate) fn start(&mut self) {
         if self.map_state.is_none() {

@@ -377,9 +377,11 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
             f"the {material_name} tile's preview request",
             materials_begin,
         )
+        # The editor crate names the asset kind it asked for, and the renderer
+        # names the shader it drew through; the request id joins the two lines.
         drawn_pattern = log_layout.message_then_fields_pattern(
             re.escape(PREVIEW_DREW_TOKEN),
-            r'\s+id={0}\s+asset="material"\s+shader="([^"]+)"'.format(
+            r'\s+id={0}\s+shader="([^"]+)"'.format(
                 session.find(request_pattern, materials_begin).group(1)
             ),
         )

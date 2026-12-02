@@ -57,9 +57,8 @@ type RenderingExtras<'w> = (
     Res<'w, SurfaceCameras>,
     ResMut<'w, pill_renderer_api::DebugDraw>,
     Res<'w, pill_renderer_api::editor::SelectionOutlines>,
-    ResMut<'w, pill_renderer_api::editor::PickRequests>,
     ResMut<'w, pill_ui_frame::UiFrameSlot>,
-    ResMut<'w, pill_renderer_api::editor::PreviewRequests>,
+    ResMut<'w, pill_renderer_api::editor::SnapshotRequests>,
 );
 
 // =============================================================================
@@ -85,9 +84,8 @@ pub fn rendering_system(
         surface_cameras,
         mut debug_draw,
         outlines,
-        mut pick_requests,
         mut ui_slot,
-        mut preview_requests,
+        mut snapshot_requests,
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
@@ -116,13 +114,9 @@ pub fn rendering_system(
         .get()
         .cloned()
         .unwrap_or_else(pill_renderer_api::editor::SelectionOutlines::default);
-    // Pick requests are taken but never answered: the software renderer has no
-    // pick buffer, which is why it reports no pick results.
-    let pick_requests = pick_requests
-        .get_mut()
-        .map(|mut requests| std::mem::take(&mut requests.pending))
-        .unwrap_or_default();
-    let preview_requests = preview_requests
+    // Snapshot requests are taken too, and dropped with the rest: picking and
+    // previews belong to the editor, which always uses the GPU renderer.
+    let snapshot_requests = snapshot_requests
         .get_mut()
         .map(|mut requests| std::mem::take(&mut requests.pending))
         .unwrap_or_default();
@@ -164,8 +158,7 @@ pub fn rendering_system(
             delta_seconds,
             debug,
             outlines,
-            pick_requests,
-            preview_requests,
+            snapshot_requests,
             surface_cameras: surface_cameras.get(),
             ui,
             directional_lights: &directional_lights,

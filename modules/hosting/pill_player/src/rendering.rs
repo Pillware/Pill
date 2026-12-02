@@ -586,8 +586,7 @@ impl AttachedRenderer {
         #[cfg(not(target_arch = "wasm32"))]
         self.show_panel_frame();
         // Step 3: Hand back the picks and previews the GPU finished meanwhile.
-        self.deliver_pick_results(world);
-        self.deliver_preview_results(world);
+        self.deliver_snapshot_results(world);
         Ok(())
     }
 
@@ -612,37 +611,21 @@ impl AttachedRenderer {
         panel_blit.present(frame, self.primary_surface.size);
     }
 
-    /// Move the picks the renderer has answered since the last call into the
-    /// world's [`pill_renderer_api::editor::PickResults`].
+    /// Move the snapshot answers the renderer has read back since the last
+    /// call into the world's
+    /// [`pill_renderer_api::editor::SnapshotResults`].
     ///
-    /// An answer arrives a few frames after its request, when the GPU
-    /// finishes. A world without the resource drops the answers. Callers reach
-    /// this through [`Self::present`], which delivers them after the draw.
-    fn deliver_pick_results(&mut self, world: &mut World) {
-        let pick_results = self.renderer.take_pick_results();
-        if pick_results.is_empty() {
-            return;
-        }
-        if let Some(delivered) = world.get_resource_mut::<pill_renderer_api::editor::PickResults>()
-        {
-            delivered.results.extend(pick_results);
-        }
-    }
-
-    /// Move the previews the renderer has read back since the last call into
-    /// the world's [`pill_renderer_api::editor::PreviewResults`].
-    ///
-    /// Like a pick, a preview is answered a few frames after it was asked. A
-    /// world without the resource drops the result.
-    fn deliver_preview_results(&mut self, world: &mut World) {
-        let preview_results = self.renderer.take_preview_results();
-        if preview_results.is_empty() {
+    /// The editor crate turns them into previews and picks; a world without the
+    /// resource drops them.
+    fn deliver_snapshot_results(&mut self, world: &mut World) {
+        let snapshot_results = self.renderer.take_snapshot_results();
+        if snapshot_results.is_empty() {
             return;
         }
         if let Some(delivered) =
-            world.get_resource_mut::<pill_renderer_api::editor::PreviewResults>()
+            world.get_resource_mut::<pill_renderer_api::editor::SnapshotResults>()
         {
-            delivered.results.extend(preview_results);
+            delivered.results.extend(snapshot_results);
         }
     }
 }

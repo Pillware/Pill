@@ -341,4 +341,26 @@ impl RendererCamera {
             bytemuck::cast_slice(&[self.parameters_data]),
         );
     }
+
+    /// Uploads camera values given as a position and a combined
+    /// view-projection matrix.
+    ///
+    /// A renderer that draws an off-screen snapshot is handed its camera this
+    /// way, because a pick crops the projection to the neighbourhood of one
+    /// pixel and no camera component can express that.
+    pub fn update_from_matrices(
+        &mut self,
+        queue: &wgpu::Queue,
+        position: [f32; 3],
+        view_projection: pill_core::math::Matrix4f,
+    ) {
+        self.parameters_data
+            .update_from_matrices(position, view_projection);
+        self.projection_reported = false;
+        queue.write_buffer(
+            &self.parameters_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[self.parameters_data]),
+        );
+    }
 }

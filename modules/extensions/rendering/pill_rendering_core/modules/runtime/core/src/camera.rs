@@ -122,15 +122,47 @@ impl CameraParameters {
             (None, None) => None,
         }
     }
+
+    /// Rebuilds the uniform values from a camera position and a combined
+    /// view-projection matrix.
+    ///
+    /// A renderer that draws an off-screen snapshot is handed its camera this
+    /// way, because a pick crops the projection to the neighbourhood of one
+    /// pixel and no camera component can express that.
+    pub fn update_from_matrices(&mut self, position: [f32; 3], view_projection: Matrix4f) {
+        self.position = Vector4f::new(position[0], position[1], position[2], 0.0);
+        self.view_projection_matrix = view_projection;
+        self.inverse_view_projection_matrix = view_projection.inverse();
+    }
 }
 
 // =============================================================================
 // Free Functions
 // =============================================================================
 
-/// Builds the view matrix: it looks from the transform's position along the
-/// transform's forward axis.
+/// The transform that stands at `eye` and looks at `target`, with the world's
+/// up direction.
 ///
+/// A camera preset - an asset preview's framing - builds its place to stand
+/// this way, so the rotation that aims the camera is computed next to the view
+/// matrix that reads it. Two points that coincide have no direction to aim
+/// along, and the camera then looks the way an unturned one does.
+pub fn look_at_transform(eye: Vector3f, target: Vector3f) -> TransformComponent {
+    let forward = target - eye;
+    let rotation = if forward.length_squared() > f32::EPSILON {
+        glam::Quat::from_rotation_arc(Vector3f::NEG_Z, forward.normalize())
+    } else {
+        glam::Quat::IDENTITY
+    };
+    TransformComponent {
+        translation: eye.to_array(),
+        rotation: rotation.to_array(),
+        scale: [1.0; 3],
+    }
+}
+
+/// Builds the view matrix: it looks from the transform's position along the
+/// transform's forward axis.///
 /// The rotation decides where forward points. A degenerate rotation would
 /// spread NaN values through every basis vector of the matrix, so it is
 /// replaced before this function uses it.
@@ -482,6 +514,23 @@ mod tests {
         assert_eq!(
             parameters.view_projection_matrix,
             expected * view_matrix(&TransformComponent::default())
+        );
+    }
+
+    /// A camera placed by [`look_at_transform`] faces its target: the target
+    /// lands in the middle of the view, ahead of the camera.
+    #[test]
+    fn a_look_at_camera_faces_its_target() {
+        let transform = look_at_transform(Vector3f::new(3.0, 2.0, 5.0), Vector3f::ZERO);
+        let mut parameters = CameraParameters::new();
+        parameters.update(&CameraComponent::default(), &transform, 1.0);
+
+        let target = parameters.view_projection_matrix * glam::Vec4::new(0.0, 0.0, 0.0, 1.0);
+
+        assert!(target.w > 0.0, "the target is in front of the camera");
+        assert!(
+            (target.x / target.w).abs() < 1e-5 && (target.y / target.w).abs() < 1e-5,
+            "and in the middle of the view: {target:?}"
         );
     }
 }

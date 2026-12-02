@@ -23,7 +23,7 @@
 //! frontend and a renderer, which is why they live in the contract at all.
 //!
 //! The frame keeps the editor's inputs as plain fields ([`crate::RenderFrame`]'s
-//! `editor_views`, `grid_cell_size` and `preview_requests`), so a renderer reads
+//! `editor_views`, `grid_cell_size` and `snapshot_requests`), so a renderer reads
 //! one frame and needs no other editor resource.
 
 // =============================================================================
@@ -43,6 +43,10 @@ pub mod picking;
 /// Asset previews: off-screen renders the editor asks a renderer for.
 pub mod preview;
 
+/// Snapshots: one generic off-screen render, answered with colours or instance
+/// ids.
+pub mod snapshot;
+
 /// The scene icons an editor asks a renderer to draw, and the sheet they are
 /// sampled from.
 pub mod icons;
@@ -59,12 +63,14 @@ pub mod views;
 
 pub use defaults::{ensure_editor_resources, DefaultShader};
 pub use grid::{frame_grid, SceneGrid};
-pub use picking::{
-    decode_pick_value, PickHit, PickRequest, PickRequests, PickResult, PickResults, PICK_HANDLE_BIT,
-};
+pub use picking::{PickHit, PickRequest, PickRequests, PickResult, PickResults};
 pub use preview::{
     ensure_preview_resources, PreviewAsset, PreviewGeneration, PreviewImage, PreviewRequest,
     PreviewRequests, PreviewResults,
 };
 pub use selection_outlines::SelectionOutlines;
+pub use snapshot::{
+    ensure_snapshot_resources, SnapshotAnswer, SnapshotCamera, SnapshotContent, SnapshotOutput,
+    SnapshotRequest, SnapshotRequests, SnapshotResult, SnapshotResults,
+};
 pub use views::editor_view_surfaces;

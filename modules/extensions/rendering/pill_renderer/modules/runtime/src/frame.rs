@@ -68,13 +68,12 @@ type RenderingExtras<'w> = (
     Res<'w, pill_renderer_api::SurfaceCameras>,
     ResMut<'w, pill_renderer_api::DebugDraw>,
     Res<'w, pill_renderer_api::editor::SelectionOutlines>,
-    ResMut<'w, pill_renderer_api::editor::PickRequests>,
     ResMut<'w, pill_ui_frame::UiFrameSlot>,
     (
-        ResMut<'w, pill_renderer_api::editor::PreviewRequests>,
         Res<'w, pill_renderer_api::RayTracedShadows>,
         Res<'w, pill_renderer_api::RayTracedReflections>,
         Res<'w, pill_renderer_api::editor::icons::EditorIcons>,
+        ResMut<'w, pill_renderer_api::editor::SnapshotRequests>,
     ),
 );
 
@@ -109,9 +108,8 @@ pub fn rendering_system(
         surface_cameras,
         mut debug_draw,
         outlines,
-        mut pick_requests,
         mut ui_slot,
-        (mut preview_requests, ray_traced_shadows, ray_traced_reflections, editor_icons),
+        (ray_traced_shadows, ray_traced_reflections, editor_icons, mut snapshot_requests),
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
@@ -144,15 +142,9 @@ pub fn rendering_system(
         .get()
         .cloned()
         .unwrap_or_else(pill_renderer_api::editor::SelectionOutlines::default);
-    // Pick requests queued since the last frame. The renderer answers them
-    // after it draws.
-    let pick_requests = pick_requests
-        .get_mut()
-        .map(|mut requests| std::mem::take(&mut requests.pending))
-        .unwrap_or_default();
-    // Preview requests, taken the same way. The renderer draws at most one per
-    // frame, oldest first, and refuses the rest.
-    let preview_requests = preview_requests
+    // Snapshot requests, taken the same way. The renderer draws every pick
+    // snapshot the frame it arrives and at most one colour snapshot per frame.
+    let snapshot_requests = snapshot_requests
         .get_mut()
         .map(|mut requests| std::mem::take(&mut requests.pending))
         .unwrap_or_default();
@@ -202,8 +194,7 @@ pub fn rendering_system(
             delta_seconds,
             debug,
             outlines,
-            pick_requests,
-            preview_requests,
+            snapshot_requests,
             surface_cameras: surface_cameras.get(),
             ui,
             directional_lights: &directional_lights,

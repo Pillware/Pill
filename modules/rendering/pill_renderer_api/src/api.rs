@@ -434,27 +434,15 @@ pub trait PillRenderer {
     /// surface starts ready, and the primary surface is paced the same way.
     fn set_surface_ready(&mut self, _id: SurfaceId, _ready: bool) {}
 
-    /// Takes the answers to the picks the GPU has finished since the last
-    /// call.
+    /// Takes every snapshot the GPU has finished since the last call.
     ///
-    /// A pick is answered a few frames after it was asked, when the GPU has
-    /// read the result back, and the frame that asked never waits for it. A
-    /// pick on a surface the frame did not draw is answered in the same frame,
-    /// with no hit. The frontend writes what this returns into the world's
-    /// [`crate::editor::PickResults`]. The default answers nothing, for a renderer
-    /// without a pick buffer.
-    fn take_pick_results(&mut self) -> Vec<crate::editor::PickResult> {
-        Vec::new()
-    }
-
-    /// Takes every preview the GPU has finished since the last call.
-    ///
-    /// A preview is read back a few frames after it was asked, like a pick. A
-    /// request the renderer cannot draw is refused at once, so the caller does
-    /// not wait for an answer that will never come. The frontend writes what
-    /// this returns into the world's [`crate::editor::PreviewResults`]. The default
-    /// answers nothing, for a renderer without an off-screen preview target.
-    fn take_preview_results(&mut self) -> Vec<crate::editor::PreviewImage> {
+    /// A snapshot is read back a few frames after it was asked, like a preview.
+    /// A request the renderer will not draw is answered at once - a refused
+    /// colour image, or an id of `0` - so the caller never waits for an answer
+    /// that cannot come. The frontend writes what this returns into the world's
+    /// [`crate::editor::SnapshotResults`]. The default answers nothing, for a
+    /// renderer without an off-screen target.
+    fn take_snapshot_results(&mut self) -> Vec<crate::editor::SnapshotResult> {
         Vec::new()
     }
 
@@ -493,7 +481,7 @@ pub trait PillRenderer {
 /// Nothing reaches a GPU. Resize, viewport, surface readiness and asset
 /// invalidation do nothing, [`PillRenderer::render`] returns
 /// [`FrameOutcome::Skipped`], and the default methods answer with no picks and
-/// no previews. [`PillRenderer::attach_surface`] keeps its default, which
+/// no snapshots. [`PillRenderer::attach_surface`] keeps its default, which
 /// refuses a second surface. A headless frame loop therefore runs unchanged.
 #[derive(Default)]
 pub struct HeadlessRenderer;

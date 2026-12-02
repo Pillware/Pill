@@ -221,9 +221,8 @@ pub fn init(engine: &mut Engine) -> u32 {
     // Installs the renderer's own PBR chain and points the manager at it. The
     // chain draws materials built for its `pill_pbr` shader, which is what the
     // committed material document names - the editor's scene views and the
-    // standalone frontend then draw the same frame through the same chain,
-    // and the pick buffer the editor reads is written by a pass that actually
-    // draws.
+    // standalone frontend then draw the same frame through the same chain, and
+    // a pick snapshot resolves its instances through that same chain.
     pill_rendering::register(engine);
     __pill_register_TagAlphaComponent(engine.world_mut());
     __pill_register_ShowcaseComponent(engine.world_mut());

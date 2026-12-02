@@ -409,12 +409,8 @@ impl PillRenderer for ModuleRenderer {
         self.module_backend_mut().set_surface_ready(id, ready);
     }
 
-    fn take_pick_results(&mut self) -> Vec<pill_renderer_api::editor::PickResult> {
-        self.module_backend_mut().take_pick_results()
-    }
-
-    fn take_preview_results(&mut self) -> Vec<pill_renderer_api::editor::PreviewImage> {
-        self.module_backend_mut().take_preview_results()
+    fn take_snapshot_results(&mut self) -> Vec<pill_renderer_api::editor::SnapshotResult> {
+        self.module_backend_mut().take_snapshot_results()
     }
 
     fn panel_frame(&self) -> Option<pill_renderer_api::PanelFrame<'_>> {

@@ -32,3 +32,7 @@ pill_editor_core = { path = "../../../../../editor/pill_editor_core" }
 pill_renderer_api = { path = "../../../../../rendering/pill_renderer_api" }
 # The component the figure reads, from the rendering data crate.
 pill_rendering = { path = "../runtime/data", default-features = false }
+# The camera maths, the instance collection and the pick camera the previews and
+# picks here build their snapshots from. It registers nothing, which is what lets
+# it be linked into a module image without registering anything twice.
+pill_rendering_core = { path = "../runtime/core", default-features = false }

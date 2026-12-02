@@ -1008,12 +1008,7 @@ impl EditorWindow {
         let Some(id) = self.queue_scene_pick_at(view, physical_x, physical_y) else {
             return;
         };
-        self.press_pick = Some(PressPick {
-            view,
-            x: physical_x as f32,
-            y: physical_y as f32,
-            request_id: id,
-        });
+        self.press_pick = Some(PressPick { request_id: id });
         info!(
             target: telemetry_target::EDITOR,
             view,
@@ -1330,89 +1325,34 @@ impl EditorWindow {
     /// answer arrives in [`Self::drain_scene_picks`]. This is the half the
     /// click pick and the scripted gizmo grab share.
     fn queue_scene_pick_at(&mut self, view: usize, x: u32, y: u32) -> Option<u64> {
-        self.views.get(view)?.as_ref()?;
+        let (width, height) = self.views.get(view)?.as_ref()?.window.size();
         let world = self.host.host_mut().engine_mut().world_mut();
         if world.get_resource::<PickRequests>().is_none() {
             world.insert_resource(PickRequests::default());
         }
         let requests = world.get_resource_mut::<PickRequests>()?;
-        Some(requests.request(scene_surface(view), x, y))
+        Some(requests.request(scene_surface(view), width, height, x, y))
     }
 
     /// Apply the answers to scene picks. An entity moves the shared selection
-    /// to it, empty space clears the selection, and a handle starts a gizmo
-    /// drag. The next publish derives the outline and the handles from the new
-    /// selection.
+    /// to it, and empty space clears the selection. The next publish derives
+    /// the outline and the handles from the new selection.
     fn drain_scene_picks(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(pick_results_resource) = world.get_resource_mut::<PickResults>() else {
             return;
         };
         let pick_results = pick_results_resource.take();
-        // A handle press starts a drag through methods that borrow all of
-        // `self`, but the world borrow below is still alive here. The press is
-        // collected into this tuple and acted on once the borrow ends. The
-        // tuple is the view, the handle, the press pixel and the scripted
-        // delta.
-        type HandlePress = (usize, u32, f32, f32, Option<(f32, f32)>);
-        let mut handle_press: Option<HandlePress> = None;
-        // An element handle's answer selects the element it names, and that
-        // also needs `&mut self`, so it is collected the same way.
-        let mut element_press: Option<gizmo::ElementHandleTarget> = None;
         for result in pick_results {
-            // A scripted press accepts an answer from any pixel near it: the
-            // first answer that names a handle starts the drag, and only an
-            // answer that names nothing refuses it.
-            if let Some(index) = self
-                .synthetic_press_ids
-                .iter()
-                .position(|id| *id == result.request.id)
-            {
-                self.synthetic_press_ids.remove(index);
-                if let PickHit::Handle(handle) = result.hit {
-                    let delta = self.synthetic_gizmo_pending.take();
-                    // A `gizmo press` holds the drag open for the following
-                    // `gizmo move`/`gizmo release`; a `gizmo drag` carries
-                    // its own delta and finishes in this answer.
-                    if delta.is_some() || self.synthetic_gizmo_hold {
-                        let view = self.synthetic_gizmo_view.take().unwrap_or(0);
-                        info!(
-                            target: telemetry_target::EDITOR,
-                            handle,
-                            "scene pick handle"
-                        );
-                        self.synthetic_gizmo_press =
-                            Some((result.request.x as f32, result.request.y as f32));
-                        handle_press = Some((
-                            view,
-                            handle,
-                            result.request.x as f32,
-                            result.request.y as f32,
-                            delta,
-                        ));
-                    }
-                } else if self.synthetic_press_ids.is_empty()
-                    && (self.synthetic_gizmo_pending.is_some() || self.synthetic_gizmo_hold)
-                {
-                    self.synthetic_gizmo_pending = None;
-                    self.synthetic_gizmo_hold = false;
-                    self.synthetic_gizmo_view = None;
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        "gizmo drag refused: the press point hit no handle"
-                    );
-                }
-                continue;
-            }
-            let Some(press) = self
+            let is_this_press = self
                 .press_pick
                 .as_ref()
-                .filter(|press| press.request_id == result.request.id)
-                .map(|press| (press.view, press.x, press.y))
-            else {
+                .is_some_and(|press| press.request_id == result.request.id);
+            if !is_this_press {
                 continue;
-            };
-            let (view, press_x, press_y) = press;
+            }
+            // The press pixel belonged to this answer, so a later answer must
+            // not apply it again.
             self.press_pick = None;
             match result.hit {
                 PickHit::Entity(entity) => {
@@ -1472,64 +1412,6 @@ impl EditorWindow {
                         selection.clear_entities();
                         selection.clear_elements();
                     }
-                }
-                PickHit::Handle(handle) => {
-                    // An element handle answers with its own band's id: the
-                    // press selects the element the tool reported instead of
-                    // starting a gizmo drag. The click is collected and applied
-                    // once the world borrow above ends.
-                    if let Some(target) = self.element_map.target(handle).cloned() {
-                        info!(
-                            target: telemetry_target::EDITOR,
-                            handle,
-                            element = target.element,
-                            kind = target.kind.as_str(),
-                            "scene pick element"
-                        );
-                        element_press = Some(target);
-                        continue;
-                    }
-                    info!(
-                        target: telemetry_target::EDITOR,
-                        handle,
-                        "scene pick handle"
-                    );
-                    // The drag begins while the button is still held: the
-                    // press asked the pick, and the answer starts the
-                    // manipulation, not the release. A click that began and
-                    // ended before the answer arrived (the scripted channel's
-                    // one-command click) manipulates nothing.
-                    if self.left_down[view] {
-                        handle_press = Some((view, handle, press_x, press_y, None));
-                    } else {
-                        info!(
-                            target: telemetry_target::EDITOR,
-                            handle,
-                            "gizmo drag skipped: the press was released"
-                        );
-                    }
-                }
-            }
-        }
-        if let Some(target) = element_press {
-            // A pick has no modifiers of its own: a press that reaches this
-            // far is the plain click the CPU test did not catch, so it resets
-            // the element selection.
-            self.apply_element_click(target, SelectionClick::Reset);
-        }
-        if let Some((view, handle, press_x, press_y, scripted)) = handle_press {
-            self.begin_gizmo_drag(view, handle, press_x, press_y);
-            if let Some((delta_x, delta_y)) = scripted {
-                if self.gizmo_drag.is_some() {
-                    // One frame's press, move and release, through the same
-                    // projections a real drag uses.
-                    self.update_gizmo_drag(press_x + delta_x, press_y + delta_y);
-                    self.end_gizmo_drag();
-                } else {
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        "gizmo drag refused the scripted press"
-                    );
                 }
             }
         }
@@ -5524,17 +5406,9 @@ enum DragSubject {
     },
 }
 
-/// The pick a scene press asked: the view and press pixel it happened at,
-/// and the request id its answer will carry.
+/// The pick a scene press asked, named by the request id its answer will
+/// carry.
 struct PressPick {
-    /// The view the press landed in.
-    view: usize,
-    /// The press pixel's horizontal coordinate, in the view's physical surface
-    /// pixels.
-    x: f32,
-    /// The press pixel's vertical coordinate, in the view's physical surface
-    /// pixels.
-    y: f32,
     /// The pick request the answer is matched by.
     request_id: u64,
 }

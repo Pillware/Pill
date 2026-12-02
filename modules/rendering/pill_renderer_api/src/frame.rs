@@ -432,13 +432,9 @@ pub struct RenderFrame {
     /// `editor_only`. A surface drawn through a world camera is a game's window
     /// and never gets any of it. An empty list means no editor is looking.
     pub editor_views: Vec<crate::SurfaceId>,
-    /// The picks asked for since the last frame. The renderer answers them
-    /// through [`crate::PillRenderer::take_pick_results`].
-    pub pick_requests: Vec<crate::editor::PickRequest>,
-    /// The previews asked for since the last frame. The renderer draws at most
-    /// one per frame and answers every request through
-    /// [`crate::PillRenderer::take_preview_results`].
-    pub preview_requests: Vec<crate::editor::PreviewRequest>,
+    /// The snapshots asked for since the last frame. The renderer answers
+    /// every request through [`crate::PillRenderer::take_snapshot_results`].
+    pub snapshot_requests: Vec<crate::editor::SnapshotRequest>,
     /// The icon sheet an editor published, when it published one: the image
     /// every scene icon samples.
     pub icon_sheet: Option<pill_ui_frame::UiTexture>,
@@ -476,8 +472,7 @@ impl Default for RenderFrame {
             ray_traced_reflections: false,
             grid_cell_size: None,
             editor_views: Vec::new(),
-            pick_requests: Vec::new(),
-            preview_requests: Vec::new(),
+            snapshot_requests: Vec::new(),
             icon_sheet: None,
             icon_quads: BTreeMap::new(),
             sequence: 0,

@@ -8,9 +8,8 @@
 //! - Feed the run's input to the engine: keyboard and mouse from winit,
 //!   gamepads polled before every frame, and rumble played once the frame is
 //!   done.
-//! - In a development build, start the two optional test modes: a second
-//!   renderer surface (`PILL_SECOND_VIEW=1`, [`SecondView`]) and a picking
-//!   test (`PILL_PICK_TEST=1`, [`PickTest`]).
+//! - In a development build, start the optional second renderer surface
+//!   (`PILL_SECOND_VIEW=1`, [`SecondView`]).
 //! - Tear the run down between two log lines, so a crash inside the teardown
 //!   is visible in the log.
 //!
@@ -32,14 +31,11 @@
 use std::sync::Arc;
 
 // External crates
-#[cfg(feature = "development")]
-use pill_core::error;
 use pill_core::info;
 use pill_core::telemetry::telemetry_target;
 use pill_input::gamepads::Gamepads;
 use pill_input::winit_events::{translate_device_event, translate_window_event};
 use pill_player::{report_failure, FrameDriver, WindowedFrameDriver};
-use pill_renderer_api::editor::{PickHit, PickRequests, PickResults, SelectionOutlines};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -65,14 +61,6 @@ const SECOND_VIEW_SECONDS_ENVIRONMENT_VARIABLE: &str = "PILL_SECOND_VIEW_SECONDS
 #[cfg(feature = "development")]
 const SECOND_VIEW_SURFACE: pill_player::SurfaceId = pill_player::SurfaceId(1);
 
-/// Environment variable that runs the picking test.
-#[cfg(feature = "development")]
-const PICK_TEST_ENVIRONMENT_VARIABLE: &str = "PILL_PICK_TEST";
-
-/// Frames the picking test waits before it sends its first pick requests.
-#[cfg(feature = "development")]
-const PICK_TEST_WAIT_FRAMES: u32 = 30;
-
 // =============================================================================
 // SecondView
 // =============================================================================
@@ -89,96 +77,6 @@ struct SecondView {
     window: Arc<Window>,
     /// When to close the window, if `PILL_SECOND_VIEW_SECONDS` set one.
     close_at: Option<pill_core::platform::Instant>,
-}
-
-// =============================================================================
-// PickTest
-// =============================================================================
-
-/// The picking test: after a fixed number of frames, ask what is under the
-/// center of the main window and under the pixel just inside its top-left
-/// corner. It logs both answers and outlines the entity the center hit.
-#[cfg(feature = "development")]
-#[derive(Default)]
-struct PickTest {
-    /// Frames drawn since the test started.
-    frame_count: u32,
-    /// The center and corner request ids, once asked.
-    request_ids: Option<(u64, u64)>,
-    /// The answer for the center request, once it arrives.
-    center: Option<PickHit>,
-    /// The answer for the corner request, once it arrives.
-    corner: Option<PickHit>,
-    /// Whether the test has stopped, after logging both answers or after
-    /// giving up.
-    finished: bool,
-}
-
-#[cfg(feature = "development")]
-impl PickTest {
-    /// Advance the test by one drawn frame of a `window_width_pixels` by
-    /// `window_height_pixels` window.
-    fn step(
-        &mut self,
-        windowed_driver: &mut posture::WindowedDriver,
-        window_width_pixels: u32,
-        window_height_pixels: u32,
-    ) {
-        if self.finished {
-            return;
-        }
-        self.frame_count += 1;
-        let world = windowed_driver.host_mut().engine_mut().world_mut();
-        // Step 1: Once enough frames have been drawn, send the two requests:
-        // the center and the pixel just inside the top-left corner, both on
-        // the primary surface.
-        let Some((center_id, corner_id)) = self.request_ids else {
-            if self.frame_count < PICK_TEST_WAIT_FRAMES {
-                return;
-            }
-            let Some(pick_requests) = world.get_resource_mut::<PickRequests>() else {
-                error!(target: telemetry_target::ENGINE, "[pick test] the world has no PickRequests");
-                self.finished = true;
-                return;
-            };
-            let surface = pill_player::SurfaceId::PRIMARY;
-            let center =
-                pick_requests.request(surface, window_width_pixels / 2, window_height_pixels / 2);
-            let corner = pick_requests.request(surface, 1, 1);
-            self.request_ids = Some((center, corner));
-            info!(
-                target: telemetry_target::ENGINE,
-                "[pick test] requested center ({}, {}) and corner (1, 1)",
-                window_width_pixels / 2,
-                window_height_pixels / 2
-            );
-            return;
-        };
-        // Step 2: Take the answers that have arrived.
-        if let Some(pick_results) = world.get_resource_mut::<PickResults>() {
-            for pick_result in pick_results.take() {
-                if pick_result.request.id == center_id {
-                    self.center = Some(pick_result.hit);
-                } else if pick_result.request.id == corner_id {
-                    self.corner = Some(pick_result.hit);
-                }
-            }
-        }
-        let (Some(center), Some(corner)) = (self.center, self.corner) else {
-            return;
-        };
-        // Step 3: When both answers are in, log them and outline the entity
-        // the center hit.
-        self.finished = true;
-        info!(target: telemetry_target::ENGINE, "[pick test] center: {center:?}");
-        info!(target: telemetry_target::ENGINE, "[pick test] corner: {corner:?}");
-        if let PickHit::Entity(entity) = center {
-            if let Some(selection_outlines) = world.get_resource_mut::<SelectionOutlines>() {
-                selection_outlines.entities = vec![entity];
-                info!(target: telemetry_target::ENGINE, "[pick test] outlined {entity:?}");
-            }
-        }
-    }
 }
 
 // =============================================================================
@@ -208,9 +106,6 @@ struct WindowedApplication {
     /// The second window, when `PILL_SECOND_VIEW=1` asked for one.
     #[cfg(feature = "development")]
     second_view: Option<SecondView>,
-    /// The picking test, when `PILL_PICK_TEST=1` asked for it.
-    #[cfg(feature = "development")]
-    pick_test: Option<PickTest>,
 }
 
 #[cfg(feature = "development")]
@@ -365,11 +260,6 @@ impl WindowedApplication {
             Ok(()) => {
                 self.gamepads
                     .play_rumble(windowed_driver.take_rumble_requests());
-                #[cfg(feature = "development")]
-                if let Some(pick_test) = &mut self.pick_test {
-                    let window_size = window.inner_size();
-                    pick_test.step(windowed_driver, window_size.width, window_size.height);
-                }
 
                 // Step 4: Reveal the window if it has not been shown yet, then
                 // schedule the next redraw. The window title stays the project
@@ -452,10 +342,6 @@ impl ApplicationHandler for WindowedApplication {
                 self.present_first_frame_and_reveal(event_loop);
                 #[cfg(feature = "development")]
                 self.open_second_view_if_requested(event_loop);
-                #[cfg(feature = "development")]
-                if std::env::var(PICK_TEST_ENVIRONMENT_VARIABLE).as_deref() == Ok("1") {
-                    self.pick_test = Some(PickTest::default());
-                }
             }
             Err(error) => {
                 report_failure("renderer attachment", &error);
@@ -602,8 +488,6 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
         gamepads: Gamepads::new(),
         #[cfg(feature = "development")]
         second_view: None,
-        #[cfg(feature = "development")]
-        pick_test: None,
     };
 
     // Step 3: Run the event loop until the window is closed, then tear the

@@ -43,8 +43,11 @@ pub mod instance;
 /// from.
 mod chain;
 
-/// The asset preview path: one small off-screen render, read back as pixels.
-mod preview;
+/// A GPU cache of decoded files, limited by bytes rather than by a count.
+mod budgeted_cache;
+
+/// The generic off-screen snapshot path: colours or instance ids, read back.
+mod snapshot;
 
 /// Debug drawing, gizmos, selection outlines, picking and the scene grid,
 /// drawn over each surface.
@@ -193,21 +196,14 @@ pub fn register(engine: &mut Engine) -> u32 {
         }
     }
 
-    // Step 3: Install the sphere a material preview draws on and the material a
-    // mesh preview draws with. Both are assets like any other, so the chain
-    // draws them exactly as it draws a game's meshes: one instance, through its
-    // own material's shader.
-    install_preview_sphere(engine.world_mut());
-    install_preview_material(engine.world_mut());
-
-    // Step 4: Say which shader a newly created material or pass should name.
+    // Step 3: Say which shader a newly created material or pass should name.
     // The editor writes files but owns no chain, so it cannot work this out;
     // the shader below is the one this chain draws a shaderless material with,
     // and a store that does not hold it leaves the answer empty so no file
     // names a shader nothing can resolve.
     note_default_shader(engine.world_mut());
 
-    // Step 5: Say a new generation draws this artifact's previews. An editor
+    // Step 4: Say a new generation draws this artifact's previews. An editor
     // drops the pictures it keeps when the number moves, because they were
     // drawn by the previous generation's code.
     note_preview_generation(engine.world_mut());
@@ -297,47 +293,6 @@ fn note_preview_generation(world: &mut World) {
     if let Some(generation) = world.get_resource_mut::<PreviewGeneration>() {
         generation.0 = generation.0.wrapping_add(1);
     }
-}
-
-/// Adds the sphere a material preview draws on, unless the store holds it.
-///
-/// The name is the renderer's own, so a project never collides with it, and a
-/// second registration - which is what a reload does - finds it and changes
-/// nothing.
-fn install_preview_sphere(world: &mut World) {
-    let Some(assets) = world.get_resource_mut::<AssetManager>() else {
-        return;
-    };
-    if assets
-        .handle_by_name::<crate::assets::Mesh>(crate::preview::SPHERE_MESH_NAME)
-        .is_some()
-    {
-        return;
-    }
-    let _ = assets.add_named(
-        crate::preview::SPHERE_MESH_NAME,
-        crate::preview::sphere_mesh(),
-    );
-}
-
-/// Adds the material a mesh preview draws with, unless the store holds it.
-///
-/// Same reasoning as the sphere: the name is the renderer's own, and a second
-/// registration - which is what a reload does - finds it and changes nothing.
-fn install_preview_material(world: &mut World) {
-    let Some(assets) = world.get_resource_mut::<AssetManager>() else {
-        return;
-    };
-    if assets
-        .handle_by_name::<crate::assets::Material>(crate::preview::MESH_MATERIAL_NAME)
-        .is_some()
-    {
-        return;
-    }
-    let _ = assets.add_named(
-        crate::preview::MESH_MATERIAL_NAME,
-        crate::preview::mesh_preview_material(),
-    );
 }
 
 /// Declares the read-only roots this renderer's content lives under.
@@ -535,23 +490,6 @@ mod tests {
         assert_eq!(installed_pipeline(&engine), pipeline_before_reload);
     }
 
-    /// The sphere a material preview draws on and the material a mesh preview
-    /// draws with are installed once, whatever number of registrations a run
-    /// goes through.
-    #[test]
-    fn the_preview_assets_are_installed_once() {
-        let mut engine = engine_with_the_data_registered();
-
-        register(&mut engine);
-        let (sphere, material) = preview_assets(&engine);
-        assert!(sphere.is_some(), "the preview sphere is installed");
-        assert!(material.is_some(), "the preview material is installed");
-
-        register(&mut engine);
-
-        assert_eq!(preview_assets(&engine), (sphere, material));
-    }
-
     /// Registering says which shader a newly created file should name, so an
     /// editor writes a material that carries the shader it draws through
     /// instead of leaving it to a substitution the person cannot see.
@@ -599,23 +537,6 @@ mod tests {
                 .is_none(),
             "the value belongs to the host, not to the renderer"
         );
-    }
-
-    /// The two preview assets as the store holds them.
-    fn preview_assets(
-        engine: &Engine,
-    ) -> (
-        Option<Handle<crate::assets::Mesh>>,
-        Option<Handle<crate::assets::Material>>,
-    ) {
-        let assets = engine
-            .world()
-            .get_resource::<AssetManager>()
-            .expect("the engine inserts the store");
-        (
-            assets.handle_by_name::<crate::assets::Mesh>(crate::preview::SPHERE_MESH_NAME),
-            assets.handle_by_name::<crate::assets::Material>(crate::preview::MESH_MATERIAL_NAME),
-        )
     }
 
     /// A pipeline a project sets survives a later `register`: the default only

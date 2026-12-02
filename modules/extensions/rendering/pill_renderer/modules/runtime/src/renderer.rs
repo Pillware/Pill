@@ -573,18 +573,13 @@ impl PillRenderer for Renderer {
             };
             surfaces_to_draw.push((*id, &view.camera, &view.transform));
         }
-        // A pick on a surface not drawn this frame is answered at once: its
-        // pixel holds nothing this frame could read back.
         let drawn_surface_ids: Vec<u32> = surfaces_to_draw.iter().map(|(id, _, _)| *id).collect();
-        self.state
-            .overlay
-            .answer_undrawn(&frame.pick_requests, &drawn_surface_ids);
         if drawn_surface_ids.is_empty() {
-            // Nothing drew, so no preview can be drawn either - but every
-            // request the frame took is answered, or the caller waits for a
-            // preview that will never come.
-            for request in &frame.preview_requests {
-                self.state.preview.refuse(request.id);
+            // Nothing drew, so no snapshot can be drawn either - but every
+            // request the frame took is answered, or the caller waits for an
+            // answer that will never come.
+            for request in &frame.snapshot_requests {
+                self.state.snapshot.refuse(request);
             }
             return Ok(FrameOutcome::Skipped);
         }
@@ -755,7 +750,6 @@ impl PillRenderer for Renderer {
                 &render_queue,
             );
             match surface_render {
-                Ok(false) => self.state.overlay.answer_surface(&frame.pick_requests, id),
                 Ok(true) => {
                     any_presented = true;
                     if !target.presented {
@@ -766,6 +760,9 @@ impl PillRenderer for Renderer {
                         );
                     }
                 }
+                // A surface that skipped its frame - a swapchain image that
+                // was not ready - draws nothing and changes nothing.
+                Ok(false) => {}
                 // One surface failing - a lost swapchain on a window that is
                 // closing - never stops the others drawing. The primary's
                 // failure ends the frame: without it there is nothing left to
@@ -779,10 +776,10 @@ impl PillRenderer for Renderer {
         }
         drop(submit_zone);
         self.metrics.submit_micros = submit_started_at.elapsed().as_micros() as u64;
-        // Step 5: Record one asset preview, when the frame asked for one. It
-        // has its own encoder and submission, after the frame's surfaces, so a
-        // preview never delays a presented frame.
-        record_preview(self, frame, assets_manager);
+        // Step 5: Record the frame's snapshots. Each has its own encoder and
+        // submission, after the frame's surfaces, so a preview never delays a
+        // presented frame.
+        record_snapshots(self, frame);
         Ok(if any_presented {
             FrameOutcome::Presented
         } else {
@@ -938,12 +935,8 @@ impl PillRenderer for Renderer {
         }
     }
 
-    fn take_pick_results(&mut self) -> Vec<pill_renderer_api::editor::PickResult> {
-        self.state.overlay.take_results(&self.state.device)
-    }
-
-    fn take_preview_results(&mut self) -> Vec<pill_renderer_api::editor::PreviewImage> {
-        self.state.preview.collect(&self.state.device)
+    fn take_snapshot_results(&mut self) -> Vec<pill_renderer_api::editor::SnapshotResult> {
+        self.state.snapshot.collect(&self.state.device)
     }
 }
 
@@ -1000,13 +993,16 @@ pub struct State {
     pub(crate) adapter: wgpu::Adapter,
     /// Debug drawing, outlines and picking, drawn over every surface's chain.
     pub(crate) overlay: Overlay,
-    /// The asset preview path: one small off-screen render per request, read
-    /// back between frames.
-    pub(crate) preview: crate::preview::PreviewRenderer,
-    /// The camera an asset preview draws through. A preview frames the asset it
-    /// shows - a fixed view of the sphere, or a view fitted to a mesh's bounds -
-    /// so it owns a camera slot rather than borrowing a surface's.
-    pub(crate) preview_camera: RendererCameraHandle,
+    /// The generic off-screen snapshot path: colors or instance ids, read back
+    /// between frames.
+    pub(crate) snapshot: crate::snapshot::SnapshotRenderer,
+    /// The camera a snapshot draws through.
+    ///
+    /// A preview frames the asset it shows - a fixed view of the sphere, or a
+    /// view fitted to a mesh's bounds - and a pick crops a surface camera's
+    /// projection, so a snapshot owns a camera slot rather than borrowing a
+    /// surface's.
+    pub(crate) snapshot_camera: RendererCameraHandle,
     /// The UI painter: the game's UI and the debug labels, over every
     /// surface's overlay. Its pipeline is tied to the surfaces' colour format,
     /// and the debug font is registered in it from the start.
@@ -1135,7 +1131,11 @@ impl State {
         let mut renderer_resource_storage = RendererResourceStorage::new(&device, &queue)?;
         let mesh_drawer = MeshDrawer::new(&device, INSTANCE_BATCH_SIZE);
         let gpu_profiler = create_gpu_profiler(&device, &queue, surface.backend());
-        let preview = crate::preview::PreviewRenderer::new(&device);
+        let snapshot = crate::snapshot::SnapshotRenderer::new(
+            &device,
+            surface_format,
+            &camera_bind_group_layout,
+        );
         let overlay_targets = overlay.new_targets(&device, surface.size());
         let camera = renderer_resource_storage
             .cameras
@@ -1145,7 +1145,7 @@ impl State {
             ));
         // The camera a preview draws through: its own slot, because a preview
         // frames the asset it shows rather than the surface it sits beside.
-        let preview_camera = renderer_resource_storage
+        let snapshot_camera = renderer_resource_storage
             .cameras
             .insert(RendererCamera::new(
                 &device,
@@ -1199,8 +1199,8 @@ impl State {
             instance,
             adapter,
             overlay,
-            preview,
-            preview_camera,
+            snapshot,
+            snapshot_camera,
             ui_renderer,
             frames_since_ui_report: 0,
         };
@@ -2126,7 +2126,6 @@ impl State {
         drop(queue_submit_zone);
         // Step 3: Hand the image to the surface, then close the profiler's
         // frame and log its numbers when this is a report frame.
-        self.overlay.after_submit();
         let present_zone = pill_core::profile_scope!("renderer: present");
         self.queue.present(draw.image);
         drop(present_zone);
@@ -2209,57 +2208,60 @@ fn create_ray_tracing_scene(
 // Free Functions
 // =============================================================================
 
-/// Draw one asset preview, when the frame asked for one and the previous
-/// preview has been handed over.
+/// Draw every snapshot the frame asked for, then start their readbacks.
 ///
-/// A texture is drawn from its file, which the preview path decodes and uploads
-/// on first use. A material and a mesh are drawn by the renderer's own chain:
-/// the asset becomes one instance and the geometry pass draws it through the
-/// pipeline its material's shader carries - a material on the preview sphere, a
-/// mesh with the default material.
+/// An instance-id snapshot is always drawn: it is one pixel, and its caller is
+/// a person waiting for a selection. A colour snapshot is drawn only when the
+/// previous one has been handed over, so a grid of previews fills in over
+/// frames instead of stalling one.
 ///
-/// Every request the frame took is answered: the first is drawn if the renderer
-/// is free, and anything not drawn is refused. A caller that waits for an answer
-/// that never comes stops asking.
-///
-/// The preview has its own encoder and submission, after the frame's surfaces,
-/// so it never delays a presented frame.
-fn record_preview(renderer: &mut Renderer, frame: &RenderFrame, assets_manager: &AssetManager) {
-    let mut drawable = renderer.state.preview.ready();
-    for request in &frame.preview_requests {
-        if drawable {
-            drawable = false;
-            if let Err(reason) = draw_preview(renderer, request, assets_manager) {
+/// Every request the frame took is answered: one that is not drawn is refused,
+/// because a caller that waits for an answer that never comes stops asking.
+fn record_snapshots(renderer: &mut Renderer, frame: &RenderFrame) {
+    for request in &frame.snapshot_requests {
+        let drawable = match request.output {
+            pill_renderer_api::editor::SnapshotOutput::InstanceIds => true,
+            pill_renderer_api::editor::SnapshotOutput::Colour => {
+                renderer.state.snapshot.ready_for_colour()
+            }
+        };
+        if !drawable {
+            renderer.state.snapshot.refuse(request);
+            continue;
+        }
+        match draw_snapshot(renderer, request) {
+            Ok(()) => {}
+            Err(reason) => {
                 pill_core::info!(
                     target: telemetry_target::RENDERING,
                     id = request.id,
                     reason,
-                    "preview not drawn"
+                    "snapshot not drawn"
                 );
-            } else {
-                continue;
+                renderer.state.snapshot.refuse(request);
             }
         }
-        renderer.state.preview.refuse(request.id);
     }
+    renderer.state.snapshot.after_submit();
 }
 
-/// Draw one preview, naming what stopped it when it cannot be drawn.
+/// Draw one snapshot through its own encoder and submission, and record the
+/// copy its answer is read from.
 ///
 /// # Errors
 ///
-/// Returns the reason as text when the asset's file cannot be decoded, the asset
-/// is not in the store, or the renderer has no GPU object for it yet.
-fn draw_preview(
+/// Returns the reason as text when the texture file cannot be decoded, the
+/// scene's instances have no GPU object yet, or the renderer has no camera to
+/// draw through.
+fn draw_snapshot(
     renderer: &mut Renderer,
-    request: &pill_renderer_api::editor::PreviewRequest,
-    assets_manager: &AssetManager,
+    request: &pill_renderer_api::editor::SnapshotRequest,
 ) -> std::result::Result<(), &'static str> {
-    match &request.asset {
-        pill_renderer_api::editor::PreviewAsset::Texture { path } => {
+    match &request.content {
+        pill_renderer_api::editor::SnapshotContent::TextureFile { path } => {
             let source = renderer
                 .state
-                .preview
+                .snapshot
                 .texture(&renderer.state.device, &renderer.state.queue, path)
                 .ok_or("the texture file could not be decoded")?;
             let mut encoder =
@@ -2267,127 +2269,60 @@ fn draw_preview(
                     .state
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("preview_encoder"),
+                        label: Some("snapshot_texture_encoder"),
                     });
-            renderer.state.preview.record_texture(
+            pill_core::info!(
+                target: telemetry_target::RENDERING,
+                id = request.id,
+                shader = "-",
+                "preview drew"
+            );
+            renderer.state.snapshot.record_texture(
                 &renderer.state.device,
+                &renderer.state.queue,
                 &mut encoder,
-                request.id,
+                request,
                 source,
             );
             renderer
                 .state
                 .queue
                 .submit(std::iter::once(encoder.finish()));
-            renderer.state.preview.after_submit();
             Ok(())
         }
-        pill_renderer_api::editor::PreviewAsset::Material { guid } => {
-            let guid = pill_engine::AssetGuid::parse(guid).ok_or("the guid does not parse")?;
-            let material_handle = assets_manager
-                .handle_by_guid::<crate::assets::Material>(guid)
-                .ok_or("the material is not loaded")?;
-            let instance = pill_renderer_api::RenderInstance {
-                entity: pill_engine::Entity::NULL,
-                // The sphere sits at the origin; the camera is what stands
-                // back from it.
-                transform: TransformComponent::default(),
-                mesh: sphere_asset_key(assets_manager).ok_or("the preview sphere is not loaded")?,
-                material: pill_renderer_api::AssetKey(crate::assets::asset_key(material_handle)),
-                rendering_order: 0,
-            };
-            draw_asset_preview(
-                renderer,
-                request.id,
-                "material",
-                instance,
-                &crate::preview::sphere_framing(),
-            )
-        }
-        pill_renderer_api::editor::PreviewAsset::Mesh { path } => {
-            let mesh_handle = assets_manager
-                .handle_by_name::<crate::assets::Mesh>(path)
-                .ok_or("the mesh is not loaded")?;
-            let mesh = assets_manager
-                .get(mesh_handle)
-                .ok_or("the mesh is not loaded")?;
-            let framing = crate::preview::mesh_framing(&mesh.vertices)
-                .ok_or("the mesh has no bounds to frame")?;
-            let instance = pill_renderer_api::RenderInstance {
-                entity: pill_engine::Entity::NULL,
-                // The mesh is drawn where its own vertices put it, and the
-                // framing's camera looks at their centre.
-                transform: TransformComponent::default(),
-                mesh: pill_renderer_api::AssetKey(crate::assets::asset_key(mesh_handle)),
-                // A bare mesh names no material of its own, so it draws with
-                // the neutral one installed for previews rather than the
-                // chain's mirror-like default, which reads as an unlit shape.
-                material: preview_material_key(assets_manager),
-                rendering_order: 0,
-            };
-            draw_asset_preview(renderer, request.id, "mesh", instance, &framing)
+        pill_renderer_api::editor::SnapshotContent::Scene { instances, camera } => {
+            draw_scene_snapshot(renderer, request, instances, camera)
         }
     }
 }
 
-/// The key of the sphere the renderer installs for material previews.
-fn sphere_asset_key(assets_manager: &AssetManager) -> Option<pill_renderer_api::AssetKey> {
-    assets_manager
-        .handle_by_name::<crate::assets::Mesh>(crate::preview::SPHERE_MESH_NAME)
-        .map(|handle| pill_renderer_api::AssetKey(crate::assets::asset_key(handle)))
-}
-
-/// The key of the material a mesh preview draws with.
+/// Draw a scene snapshot's instances through the frame's own chain, into the
+/// target its output asks for.
 ///
-/// A store that does not hold it - a test, or a renderer whose registration
-/// never ran against this world - leaves the instance naming no material, and
-/// the chain draws it with its own default.
-fn preview_material_key(assets_manager: &AssetManager) -> pill_renderer_api::AssetKey {
-    let handle = assets_manager
-        .handle_by_name::<crate::assets::Material>(crate::preview::MESH_MATERIAL_NAME)
-        .unwrap_or(pill_engine::Handle::INVALID);
-    pill_renderer_api::AssetKey(crate::assets::asset_key(handle))
-}
-
-/// Draws one asset through the renderer's chain into the preview target, then
-/// copies the square out for the readback.
-///
-/// The asset arrives as one instance of a one-instance frame, so the chain
-/// resolves it exactly as it resolves a game's meshes: the material's shader
-/// builds the pipeline, and the geometry pass draws the mesh through it. The
-/// framing's camera is where the preview looks from - never the asset's own
-/// transform, which would move the mesh to the eye point. The engine and camera
-/// parameters the shaders read are written for this small target; the next
-/// frame writes them again for its own surfaces.
-///
-/// # Errors
-///
-/// Returns the reason as text when the renderer has no GPU object for the
-/// asset yet, or no camera to draw through.
-fn draw_asset_preview(
+/// The instances arrive as one frame's worth, so the chain resolves them
+/// exactly as it resolves a game's meshes: the material's shader builds the
+/// pipeline and the geometry pass draws the mesh through it. The instance-id
+/// output draws the same upload through the pick shader instead, writing one
+/// more than the queue position.
+fn draw_scene_snapshot(
     renderer: &mut Renderer,
-    id: u64,
-    asset_label: &str,
-    instance: pill_renderer_api::RenderInstance,
-    framing: &crate::preview::PreviewFraming,
+    request: &pill_renderer_api::editor::SnapshotRequest,
+    instances: &[pill_renderer_api::RenderInstance],
+    camera: &pill_renderer_api::editor::SnapshotCamera,
 ) -> std::result::Result<(), &'static str> {
+    let size = request.size.max(1);
     // Step 1: Resolve the draw through the same queue builder the frame uses.
     let mut frame = RenderFrame::default();
-    frame.instances.push(instance);
-    let queue = renderer
+    frame.instances.extend(instances.iter().cloned());
+    let render_queue = renderer
         .rendering_resources_manager
         .build_queue(&frame, &renderer.state);
-    if queue.is_empty() {
-        return Err("the asset has no GPU object yet");
+    if render_queue.is_empty() {
+        return Err("the instances have no GPU object yet");
     }
-    crate::instance::build_queued_instances(
-        &queue,
-        &frame.instances,
-        &mut renderer.queued_instances,
-    );
-    // Name what the preview draws through, so a suite can read which shader a
+    // Name what the snapshot draws through, so a suite can read which shader a
     // material tile used instead of inferring it from pixels.
-    let shader_name = queue
+    let shader_name = render_queue
         .first()
         .and_then(|item| {
             renderer
@@ -2399,23 +2334,36 @@ fn draw_asset_preview(
         .map_or("-", |shader| shader.name.as_str());
     pill_core::info!(
         target: telemetry_target::RENDERING,
-        id,
-        asset = asset_label,
+        id = request.id,
         shader = shader_name,
         "preview drew"
     );
+    crate::instance::build_queued_instances(
+        &render_queue,
+        &frame.instances,
+        &mut renderer.queued_instances,
+    );
+    // The id output answers `1 + index` into the request's own instance list,
+    // so its upload keeps the request's order. The colour output answers with
+    // pixels, where only the draw order matters, so it uses the queue's order.
+    if request.output == pill_renderer_api::editor::SnapshotOutput::InstanceIds {
+        renderer.queued_instances.clear();
+        renderer.queued_instances.extend(
+            frame
+                .instances
+                .iter()
+                .map(|instance| crate::Instance::new(&instance.transform)),
+        );
+    }
     renderer.state.mesh_drawer.upload_instances(
         &renderer.state.device,
         &renderer.state.queue,
         &renderer.queued_instances,
     );
-    // Step 2: Write the parameters and the camera this preview draws with. Both
-    // are shared with the surfaces, so the next frame writes them again before
-    // anything of its own is drawn.
-    let size = crate::preview::PREVIEW_SIZE;
-    // A preview is a picture of an asset, not of a scene: it keeps the lights
-    // the last surface frame uploaded, so the asset is lit the way the scene
-    // shows it.
+    // Step 2: Write the parameters and the camera this snapshot draws with.
+    // Both are shared with the surfaces, so the next frame writes them again
+    // before anything of its own is drawn. A snapshot keeps the lights the last
+    // surface frame uploaded, so an asset is lit the way the scene shows it.
     let lights = renderer
         .state
         .renderer_resource_storage
@@ -2433,70 +2381,145 @@ fn draw_asset_preview(
             [0.0, 0.0, 0.0, 0.0],
             &lights,
         );
-    let camera_handle = renderer.state.preview_camera;
+    let camera_handle = renderer.state.snapshot_camera;
+    let view_projection = pill_core::math::Matrix4f::from_cols_array_2d(&camera.view_projection);
     let Some(renderer_camera) = renderer
         .state
         .renderer_resource_storage
         .cameras
         .get_mut(camera_handle)
     else {
-        return Err("the preview camera is gone");
+        return Err("the snapshot camera is gone");
     };
-    renderer_camera.update(
-        &renderer.state.queue,
-        &framing.camera,
-        &framing.transform,
-        1.0,
-    );
-    // Step 3: Record the instance into the preview target and copy it out.
+    renderer_camera.update_from_matrices(&renderer.state.queue, camera.position, view_projection);
+    // Step 3: Record the instances into the target the output asks for.
     let mut encoder =
         renderer
             .state
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("preview_asset_encoder"),
+                label: Some("snapshot_encoder"),
             });
-    let color_attachments = [Some(wgpu::RenderPassColorAttachment {
-        view: renderer.state.preview.target_view(),
-        depth_slice: None,
-        resolve_target: None,
-        ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(CLEAR_TRANSPARENT),
-            store: wgpu::StoreOp::Store,
-        },
-    })];
-    let ranges = [crate::chain::DrawRange {
-        range: 0..queue.len() as u32,
-        own_pipeline: false,
-    }];
-    let Some(renderer_camera) = renderer
+    match request.output {
+        pill_renderer_api::editor::SnapshotOutput::Colour => {
+            let background = request.background;
+            let clear = wgpu::Color {
+                r: f64::from(background[0]),
+                g: f64::from(background[1]),
+                b: f64::from(background[2]),
+                a: f64::from(background[3]),
+            };
+            renderer
+                .state
+                .snapshot
+                .ensure_colour_target(&renderer.state.device, size);
+            let (view, depth) = renderer.state.snapshot.colour_views();
+            let color_attachments = [Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })];
+            let ranges = [crate::chain::DrawRange {
+                range: 0..render_queue.len() as u32,
+                own_pipeline: false,
+            }];
+            let Some(renderer_camera) = renderer
+                .state
+                .renderer_resource_storage
+                .cameras
+                .get(camera_handle)
+            else {
+                return Err("the snapshot camera is gone");
+            };
+            renderer.state.mesh_drawer.record_draw_commands(
+                &mut encoder,
+                &renderer.state.renderer_resource_storage,
+                "snapshot_colour",
+                None,
+                &color_attachments,
+                depth_attachment(depth, true),
+                renderer_camera,
+                &render_queue,
+                &ranges,
+                RenderViewport::full(size, size),
+                None,
+            );
+        }
+        pill_renderer_api::editor::SnapshotOutput::InstanceIds => {
+            renderer
+                .state
+                .snapshot
+                .ensure_id_target(&renderer.state.device, size);
+            let (view, depth) = renderer.state.snapshot.id_views();
+            let Some(renderer_camera) = renderer
+                .state
+                .renderer_resource_storage
+                .cameras
+                .get(camera_handle)
+            else {
+                return Err("the snapshot camera is gone");
+            };
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("snapshot_ids"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(CLEAR_TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_viewport(0.0, 0.0, size as f32, size as f32, 0.0, 1.0);
+                pass.set_bind_group(0, &renderer_camera.bind_group, &[]);
+                pass.set_pipeline(renderer.state.snapshot.id_pipeline());
+                pass.set_vertex_buffer(1, renderer.state.mesh_drawer.instance_buffer().slice(..));
+                for item in &render_queue {
+                    let Some(mesh) = renderer
+                        .state
+                        .renderer_resource_storage
+                        .meshes
+                        .get(item.mesh)
+                    else {
+                        continue;
+                    };
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    // The instance index is the request's own position, so a
+                    // texel's value names the instance its caller sent.
+                    let index = item.frame_instance_index;
+                    pass.draw_indexed(0..mesh.index_count, 0, index..index + 1);
+                }
+            }
+        }
+    }
+    // Step 4: Copy the target out and submit, so the next snapshot's uploads
+    // cannot reach this one.
+    renderer
         .state
-        .renderer_resource_storage
-        .cameras
-        .get(camera_handle)
-    else {
-        return Err("the preview camera is gone");
-    };
-    renderer.state.mesh_drawer.record_draw_commands(
-        &mut encoder,
-        &renderer.state.renderer_resource_storage,
-        "preview_asset",
-        None,
-        &color_attachments,
-        depth_attachment(renderer.state.preview.depth_view(), true),
-        renderer_camera,
-        &queue,
-        &ranges,
-        RenderViewport::full(size, size),
-        None,
-    );
-    renderer.state.preview.mark_in_flight(id);
-    renderer.state.preview.copy_target_to_readback(&mut encoder);
+        .snapshot
+        .begin_readback(&renderer.state.device, &mut encoder, request);
     renderer
         .state
         .queue
         .submit(std::iter::once(encoder.finish()));
-    renderer.state.preview.after_submit();
     Ok(())
 }
 
@@ -2728,8 +2751,8 @@ mod tests {
     ///
     /// The upload needs a device, so this reads the frame path instead: one
     /// upload call for the frame, in `Renderer::render`, and no instance slice
-    /// threaded into the per-surface path at all. An asset preview draws one
-    /// instance of its own after the frame's submission, so it uploads that one
+    /// threaded into the per-surface path at all. A snapshot draws its own
+    /// instances after the frame's submission, so it uploads that set
     /// separately.
     #[test]
     fn the_instance_buffer_is_uploaded_once_per_frame() {
@@ -2737,7 +2760,7 @@ mod tests {
         assert_eq!(
             source.matches(concat!("upload_", "instances(")).count(),
             2,
-            "a frame draws N surfaces from one instance buffer, and a preview uploads its own one instance"
+            "a frame draws N surfaces from one instance buffer, and a snapshot uploads its own instances"
         );
         assert!(
             !source.contains(concat!("(inst", "ances, render", "_queue)")),

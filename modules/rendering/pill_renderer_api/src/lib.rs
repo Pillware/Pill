@@ -176,6 +176,14 @@ mod tests {
             Some("pill_renderer_api::PreviewGeneration")
         );
         assert_eq!(
+            editor::SnapshotRequests::shared_name(),
+            Some("pill_renderer_api::SnapshotRequests")
+        );
+        assert_eq!(
+            editor::SnapshotResults::shared_name(),
+            Some("pill_renderer_api::SnapshotResults")
+        );
+        assert_eq!(
             editor::DefaultShader::shared_name(),
             Some("pill_renderer_api::DefaultShader")
         );

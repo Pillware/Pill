@@ -181,21 +181,6 @@ pub(super) struct EditorWindow {
     /// The last logged gizmo anchor header (mode, space, x and y). The log
     /// line appears when it changes, and on the heartbeat.
     pub(super) gizmo_logged: Option<(GizmoMode, GizmoSpace, Option<String>, i32, i32)>,
-    /// The pick ids a scripted gizmo grab requested. The first answer that
-    /// names a handle starts the drag; an answer that misses every handle
-    /// refuses it.
-    pub(super) synthetic_press_ids: Vec<u64>,
-    /// The pixel delta a scripted grab applies once its pick answers.
-    pub(super) synthetic_gizmo_pending: Option<(f32, f32)>,
-    /// Whether a scripted press keeps the drag open instead of finishing it.
-    /// The `gizmo press`, `gizmo move` and `gizmo release` commands then drive
-    /// the same drag a real mouse does, one command per frame.
-    pub(super) synthetic_gizmo_hold: bool,
-    /// The press pixel of the scripted drag in flight, in its view's physical
-    /// pixels. Every scripted move measures its delta from here.
-    pub(super) synthetic_gizmo_press: Option<(f32, f32)>,
-    /// The view a scripted grab belongs to.
-    pub(super) synthetic_gizmo_view: Option<usize>,
     /// The asset browser's rows. They refresh on a cadence and at once after
     /// any file command, and the Assets tab draws them.
     pub(super) asset_entries: Vec<AssetListing>,
@@ -879,11 +864,6 @@ impl EditorWindow {
             published_badge_state: None,
             gizmo_guides: None,
             gizmo_logged: None,
-            synthetic_press_ids: Vec::new(),
-            synthetic_gizmo_pending: None,
-            synthetic_gizmo_hold: false,
-            synthetic_gizmo_press: None,
-            synthetic_gizmo_view: None,
             asset_entries: Vec::new(),
             asset_walk: Vec::new(),
             standalone_types: Vec::new(),

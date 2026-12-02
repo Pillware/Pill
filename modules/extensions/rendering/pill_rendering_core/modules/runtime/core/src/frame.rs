@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use pill_core::telemetry::telemetry_target;
 use pill_core::{info, warn};
 use pill_engine::{AssetManager, Component, Entity, Handle};
-use pill_renderer_api::editor::{PickRequest, PreviewRequest, SelectionOutlines};
+use pill_renderer_api::editor::SelectionOutlines;
 use pill_renderer_api::frame::{PassTarget, RenderFrame, RenderInstance, ResolvedPass};
 use pill_renderer_api::lights::DirectionalLightBlock;
 use pill_renderer_api::{AppendPass, AssetKey, ChainSource, SurfaceCameras};
@@ -99,10 +99,8 @@ pub struct FrameInput<'a> {
     pub debug: pill_renderer_api::DebugFrame,
     /// The entities an editor asked to outline.
     pub outlines: SelectionOutlines,
-    /// The picks asked for since the last frame.
-    pub pick_requests: Vec<PickRequest>,
-    /// The previews asked for since the last frame.
-    pub preview_requests: Vec<PreviewRequest>,
+    /// The snapshots asked for since the last frame.
+    pub snapshot_requests: Vec<pill_renderer_api::editor::SnapshotRequest>,
     /// The cameras bound to surfaces, when a frontend binds any.
     pub surface_cameras: Option<&'a SurfaceCameras>,
     /// The UI a producer published this update. `Some` means a producer owns
@@ -486,8 +484,7 @@ pub fn update_frame(
     }
     frame.debug = input.debug;
     frame.outlines = input.outlines;
-    frame.pick_requests = input.pick_requests;
-    frame.preview_requests = input.preview_requests;
+    frame.snapshot_requests = input.snapshot_requests;
 
     frame.instances.clear();
     collect_instances(assets, drawables, &mut frame.instances);
@@ -989,8 +986,7 @@ mod tests {
                 delta_seconds: Some(0.25),
                 debug: Default::default(),
                 outlines: Default::default(),
-                pick_requests: Vec::new(),
-                preview_requests: Vec::new(),
+                snapshot_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
                 directional_lights: &[],
@@ -1013,8 +1009,7 @@ mod tests {
                 delta_seconds: Some(0.5),
                 debug: Default::default(),
                 outlines: Default::default(),
-                pick_requests: Vec::new(),
-                preview_requests: Vec::new(),
+                snapshot_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
                 directional_lights: &[],
@@ -1044,8 +1039,7 @@ mod tests {
                 delta_seconds: None,
                 debug: Default::default(),
                 outlines: Default::default(),
-                pick_requests: Vec::new(),
-                preview_requests: Vec::new(),
+                snapshot_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
                 directional_lights: &[],
@@ -1083,8 +1077,7 @@ mod tests {
                 delta_seconds: None,
                 debug: Default::default(),
                 outlines: Default::default(),
-                pick_requests: Vec::new(),
-                preview_requests: Vec::new(),
+                snapshot_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
                 directional_lights: &[],
@@ -1123,8 +1116,7 @@ mod tests {
                 delta_seconds: None,
                 debug: Default::default(),
                 outlines: Default::default(),
-                pick_requests: Vec::new(),
-                preview_requests: Vec::new(),
+                snapshot_requests: Vec::new(),
                 surface_cameras: None,
                 ui: None,
                 directional_lights: &[],
@@ -1161,8 +1153,7 @@ mod tests {
                 delta_seconds: None,
                 debug: Default::default(),
                 outlines: Default::default(),
-                pick_requests: Vec::new(),
-                preview_requests: Vec::new(),
+                snapshot_requests: Vec::new(),
                 surface_cameras: None,
                 ui,
                 directional_lights: &[],

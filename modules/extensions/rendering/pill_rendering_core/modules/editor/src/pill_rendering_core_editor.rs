@@ -12,6 +12,9 @@
 //!   it along the direction the light travels, in the light's own colour.
 //! - Register both on every generation, so a reload re-points them at the
 //!   arriving image.
+//! - Answer the editor's asset previews: what each kind of asset draws, the
+//!   sphere and material a preview uses, and the framing it draws through
+//!   ([`previews`]).
 //!
 //! # Design
 //!
@@ -53,6 +56,18 @@ use pill_rendering::DirectionalLightComponent;
 // into `function_inventory.rs`; the `include!` is what makes every function
 // resolvable by qualified path with nothing in this file annotated.
 include!(concat!(env!("OUT_DIR"), "/function_inventory.rs"));
+
+/// The asset previews an editor asks for: what each kind of asset draws, the
+/// sphere and material the previews use, and the framing they draw through.
+pub mod previews;
+
+/// Scene picking: the instances a pick may hit, the camera it looks through,
+/// and the entity an answer names.
+pub mod picking;
+
+/// The one snapshot exchange: the requests previews and picks send, and the
+/// answers the renderer sends back.
+pub mod snapshots;
 
 // =============================================================================
 // Constants
@@ -233,6 +248,14 @@ pub fn declare_icons(engine: &mut Engine) {
 /// Returns 0 always: registering an override touches no state that can fail.
 pub fn register(engine: &mut Engine) -> u32 {
     declare_icons(engine);
+    previews::install_preview_assets(engine.world_mut());
+    pill_renderer_api::editor::ensure_preview_resources(engine.world_mut());
+    pill_renderer_api::editor::ensure_snapshot_resources(engine.world_mut());
+    if !engine.world().has_resource::<picking::PickInstances>() {
+        engine
+            .world_mut()
+            .insert_resource(picking::PickInstances::default());
+    }
     pill_renderer_api::gizmos::override_gizmos(
         engine.world_mut(),
         env!("CARGO_PKG_NAME"),
