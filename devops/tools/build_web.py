@@ -197,15 +197,22 @@ def main() -> int:
 
     # The bundle's build script packed the project's `res` directory beside
     # its crate; the page fetches it from its own directory, so it lands here.
+    # A bundle generated with `build = false` packs nothing: the project has no
+    # assets, and its page fetches no pack.
+    bundle_manifest = (root / BUNDLE_DIRECTORY / "Cargo.toml").read_text(encoding="utf-8")
+    packs_assets = "build = false" not in bundle_manifest.splitlines()
     pack_source = root / BUNDLE_DIRECTORY / WEB_PACK_DIRECTORY / ASSET_PACK_FILE_NAME
-    if not pack_source.is_file():
-        print(
-            f"error: the bundle did not pack {pack_source}",
-            file=sys.stderr,
-        )
-        return 2
     pack_path = output_directory / ASSET_PACK_FILE_NAME
-    shutil.copyfile(pack_source, pack_path)
+    if packs_assets:
+        if not pack_source.is_file():
+            print(
+                f"error: the bundle did not pack {pack_source}",
+                file=sys.stderr,
+            )
+            return 2
+        shutil.copyfile(pack_source, pack_path)
+    elif pack_path.is_file():
+        pack_path.unlink()
 
     # The license notices of every crate compiled into the module, beside the
     # page. A missing cargo-about only warns; a license problem fails.
@@ -230,10 +237,11 @@ def main() -> int:
     # Step 4: report where it is and how to open it.
     module_path = package_directory / WEB_MODULE_NAME
     size_megabytes = module_path.stat().st_size / (1024 * 1024)
-    pack_megabytes = pack_path.stat().st_size / (1024 * 1024)
     print(f"web build: {output_directory}")
     print(f"  {WEB_MODULE_NAME}: {size_megabytes:.1f} MB")
-    print(f"  {ASSET_PACK_FILE_NAME}: {pack_megabytes:.1f} MB")
+    if packs_assets:
+        pack_megabytes = pack_path.stat().st_size / (1024 * 1024)
+        print(f"  {ASSET_PACK_FILE_NAME}: {pack_megabytes:.1f} MB")
     print(f"  serve it with: python -m http.server 8000 -d \"{output_directory}\"")
     return 0
 
