@@ -30,8 +30,11 @@
 
   <PropertyGroup>
     <!-- Bumping this moves the compiler and all three Roslyn components
-         together, which is the only way they may move. -->
-    <PillRoslynVersion>4.8.0</PillRoslynVersion>
+         together, which is the only way they may move. It must stay equal to
+         the Roslyn the SDK pinned in `global.json` ships: the SDK's analyzers
+         load into the in-process compiler, and our analyzers load into the
+         SDK's `csc`, so either one being newer is refused. -->
+    <PillRoslynVersion>5.9.0</PillRoslynVersion>
   </PropertyGroup>
 
 </Project>

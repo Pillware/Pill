@@ -3,7 +3,7 @@
 # per-commit checks. Every run's log is uploaded so the comparison scripts in
 # devops/benchmarks/ have durable output to read.
 #
-# Requirements on the runner: Rust stable (cargo), Python 3, and the .NET 8
+# Requirements on the runner: Rust stable (cargo), Python 3, and the .NET 10
 # SDK that the C# runtime compiles against.
 name: Nightly hot reload + benchmarks
 
@@ -33,7 +33,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
       - name: Build the standalone host
         working-directory: modules
         run: cargo build -p pill_standalone --features rendering

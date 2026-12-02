@@ -8,7 +8,7 @@ SETS: hot-reload
 REQUIREMENTS
   - Python 3.8+
   - Rust toolchain (cargo) on PATH
-  - .NET SDK 8 on PATH (the host runs `dotnet build` for the managed project)
+  - .NET SDK 10 on PATH (the host runs `dotnet build` for the managed project)
   - Run from the repository root or anywhere (paths are resolved from __file__)
 
 DESCRIPTION
@@ -397,6 +397,13 @@ WARNING_CS_TOKEN = "warning CS"
 # and the host queued a C# project reload (live mirror regeneration).
 CSHARP_MIRROR_REGEN_TOKEN = "module reload changed the C# mirror surface; queuing a C# project reload"
 
+# The in-process compiler runs only when the project's build captured its
+# compiler command line. Without it every reload pays a full `dotnet build`.
+CSHARP_COMPILER_READY_TOKEN = "in-process C# compiler ready"
+# The host's line when a reload could not be answered in-process. A
+# behaviour-only edit must never produce it.
+CSHARP_BUILD_FALLBACK_TOKEN = "falling back to a full C# build"
+
 # Expected probe values for the canonical OmoMO demo (X=12, Y=34). The module's
 # own arithmetic, not the suite's:
 #   GetSum()  = x + y + 1  = 47
@@ -461,6 +468,23 @@ def verify_startup(
         print("  [FAIL] Crash signals during startup.")
         print(f"  Output tail:\n{startup_output[-1600:]}")
         return False
+
+    # A missing capture leaves no in-process compiler, and every reload then
+    # builds through MSBuild.
+    if CSHARP_COMPILER_READY_TOKEN not in startup_output:
+        print(
+            f"  [FAIL] Missing startup token: {CSHARP_COMPILER_READY_TOKEN!r} - the "
+            "in-process C# compiler never loaded, so every reload builds through MSBuild."
+        )
+        print(f"  Output tail:\n{startup_output[-1600:]}")
+        return False
+    # Inline rather than a `*_TOKEN`: the managed compiler writes this line and
+    # the log contract checks tokens against the Rust sources only.
+    if "warmup failed" in startup_output:
+        print("  [FAIL] The in-process C# compiler could not warm up (no captured arguments).")
+        print(f"  Output tail:\n{startup_output[-1600:]}")
+        return False
+    print("  [OK] In-process C# compiler is loaded and warming up.")
 
     # The module mirror must be regenerated from the module's real layout:
     # typed structs with exact sizes and field offsets for PillMirror-able
@@ -857,6 +881,8 @@ SESSION_SCENARIOS = [
                 ],
                 forbidden_tokens=[
                     CSHARP_RELOAD_REJECTED_TOKEN,
+                    # A behaviour-only edit must never fall back to a full build.
+                    CSHARP_BUILD_FALLBACK_TOKEN,
                     # The private timing line the shared report replaced. It is
                     # written inline rather than as a `*_TOKEN`: the log
                     # contract requires every declared token to exist in Rust,

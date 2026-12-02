@@ -380,7 +380,7 @@ def copy_managed_artifacts(
         # NativeAOT posture: a single native library (embedded trimmed runtime)
         # plus its PDB, straight from the publish output.
         publish_output = (
-            project_root / "bin" / "Release" / "net8.0" / rid / "publish"
+            project_root / "bin" / "Release" / "net10.0" / rid / "publish"
         )
         for source_name in (f"{managed_assembly_name}.dll", f"{managed_assembly_name}.pdb"):
             source = publish_output / source_name
@@ -389,7 +389,7 @@ def copy_managed_artifacts(
                 copied.append(source_name)
         return copied
     # The project assembly (plus its PDB), from `dotnet build -c Release`.
-    project_output = project_root / "bin" / "Release" / "net8.0"
+    project_output = project_root / "bin" / "Release" / "net10.0"
     for source_name in (f"{managed_assembly_name}.dll", f"{managed_assembly_name}.pdb"):
         source = project_output / source_name
         if source.is_file():
@@ -397,7 +397,7 @@ def copy_managed_artifacts(
             copied.append(source_name)
     # The C# runtime the project references, from the same dotnet build; it
     # lives in the engine workspace, not under the project.
-    runtime_output = workspace_root / "csharp" / "pill_csharp_runtime" / "bin" / "Release" / "net8.0"
+    runtime_output = workspace_root / "csharp" / "pill_csharp_runtime" / "bin" / "Release" / "net10.0"
     for source_name in ("csharp_runtime.dll", "csharp_runtime.runtimeconfig.json"):
         source = runtime_output / source_name
         if source.is_file():
