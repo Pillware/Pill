@@ -56,7 +56,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import List
+from typing import Dict, List
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -90,6 +90,9 @@ STARTUP_TIMEOUT_SECONDS = 900.0
 HEARTBEAT_TIMEOUT_SECONDS = 60.0
 # The renderer's switch for timing every GPU pass.
 GPU_PROFILE_ENVIRONMENT_VARIABLE = "PILL_GPU_PROFILE"
+# The scope recorder's switch and its span stream.
+SCOPE_PROFILING_ENVIRONMENT_VARIABLE = "PILL__ENGINE__SCOPE_PROFILING"
+SPAN_EXPORT_ENVIRONMENT_VARIABLE = "PILL_SPAN_EXPORT"
 # The histograms the engine records every frame.
 FRAME_METRIC = "engine.frame_time_ms"
 ENGINE_PASS_METRIC = "ecs.frame_time_ms"
@@ -124,8 +127,177 @@ def add_shared_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="sample the Heartbeat line instead of the metrics export (no `metrics` feature build)",
     )
+    parser.add_argument(
+        "--no-scopes",
+        action="store_true",
+        help="run with the scope recorder off: the frame-time baseline for an overhead A/B",
+    )
     parser.add_argument("--keep-watchers", action="store_true", help="leave the hot reload watchers on")
     parser.add_argument("--skip-build", action="store_true", help="launch the existing binary without building it")
+
+
+def _record_scope_tree(recorder: MeasurementRecorder, window: MetricsWindow) -> None:
+    """Records the window's scope tree: one metric per node and one tree breakdown per node.
+
+    Node ids are the recorder's, which follow creation order and change
+    between runs; every metric id and breakdown id is built from the node's
+    path instead, so a comparison lines the same tree node up in both runs.
+    """
+    nodes = window.scope_nodes()
+    if not nodes:
+        return
+    by_id = {node["node"]: node for node in nodes}
+
+    def path_parts(node_id: int) -> List[str]:
+        parts: List[str] = []
+        seen = set()
+        while node_id and node_id in by_id and node_id not in seen:
+            seen.add(node_id)
+            node = by_id[node_id]
+            parts.append(str(node.get("name") or node_id))
+            node_id = node.get("parent") or 0
+        return list(reversed(parts))
+
+    def label_of(node_id: int) -> str:
+        return "/".join(path_parts(node_id)) or f"node {node_id}"
+
+    base = {node["node"]: "scope." + ".".join(_metric_safe(part) for part in path_parts(node["node"])) for node in nodes}
+    measured = {}
+    group = "Scope tree (one sample per window)"
+    for node in nodes:
+        samples = window.scope_samples(node["node"])
+        if not samples:
+            continue
+        measured[node["node"]] = samples
+        inclusive = sorted(sample[0] for sample in samples)
+        self_times = [sample[1] for sample in samples]
+        calls = [sample[2] for sample in samples]
+        node_base = base[node["node"]]
+        label = label_of(node["node"])
+        recorder.add_sample(
+            node_base + ".inclusive",
+            sum(inclusive) / len(inclusive),
+            label=f"{label} (inclusive)",
+            unit="ms",
+            better="lower",
+            group=group,
+            description="The node's mean time per frame, its children included.",
+        )
+        recorder.add_sample(
+            node_base + ".inclusive_p95",
+            percentile_of_sorted(inclusive, 0.95),
+            label=f"{label} p95",
+            unit="ms",
+            better="lower",
+            group=group,
+            description="One frame in twenty spent longer than this in the node.",
+        )
+        recorder.add_sample(
+            node_base + ".self",
+            sum(self_times) / len(self_times),
+            label=f"{label} (own work)",
+            unit="ms",
+            better="lower",
+            group=group,
+            description="The node's mean time per frame with its children removed.",
+        )
+        recorder.add_sample(
+            node_base + ".calls",
+            sum(calls) / len(calls),
+            label=f"{label} (calls)",
+            unit="count",
+            better=None,
+            group=group,
+            description="How many times per frame the node was entered.",
+        )
+
+    children: Dict[int, List[int]] = {}
+    for node in nodes:
+        children.setdefault(node.get("parent") or 0, []).append(node["node"])
+    for node in nodes:
+        node_id = node["node"]
+        if node_id not in measured:
+            continue
+        child_ids = [child for child in children.get(node_id, []) if child in measured]
+        if not child_ids:
+            continue
+        phases = [base[child] + ".inclusive" for child in child_ids] + [base[node_id] + ".self"]
+        recorder.breakdown(
+            "scope." + _metric_safe(label_of(node_id)),
+            label_of(node_id),
+            phases,
+            total_metric_identifier=base[node_id] + ".inclusive",
+            description="The node's frame time, split into its child nodes and its own work.",
+            tree=True,
+        )
+
+    for kind, kind_label in (("frame", "frame thread"), ("other", "other threads")):
+        roots = [
+            node["node"]
+            for node in nodes
+            if (node.get("parent") or 0) == 0 and node.get("root") == kind and node["node"] in measured
+        ]
+        if not roots:
+            continue
+        total_id = f"scope.roots.{kind}"
+        total = sum(sum(sample[0] for sample in measured[root]) / len(measured[root]) for root in roots)
+        recorder.add_sample(
+            total_id,
+            total,
+            label=f"scope roots: {kind_label}",
+            unit="ms",
+            better="lower",
+            group=group,
+            description=f"Every root zone recorded on {kind_label}, added up: CPU time, one group per thread kind.",
+        )
+        recorder.breakdown(
+            f"scope.roots.{kind}",
+            f"Scope roots: {kind_label}",
+            [base[root] + ".inclusive" for root in roots],
+            total_metric_identifier=total_id,
+            description=f"The roots recorded on {kind_label}.",
+            tree=True,
+        )
+
+    system_names = sorted(name for name in window.metric_names() if name.startswith("ecs.system_time_ms{"))
+    if system_names:
+        identifiers: List[str] = []
+        total = 0.0
+        for name in system_names:
+            samples = window.histogram(name)
+            if not samples:
+                continue
+            mean = sum(samples) / len(samples)
+            total += mean
+            system = name[len("ecs.system_time_ms{") : -1]
+            identifier = "system." + _metric_safe(system)
+            recorder.add_sample(
+                identifier,
+                mean,
+                label=f"system: {system}",
+                unit="ms",
+                better="lower",
+                group="Systems",
+                description="The system's mean run per frame, measured by the engine's scheduler.",
+            )
+            identifiers.append(identifier)
+        if identifiers:
+            recorder.add_sample(
+                "system.total",
+                total,
+                label="all systems",
+                unit="ms",
+                better="lower",
+                group="Systems",
+                description="Every system's mean run added up.",
+            )
+            recorder.breakdown(
+                "systems",
+                "Systems",
+                identifiers,
+                total_metric_identifier="system.total",
+                description="Each system's mean run per frame, measured with the scopes off too.",
+            )
 
 
 def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, window_seconds: float) -> str:
@@ -215,6 +387,7 @@ def _record_frame_window(recorder: MeasurementRecorder, window: MetricsWindow, w
                 group="World",
                 description=f"The engine's `{export_name}` gauge at the end of the window.",
             )
+    _record_scope_tree(recorder, window)
     p99 = percentile_of_sorted(frames, 0.99)
     return f"{len(frames)} frames, mean {mean:.2f} ms, p99 {p99:.2f} ms, worst {frames[-1]:.2f} ms"
 
@@ -375,6 +548,8 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     recorder.parameter("windowed", windowed)
     recorder.parameter("profile", arguments.profile)
     recorder.parameter("source", "metrics export" if use_metrics else "heartbeat")
+    use_scopes = use_metrics and not arguments.no_scopes
+    recorder.parameter("scope_profiling", "coarse" if use_scopes else "off")
     recorder.parameter("window_seconds", arguments.window_seconds if use_metrics else 3.0)
     recorder.parameter("warmup_windows", arguments.warmup_windows)
     recorder.parameter("watchers", arguments.keep_watchers)
@@ -391,6 +566,11 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     if use_metrics:
         export_path.unlink(missing_ok=True)
         extra[EXPORT_ENVIRONMENT_VARIABLE] = str(export_path)
+    if use_scopes:
+        span_path = SCRATCH_ROOT / scratch_name / "spans.jsonl"
+        span_path.unlink(missing_ok=True)
+        extra[SCOPE_PROFILING_ENVIRONMENT_VARIABLE] = "coarse"
+        extra[SPAN_EXPORT_ENVIRONMENT_VARIABLE] = str(span_path)
     environment = host_environment(project, quiet=not arguments.keep_watchers, extra=extra)
 
     with exclusive_host():

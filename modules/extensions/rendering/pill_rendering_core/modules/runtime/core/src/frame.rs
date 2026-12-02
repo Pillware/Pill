@@ -398,6 +398,7 @@ pub fn update_frame(
             .collect(),
     };
     if frame.chain_source.as_ref() != Some(&chain_source) {
+        let _passes_zone = pill_core::profile_scope!("frame: resolve passes");
         frame.passes = resolve_passes(assets, input.pipeline);
         frame.append_passes = resolve_append_passes(assets, input.append_pipelines);
         frame.chain_source = Some(chain_source);
@@ -417,9 +418,13 @@ pub fn update_frame(
     frame.pick_requests = input.pick_requests;
     frame.preview_requests = input.preview_requests;
 
+    let instances_zone = pill_core::profile_scope!("frame: collect instances");
     frame.instances.clear();
     collect_instances(assets, drawables, &mut frame.instances);
+    instances_zone.text(format_args!("{} instances", frame.instances.len()));
+    drop(instances_zone);
 
+    let cameras_zone = pill_core::profile_scope!("frame: cameras");
     let world_cameras: Vec<(Entity, CameraComponent, TransformComponent)> =
         cameras.into_iter().collect();
     // A binding for the primary surface chooses its camera outright. Without
@@ -477,6 +482,7 @@ pub fn update_frame(
         .surface_cameras
         .map(pill_renderer_api::editor::editor_view_surfaces)
         .unwrap_or_default();
+    drop(cameras_zone);
 
     // The frame's UI comes from the world's only producer. When one published
     // this update, whatever it published is what the frame carries, even when

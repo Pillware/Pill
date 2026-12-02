@@ -120,6 +120,9 @@ pub fn rendering_system(
         return Ok(());
     };
 
+    // The inputs the frame is built from, gathered from the world's resources
+    // into plain values before the builder runs.
+    let inputs_zone = pill_core::profile_scope!("frame: gather inputs");
     // The debug geometry systems drew, with the timed items aged by this
     // frame's step. Empty while debug drawing is off, and when the world has no
     // debug drawing resource. A world with no clock keeps the step the frame
@@ -169,6 +172,7 @@ pub fn rendering_system(
         .get()
         .map(|manager| manager.append_pipelines().cloned().collect())
         .unwrap_or_default();
+    drop(inputs_zone);
 
     pill_rendering_core::frame::update_frame(
         &mut frame,

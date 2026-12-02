@@ -635,6 +635,10 @@ pub struct HostConfig {
     /// project's own `init`.
     pub startup_scene: Option<String>,
 
+    /// The settings' `engine.scope_profiling:` key: what the scope recorder
+    /// measures, `off`, `coarse` or `fine`. Applied before the engine starts.
+    pub scope_profiling: String,
+
     /// The project's `res` directory, which asset paths are relative to;
     /// `None` when the configuration was not read from a project directory.
     pub asset_directory: Option<PathBuf>,
@@ -902,6 +906,8 @@ impl HostConfig {
 
         let logging = settings.logging().validate(&settings_path)?;
         let startup_scene = Self::validate_startup_scene(settings.startup_scene(), &settings_path)?;
+        let scope_profiling =
+            Self::validate_scope_profiling(settings.scope_profiling(), &settings_path)?;
         let editor = settings.editor();
         Ok(Self {
             name: project_name,
@@ -923,12 +929,34 @@ impl HostConfig {
             logging,
             shipping_debug_draw: settings.shipping_debug_draw(),
             startup_scene,
+            scope_profiling,
             asset_directory: Some(project_root.join(PROJECT_ASSET_DIRECTORY)),
             project_editor,
             editor,
             settings,
             wrappers,
         })
+    }
+
+    /// The settings' `engine.scope_profiling:` value, checked to name a
+    /// recording level.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidScopeProfilingLevel`] for any value other
+    /// than `off`, `coarse` or `fine`.
+    fn validate_scope_profiling(
+        setting: &str,
+        settings_path: &Path,
+    ) -> Result<String, ConfigError> {
+        let normalized = setting.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "off" | "coarse" | "fine" => Ok(normalized),
+            _ => Err(ConfigError::InvalidScopeProfilingLevel {
+                path: settings_path.display().to_string(),
+                level: setting.to_string(),
+            }),
+        }
     }
 
     /// The settings' `startup_scene:` value, checked to be a relative path to
@@ -1304,6 +1332,7 @@ impl From<ProjectModuleConfig> for HostConfig {
             logging: pill_player::LoggingSettings::default(),
             shipping_debug_draw: false,
             startup_scene: None,
+            scope_profiling: String::from("off"),
             asset_directory: None,
             project_editor: None,
             editor: EditorSettings::default(),
@@ -1983,6 +2012,7 @@ fn declares_dependency(table: &Table, crate_name: &str) -> bool {
 /// path dependency needs no host change. `skip_packages` names crates the host
 /// already watches as modules of their own; their sources must not move a
 /// second module's edit counter.
+#[cfg(feature = "rendering")]
 pub(crate) fn linked_crate_source_directories(
     workspace_root: &Path,
     crate_directory: &str,
@@ -2038,6 +2068,7 @@ pub(crate) fn linked_crate_source_directories(
 ///
 /// A path dependency may be a table, an inline table, renamed through
 /// `package = "..."`, or a plain version string that links nothing.
+#[cfg(feature = "rendering")]
 fn path_dependency(key: &str, item: &Item) -> Option<(String, String)> {
     let (package, path) = match item {
         Item::Value(Value::InlineTable(inline_table)) => (
@@ -3320,6 +3351,26 @@ serde = { version = "1", features = ["derive"] }
         assert_eq!(settings.build_binary_name.as_deref(), Some("BouncingBalls"));
         assert_eq!(settings.enabled_modules, ["pill_spline", "pill_test"]);
         assert!(!settings.hot_reloading());
+    }
+
+    /// The `engine.scope_profiling:` key names one recording level and refuses
+    /// anything else by the value it was given.
+    #[test]
+    fn the_scope_profiling_key_names_a_level() {
+        let settings_directory = temp_root().join("project_settings_scope_profiling");
+        let settings_path = settings_directory.join("project_settings.yaml");
+        assert_eq!(
+            HostConfig::validate_scope_profiling("Coarse", &settings_path).unwrap(),
+            "coarse"
+        );
+        assert_eq!(
+            HostConfig::validate_scope_profiling("off", &settings_path).unwrap(),
+            "off"
+        );
+        assert!(
+            HostConfig::validate_scope_profiling("loud", &settings_path).is_err(),
+            "an unknown level is refused"
+        );
     }
 
     /// The `startup_scene:` key reads a relative `.scene` path and refuses

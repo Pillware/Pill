@@ -1393,7 +1393,8 @@ function phaseBar(phases, colors, total, side, format) {
 
 /** One case card per breakdown: its total, phase bars, legend and table. */
 function renderBreakdowns(rows) {
-  const breakdowns = state.measurement?.breakdowns || [];
+  // A tree breakdown's phases are already the metric tree; it gets no card.
+  const breakdowns = (state.measurement?.breakdowns || []).filter((breakdown) => !breakdown.tree);
   if (!breakdowns.length) return null;
   const byId = new Map(rows.map((row) => [row.id, row]));
   const section = h(

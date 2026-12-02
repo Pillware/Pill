@@ -3589,27 +3589,29 @@ fn parallel_dispatch_with_zero_items_runs_nothing() {
     assert_eq!(visited_count.load(Ordering::Relaxed), 0);
 }
 
-/// A managed zone that is begun and never ended is closed when the invocation
-/// returns. A per-frame system that forgets to dispose one therefore neither
-/// grows the guard list without bound nor leaves the Tracy timeline open.
+/// A managed zone whose name nothing records copies no bytes and keeps no
+/// guard. The invocation boundary then has nothing to close, and a per-frame
+/// system that forgets to dispose a zone neither grows the guard list nor
+/// leaves a Tracy timeline open.
 #[test]
-fn an_unclosed_managed_zone_does_not_outlive_its_invocation() {
+fn a_managed_zone_keeps_nothing_while_nothing_records() {
     let mut engine = Engine::new();
     let bindings = ComponentBindings::default();
     {
         let _guard = ActiveScopeGuard::install_query_scope(engine.world_mut(), &[], &bindings);
         let zone_token = begin_managed_zone_for_test("leaked");
-        assert_ne!(zone_token, 0, "a zone was opened");
+        assert_ne!(zone_token, 0, "a token is always returned");
         assert_eq!(
             managed_zone_count_for_test(),
-            1,
-            "the guard is held until it is ended"
+            0,
+            "nothing records, so no guard is kept"
         );
-        // Deliberately not ended: this is the managed-side mistake.
+        // Deliberately not ended: this is the managed-side mistake, and with
+        // nothing recording it costs nothing.
     }
     assert_eq!(
         managed_zone_count_for_test(),
         0,
-        "the invocation boundary closed the zone it was left holding"
+        "the invocation boundary has nothing to close"
     );
 }

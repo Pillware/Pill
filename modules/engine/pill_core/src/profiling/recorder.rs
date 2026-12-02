@@ -1,0 +1,701 @@
+//! The scope recorder: a per-frame tree of zone timings, compiled into
+//! `metrics` builds and switched by `engine.scope_profiling`.
+//!
+//! # Responsibilities
+//!
+//! - Keep a per-thread zone stack and per-thread node totals (inclusive time,
+//!   self time and calls).
+//! - Merge every thread's totals into one summary per frame, with roots
+//!   grouped by the kind of thread they opened on.
+//! - Measure what recording itself costs, and warn once about a coarse call
+//!   site that runs more often than the frame budget.
+//! - Answer whether a lane should be recorded at all, so nothing is paid for
+//!   while the switch is off.
+//!
+//! # Design
+//!
+//! The state lives in `pill_core.dll`, the one copy every DLL shares. Each
+//! thread owns a slot behind a mutex: only its own zones write to it, so the
+//! lock is uncontended until the end-of-frame step takes every slot once.
+//! A node is `(parent node, call site, name)`; the first sight of one registers
+//! it, and a per-thread child cache answers the hot lookups. Out-of-order ends
+//! - what `end_unfinished_zones` produces for managed zones - close the zones
+//! above the one named, so the stack always unwinds.
+//!
+//! The end-of-frame step runs after the `frame` zone has closed. It hands one
+//! summary to the sink; the metrics export writer reads that sink.
+
+// Standard library
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+
+// Current crate
+use crate::platform::Instant;
+use crate::profiling::call_site::{CallSite, CallSiteRecord, Lane};
+use crate::profiling::scope_name::ScopeName;
+
+// =============================================================================
+// Level
+// =============================================================================
+
+/// How much of the profiling front the recorder measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingLevel {
+    /// Nothing records.
+    Off,
+    /// The coarse lane records: zones that run a bounded number of times per
+    /// frame.
+    Coarse,
+    /// Both lanes record, including the per-entity fine zones.
+    Fine,
+}
+
+impl RecordingLevel {
+    /// Parses the `engine.scope_profiling` value.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "coarse" => Some(Self::Coarse),
+            "fine" => Some(Self::Fine),
+            _ => None,
+        }
+    }
+
+    /// The value as the settings spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Coarse => "coarse",
+            Self::Fine => "fine",
+        }
+    }
+}
+
+const OFF: u8 = 0;
+const COARSE: u8 = 1;
+const FINE: u8 = 2;
+
+static LEVEL: AtomicU8 = AtomicU8::new(OFF);
+
+/// Sets how much the recorder measures from now on.
+///
+/// Turning recording on measures the cost of a zone first, so every frame's
+/// overhead can be reported. Turning it off drops any zone still open.
+pub fn set_recording_level(level: RecordingLevel) {
+    let encoded = match level {
+        RecordingLevel::Off => OFF,
+        RecordingLevel::Coarse => COARSE,
+        RecordingLevel::Fine => FINE,
+    };
+    LEVEL.store(encoded, Ordering::Release);
+    if level == RecordingLevel::Off {
+        reset_threads();
+    } else if ZONE_COST_NS.load(Ordering::Relaxed) == 0 {
+        calibrate();
+    }
+}
+
+/// The level the recorder is running at.
+pub fn recording_level() -> RecordingLevel {
+    match LEVEL.load(Ordering::Acquire) {
+        COARSE => RecordingLevel::Coarse,
+        FINE => RecordingLevel::Fine,
+        _ => RecordingLevel::Off,
+    }
+}
+
+/// Whether a zone on `lane` should be recorded right now.
+#[inline(never)]
+pub fn wants(lane: Lane) -> bool {
+    let level = LEVEL.load(Ordering::Acquire);
+    match lane {
+        Lane::Coarse => level >= COARSE,
+        Lane::Fine => level >= FINE,
+    }
+}
+
+// =============================================================================
+// Frame Summary
+// =============================================================================
+
+/// Which kind of thread a root zone opened on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootKind {
+    /// The thread that runs the frame.
+    Frame,
+    /// Any other thread, such as a Rayon worker.
+    Other,
+}
+
+/// One node's totals for one frame.
+#[derive(Debug, Clone)]
+pub struct NodeSummary {
+    /// The node's id, stable for the run.
+    pub node: u32,
+    /// The enclosing node, or `0` for a root.
+    pub parent: u32,
+    /// The call site's interned id.
+    pub call_site: u32,
+    /// The zone name's interned id.
+    pub name: u32,
+    /// The lane the node belongs to.
+    pub lane: Lane,
+    /// Which kind of thread the node rooted on, when it is a root.
+    pub root: RootKind,
+    /// Time spent inside the node and everything it contains, in
+    /// nanoseconds, summed across its calls.
+    pub inclusive_ns: u64,
+    /// Time spent in the node's own work, with its children removed.
+    pub self_ns: u64,
+    /// How many times the node was entered.
+    pub calls: u64,
+}
+
+/// One frame's measured tree.
+#[derive(Debug, Clone, Default)]
+pub struct FrameSummary {
+    /// How many zones closed during the frame.
+    pub zones: u64,
+    /// The cost of recording them: zones times the measured cost of one zone.
+    pub overhead_ns: u64,
+    /// Every node that recorded something, in the order it was created.
+    pub nodes: Vec<NodeSummary>,
+}
+
+/// Takes the oldest summary the recorder has not handed out yet.
+pub fn took_frame() -> Option<FrameSummary> {
+    frame_sink().lock().ok()?.pop_front()
+}
+
+const SINK_LIMIT: usize = 16;
+
+static FRAMES: OnceLock<Mutex<VecDeque<FrameSummary>>> = OnceLock::new();
+
+fn frame_sink() -> &'static Mutex<VecDeque<FrameSummary>> {
+    FRAMES.get_or_init(|| Mutex::new(VecDeque::with_capacity(SINK_LIMIT)))
+}
+
+static ZONE_COST_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The measured cost of one recorded zone, in nanoseconds.
+pub fn zone_cost_ns() -> u64 {
+    ZONE_COST_NS.load(Ordering::Relaxed)
+}
+
+// =============================================================================
+// The Clock
+// =============================================================================
+
+static PLATFORM_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+/// Nanoseconds since the recorder's clock started.
+///
+/// The platform clock is the one kept: a cycle counter measured against it in
+/// an A/B run changed no metric significantly, so the extra calibration and
+/// the target-specific unsafe code earn nothing.
+#[inline(never)]
+fn now_ns() -> u64 {
+    PLATFORM_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+}
+
+fn calibrate() {
+    const SAMPLES: u64 = 4096;
+    let start = Instant::now();
+    for _ in 0..SAMPLES {
+        let _ = Instant::now();
+    }
+    let elapsed = start.elapsed().as_nanos() as u64;
+    ZONE_COST_NS.store(elapsed / SAMPLES, Ordering::Relaxed);
+}
+
+// =============================================================================
+// Node Registry
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct NodeRecord {
+    parent: u32,
+    call_site: u32,
+    name: u32,
+    lane: Lane,
+    root: RootKind,
+}
+
+#[derive(Default)]
+struct NodeTable {
+    nodes: Vec<NodeRecord>,
+    by_key: HashMap<(u32, u32, u32, u8), u32>,
+}
+
+static NODES: OnceLock<Mutex<NodeTable>> = OnceLock::new();
+
+fn nodes() -> MutexGuard<'static, NodeTable> {
+    NODES
+        .get_or_init(|| Mutex::new(NodeTable::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn intern_node(parent: u32, call_site: u32, name: u32, lane: Lane, root: RootKind) -> u32 {
+    let root_key = match root {
+        RootKind::Frame => 0,
+        RootKind::Other => 1,
+    };
+    let mut table = nodes();
+    let key = (parent, call_site, name, root_key);
+    if let Some(&node) = table.by_key.get(&key) {
+        return node;
+    }
+    let node = table.nodes.len() as u32 + 1;
+    table.nodes.push(NodeRecord {
+        parent,
+        call_site,
+        name,
+        lane,
+        root,
+    });
+    table.by_key.insert(key, node);
+    node
+}
+
+/// Returns the record of one node id.
+pub fn node_record(node: u32) -> Option<(u32, u32, u32, Lane, RootKind)> {
+    let table = nodes();
+    let record = table.nodes.get(node as usize - 1)?;
+    Some((
+        record.parent,
+        record.call_site,
+        record.name,
+        record.lane,
+        record.root,
+    ))
+}
+
+/// Returns the call-site record one interned id names.
+pub(crate) fn call_site_record(call_site: u32) -> Option<&'static CallSiteRecord> {
+    if call_site == 0 {
+        return None;
+    }
+    Some(crate::profiling::call_site::record(call_site))
+}
+
+/// Returns the text of a name id a node summary carries.
+pub(crate) fn name_text(name: u32) -> &'static str {
+    crate::profiling::scope_name::text_by_id(name)
+}
+
+// =============================================================================
+// Per-thread State
+// =============================================================================
+
+#[derive(Default)]
+struct NodeTotals {
+    inclusive_ns: u64,
+    self_ns: u64,
+    calls: u64,
+}
+
+#[derive(Default)]
+struct ThreadTotals {
+    totals: HashMap<u32, NodeTotals>,
+    coarse_calls: HashMap<u32, u64>,
+}
+
+struct OpenZone {
+    token: u64,
+    node: u32,
+    call_site: u32,
+    start_ns: u64,
+    begin_ns: u64,
+    span: u64,
+    child_ns: u64,
+}
+
+struct ThreadState {
+    totals: ThreadTotals,
+    stack: Vec<OpenZone>,
+    child_cache: HashMap<(u32, u32, u32, u8), u32>,
+    next_token: u64,
+    next_span: u64,
+    index: u32,
+}
+
+static NEXT_THREAD_INDEX: AtomicU64 = AtomicU64::new(0);
+
+static THREADS: OnceLock<Mutex<Vec<Weak<Mutex<ThreadState>>>>> = OnceLock::new();
+
+fn thread_registry() -> MutexGuard<'static, Vec<Weak<Mutex<ThreadState>>>> {
+    THREADS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Totals of threads that have exited since the last frame boundary.
+///
+/// A thread that ends hands its totals here, so a frame still reports the
+/// zones a short-lived worker closed.
+static RETIRED: OnceLock<Mutex<ThreadTotals>> = OnceLock::new();
+
+fn retired() -> MutexGuard<'static, ThreadTotals> {
+    RETIRED
+        .get_or_init(|| Mutex::new(ThreadTotals::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The thread-local handle, whose drop hands the thread's totals over.
+struct ThreadHandle(RefCell<Option<Arc<Mutex<ThreadState>>>>);
+
+impl Drop for ThreadHandle {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.borrow_mut().take() {
+            let mut thread = lock_thread(&state);
+            merge_totals(&mut retired(), &mut thread.totals);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD: ThreadHandle = const { ThreadHandle(RefCell::new(None)) };
+    static IS_FRAME_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+fn merge_totals(into: &mut ThreadTotals, from: &mut ThreadTotals) {
+    for (node, totals) in from.totals.drain() {
+        let merged = into.totals.entry(node).or_default();
+        merged.inclusive_ns += totals.inclusive_ns;
+        merged.self_ns += totals.self_ns;
+        merged.calls += totals.calls;
+    }
+    for (call_site, calls) in from.coarse_calls.drain() {
+        *into.coarse_calls.entry(call_site).or_insert(0) += calls;
+    }
+}
+
+fn thread_state() -> Arc<Mutex<ThreadState>> {
+    THREAD.with(|slot| {
+        if let Some(state) = slot.0.borrow().as_ref() {
+            return Arc::clone(state);
+        }
+        let state = Arc::new(Mutex::new(ThreadState {
+            totals: ThreadTotals::default(),
+            stack: Vec::new(),
+            child_cache: HashMap::new(),
+            next_token: 1,
+            next_span: 1,
+            index: NEXT_THREAD_INDEX.fetch_add(1, Ordering::Relaxed) as u32,
+        }));
+        thread_registry().push(Arc::downgrade(&state));
+        *slot.0.borrow_mut() = Some(Arc::clone(&state));
+        state
+    })
+}
+
+fn lock_thread(state: &Arc<Mutex<ThreadState>>) -> MutexGuard<'_, ThreadState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[inline(never)]
+fn thread_node(
+    thread: &mut ThreadState,
+    parent: u32,
+    call_site: u32,
+    name: u32,
+    lane: Lane,
+    root: RootKind,
+) -> u32 {
+    let root_key = match root {
+        RootKind::Frame => 0,
+        RootKind::Other => 1,
+    };
+    let key = (parent, call_site, name, root_key);
+    if let Some(&node) = thread.child_cache.get(&key) {
+        return node;
+    }
+    let node = intern_node(parent, call_site, name, lane, root);
+    thread.child_cache.insert(key, node);
+    node
+}
+
+// =============================================================================
+// Entering and Leaving one Zone
+// =============================================================================
+
+/// Enters a zone, returning the token that closes it.
+#[inline(never)]
+pub(crate) fn enter(call_site: &'static CallSite, name: ScopeName, lane: Lane) -> Option<u64> {
+    if !wants(lane) {
+        return None;
+    }
+    let resolved = call_site.resolve();
+    let state = thread_state();
+    let mut thread = lock_thread(&state);
+    let parent = thread.stack.last().map_or(0, |zone| zone.node);
+    let root = if parent == 0 {
+        if IS_FRAME_THREAD.with(Cell::get) {
+            RootKind::Frame
+        } else {
+            RootKind::Other
+        }
+    } else {
+        RootKind::Other
+    };
+    let node = thread_node(&mut thread, parent, resolved, name.id(), lane, root);
+    let token = thread.next_token;
+    thread.next_token += 1;
+    let span = if crate::profiling::span_export::is_installed() {
+        let span = thread.next_span;
+        thread.next_span += 1;
+        span
+    } else {
+        0
+    };
+    let begin_ns = if span != 0 {
+        crate::profiling::span_export::now_ns()
+    } else {
+        0
+    };
+    thread.stack.push(OpenZone {
+        token,
+        node,
+        call_site: resolved,
+        start_ns: now_ns(),
+        begin_ns,
+        span,
+        child_ns: 0,
+    });
+    Some(token)
+}
+
+/// Closes the zone a token names, closing any zone opened after it first.
+#[inline(never)]
+pub(crate) fn exit(token: u64) {
+    let state = thread_state();
+    let mut thread = lock_thread(&state);
+    close_through(&mut thread, token);
+}
+
+fn close_through(thread: &mut ThreadState, token: u64) {
+    let Some(index) = thread.stack.iter().position(|zone| zone.token == token) else {
+        return;
+    };
+    while thread.stack.len() > index {
+        close_top(thread);
+    }
+}
+
+fn close_top(thread: &mut ThreadState) {
+    let Some(zone) = thread.stack.pop() else {
+        return;
+    };
+    let inclusive_ns = now_ns().saturating_sub(zone.start_ns);
+    let self_ns = inclusive_ns.saturating_sub(zone.child_ns);
+    let totals = thread.totals.totals.entry(zone.node).or_default();
+    totals.inclusive_ns += inclusive_ns;
+    totals.self_ns += self_ns;
+    totals.calls += 1;
+    if let Some(parent) = thread.stack.last_mut() {
+        parent.child_ns += inclusive_ns;
+    }
+    if let Some((_, _, _, lane, _)) = node_record_cached(zone.node) {
+        if lane == Lane::Coarse {
+            *thread
+                .totals
+                .coarse_calls
+                .entry(zone.call_site)
+                .or_insert(0) += 1;
+        }
+    }
+    if zone.span != 0 && crate::profiling::span_export::is_installed() {
+        let parent_span = thread.stack.last().map_or(0, |parent| parent.span);
+        let thread_index = thread.index;
+        if let Some(record) = call_site_record(zone.call_site) {
+            crate::profiling::span_export::ensure_call_site(
+                zone.call_site,
+                record.name,
+                record.function,
+                record.file,
+                record.line(),
+                record.lane,
+            );
+        }
+        crate::profiling::span_export::ensure_thread(thread_index, IS_FRAME_THREAD.with(Cell::get));
+        crate::profiling::span_export::emit_span(
+            zone.span,
+            zone.node,
+            parent_span,
+            thread_index,
+            zone.begin_ns,
+            crate::profiling::span_export::now_ns(),
+        );
+    }
+}
+
+fn node_record_cached(node: u32) -> Option<(u32, u32, u32, Lane, RootKind)> {
+    let table = nodes();
+    let record = table.nodes.get(node as usize - 1)?;
+    Some((
+        record.parent,
+        record.call_site,
+        record.name,
+        record.lane,
+        record.root,
+    ))
+}
+
+// =============================================================================
+// The Frame Boundary
+// =============================================================================
+
+/// Marks the calling thread as the one that runs the frame.
+pub fn begin_frame() {
+    IS_FRAME_THREAD.with(|flag| flag.set(true));
+}
+
+/// How many times one coarse call site may run in one frame before the
+/// recorder warns about it.
+///
+/// The coarse lane holds zones that run a bounded number of times per frame;
+/// the per-entity zones live on the fine lane. The highest coarse call site
+/// in a measured `pills_iteration` run reached 80 calls in one frame (the
+/// query's worker groups); a per-entity zone reaches one call per entity, so
+/// this budget sits well above every bounded site and far below the fine
+/// lane.
+const COARSE_CALL_BUDGET: u64 = 4_096;
+
+static WARNED_CALL_SITES: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+/// Ends the frame: merges every thread's totals into one summary and hands it
+/// to the sink.
+pub fn end_frame() {
+    if recording_level() == RecordingLevel::Off {
+        return;
+    }
+    let mut summary = FrameSummary::default();
+    let mut merged: HashMap<u32, NodeTotals> = HashMap::new();
+    let mut coarse_calls: HashMap<u32, u64> = HashMap::new();
+    let mut live_threads: Vec<Weak<Mutex<ThreadState>>> = Vec::new();
+
+    let mut retired_totals = retired();
+    for (node, totals) in retired_totals.totals.drain() {
+        let merged_totals = merged.entry(node).or_default();
+        merged_totals.inclusive_ns += totals.inclusive_ns;
+        merged_totals.self_ns += totals.self_ns;
+        merged_totals.calls += totals.calls;
+    }
+    for (call_site, calls) in retired_totals.coarse_calls.drain() {
+        *coarse_calls.entry(call_site).or_insert(0) += calls;
+    }
+    drop(retired_totals);
+
+    for thread in thread_registry().iter() {
+        let Some(state) = thread.upgrade() else {
+            continue;
+        };
+        live_threads.push(Arc::downgrade(&state));
+        let mut thread = lock_thread(&state);
+        for (node, totals) in thread.totals.totals.drain() {
+            let merged_totals = merged.entry(node).or_default();
+            merged_totals.inclusive_ns += totals.inclusive_ns;
+            merged_totals.self_ns += totals.self_ns;
+            merged_totals.calls += totals.calls;
+        }
+        for (call_site, calls) in thread.totals.coarse_calls.drain() {
+            *coarse_calls.entry(call_site).or_insert(0) += calls;
+        }
+    }
+    if let Ok(mut registry) = THREADS.get_or_init(|| Mutex::new(Vec::new())).lock() {
+        *registry = live_threads;
+    }
+
+    let mut node_ids: Vec<u32> = merged.keys().copied().collect();
+    node_ids.sort_unstable();
+    for node in node_ids {
+        let Some((parent, call_site, name, lane, root)) = node_record_cached(node) else {
+            continue;
+        };
+        let totals = &merged[&node];
+        summary.zones += totals.calls;
+        summary.nodes.push(NodeSummary {
+            node,
+            parent,
+            call_site,
+            name,
+            lane,
+            root,
+            inclusive_ns: totals.inclusive_ns,
+            self_ns: totals.self_ns,
+            calls: totals.calls,
+        });
+    }
+    summary.overhead_ns = summary.zones * zone_cost_ns();
+
+    warn_over_budget(&coarse_calls);
+
+    if let Ok(mut sink) = frame_sink().lock() {
+        if sink.len() >= SINK_LIMIT {
+            sink.pop_front();
+        }
+        sink.push_back(summary);
+    }
+}
+
+fn warn_over_budget(coarse_calls: &HashMap<u32, u64>) {
+    for (&call_site, &calls) in coarse_calls {
+        if calls <= COARSE_CALL_BUDGET {
+            continue;
+        }
+        let warned = WARNED_CALL_SITES.get_or_init(|| Mutex::new(HashSet::new()));
+        let Ok(mut warned) = warned.lock() else {
+            continue;
+        };
+        if !warned.insert(call_site) {
+            continue;
+        }
+        let Some(record) = call_site_record(call_site) else {
+            continue;
+        };
+        crate::warn!(
+            target: "engine",
+            "scope profiling | a coarse call site ran {} times in one frame, over the budget of {} | file={} line={}",
+            calls,
+            COARSE_CALL_BUDGET,
+            record.file,
+            record.line()
+        );
+    }
+}
+
+fn reset_threads() {
+    for thread in thread_registry().iter() {
+        if let Some(state) = thread.upgrade() {
+            let mut state = lock_thread(&state);
+            state.stack.clear();
+            state.totals = ThreadTotals::default();
+        }
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+/// Serializes the tests that share the recorder's process-wide state.
+#[cfg(test)]
+pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod recorder_tests;

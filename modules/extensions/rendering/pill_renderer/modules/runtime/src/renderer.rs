@@ -543,6 +543,9 @@ impl PillRenderer for Renderer {
         frame: &RenderFrame,
         assets_manager: &AssetManager,
     ) -> Result<FrameOutcome> {
+        // One zone for the whole rendering operation, so the frame's steps
+        // appear as its subscopes instead of as siblings of each other.
+        let _frame_zone = pill_core::profile_scope!("renderer: frame");
         // Step 1: Apply the frame's UI textures. They belong to the update,
         // not to a surface, so they are applied here once, before any surface
         // is looked at. A frame that draws nothing keeps them for the next

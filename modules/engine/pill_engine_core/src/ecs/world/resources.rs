@@ -143,7 +143,7 @@ impl World {
     /// The storage half of every insert path, taking the per-type table the
     /// caller built.
     fn insert_resource_with_table<T: Resource>(&mut self, resource: T, table: ErasedResourceOps) {
-        let _zone = crate::profile_scope!(
+        let _zone = crate::profile_scope_fine!(
             "insert resource",
             [(
                 "Resource type being inserted: {}",
@@ -175,7 +175,7 @@ impl World {
     /// Returns a shared reference to the resource, or `None` when nothing is
     /// stored under its id or the stored value cannot be read as `T`.
     pub fn get_resource<T: Resource>(&self) -> Option<&T> {
-        let _zone = crate::profile_scope!(
+        let _zone = crate::profile_scope_fine!(
             "get resource",
             [(
                 "Resource type being accessed (immutable): {}",
@@ -213,7 +213,7 @@ impl World {
     /// writes the value and its ticks together, so that state means the two
     /// maps have gone out of sync.
     pub fn get_resource_mut_tracked<T: Resource>(&mut self) -> Option<Mut<'_, T>> {
-        let _zone = crate::profile_scope!(
+        let _zone = crate::profile_scope_fine!(
             "get resource mut tracked",
             [(
                 "Resource type being accessed (mutable, tracked): {}",

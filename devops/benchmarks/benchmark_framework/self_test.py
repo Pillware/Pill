@@ -96,6 +96,11 @@ def check_verdicts() -> None:
     higher = comparison.compare_metric(_metric("a", shifted, "higher"), _metric("a", base, "higher"))
     assert higher["verdict"] == "improved", higher
     assert comparison.compare_metric(_metric("a", base), None)["verdict"] == "only_current"
+    # A comparison across two scope levels warns; one within a level does not.
+    coarse = {"benchmark": "x", "parameters": {"scope_profiling": "coarse"}, "metrics": []}
+    off = {"benchmark": "x", "parameters": {"scope_profiling": "off"}, "metrics": []}
+    assert comparison.compare_documents(coarse, off)["level_warning"]
+    assert comparison.compare_documents(coarse, dict(coarse))["level_warning"] is None
 
 
 def check_parsers() -> None:
@@ -263,6 +268,47 @@ def check_metrics_export_reader() -> None:
         second = reader.read_new()
         assert second.histogram("engine.frame_time_ms") == [18.0], second.records
         assert reader.read_new().records == []
+        # A scope node described in a warm-up window stays known to later
+        # windows, which carry only its per-frame samples.
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                '{"t":0.25,"kind":"scope_node","node":1,"parent":0,"name":"frame",'
+                '"function":"f","file":"x.rs","line":1,"lane":"coarse","root":"frame"}\n'
+            )
+        warmup = reader.read_new()
+        assert [node["node"] for node in warmup.scope_nodes()] == [1], warmup.scope_nodes()
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                '{"t":0.5,"kind":"scope","node":1,"inclusive_ms":[2.0,3.0],'
+                '"self_ms":[1.0,1.5],"calls":[1,2]}\n'
+            )
+        window = reader.read_new()
+        assert window.scope_nodes(), "the node table survives a later read"
+        assert window.scope_samples(1) == [(2.0, 1.0, 1), (3.0, 1.5, 2)], window.scope_samples(1)
+
+
+def check_scope_tree_breakdowns() -> None:
+    """A tree breakdown's phases, its own work included, add up to its total."""
+    from .measurement import MeasurementRecorder
+
+    recorder = MeasurementRecorder()
+    recorder.add_sample("node.total", 10.0, label="node (inclusive)", unit="ms", better="lower")
+    recorder.add_sample("node.child", 6.0, label="child", unit="ms", better="lower")
+    recorder.add_sample("node.self", 4.0, label="node (own work)", unit="ms", better="lower")
+    recorder.breakdown(
+        "node",
+        "node",
+        ["node.child", "node.self"],
+        total_metric_identifier="node.total",
+        tree=True,
+    )
+    documents = recorder.metrics_document()
+    breakdowns = recorder.breakdowns_document([document["id"] for document in documents])
+    tree = next(breakdown for breakdown in breakdowns if breakdown["id"] == "node")
+    assert tree["tree"] is True, tree
+    phases = [document["summary"]["median"] for document in documents if document["id"] in tree["metric_ids"]]
+    total = next(document["summary"]["median"] for document in documents if document["id"] == "node.total")
+    assert abs(sum(phases) - total) < 1e-9, (phases, total)
 
 
 def check_cargo_timings() -> None:
@@ -409,6 +455,7 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("tied rank test", check_tied_rank_test),
     ("summary", check_summary),
     ("comparison verdicts", check_verdicts),
+    ("scope tree breakdowns", check_scope_tree_breakdowns),
     ("log parsers", check_parsers),
     ("module spans", check_module_spans),
     ("log tokens", check_log_tokens),

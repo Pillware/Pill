@@ -150,7 +150,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
             return None;
         }
 
-        let _zone = crate::profile_scope!(
+        let _zone = crate::profile_scope_fine!(
             "advance to next archetype",
             [(
                 "archetype {}/{}",
@@ -171,7 +171,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
         // while the iterator lives. References handed out from those cached
         // pointers never outlive the iterator.
         unsafe {
-            let _zone_pointers = crate::profile_scope!(
+            let _zone_pointers = crate::profile_scope_fine!(
                 "get world and archetype id",
                 [(
                     "Advancing to archetype: {}/{}",
@@ -181,14 +181,14 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
             );
             let world = &mut *self.world_ptr;
             let archetype_id = self.matching_archetypes[self.current_archetype_index];
-            drop(_zone_pointers);
+            let _ = _zone_pointers;
 
-            let _zone_archetype = crate::profile_scope!("get archetype");
+            let _zone_archetype = crate::profile_scope_fine!("get archetype");
             let archetype = world.storage.archetypes.get_mut(&archetype_id)?;
             _zone_archetype.text_lazy(|| archetype.get_archetype_info(&world.component_registry));
-            drop(_zone_archetype);
+            let _ = _zone_archetype;
 
-            let _zone_cache = crate::profile_scope!(
+            let _zone_cache = crate::profile_scope_fine!(
                 "cache storage pointers",
                 [("Entities in this archetype: {}", archetype.len())]
             );
@@ -266,8 +266,12 @@ pub struct ParQueryIter<'w, Q: QueryTarget, F: QueryFilter = ()> {
     /// Sum of all queried component sizes - the per-entity byte cost the
     /// default slice size is derived from.
     total_components_size: usize,
-    /// Optional label for Tracy zones - set via `.label("system_name")`.
-    label: Option<&'static str>,
+    /// The label's own zone name, made once by `.label("system_name")`.
+    label: Option<crate::profiling::ScopeName>,
+    /// The parallel-scope zone name built from the label by `.label`.
+    parallel_scope: Option<crate::profiling::ScopeName>,
+    /// The label's text, which keys its recorded splitting hint.
+    label_text: Option<&'static str>,
     /// How long past runs of each label took. Shared through an `Arc<Mutex<_>>`
     /// with the world, so the scheduler and every iterator read one map.
     iterator_timings: std::sync::Arc<std::sync::Mutex<crate::world::IteratorTimings>>,
@@ -323,6 +327,8 @@ impl<'w, Q: QueryTarget, F: QueryFilter> ParQueryIter<'w, Q, F> {
             tracked: false,
             total_components_size,
             label: None,
+            parallel_scope: None,
+            label_text: None,
             iterator_timings,
             _phantom: std::marker::PhantomData,
         }
@@ -331,7 +337,12 @@ impl<'w, Q: QueryTarget, F: QueryFilter> ParQueryIter<'w, Q, F> {
     /// Attaches a label, usually the system name, used to name this iterator's
     /// Tracy zones.
     pub fn label(mut self, name: &'static str) -> Self {
-        self.label = Some(name);
+        self.label = Some(crate::profiling::ScopeName::from_static_label(name));
+        self.label_text = Some(name);
+        self.parallel_scope = Some(crate::profiling::ScopeName::intern(&format!(
+            "{} parallel scope",
+            name
+        )));
         self
     }
 }
@@ -390,7 +401,7 @@ where
         // Step 1: look up the splitting hint that earlier runs recorded for this
         // label, if there is one.
         let hint_nanoseconds = self
-            .label
+            .label_text
             .and_then(|label| {
                 self.iterator_timings.lock().ok().and_then(|timings| {
                     timings
@@ -403,7 +414,7 @@ where
 
         // Step 2: copy out what is still needed after `self` is consumed by the
         // execute methods.
-        let label = self.label;
+        let label = self.label_text;
         let iterator_timings = std::sync::Arc::clone(&self.iterator_timings);
 
         // Step 3: plan the dispatch once, then run it - on the calling thread
@@ -622,14 +633,14 @@ where
         let ranges_ref = &self.archetype_ranges;
         let func_ref = f;
         let system_label = self.label;
+        let parallel_scope = self.parallel_scope;
         let iterator_slices_ref = &plan.slices;
 
         // Wrap the whole scope in one zone, so the entire parallel section shows
         // up as a single named block in Tracy.
-        let _zone_scope = if let Some(system_name) = system_label {
+        let _zone_scope = if let Some(parallel_scope) = parallel_scope {
             crate::profile_scope!(
-                "{} parallel scope",
-                system_name;
+                name = parallel_scope;
                 [("Total entities to process: {}", plan.total_entities), ("Rayon thread pool size: {}", plan.pool_threads)]
             )
         } else {
@@ -655,20 +666,23 @@ where
                     // only built while a profiler is connected.
                     let _zone = if let Some(system_name) = system_label {
                         crate::profile_scope!(
-                            "{} group {}/{}",
-                            system_name,
-                            iterator_work_group_index + 1,
-                            iterator_work_group_total;
-                            [("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())]
+                            name = system_name;
+                            [
+                                ("Group: {}/{}", iterator_work_group_index + 1, iterator_work_group_total),
+                                ("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())
+                            ]
                         )
                     } else {
                         crate::profile_scope!(
-                            "thread group {}/{}",
-                            iterator_work_group_index + 1,
-                            iterator_work_group_total;
-                            [("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())]
+                            "thread group";
+                            [
+                                ("Group: {}/{}", iterator_work_group_index + 1, iterator_work_group_total),
+                                ("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())
+                            ]
                         )
                     };
+                    // The detail text is compiled out when the fine lane is.
+                    let _ = (iterator_work_group_index, iterator_work_group_total);
                     run_group::<Q, F, _>(ranges_ref, iterator_work_group_slice, func_ref);
                 });
             }
@@ -705,14 +719,14 @@ where
         let ranges_ref = &self.archetype_ranges;
         let func_ref = f;
         let system_label = self.label;
+        let parallel_scope = self.parallel_scope;
         let iterator_slices_ref = &plan.slices;
 
         // Wrap the whole scope in one zone, so the entire parallel section shows
         // up as a single named block in Tracy.
-        let _zone_scope = if let Some(system_name) = system_label {
+        let _zone_scope = if let Some(parallel_scope) = parallel_scope {
             crate::profile_scope!(
-                "{} parallel scope",
-                system_name;
+                name = parallel_scope;
                 [("Total entities to process: {}", plan.total_entities), ("Rayon thread pool size: {}", plan.pool_threads)]
             )
         } else {
@@ -739,20 +753,23 @@ where
                     // with no gap for another task on the same thread.
                     let zone = if let Some(system_name) = system_label {
                         crate::profile_scope!(
-                            "{} group {}/{}",
-                            system_name,
-                            iterator_work_group_index + 1,
-                            iterator_work_group_total;
-                            [("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())]
+                            name = system_name;
+                            [
+                                ("Group: {}/{}", iterator_work_group_index + 1, iterator_work_group_total),
+                                ("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())
+                            ]
                         )
                     } else {
                         crate::profile_scope!(
-                            "thread group {}/{}",
-                            iterator_work_group_index + 1,
-                            iterator_work_group_total;
-                            [("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())]
+                            "thread group";
+                            [
+                                ("Group: {}/{}", iterator_work_group_index + 1, iterator_work_group_total),
+                                ("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())
+                            ]
                         )
                     };
+                    // The detail text is compiled out when the fine lane is.
+                    let _ = (iterator_work_group_index, iterator_work_group_total);
                     zone.text(format_args!("thread {:?}", std::thread::current().id()));
 
                     let processed_row_count =

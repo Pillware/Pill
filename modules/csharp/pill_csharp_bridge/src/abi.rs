@@ -461,8 +461,13 @@ extern "C" fn ffi_csharp_log(
 
 /// Opens a dynamic managed Tracy zone and returns the token that names it.
 extern "C" fn ffi_csharp_zone_begin(name: *const u8, name_len: u32) -> u64 {
-    let name = String::from_utf8_lossy(&copy_managed_bytes(name, name_len)).into_owned();
     let token = NEXT_CSHARP_ZONE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Nothing records: return the token the caller expects without reading or
+    // copying the managed name at all.
+    if !pill_core::profiling::coarse_zone_wanted() {
+        return token;
+    }
+    let name = String::from_utf8_lossy(&copy_managed_bytes(name, name_len)).into_owned();
     let zone = pill_core::profiling::TracyZone::new_dynamic(&name, "csharp", "managed", 0);
     CSHARP_ZONES.with(|zones| zones.borrow_mut().push((token, zone)));
     token

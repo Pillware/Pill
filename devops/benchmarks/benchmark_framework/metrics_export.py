@@ -31,7 +31,7 @@ DESCRIPTION
 import json
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Current package
 from .processes import BenchmarkFailure
@@ -42,10 +42,33 @@ SUPPORTED_EXPORT_VERSION = 1
 
 
 class MetricsWindow:
-    """The records one `read_new()` returned, with lookups by metric name."""
+    """The records one `read_new()` returned, with lookups by metric name.
 
-    def __init__(self, records: List[Dict[str, Any]]) -> None:
+    `scope_nodes` is the run's whole node table, including nodes described in
+    an earlier window (the warm-up ones too), so a reader that sees only a
+    node's `scope` lines can still name it.
+    """
+
+    def __init__(self, records: List[Dict[str, Any]], scope_nodes: Optional[Dict[int, Dict[str, Any]]] = None) -> None:
         self.records = records
+        self._scope_nodes = scope_nodes or {}
+
+    def scope_nodes(self) -> List[Dict[str, Any]]:
+        """Every scope node described so far, in the order the export described them."""
+        return list(self._scope_nodes.values())
+
+    def scope_samples(self, node: int) -> List[Tuple[float, float, int]]:
+        """One `(inclusive_ms, self_ms, calls)` per frame `node` recorded in the window."""
+        samples: List[Tuple[float, float, int]] = []
+        for record in self.records:
+            if record.get("kind") != "scope" or record.get("node") != node:
+                continue
+            inclusive = record.get("inclusive_ms") or []
+            self_time = record.get("self_ms") or []
+            calls = record.get("calls") or []
+            for index in range(min(len(inclusive), len(self_time), len(calls))):
+                samples.append((float(inclusive[index]), float(self_time[index]), int(calls[index])))
+        return samples
 
     def histogram(self, metric: str) -> List[float]:
         """Every sample `metric` recorded in the window, in order (nulls dropped)."""
@@ -75,6 +98,9 @@ class MetricsExportReader:
         self.path = Path(path)
         self._position = 0
         self._header_checked = False
+        # Kept across reads, warm-up windows included: a node is described once,
+        # in the first window that recorded it.
+        self._scope_nodes: Dict[int, Dict[str, Any]] = {}
 
     def wait_until_started(self, timeout_seconds: float) -> None:
         """Blocks until the process created the file with its format line.
@@ -118,8 +144,11 @@ class MetricsExportReader:
             if "format" in record:
                 self._check_header(record)
                 continue
+            if record.get("kind") == "scope_node" and isinstance(record.get("node"), int):
+                self._scope_nodes[record["node"]] = record
+                continue
             records.append(record)
-        return MetricsWindow(records)
+        return MetricsWindow(records, self._scope_nodes)
 
     def _check_header(self, record: Dict[str, Any]) -> None:
         """Refuses an export of another format or a newer version."""

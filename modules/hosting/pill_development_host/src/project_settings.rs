@@ -205,6 +205,12 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
             SettingDefault::Text(""),
             "The `.scene` the project starts with, as a path below `res`.",
         ),
+        SettingSpec::new(
+            "",
+            "scope_profiling",
+            SettingDefault::Text("off"),
+            "What the scope recorder measures: off, coarse or fine.",
+        ),
     ],
 );
 
@@ -593,6 +599,13 @@ impl ProjectSettings {
     pub(crate) fn startup_scene(&self) -> Option<&str> {
         let scene = self.resolved.text("engine", "startup_scene", "").trim();
         (!scene.is_empty()).then_some(scene)
+    }
+
+    /// The scope recorder's level, as written.
+    pub(crate) fn scope_profiling(&self) -> &str {
+        self.resolved
+            .text("engine", "scope_profiling", "off")
+            .trim()
     }
 
     fn text_or_none(&self, entry: &str, path: &str) -> Option<String> {

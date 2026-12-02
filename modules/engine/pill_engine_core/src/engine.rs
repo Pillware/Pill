@@ -175,6 +175,9 @@ struct RegisteredSystem {
     edit_mode: bool,
     /// Name used for registration, debugging, and profiling.
     name: String,
+    /// The zone name the system's profiling zones use, made once at
+    /// registration so a run formats nothing per frame.
+    scope_name: crate::profiling::ScopeName,
     /// Who registered this system; a hot reload removes systems by owner.
     system_owner: SystemOwner,
     /// Boxed system instance, invoked with the world and command queue.
@@ -202,6 +205,10 @@ struct RegisteredSystem {
     /// Execution time in nanoseconds from the most recent frame, used by the
     /// parallel-utilization metrics.
     last_duration: u64,
+    /// The `ecs.system_time_ms` histogram, resolved once at registration so a
+    /// frame records through it without building its name again.
+    #[cfg(feature = "metrics")]
+    system_time_metric: metrics::Histogram,
     /// The `run_if` conditions, in declaration order.
     ///
     /// Empty for a plain system. A skipped system keeps its place in the
@@ -227,6 +234,8 @@ struct BatchMember<'a> {
     this_run_tick: u32,
     /// Registration name, for the Tracy span and the failure record.
     name: &'a str,
+    /// The zone name made at registration, shared with the sequential path.
+    scope_name: crate::profiling::ScopeName,
     /// The Tracy zone color for this system, from its owner.
     zone_color: u32,
     /// Whether this member runs in the update phase of this batch.
@@ -1508,11 +1517,16 @@ impl Engine {
         for condition in &conditions {
             system_access.merge(&condition.access);
         }
+        let scope_name = crate::profiling::ScopeName::intern(&format!("system: {}", name));
+        #[cfg(feature = "metrics")]
+        let system_time_metric =
+            metrics::histogram!("ecs.system_time_ms", "system" => name.clone());
         let registered_system = RegisteredSystem {
             phase,
             order,
             edit_mode: run_in_edit_mode,
             name,
+            scope_name,
             system_owner: self.active_owner,
             system,
             system_access,
@@ -1522,6 +1536,8 @@ impl Engine {
             last_run_tick: 0,
             average_duration: 0,
             last_duration: 0,
+            #[cfg(feature = "metrics")]
+            system_time_metric,
             conditions,
         };
         // Step 1: Find the first system that must run after this one - a later
@@ -1741,6 +1757,10 @@ impl Engine {
     /// [`should_exit_on_error`]: Engine::should_exit_on_error
     pub fn process_frame(&mut self) -> Result<(), Vec<CommandError>> {
         let frame_start = Instant::now();
+        // The scope recorder groups the frame's roots by thread kind, and the
+        // thread that runs the frame is the one that marks it here.
+        #[cfg(feature = "metrics")]
+        crate::profiling::recorder::begin_frame();
         let mut deferred_command_flush: Result<(), Vec<CommandError>> = Ok(());
 
         {
@@ -1918,6 +1938,11 @@ impl Engine {
 
             self.emit_frame_telemetry(frame_start);
         } // <- frame zone ends here
+
+        // The recorder's summary is taken after the `frame` zone closed, so
+        // that zone is part of the tree it reports.
+        #[cfg(feature = "metrics")]
+        crate::profiling::recorder::end_frame();
 
         // Wait out the rest of the frame budget outside the frame zone.
         self.wait_for_frame_budget(frame_start);
@@ -2139,11 +2164,15 @@ impl Engine {
         {
             let batch_size = systems_batch.len();
             let _zone: crate::profiling::TracyZone = crate::profile_scope!(
-                "run systems batch {}/{} ({} systems)",
-                batch_index + 1,
-                batch_count,
-                batch_size
+                "run systems batch";
+                [
+                    ("Batch: {}/{}", batch_index + 1, batch_count),
+                    ("Systems in this batch: {}", batch_size)
+                ]
             );
+            // The detail text is compiled out of a build with no profiling
+            // backend, which leaves the batch numbers unused.
+            let _ = (batch_index, batch_count);
             if batch_size == 1 {
                 // Single system - run directly on main thread, skip rayon
                 let system_index = systems_batch[0];
@@ -2178,7 +2207,10 @@ impl Engine {
                 // pointer the workers need. The record keeps the member's
                 // index, its ticks, its name and whether it runs, so the
                 // worker never has to line up separate lists.
-                let _zone = crate::profile_scope!("setup systems batch ({} systems)", batch_size);
+                let _zone = crate::profile_scope!(
+                    "setup systems batch",
+                    [("Systems in this batch: {}", batch_size)]
+                );
                 let systems_ptr = crate::query::ptr::SendPtrMut::new(self.systems.as_mut_ptr());
                 let mut members: Vec<BatchMember<'_>> = Vec::with_capacity(batch_size);
                 for &system_index in systems_batch {
@@ -2195,6 +2227,7 @@ impl Engine {
                         // index.
                         this_run_tick: self.world.increment_change_tick().get(),
                         name: registered_system.name.as_str(),
+                        scope_name: registered_system.scope_name,
                         zone_color: system_zone_color(registered_system.system_owner),
                         runs: registered_system.enabled
                             && (self.runs_every_system_this_frame || registered_system.edit_mode),
@@ -2231,8 +2264,8 @@ impl Engine {
                 // calls: deep iterator nesting makes Rayon spend more time
                 // splitting work than running it on small batches.
                 let _zone = crate::profile_scope!(
-                    "dispatch systems batch ({} systems across rayon)",
-                    batch_size
+                    "dispatch systems batch",
+                    [("Systems dispatched across rayon: {}", batch_size)]
                 );
 
                 // Collect failed systems from the worker threads; the
@@ -2271,8 +2304,7 @@ impl Engine {
 
                     let _zone = crate::profile_scope!(
                         color = member.zone_color,
-                        "system: {}",
-                        member.name;
+                        name = member.scope_name;
                         [("System position in batch: {}", _position), ("Total systems in this batch: {}", batch_size)]
                     );
 
@@ -2343,8 +2375,10 @@ impl Engine {
 
                 // After the batch finishes, move every system's
                 // `last_run_tick` to the tick recorded when the batch started.
-                let _advance_zone =
-                    crate::profile_scope!("batch advance ticks ({} systems)", systems_batch.len());
+                let _advance_zone = crate::profile_scope!(
+                    "batch advance ticks",
+                    [("Systems advanced: {}", systems_batch.len())]
+                );
                 for &system_index in systems_batch {
                     self.systems[system_index].last_run_tick = started_at_tick;
                 }
@@ -2469,8 +2503,7 @@ fn run_registered_system(
     }
     let _tracy_sys = crate::profile_scope!(
         color = system_zone_color(registered_system.system_owner),
-        "system: {}",
-        registered_system.name;
+        name = registered_system.scope_name;
         [("System last ran at tick: {}", registered_system.last_run_tick), ("System splitting hint execution time (ns): {}", registered_system.average_duration)]
     );
     // Seed the change-detection baseline for this system: filters such as
@@ -2531,6 +2564,12 @@ fn record_system_run(
         as u64;
     // Store instantaneous duration for utilization metric.
     registered_system.last_duration = elapsed_nanos;
+    // Only the paths that ran a system reach here, so the series never carries
+    // a stale duration for a system that was skipped.
+    #[cfg(feature = "metrics")]
+    registered_system
+        .system_time_metric
+        .record(elapsed_nanos as f64 / 1_000_000.0);
 }
 
 // =============================================================================

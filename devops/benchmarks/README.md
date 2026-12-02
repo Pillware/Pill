@@ -117,7 +117,7 @@ listing reads the store from disk.
 | `development_incremental_build` | A no-op `cargo build`, then the same build after touching `pill_engine_core/src/lib.rs` (`--touch name=path` for others, `--check` for `cargo check`). Every rebuilt unit's compile time comes from cargo's `--timings` report. | 3 rounds |
 | `development_clean_build_and_launch` | From no build at all to a running editor: `pill_editor` built cold, then its first launch on a cold module build tree, to the first frame. Records the whole wait, the editor's build and every build the host starts during the launch (the startup batch compiling every module and the project, then the renderer module), each with its wall time, its summed unit time split into modules, engine crates and external crates, one metric per module and engine unit, the slowest external crates and the critical path (attached). Also the launch's phases, each module's span, the shader cook and the host's analytics. `--frontend standalone` (`--windowed`) measures the development host instead. | 3 repetitions, `devops/tests/projects/native` |
 | `shipping_release_build` | `build_shipping.py` for a project, `cold` (empty shipping cache) and `warm` (again, nothing changed): bundle generation, the `dotnet` build of a C# project, the cargo release build, copying the artifacts, the license notices and the report, from the script's own lines. The cargo build is broken down like `development_clean_build_and_launch`'s (the asset pack is `pill_shipping_bundle (build script run)`, the fat-LTO link `pill_standalone (bin)`), and the shipped executable's size is recorded. `--state`, `--windowed`, `--profile`, `--csharp-aot`. | 3 repetitions of cold + warm, `devops/tests/projects/native` |
-| `pills_iteration` | `examples/pills/pills_rust`, 100,000 entities. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the mean, p50, p95, p99 and worst frame. It also records the engine pass against the rest of the frame, and the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced. `--windowed` adds the renderer, uncapped. Hot reload watchers are off. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
+| `pills_iteration` | `examples/pills/pills_rust`, 100,000 entities. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the mean, p50, p95, p99 and worst frame. It also records the engine pass against the rest of the frame, and the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced. `--windowed` adds the renderer, uncapped. With `metrics` it also records the frame's scope tree (see "The scope tree" above); `--no-scopes` turns it off for an overhead A/B. Hot reload watchers are off. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
 | `pills_windowed` | The same pills demo in its window, with the renderer drawing every pill (built `rendering,metrics`, present mode uncapped). It records the same per-frame metrics, plus each GPU pass's time from the renderer's profiler (`PILL_GPU_PROFILE=1`, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
 
 Shared flags on every benchmark: `--repetitions N`, `--label TEXT`,
@@ -189,6 +189,34 @@ was recorded since its last write to that file as JSON lines:
 it once to discard a warm-up, then once per window. A `metrics::histogram!`,
 `gauge!` or `counter!` added anywhere in the engine shows up in the export with
 nothing else to change.
+
+Every system that ran is in the export as
+`ecs.system_time_ms{system=<name>}`, whether or not scopes are on.
+
+### The scope tree
+
+`PILL__ENGINE__SCOPE_PROFILING=coarse` (the `engine.scope_profiling` setting,
+`off` by default) makes the same export carry the frame's tree of zones:
+
+```
+{"t":1.25,"kind":"scope_node","node":17,"parent":4,"name":"system: curl_noise",
+ "function":"…","file":"…","line":2470,"lane":"coarse","root":"frame"}
+{"t":1.25,"kind":"scope","node":17,"inclusive_ms":[2.1,2.0],"self_ms":[1.9,1.8],"calls":[1,1]}
+{"t":1.25,"metric":"profile.overhead_ms","kind":"histogram","values":[0.02]}
+```
+
+A `scope_node` line is written once per node; every `scope` line carries one
+inclusive, self and calls value per frame the flush covered. `fine` records the
+per-entity zones too. `PILL_SPAN_EXPORT=<file>` writes each zone as a span
+line, after a call-site table and a thread table that are written once.
+
+`pills_iteration` and `pills_windowed` record one metric per node (inclusive
+mean and p95, self mean and calls mean), one tree breakdown per node whose
+phases are its children plus a `self` phase, one per root thread kind, and a
+`systems` breakdown. `--no-scopes` runs the same benchmark with the recorder
+off. An A/B across the two records `scope_profiling` as a parameter, and a
+comparison across levels prints a warning beside the parameter report: its
+verdicts cross a measurement level, not only the code.
 
 `metrics` is a build posture like `rendering`. The host passes it on to the
 modules and the project it builds, so the first run in that posture rebuilds

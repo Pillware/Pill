@@ -1511,6 +1511,9 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             "the project's logging settings were not applied: {error}"
         );
     }
+    // The switch is known before the engine starts: the recorder reads it once
+    // per run, like the hot reload switches.
+    pill_core::profiling::apply_scope_profiling(&host_config.scope_profiling);
     let project_module_config = host_config.project;
     project_module_config.validate()?;
     for module in &host_config.extensions {

@@ -216,6 +216,17 @@ pub enum ConfigError {
     )]
     InvalidStartupScene { path: String, details: String },
 
+    /// The settings file's `engine.scope_profiling:` names no recording
+    /// level.
+    #[message(
+        "project settings file ",
+        name_style(path),
+        " sets `engine.scope_profiling:` to ",
+        value(level),
+        " (use off, coarse or fine)"
+    )]
+    InvalidScopeProfilingLevel { path: String, level: String },
+
     /// An extension name in the settings file is not a usable crate
     /// directory name.
     #[message(
