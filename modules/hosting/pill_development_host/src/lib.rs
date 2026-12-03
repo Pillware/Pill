@@ -32,7 +32,6 @@
 mod analytics;
 /// The startup build plan: logs the modules a start will build, then counts
 /// each build as it begins.
-mod build_progress;
 /// Build commands for the project and its extensions, artifact staging and
 /// output-path resolution.
 mod build_runner;
@@ -53,6 +52,9 @@ mod hot_patch;
 
 /// Builds, loads and reloads the extension modules.
 mod extension;
+/// The generated workspace members: the project's and each extension's
+/// wrapper crate, written and pruned before the first build.
+mod generated_members;
 /// What a module's resources declared their layouts are made of, and whether
 /// that changed since the last load.
 mod layout_record;

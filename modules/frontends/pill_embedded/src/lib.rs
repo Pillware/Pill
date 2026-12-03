@@ -20,6 +20,11 @@
 //! ESP-IDF. Each binary needs its own SDK feature (`required-features`), so the
 //! SDK a build runs on is decided by which binary is built.
 //!
+//! ESP-IDF is the only SDK today, and it runs both supported boards (the
+//! ESP32-C6 and the ESP32-S3). [`Sdk`] stays as the seam a second SDK would
+//! use: it keeps each SDK's runtime in that SDK's binary, so this library names
+//! no SDK crate and its feature-free build compiles nothing SDK-specific.
+//!
 //! The crate is its own workspace, left out of the host workspace. Its only
 //! code needs an embedded SDK crate, and a host build cannot resolve one. It has
 //! no development build at all: a board has no hot reload, so only shipping code
@@ -212,7 +217,7 @@ fn run_frames<S: Sdk, D: FrameDriver>(mut driver: D) -> ! {
                 pill_core::info!(
                     target: telemetry_target::SYSTEM,
                     free_bytes = free_bytes,
-                    "embedded heap high-water"
+                    "embedded free heap low-water mark"
                 );
             }
         }

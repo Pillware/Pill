@@ -42,7 +42,7 @@ use pill_core::info;
 use pill_core::telemetry::telemetry_target;
 
 // Current crate
-use super::shared::{is_relevant_event, spawn_settled_watcher};
+use super::shared::{is_relevant_event, spawn_settled_watcher, WatcherLabels};
 
 // =============================================================================
 // Constants
@@ -115,8 +115,10 @@ impl AssetWatcher {
         // thread's job.
         spawn_settled_watcher(
             asset_directory,
-            "pill asset watcher",
-            "asset watcher error",
+            WatcherLabels {
+                thread_name: "pill asset watcher",
+                callback_error_message: "asset watcher error",
+            },
             |kind: &EventKind| is_relevant_event(kind) || is_rename(kind),
             |_path: &Path| true,
             move |root, touched| {

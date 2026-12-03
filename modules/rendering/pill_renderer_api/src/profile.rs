@@ -216,7 +216,7 @@ pub const HEAP_RESERVE_BYTES: u64 = 16 * 1024;
 /// The free heap the ESP32-C6 reported with rendering on, as its low-water mark.
 ///
 /// Measured on the board: `free_heap_bytes=310912` at panel-ready and
-/// `embedded heap high-water | free_bytes=32928` through the run, on the cube
+/// `embedded free heap low-water mark | free_bytes=32928` through the run, on the cube
 /// with the 240x280 panel, at both tiers. The lowest figure is the one a budget
 /// is taken from, because it is the worst moment rather than the best.
 pub const C6_MEASURED_FREE_HEAP_BYTES: u64 = 32_928;

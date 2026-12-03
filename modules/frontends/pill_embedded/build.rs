@@ -53,13 +53,9 @@ fn main() {
              `--no-default-features --features espidf`."
         );
     }
-    // Step 3: pass on the link arguments. `embuild` is an optional build
-    // dependency that only exists with the `espidf` feature, so the call also
-    // needs the `#[cfg]`, not just the `if`.
+    // Step 3: pass on the link arguments `esp-idf-sys` published, so the
+    // binary's link finds the ESP-IDF libraries. `embuild` only exists with the
+    // `espidf` feature, so this call is compiled in only for that feature.
     #[cfg(feature = "espidf")]
-    if espidf_feature_enabled {
-        // Hand cargo the link arguments `esp-idf-sys` published. The binary's
-        // link needs them to find the ESP-IDF libraries.
-        embuild::espidf::sysenv::output();
-    }
+    embuild::espidf::sysenv::output();
 }

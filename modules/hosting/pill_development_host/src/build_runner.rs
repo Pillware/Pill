@@ -137,12 +137,11 @@ const STARTUP_BATCH_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How often the watchdog looks for build completion or cancellation.
 ///
-/// The interval is short on purpose: a module that needs no work finishes in a
-/// few hundred milliseconds, so a coarse interval adds dead time to every
-/// module load. A hundred milliseconds here means a hundred milliseconds per
-/// module, multiplied by the number of modules. One check is a `try_wait` and
-/// one memory sample, which is cheap enough to run this often, and the shorter
-/// interval also makes a cancellation during a reload arrive sooner.
+/// Ten milliseconds: a module that needs no work finishes in a few hundred
+/// milliseconds, and this interval is added once per module build, so a coarse
+/// value would add dead time to every load and delay a cancellation during a
+/// reload by the same amount. One check is a `try_wait` plus one memory sample,
+/// which is cheap enough to run this often.
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Private directory the host copies the project's loadable artifacts into.
@@ -159,26 +158,33 @@ pub(crate) const PROJECT_HOT_OUTPUT_SUBDIRECTORY: &str = "target/hot";
 /// Directory holding one stamp per module, recording what the host built.
 const ARTIFACT_STAMP_DIRECTORY: &str = "pill_standalone_temp/artifact_stamps";
 
-/// The host's feature set, which module builds must reproduce.
+/// The host's module-level feature set, as it appears in the artifact stamp.
 ///
-/// When the host is rebuilt with a different feature set, every cached module
-/// artifact becomes invalid. `development` is passed into every module and
-/// project build, so it changes the engine each module links. `rendering` does
-/// not change the module's own engine - the renderer lives outside
-/// `pill_engine` - but it still belongs here: a windowed host loads the wgpu
-/// renderer beside its engine dylibs, and a cached artifact is only trusted
-/// for the posture it was built for.
+/// This const is read once, by [`host_build_identity`]; no build receives it.
+/// Its job is to make a cached module artifact invalid when the host is rebuilt
+/// with a different module-side feature set, so the identity changes and the
+/// next load rebuilds. The list a build is actually given is
+/// [`host_engine_features`].
+///
+/// `development` is passed into every module and project build, so it changes
+/// the engine each module links. `rendering` does not change the module's own
+/// engine - the renderer lives outside `pill_engine` - but it still belongs
+/// here: a windowed host loads the wgpu renderer beside its engine dylibs, and
+/// a cached artifact is only trusted for the posture it was built for.
 const HOST_MODULE_FEATURE_SET: &str = if cfg!(feature = "rendering") {
     "rendering+development"
 } else {
     "no-rendering+development"
 };
 
-/// The host's profiling level.
+/// The host's profiling level, as it appears in the artifact stamp.
 ///
-/// It is part of [`host_build_identity`] for the same reason as
-/// [`HOST_MODULE_FEATURE_SET`]: it changes `pill_core`'s resolved features, and
-/// every spawned build mirrors it through [`host_engine_features`].
+/// Also identity-only: like [`HOST_MODULE_FEATURE_SET`] it is read by
+/// [`host_build_identity`] and never passed to a build. What a build receives
+/// is [`host_engine_features`], and that is why it has `profiling-verify` while
+/// this const and the anchored [`host_posture_features`] list do not: the
+/// anchored list may only name features the anchor package declares, and a
+/// frontend has no `profiling-verify` feature of its own.
 const HOST_PROFILING_FEATURE_SET: &str = if cfg!(feature = "profiling-fine") {
     "profiling-fine"
 } else if cfg!(feature = "profiling") {
@@ -232,6 +238,13 @@ fn host_build_identity() -> String {
 
 /// The engine features every host-spawned build must copy from the running
 /// host.
+///
+/// This is the list a build receives through `--features`, and the detailed
+/// half of [`host_build_identity`]. An anchored build, which lets the anchor
+/// package's dependency graph pick the engine features, uses
+/// [`host_posture_features`] instead; the two lists are deliberately not equal.
+/// Neither is derived from the identity-only constants
+/// [`HOST_MODULE_FEATURE_SET`] and [`HOST_PROFILING_FEATURE_SET`].
 ///
 /// `pill_core.dll` and `pill_engine_core.dll` load once per process, and their
 /// exported names hash the features their dependency trees resolved. A module
@@ -436,9 +449,10 @@ fn confirm_staged_artifacts(
 // =============================================================================
 
 /// How many directory levels below the workspace root a member manifest can
-/// sit. Five is the depth of
-/// `extensions/rendering/pill_rendering_core/modules/runtime/data`, the deepest member
-/// layout this search has to reach.
+/// sit. Five reaches
+/// `extensions/rendering/pill_rendering_core/modules/runtime`; the crates
+/// grouped below it under `modules/runtime` sit one level deeper and are found
+/// through [`crate::config::extension_crate_directory`] instead.
 const MEMBER_SEARCH_DEPTH: usize = 5;
 
 /// Applies the environment and argument overrides that every host-spawned
@@ -582,12 +596,19 @@ fn is_editor_anchor(package_name: &str) -> bool {
 
 /// Returns the frontend features the running host was built with.
 ///
-/// They pick the anchor's feature selection for a build that is anchored: an
-/// editor host, a windowed standalone host, or a host started by the dioxus
-/// CLI. Every feature that reaches the engine dylibs belongs here - `metrics`
+/// An anchored build asks the anchor package for these - an editor host, a
+/// windowed standalone host, or a host started by the dioxus CLI - and the
+/// anchor's dependency graph then picks the engine features. That is why the
+/// list is spelled in the frontend's vocabulary (`dev`, `rendering`,
+/// `profiling`, `metrics`) rather than in cargo's (`pill_engine/development`,
+/// ...). Every feature that reaches the engine dylibs belongs here - `metrics`
 /// included, which turns on `pill_engine/metrics` - or the anchored module
 /// build resolves an engine the host does not run and the module cannot load.
-/// The caller only passes a name the anchor declares.
+///
+/// The explicit-feature path uses [`host_engine_features`] instead, and the two
+/// lists are not meant to be equal: this one may name only features the anchor
+/// declares, and no frontend declares `profiling-verify`, so it has none. The
+/// caller passes only such names.
 fn host_posture_features() -> Vec<&'static str> {
     let mut features = vec!["dev", "development"];
     if cfg!(feature = "rendering") {
@@ -1432,7 +1453,7 @@ pub(crate) fn run_build_command(
     let build_started_at = Instant::now();
     let mut build_peak_working_set_bytes: u64 = 0;
     let deadline = Instant::now() + timeout;
-    let exit_status = loop {
+    let wait = loop {
         // A source save during the build moves the generation past the
         // baseline taken when the reload started, which cancels this attempt.
         // The caller keeps the old module, and the next frame rebuilds with the
@@ -1441,7 +1462,7 @@ pub(crate) fn run_build_command(
             .is_some_and(|(generation, baseline)| generation.load(Ordering::Acquire) != baseline)
         {
             stop_process_tree(process_tree.as_ref(), &mut child);
-            return Err(BuildError::Cancelled);
+            break BuildWait::Cancelled;
         }
         if let Some(child_exit_status) =
             child.try_wait().map_err(|source| BuildError::WaitFailed {
@@ -1449,7 +1470,7 @@ pub(crate) fn run_build_command(
                 source,
             })?
         {
-            break child_exit_status;
+            break BuildWait::Exited(child_exit_status);
         }
         // The OS reports a peak that only grows, so the latest sample is
         // already the peak.
@@ -1458,10 +1479,7 @@ pub(crate) fn run_build_command(
         }
         if Instant::now() >= deadline {
             stop_process_tree(process_tree.as_ref(), &mut child);
-            return Err(BuildError::TimedOut {
-                name: name.to_string(),
-                seconds: timeout.as_secs(),
-            });
+            break BuildWait::TimedOut;
         }
         // A frontend that asked to draw while it waits gets one frame per
         // poll: the splash's spinner turns and its bar fills from the progress
@@ -1470,32 +1488,45 @@ pub(crate) fn run_build_command(
         std::thread::sleep(WATCHDOG_POLL_INTERVAL);
     };
 
-    // Step 4: Reject a non-zero exit status.
+    // Step 4: Join the output readers once, whichever way the build ended.
     //
+    // The ring buffer behind `recent_build_output` is read straight after a
+    // failure and cleared by the next build, so its writers are joined on every
+    // exit rather than only on the two that report something later.
+    // `stop_process_tree` reaps the child before this point, which closes its
+    // end of the pipe; a surviving grandchild would hold it open, and that is
+    // exactly what the tree kill exists to prevent.
+    if let Some(stderr_reader) = stderr_reader {
+        let _ = stderr_reader.join();
+    }
+    // The compiler line is cached only for a build that succeeded. A failed,
+    // cancelled or timed-out one may have recompiled the crate with flags that
+    // never produced the artifact now on disk.
+    let succeeded = matches!(&wait, BuildWait::Exited(status) if status.success());
+    match verbose_capture {
+        Some(verbose_capture) if succeeded => {
+            verbose_capture.finish(capture_entries.unwrap_or(&[]));
+        }
+        Some(verbose_capture) => verbose_capture.abandon(),
+        None => {}
+    }
+    let exit_status = match wait {
+        BuildWait::Exited(exit_status) => exit_status,
+        BuildWait::Cancelled => return Err(BuildError::Cancelled),
+        BuildWait::TimedOut => {
+            return Err(BuildError::TimedOut {
+                name: name.to_string(),
+                seconds: timeout.as_secs(),
+            })
+        }
+    };
     // A failed compiler must stop the load. During hot reload the caller keeps
-    // the current project module when this error comes back. The stderr readers
-    // are joined first, so the ring buffer behind `recent_build_output` holds
-    // every line the build printed before the failure is reported.
+    // the current project module when this error comes back.
     if !exit_status.success() {
-        if let Some(stderr_reader) = stderr_reader {
-            let _ = stderr_reader.join();
-        }
-        if let Some(verbose_capture) = verbose_capture {
-            verbose_capture.abandon();
-        }
         return Err(BuildError::CommandFailed {
             name: name.to_string(),
             status: exit_status,
         });
-    }
-    if let Some(stderr_reader) = stderr_reader {
-        let _ = stderr_reader.join();
-    }
-    // Cache the compiler line only after a successful build. A failed build may
-    // have recompiled the crate with flags that never produced the artifact now
-    // on disk.
-    if let Some(verbose_capture) = verbose_capture {
-        verbose_capture.finish(capture_entries.unwrap_or(&[]));
     }
     analytics::record_build_command(
         name,
@@ -1503,6 +1534,19 @@ pub(crate) fn run_build_command(
         build_peak_working_set_bytes,
     );
     Ok(())
+}
+
+/// How the wait for one build's child process ended.
+///
+/// The three endings need the same cleanup, so the wait loop breaks with this
+/// value and the cleanup runs once, after it.
+enum BuildWait {
+    /// The child exited; its status decides success.
+    Exited(std::process::ExitStatus),
+    /// A newer source change cancelled the attempt, and its tree was killed.
+    Cancelled,
+    /// The build ran past its limit, and its tree was killed.
+    TimedOut,
 }
 
 /// Adds the compiler-command-line capture to a managed project's build.
@@ -1589,7 +1633,160 @@ pub(crate) fn build_csharp_compiler(workspace_root: &Path) -> Result<PathBuf, Bu
     Ok(output_path)
 }
 
+/// Everything one build and its staged artifact need.
+///
+/// The project module and an extension run the same steps in the same order and
+/// differ only in these values, so [`build_and_stage`] holds the sequence once
+/// and each caller gathers its own subject into this struct. The managed
+/// backend is described by the same struct: it simply has nothing to stage and
+/// no generated wrapper to check.
+struct BuildSubject<'a> {
+    /// Name in every log line, stamp, analytics row and error.
+    name: &'a str,
+    /// The command the build runs and the stamp records.
+    build_command: &'a [String],
+    /// Features, profile and environment overrides this subject's build runs
+    /// with. It is passed through unchanged: it is what makes the artifact
+    /// match the engine the host has loaded.
+    build_environment: &'a [(String, String)],
+    /// Directory whose saves invalidate the startup batch token.
+    watch_directory: &'a str,
+    /// Generated member or wrapper manifest the build selects, which has to
+    /// exist before cargo runs; `None` for a backend that generates none.
+    wrapper_manifest: Option<&'a Path>,
+    /// The configured path named in [`BuildError::WrapperMissing`].
+    wrapper_path: &'a str,
+    /// The slot the build writes into.
+    build_output: &'a Path,
+    /// The private copy the host loads, or `None` for an artifact loaded where
+    /// its build wrote it.
+    hot_output: Option<&'a Path>,
+    /// The crate's rlib and the path it is staged to, when the patch path needs
+    /// one.
+    rlib: Option<(&'a Path, &'a Path)>,
+    /// Whether a missing rlib is an error rather than a crate that produces
+    /// none.
+    require_rlib: bool,
+    /// Whether the startup batch may already have built this subject, which
+    /// makes the build of a fresh first load a no-op.
+    batch_validated: bool,
+    kind: ModuleKind,
+    cancel_flag: Option<(&'a AtomicU64, u64)>,
+}
+
+/// Builds one subject and reports the artifact the host may load.
+///
+/// The steps run in this order, and the order is the contract: check the
+/// generated manifest, take the batch token, build, stage into the private
+/// hot-load paths, stamp the copies, confirm the stamp still describes them,
+/// check the artifact exists, record the phase. Both the project and every
+/// extension go through here, so a step added for one cannot be missing from
+/// the other.
+///
+/// # Errors
+///
+/// Returns [`BuildError::WrapperMissing`] when the generated manifest is gone,
+/// [`BuildError::OutputMissing`] when no artifact appeared where the host
+/// expects to load one, and whatever [`run_build_command`],
+/// [`stage_build_outputs`] or [`confirm_staged_artifacts`] report.
+fn build_and_stage(
+    workspace_root: &Path,
+    subject: &BuildSubject<'_>,
+) -> Result<PathBuf, BuildError> {
+    // While the generated manifest is missing, cargo reports the selection as
+    // outside the workspace, which names neither the subject nor the cause;
+    // its absence is reported here instead.
+    if let Some(wrapper_manifest) = subject.wrapper_manifest {
+        if !wrapper_manifest.is_file() {
+            return Err(BuildError::WrapperMissing {
+                name: subject.name.to_string(),
+                path: subject.wrapper_path.to_string(),
+            });
+        }
+    }
+
+    // One batch invocation may already have built this subject with the same
+    // flags (see [`build_extension_batch`]). The token covers that first load
+    // only: a later reload always builds, and a save newer than the batch
+    // invalidates it.
+    let batch_validated = subject.batch_validated
+        && take_batch_validation(subject.name, &workspace_root.join(subject.watch_directory));
+    if !batch_validated {
+        run_build_command(
+            workspace_root,
+            subject.name,
+            subject.build_command,
+            subject.build_environment,
+            Some(&[(subject.name, subject.build_command)]),
+            subject.cancel_flag,
+            BUILD_TIMEOUT,
+        )?;
+    }
+
+    let stage_started_at = Instant::now();
+    let loaded_path = match subject.hot_output {
+        Some(hot_output) => {
+            let staged_artifacts = stage_build_outputs(
+                workspace_root,
+                (subject.build_output, hot_output),
+                subject.rlib,
+                subject.require_rlib,
+            )?;
+            // Stamp the staged copies so a later run can tell them apart from
+            // anything another build writes to the same paths, then check that
+            // the stamp still describes what is on disk. A compiler orphaned by
+            // an earlier cancellation writes into these shared slots, and what
+            // it writes must not be loaded as this build's output.
+            record_artifact_stamp(
+                workspace_root,
+                subject.name,
+                subject.watch_directory,
+                subject.build_command,
+                &staged_artifacts,
+            );
+            confirm_staged_artifacts(
+                workspace_root,
+                subject.name,
+                subject.watch_directory,
+                subject.build_command,
+                &staged_artifacts,
+            )?;
+            hot_output
+        }
+        None => subject.build_output,
+    };
+    let stage_milliseconds = if subject.hot_output.is_some() {
+        stage_started_at.elapsed().as_secs_f64() * 1000.0
+    } else {
+        0.0
+    };
+
+    // A successful process exit does not prove that the configuration points at
+    // the artifact the build produced, so the path is checked before the phase
+    // is recorded.
+    if !loaded_path.exists() {
+        return Err(BuildError::OutputMissing {
+            path: loaded_path.display().to_string(),
+        });
+    }
+
+    analytics::record_module_artifact(
+        subject.name,
+        subject.kind,
+        stage_milliseconds,
+        workspace_root,
+        loaded_path,
+    );
+    Ok(loaded_path.to_path_buf())
+}
+
 /// Builds the selected project module and returns the artifact the host loads.
+///
+/// A native project goes through the same [`build_and_stage`] sequence every
+/// extension runs, with its generated member as the manifest to check and its
+/// rlib staged beside the library for the patch path. A managed assembly is
+/// loaded where its build wrote it, so it has nothing to stage and no generated
+/// member.
 ///
 /// # Errors
 ///
@@ -1604,7 +1801,7 @@ pub(crate) fn build_project_module(
 ) -> Result<PathBuf, BuildError> {
     // A startup build is reported through the announced build plan; a reload
     // build is logged here instead, and the suites wait for that line.
-    if !crate::build_progress::announce_build(&project_config.name) {
+    if !crate::startup_progress::mark_building(&project_config.name) {
         info!(
             target: telemetry_target::HOT_RELOAD,
             module = project_config.name.as_str(),
@@ -1671,115 +1868,55 @@ pub(crate) fn build_project_module(
     let build_command = with_compiler_argument_capture(workspace_root, project_config);
 
     // A native project builds the generated member that carries its sources, so
-    // the member has to be on disk. While it is missing, cargo reports the
-    // selection as outside the workspace, which names neither the project nor
-    // the cause; its absence is reported here instead.
-    if matches!(
-        &project_config.backend,
-        ProjectModuleBackend::NativeLibrary { .. }
-    ) {
-        let member_directory = workspace_root
-            .join(crate::config::PROJECT_MEMBER_DIRECTORY)
-            .join(format!(
-                "{}{}",
-                crate::config::HOST_PROJECT_MEMBER_PREFIX,
-                project_config.name
-            ));
-        if !member_directory.join("Cargo.toml").is_file() {
-            return Err(BuildError::WrapperMissing {
-                name: project_config.name.clone(),
-                path: member_directory.display().to_string(),
-            });
-        }
-    }
+    // the member has to be on disk before cargo runs.
+    let member_directory = workspace_root
+        .join(crate::config::PROJECT_MEMBER_DIRECTORY)
+        .join(format!(
+            "{}{}",
+            crate::config::HOST_PROJECT_MEMBER_PREFIX,
+            project_config.name
+        ));
+    let member_path = member_directory.display().to_string();
+    let member_manifest = member_directory.join("Cargo.toml");
 
-    // The startup batch may already have built this project with the same flags
-    // (see [`build_extension_batch`]). The token covers that first load only: a
-    // later reload always builds. A managed project never joins the batch,
-    // because its `dotnet` build shares none of cargo's fixed cost, and the
-    // token must not skip that build either.
-    let is_batch_validated = matches!(
-        &project_config.backend,
-        ProjectModuleBackend::NativeLibrary { .. }
-    ) && take_batch_validation(
-        &project_config.name,
-        &workspace_root.join(&project_config.watch_directory),
-    );
-    if !is_batch_validated {
-        run_build_command(
-            workspace_root,
-            &project_config.name,
-            &build_command,
-            &project_config.build_environment,
-            Some(&[(project_config.name.as_str(), build_command.as_slice())]),
+    // Step 3 and 4: Build, stage into the private hot-load directory, stamp and
+    // check it, then record the phase. A managed assembly is loaded where its
+    // build wrote it, so it has nothing to stage and no generated member.
+    let subject = match &project_config.backend {
+        ProjectModuleBackend::NativeLibrary { .. } => BuildSubject {
+            name: &project_config.name,
+            build_command: &build_command,
+            build_environment: &project_config.build_environment,
+            watch_directory: &project_config.watch_directory,
+            wrapper_manifest: Some(&member_manifest),
+            wrapper_path: &member_path,
+            build_output: &build_output,
+            hot_output: Some(&output_path),
+            // The project always produces an rlib, so a missing one is an error
+            // rather than a crate that simply has none.
+            rlib: Some((&rlib_build_output, &rlib_output)),
+            require_rlib: true,
+            batch_validated: true,
+            kind: ModuleKind::Project,
             cancel_flag,
-            BUILD_TIMEOUT,
-        )?;
-    }
-
-    // Step 3: Copy the freshly built files into the private hot-load directory,
-    // so the host never loads from a slot other builds write to. The managed
-    // backend loads from where its build wrote, so its two paths are the same
-    // and the copy is skipped.
-    let mut stage_milliseconds = 0.0;
-    if matches!(
-        &project_config.backend,
-        ProjectModuleBackend::NativeLibrary { .. }
-    ) {
-        let stage_started_at = Instant::now();
-        // The project always produces an rlib, so a missing one is an error
-        // rather than a crate that simply has none.
-        let staged_artifacts = stage_build_outputs(
-            workspace_root,
-            (&build_output, &output_path),
-            Some((&rlib_build_output, &rlib_output)),
-            true,
-        )?;
-        stage_milliseconds = stage_started_at.elapsed().as_secs_f64() * 1000.0;
-
-        // Stamp the staged copies so a later run can tell them apart from
-        // anything another build writes to the same paths.
-        record_artifact_stamp(
-            workspace_root,
-            &project_config.name,
-            &project_config.watch_directory,
-            &project_config.build_command,
-            &staged_artifacts,
-        );
-
-        // Then check that the stamp still describes what is on disk. A compiler
-        // orphaned by an earlier cancellation writes into these shared slots,
-        // and what it writes must not be loaded as this build's output.
-        confirm_staged_artifacts(
-            workspace_root,
-            &project_config.name,
-            &project_config.watch_directory,
-            &project_config.build_command,
-            &staged_artifacts,
-        )?;
-    }
-
-    // Step 4: Check that the resolved artifact exists before reporting success.
-    //
-    // A successful process exit does not prove that the configuration points at
-    // the artifact the build produced. Checking the path here makes a loading
-    // failure name an output-directory mismatch instead of an opaque DLL or
-    // runtime failure later in the startup sequence.
-    if !output_path.exists() {
-        return Err(BuildError::OutputMissing {
-            path: output_path.display().to_string(),
-        });
-    }
-
-    analytics::record_module_artifact(
-        &project_config.name,
-        ModuleKind::Project,
-        stage_milliseconds,
-        workspace_root,
-        &output_path,
-    );
-
-    Ok(output_path)
+        },
+        ProjectModuleBackend::CSharp(_) => BuildSubject {
+            name: &project_config.name,
+            build_command: &build_command,
+            build_environment: &project_config.build_environment,
+            watch_directory: &project_config.watch_directory,
+            wrapper_manifest: None,
+            wrapper_path: &member_path,
+            build_output: &output_path,
+            hot_output: None,
+            rlib: None,
+            require_rlib: false,
+            batch_validated: false,
+            kind: ModuleKind::Project,
+            cancel_flag,
+        },
+    };
+    build_and_stage(workspace_root, &subject)
 }
 
 /// Copies one freshly built artifact into its private hot-load location.
@@ -2253,58 +2390,64 @@ pub(crate) fn build_extension_batch(
     let renderer_config = renderer_name.map(|renderer_name| {
         ExtensionConfig::located_workspace_member(workspace_root, renderer_name)
     });
-    let package_count = configs.len()
-        + usize::from(project_package.is_some())
-        + usize::from(renderer_config.is_some())
-        + usize::from(project_editor.is_some());
-    // One package has no fixed cost to share; its own step builds it.
-    if package_count < 2 {
-        return false;
-    }
 
-    let mut packages: Vec<String> = configs
+    // Every member the batch builds, in cargo's own order. `package` is what
+    // cargo selects with `-p`; `name` is what the capture, the log and the
+    // batch token use. One list keeps those three from drifting apart.
+    struct BatchMember<'a> {
+        package: String,
+        name: &'a str,
+        build_command: &'a [String],
+    }
+    let mut members: Vec<BatchMember<'_>> = configs
         .iter()
-        .map(|extension_config| extension_config.wrapper_library_name.clone())
+        .map(|extension_config| BatchMember {
+            package: extension_config.wrapper_library_name.clone(),
+            name: extension_config.name.as_str(),
+            build_command: extension_config.build_command.as_slice(),
+        })
         .collect();
-    if let Some(package) = &project_package {
-        packages.push(package.clone());
+    if let (Some(project), Some(package)) = (project, project_package.as_ref()) {
+        members.push(BatchMember {
+            package: package.clone(),
+            name: project.name.as_str(),
+            build_command: project.build_command.as_slice(),
+        });
     }
     if let Some(renderer_extension_config) = &renderer_config {
-        packages.push(renderer_extension_config.wrapper_library_name.clone());
+        members.push(BatchMember {
+            package: renderer_extension_config.wrapper_library_name.clone(),
+            name: renderer_extension_config.name.as_str(),
+            build_command: renderer_extension_config.build_command.as_slice(),
+        });
     }
     // The project's own editor crate shares the batch: it is an ordinary
     // wrapper build with a different root, and building it alone would pay
     // cargo's fixed cost a second time.
     if let Some(project_editor_config) = project_editor {
-        packages.push(project_editor_config.wrapper_library_name.clone());
+        members.push(BatchMember {
+            package: project_editor_config.wrapper_library_name.clone(),
+            name: project_editor_config.name.as_str(),
+            build_command: project_editor_config.build_command.as_slice(),
+        });
     }
+    // One package has no fixed cost to share; its own step builds it.
+    if members.len() < 2 {
+        return false;
+    }
+
+    let package_count = members.len();
+    let packages: Vec<String> = members
+        .iter()
+        .map(|member| member.package.clone())
+        .collect();
     let command = crate::config::host_cargo_command(&packages);
     // One capture entry per selected package, so the patch pipeline harvests
     // every module's `rustc` line from this single invocation.
-    let mut capture_entries: Vec<(&str, &[String])> = configs
+    let capture_entries: Vec<(&str, &[String])> = members
         .iter()
-        .map(|extension_config| {
-            (
-                extension_config.name.as_str(),
-                extension_config.build_command.as_slice(),
-            )
-        })
+        .map(|member| (member.name, member.build_command))
         .collect();
-    if let (Some(project), Some(_)) = (project, project_package.as_ref()) {
-        capture_entries.push((project.name.as_str(), project.build_command.as_slice()));
-    }
-    if let Some(renderer_extension_config) = &renderer_config {
-        capture_entries.push((
-            renderer_extension_config.name.as_str(),
-            renderer_extension_config.build_command.as_slice(),
-        ));
-    }
-    if let Some(project_editor_config) = project_editor {
-        capture_entries.push((
-            project_editor_config.name.as_str(),
-            project_editor_config.build_command.as_slice(),
-        ));
-    }
     info!(
         target: telemetry_target::HOT_RELOAD,
         modules = package_count,
@@ -2335,19 +2478,8 @@ pub(crate) fn build_extension_batch(
                 completed_at: SystemTime::now(),
                 names: Default::default(),
             };
-            for extension_config in configs {
-                validation.names.insert(extension_config.name.clone());
-            }
-            if let (Some(project), Some(_)) = (project, project_package.as_ref()) {
-                validation.names.insert(project.name.clone());
-            }
-            if let Some(renderer_extension_config) = &renderer_config {
-                validation
-                    .names
-                    .insert(renderer_extension_config.name.clone());
-            }
-            if let Some(project_editor_config) = project_editor {
-                validation.names.insert(project_editor_config.name.clone());
+            for member in &members {
+                validation.names.insert(member.name.to_owned());
             }
             with_batch_validation(|validation_slot| *validation_slot = Some(validation));
             true
@@ -2458,7 +2590,7 @@ pub(crate) fn build_extension(
 ) -> Result<PathBuf, BuildError> {
     // A startup build is reported through the announced build plan; a reload
     // build is logged here instead, and the suites wait for that line.
-    if !crate::build_progress::announce_build(&extension_config.name) {
+    if !crate::startup_progress::mark_building(&extension_config.name) {
         info!(
             target: telemetry_target::HOT_RELOAD,
             module = extension_config.name.as_str(),
@@ -2513,94 +2645,35 @@ pub(crate) fn build_extension(
     // same profile-driven `RUSTFLAGS` handling the project gets. An optimized
     // build must not inherit `-C prefer-dynamic`.
     //
-    // The generated wrapper is what the build command selects. While it is
-    // missing, cargo reports a feature error naming neither this module nor the
-    // cause (the anchor package it falls back to), so its absence is reported
-    // here instead.
+    // The generated wrapper is what the build command selects; [`build_and_stage`]
+    // reports it missing rather than letting cargo fail on a feature it cannot
+    // resolve.
     let wrapper_manifest = workspace_root
         .join(&extension_config.wrapper_directory)
         .join("Cargo.toml");
-    if !wrapper_manifest.is_file() {
-        return Err(BuildError::WrapperMissing {
-            name: extension_config.name.clone(),
-            path: extension_config.wrapper_directory.clone(),
-        });
-    }
-    //
-    // One batch invocation may already have built this module with the same
-    // flags (see [`build_extension_batch`]). The token covers that one startup
-    // load only. A reload finds no token and always builds, and a save newer
-    // than the batch invalidates it.
-    if !take_batch_validation(
-        &extension_config.name,
-        &workspace_root.join(&extension_config.watch_directory),
-    ) {
-        run_build_command(
-            workspace_root,
-            &extension_config.name,
-            &extension_config.build_command,
-            &crate::config::spawned_build_environment(),
-            Some(&[(
-                extension_config.name.as_str(),
-                extension_config.build_command.as_slice(),
-            )]),
+
+    build_and_stage(
+        workspace_root,
+        &BuildSubject {
+            name: &extension_config.name,
+            build_command: &extension_config.build_command,
+            build_environment: &crate::config::spawned_build_environment(),
+            watch_directory: &extension_config.watch_directory,
+            wrapper_manifest: Some(&wrapper_manifest),
+            wrapper_path: &extension_config.wrapper_directory,
+            build_output: &build_output,
+            hot_output: Some(&hot_output),
+            // A build that produced no rlib is not an error; it only leaves the
+            // fast path idle for that module.
+            rlib: rlib_build_output
+                .as_deref()
+                .map(|built| (built, rlib_output.as_path())),
+            require_rlib: false,
+            batch_validated: true,
+            kind: ModuleKind::Extension,
             cancel_flag,
-            BUILD_TIMEOUT,
-        )?;
-    }
-
-    // Stage the freshly built wrapper library into the hot-load directory under
-    // the extension's name. The shared per-crate slot may later hold a
-    // differently featured copy of the extension's dependency rlib, which is why
-    // the loadable artifact lives apart from it.
-    //
-    // The extension's rlib is staged beside it for the per-function fast path.
-    // A build that produced none is not an error; it only leaves the fast path
-    // idle for that module.
-    let stage_started_at = Instant::now();
-    let staged_artifacts = stage_build_outputs(
-        workspace_root,
-        (&build_output, &hot_output),
-        rlib_build_output
-            .as_deref()
-            .map(|built| (built, rlib_output.as_path())),
-        false,
-    )?;
-    let stage_milliseconds = stage_started_at.elapsed().as_secs_f64() * 1000.0;
-
-    // Stamp the staged copies so a later run can tell them apart from anything
-    // another build writes to the same paths.
-    record_artifact_stamp(
-        workspace_root,
-        &extension_config.name,
-        &extension_config.watch_directory,
-        &extension_config.build_command,
-        &staged_artifacts,
-    );
-
-    // The same recheck as the project path. The staged copy is loadable only if
-    // it is still the one this build wrote.
-    confirm_staged_artifacts(
-        workspace_root,
-        &extension_config.name,
-        &extension_config.watch_directory,
-        &extension_config.build_command,
-        &staged_artifacts,
-    )?;
-
-    if !hot_output.exists() {
-        return Err(BuildError::OutputMissing {
-            path: hot_output.display().to_string(),
-        });
-    }
-    analytics::record_module_artifact(
-        &extension_config.name,
-        ModuleKind::Extension,
-        stage_milliseconds,
-        workspace_root,
-        &hot_output,
-    );
-    Ok(hot_output)
+        },
+    )
 }
 
 /// Returns the platform-specific file name of a native library.
@@ -3218,5 +3291,65 @@ dependency = { path = "../dependency" }
     #[test]
     fn the_startup_batch_is_given_more_time_than_one_module() {
         assert!(STARTUP_BATCH_TIMEOUT > BUILD_TIMEOUT);
+    }
+
+    /// Every workspace member can be found by its package name, so a feature
+    /// list is never empty because the member sits outside the walk's reach.
+    #[test]
+    fn every_workspace_member_manifest_is_found_by_package_name() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let workspace_manifest = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
+            .expect("the workspace manifest is readable");
+        let workspace = workspace_manifest
+            .parse::<toml_edit::DocumentMut>()
+            .expect("the workspace manifest parses");
+        let members = workspace["workspace"]["members"]
+            .as_array()
+            .expect("the workspace manifest lists its members");
+
+        let mut checked = 0;
+        for member in members {
+            let pattern = member.as_str().expect("a member path");
+            for directory in member_directories(&workspace_root, pattern) {
+                let Some(package_name) = crate::config::declared_package_name(&directory) else {
+                    continue;
+                };
+                assert!(
+                    read_package_manifest(&workspace_root, &package_name).is_some(),
+                    "`{package_name}` is a workspace member its own manifest search cannot find"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 20,
+            "the walk should cover the workspace and found {checked} members"
+        );
+    }
+
+    /// The directories one workspace member pattern names, with each `*` standing
+    /// for the folders it matches under the segment before it.
+    fn member_directories(workspace_root: &Path, pattern: &str) -> Vec<PathBuf> {
+        let mut directories = vec![workspace_root.to_path_buf()];
+        for segment in pattern.split('/') {
+            let mut matched = Vec::new();
+            for directory in &directories {
+                let Some(prefix) = segment.strip_suffix('*') else {
+                    matched.push(directory.join(segment));
+                    continue;
+                };
+                let Ok(entries) = std::fs::read_dir(directory) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if entry.path().is_dir() && name.to_string_lossy().starts_with(prefix) {
+                        matched.push(entry.path());
+                    }
+                }
+            }
+            directories = matched;
+        }
+        directories
     }
 }

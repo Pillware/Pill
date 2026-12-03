@@ -89,26 +89,12 @@ mod loaded {
             /// engine-owned function pointers and vtables may still point into
             /// their code.
             old_libraries: Vec<NativeLibrary>,
-            /// Persistable component type names the last `pill_module_init`
-            /// registered. The next reload compares them to find types the new
-            /// generation no longer registers.
-            registered_type_names: Vec<String>,
-            /// The schema hash of each of those types, as the last
-            /// `pill_module_init` declared it. Comparing them with the world
-            /// finds the types whose layout another module's reload has
-            /// replaced since.
-            registered_schemas: Vec<(String, u64)>,
-            /// Resource ids the last `pill_module_init` registered, so a
-            /// resource the project stops owning can be dropped while the
-            /// image that holds its drop function is still mapped.
-            registered_resource_ids: Vec<pill_engine::ResourceId>,
-            /// Every component type name the last `pill_module_init`
-            /// registered, both plain and persistable.
+            /// What the generation this project is running declared.
             ///
             /// A module reload treats the project as a peer: a shared type the
-            /// project also declares is not the module's to retire, so before
-            /// a module drops a forgotten type it checks this set.
-            registered_component_names: Vec<String>,
+            /// project also declares is not the module's to retire, so before a
+            /// module drops a forgotten type it checks this set.
+            registrations: crate::reload::GenerationRegistrations,
         },
         /// A collectible managed runtime hosting the C# project assembly,
         /// with the in-process compiler that rebuilds it.
@@ -134,9 +120,9 @@ mod loaded {
         /// [`crate::reload::stale_components`].
         pub(crate) fn stale_components(&self, world: &pill_engine::World) -> Vec<String> {
             match self {
-                Self::Native {
-                    registered_schemas, ..
-                } => crate::reload::stale_components(world, registered_schemas),
+                Self::Native { registrations, .. } => {
+                    crate::reload::stale_components(world, &registrations.schemas)
+                }
                 Self::CSharp(_) => Vec::new(),
             }
         }
@@ -149,10 +135,7 @@ mod loaded {
         /// components are its own descriptor-defined set.
         pub(crate) fn component_names(&self) -> &[String] {
             match self {
-                Self::Native {
-                    registered_component_names,
-                    ..
-                } => registered_component_names,
+                Self::Native { registrations, .. } => &registrations.component_names,
                 Self::CSharp(_) => &[],
             }
         }
@@ -240,10 +223,9 @@ mod loaded {
                     Ok(Self::Native {
                         current: library,
                         old_libraries: Vec::new(),
-                        registered_type_names: generation_init.registered_type_names,
-                        registered_schemas: generation_init.registered_schemas,
-                        registered_resource_ids: generation_init.registered_resource_ids,
-                        registered_component_names: generation_init.component_names,
+                        registrations: crate::reload::GenerationRegistrations::from_init(
+                            generation_init,
+                        ),
                     })
                 }
                 // The managed runtime performs assembly discovery, component
@@ -286,17 +268,11 @@ mod loaded {
                 Self::Native {
                     current,
                     old_libraries,
-                    registered_type_names,
-                    registered_schemas,
-                    registered_resource_ids,
-                    registered_component_names,
+                    registrations,
                 } => reload_native(
                     current,
                     old_libraries,
-                    registered_type_names,
-                    registered_schemas,
-                    registered_resource_ids,
-                    registered_component_names,
+                    registrations,
                     peer_component_names,
                     engine,
                     engine_api,
@@ -608,10 +584,7 @@ mod loaded {
     fn reload_native(
         current: &mut NativeLibrary,
         old_libraries: &mut Vec<NativeLibrary>,
-        registered_type_names: &mut Vec<String>,
-        registered_schemas: &mut Vec<(String, u64)>,
-        registered_resource_ids: &mut Vec<pill_engine::ResourceId>,
-        registered_component_names: &mut Vec<String>,
+        registrations: &mut crate::reload::GenerationRegistrations,
         peer_component_names: &[String],
         engine: &mut Engine,
         engine_api: &EngineApi,
@@ -633,9 +606,7 @@ mod loaded {
             owner: SystemOwner::PROJECT,
             current,
             old_libraries,
-            registered_type_names,
-            registered_schemas,
-            registered_resource_ids,
+            registrations,
             peer_component_names,
             layout_record: crate::layout_record::LayoutRecordTarget::new(
                 workspace_root,
@@ -658,7 +629,7 @@ mod loaded {
 
         // Step 2: The swapped generation's declarations replace the previous
         // set, so a later module reload asks about the project as it stands.
-        *registered_component_names = commit.exposed_component_names;
+        registrations.component_names = commit.exposed_component_names;
         true
     }
 }

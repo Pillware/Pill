@@ -216,8 +216,12 @@ impl Gamepads {
             );
             return;
         };
+        // The slot count and `PlayerId::ALL` are one table today; a pad is
+        // ignored rather than placed in a slot no player names.
+        let Some(player) = PlayerId::from_index(index) else {
+            return;
+        };
         self.slots[index] = Some(gamepad_id);
-        let player = PlayerId::ALL[index];
         if let Some(gamepad_context) = &self.gamepad_context {
             info!(
                 target: telemetry_target::ENGINE,

@@ -32,6 +32,9 @@ use std::collections::BTreeMap;
 use pill_csharp_bridge::{snake_to_pascal, ResolvedMirrorMethod};
 use pill_engine::component_registry::{PillValueTypeDescriptor, MIRROR_TYPE_ROW};
 
+// Current crate
+use super::mirror_vocabulary::{last_segment, primitive};
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -284,34 +287,9 @@ fn crate_namespace(type_name: &str) -> String {
         .to_string()
 }
 
-/// The last `::` segment of a Rust path.
-fn last_segment(type_name: &str) -> &str {
-    type_name.rsplit("::").next().unwrap_or(type_name)
-}
-
 // =============================================================================
 // Primitive Vocabulary
 // =============================================================================
-
-/// The C# type and width of a primitive tag.
-fn primitive(tag: &str) -> Option<(&'static str, usize)> {
-    Some(match tag {
-        "u8" => ("byte", 1),
-        "u16" => ("ushort", 2),
-        "u32" => ("uint", 4),
-        "u64" => ("ulong", 8),
-        "i8" => ("sbyte", 1),
-        "i16" => ("short", 2),
-        "i32" => ("int", 4),
-        "i64" => ("long", 8),
-        "f32" => ("float", 4),
-        "f64" => ("double", 8),
-        "bool" => ("bool", 1),
-        "usize" => ("nuint", 8),
-        "isize" => ("nint", 8),
-        _ => return None,
-    })
-}
 
 /// The byte offset and C# type of each element in a tuple of primitives,
 /// packed the same way `pill_engine_macros`'s `tuple_layout` packs them.
@@ -323,11 +301,11 @@ fn tuple_layout(elements: &[&str]) -> Result<Vec<(usize, &'static str)>, String>
     let mut cursor = 0usize;
     let mut layout = Vec::new();
     for element in elements {
-        let (csharp, width) = primitive(element)
+        let spelling = primitive(element)
             .ok_or_else(|| format!("tuple element `{element}` is not a primitive"))?;
-        cursor = cursor.div_ceil(width) * width;
-        layout.push((cursor, csharp));
-        cursor += width;
+        cursor = cursor.div_ceil(spelling.size) * spelling.size;
+        layout.push((cursor, spelling.argument_type));
+        cursor += spelling.size;
     }
     Ok(layout)
 }
@@ -383,8 +361,11 @@ fn lower_argument(tag: &str, name: &str, scope: &MirrorScope) -> Result<CsArgume
             forward_expression: forward,
         })
     };
-    if let Some((csharp, _)) = primitive(tag) {
-        return simple(format!("{csharp} {name}"), format!("__call.Push({name});"));
+    if let Some(spelling) = primitive(tag) {
+        return simple(
+            format!("{} {name}", spelling.argument_type),
+            format!("__call.Push({name});"),
+        );
     }
     if tag == "str" {
         return simple(
@@ -406,9 +387,12 @@ fn lower_argument(tag: &str, name: &str, scope: &MirrorScope) -> Result<CsArgume
         );
     }
     if let Some(element) = tag.strip_prefix("slice:") {
-        if let Some((csharp, _)) = primitive(element) {
+        if let Some(spelling) = primitive(element) {
             return simple(
-                format!("global::System.ReadOnlySpan<{csharp}> {name}"),
+                format!(
+                    "global::System.ReadOnlySpan<{}> {name}",
+                    spelling.argument_type
+                ),
                 format!("__call.PushSpan({name});"),
             );
         }
@@ -448,9 +432,9 @@ fn lower_argument(tag: &str, name: &str, scope: &MirrorScope) -> Result<CsArgume
         return Err(format!("unsupported slice element tag `{element}`"));
     }
     if let Some(payload_tag) = tag.strip_prefix("option:") {
-        if let Some((csharp, _)) = primitive(payload_tag) {
+        if let Some(spelling) = primitive(payload_tag) {
             return simple(
-                format!("{csharp}? {name}"),
+                format!("{}? {name}", spelling.argument_type),
                 format!("__call.PushOptional({name});"),
             );
         }
@@ -599,10 +583,10 @@ fn lower_result(tag: &str, scope: &MirrorScope) -> Result<CsResult, String> {
     if tag.is_empty() {
         return plain("void".to_string(), String::new());
     }
-    if let Some((csharp, _)) = primitive(tag) {
+    if let Some(spelling) = primitive(tag) {
         return plain(
-            csharp.to_string(),
-            format!("return __call.Result<{csharp}>();"),
+            spelling.argument_type.to_string(),
+            format!("return __call.Result<{}>();", spelling.argument_type),
         );
     }
     if tag == "str" {
@@ -657,10 +641,13 @@ fn lower_result(tag: &str, scope: &MirrorScope) -> Result<CsResult, String> {
     if let Some(payload_tag) = tag.strip_prefix("option:") {
         // An optional result keeps its payload in the second 16-byte slot,
         // behind the presence flag in the first.
-        if let Some((csharp, _)) = primitive(payload_tag) {
+        if let Some(spelling) = primitive(payload_tag) {
             return plain(
-                format!("{csharp}?"),
-                format!("return __call.ResultPresent() ? __call.ResultAt<{csharp}>(16) : null;"),
+                format!("{}?", spelling.argument_type),
+                format!(
+                    "return __call.ResultPresent() ? __call.ResultAt<{}>(16) : null;",
+                    spelling.argument_type
+                ),
             );
         }
         if let Some(asset) = payload_tag.strip_prefix("handle:") {
@@ -706,12 +693,6 @@ fn lower_result(tag: &str, scope: &MirrorScope) -> Result<CsResult, String> {
 // Members
 // =============================================================================
 
-/// The C# parameter name for one argument: the Rust name, or the positional
-/// `arg<index>` when that name is blank or a C# keyword.
-fn parameter_name(index: usize, rust_name: &str) -> String {
-    super::codegen::csharp_parameter_name(index, rust_name)
-}
-
 /// Writes the C# member, or members, for one mirrored function.
 ///
 /// # Errors
@@ -738,8 +719,12 @@ pub(super) fn emit_member(
     let mut forwards = Vec::new();
     for (index, tag) in method.arg_tags.iter().enumerate() {
         let rust_name = method.arg_names.get(index).map_or("", String::as_str);
-        let argument = lower_argument(tag, &parameter_name(index, rust_name), scope)
-            .map_err(|error| format!("{}: {error}", function_label()))?;
+        let argument = lower_argument(
+            tag,
+            &super::codegen::csharp_parameter_name(index, rust_name),
+            scope,
+        )
+        .map_err(|error| format!("{}: {error}", function_label()))?;
         declarations.push(argument.declaration);
         pushes.push(argument.push_statements);
         forwards.push(argument.forward_expression);
@@ -947,7 +932,7 @@ pub(super) fn emit_declared_type(
         }
         MirrorKind::Enum => {
             let representation = primitive(&declared.row.return_tag)
-                .map(|(csharp, _)| csharp)
+                .map(|spelling| spelling.argument_type)
                 .ok_or_else(|| {
                     format!(
                         "enum `{}` has unsupported representation `{}`",

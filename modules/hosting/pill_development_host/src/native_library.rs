@@ -1304,9 +1304,6 @@ impl NativeLibrary {
     /// called. Checking which operations a mirror really needs is left to the
     /// codegen, which knows the field's kind.
     pub(crate) fn field_accessors(&self) -> Vec<ResolvedFieldAccessor> {
-        let Some(library) = self.library.as_ref() else {
-            return Vec::new();
-        };
         let descriptors = self.fetch_descriptors(
             PillFieldAccessorDescriptor {
                 type_name: "",
@@ -1328,13 +1325,9 @@ impl NativeLibrary {
             if symbol.is_empty() {
                 return None;
             }
-            // SAFETY: `library.get` looks the exported trampoline up by name,
-            // and the symbol is read as its address, never called through this
-            // handle. The module stays mapped because `library` is borrowed
-            // from this `NativeLibrary`.
-            unsafe { library.get::<usize>(symbol.as_bytes()) }
-                .ok()
-                .map(|symbol| *symbol)
+            // SAFETY: the symbol is a trampoline the codegen exports, read as
+            // its address and never called through this handle.
+            unsafe { self.resolve_export::<usize>(symbol.as_bytes()) }
         };
 
         let mut resolved_accessors: Vec<ResolvedFieldAccessor> = Vec::new();
@@ -1645,7 +1638,6 @@ impl NativeLibrary {
     ///
     /// `T` must be the export's exact function-pointer type. The pointer is
     /// valid only while this library stays mapped.
-    #[cfg_attr(not(feature = "rendering"), allow(dead_code))]
     pub(crate) unsafe fn resolve_export<T: Copy>(&self, name: &[u8]) -> Option<T> {
         let library = self.library.as_ref()?;
         // SAFETY: the caller states that `T` is the export's type. The copy of
@@ -1673,22 +1665,17 @@ impl NativeLibrary {
         address: usize,
         signature: &str,
     ) -> Result<bool, String> {
-        let Some(library) = self.library.as_ref() else {
-            return Ok(false);
-        };
         // Looks the export up when it is needed instead of at load time. Only
         // an artifact whose crate opted into hot patching exports it, and a
         // patch is rare enough that the extra lookup costs nothing.
         //
-        // SAFETY: the symbol is looked up by the name the `#[pill_module]` and
-        // `#[pill_project]` macros generate, with the signature those macros
-        // define. The returned pointer stays valid because `library` keeps the
-        // module mapped for this `NativeLibrary`'s lifetime.
-        let install: Symbol<PlainFunctionInstallFn> =
-            match unsafe { library.get(PLAIN_FUNCTION_INSTALL_SYMBOL) } {
-                Ok(symbol) => symbol,
-                Err(_) => return Ok(false),
-            };
+        // SAFETY: the symbol is the one the `#[pill_module]` and
+        // `#[pill_project]` macros export, with the signature they define.
+        let Some(install) = (unsafe {
+            self.resolve_export::<PlainFunctionInstallFn>(PLAIN_FUNCTION_INSTALL_SYMBOL)
+        }) else {
+            return Ok(false);
+        };
 
         let name = std::ffi::CString::new(qualified_name)
             .map_err(|_| "the function path contains an interior NUL".to_string())?;
@@ -1717,11 +1704,9 @@ impl NativeLibrary {
     /// happens to be a leaf, or whether nothing in the artifact is reachable by
     /// that route. Returns `None` when the artifact exports no such report.
     pub(crate) fn extent_coverage(&self) -> Option<(usize, usize)> {
-        let library = self.library.as_ref()?;
-        // SAFETY: the symbol is looked up by the name the ABI macros generate,
-        // with the signature they define, in a module this handle keeps mapped.
-        let coverage: Symbol<ExtentCoverageFn> =
-            unsafe { library.get(EXTENT_COVERAGE_SYMBOL) }.ok()?;
+        // SAFETY: the symbol is the one the ABI macros export, with the
+        // signature they define.
+        let coverage = unsafe { self.resolve_export::<ExtentCoverageFn>(EXTENT_COVERAGE_SYMBOL) }?;
         // SAFETY: the export takes no arguments and only reads static tables.
         let packed = unsafe { coverage() };
         Some(((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize))
@@ -1740,12 +1725,9 @@ impl NativeLibrary {
     /// Returns `None` when the artifact exports no address resolver or has no
     /// entry for the name.
     pub(crate) fn function_address(&self, qualified_name: &str) -> Option<(usize, Option<String>)> {
-        let library = self.library.as_ref()?;
-        // SAFETY: the symbol is looked up by the name the ABI macros generate,
-        // with the signature they define. The pointer stays valid because
-        // `library` keeps the module mapped for this `NativeLibrary`'s lifetime.
-        let resolve: Symbol<FunctionAddressFn> =
-            unsafe { library.get(FUNCTION_ADDRESS_SYMBOL) }.ok()?;
+        // SAFETY: the symbol is the one the ABI macros export, with the
+        // signature they define.
+        let resolve = unsafe { self.resolve_export::<FunctionAddressFn>(FUNCTION_ADDRESS_SYMBOL) }?;
         let name = std::ffi::CString::new(qualified_name).ok()?;
         let mut signature_pointer: *const u8 = std::ptr::null();
         let mut signature_length: usize = 0;
@@ -1778,18 +1760,13 @@ impl NativeLibrary {
     /// Returns `Ok(true)` when this artifact emptied the slot. Returns
     /// `Ok(false)` when it declares no such function or exports no resolver.
     pub(crate) fn reset_plain_function(&self, qualified_name: &str) -> Result<bool, String> {
-        let Some(library) = self.library.as_ref() else {
+        // SAFETY: the symbol is the one the `#[pill_module]` and
+        // `#[pill_project]` macros export, with the signature they define.
+        let Some(reset) =
+            (unsafe { self.resolve_export::<PlainFunctionResetFn>(PLAIN_FUNCTION_RESET_SYMBOL) })
+        else {
             return Ok(false);
         };
-        // SAFETY: the symbol is looked up by the name the `#[pill_module]` and
-        // `#[pill_project]` macros generate, with the signature those macros
-        // define. The returned pointer stays valid because `library` keeps the
-        // module mapped for this `NativeLibrary`'s lifetime.
-        let reset: Symbol<PlainFunctionResetFn> =
-            match unsafe { library.get(PLAIN_FUNCTION_RESET_SYMBOL) } {
-                Ok(symbol) => symbol,
-                Err(_) => return Ok(false),
-            };
 
         let name = std::ffi::CString::new(qualified_name)
             .map_err(|_| "the function path contains an interior NUL".to_string())?;

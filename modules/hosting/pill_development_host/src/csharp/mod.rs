@@ -40,6 +40,7 @@ mod fast_compile;
 /// The C# members, object classes, enums and resource markers generated from
 /// a module's mirror descriptors.
 mod mirror_codegen;
+mod mirror_vocabulary;
 
 // =============================================================================
 // Re-exports

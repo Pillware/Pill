@@ -315,13 +315,15 @@ pub(crate) fn generate_components_csharp(
                 &component.fields,
                 component.size,
                 component.align,
-                value_types,
-                &mut nested_definitions,
-                methods,
                 &rust_type_name,
-                accessors,
-                &rust_type_name,
-                &scope,
+                Some(&rust_type_name),
+                &mut StructEmitContext {
+                    value_types,
+                    emitted_structs: &mut nested_definitions,
+                    methods,
+                    accessors,
+                    scope: &scope,
+                },
             )?
         };
         component_blocks.push((namespace.to_string(), component_struct_text));
@@ -352,13 +354,15 @@ pub(crate) fn generate_components_csharp(
             value_type.fields,
             value_type.size,
             value_type.align,
-            value_types,
-            &mut nested_definitions,
-            methods,
             value_type.type_name,
-            &[],
-            "",
-            &scope,
+            None,
+            &mut StructEmitContext {
+                value_types,
+                emitted_structs: &mut nested_definitions,
+                methods,
+                accessors: &[],
+                scope: &scope,
+            },
         )?;
         nested_definitions.push(EmittedStruct {
             qualified: value_type.type_name.to_string(),
@@ -491,15 +495,32 @@ fn emit_blob_component(name: &str, size: usize, align: usize) -> Result<String, 
 /// instead. Nested definitions are added to `emitted_structs` in dependency
 /// order.
 ///
-/// `owner_type_name` is the component's Rust type name when the struct mirrors
-/// a component row, which turns on the heap-field accessor members. It is empty
-/// for a `PillMirror` value type. The many parameters are the descriptor fields
-/// plus the recursion context; clippy's argument threshold is lower than their
-/// count.
+/// The values every level of the mirror's recursion shares.
 ///
-/// `qualified` is the Rust path that mirrored methods resolve against. A
-/// component row passes its own name, so `#[pill_mirror_impl]` methods attach
-/// to it just as they attach to a `PillMirror` value type.
+/// A `struct:` field is emitted by calling [`emit_typed_struct`] again, so each
+/// level needs the same five values; carrying them as one means a recursive
+/// call cannot pass them out of order.
+struct StructEmitContext<'a> {
+    /// The module's registered value types, which a `struct:` field resolves
+    /// against.
+    value_types: &'a [PillValueTypeDescriptor],
+    /// Definitions emitted so far, in dependency order.
+    emitted_structs: &'a mut Vec<EmittedStruct>,
+    /// The module's mirrored methods, which attach to the type they name.
+    methods: &'a [ResolvedMirrorMethod],
+    /// The module's heap-field accessor trampolines.
+    accessors: &'a [ResolvedFieldAccessor],
+    /// What a declared Rust path resolves to in C#.
+    scope: &'a mirror_codegen::MirrorScope,
+}
+
+/// `owner_type_name` is the component's Rust type name when the struct mirrors
+/// a component row, which turns on the heap-field accessor members. It is
+/// `None` for a `PillMirror` value type. `qualified` is the Rust path that
+/// mirrored methods resolve against; a component row passes its own name, so
+/// `#[pill_mirror_impl]` methods attach to it just as they attach to a
+/// `PillMirror` value type. The five values every level of the recursion shares
+/// travel in one [`StructEmitContext`].
 ///
 /// # Errors
 ///
@@ -510,19 +531,14 @@ fn emit_blob_component(name: &str, size: usize, align: usize) -> Result<String, 
 /// type collides on its C# name or disagrees with the field using it; a
 /// mirrored member cannot be lowered; or no free range is left for the
 /// alignment pad.
-#[allow(clippy::too_many_arguments)]
 fn emit_typed_struct(
     name: &str,
     fields: &[ComponentFieldDescriptor],
     size: usize,
     align: usize,
-    value_types: &[PillValueTypeDescriptor],
-    emitted_structs: &mut Vec<EmittedStruct>,
-    methods: &[ResolvedMirrorMethod],
     qualified: &str,
-    accessors: &[ResolvedFieldAccessor],
-    owner_type_name: &str,
-    scope: &mirror_codegen::MirrorScope,
+    owner_type_name: Option<&str>,
+    context: &mut StructEmitContext<'_>,
 ) -> Result<String, String> {
     if align > 8 {
         return Err(format!(
@@ -617,7 +633,7 @@ fn emit_typed_struct(
             .strip_prefix("struct:Handle<")
             .and_then(|asset| asset.strip_suffix('>'))
             .filter(|_| element_size == 8)
-            .and_then(|asset| scope.typed_handle(asset));
+            .and_then(|asset| context.scope.typed_handle(asset));
         let cs_type = if let Some((cs, _, _)) = cs_primitive(base_tag) {
             cs.to_string()
         } else if base_tag == "entity" && element_size == std::mem::size_of::<pill_engine::Entity>()
@@ -643,10 +659,10 @@ fn emit_typed_struct(
                 qualified,
                 element_size,
                 element_align,
-                value_types,
-                emitted_structs,
-                methods,
-                scope,
+                context.value_types,
+                context.emitted_structs,
+                context.methods,
+                context.scope,
             )?
         } else {
             return Err(format!(
@@ -741,20 +757,17 @@ fn emit_typed_struct(
     // that call the Rust implementation through its trampoline: instance
     // methods when they take a receiver, static ones when they do not.
     if !qualified.is_empty() {
-        struct_text.push_str(&emit_value_type_methods(qualified, methods, scope)?);
+        struct_text.push_str(&emit_value_type_methods(
+            qualified,
+            context.methods,
+            context.scope,
+        )?);
     }
     // Heap-field accessors, for components only: a value type never carries a
-    // container field, so an empty owner type means there is nothing to write.
-    if !owner_type_name.is_empty() {
+    // container field, so no owner type means there is nothing to write.
+    if let Some(owner_name) = owner_type_name {
         struct_text.push_str(&emit_heap_field_accessors(
-            name,
-            owner_type_name,
-            fields,
-            value_types,
-            emitted_structs,
-            methods,
-            accessors,
-            scope,
+            name, owner_name, fields, context,
         )?);
     }
     struct_text.push_str("}\n");
@@ -813,13 +826,15 @@ fn emit_nested_struct(
                 descriptor.fields,
                 descriptor.size,
                 descriptor.align,
-                value_types,
-                emitted_structs,
-                methods,
                 descriptor.type_name,
-                &[],
-                "",
-                scope,
+                None,
+                &mut StructEmitContext {
+                    value_types,
+                    emitted_structs: &mut *emitted_structs,
+                    methods,
+                    accessors: &[],
+                    scope,
+                },
             )?
         }
         None => emit_opaque_struct(&cs_name, size, align)?,
@@ -1026,174 +1041,155 @@ fn value_type_namespaces(
     namespaces_by_type_name
 }
 
-/// Writes the C# members that reach a component's heap-owning fields.
+/// What one container field contributes to its struct's C# text.
+struct ContainerMembers {
+    /// Read-only members, written on the row type.
+    members: String,
+    /// Members that change the container's header, written on the row-ref type
+    /// because a copy of the value type would reallocate through the copy.
+    mutators: String,
+    /// Trampoline slots the members call, declared once per struct.
+    bound_declarations: Vec<String>,
+    /// Where `EnsureAccessorsBound()` assigns those slots.
+    bound_assignments: Vec<String>,
+}
+
+/// One container field, as its members are written.
+struct ContainerField<'a> {
+    /// The component's C# name, used in the doc examples and mutator notes.
+    cs_name: &'a str,
+    /// The component's Rust type name, which the trampoline lookup is keyed by.
+    type_name: &'a str,
+    /// The field's layout descriptor.
+    field: &'a ComponentFieldDescriptor,
+    /// The trampolines its module published. Owned because the recursive
+    /// arms need the context mutably while the members are written.
+    accessor: ResolvedFieldAccessor,
+    /// The field's PascalCase name, from which the member names are built.
+    pascal: String,
+    /// The field's camelCase name, from which the slot names are built.
+    camel: String,
+}
+
+impl ContainerField<'_> {
+    /// The static slot that holds one operation's trampoline address.
+    fn slot(&self, operation: &str) -> String {
+        format!("_{}{}Address", self.camel, snake_to_pascal(operation))
+    }
+
+    /// The name the module published one operation under.
+    fn operation(&self, operation: &str) -> String {
+        crate::csharp::accessor_operation_name(&self.accessor.field_name, operation)
+    }
+
+    /// The declaration of one slot, as it appears in the struct body.
+    fn slot_declaration(&self, slot: &str) -> String {
+        format!("    private static global::TracyLive.MirrorTrampoline {slot};")
+    }
+
+    /// The assignment of one slot inside `EnsureAccessorsBound`.
+    fn slot_assignment(&self, slot: &str, operation: &str) -> String {
+        format!(
+            "        {slot} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{operation}\");",
+            type_name = self.type_name
+        )
+    }
+}
+
+/// Refuses a container field whose module published no trampoline for one of
+/// the operations its members call.
 ///
-/// A `Vec<E>` field becomes a count, a read-only span, a writable span and a
-/// resize method. A `DynamicBuffer<E>` field becomes a count and two spans
-/// that read straight out of the row, plus a resize method. A `Vec<String>`
-/// field becomes a count, element get and set, an append and a resize - one
-/// boundary call per element, never a span. A `String` field becomes a getter
-/// and a setter.
+/// The generated members call these trampolines. A missing one would fail when
+/// C# calls it instead of when the project builds, so it is refused here.
+fn require_trampoline(
+    cs_name: &str,
+    field_name: &str,
+    operation: &str,
+    present: bool,
+) -> Result<(), String> {
+    if present {
+        return Ok(());
+    }
+    Err(format!(
+        "field `{field_name}` of `{cs_name}` needs a `{operation}` trampoline but its module \
+         published none; rebuild the module so the derive's accessors are exported"
+    ))
+}
+
+/// The `Resize` member every growable container gets.
 ///
-/// A member that calls native code passes the row's address to the module's
-/// trampoline through a `MirrorMethods.Invoke*` helper, so the buffer is read
-/// and written where it lives: one boundary call per member use, none per
-/// element. Those calls go through raw C-ABI function pointers, with no
-/// delegate stub and no marshalling layer. The trampoline addresses come from
-/// a per-struct `EnsureAccessorsBound()` cache keyed on
-/// `MirrorMethods.Generation`: a reload maps the declaring module at a fresh
-/// base address, so the addresses from the previous bind would dangle. All of
-/// it stays safe C#, so the reloadable project assembly needs no
-/// `AllowUnsafeBlocks`.
-///
-/// Read-only members stay on the value type; the ones that call native code
-/// address it with `MirrorMethods.AddressOf(ref Unsafe.AsRef(in this))`.
-/// Reading through a copy reads the same container header, so a copy is
-/// harmless there.
-///
-/// The members that MUTATE a container header - every `Resize`, `Set` and
-/// `Push`, each of which reallocates through the address it is handed - are
-/// written on a nested `ref struct {Name}RowRef` instead, bound once to the
-/// live row with `Bind(ref row)`. A C# struct is copied on assignment, so a
-/// mutator on the value type would reallocate through the copy and leave the
-/// live row pointing at the freed block. On the row-ref type that call does
-/// not compile, and copying the handle copies only a pointer.
-///
-/// Every span is a loan, not ownership: resizing or replacing the container
-/// makes it invalid, as growing a Rust `Vec` makes its earlier slices invalid.
-///
-/// The parameters are the descriptor fields plus the recursion context, as in
-/// [`emit_typed_struct`]; clippy's threshold is below the (internal)
-/// signature's size.
+/// Three kinds write this member and differ only in what a new element is, so
+/// the trampoline call shape lives here once.
+fn resize_mutator(
+    cs_name: &str,
+    field_name: &str,
+    pascal: &str,
+    resize_address: &str,
+    new_element_note: &str,
+    extra_note: &str,
+) -> String {
+    format!(
+        r#"
+        /// Resize `{field}` to `count` elements; {new_element_note}
+{extra_note}        /// Mutating member: reach it through `{cs_name}RowRef.Bind`.
+        public void Resize{pascal}(int count)
+        {{
+            global::TracyLive.MirrorMethods.InvokeResize({resize_address}, _row, count);
+        }}
+"#,
+        field = field_name,
+        cs_name = cs_name,
+        pascal = pascal,
+        resize_address = resize_address,
+    )
+}
+
+/// The members one `Vec<String>` field receives.
 ///
 /// # Errors
 ///
-/// Returns a message when a container field has no published accessor; when the
-/// accessor's kind or element tag disagrees with the field; when a trampoline
-/// the generated members call was not published; or when a span's element type
-/// cannot be resolved.
-#[allow(clippy::too_many_arguments)]
-fn emit_heap_field_accessors(
-    cs_name: &str,
-    type_name: &str,
-    fields: &[ComponentFieldDescriptor],
-    value_types: &[PillValueTypeDescriptor],
-    emitted_structs: &mut Vec<EmittedStruct>,
-    methods: &[ResolvedMirrorMethod],
-    accessors: &[ResolvedFieldAccessor],
-    scope: &mirror_codegen::MirrorScope,
-) -> Result<String, String> {
-    // Step 1: collect the heap-owning fields, in layout order like the typed
-    // fields, so a regenerated mirror keeps the same member order.
-    let mut containers: Vec<&ComponentFieldDescriptor> = fields
-        .iter()
-        .filter(|field| is_heap_owned_tag(field.type_tag))
-        .collect();
-    if containers.is_empty() {
-        return Ok(String::new());
+/// Returns a message when the module published no accessor for the field, when
+/// that accessor is not a `vecstring`, or when one of the trampolines the
+/// members call is missing.
+fn emit_vec_string_members(container: &ContainerField<'_>) -> Result<ContainerMembers, String> {
+    let cs_name = container.cs_name;
+    let field = container.field;
+    let pascal = &container.pascal;
+    let accessor = &container.accessor;
+    if accessor.kind != "vecstring" {
+        return Err(format!(
+            "field `{}` of `{cs_name}` is a `Vec<String>` but its module published a `{}` accessor",
+            field.name, accessor.kind
+        ));
     }
-    containers.sort_by_key(|field| field.offset);
-
-    // Trampoline addresses gathered while the fields are written, turned into
-    // one `EnsureAccessorsBound()` per struct at the end.
-    let mut bound_declarations: Vec<String> = Vec::new();
-    let mut bound_assignments: Vec<String> = Vec::new();
-
-    // The first container's PascalCase name, used in the row-ref type's doc
-    // example.
-    let example_pascal = snake_to_pascal(containers[0].name);
-
-    let mut members = String::new();
-    // Header-mutating members, written on the nested row-ref type at the end.
-    let mut mutators = String::new();
-    // Step 2: write each container's read-only members and record the
-    // trampoline slots they call.
-    for field in containers {
-        let Some(accessor) = accessors
-            .iter()
-            .find(|accessor| accessor.type_name == type_name && accessor.field_name == field.name)
-        else {
-            return Err(format!(
-                "component `{cs_name}` declares container field `{}` but its module published \
-                 no accessor for it; rebuild the module so the derive's trampolines are exported",
-                field.name
-            ));
-        };
-        let pascal = snake_to_pascal(field.name);
-        let camel = snake_to_camel(field.name);
-        let view_operation = crate::csharp::accessor_operation_name(&accessor.field_name, "view");
-        // The generated members call these trampolines. A missing one would
-        // fail when C# calls it instead of when the project builds, so refuse
-        // here.
-        let require = |operation: &str, present: bool| -> Result<(), String> {
-            if present {
-                Ok(())
-            } else {
-                Err(format!(
-                    "field `{}` of `{cs_name}` needs a `{operation}` trampoline but its module \
-                     published none; rebuild the module so the derive's accessors are exported",
-                    field.name
-                ))
-            }
-        };
-
-        if field.type_tag == "vec:string" {
-            if accessor.kind != "vecstring" {
-                return Err(format!(
-                    "field `{}` of `{cs_name}` is a `Vec<String>` but its module published a `{}` accessor",
-                    field.name, accessor.kind
-                ));
-            }
-            require("view", accessor.view_address.is_some())?;
-            require("item", accessor.item_address.is_some())?;
-            require("set_item", accessor.set_item_address.is_some())?;
-            require("push", accessor.push_address.is_some())?;
-            require("resize", accessor.resize_address.is_some())?;
-            let item_operation =
-                crate::csharp::accessor_operation_name(&accessor.field_name, "item");
-            let set_item_operation =
-                crate::csharp::accessor_operation_name(&accessor.field_name, "set_item");
-            let push_operation =
-                crate::csharp::accessor_operation_name(&accessor.field_name, "push");
-            let resize_operation =
-                crate::csharp::accessor_operation_name(&accessor.field_name, "resize");
-            let view_address = format!("_{camel}ViewAddress");
-            let item_address = format!("_{camel}ItemAddress");
-            let set_item_address = format!("_{camel}SetItemAddress");
-            let push_address = format!("_{camel}PushAddress");
-            let resize_address = format!("_{camel}ResizeAddress");
-            bound_declarations.push(format!(
-                "    private static global::TracyLive.MirrorTrampoline {view_address};"
-            ));
-            bound_declarations.push(format!(
-                "    private static global::TracyLive.MirrorTrampoline {item_address};"
-            ));
-            bound_declarations.push(format!(
-                "    private static global::TracyLive.MirrorTrampoline {set_item_address};"
-            ));
-            bound_declarations.push(format!(
-                "    private static global::TracyLive.MirrorTrampoline {push_address};"
-            ));
-            bound_declarations.push(format!(
-                "    private static global::TracyLive.MirrorTrampoline {resize_address};"
-            ));
-            bound_assignments.push(format!(
-                "        {view_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{view_operation}\");"
-            ));
-            bound_assignments.push(format!(
-                "        {item_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{item_operation}\");"
-            ));
-            bound_assignments.push(format!(
-                "        {set_item_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{set_item_operation}\");"
-            ));
-            bound_assignments.push(format!(
-                "        {push_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{push_operation}\");"
-            ));
-            bound_assignments.push(format!(
-                "        {resize_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{resize_operation}\");"
-            ));
-            members.push_str(&format!(
-                r#"
+    for (operation, present) in [
+        ("view", accessor.view_address.is_some()),
+        ("item", accessor.item_address.is_some()),
+        ("set_item", accessor.set_item_address.is_some()),
+        ("push", accessor.push_address.is_some()),
+        ("resize", accessor.resize_address.is_some()),
+    ] {
+        require_trampoline(cs_name, field.name, operation, present)?;
+    }
+    let view_address = container.slot("view");
+    let item_address = container.slot("item");
+    let set_item_address = container.slot("set_item");
+    let push_address = container.slot("push");
+    let resize_address = container.slot("resize");
+    let mut bound_declarations = Vec::new();
+    let mut bound_assignments = Vec::new();
+    for (slot, operation) in [
+        (&view_address, "view"),
+        (&item_address, "item"),
+        (&set_item_address, "set_item"),
+        (&push_address, "push"),
+        (&resize_address, "resize"),
+    ] {
+        bound_declarations.push(container.slot_declaration(slot));
+        bound_assignments.push(container.slot_assignment(slot, &container.operation(operation)));
+    }
+    let members = format!(
+        r#"
     /// Number of strings in `{field}` (Rust `Vec<String>`).
     public readonly int {pascal}Count
     {{
@@ -1216,13 +1212,13 @@ fn emit_heap_field_accessors(
         return global::TracyLive.ComponentViews.ToUtf8String(view);
     }}
 "#,
-                field = field.name,
-                pascal = pascal,
-                view_address = view_address,
-                item_address = item_address,
-            ));
-            mutators.push_str(&format!(
-                r#"
+        field = field.name,
+        pascal = pascal,
+        view_address = view_address,
+        item_address = item_address,
+    );
+    let mut mutators = format!(
+        r#"
         /// Replace element `index` of `{field}` with `value`, encoded as UTF-8.
         /// Mutating member: reach it through `{cs_name}RowRef.Bind`.
         public void Set{pascal}(int index, string value)
@@ -1240,59 +1236,76 @@ fn emit_heap_field_accessors(
             byte[] utf8 = global::System.Text.Encoding.UTF8.GetBytes(value);
             global::TracyLive.MirrorMethods.InvokeUtf8Write({push_address}, _row, utf8);
         }}
-
-        /// Resize `{field}` to `count` elements; new elements are empty strings.
-        /// Mutating member: reach it through `{cs_name}RowRef.Bind`.
-        public void Resize{pascal}(int count)
-        {{
-            global::TracyLive.MirrorMethods.InvokeResize({resize_address}, _row, count);
-        }}
 "#,
-                field = field.name,
-                pascal = pascal,
-                cs_name = cs_name,
-                set_item_address = set_item_address,
-                push_address = push_address,
-                resize_address = resize_address,
-            ));
-            continue;
-        }
+        field = field.name,
+        pascal = pascal,
+        cs_name = cs_name,
+        set_item_address = set_item_address,
+        push_address = push_address,
+    );
+    mutators.push_str(&resize_mutator(
+        cs_name,
+        field.name,
+        pascal,
+        &resize_address,
+        "new elements are empty strings.",
+        "",
+    ));
+    Ok(ContainerMembers {
+        members,
+        mutators,
+        bound_declarations,
+        bound_assignments,
+    })
+}
 
-        if let Some(element_tag) = field.type_tag.strip_prefix("dynbuf:") {
-            if accessor.kind != "dynbuf" {
-                return Err(format!(
-                    "field `{}` of `{cs_name}` is a `DynamicBuffer` but its module published a `{}` accessor",
-                    field.name, accessor.kind
-                ));
-            }
-            if accessor.element_tag != element_tag {
-                return Err(format!(
-                    "field `{}` of `{cs_name}` is tagged `{element_tag}` but its module published \
-                     element `{}`; rebuild the module so the mirror matches",
-                    field.name, accessor.element_tag
-                ));
-            }
-            require("resize", accessor.resize_address.is_some())?;
-            let element_type = resolve_span_element_type(
-                element_tag,
-                cs_name,
-                field.name,
-                value_types,
-                emitted_structs,
-                methods,
-                scope,
-            )?;
-            let resize_operation =
-                crate::csharp::accessor_operation_name(&accessor.field_name, "resize");
-            let resize_address = format!("_{camel}ResizeAddress");
-            bound_declarations.push(format!(
-                "    private static global::TracyLive.MirrorTrampoline {resize_address};"
-            ));
-            bound_assignments.push(format!(
-                "        {resize_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{resize_operation}\");"
-            ));
-            members.push_str(&format!(
-                r#"
+/// The members one `DynamicBuffer<T>` field receives.
+///
+/// # Errors
+///
+/// Returns a message when the accessor is not a `dynbuf`, when its element tag
+/// disagrees with the field's, when the `resize` trampoline is missing, or when
+/// the element type cannot be resolved.
+fn emit_dynamic_buffer_members(
+    container: &ContainerField<'_>,
+    context: &mut StructEmitContext<'_>,
+) -> Result<ContainerMembers, String> {
+    let cs_name = container.cs_name;
+    let field = container.field;
+    let pascal = &container.pascal;
+    let accessor = &container.accessor;
+    let element_tag = field.type_tag.strip_prefix("dynbuf:").unwrap_or_default();
+    if accessor.kind != "dynbuf" {
+        return Err(format!(
+            "field `{}` of `{cs_name}` is a `DynamicBuffer` but its module published a `{}` accessor",
+            field.name, accessor.kind
+        ));
+    }
+    if accessor.element_tag != element_tag {
+        return Err(format!(
+            "field `{}` of `{cs_name}` is tagged `{element_tag}` but its module published \
+             element `{}`; rebuild the module so the mirror matches",
+            field.name, accessor.element_tag
+        ));
+    }
+    require_trampoline(
+        cs_name,
+        field.name,
+        "resize",
+        accessor.resize_address.is_some(),
+    )?;
+    let element_type = resolve_span_element_type(
+        element_tag,
+        cs_name,
+        field.name,
+        context.value_types,
+        context.emitted_structs,
+        context.methods,
+        context.scope,
+    )?;
+    let resize_address = container.slot("resize");
+    let members = format!(
+        r#"
     /// Number of live elements in `{field}` (engine-owned `DynamicBuffer<{element_tag}>`);
     /// read straight out of the row, with no boundary call.
     public readonly int {pascal}Count => checked((int){pascal}Len);
@@ -1305,79 +1318,84 @@ fn emit_heap_field_accessors(
     public Span<{element_type}> {pascal}Mut =>
         global::TracyLive.ComponentViews.OverDynamicBuffer<{element_type}>({pascal}Ptr, {pascal}Count);
 "#,
-                field = field.name,
-                pascal = pascal,
-                element_tag = element_tag,
-                element_type = element_type,
-            ));
-            mutators.push_str(&format!(
-                r#"
-        /// Resize `{field}` to `count` elements; new elements take the element type's `default`.
-        /// Native code reallocates - the elements live in engine-owned memory.
-        /// Mutating member: reach it through `{cs_name}RowRef.Bind`.
-        public void Resize{pascal}(int count)
-        {{
-            global::TracyLive.MirrorMethods.InvokeResize({resize_address}, _row, count);
-        }}
-"#,
-                field = field.name,
-                pascal = pascal,
-                cs_name = cs_name,
-                resize_address = resize_address,
-            ));
-            continue;
-        }
+        field = field.name,
+        pascal = pascal,
+        element_tag = element_tag,
+        element_type = element_type,
+    );
+    let mutators = resize_mutator(
+        cs_name,
+        field.name,
+        pascal,
+        &resize_address,
+        "new elements take the element type's `default`.",
+        "        /// Native code reallocates - the elements live in engine-owned memory.\n",
+    );
+    Ok(ContainerMembers {
+        members,
+        mutators,
+        bound_declarations: vec![container.slot_declaration(&resize_address)],
+        bound_assignments: vec![
+            container.slot_assignment(&resize_address, &container.operation("resize"))
+        ],
+    })
+}
 
-        if let Some(element_tag) = field.type_tag.strip_prefix("vec:") {
-            if accessor.kind != "vec" {
-                return Err(format!(
-                    "field `{}` of `{cs_name}` is a `Vec` but its module published a `{}` accessor",
-                    field.name, accessor.kind
-                ));
-            }
-            // The layout tag and the accessor's element tag both come from the
-            // same derive, so a mismatch means the module and its registered
-            // layout disagree. Refuse rather than write a span whose size is a
-            // guess.
-            if accessor.element_tag != element_tag {
-                return Err(format!(
-                    "field `{}` of `{cs_name}` is tagged `{element_tag}` but its module published \
-                     element `{}`; rebuild the module so the mirror matches",
-                    field.name, accessor.element_tag
-                ));
-            }
-            // The span's element type is a primitive, or a
-            // `#[derive(PillMirror)]` struct whose descriptor gives both the
-            // Rust size and the C# struct that `Span<T>` needs.
-            require("view", accessor.view_address.is_some())?;
-            require("resize", accessor.resize_address.is_some())?;
-            let element_type = resolve_span_element_type(
-                element_tag,
-                cs_name,
-                field.name,
-                value_types,
-                emitted_structs,
-                methods,
-                scope,
-            )?;
-            let resize_operation =
-                crate::csharp::accessor_operation_name(&accessor.field_name, "resize");
-            let view_address = format!("_{camel}ViewAddress");
-            let resize_address = format!("_{camel}ResizeAddress");
-            bound_declarations.push(format!(
-                "    private static global::TracyLive.MirrorTrampoline {view_address};"
-            ));
-            bound_declarations.push(format!(
-                "    private static global::TracyLive.MirrorTrampoline {resize_address};"
-            ));
-            bound_assignments.push(format!(
-                "        {view_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{view_operation}\");"
-            ));
-            bound_assignments.push(format!(
-                "        {resize_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{resize_operation}\");"
-            ));
-            members.push_str(&format!(
-                r#"
+/// The members one `Vec<T>` field receives.
+///
+/// # Errors
+///
+/// Returns a message when the accessor is not a `vec`, when its element tag
+/// disagrees with the field's, when a trampoline the members call is missing, or
+/// when the element type cannot be resolved.
+fn emit_vec_members(
+    container: &ContainerField<'_>,
+    context: &mut StructEmitContext<'_>,
+) -> Result<ContainerMembers, String> {
+    let cs_name = container.cs_name;
+    let field = container.field;
+    let pascal = &container.pascal;
+    let accessor = &container.accessor;
+    let element_tag = field.type_tag.strip_prefix("vec:").unwrap_or_default();
+    if accessor.kind != "vec" {
+        return Err(format!(
+            "field `{}` of `{cs_name}` is a `Vec` but its module published a `{}` accessor",
+            field.name, accessor.kind
+        ));
+    }
+    // The layout tag and the accessor's element tag both come from the same
+    // derive, so a mismatch means the module and its registered layout
+    // disagree. Refuse rather than write a span whose size is a guess.
+    if accessor.element_tag != element_tag {
+        return Err(format!(
+            "field `{}` of `{cs_name}` is tagged `{element_tag}` but its module published \
+             element `{}`; rebuild the module so the mirror matches",
+            field.name, accessor.element_tag
+        ));
+    }
+    require_trampoline(cs_name, field.name, "view", accessor.view_address.is_some())?;
+    require_trampoline(
+        cs_name,
+        field.name,
+        "resize",
+        accessor.resize_address.is_some(),
+    )?;
+    // The span's element type is a primitive, or a `#[derive(PillMirror)]`
+    // struct whose descriptor gives both the Rust size and the C# struct that
+    // `Span<T>` needs.
+    let element_type = resolve_span_element_type(
+        element_tag,
+        cs_name,
+        field.name,
+        context.value_types,
+        context.emitted_structs,
+        context.methods,
+        context.scope,
+    )?;
+    let view_address = container.slot("view");
+    let resize_address = container.slot("resize");
+    let members = format!(
+        r#"
     /// Number of live elements in `{field}` (Rust `Vec<{element_tag}>`).
     public readonly int {pascal}Count
     {{
@@ -1411,54 +1429,57 @@ fn emit_heap_field_accessors(
         }}
     }}
 "#,
-                field = field.name,
-                pascal = pascal,
-                element_tag = element_tag,
-                element_type = element_type,
-                view_address = view_address,
-            ));
-            mutators.push_str(&format!(
-                r#"
-        /// Resize `{field}` to `count` elements; new elements take the element type's `default`.
-        /// Mutating member: reach it through `{cs_name}RowRef.Bind`.
-        public void Resize{pascal}(int count)
-        {{
-            global::TracyLive.MirrorMethods.InvokeResize({resize_address}, _row, count);
-        }}
-"#,
-                field = field.name,
-                pascal = pascal,
-                cs_name = cs_name,
-                resize_address = resize_address,
-            ));
-            continue;
-        }
+        field = field.name,
+        pascal = pascal,
+        element_tag = element_tag,
+        element_type = element_type,
+        view_address = view_address,
+    );
+    let mutators = resize_mutator(
+        cs_name,
+        field.name,
+        pascal,
+        &resize_address,
+        "new elements take the element type's `default`.",
+        "",
+    );
+    Ok(ContainerMembers {
+        members,
+        mutators,
+        bound_declarations: vec![
+            container.slot_declaration(&view_address),
+            container.slot_declaration(&resize_address),
+        ],
+        bound_assignments: vec![
+            container.slot_assignment(&view_address, &container.operation("view")),
+            container.slot_assignment(&resize_address, &container.operation("resize")),
+        ],
+    })
+}
 
-        if accessor.kind != "string" {
-            return Err(format!(
-                "field `{}` of `{cs_name}` is a `String` but its module published a `{}` accessor",
-                field.name, accessor.kind
-            ));
-        }
-        require("view", accessor.view_address.is_some())?;
-        require("set", accessor.set_address.is_some())?;
-        let set_operation = crate::csharp::accessor_operation_name(&accessor.field_name, "set");
-        let view_address = format!("_{camel}ViewAddress");
-        let set_address = format!("_{camel}SetAddress");
-        bound_declarations.push(format!(
-            "    private static global::TracyLive.MirrorTrampoline {view_address};"
+/// The members one `String` field receives.
+///
+/// # Errors
+///
+/// Returns a message when the accessor is not a `string`, or when the `view` or
+/// `set` trampoline is missing.
+fn emit_string_members(container: &ContainerField<'_>) -> Result<ContainerMembers, String> {
+    let cs_name = container.cs_name;
+    let field = container.field;
+    let pascal = &container.pascal;
+    let accessor = &container.accessor;
+    if accessor.kind != "string" {
+        return Err(format!(
+            "field `{}` of `{cs_name}` is a `String` but its module published a `{}` accessor",
+            field.name, accessor.kind
         ));
-        bound_declarations.push(format!(
-            "    private static global::TracyLive.MirrorTrampoline {set_address};"
-        ));
-        bound_assignments.push(format!(
-            "        {view_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{view_operation}\");"
-        ));
-        bound_assignments.push(format!(
-            "        {set_address} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{set_operation}\");"
-        ));
-        members.push_str(&format!(
-            r#"
+    }
+    require_trampoline(cs_name, field.name, "view", accessor.view_address.is_some())?;
+    require_trampoline(cs_name, field.name, "set", accessor.set_address.is_some())?;
+    let view_address = container.slot("view");
+    let set_address = container.slot("set");
+    let members = format!(
+        r#"
     /// Decoded UTF-8 text of `{field}` (Rust `String`).
     public readonly string Get{pascal}()
     {{
@@ -1467,12 +1488,12 @@ fn emit_heap_field_accessors(
         return global::TracyLive.ComponentViews.ToUtf8String(view);
     }}
 "#,
-            field = field.name,
-            pascal = pascal,
-            view_address = view_address,
-        ));
-        mutators.push_str(&format!(
-            r#"
+        field = field.name,
+        pascal = pascal,
+        view_address = view_address,
+    );
+    let mutators = format!(
+        r#"
         /// Replace `{field}` with `value`, encoded as UTF-8.
         /// Mutating member: reach it through `{cs_name}RowRef.Bind`.
         public void Set{pascal}(string value)
@@ -1481,11 +1502,122 @@ fn emit_heap_field_accessors(
             global::TracyLive.MirrorMethods.InvokeUtf8Write({set_address}, _row, utf8);
         }}
 "#,
-            field = field.name,
-            pascal = pascal,
-            cs_name = cs_name,
-            set_address = set_address,
-        ));
+        field = field.name,
+        pascal = pascal,
+        cs_name = cs_name,
+        set_address = set_address,
+    );
+    Ok(ContainerMembers {
+        members,
+        mutators,
+        bound_declarations: vec![
+            container.slot_declaration(&view_address),
+            container.slot_declaration(&set_address),
+        ],
+        bound_assignments: vec![
+            container.slot_assignment(&view_address, &container.operation("view")),
+            container.slot_assignment(&set_address, &container.operation("set")),
+        ],
+    })
+}
+
+/// Writes every heap-owning field's C# members for one component.
+///
+/// A Rust-owned container (`Vec`, `String`) gets no C# field: its header is
+/// private to the Rust type, and its elements are reached through the
+/// trampolines the derive exports. Read-only members live on the row type;
+/// members that change the container's header live on the row-ref type, because
+/// a mutating member on the value type would reallocate through the copy and
+/// leave the live row pointing at the freed block. On the row-ref type that call
+/// does not compile, and copying the handle copies only a pointer.
+///
+/// Every span is a loan, not ownership: resizing or replacing the container
+/// makes it invalid, as growing a Rust `Vec` makes its earlier slices invalid.
+///
+/// Each container kind contributes its members through one function of its own,
+/// so a reader can read a `Vec` without reading the `String` case, and the three
+/// kinds that resize share one `Resize` member.
+///
+/// # Errors
+///
+/// Returns a message when a container field has no published accessor; when the
+/// accessor's kind or element tag disagrees with the field; when a trampoline
+/// the generated members call was not published; when the field's tag is
+/// heap-owned but has no members to write; or when a span's element type cannot
+/// be resolved.
+fn emit_heap_field_accessors(
+    cs_name: &str,
+    type_name: &str,
+    fields: &[ComponentFieldDescriptor],
+    context: &mut StructEmitContext<'_>,
+) -> Result<String, String> {
+    // Step 1: collect the heap-owning fields, in layout order like the typed
+    // fields, so a regenerated mirror keeps the same member order.
+    let mut containers: Vec<&ComponentFieldDescriptor> = fields
+        .iter()
+        .filter(|field| is_heap_owned_tag(field.type_tag))
+        .collect();
+    if containers.is_empty() {
+        return Ok(String::new());
+    }
+    containers.sort_by_key(|field| field.offset);
+
+    // The first container's PascalCase name, used in the row-ref type's doc
+    // example.
+    let example_pascal = snake_to_pascal(containers[0].name);
+
+    // Step 2: write each container's members and record the trampoline slots
+    // they call.
+    let mut contributions: Vec<ContainerMembers> = Vec::new();
+    for field in containers {
+        let Some(accessor) = context
+            .accessors
+            .iter()
+            .find(|accessor| accessor.type_name == type_name && accessor.field_name == field.name)
+            .cloned()
+        else {
+            return Err(format!(
+                "component `{cs_name}` declares container field `{}` but its module published \
+                 no accessor for it; rebuild the module so the derive's trampolines are exported",
+                field.name
+            ));
+        };
+        let container = ContainerField {
+            cs_name,
+            type_name,
+            field,
+            accessor,
+            pascal: snake_to_pascal(field.name),
+            camel: snake_to_camel(field.name),
+        };
+        let type_tag = field.type_tag;
+        let contribution = match type_tag {
+            "vec:string" => emit_vec_string_members(&container)?,
+            "string" => emit_string_members(&container)?,
+            tag if tag.starts_with("dynbuf:") => {
+                emit_dynamic_buffer_members(&container, &mut *context)?
+            }
+            tag if tag.starts_with("vec:") => emit_vec_members(&container, &mut *context)?,
+            other => {
+                return Err(format!(
+                    "component `{cs_name}` declares heap-owned field `{}` tagged `{other}`, which the mirror cannot write members for",
+                    field.name
+                ))
+            }
+        };
+        contributions.push(contribution);
+    }
+
+    let mut members = String::new();
+    // Header-mutating members, written on the nested row-ref type at the end.
+    let mut mutators = String::new();
+    let mut bound_declarations: Vec<String> = Vec::new();
+    let mut bound_assignments: Vec<String> = Vec::new();
+    for contribution in contributions {
+        members.push_str(&contribution.members);
+        mutators.push_str(&contribution.mutators);
+        bound_declarations.extend(contribution.bound_declarations);
+        bound_assignments.extend(contribution.bound_assignments);
     }
     // Step 3: write one resolver per struct for all the recorded slots.
     if !bound_assignments.is_empty() {
@@ -1603,33 +1735,12 @@ fn resolve_span_element_type(
 
 /// Returns the C# type, byte size and alignment for a primitive type tag, or
 /// `None` for a tag with no primitive mirror.
+///
+/// The vocabulary itself lives in [`mirror_vocabulary`], beside the mirrored-call
+/// spelling of the same tags, so a new primitive is added once.
 fn cs_primitive(type_tag: &str) -> Option<(&'static str, usize, usize)> {
-    match type_tag {
-        "f32" => Some(("float", 4, 4)),
-        "f64" => Some(("double", 8, 8)),
-        "i8" => Some(("sbyte", 1, 1)),
-        "u8" => Some(("byte", 1, 1)),
-        "i16" => Some(("short", 2, 2)),
-        "u16" => Some(("ushort", 2, 2)),
-        "i32" => Some(("int", 4, 4)),
-        "u32" => Some(("uint", 4, 4)),
-        "i64" => Some(("long", 8, 8)),
-        "u64" => Some(("ulong", 8, 8)),
-        // Rust `bool` takes one byte, but C# gives `bool` an ambiguous
-        // marshalled size, so the mirror exposes a plain byte.
-        "bool" => Some(("byte", 1, 1)),
-        "usize" => Some((
-            "UIntPtr",
-            std::mem::size_of::<usize>(),
-            std::mem::align_of::<usize>(),
-        )),
-        "isize" => Some((
-            "IntPtr",
-            std::mem::size_of::<isize>(),
-            std::mem::align_of::<isize>(),
-        )),
-        _ => None,
-    }
+    super::mirror_vocabulary::primitive(type_tag)
+        .map(|primitive| (primitive.field_type, primitive.size, primitive.align))
 }
 
 /// Returns a snake_case Rust identifier in the camelCase form used for
@@ -1645,11 +1756,7 @@ fn snake_to_camel(snake_case_name: &str) -> String {
 
 /// Returns the last segment of a fully-qualified Rust type name.
 fn last_path_segment(qualified_type_name: &str) -> String {
-    qualified_type_name
-        .rsplit("::")
-        .next()
-        .unwrap_or(qualified_type_name)
-        .to_string()
+    super::mirror_vocabulary::last_segment(qualified_type_name).to_string()
 }
 
 // =============================================================================

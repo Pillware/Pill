@@ -45,7 +45,7 @@ use pill_core::telemetry::telemetry_target;
 use pill_core::{debug, info, warn};
 
 // Current crate
-use super::shared::{is_relevant_event, spawn_settled_watcher};
+use super::shared::{is_relevant_event, spawn_settled_watcher, WatcherLabels};
 
 // =============================================================================
 // Constants
@@ -121,8 +121,10 @@ impl ShaderWatcher {
         // edits and queues the outputs whose text changed.
         spawn_settled_watcher(
             shaders_directory,
-            "pill shader watcher",
-            "shader watcher error",
+            WatcherLabels {
+                thread_name: "pill shader watcher",
+                callback_error_message: "shader watcher error",
+            },
             is_relevant_event,
             is_shader_source,
             move |root, edited_paths| {

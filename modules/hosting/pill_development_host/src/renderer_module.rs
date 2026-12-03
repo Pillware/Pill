@@ -154,7 +154,7 @@ impl RendererModule {
         // image, so a save in one of them rebuilds and reloads the renderer.
         // The data crate is left out: the host loads it as a module with a
         // watcher of its own, and its reload already asks for this one.
-        let data_crate = crate::config::declared_pill_tag(
+        let data_crate = crate::generated_members::declared_pill_tag(
             &workspace_root.join(&extension_config.crate_directory),
             crate::config::RENDERER_DATA_TAG,
         );

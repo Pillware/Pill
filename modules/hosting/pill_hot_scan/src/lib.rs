@@ -201,6 +201,13 @@ pub struct FunctionText {
     pub start: usize,
     /// Byte offset just past the closing brace.
     pub end: usize,
+    /// Byte offset of the body's opening brace.
+    ///
+    /// Only a declaration that has a body gets this far: a body-less one
+    /// (`fn f();`) has no balanced brace pair, so the scan reports it as
+    /// absent rather than returning a range. Callers that need the brace use
+    /// this instead of deriving it from the lengths of `text` and `body`.
+    pub body_start: usize,
     /// The full declaration, from `fn` through the closing brace.
     pub text: String,
     /// Just the body, braces excluded.
@@ -235,6 +242,9 @@ pub fn find_method(
     Some(FunctionText {
         start: found.start + open,
         end: found.end + open,
+        // The nested find reports positions inside the block, so its brace
+        // offset moves with the rest.
+        body_start: found.body_start + open,
         text: found.text,
         body: found.body,
     })
@@ -301,6 +311,7 @@ pub fn find_function_in(source: &str, mask: &[bool], name: &str) -> Option<Funct
                 return Some(FunctionText {
                     start: search,
                     end: close + 1,
+                    body_start: open,
                     text: source[search..=close].to_string(),
                     body: source[open + 1..close].to_string(),
                 });
@@ -595,10 +606,20 @@ pub fn all_functions(source: &str) -> Vec<HotFunction> {
     let mask = code_mask(source);
     let bytes = source.as_bytes();
     let blocks = impl_blocks_for_concrete_types(source, &mask);
-    let annotated_kinds_by_name: HashMap<String, HotFunctionKind> =
+    // Keyed by the same triple the dedupe below uses, not by the bare name: a
+    // type may carry an inherent `draw` beside a trait `draw`, and keying by
+    // name alone would hand the un-annotated twin the annotated one's kind and
+    // route its edit down a slot it does not have.
+    type FunctionIdentity = (String, Option<String>, Option<String>);
+    let annotated_kinds: HashMap<FunctionIdentity, HotFunctionKind> =
         hot_functions_in(source, &mask, &blocks)
             .into_iter()
-            .map(|function| (function.name, function.kind))
+            .map(|function| {
+                (
+                    (function.name, function.self_type, function.trait_name),
+                    function.kind,
+                )
+            })
             .collect();
 
     let mut found_functions: Vec<HotFunction> = Vec::new();
@@ -649,11 +670,12 @@ pub fn all_functions(source: &str) -> Vec<HotFunction> {
                             && existing.trait_name == trait_name
                     });
                     if addressable && !already_found {
-                        let kind = annotated_kinds_by_name
-                            .get(&name)
+                        let identity = (name.clone(), self_type.clone(), trait_name.clone());
+                        let kind = annotated_kinds
+                            .get(&identity)
                             .copied()
                             .unwrap_or(HotFunctionKind::PlainFunction);
-                        let is_annotated = annotated_kinds_by_name.contains_key(&name);
+                        let is_annotated = annotated_kinds.contains_key(&identity);
                         found_functions.push(descriptor_at(
                             source,
                             &mask,
@@ -950,7 +972,7 @@ pub fn strip_function_bodies(source: &str, function_names: &HashSet<String>) -> 
         scan_named_functions(source, &mask, function_names, SkipStrategy::PastBody)
     {
         // Keep everything up to and including the opening brace, drop the body.
-        let body_open = declaration.start + (declaration.text.len() - declaration.body.len() - 2);
+        let body_open = declaration.body_start;
         stripped.push_str(&source[cursor..=body_open]);
         stripped.push_str("/*body*/");
         stripped.push('}');
@@ -1052,6 +1074,7 @@ fn scan_named_functions(
             FunctionText {
                 start: index,
                 end: close + 1,
+                body_start: open,
                 text: source[index..=close].to_string(),
                 body: source[open + 1..close].to_string(),
             },
@@ -1690,6 +1713,37 @@ impl Renderer for Spline {
             inventory_name("pill_spline", &[], via_trait),
             "pill_spline::<Spline as Renderer>::draw"
         );
+    }
+
+    /// An annotation belongs to the method it sits on, so the same-named twin
+    /// elsewhere must not inherit it. Keying the annotated set by bare name did
+    /// exactly that, and the host then routed the un-annotated twin down a
+    /// dispatch slot it does not have.
+    #[test]
+    fn an_annotation_does_not_leak_to_a_same_named_twin() {
+        let source = "\
+impl Spline {
+    fn draw(&self) -> u32 { 1 }
+}
+impl Renderer for Spline {
+    #[pill_hot_fn]
+    fn draw(&self) -> u32 { 2 }
+}
+";
+        let functions = all_functions(source);
+        assert_eq!(functions.len(), 2, "both must be reported: {functions:?}");
+
+        let inherent = functions
+            .iter()
+            .find(|function| function.trait_name.is_none())
+            .expect("the inherent method");
+        let via_trait = functions
+            .iter()
+            .find(|function| function.trait_name.as_deref() == Some("Renderer"))
+            .expect("the trait method");
+        assert!(!inherent.is_annotated, "the twin carries no attribute");
+        assert!(via_trait.is_annotated, "the annotated one does");
+        assert_eq!(inherent.kind, HotFunctionKind::PlainFunction);
     }
 
     /// Two types implementing the same trait method: taking the first `fn` of

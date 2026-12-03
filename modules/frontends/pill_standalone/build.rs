@@ -13,7 +13,8 @@
 //! toolchain's `lib/rustlib/<host>/lib` directory, which Windows does not
 //! search. The copy staged beside the executable is what lets the binary
 //! start without the toolchain directory on `PATH`; without it, the process
-//! fails with `STATUS_DLL_NOT_FOUND`. The staging does nothing off Windows.
+//! fails with `STATUS_DLL_NOT_FOUND`. On Unix the `$ORIGIN` run path finds
+//! the same staged copy.
 //!
 //! A release-lineage profile links everything into one binary and is always
 //! the shipping mode, so this script refuses the `development` feature there.
@@ -38,6 +39,6 @@ fn main() {
         );
     }
 
-    // Copy `std-*.dll` next to the built executable (no-op off Windows).
+    // Copy `std-*.dll` next to the built executable.
     stage_std_dylib::stage_std_dylib();
 }

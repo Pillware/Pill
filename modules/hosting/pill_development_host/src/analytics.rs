@@ -144,6 +144,45 @@ pub(crate) struct PeInspection {
 /// is a Windows format. Inside a valid image a damaged table is read only as
 /// far as it parses, so a partial answer is returned instead of a failure.
 pub(crate) fn inspect_pe(path: &Path) -> Option<PeInspection> {
+    // The offsets below are byte positions from the field groups named here
+    // (PE/COFF spec: "COFF Header", "Optional Header", "Section Table",
+    // "Import Directory Table", "Export Directory Table"). They are named
+    // because a wrong one does not fail: it yields a plausible number that
+    // lands in the report's `links`, `imports` or image-size column.
+    //
+    // COFF header, from `coff_header_offset`.
+    const COFF_NUMBER_OF_SECTIONS: usize = 2;
+    const COFF_SIZE_OF_OPTIONAL_HEADER: usize = 16;
+    const COFF_OPTIONAL_HEADER_START: usize = 20;
+    // Optional header, from `optional_header_offset`. `SizeOfImage` sits at
+    // the same offset in PE32 and PE32+.
+    const OPTIONAL_MAGIC: usize = 0;
+    const OPTIONAL_SIZE_OF_IMAGE: usize = 56;
+    const OPTIONAL_DATA_DIRECTORY_PE32: usize = 96;
+    const OPTIONAL_DATA_DIRECTORY_PE32_PLUS: usize = 112;
+    // One data-directory entry: exports are entry 0, imports entry 1.
+    const EXPORT_DIRECTORY_ENTRY: usize = 0;
+    const IMPORT_DIRECTORY_ENTRY: usize = 8;
+    const DATA_DIRECTORY_ENTRY_SIZE: usize = 16;
+    // One section-table entry: 40 bytes, and the four fields the RVA mapping
+    // reads.
+    const SECTION_ENTRY_SIZE: usize = 40;
+    const SECTION_VIRTUAL_SIZE: usize = 8;
+    const SECTION_VIRTUAL_ADDRESS: usize = 12;
+    const SECTION_SIZE_OF_RAW_DATA: usize = 16;
+    const SECTION_POINTER_TO_RAW_DATA: usize = 20;
+    // One import descriptor: 20 bytes, with three fields read.
+    const IMPORT_DESCRIPTOR_SIZE: usize = 20;
+    const IMPORT_ORIGINAL_FIRST_THUNK: usize = 0;
+    const IMPORT_NAME: usize = 12;
+    const IMPORT_FIRST_THUNK: usize = 16;
+    // Export directory: the name count and the name-pointer table.
+    const EXPORT_NUMBER_OF_NAMES: usize = 24;
+    const EXPORT_ADDRESS_OF_NAMES: usize = 32;
+    // A thunk entry holds one `usize`; the high bit marks an ordinal.
+    const THUNK_ENTRY_SIZE_PE32: usize = 4;
+    const THUNK_ENTRY_SIZE_PE32_PLUS: usize = 8;
+
     // Step 1: The DOS stub and the PE signature, which is all that separates a
     // PE image from any other file.
     let image_bytes = std::fs::read(path).ok()?;
@@ -156,16 +195,18 @@ pub(crate) fn inspect_pe(path: &Path) -> Option<PeInspection> {
     }
     let coff_header_offset = e_lfanew + 4;
     let number_of_sections = u16::from_le_bytes(
-        image_bytes[coff_header_offset + 2..coff_header_offset + 4]
+        image_bytes[coff_header_offset + COFF_NUMBER_OF_SECTIONS
+            ..coff_header_offset + COFF_NUMBER_OF_SECTIONS + 2]
             .try_into()
             .ok()?,
     ) as usize;
     let size_of_optional_header = u16::from_le_bytes(
-        image_bytes[coff_header_offset + 16..coff_header_offset + 18]
+        image_bytes[coff_header_offset + COFF_SIZE_OF_OPTIONAL_HEADER
+            ..coff_header_offset + COFF_SIZE_OF_OPTIONAL_HEADER + 2]
             .try_into()
             .ok()?,
     ) as usize;
-    let optional_header_offset = coff_header_offset + 20;
+    let optional_header_offset = coff_header_offset + COFF_OPTIONAL_HEADER_START;
     // 60 bytes covers every fixed field read below; the deepest is the
     // `SizeOfImage` at offset 56. A header that declares fewer bytes than that
     // is refused before those fields are read, so a short header can never
@@ -176,74 +217,85 @@ pub(crate) fn inspect_pe(path: &Path) -> Option<PeInspection> {
         return None;
     }
     let magic = u16::from_le_bytes(
-        image_bytes[optional_header_offset..optional_header_offset + 2]
+        image_bytes
+            [optional_header_offset + OPTIONAL_MAGIC..optional_header_offset + OPTIONAL_MAGIC + 2]
             .try_into()
             .ok()?,
     );
     // The data-directory table starts at a different offset in PE32 vs PE32+;
     // `SizeOfImage` sits at offset 56 in both.
     let data_directory_offset = match magic {
-        0x10b => optional_header_offset + 96,
-        0x20b => optional_header_offset + 112,
+        0x10b => optional_header_offset + OPTIONAL_DATA_DIRECTORY_PE32,
+        0x20b => optional_header_offset + OPTIONAL_DATA_DIRECTORY_PE32_PLUS,
         _ => return None,
     };
     let image_size = u32::from_le_bytes(
-        image_bytes[optional_header_offset + 56..optional_header_offset + 60]
+        image_bytes[optional_header_offset + OPTIONAL_SIZE_OF_IMAGE
+            ..optional_header_offset + OPTIONAL_SIZE_OF_IMAGE + 4]
             .try_into()
             .ok()?,
     ) as u64;
-    if data_directory_offset + 16 > image_bytes.len() {
+    if data_directory_offset + DATA_DIRECTORY_ENTRY_SIZE > image_bytes.len() {
         return None;
     }
     let import_rva = u32::from_le_bytes(
-        image_bytes[data_directory_offset + 8..data_directory_offset + 12]
+        image_bytes[data_directory_offset + IMPORT_DIRECTORY_ENTRY
+            ..data_directory_offset + IMPORT_DIRECTORY_ENTRY + 4]
             .try_into()
             .ok()?,
     );
     let import_size = u32::from_le_bytes(
-        image_bytes[data_directory_offset + 12..data_directory_offset + 16]
+        image_bytes[data_directory_offset + IMPORT_DIRECTORY_ENTRY + 4
+            ..data_directory_offset + IMPORT_DIRECTORY_ENTRY + 8]
             .try_into()
             .ok()?,
     );
     let export_rva = u32::from_le_bytes(
-        image_bytes[data_directory_offset..data_directory_offset + 4]
+        image_bytes[data_directory_offset + EXPORT_DIRECTORY_ENTRY
+            ..data_directory_offset + EXPORT_DIRECTORY_ENTRY + 4]
             .try_into()
             .ok()?,
     );
     let export_size = u32::from_le_bytes(
-        image_bytes[data_directory_offset + 4..data_directory_offset + 8]
+        image_bytes[data_directory_offset + EXPORT_DIRECTORY_ENTRY + 4
+            ..data_directory_offset + EXPORT_DIRECTORY_ENTRY + 8]
             .try_into()
             .ok()?,
     );
 
     // Step 2: Map an RVA to a file offset through the section table.
-    let section_table_offset = coff_header_offset + 20 + size_of_optional_header;
+    let section_table_offset =
+        coff_header_offset + COFF_OPTIONAL_HEADER_START + size_of_optional_header;
     let rva_to_offset = |rva: u32| -> Option<usize> {
         if rva == 0 {
             return None;
         }
         for index in 0..number_of_sections {
-            let section_entry_offset = section_table_offset + index * 40;
-            if section_entry_offset + 40 > image_bytes.len() {
+            let section_entry_offset = section_table_offset + index * SECTION_ENTRY_SIZE;
+            if section_entry_offset + SECTION_ENTRY_SIZE > image_bytes.len() {
                 break;
             }
             let virtual_size = u32::from_le_bytes(
-                image_bytes[section_entry_offset + 8..section_entry_offset + 12]
+                image_bytes[section_entry_offset + SECTION_VIRTUAL_SIZE
+                    ..section_entry_offset + SECTION_VIRTUAL_SIZE + 4]
                     .try_into()
                     .ok()?,
             );
             let virtual_address = u32::from_le_bytes(
-                image_bytes[section_entry_offset + 12..section_entry_offset + 16]
+                image_bytes[section_entry_offset + SECTION_VIRTUAL_ADDRESS
+                    ..section_entry_offset + SECTION_VIRTUAL_ADDRESS + 4]
                     .try_into()
                     .ok()?,
             );
             let raw_size = u32::from_le_bytes(
-                image_bytes[section_entry_offset + 16..section_entry_offset + 20]
+                image_bytes[section_entry_offset + SECTION_SIZE_OF_RAW_DATA
+                    ..section_entry_offset + SECTION_SIZE_OF_RAW_DATA + 4]
                     .try_into()
                     .ok()?,
             );
             let raw_pointer = u32::from_le_bytes(
-                image_bytes[section_entry_offset + 20..section_entry_offset + 24]
+                image_bytes[section_entry_offset + SECTION_POINTER_TO_RAW_DATA
+                    ..section_entry_offset + SECTION_POINTER_TO_RAW_DATA + 4]
                     .try_into()
                     .ok()?,
             );
@@ -271,7 +323,11 @@ pub(crate) fn inspect_pe(path: &Path) -> Option<PeInspection> {
                 let Some(mut offset) = rva_to_offset(lookup_rva) else {
                     return names;
                 };
-                let entry_size = if magic == 0x20b { 8 } else { 4 };
+                let entry_size = if magic == 0x20b {
+                    THUNK_ENTRY_SIZE_PE32_PLUS
+                } else {
+                    THUNK_ENTRY_SIZE_PE32
+                };
                 while names.len() < 4096 {
                     let Some(bytes) = image_bytes.get(offset..offset + entry_size) else {
                         break;
@@ -310,14 +366,18 @@ pub(crate) fn inspect_pe(path: &Path) -> Option<PeInspection> {
             };
             let mut index = 0usize;
             while index < 4096 {
-                let descriptor = import_directory_offset + index * 20;
-                if descriptor + 20 > image_bytes.len() {
+                let descriptor = import_directory_offset + index * IMPORT_DESCRIPTOR_SIZE;
+                if descriptor + IMPORT_DESCRIPTOR_SIZE > image_bytes.len() {
                     break;
                 }
-                let original_first_thunk =
-                    u32::from_le_bytes(image_bytes[descriptor..descriptor + 4].try_into().ok()?);
+                let original_first_thunk = u32::from_le_bytes(
+                    image_bytes[descriptor + IMPORT_ORIGINAL_FIRST_THUNK
+                        ..descriptor + IMPORT_ORIGINAL_FIRST_THUNK + 4]
+                        .try_into()
+                        .ok()?,
+                );
                 let name_rva = u32::from_le_bytes(
-                    image_bytes[descriptor + 12..descriptor + 16]
+                    image_bytes[descriptor + IMPORT_NAME..descriptor + IMPORT_NAME + 4]
                         .try_into()
                         .ok()?,
                 );
@@ -332,7 +392,8 @@ pub(crate) fn inspect_pe(path: &Path) -> Option<PeInspection> {
                         .unwrap_or(offset);
                     if let Ok(name) = std::str::from_utf8(&image_bytes[offset..end]) {
                         let first_thunk = u32::from_le_bytes(
-                            image_bytes[descriptor + 16..descriptor + 20]
+                            image_bytes[descriptor + IMPORT_FIRST_THUNK
+                                ..descriptor + IMPORT_FIRST_THUNK + 4]
                                 .try_into()
                                 .ok()?,
                         );
@@ -363,10 +424,12 @@ pub(crate) fn inspect_pe(path: &Path) -> Option<PeInspection> {
                 let bytes: [u8; 4] = image_bytes.get(offset..offset + 4)?.try_into().ok()?;
                 Some(u32::from_le_bytes(bytes))
             };
-            let number_of_names = read_u32(export_directory_offset + 24).unwrap_or(0) as usize;
-            // `AddressOfNames` (+32) is the name-pointer table; `+28` is the
-            // function-RVA table, which happens to parse as garbage names.
-            let names_rva = read_u32(export_directory_offset + 32).unwrap_or(0);
+            let number_of_names =
+                read_u32(export_directory_offset + EXPORT_NUMBER_OF_NAMES).unwrap_or(0) as usize;
+            // `AddressOfNames` is the name-pointer table; the function-RVA table
+            // beside it parses as garbage names.
+            let names_rva =
+                read_u32(export_directory_offset + EXPORT_ADDRESS_OF_NAMES).unwrap_or(0);
             if let Some(names_offset) = rva_to_offset(names_rva) {
                 for index in 0..number_of_names.min(16384) {
                     let Some(name_rva) = read_u32(names_offset + index * 4) else {
@@ -611,6 +674,12 @@ pub(crate) fn parse_latest_cargo_timings(workspace_root: &Path) -> Option<CargoT
 /// every compiled library, whose `deps` array names each direct dependency.
 /// Returns an empty vector when the fingerprint is missing (for example before
 /// the first build of a fresh workspace).
+///
+/// One crate can hold several fingerprints at once - the artifact and its build
+/// script have different hashes and different `deps` - so exactly one is read:
+/// the lexicographically first hash directory that holds this crate's
+/// `lib-<crate>.json`. The report has one `deps` line per module, and sorted
+/// order is what makes that line stable between runs.
 pub(crate) fn read_cargo_deps(workspace_root: &Path, crate_name: &str) -> Vec<String> {
     let fingerprint_directory = workspace_root.join(cargo_fingerprint_directory());
     let Ok(entries) = std::fs::read_dir(&fingerprint_directory) else {
@@ -628,38 +697,37 @@ pub(crate) fn read_cargo_deps(workspace_root: &Path, crate_name: &str) -> Vec<St
         })
         .collect();
     directories.sort();
-
+    let Some(lib_json_path) = directories
+        .into_iter()
+        .map(|directory| directory.join(format!("lib-{crate_name}.json")))
+        .find(|path| path.exists())
+    else {
+        return Vec::new();
+    };
+    let Ok(content) = std::fs::read_to_string(&lib_json_path) else {
+        return Vec::new();
+    };
+    let Ok(fingerprint_value) = serde_json::from_str::<Value>(&content) else {
+        return Vec::new();
+    };
     let mut dependency_names = Vec::new();
-    for directory in directories {
-        let lib_json_path = directory.join(format!("lib-{crate_name}.json"));
-        if !lib_json_path.exists() {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&lib_json_path) else {
-            continue;
-        };
-        let Ok(fingerprint_value) = serde_json::from_str::<Value>(&content) else {
-            continue;
-        };
-        if let Some(dependency_list) = fingerprint_value.get("deps").and_then(Value::as_array) {
-            for dependency in dependency_list {
-                // Cargo's fingerprint `deps` is an array of arrays, each one
-                // `[fingerprint, name, is_public, local_fingerprint]`.
-                let name = dependency
-                    .as_array()
-                    .and_then(|entry| entry.get(1))
-                    .and_then(Value::as_str);
-                if let Some(name) = name {
-                    if !dependency_names
-                        .iter()
-                        .any(|existing_name: &String| existing_name == name)
-                    {
-                        dependency_names.push(name.to_string());
-                    }
+    if let Some(dependency_list) = fingerprint_value.get("deps").and_then(Value::as_array) {
+        for dependency in dependency_list {
+            // Cargo's fingerprint `deps` is an array of arrays, each one
+            // `[fingerprint, name, is_public, local_fingerprint]`.
+            let name = dependency
+                .as_array()
+                .and_then(|entry| entry.get(1))
+                .and_then(Value::as_str);
+            if let Some(name) = name {
+                if !dependency_names
+                    .iter()
+                    .any(|existing_name: &String| existing_name == name)
+                {
+                    dependency_names.push(name.to_string());
                 }
             }
         }
-        break;
     }
     dependency_names
 }
@@ -899,6 +967,26 @@ fn find_or_create(collector: &mut Analytics, name: &str, kind: ModuleKind) -> us
     collector.modules.len() - 1
 }
 
+/// Runs `update` with the process-wide collector locked.
+///
+/// One place decides how the lock is handled: a panic that poisoned it says
+/// nothing about the numbers already collected, so the sample is kept instead of
+/// dropped, and a new recorder does not have to restate that.
+fn with_collector<R>(update: impl FnOnce(&mut Analytics) -> R) -> R {
+    let mut collector = analytics()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    update(&mut collector)
+}
+
+/// Runs `update` on one module's row, creating the row on first use.
+fn with_module(name: &str, update: impl FnOnce(&mut ModuleAnalytics)) {
+    with_collector(|collector| {
+        let index = find_or_create(collector, name, ModuleKind::Extension);
+        update(&mut collector.modules[index]);
+    });
+}
+
 /// Record the outcome of one module's build and stage step.
 ///
 /// `build_extension` and `build_project_module` call it after the real build
@@ -914,40 +1002,39 @@ pub(crate) fn record_module_artifact(
     workspace_root: &Path,
     artifact_path: &Path,
 ) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = find_or_create(&mut collector, name, kind);
-    let module = &mut collector.modules[index];
-    module.kind = kind;
-    module.stage_ms = stage_ms;
-    if let Ok(metadata) = std::fs::metadata(artifact_path) {
-        module.artifact_bytes = metadata.len();
-    }
-    if let Some(inspection) = inspect_pe(artifact_path) {
-        module.import_dlls = inspection.import_dlls;
-        module.image_size = inspection.image_size;
-    }
-    module.cargo_deps = read_cargo_deps(workspace_root, name);
-    // Read a timing report only when this process's builds were asked to write
-    // one. `--timings` is opt-in, and a leftover HTML file from an earlier run
-    // must not be reported as this build's timings.
-    if crate::config::cargo_timings_enabled() {
-        if let Some(timing) = parse_latest_cargo_timings(workspace_root) {
-            module.cargo_unit_ms = timing.crate_durations_ms.get(name).copied();
-            collector.last_cargo_total_seconds = timing.total_seconds;
-            // Remember every crate this build actually ran so the next reload
-            // report can show the full recompile/relink set, not just the
-            // module whose transaction this was.
-            for (crate_name, duration_ms) in timing.crate_durations_ms {
-                collector
-                    .pending_cargo_crates
-                    .entry(crate_name)
-                    .or_insert(duration_ms);
+    with_collector(|collector| {
+        let index = find_or_create(collector, name, kind);
+        let module = &mut collector.modules[index];
+        module.kind = kind;
+        module.stage_ms = stage_ms;
+        if let Ok(metadata) = std::fs::metadata(artifact_path) {
+            module.artifact_bytes = metadata.len();
+        }
+        if let Some(inspection) = inspect_pe(artifact_path) {
+            module.import_dlls = inspection.import_dlls;
+            module.image_size = inspection.image_size;
+        }
+        module.cargo_deps = read_cargo_deps(workspace_root, name);
+        // Read a timing report only when this process's builds were asked to write
+        // one. `--timings` is opt-in, and a leftover HTML file from an earlier run
+        // must not be reported as this build's timings.
+        if crate::config::cargo_timings_enabled() {
+            if let Some(timing) = parse_latest_cargo_timings(workspace_root) {
+                module.cargo_unit_ms = timing.crate_durations_ms.get(name).copied();
+                collector.last_cargo_total_seconds = timing.total_seconds;
+                // Remember every crate this build actually ran so the next reload
+                // report can show the full recompile/relink set, not just the
+                // module whose transaction this was.
+                for (crate_name, duration_ms) in timing.crate_durations_ms {
+                    collector
+                        .pending_cargo_crates
+                        .entry(crate_name)
+                        .or_insert(duration_ms);
+                }
             }
         }
-    }
-    collector.builds += 1;
+        collector.builds += 1;
+    });
 }
 
 /// Record the wall time and peak memory of one cargo invocation.
@@ -957,25 +1044,20 @@ pub(crate) fn record_module_artifact(
 /// memory is read at the same time, so the report shows what a heavy compile
 /// did to the host.
 pub(crate) fn record_build_command(name: &str, elapsed_ms: u64, cargo_peak_bytes: u64) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = find_or_create(&mut collector, name, ModuleKind::Extension);
-    collector.modules[index].build_wall_ms = elapsed_ms;
-    collector.cargo_child_peak_bytes = collector.cargo_child_peak_bytes.max(cargo_peak_bytes);
-    if let Some((current_bytes, peak_bytes)) = process_memory(None) {
-        collector.host_current_bytes = current_bytes;
-        collector.host_peak_bytes = collector.host_peak_bytes.max(peak_bytes);
-    }
+    with_collector(|collector| {
+        let index = find_or_create(collector, name, ModuleKind::Extension);
+        collector.modules[index].build_wall_ms = elapsed_ms;
+        collector.cargo_child_peak_bytes = collector.cargo_child_peak_bytes.max(cargo_peak_bytes);
+        if let Some((current_bytes, peak_bytes)) = process_memory(None) {
+            collector.host_current_bytes = current_bytes;
+            collector.host_peak_bytes = collector.host_peak_bytes.max(peak_bytes);
+        }
+    });
 }
 
 /// Record the DLL mapping time of one module.
 pub(crate) fn record_load(name: &str, load_ms: f64) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = find_or_create(&mut collector, name, ModuleKind::Extension);
-    collector.modules[index].load_ms = load_ms;
+    with_module(name, |module| module.load_ms = load_ms);
 }
 
 /// The last cargo build wall time recorded for `name`, if there is one.
@@ -984,71 +1066,61 @@ pub(crate) fn record_load(name: &str, load_ms: f64) {
 /// recorded build, such as a load-only extension or the first reload after a
 /// restart, returns `None` instead of a misleading zero.
 pub(crate) fn module_build_ms(name: &str) -> Option<u64> {
-    let collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    collector
-        .modules
-        .iter()
-        .find(|module| module.name == name)
-        .map(|module| module.build_wall_ms)
-        .filter(|milliseconds| *milliseconds != 0)
+    with_collector(|collector| {
+        collector
+            .modules
+            .iter()
+            .find(|module| module.name == name)
+            .map(|module| module.build_wall_ms)
+            .filter(|milliseconds| *milliseconds != 0)
+    })
 }
 
 /// Record the registration (`init`) time of one module.
 pub(crate) fn record_init(name: &str, init_ms: f64) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = find_or_create(&mut collector, name, ModuleKind::Extension);
-    collector.modules[index].init_ms = init_ms;
+    with_module(name, |module| module.init_ms = init_ms);
 }
 
 /// Record the schema-migration time of one module reload.
 pub(crate) fn record_migrate(name: &str, migrate_ms: f64) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = find_or_create(&mut collector, name, ModuleKind::Extension);
-    collector.modules[index].migrate_ms = migrate_ms;
+    with_module(name, |module| module.migrate_ms = migrate_ms);
 }
 
 /// Record a completed hot reload and queue its report entry.
 pub(crate) fn record_reload(name: &str) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = find_or_create(&mut collector, name, ModuleKind::Extension);
-    collector.modules[index].reloads += 1;
-    collector.reload_events += 1;
-    let reload_count = collector.reload_events;
-    // Snapshot the module's latest phase timings and the crates this reload's
-    // builds actually rebuilt, then clear the pending set so the next reload
-    // transaction starts fresh.
-    let mut cargo_crates: Vec<(String, u64)> = collector
-        .pending_cargo_crates
-        .iter()
-        .map(|(crate_name, duration_ms)| (crate_name.clone(), *duration_ms))
-        .collect();
-    cargo_crates.sort_by_key(|(_, duration_ms)| std::cmp::Reverse(*duration_ms));
-    collector.pending_cargo_crates.clear();
-    let snapshot = {
-        let module = &collector.modules[index];
-        ReloadEvent {
-            kind: EventKind::Reload,
-            route: None,
-            name: name.to_string(),
-            build_ms: module.build_wall_ms,
-            stage_ms: module.stage_ms,
-            load_ms: module.load_ms,
-            init_ms: module.init_ms,
-            migrate_ms: module.migrate_ms,
-            artifact_bytes: module.artifact_bytes,
-            reload_count,
-            cargo_crates,
-        }
-    };
-    collector.pending_reload_events.push(snapshot);
+    with_collector(|collector| {
+        let index = find_or_create(collector, name, ModuleKind::Extension);
+        collector.modules[index].reloads += 1;
+        collector.reload_events += 1;
+        let reload_count = collector.reload_events;
+        // Snapshot the module's latest phase timings and the crates this reload's
+        // builds actually rebuilt, then clear the pending set so the next reload
+        // transaction starts fresh.
+        let mut cargo_crates: Vec<(String, u64)> = collector
+            .pending_cargo_crates
+            .iter()
+            .map(|(crate_name, duration_ms)| (crate_name.clone(), *duration_ms))
+            .collect();
+        cargo_crates.sort_by_key(|(_, duration_ms)| std::cmp::Reverse(*duration_ms));
+        collector.pending_cargo_crates.clear();
+        let snapshot = {
+            let module = &collector.modules[index];
+            ReloadEvent {
+                kind: EventKind::Reload,
+                route: None,
+                name: name.to_string(),
+                build_ms: module.build_wall_ms,
+                stage_ms: module.stage_ms,
+                load_ms: module.load_ms,
+                init_ms: module.init_ms,
+                migrate_ms: module.migrate_ms,
+                artifact_bytes: module.artifact_bytes,
+                reload_count,
+                cargo_crates,
+            }
+        };
+        collector.pending_reload_events.push(snapshot);
+    });
 }
 
 /// Record one function patch in the same shape as a module reload.
@@ -1071,27 +1143,26 @@ pub(crate) fn record_patch(
     routes: &[PatchRoute],
     copies: usize,
 ) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    collector.patches += 1;
-    collector.reload_events += 1;
-    let reload_count = collector.reload_events;
-    collector.pending_reload_events.push(ReloadEvent {
-        kind: EventKind::Patch,
-        route: Some((routes.to_vec(), copies)),
-        name: function.to_string(),
-        build_ms,
-        stage_ms,
-        load_ms,
-        init_ms: activate_ms,
-        migrate_ms: 0.0,
-        artifact_bytes,
-        // Patches and reloads share one session-wide count, so the
-        // `number=N` field names one event whichever kind it was.
-        reload_count,
-        // No cargo invocation ran, so there is no per-crate breakdown to show.
-        cargo_crates: Vec::new(),
+    with_collector(|collector| {
+        collector.patches += 1;
+        collector.reload_events += 1;
+        let reload_count = collector.reload_events;
+        collector.pending_reload_events.push(ReloadEvent {
+            kind: EventKind::Patch,
+            route: Some((routes.to_vec(), copies)),
+            name: function.to_string(),
+            build_ms,
+            stage_ms,
+            load_ms,
+            init_ms: activate_ms,
+            migrate_ms: 0.0,
+            artifact_bytes,
+            // Patches and reloads share one session-wide count, so the
+            // `number=N` field names one event whichever kind it was.
+            reload_count,
+            // No cargo invocation ran, so there is no per-crate breakdown to show.
+            cargo_crates: Vec::new(),
+        });
     });
 }
 
@@ -1109,45 +1180,42 @@ pub(crate) fn record_patch(
 /// says for a phase that did not run: an assembly this host did not build has
 /// no measured build to report.
 pub(crate) fn record_managed_reload(name: &str, stage_ms: f64, build_ms: f64, load_ms: f64) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    collector.reload_events += 1;
-    let reload_count = collector.reload_events;
-    collector.pending_reload_events.push(ReloadEvent {
-        kind: EventKind::Reload,
-        route: None,
-        name: name.to_string(),
-        // A `NaN` build (no timed assembly) rounds to 0, the report's value for
-        // a phase that did not run.
-        build_ms: build_ms.round() as u64,
-        stage_ms,
-        load_ms,
-        init_ms: 0.0,
-        migrate_ms: 0.0,
-        artifact_bytes: 0,
-        reload_count,
-        // No cargo invocation ran, so there is no per-crate breakdown to show.
-        cargo_crates: Vec::new(),
+    with_collector(|collector| {
+        collector.reload_events += 1;
+        let reload_count = collector.reload_events;
+        collector.pending_reload_events.push(ReloadEvent {
+            kind: EventKind::Reload,
+            route: None,
+            name: name.to_string(),
+            // A `NaN` build (no timed assembly) rounds to 0, the report's value for
+            // a phase that did not run.
+            build_ms: build_ms.round() as u64,
+            stage_ms,
+            load_ms,
+            init_ms: 0.0,
+            migrate_ms: 0.0,
+            artifact_bytes: 0,
+            reload_count,
+            // No cargo invocation ran, so there is no per-crate breakdown to show.
+            cargo_crates: Vec::new(),
+        });
     });
 }
 
 /// Record that the fast path declined a change and fell through to a reload.
 pub(crate) fn record_patch_refusal(code: &str, detail: &str) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    collector.patch_refusals += 1;
-    remember_fallback(&mut collector, None, "refused", code, detail);
+    with_collector(|collector| {
+        collector.patch_refusals += 1;
+        remember_fallback(collector, None, "refused", code, detail);
+    });
 }
 
 /// Record that a patch was attempted and failed, keeping the previous code.
 pub(crate) fn record_patch_failure(function: &str, code: &str, detail: &str) {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    collector.patch_failures += 1;
-    remember_fallback(&mut collector, Some(function), "failed", code, detail);
+    with_collector(|collector| {
+        collector.patch_failures += 1;
+        remember_fallback(collector, Some(function), "failed", code, detail);
+    });
 }
 
 /// Add one fallback reason to the tally, counting a repeat instead of adding a
@@ -1201,50 +1269,49 @@ fn remember_fallback(
 /// `print_reload_events` has already released the lock when it asks for these
 /// lines.
 fn patch_tally_lines() -> Vec<String> {
-    let collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if collector.patches == 0 && collector.patch_refusals == 0 && collector.patch_failures == 0 {
-        return Vec::new();
-    }
-    let mut lines = vec![format!(
-        "Function hot patching: patches {} | refused {} | failed {}",
-        collector.patches.to_string().yellow(),
-        collector.patch_refusals.to_string().yellow(),
-        collector.patch_failures.to_string().yellow(),
-    )];
-    // The summary line above gives only counts. These lines give the reason
-    // behind each one, recorded here because the moment of failure has long
-    // scrolled past by the time the reload report appears.
-    for fallback in &collector.patch_fallbacks {
-        let repeat_suffix = if fallback.count > 1 {
-            format!(" x{}", fallback.count)
-        } else {
-            String::new()
-        };
-        lines.push(format!(
-            "    {} {} {}{}",
-            fallback.function.as_deref().unwrap_or("(change)"),
-            fallback.outcome,
-            format!("({})", fallback.code).dimmed(),
-            repeat_suffix,
-        ));
-        if !fallback.detail.is_empty() {
-            lines.push(format!("        {}", fallback.detail.dimmed()));
+    with_collector(|collector| {
+        if collector.patches == 0 && collector.patch_refusals == 0 && collector.patch_failures == 0
+        {
+            return Vec::new();
         }
-    }
-    lines
+        let mut lines = vec![format!(
+            "Function hot patching: patches {} | refused {} | failed {}",
+            collector.patches.to_string().yellow(),
+            collector.patch_refusals.to_string().yellow(),
+            collector.patch_failures.to_string().yellow(),
+        )];
+        // The summary line above gives only counts. These lines give the reason
+        // behind each one, recorded here because the moment of failure has long
+        // scrolled past by the time the reload report appears.
+        for fallback in &collector.patch_fallbacks {
+            let repeat_suffix = if fallback.count > 1 {
+                format!(" x{}", fallback.count)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "    {} {} {}{}",
+                fallback.function.as_deref().unwrap_or("(change)"),
+                fallback.outcome,
+                format!("({})", fallback.code).dimmed(),
+                repeat_suffix,
+            ));
+            if !fallback.detail.is_empty() {
+                lines.push(format!("        {}", fallback.detail.dimmed()));
+            }
+        }
+        lines
+    })
 }
 
 /// Record the host process's current and peak memory (called at setup end).
 pub(crate) fn record_host_memory() {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((current, peak)) = process_memory(None) {
-        collector.host_current_bytes = current;
-        collector.host_peak_bytes = collector.host_peak_bytes.max(peak);
-    }
+    with_collector(|collector| {
+        if let Some((current, peak)) = process_memory(None) {
+            collector.host_current_bytes = current;
+            collector.host_peak_bytes = collector.host_peak_bytes.max(peak);
+        }
+    });
 }
 
 // =============================================================================
@@ -1274,18 +1341,17 @@ fn format_ms(ms: u64) -> String {
 /// Called once after every module (extension + project) has been built, staged,
 /// loaded and initialized. See [`render_startup_report`] for the layout.
 pub(crate) fn print_startup_report() {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Startup builds left their crates in the pending set, which only the
-    // reload report reads. Clear it here so the first reload does not list
-    // every crate the startup built.
-    collector.pending_cargo_crates.clear();
-    info!(
-        target: telemetry_target::HOT_RELOAD,
-        "{}",
-        render_startup_report(&collector)
-    );
+    with_collector(|collector| {
+        // Startup builds left their crates in the pending set, which only the
+        // reload report reads. Clear it here so the first reload does not list
+        // every crate the startup built.
+        collector.pending_cargo_crates.clear();
+        info!(
+            target: telemetry_target::HOT_RELOAD,
+            "{}",
+            render_startup_report(collector)
+        );
+    });
 }
 
 /// One column of the startup table. It holds the header, the alignment, one
@@ -1755,10 +1821,7 @@ pub(crate) fn print_reload_events(reload_started: Instant) -> usize {
 
 /// Take and clear the pending reload events for the current frame.
 fn drain_reload_events() -> Vec<ReloadEvent> {
-    let mut collector = analytics()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut collector.pending_reload_events)
+    with_collector(|collector| std::mem::take(&mut collector.pending_reload_events))
 }
 
 // =============================================================================
@@ -1980,24 +2043,23 @@ const CONCURRENCY_DATA = [
     #[test]
     fn a_managed_swap_records_a_reload_event() {
         record_managed_reload("test_managed_project", 5.0, 120.4, 2.5);
-        let collector = analytics()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let event = collector
-            .pending_reload_events
-            .iter()
-            .find(|event| event.name == "test_managed_project")
-            .expect("the swap recorded an event");
+        with_collector(|collector| {
+            let event = collector
+                .pending_reload_events
+                .iter()
+                .find(|event| event.name == "test_managed_project")
+                .expect("the swap recorded an event");
 
-        assert_eq!(event.kind, EventKind::Reload);
-        assert!(event.route.is_none(), "a reload has no route");
-        assert_eq!(event.build_ms, 120, "the build is rounded to milliseconds");
-        assert_eq!(event.stage_ms, 5.0);
-        assert_eq!(event.load_ms, 2.5);
-        assert_eq!(event.init_ms, 0.0, "the loader has no activation phase");
-        assert_eq!(event.migrate_ms, 0.0, "the loader has no schema phase");
-        assert_eq!(event.artifact_bytes, 0, "the assembly's size is unknown");
-        assert!(event.cargo_crates.is_empty(), "no cargo invocation ran");
+            assert_eq!(event.kind, EventKind::Reload);
+            assert!(event.route.is_none(), "a reload has no route");
+            assert_eq!(event.build_ms, 120, "the build is rounded to milliseconds");
+            assert_eq!(event.stage_ms, 5.0);
+            assert_eq!(event.load_ms, 2.5);
+            assert_eq!(event.init_ms, 0.0, "the loader has no activation phase");
+            assert_eq!(event.migrate_ms, 0.0, "the loader has no schema phase");
+            assert_eq!(event.artifact_bytes, 0, "the assembly's size is unknown");
+            assert!(event.cargo_crates.is_empty(), "no cargo invocation ran");
+        });
     }
 
     /// A managed swap with no timed build records zeros rather than a made-up
@@ -2005,16 +2067,15 @@ const CONCURRENCY_DATA = [
     #[test]
     fn an_untimed_managed_swap_records_zeros() {
         record_managed_reload("test_untimed_managed_project", 0.0, f64::NAN, 0.0);
-        let collector = analytics()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let event = collector
-            .pending_reload_events
-            .iter()
-            .find(|event| event.name == "test_untimed_managed_project")
-            .expect("the swap recorded an event");
+        with_collector(|collector| {
+            let event = collector
+                .pending_reload_events
+                .iter()
+                .find(|event| event.name == "test_untimed_managed_project")
+                .expect("the swap recorded an event");
 
-        assert_eq!(event.build_ms, 0, "a NaN build reports zero");
+            assert_eq!(event.build_ms, 0, "a NaN build reports zero");
+        });
     }
 
     /// A patch and a reload in one session take consecutive numbers from one
@@ -2032,25 +2093,25 @@ const CONCURRENCY_DATA = [
             0,
         );
         record_reload("test_module_counted");
-        let collector = analytics()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let counts: Vec<u32> = collector
-            .pending_reload_events
-            .iter()
-            .filter(|event| {
-                event.name == "test_module::patched_function" || event.name == "test_module_counted"
-            })
-            .map(|event| event.reload_count)
-            .collect();
-        assert_eq!(counts.len(), 2);
-        assert!(counts[1] > counts[0], "{counts:?}");
-        let module = collector
-            .modules
-            .iter()
-            .find(|module| module.name == "test_module_counted")
-            .unwrap();
-        assert_eq!(module.reloads, 1);
+        with_collector(|collector| {
+            let counts: Vec<u32> = collector
+                .pending_reload_events
+                .iter()
+                .filter(|event| {
+                    event.name == "test_module::patched_function"
+                        || event.name == "test_module_counted"
+                })
+                .map(|event| event.reload_count)
+                .collect();
+            assert_eq!(counts.len(), 2);
+            assert!(counts[1] > counts[0], "{counts:?}");
+            let module = collector
+                .modules
+                .iter()
+                .find(|module| module.name == "test_module_counted")
+                .unwrap();
+            assert_eq!(module.reloads, 1);
+        });
     }
 
     /// Build a throwaway workspace whose `cargo-timings` directory holds the
@@ -2272,6 +2333,29 @@ const CONCURRENCY_DATA = [
         assert_eq!(
             deps,
             vec!["pill_engine".to_string(), "pill_core".to_string()]
+        );
+
+        // A second fingerprint, sorted after the first, names a different set.
+        // One directory is read - the first with this crate's JSON - so the
+        // build-script fingerprint must not add its own dependencies to the
+        // module's line.
+        let later_fingerprint = root
+            .join(cargo_fingerprint_directory())
+            .join("pill_test-fedcba9876543210");
+        std::fs::create_dir_all(&later_fingerprint).unwrap();
+        std::fs::write(
+            later_fingerprint.join("lib-pill_test.json"),
+            r#"{
+                "deps": [
+                    [11718648107452275942, "build_script_build", false, 17195598676378470079]
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_cargo_deps(&root, "pill_test"),
+            vec!["pill_engine".to_string(), "pill_core".to_string()],
+            "the first sorted fingerprint is the one the report reads"
         );
 
         std::fs::remove_dir_all(&root).unwrap();

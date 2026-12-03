@@ -56,41 +56,42 @@ pub fn stage_std_dylib() {
     // A cross build's executable never imports the host toolchain's dylib, so
     // staging one beside it would only leave a Windows DLL in a device target
     // directory.
-    if let (Ok(host), Ok(target)) = (std::env::var("HOST"), std::env::var("TARGET")) {
-        if host != target {
-            return;
-        }
+    if host_and_target_differ() {
+        return;
     }
-    stage_std_dylib_host();
+    if let Err(reason) = copy_std_dylib_beside_executable() {
+        println!("cargo:warning=std dylib not staged: {reason}");
+    }
+}
+
+/// Whether the build's host and target triples differ, which a cross build
+/// always does.
+fn host_and_target_differ() -> bool {
+    match (std::env::var("HOST"), std::env::var("TARGET")) {
+        (Ok(host), Ok(target)) => host != target,
+        _ => false,
+    }
 }
 
 // =============================================================================
 // Staging
 // =============================================================================
 
-/// Copies the toolchain's std dylib into the output directory.
+/// Copies the toolchain's std dylib into the output directory, or says why it
+/// could not.
 ///
-/// A missing or moved toolchain produces a warning instead of a failed build.
+/// A missing or moved toolchain produces the reason instead of a failed build.
 /// The binary then needs the std dylib to be somewhere the loader searches;
 /// the next build can still copy it into place.
-fn stage_std_dylib_host() {
+fn copy_std_dylib_beside_executable() -> Result<(), String> {
     // Step 1: Ask the compiler cargo used for its sysroot. This follows
     // toolchain switches instead of using a hardcoded path.
-    let sysroot_path = match rust_sysroot() {
-        Ok(sysroot_path) => sysroot_path,
-        Err(error) => {
-            println!("cargo:warning=std dylib not staged: {error}");
-            return;
-        }
-    };
+    let sysroot_path = rust_sysroot()?;
 
     // Step 2: Build the path to the directory that holds the host's std dylib.
     // Cargo always sets `HOST`; without it the guard against the wrong
     // toolchain layout would be gone, so a missing one is reported instead.
-    let Ok(host_triple) = std::env::var("HOST") else {
-        println!("cargo:warning=std dylib not staged: HOST is not set");
-        return;
-    };
+    let host_triple = std::env::var("HOST").map_err(|_| "HOST is not set".to_owned())?;
     let std_library_directory = PathBuf::from(&sysroot_path)
         .join("lib")
         .join("rustlib")
@@ -98,42 +99,46 @@ fn stage_std_dylib_host() {
         .join("lib");
 
     // Step 3: Find the output directory that will hold the executable.
-    // `OUT_DIR` is `<target>/<profile>/build/<package>-<hash>/out`, or
-    // `.../build/<package>/<hash>/out` under cargo's newer build-directory
-    // layout. Either way the executable lands in the directory holding the
-    // nearest `build` folder above `out`.
-    let Some(output_directory) =
-        std::env::var_os("OUT_DIR")
-            .map(PathBuf::from)
-            .and_then(|out_directory| {
-                out_directory
-                    .ancestors()
-                    .skip(1)
-                    .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
-                    .and_then(Path::parent)
-                    .map(PathBuf::from)
-            })
-    else {
-        println!("cargo:warning=std dylib not staged: cannot locate the output directory");
-        return;
-    };
+    let output_directory = output_directory_beside_out_dir()?;
 
-    // Step 4: Copy each matching dylib beside the executable. A failed copy
-    // is remembered rather than reported on the spot; if no copy succeeds at
-    // all, the warning below names the last error. A running binary usually
-    // holds the destination lock, and the next build tries again.
-    let directory_entries = match std::fs::read_dir(&std_library_directory) {
-        Ok(directory_entries) => directory_entries,
-        Err(error) => {
-            println!(
-                "cargo:warning=std dylib not staged: cannot read {} ({error})",
-                std_library_directory.display()
-            );
-            return;
-        }
-    };
+    // Step 4: Copy each matching dylib beside the executable.
+    stage_every_matching_dylib(&std_library_directory, &output_directory)
+}
 
-    // The two counts stay separate so the warning can name the right problem.
+/// Returns the directory the calling package's executable is built into.
+///
+/// `OUT_DIR` is `<target>/<profile>/build/<package>-<hash>/out`, or
+/// `.../build/<package>/<hash>/out` under cargo's newer build-directory
+/// layout. Either way the executable lands in the directory holding the
+/// nearest `build` folder above `out`.
+fn output_directory_beside_out_dir() -> Result<PathBuf, String> {
+    std::env::var_os("OUT_DIR")
+        .map(PathBuf::from)
+        .and_then(|out_directory| {
+            out_directory
+                .ancestors()
+                .skip(1)
+                .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
+                .and_then(Path::parent)
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| "cannot locate the output directory".to_owned())
+}
+
+/// Copies every std dylib in `std_library_directory` into
+/// `output_directory`, or says why no copy was needed or possible.
+///
+/// A failed copy is remembered rather than reported on the spot; if no copy
+/// succeeds at all, the reason names the last error. A running binary usually
+/// holds the destination lock, and the next build tries again.
+fn stage_every_matching_dylib(
+    std_library_directory: &Path,
+    output_directory: &Path,
+) -> Result<(), String> {
+    let directory_entries = std::fs::read_dir(std_library_directory)
+        .map_err(|error| format!("cannot read {} ({error})", std_library_directory.display()))?;
+
+    // The two counts stay separate so the reason can name the right problem.
     // No candidates means the toolchain layout is not what this expects. A
     // failed copy is almost always a file held open by a running binary, and
     // the next build fixes it. Reporting that as a missing file would send
@@ -166,17 +171,19 @@ fn stage_std_dylib_host() {
     }
 
     if candidate_count == 0 {
-        println!(
-            "cargo:warning=std dylib not staged: no {STD_DYLIB_PREFIX}*{STD_DYLIB_SUFFIX} found in {}",
+        return Err(format!(
+            "no {STD_DYLIB_PREFIX}*{STD_DYLIB_SUFFIX} found in {}",
             std_library_directory.display()
-        );
-    } else if staged_count == 0 {
-        println!(
-            "cargo:warning=std dylib not staged: found {candidate_count} in {}, but no copy into {} succeeded ({last_error}); a running binary usually holds the lock",
+        ));
+    }
+    if staged_count == 0 {
+        return Err(format!(
+            "found {candidate_count} in {}, but no copy into {} succeeded ({last_error}); a running binary usually holds the lock",
             std_library_directory.display(),
             output_directory.display()
-        );
+        ));
     }
+    Ok(())
 }
 
 /// Whether `destination_path` already holds the same file as `source_path`.

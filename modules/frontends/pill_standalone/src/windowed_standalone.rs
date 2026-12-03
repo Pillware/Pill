@@ -96,11 +96,9 @@ struct WindowedApplication {
     windowed_driver: Option<posture::WindowedDriver>,
     /// The main window, once `resumed` has created it.
     window: Option<Arc<Window>>,
-    /// Whether the hidden startup window has been revealed after its first frame.
-    is_window_shown: bool,
     occluded: bool,
     /// The first failure recorded inside the loop; returned after it exits.
-    setup_error: Option<RunError>,
+    deferred_error: Option<RunError>,
     /// The gamepads, polled before every frame.
     gamepads: Gamepads,
     /// The second window, when `PILL_SECOND_VIEW=1` asked for one.
@@ -216,13 +214,12 @@ impl WindowedApplication {
         match windowed_driver.run_frame() {
             Ok(_) => {
                 window.set_visible(true);
-                self.is_window_shown = true;
                 window.request_redraw();
                 info!(target: telemetry_target::ENGINE, "First frame presented; window shown");
             }
             Err(source) => {
                 report_failure("first frame render", &source);
-                self.setup_error = Some(source.into());
+                self.deferred_error = Some(source.into());
                 event_loop.exit();
             }
         }
@@ -261,14 +258,10 @@ impl WindowedApplication {
                 self.gamepads
                     .play_rumble(windowed_driver.take_rumble_requests());
 
-                // Step 4: Reveal the window if it has not been shown yet, then
-                // schedule the next redraw. The window title stays the project
-                // name; the frame statistics are logged by the runtime itself,
-                // under the project's own log settings.
-                if !self.is_window_shown {
-                    window.set_visible(true);
-                    self.is_window_shown = true;
-                }
+                // Step 4: Schedule the next redraw. The window title stays the
+                // project name; the frame statistics are logged by the runtime
+                // itself, under the project's own log settings.
+                //
                 // An occluded window presents nothing, so the loop waits for
                 // `Occluded(false)` instead of spinning.
                 if !self.occluded {
@@ -279,7 +272,7 @@ impl WindowedApplication {
                 // The renderer failed on this frame. Report the failure where
                 // it happens and stop the loop.
                 report_failure("frame render", &source);
-                self.setup_error = Some(source.into());
+                self.deferred_error = Some(source.into());
                 event_loop.exit();
             }
         }
@@ -289,7 +282,10 @@ impl WindowedApplication {
 impl ApplicationHandler for WindowedApplication {
     /// Create the native window and complete setup on resume.
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() || self.setup_error.is_some() {
+        // A second resume stops here: the window half covers the success path,
+        // and the error half covers a failure that never reached a window, so
+        // setup is not repeated after it.
+        if self.window.is_some() || self.deferred_error.is_some() {
             return;
         }
 
@@ -302,15 +298,15 @@ impl ApplicationHandler for WindowedApplication {
             Ok(windowed_driver) => windowed_driver,
             Err(error) => {
                 report_failure("host setup", &error);
-                self.setup_error = Some(error.into());
+                self.deferred_error = Some(error.into());
                 event_loop.exit();
                 return;
             }
         };
 
-        // Step 2: Create the native window, hidden. `winit` has no way to set
-        // the client area's background color, so the window is shown only
-        // after its first frame and never shows the OS default white surface.
+        // Step 2: Create the native window, hidden. `present_first_frame_and_reveal`
+        // shows it holding its first frame, so the OS default white surface is
+        // never visible.
         let window_attributes = Window::default_attributes()
             .with_title(self.project.name.to_owned())
             .with_inner_size(winit::dpi::LogicalSize::new(800.0, 600.0))
@@ -319,7 +315,7 @@ impl ApplicationHandler for WindowedApplication {
             Ok(window) => Arc::new(window),
             Err(source) => {
                 report_failure("window creation", &source);
-                self.setup_error = Some(FrontendError::WindowCreation { source }.into());
+                self.deferred_error = Some(FrontendError::WindowCreation { source }.into());
                 event_loop.exit();
                 return;
             }
@@ -345,7 +341,7 @@ impl ApplicationHandler for WindowedApplication {
             }
             Err(error) => {
                 report_failure("renderer attachment", &error);
-                self.setup_error = Some(error.into());
+                self.deferred_error = Some(error.into());
                 event_loop.exit();
             }
         }
@@ -482,9 +478,8 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
         project,
         window: None,
         windowed_driver: None,
-        is_window_shown: false,
         occluded: false,
-        setup_error: None,
+        deferred_error: None,
         gamepads: Gamepads::new(),
         #[cfg(feature = "development")]
         second_view: None,
@@ -497,7 +492,7 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
     // module images; a crash inside the drop would end the process before a
     // report made here could reach the console.
     let event_loop_result = event_loop.run_app(&mut application);
-    let deferred_error = application.setup_error.take();
+    let deferred_error = application.deferred_error.take();
     teardown_frontend_state(application);
 
     // Step 4: Return the first failure, so the event loop's own error cannot

@@ -26,6 +26,10 @@
 use std::cell::RefCell;
 use std::sync::Mutex;
 
+// External crates
+use pill_core::info;
+use pill_core::telemetry::{log_block, telemetry_target};
+
 // =============================================================================
 // Constants
 // =============================================================================
@@ -61,6 +65,16 @@ pub enum StartupStep {
     Building,
     /// The artifact is being loaded.
     Loading,
+}
+
+/// One module a start will build, as `setup` announces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedBuild {
+    /// The module's name, as its build reports it.
+    pub(crate) module: String,
+    /// Which kind of module it is: `extension`, `project`, `renderer` or
+    /// `editor`.
+    pub(crate) kind: &'static str,
 }
 
 /// One module of the start, and how far it has got.
@@ -103,6 +117,8 @@ struct Progress {
     active: Option<usize>,
     step: Option<StartupStep>,
     closing: bool,
+    /// Builds of this start that have begun, which numbers the next one.
+    started_build_count: usize,
 }
 
 impl Progress {
@@ -112,6 +128,7 @@ impl Progress {
             active: None,
             step: None,
             closing: false,
+            started_build_count: 0,
         }
     }
 
@@ -125,29 +142,92 @@ impl Progress {
 // Free Functions
 // =============================================================================
 
-/// Records the modules a start will work through, and drops any earlier plan.
-pub(crate) fn publish_plan(plan: &[(String, &'static str)]) {
+/// Records the modules a start will work through, and logs them as one
+/// multi-line entry.
+///
+/// `project_name` is the project's display name. Any earlier plan is replaced,
+/// and so are its counts.
+pub(crate) fn publish_plan(project_name: &str, builds: Vec<PlannedBuild>) {
+    info!(target: telemetry_target::HOT_RELOAD, "{}", render_plan(project_name, &builds));
     let mut progress = lock();
-    progress.modules = plan
-        .iter()
-        .map(|(name, kind)| StartupModule {
-            name: name.clone(),
-            kind: (*kind).to_owned(),
+    progress.modules = builds
+        .into_iter()
+        .map(|build| StartupModule {
+            name: build.module,
+            kind: build.kind.to_owned(),
             state: StartupModuleState::Pending,
         })
         .collect();
     progress.active = None;
     progress.step = None;
     progress.closing = false;
+    progress.started_build_count = 0;
+}
+
+/// Builds the message [`publish_plan`] logs: a heading and the numbered
+/// modules.
+fn render_plan(project_name: &str, planned_builds: &[PlannedBuild]) -> String {
+    let module_name_width = planned_builds
+        .iter()
+        .map(|build| build.module.len())
+        .max()
+        .unwrap_or(0);
+    // The numbers use the same `[n/total]` form as the build steps that
+    // follow. `n` is padded to the width of the total so every module name
+    // starts in the same column, and the names are padded so the kinds line
+    // up.
+    let total_build_count = planned_builds.len();
+    let build_number_width = total_build_count.to_string().len();
+    let lines = planned_builds.iter().enumerate().map(|(index, build)| {
+        format!(
+            "[{:>build_number_width$}/{total_build_count}] {:<module_name_width$}  {}",
+            index + 1,
+            build.module,
+            build.kind
+        )
+    });
+    log_block(
+        &format!("Hot reloading of {project_name} is starting. Modules to build:"),
+        lines,
+    )
 }
 
 /// Reports that `module`'s build has started.
-pub(crate) fn mark_building(module: &str) {
+///
+/// Returns `true` when this build belongs to the start's plan and had not
+/// started yet, and logs `module build started` with its `step` of `steps`:
+/// the plan is the only place that knows how many builds a start owes. Any
+/// other build - every reload - answers `false`, so its caller logs it in its
+/// own words.
+pub(crate) fn mark_building(module: &str) -> bool {
+    let step = {
+        let mut progress = lock();
+        let planned = progress
+            .index_of(module)
+            .is_some_and(|index| progress.modules[index].state == StartupModuleState::Pending);
+        if !planned {
+            None
+        } else {
+            progress.started_build_count += 1;
+            Some((progress.started_build_count, progress.modules.len()))
+        }
+    };
     mark(
         module,
         StartupModuleState::Building,
         Some(StartupStep::Building),
     );
+    let Some((step, steps)) = step else {
+        return false;
+    };
+    info!(
+        target: telemetry_target::HOT_RELOAD,
+        step = step,
+        steps = steps,
+        module,
+        "module build started"
+    );
+    true
 }
 
 /// Reports that `module`'s artifact is being loaded, and draws the splash for
@@ -343,12 +423,19 @@ mod tests {
     }
 
     /// One start's plan, as `setup` records it.
-    fn plan() -> Vec<(String, &'static str)> {
+    fn plan() -> Vec<PlannedBuild> {
         vec![
-            ("pill_rendering".to_owned(), "extension"),
-            ("pill_renderer".to_owned(), "renderer"),
-            ("scene".to_owned(), "project"),
+            planned_build("pill_rendering", "extension"),
+            planned_build("pill_renderer", "renderer"),
+            planned_build("scene", "project"),
         ]
+    }
+
+    fn planned_build(module: &str, kind: &'static str) -> PlannedBuild {
+        PlannedBuild {
+            module: module.to_owned(),
+            kind,
+        }
     }
 
     fn states() -> Vec<(String, StartupModuleState)> {
@@ -362,7 +449,7 @@ mod tests {
     #[test]
     fn a_plan_is_one_pending_section_per_module() {
         let _turn = exclusive();
-        publish_plan(&plan());
+        publish_plan("Test", plan());
         let progress = snapshot();
         assert_eq!(progress.modules.len(), 3);
         assert!(progress
@@ -377,7 +464,7 @@ mod tests {
     #[test]
     fn building_then_loading_then_loaded_moves_one_module_forward() {
         let _turn = exclusive();
-        publish_plan(&plan());
+        publish_plan("Test", plan());
         mark_building("scene");
         let progress = snapshot();
         assert_eq!(progress.modules[2].state, StartupModuleState::Building);
@@ -403,7 +490,7 @@ mod tests {
     #[test]
     fn an_unplanned_build_is_left_out() {
         let _turn = exclusive();
-        publish_plan(&plan());
+        publish_plan("Test", plan());
         mark_building("some_other_module");
         assert!(snapshot()
             .modules
@@ -415,7 +502,7 @@ mod tests {
     #[test]
     fn the_quit_runs_the_bar_down_in_reverse() {
         let _turn = exclusive();
-        publish_plan(&plan());
+        publish_plan("Test", plan());
         for name in ["pill_rendering", "pill_renderer", "scene"] {
             mark_loaded(name);
         }
@@ -436,12 +523,62 @@ mod tests {
     #[test]
     fn a_second_plan_replaces_the_first() {
         let _turn = exclusive();
-        publish_plan(&plan());
+        publish_plan("Test", plan());
         mark_loaded("scene");
-        publish_plan(&[("other".to_owned(), "extension")]);
+        publish_plan("Test", vec![planned_build("other", "extension")]);
         assert_eq!(
             states(),
             vec![("other".to_owned(), StartupModuleState::Pending)]
+        );
+    }
+
+    /// The banner names the project and lists every module, numbered in build
+    /// order.
+    #[test]
+    fn the_plan_lists_every_module_in_order() {
+        let _exclusive = exclusive();
+        let text = render_plan(
+            "Bouncing Balls",
+            &[
+                planned_build("pill_spline", "extension"),
+                planned_build("project", "project"),
+            ],
+        );
+
+        assert!(
+            text.contains("Hot reloading of Bouncing Balls is starting"),
+            "{text}"
+        );
+        let spline_index = text
+            .find("[1/2] pill_spline")
+            .expect("first module numbered 1");
+        let project_index = text
+            .find("[2/2] project")
+            .expect("second module numbered 2");
+        assert!(spline_index < project_index, "{text}");
+    }
+
+    /// Each planned build is announced once, in the order it starts. Any other
+    /// build, including a second build of the same module, is left to the
+    /// caller.
+    #[test]
+    fn planned_builds_are_announced_once() {
+        let _exclusive = exclusive();
+        publish_plan(
+            "Test",
+            vec![
+                planned_build("module_a", "extension"),
+                planned_build("module_b", "project"),
+            ],
+        );
+
+        assert!(!mark_building("not_planned"));
+        assert!(mark_building("module_b"));
+        assert!(!mark_building("module_b"), "a reload of the same module");
+        assert!(mark_building("module_a"));
+        assert!(
+            !mark_building("module_a"),
+            "a build is announced once per start"
         );
     }
 }

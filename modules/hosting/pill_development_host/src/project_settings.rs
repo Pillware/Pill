@@ -25,7 +25,7 @@
 
 // Standard library
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // External crates
 use serde::Deserialize;
@@ -301,6 +301,10 @@ pub struct ProjectSettings {
     project_document: SettingsDocument,
     /// `project_settings.local.yaml`, as read, or an empty document.
     local_document: SettingsDocument,
+    /// The `logging:` section, validated once when the files were read.
+    logging: pill_player::LoggingSettings,
+    /// The `engine.startup_scene:` value, checked when the files were read.
+    startup_scene: Option<String>,
 }
 
 impl Default for ProjectSettings {
@@ -331,6 +335,8 @@ impl Default for ProjectSettings {
             build_targets: BTreeMap::new(),
             project_document: SettingsDocument::empty(),
             local_document: SettingsDocument::empty(),
+            logging: pill_player::LoggingSettings::default(),
+            startup_scene: None,
         }
     }
 }
@@ -352,7 +358,7 @@ pub(crate) fn resolve_with_modules(
     project_directory: &Path,
     module_schemas: &[ModuleSettingsSchema],
 ) -> Result<ResolvedSettings, ConfigError> {
-    let (project, local) = read_documents(project_directory)?;
+    let SettingsFiles { project, local, .. } = read_documents(project_directory)?;
     let environment = SettingsEnvironment::from_process();
     let (enabled_modules, disabled_modules) = declared_modules(&project, &local, &environment);
     let strict = declared_boolean(
@@ -397,11 +403,22 @@ pub fn declared_settings_schemas() -> [ModuleSettingsSchema; 3] {
     [HOST_SETTINGS, ENGINE_SETTINGS, EDITOR_SETTINGS]
 }
 
-/// The project's two settings documents: its own file, and the local override
+/// The project's two settings files, read once each: each file's text and the
+/// document parsed from it.
+///
+/// Every later step reads the same text, so resolution, the metadata struct
+/// and the `targets:` map cannot disagree about what the file said.
+struct SettingsFiles {
+    project_path: PathBuf,
+    project_text: String,
+    project: SettingsDocument,
+    local_text: String,
+    local: SettingsDocument,
+}
+
+/// Reads the project's two settings files: its own, and the local override
 /// when it exists.
-fn read_documents(
-    project_directory: &Path,
-) -> Result<(SettingsDocument, SettingsDocument), ConfigError> {
+fn read_documents(project_directory: &Path) -> Result<SettingsFiles, ConfigError> {
     let project_path = project_directory.join(PROJECT_SETTINGS_FILE);
     if !project_path.is_file() {
         return Err(ConfigError::ProjectSettingsFileMissing {
@@ -411,13 +428,20 @@ fn read_documents(
     let project_text = read_settings_text(&project_path)?;
     let project = parse_document(&project_path, &project_text)?;
     let local_path = project_directory.join(PROJECT_SETTINGS_LOCAL_FILE);
-    let local = if local_path.is_file() {
+    let (local_text, local) = if local_path.is_file() {
         let text = read_settings_text(&local_path)?;
-        parse_document(&local_path, &text)?
+        let document = parse_document(&local_path, &text)?;
+        (text, document)
     } else {
-        SettingsDocument::empty()
+        (String::new(), SettingsDocument::empty())
     };
-    Ok((project, local))
+    Ok(SettingsFiles {
+        project_path,
+        project_text,
+        project,
+        local_text,
+        local,
+    })
 }
 
 impl ProjectSettings {
@@ -430,24 +454,23 @@ impl ProjectSettings {
     /// came from, and [`ConfigError::InvalidSettings`] when a strict run finds
     /// a setting it cannot use.
     pub(crate) fn read(project_directory: &Path) -> Result<Self, ConfigError> {
-        // Step 1 and 2: the project's file, which every project must have, and
-        // the local override, which is optional and never committed.
-        let (project, local) = read_documents(project_directory)?;
-        let project_path = project_directory.join(PROJECT_SETTINGS_FILE);
-        let project_text = read_settings_text(&project_path)?;
+        // Step 1: the project's file, which every project must have, and the
+        // local override, which is optional and never committed. Each file is
+        // read once; every step below works from that one text.
+        let SettingsFiles {
+            project_path,
+            project_text,
+            project,
+            local_text,
+            local,
+        } = read_documents(project_directory)?;
         let metadata: ProjectMetadataFile =
             serde_norway::from_str(&project_text).unwrap_or_default();
 
-        // Step 2b: the `targets:` map, which is not a scalar setting and so is
+        // Step 2: the `targets:` map, which is not a scalar setting and so is
         // read on its own. A broken entry names its target and its key instead
         // of being dropped, because a misspelt profile would otherwise draw
         // with another board's limits and say nothing.
-        let local_path = project_directory.join(PROJECT_SETTINGS_LOCAL_FILE);
-        let local_text = if local_path.is_file() {
-            read_settings_text(&local_path)?
-        } else {
-            String::new()
-        };
         let build_targets = crate::build_targets::read_targets(&project_text, &local_text)
             .map_err(|details| ConfigError::InvalidSettings {
                 path: project_path.display().to_string(),
@@ -516,7 +539,7 @@ impl ProjectSettings {
             );
         }
 
-        let settings = Self {
+        let mut settings = Self {
             name: metadata.name,
             build_binary_name: metadata.build_binary_name,
             resolved,
@@ -526,7 +549,14 @@ impl ProjectSettings {
             disabled_modules,
             project_document: project,
             local_document: local,
+            logging: pill_player::LoggingSettings::default(),
+            startup_scene: None,
         };
+        settings.logging = settings.logging_values().validate(&project_path)?;
+        settings.startup_scene = crate::config::HostConfig::validate_startup_scene(
+            settings.startup_scene_text(),
+            &project_path,
+        )?;
         for (name, target) in &settings.build_targets {
             info!(
                 target: telemetry_target::ENGINE,
@@ -562,15 +592,6 @@ impl ProjectSettings {
         &self.resolved
     }
 
-    /// The editor's project layer.
-    pub(crate) fn editor(&self) -> EditorSettings {
-        let theme = self.resolved.text("editor", "theme", "").trim();
-        EditorSettings {
-            editor_theme: (!theme.is_empty()).then(|| theme.to_string()),
-            focus_game_on_play: self.resolved.boolean("editor", "focus_game_on_play", true),
-        }
-    }
-
     /// The renderer the project names outright, or `None` when the choice
     /// follows the enabled modules.
     pub(crate) fn requested_renderer(&self) -> Option<&str> {
@@ -584,8 +605,13 @@ impl ProjectSettings {
         self.build_options.get(module).cloned().unwrap_or_default()
     }
 
+    /// The `logging:` section, validated when the files were read.
+    pub(crate) fn logging(&self) -> &pill_player::LoggingSettings {
+        &self.logging
+    }
+
     /// The `logging:` section, as the file spells it.
-    pub(crate) fn logging(&self) -> LoggingValues {
+    fn logging_values(&self) -> LoggingValues {
         let targets = self
             .resolved
             .table("host", "logging.targets")
@@ -630,11 +656,6 @@ impl ProjectSettings {
         self.resolved.boolean("host", "assets.scan_on_start", false)
     }
 
-    /// Whether a shipping or web build starts with debug drawing on.
-    pub(crate) fn shipping_debug_draw(&self) -> bool {
-        self.resolved.boolean("engine", "debug_draw", false)
-    }
-
     /// Whether the run logs a frame breakdown every few seconds.
     ///
     /// Read once, at start-up, like `engine.debug_draw`: the host keeps the
@@ -644,8 +665,13 @@ impl ProjectSettings {
         self.resolved.boolean("engine", "frame_breakdown", false)
     }
 
-    /// The startup scene, as written.
+    /// The startup scene, checked when the files were read.
     pub(crate) fn startup_scene(&self) -> Option<&str> {
+        self.startup_scene.as_deref()
+    }
+
+    /// The `engine.startup_scene:` value, as written.
+    fn startup_scene_text(&self) -> Option<&str> {
         let scene = self.resolved.text("engine", "startup_scene", "").trim();
         (!scene.is_empty()).then_some(scene)
     }
@@ -799,6 +825,27 @@ fn declared_modules(
     (enabled, disabled)
 }
 
+/// The environment variable the engine's resolver reads for one dotted path of
+/// one entry.
+///
+/// The spelling is the engine's contract, so it is built from the engine's own
+/// [`pill_engine::ENVIRONMENT_PREFIX`] and
+/// [`pill_engine::ENVIRONMENT_SEPARATOR`]: the prefix, the entry, then the path
+/// with each dot turned into a separator, both upper-cased. Both bootstrap
+/// readers below build their keys here, so a change to the rule breaks one
+/// place instead of two silent readers.
+fn environment_variable(entry: &str, path: &str) -> String {
+    format!(
+        "{prefix}{entry}{separator}{path}",
+        prefix = pill_engine::ENVIRONMENT_PREFIX,
+        entry = entry.to_ascii_uppercase(),
+        separator = pill_engine::ENVIRONMENT_SEPARATOR,
+        path = path
+            .replace('.', pill_engine::ENVIRONMENT_SEPARATOR)
+            .to_ascii_uppercase(),
+    )
+}
+
 /// One flag as the files and the environment set it, without a schema.
 fn declared_boolean(
     entry: &str,
@@ -808,11 +855,7 @@ fn declared_boolean(
     local: &SettingsDocument,
     environment: &SettingsEnvironment,
 ) -> bool {
-    let variable = format!(
-        "PILL__{}__{}",
-        entry.to_ascii_uppercase(),
-        path.replace('.', "__").to_ascii_uppercase()
-    );
+    let variable = environment_variable(entry, path);
     let spec = SettingSpec::new(
         "",
         "flag",
@@ -866,11 +909,7 @@ fn declared_build_options(
             }
         }
         for (option, on) in options.iter_mut() {
-            let variable = format!(
-                "PILL__{}__BUILD__{}",
-                module.to_ascii_uppercase(),
-                option.replace('.', "__").to_ascii_uppercase()
-            );
+            let variable = environment_variable(module, &format!("build.{option}"));
             if let Some(raw) = environment.get(&variable) {
                 let copy = SettingSpec::new(
                     "",
@@ -974,6 +1013,17 @@ modules:
     }
 
     #[test]
+    fn a_metadata_problem_leaves_the_name_unset_without_failing_the_read() {
+        // `name` is a list here: the YAML reads, the metadata struct does not,
+        // and that is not a settings error - the name is simply unset.
+        let directory = project_with("name: [Probe]\nbuild_binary_name: \"Probe\"\n");
+
+        let settings =
+            ProjectSettings::read(directory.path()).expect("a metadata problem is not an error");
+        assert_eq!(settings.name, None);
+    }
+
+    #[test]
     fn the_flat_shape_is_reported_by_key() {
         let directory =
             project_with("name: \"Probe\"\nbuild_binary_name: \"Probe\"\nrenderer: none\n");
@@ -990,10 +1040,9 @@ modules:
         let directory = project_with(
             "name: \"Probe\"\nbuild_binary_name: \"Probe\"\neditor:\n  theme: \"editor/editor.theme\"\n  focus_game_on_play: false\n",
         );
-        let settings = ProjectSettings::read(directory.path()).expect("the project reads");
 
         assert_eq!(
-            settings.editor(),
+            read_editor_settings(directory.path()).expect("the project reads"),
             EditorSettings {
                 editor_theme: Some("editor/editor.theme".to_string()),
                 focus_game_on_play: false,
@@ -1129,7 +1178,7 @@ modules:
                 else {
                     continue;
                 };
-                let Some(data_crate) = crate::config::declared_pill_tag(
+                let Some(data_crate) = crate::generated_members::declared_pill_tag(
                     &location.directory_under(&extensions_root),
                     crate::config::RENDERER_DATA_TAG,
                 ) else {
@@ -1142,5 +1191,44 @@ modules:
                 );
             }
         }
+    }
+
+    /// The two bootstrap readers build their keys from the engine's own prefix
+    /// and separator, so the names they read are the ones the engine documents.
+    #[test]
+    fn an_environment_override_is_honoured_under_the_engine_spelling() {
+        let environment = SettingsEnvironment::from_pairs([
+            ("PILL__HOST__STRICT_SETTINGS".to_string(), "1".to_string()),
+            (
+                "PILL__PILL_SPLINE__BUILD__WATCH_ASSETS".to_string(),
+                "0".to_string(),
+            ),
+        ]);
+
+        assert!(
+            declared_boolean(
+                "host",
+                "strict_settings",
+                false,
+                &SettingsDocument::empty(),
+                &SettingsDocument::empty(),
+                &environment,
+            ),
+            "the flag the engine documents has to reach the host's reader"
+        );
+
+        let project =
+            SettingsDocument::from_yaml_text("pill_spline:\n  build:\n    watch_assets: true\n")
+                .expect("the document reads");
+        let modules = declared_build_options(
+            &["pill_spline".to_string()],
+            &project,
+            &SettingsDocument::empty(),
+            &environment,
+        );
+        assert!(
+            !modules["pill_spline"]["watch_assets"],
+            "the build option the engine documents has to reach the host's reader"
+        );
     }
 }

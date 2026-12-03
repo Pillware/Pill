@@ -743,6 +743,18 @@ pub fn set_surface_camera(world: &mut World, id: SurfaceId, binding: Option<Came
     }
 }
 
+/// Inserts `T::default()` unless the world already holds one.
+///
+/// These resources belong to the host: they are inserted before any artifact
+/// registers, so a module reload neither resets them nor loses them, and the
+/// check is what stops a second call from replacing a value something already
+/// filled in.
+fn insert_host_resource<T: pill_engine::Resource + Default>(world: &mut World) {
+    if !world.has_resource::<T>() {
+        world.insert_resource(T::default());
+    }
+}
+
 /// Insert the debug-drawing, picking and preview resources into `world`, each
 /// only where it is missing.
 ///
@@ -758,6 +770,8 @@ pub fn set_surface_camera(world: &mut World, id: SurfaceId, binding: Option<Came
 /// [`pill_renderer_api::editor::PreviewGeneration`], which is how an editor
 /// learns that the pictures it keeps were drawn by older code.
 pub fn insert_debug_resources(world: &mut World, debug_draw_enabled: bool) {
+    // The one value that is not a default: the flag has to arrive with the
+    // resource, because nothing would drain the drawings without a renderer.
     if !world.has_resource::<pill_renderer_api::DebugDraw>() {
         world.insert_resource(pill_renderer_api::DebugDraw::new(debug_draw_enabled));
     }
@@ -765,32 +779,16 @@ pub fn insert_debug_resources(world: &mut World, debug_draw_enabled: bool) {
     // artifact registers, so it belongs to the host rather than to a module: a
     // reload never drops it, and the entries a module published keep their
     // place until that module publishes again.
-    if !world.has_resource::<pill_renderer_api::GizmoRegistry>() {
-        world.insert_resource(pill_renderer_api::GizmoRegistry::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::SelectionOutlines>() {
-        world.insert_resource(pill_renderer_api::editor::SelectionOutlines::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PickRequests>() {
-        world.insert_resource(pill_renderer_api::editor::PickRequests::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PickResults>() {
-        world.insert_resource(pill_renderer_api::editor::PickResults::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PreviewRequests>() {
-        world.insert_resource(pill_renderer_api::editor::PreviewRequests::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PreviewResults>() {
-        world.insert_resource(pill_renderer_api::editor::PreviewResults::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PreviewGeneration>() {
-        world.insert_resource(pill_renderer_api::editor::PreviewGeneration::default());
-    }
+    insert_host_resource::<pill_renderer_api::GizmoRegistry>(world);
+    insert_host_resource::<pill_renderer_api::editor::SelectionOutlines>(world);
+    insert_host_resource::<pill_renderer_api::editor::PickRequests>(world);
+    insert_host_resource::<pill_renderer_api::editor::PickResults>(world);
+    insert_host_resource::<pill_renderer_api::editor::PreviewRequests>(world);
+    insert_host_resource::<pill_renderer_api::editor::PreviewResults>(world);
+    insert_host_resource::<pill_renderer_api::editor::PreviewGeneration>(world);
     // What a newly created material or pass should name. The renderer that owns
     // the chain fills it in; an editor writes it into the file it creates.
-    if !world.has_resource::<pill_renderer_api::editor::DefaultShader>() {
-        world.insert_resource(pill_renderer_api::editor::DefaultShader::default());
-    }
+    insert_host_resource::<pill_renderer_api::editor::DefaultShader>(world);
 }
 
 /// Parses an asset pack and indexes every asset in it.

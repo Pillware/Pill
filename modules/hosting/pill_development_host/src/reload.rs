@@ -38,7 +38,10 @@ use pill_core::error::BuildError;
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
 use pill_core::{debug, error, info, warn};
-use pill_engine::{ComponentId, Engine, EngineApi, SystemOwner, World};
+use pill_engine::hot_reload::persistence::{
+    PersistResourceManifestEntry, PersistTypeManifestEntry, PersistTypeMetadata,
+};
+use pill_engine::{ComponentId, Engine, EngineApi, Entity, SystemOwner, World};
 
 // Current crate
 use crate::analytics;
@@ -166,17 +169,12 @@ pub(crate) struct ReloadTransaction<'a> {
     pub(crate) current: &'a mut NativeLibrary,
     /// Retired generations that are still loaded.
     pub(crate) old_libraries: &'a mut Vec<NativeLibrary>,
-    /// Persistable type names the previous `init` registered.
-    pub(crate) registered_type_names: &'a mut Vec<String>,
-    /// Schema hash of each persistable type the previous `init` registered, as
-    /// that generation declared it. See [`stale_components`].
-    pub(crate) registered_schemas: &'a mut Vec<(String, u64)>,
-    /// Resource ids the previous generation of this subject registered.
+    /// What the previous generation of this subject declared.
     ///
-    /// Compared with what the new generation registers. That lets a resource
-    /// type the subject no longer owns be dropped while the image holding its
-    /// drop function is still loaded.
-    pub(crate) registered_resource_ids: &'a mut Vec<pill_engine::ResourceId>,
+    /// The transaction reads it before the swap and rewrites it after, so one
+    /// value describes the generation the subject is running. The project and an
+    /// extension keep the same value in the same shape.
+    pub(crate) registrations: &'a mut GenerationRegistrations,
     /// Every component type name, plain or persistable, that the other live
     /// subjects declare. The caller gathers it from their current generations.
     ///
@@ -205,6 +203,44 @@ pub(crate) struct ReloadCommit {
     /// A project's set replaces the project's own record, which the next module
     /// reload reads when it gathers peer names.
     pub(crate) exposed_component_names: Vec<String>,
+}
+
+/// What the generation a subject is running declared.
+///
+/// One value rather than four fields because every reload reads and rewrites the
+/// same four facts together, in the project and in an extension alike: the
+/// persistable type names, their schema hashes, the resource ids claimed, and
+/// every component name registered. A fifth kind of declaration is one field on
+/// this type rather than one more parameter on every reload path.
+pub(crate) struct GenerationRegistrations {
+    /// Persistable component type names the last `init` registered. The next
+    /// reload compares them to find the types this generation forgot.
+    pub(crate) type_names: Vec<String>,
+    /// Schema hash of each of those types, as the last `init` declared it.
+    /// Comparing them with the world's current hashes finds the types whose
+    /// layout another module's reload has replaced since.
+    pub(crate) schemas: Vec<(String, u64)>,
+    /// Resource ids the last `init` registered. They let the reload drop a
+    /// resource this subject stops owning while the image that created it is
+    /// still mapped.
+    pub(crate) resource_ids: Vec<pill_engine::ResourceId>,
+    /// Every component type name the last `init` registered, plain and
+    /// persistable alike. A module's set feeds the C# mirror and the renderer's
+    /// capability check; a project's set is what a module reload reads when it
+    /// gathers its peers.
+    pub(crate) component_names: Vec<String>,
+}
+
+impl GenerationRegistrations {
+    /// The record a freshly loaded generation left, for the caller to keep.
+    pub(crate) fn from_init(init: GenerationInit) -> Self {
+        Self {
+            type_names: init.registered_type_names,
+            schemas: init.registered_schemas,
+            resource_ids: init.registered_resource_ids,
+            component_names: init.component_names,
+        }
+    }
 }
 
 /// What one generation's `init` registered while its image was loaded.
@@ -270,6 +306,53 @@ pub(crate) enum LoadValidation {
     ModuleAbi,
 }
 
+/// What [`ReloadTransaction::commit`] took from the world before the new
+/// generation's init ran.
+///
+/// The success path reads it to migrate only the types whose layout moved and
+/// only the entities that existed before the swap. The failure path reads the
+/// rest to release what the failed generation registered, which is why the
+/// rollback is handed the whole value.
+struct PreInitState {
+    /// The retiring generation's persistable metadata, saved before its
+    /// registrations are replaced.
+    ///
+    /// The new init registers the same type names again, so without this copy
+    /// the old serializer pointers would be gone before migration could use
+    /// them. The retiring image stays loaded, which keeps those pointers valid.
+    previous_persist_metadata_by_name: HashMap<String, PersistTypeMetadata>,
+    /// The retiring generation's type manifest, to compare with what the new
+    /// generation declares.
+    previous_persist_type_manifest: Vec<PersistTypeManifestEntry>,
+    /// The resource half of the same copy, kept for the same reason: a
+    /// resource's serializer is generated for the shape the retiring build
+    /// declared, and it is the only code that can read the stored value once the
+    /// new build changes that shape.
+    previous_resource_manifest: Vec<PersistResourceManifestEntry>,
+    /// Registration counters taken before init, so `since` compares this
+    /// generation with the state just before it ran.
+    persist_registration_sequence: u64,
+    component_registration_sequence: u64,
+    resource_registration_sequence: u64,
+    /// Entities alive before the new generation's init. Migration converts only
+    /// these: anything init spawns already has the new schema, and the retiring
+    /// serializer would read it wrong while a same-layout column is rebuilt.
+    pre_swap_entities: HashSet<Entity>,
+    /// Shared component ids registered before this transaction.
+    ///
+    /// Several subjects hold the same shared id, so a failed generation that
+    /// registers one again did not create it, and the rollback must not drop it.
+    shared_component_ids_before: HashSet<ComponentId>,
+    /// Persistable type names the retiring generation registered.
+    retiring_type_names: Vec<String>,
+    /// Which of those types the retiring generation was already stale for.
+    ///
+    /// Only a subject with the current layout of a shared component may change
+    /// it, so a stale generation's registrations in the old layout are skipped
+    /// (see [`stale_components`]). Taken once, before either init runs.
+    retiring_stale_type_names: Vec<String>,
+}
+
 impl ReloadTransaction<'_> {
     /// Starts the new generation's registration scope when this subject uses
     /// one.
@@ -303,7 +386,7 @@ impl ReloadTransaction<'_> {
             engine.world(),
             &self.layout_record,
             &recorded,
-            self.registered_resource_ids,
+            &self.registrations.resource_ids,
         );
         if changes.is_empty() {
             return;
@@ -368,26 +451,37 @@ impl ReloadTransaction<'_> {
     /// The steps below count on from those.
     ///
     /// Returns `None` when the new generation failed to initialize and the
-    /// previous one was restored. In that case nothing was swapped and the
-    /// caller keeps running what it had.
+    /// previous one was restored (see [`Self::rollback_failed_init`]). In that
+    /// case nothing was swapped and the caller keeps running what it had.
     pub(crate) fn commit(
         mut self,
         engine: &mut Engine,
         engine_api: &EngineApi,
         new_library: NativeLibrary,
     ) -> Option<ReloadCommit> {
-        // Step 3: Save the retiring generation's persistable metadata before
-        // its registrations are replaced. The new init below registers the same
-        // type names again, so without this copy the old serializer pointers
-        // would be gone before migration could use them. The previous DLL stays
-        // loaded (Step 12), which keeps those pointers valid.
-        let previous_persist_metadata_by_name = engine.world().capture_persist_type_metadata();
-        let previous_persist_type_manifest = engine.world().persist_type_manifest();
-        // The resource half of the same copy, needed for the same reason. A
-        // resource's serializer is generated for the shape the retiring build
-        // declared, and it is the only code that can read the stored value once
-        // the new build changes that shape.
-        let previous_resource_manifest = engine.world().persist_resource_manifest();
+        // Step 3: Take everything the swap and its rollback read from the world
+        // as it was, in one value. This is the last look at the retiring
+        // generation's registrations before the new init replaces them.
+        let pre_init = PreInitState {
+            previous_persist_metadata_by_name: engine.world().capture_persist_type_metadata(),
+            previous_persist_type_manifest: engine.world().persist_type_manifest(),
+            previous_resource_manifest: engine.world().persist_resource_manifest(),
+            persist_registration_sequence: engine.world().persist_registration_sequence(),
+            component_registration_sequence: engine.world().component_registration_sequence(),
+            resource_registration_sequence: engine.world().resource_registration_sequence(),
+            pre_swap_entities: engine.world().capture_live_entities(),
+            shared_component_ids_before: engine
+                .world()
+                .registered_component_ids_since(0)
+                .into_iter()
+                .filter(|id| matches!(id, ComponentId::Shared(_)))
+                .collect(),
+            retiring_type_names: self.registrations.type_names.clone(),
+            retiring_stale_type_names: stale_components(
+                engine.world(),
+                &self.registrations.schemas,
+            ),
+        };
 
         // Step 4: Swap the systems. Only this subject's systems are removed, so
         // everything else in the scheduler keeps running: the project and the
@@ -402,46 +496,19 @@ impl ReloadTransaction<'_> {
         );
 
         let init_started = Instant::now();
-        // Take the registration sequence before init, so the types this
-        // generation registers can be compared with the previous set.
-        let persist_registration_sequence = engine.world().persist_registration_sequence();
-        let component_registration_sequence = engine.world().component_registration_sequence();
-        let resource_registration_sequence = engine.world().resource_registration_sequence();
-        // Entities alive before the new generation's init. Migration converts
-        // only these. Anything init spawns already has the new schema, and the
-        // retiring serializer would read it wrong while a same-layout column is
-        // rebuilt.
-        let pre_swap_entities = engine.world().capture_live_entities();
-        // Shared components registered before this transaction. Several
-        // subjects hold the same shared id, so a failed generation that
-        // registers one again did not create it, and the rollback below must
-        // not drop it.
-        let shared_component_ids_before: HashSet<ComponentId> = engine
-            .world()
-            .registered_component_ids_since(0)
-            .into_iter()
-            .filter(|id| matches!(id, ComponentId::Shared(_)))
-            .collect();
         // Step 5: Announce the retiring generation's persistable names. A
         // rebuilt image has a new `TypeId` for every type name it declares. At
         // the registration site that looks exactly like another binary claiming
         // the same name, and the world's collision check refuses that. Only the
         // host knows these names belonged to the generation being replaced, so
         // a reload that does not say so fails its own init and rolls back.
-        let retiring_type_names = self.registered_type_names.clone();
-        // Which of those types the retiring generation was already stale for.
-        // Only a subject with the current layout of a shared component may
-        // change it, so a stale generation's registrations in the old layout
-        // are skipped (see [`stale_components`]). Taken once, before either
-        // init runs.
-        let retiring_stale_type_names = stale_components(engine.world(), self.registered_schemas);
         engine
             .world_mut()
-            .supersede_persist_registrations(&retiring_type_names);
+            .supersede_persist_registrations(&pre_init.retiring_type_names);
         engine
             .world_mut()
-            .mark_stale_superseded_persist_registrations(&retiring_stale_type_names);
-        // Step 4b: Drop every declared resource whose layout changed since the
+            .mark_stale_superseded_persist_registrations(&pre_init.retiring_stale_type_names);
+        // Step 6: Drop every declared resource whose layout changed since the
         // record was written. It has to happen before the new init: a module
         // rebuilds a missing resource by inserting it, so a drop after the init
         // would remove the fresh value instead. It also has to happen while the
@@ -449,7 +516,7 @@ impl ReloadTransaction<'_> {
         // it.
         self.drop_resources_whose_layout_changed(engine);
         self.begin_registration(engine);
-        // Step 4c: A later generation re-registers and does not re-initialize.
+        // Step 7: A later generation re-registers and does not re-initialize.
         // The artifact's registration half re-registers the systems and
         // resources whose code moved with the new image; its one-time `init`
         // ran on the first load and must not seed this world twice. An artifact
@@ -479,162 +546,7 @@ impl ReloadTransaction<'_> {
         engine.world_mut().clear_superseded_persist_registrations();
         analytics::record_init(self.subject, init_started.elapsed().as_secs_f64() * 1000.0);
         if status != 0 {
-            // The replacement failed to register. Roll back to the previous
-            // generation: init must be idempotent, so running it again restores
-            // the systems that were just cleared. No migration runs on this
-            // path because the old registrations are still intact.
-            warn!(
-                target: telemetry_target::HOT_RELOAD,
-                module = self.subject,
-                status,
-                "new generation failed to initialize; rolling back"
-            );
-            engine.clear_systems_owned_by(self.owner);
-
-            // What the failed generation managed to register before giving up.
-            // `clear_systems_owned_by` removes systems and their dispatch slots
-            // but leaves component registrations. A component's storage factory
-            // holds function pointers into the image that registered it, which
-            // this branch retires at its end. Ids, not names: the rollback
-            // generation registers the same names again under new `TypeId`s, so
-            // only the ids separate its entries from the failed generation's.
-            let failed_component_ids = engine
-                .world()
-                .registered_component_ids_since(component_registration_sequence);
-            // The resource half of the same copy. It holds the ids the failed
-            // generation claimed, to compare with what the rollback generation
-            // claims again below.
-            let failed_resource_ids = engine
-                .world()
-                .resource_ids_registered_since(resource_registration_sequence);
-
-            let rollback_component_registration_sequence =
-                engine.world().component_registration_sequence();
-            let rollback_resource_registration_sequence =
-                engine.world().resource_registration_sequence();
-            // Announced again. The failed generation used up the marks for the
-            // names it managed to register, and the rollback init registers all
-            // of them again.
-            engine
-                .world_mut()
-                .supersede_persist_registrations(&retiring_type_names);
-            engine
-                .world_mut()
-                .mark_stale_superseded_persist_registrations(&retiring_stale_type_names);
-            self.begin_registration(engine);
-            let rollback_status = self.current.call_init(engine_api);
-            self.end_registration(engine);
-            engine.world_mut().clear_superseded_persist_registrations();
-            if rollback_status != 0 {
-                error!(
-                    target: telemetry_target::HOT_RELOAD,
-                    module = self.subject,
-                    status = rollback_status,
-                    "rollback also failed; this module now contributes no systems"
-                );
-            }
-
-            // Anything the rollback registered again is safe. Its new id holds
-            // new factories that point into the generation that is still
-            // loaded. What is left is an id only the failed generation
-            // registered, whose factory keeps pointing into the image being
-            // retired. Its rows go too. The generated wrapper checks the
-            // registration-error slot after the user's `init`, so a failing
-            // init can already have spawned entities with that type. Those rows
-            // would be dropped through an unloaded image at the next despawn.
-            let rollback_component_ids = engine
-                .world()
-                .registered_component_ids_since(rollback_component_registration_sequence);
-            // A shared id that existed before this transaction is not the
-            // failed generation's to drop. That holds even when the rollback
-            // skipped it, which happens for a stale subject that keeps the
-            // registered layout (see [`stale_components`]). Dropping it would
-            // remove the rows and the registration of every subject that shares
-            // it. Its storage factory and persist entries may now point into
-            // the failed image, which was built against the registered layout.
-            // That image stays loaded in the graveyard, and the next
-            // registration of the component by a current subject points them at
-            // its own code.
-            let stranded_component_ids: Vec<ComponentId> = failed_component_ids
-                .into_iter()
-                .filter(|id| {
-                    !rollback_component_ids.contains(id)
-                        && !shared_component_ids_before.contains(id)
-                })
-                .collect();
-            if !stranded_component_ids.is_empty() {
-                warn!(
-                    target: telemetry_target::HOT_RELOAD,
-                    module = self.subject,
-                    count = stranded_component_ids.len(),
-                    ids = %stranded_component_ids
-                        .iter()
-                        .map(|id| format!("{id:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    "dropping registrations from the failed generation; their storage factories point into the image being retired"
-                );
-                let dropped_entity_count = engine
-                    .world_mut()
-                    .retire_component_storage(&stranded_component_ids);
-                debug!(
-                    target: telemetry_target::HOT_RELOAD,
-                    dropped = dropped_entity_count, "removed rows that belonged to the failed generation"
-                );
-            }
-            // The purge above should leave nothing listing a stranded id. The
-            // assert checks that, so a future change that misses a path fails
-            // here in a debug build instead of crashing inside a retired image.
-            debug_assert!(
-                stranded_component_ids
-                    .iter()
-                    .all(|id| !engine.world().any_archetype_lists_component(*id)),
-                "a stranded component id still has an archetype entry after the purge"
-            );
-
-            // Resources need a stronger version of the same treatment. A
-            // component column's factory is re-pointed when the type is
-            // registered again, but a stored resource *value* carries its own
-            // drop function. So a resource the failed generation inserted under
-            // an id the rollback generation does not claim must be dropped now,
-            // while the failing image is still loaded. Leaving it for the
-            // graveyard would leave a drop function that points at unloaded
-            // code.
-            let rollback_resource_ids = engine
-                .world()
-                .resource_ids_registered_since(rollback_resource_registration_sequence);
-            let stranded_resource_ids: Vec<pill_engine::ResourceId> = failed_resource_ids
-                .into_iter()
-                .filter(|id| !rollback_resource_ids.contains(id))
-                .collect();
-            if !stranded_resource_ids.is_empty() {
-                let dropped_resource_count =
-                    engine.world_mut().drop_resources(&stranded_resource_ids);
-                warn!(
-                    target: telemetry_target::HOT_RELOAD,
-                    module = self.subject,
-                    dropped = dropped_resource_count,
-                    "dropped resources claimed only by the failed generation"
-                );
-            }
-            // Whatever is left still has a drop function from whichever
-            // generation supplied its table. Point the tables at the rollback
-            // image, the same way the success path does. Every id the failed
-            // generation touched was either claimed again (the rollback init
-            // refreshed its table) or dropped just above, so no table still
-            // points into the failing image.
-            engine.world_mut().rehome_resources();
-            // Asset columns follow the same rule. The rollback init declares the
-            // asset types its generation owns again, so their tables point back
-            // at the image that stays loaded. A type only the failed generation
-            // declared has no owner to claim it again, because the asset store
-            // keeps no per-subject claims, so it keeps that generation's table.
-            engine.world_mut().rehome_assets();
-            // Retire the failed image instead of unloading it. The purge above is
-            // meant to leave nothing pointing into it, but that is not a proof.
-            // A kept image costs one `FreeLibrary` later; an unloaded one
-            // crashes if any pointer survived.
-            self.retire_library(new_library);
+            self.rollback_failed_init(engine, engine_api, new_library, status, &pre_init);
             return None;
         }
 
@@ -645,16 +557,17 @@ impl ReloadTransaction<'_> {
         // become silently orphaned.
         let newly_registered_type_names = engine
             .world()
-            .persist_type_names_registered_since(persist_registration_sequence);
+            .persist_type_names_registered_since(pre_init.persist_registration_sequence);
         // Every component name this generation registered, plain or
         // persistable. The window starts at the sequence taken before init, so
         // unlike a `since(0)` query it counts this generation's declarations
         // and not every artifact's history.
         let registered_component_names_now = engine
             .world()
-            .registered_component_names_since(component_registration_sequence);
+            .registered_component_names_since(pre_init.component_registration_sequence);
         let forgotten_type_names: Vec<String> = self
-            .registered_type_names
+            .registrations
+            .type_names
             .iter()
             .filter(|name| {
                 !newly_registered_type_names
@@ -694,8 +607,9 @@ impl ReloadTransaction<'_> {
                 );
             }
         }
-        *self.registered_schemas = registered_schemas(engine.world(), &newly_registered_type_names);
-        *self.registered_type_names = newly_registered_type_names;
+        self.registrations.schemas =
+            registered_schemas(engine.world(), &newly_registered_type_names);
+        self.registrations.type_names = newly_registered_type_names;
 
         // The resource version of the block above. A resource holds a drop
         // function from the artifact that inserted it, and nothing clears
@@ -704,9 +618,10 @@ impl ReloadTransaction<'_> {
         // of being left for the graveyard to invalidate.
         let claimed_resource_ids_now = engine
             .world()
-            .resource_ids_registered_since(resource_registration_sequence);
+            .resource_ids_registered_since(pre_init.resource_registration_sequence);
         let retired_resource_ids: Vec<pill_engine::ResourceId> = self
-            .registered_resource_ids
+            .registrations
+            .resource_ids
             .iter()
             .filter(|id| !claimed_resource_ids_now.contains(id))
             .copied()
@@ -719,7 +634,7 @@ impl ReloadTransaction<'_> {
         // module that did not stop.
         let newly_claimed_resource_ids: Vec<pill_engine::ResourceId> = claimed_resource_ids_now
             .iter()
-            .filter(|id| !self.registered_resource_ids.contains(id))
+            .filter(|id| !self.registrations.resource_ids.contains(id))
             .copied()
             .collect();
         engine
@@ -737,38 +652,38 @@ impl ReloadTransaction<'_> {
                 "dropped resources for types this generation no longer registers"
             );
         }
-        *self.registered_resource_ids = claimed_resource_ids_now;
-        // Step 5b: Record what the generation that just loaded said its
+        self.registrations.resource_ids = claimed_resource_ids_now;
+        // Step 8: Record what the generation that just loaded said its
         // resources' layouts are made of, so the next load can tell a kept value
         // from one that has to be rebuilt. This runs only on the success path:
         // a rolled-back generation never describes the world.
         crate::layout_record::write_record(
             engine.world(),
             &self.layout_record,
-            self.registered_resource_ids,
+            &self.registrations.resource_ids,
         );
 
-        // Step 6: Point every native storage column at the new generation's
+        // Step 9: Point every native storage column at the new generation's
         // function table. Columns created by older generations hold function
         // pointers into their own DLL. Refreshing them here, while the old DLLs
         // are still loaded, keeps drops and upcasts valid after those DLLs are
         // released from the graveyard.
         engine.world_mut().rehome_native_columns();
 
-        // Step 7: The same for resources. A resource holds a drop function from
+        // Step 10: The same for resources. A resource holds a drop function from
         // the artifact that inserted it, and nothing clears resources on
         // reload. Without this step the graveyard could release the retiring
         // image while a live resource still had its destructor there.
         engine.world_mut().rehome_resources();
 
-        // Step 8: And for asset columns. The asset store also outlives the
+        // Step 11: And for asset columns. The asset store also outlives the
         // reload, and a column's per-type table (drop, upcast, take) is code
         // from whichever artifact declared or first used the type. Pointing it
         // at the new generation keeps the store usable after that artifact's
         // image leaves the graveyard.
         engine.world_mut().rehome_assets();
 
-        // Step 9: Migrate persistable types the swap moved. Types are matched
+        // Step 12: Migrate persistable types the swap moved. Types are matched
         // by stable name, not by runtime `ComponentId`, which differs between
         // generations. A type migrates when its layout changed - its rows
         // follow the new shape - and also when only its id changed, which is
@@ -785,7 +700,8 @@ impl ReloadTransaction<'_> {
             .into_iter()
             .map(|entry| (entry.type_name, (entry.component_id, entry.schema_hash)))
             .collect();
-        let changed_type_names: HashSet<String> = previous_persist_type_manifest
+        let changed_type_names: HashSet<String> = pre_init
+            .previous_persist_type_manifest
             .iter()
             .filter_map(|entry| {
                 current_types_by_name
@@ -813,9 +729,9 @@ impl ReloadTransaction<'_> {
                 "migrating changed persistable module types"
             );
             let migration_report = engine.world_mut().migrate_changed_persistable_components(
-                &previous_persist_metadata_by_name,
+                &pre_init.previous_persist_metadata_by_name,
                 &changed_type_names,
-                Some(&pre_swap_entities),
+                Some(&pre_init.pre_swap_entities),
             );
             debug!(
                 target: telemetry_target::HOT_RELOAD,
@@ -838,7 +754,7 @@ impl ReloadTransaction<'_> {
                 );
             }
         }
-        // Step 10: Migrate reshaped resources. `rehome_resources` above swapped
+        // Step 13: Migrate reshaped resources. `rehome_resources` above swapped
         // each live resource's function table without touching its bytes. A
         // resource whose fields changed would then be read as the new type over
         // the old value's memory. Resources are matched by persistence name, like
@@ -846,7 +762,7 @@ impl ReloadTransaction<'_> {
         // the old serializer lives in it.
         let migrated_resources = engine
             .world_mut()
-            .migrate_changed_persistable_resources(&previous_resource_manifest);
+            .migrate_changed_persistable_resources(&pre_init.previous_resource_manifest);
         if !migrated_resources.is_empty() {
             debug!(
                 target: telemetry_target::HOT_RELOAD,
@@ -861,7 +777,7 @@ impl ReloadTransaction<'_> {
             migrate_started.elapsed().as_secs_f64() * 1000.0,
         );
 
-        // Step 11: Check that every surviving native column still owns a loaded
+        // Step 14: Check that every surviving native column still owns a loaded
         // function table before the retiring image can be released. A column
         // whose id has no factory is the "same name, new TypeId" case that the
         // name-keyed forgotten-type sweep cannot reach, because the name
@@ -877,7 +793,7 @@ impl ReloadTransaction<'_> {
             );
         }
 
-        // Step 12: Retire the previous library without unloading it. The engine
+        // Step 15: Retire the previous library without unloading it. The engine
         // may still hold pointers to component operations and persist metadata
         // that generation registered.
         let previous_library = std::mem::replace(&mut *self.current, new_library);
@@ -896,6 +812,176 @@ impl ReloadTransaction<'_> {
         Some(ReloadCommit {
             exposed_component_names: registered_component_names_now,
         })
+    }
+
+    /// Undoes a swap whose new generation failed to initialize.
+    ///
+    /// Init must be idempotent, so running the retiring generation's entry
+    /// point again restores the systems that were just cleared, and no
+    /// migration runs because the old registrations are still intact. What
+    /// the failed generation registered before giving up is released while
+    /// its image is still mapped, and the image is then retired into the
+    /// graveyard instead of unloaded: the release is meant to leave nothing
+    /// pointing into it, but that is not a proof.
+    fn rollback_failed_init(
+        &mut self,
+        engine: &mut Engine,
+        engine_api: &EngineApi,
+        new_library: NativeLibrary,
+        status: u32,
+        pre_init: &PreInitState,
+    ) {
+        warn!(
+            target: telemetry_target::HOT_RELOAD,
+            module = self.subject,
+            status,
+            "new generation failed to initialize; rolling back"
+        );
+        engine.clear_systems_owned_by(self.owner);
+
+        // What the failed generation managed to register before giving up.
+        // `clear_systems_owned_by` removes systems and their dispatch slots
+        // but leaves component registrations. A component's storage factory
+        // holds function pointers into the image that registered it, which
+        // this branch retires at its end. Ids, not names: the rollback
+        // generation registers the same names again under new `TypeId`s, so
+        // only the ids separate its entries from the failed generation's.
+        let failed_component_ids = engine
+            .world()
+            .registered_component_ids_since(pre_init.component_registration_sequence);
+        // The resource half of the same copy. It holds the ids the failed
+        // generation claimed, to compare with what the rollback generation
+        // claims again below.
+        let failed_resource_ids = engine
+            .world()
+            .resource_ids_registered_since(pre_init.resource_registration_sequence);
+
+        let rollback_component_registration_sequence =
+            engine.world().component_registration_sequence();
+        let rollback_resource_registration_sequence =
+            engine.world().resource_registration_sequence();
+        // Announced again. The failed generation used up the marks for the
+        // names it managed to register, and the rollback init registers all
+        // of them again.
+        engine
+            .world_mut()
+            .supersede_persist_registrations(&pre_init.retiring_type_names);
+        engine
+            .world_mut()
+            .mark_stale_superseded_persist_registrations(&pre_init.retiring_stale_type_names);
+        self.begin_registration(engine);
+        let rollback_status = self.current.call_init(engine_api);
+        self.end_registration(engine);
+        engine.world_mut().clear_superseded_persist_registrations();
+        if rollback_status != 0 {
+            error!(
+                target: telemetry_target::HOT_RELOAD,
+                module = self.subject,
+                status = rollback_status,
+                "rollback also failed; this module now contributes no systems"
+            );
+        }
+
+        // Anything the rollback registered again is safe. Its new id holds
+        // new factories that point into the generation that is still
+        // loaded. What is left is an id only the failed generation
+        // registered, whose factory keeps pointing into the image being
+        // retired. Its rows go too. The generated wrapper checks the
+        // registration-error slot after the user's `init`, so a failing
+        // init can already have spawned entities with that type. Those rows
+        // would be dropped through an unloaded image at the next despawn.
+        let rollback_component_ids = engine
+            .world()
+            .registered_component_ids_since(rollback_component_registration_sequence);
+        // A shared id that existed before this transaction is not the
+        // failed generation's to drop. That holds even when the rollback
+        // skipped it, which happens for a stale subject that keeps the
+        // registered layout (see [`stale_components`]). Dropping it would
+        // remove the rows and the registration of every subject that shares
+        // it. Its storage factory and persist entries may now point into
+        // the failed image, which was built against the registered layout.
+        // That image stays loaded in the graveyard, and the next
+        // registration of the component by a current subject points them at
+        // its own code.
+        let stranded_component_ids: Vec<ComponentId> = failed_component_ids
+            .into_iter()
+            .filter(|id| {
+                !rollback_component_ids.contains(id)
+                    && !pre_init.shared_component_ids_before.contains(id)
+            })
+            .collect();
+        if !stranded_component_ids.is_empty() {
+            warn!(
+                target: telemetry_target::HOT_RELOAD,
+                module = self.subject,
+                count = stranded_component_ids.len(),
+                ids = %stranded_component_ids
+                    .iter()
+                    .map(|id| format!("{id:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "dropping registrations from the failed generation; their storage factories point into the image being retired"
+            );
+            let dropped_entity_count = engine
+                .world_mut()
+                .retire_component_storage(&stranded_component_ids);
+            debug!(
+                target: telemetry_target::HOT_RELOAD,
+                dropped = dropped_entity_count, "removed rows that belonged to the failed generation"
+            );
+        }
+        // The purge above should leave nothing listing a stranded id. The
+        // assert checks that, so a future change that misses a path fails
+        // here in a debug build instead of crashing inside a retired image.
+        debug_assert!(
+            stranded_component_ids
+                .iter()
+                .all(|id| !engine.world().any_archetype_lists_component(*id)),
+            "a stranded component id still has an archetype entry after the purge"
+        );
+
+        // Resources need a stronger version of the same treatment. A
+        // component column's factory is re-pointed when the type is
+        // registered again, but a stored resource *value* carries its own
+        // drop function. So a resource the failed generation inserted under
+        // an id the rollback generation does not claim must be dropped now,
+        // while the failing image is still loaded. Leaving it for the
+        // graveyard would leave a drop function that points at unloaded
+        // code.
+        let rollback_resource_ids = engine
+            .world()
+            .resource_ids_registered_since(rollback_resource_registration_sequence);
+        let stranded_resource_ids: Vec<pill_engine::ResourceId> = failed_resource_ids
+            .into_iter()
+            .filter(|id| !rollback_resource_ids.contains(id))
+            .collect();
+        if !stranded_resource_ids.is_empty() {
+            let dropped_resource_count = engine.world_mut().drop_resources(&stranded_resource_ids);
+            warn!(
+                target: telemetry_target::HOT_RELOAD,
+                module = self.subject,
+                dropped = dropped_resource_count,
+                "dropped resources claimed only by the failed generation"
+            );
+        }
+        // Whatever is left still has a drop function from whichever
+        // generation supplied its table. Point the tables at the rollback
+        // image, the same way the success path does. Every id the failed
+        // generation touched was either claimed again (the rollback init
+        // refreshed its table) or dropped just above, so no table still
+        // points into the failing image.
+        engine.world_mut().rehome_resources();
+        // Asset columns follow the same rule. The rollback init declares the
+        // asset types its generation owns again, so their tables point back
+        // at the image that stays loaded. A type only the failed generation
+        // declared has no owner to claim it again, because the asset store
+        // keeps no per-subject claims, so it keeps that generation's table.
+        engine.world_mut().rehome_assets();
+        // Retire the failed image instead of unloading it. The purge above is
+        // meant to leave nothing pointing into it, but that is not a proof.
+        // A kept image costs one `FreeLibrary` later; an unloaded one
+        // crashes if any pointer survived.
+        self.retire_library(new_library);
     }
 }
 

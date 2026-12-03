@@ -79,6 +79,20 @@ const TRIGGER_LOG_CAPACITY: usize = 16;
 // Types
 // =============================================================================
 
+/// The two strings one watcher supplies about itself.
+///
+/// They travel together because both are literals on adjacent lines at every
+/// call site, and as two bare `&str` parameters either order compiled: a swapped
+/// pair would name the worker thread with the error message and log the thread
+/// name as the failure.
+pub(crate) struct WatcherLabels {
+    /// Name given to the watcher's worker thread, visible in a debugger, a panic
+    /// message and the backend's own diagnostics.
+    pub(crate) thread_name: &'static str,
+    /// Message logged when the backend hands the callback an error.
+    pub(crate) callback_error_message: &'static str,
+}
+
 /// What one debounce window produced: when its signal fired, and how long the
 /// save had waited before that.
 #[derive(Clone, Copy, Debug)]
@@ -271,9 +285,9 @@ fn is_relevant_relative_path(relative_path: &Path) -> bool {
 /// collects the paths the burst produced and hands them to `on_settled_burst`,
 /// which returns whether the worker should keep running. The watcher itself
 /// moves into the worker, so its OS handles stay registered exactly as long as
-/// the worker lives. `callback_error_message` is the message logged when the
-/// backend hands the callback an error; watching must never panic inside it,
-/// because some backends run it on their own threads.
+/// the worker lives. `labels` names the worker thread and carries the message
+/// logged when the backend hands the callback an error; watching must never
+/// panic inside it, because some backends run it on their own threads.
 ///
 /// # Errors
 ///
@@ -282,8 +296,7 @@ fn is_relevant_relative_path(relative_path: &Path) -> bool {
 /// [`WatcherError::RegistrationFailed`] when `root` cannot be watched.
 pub(crate) fn spawn_settled_watcher<F>(
     root: PathBuf,
-    thread_name: &str,
-    callback_error_message: &'static str,
+    labels: WatcherLabels,
     accepts_event: impl Fn(&EventKind) -> bool + Send + 'static,
     accepts_path: impl Fn(&Path) -> bool + Send + 'static,
     mut on_settled_burst: F,
@@ -314,7 +327,7 @@ where
                     target: telemetry_target::HOT_RELOAD,
                     error = %error,
                     "{}",
-                    callback_error_message
+                    labels.callback_error_message
                 );
             }
         },
@@ -335,7 +348,7 @@ where
 
     // Step 3: Spawn the worker thread and hand the watcher over to it.
     std::thread::Builder::new()
-        .name(thread_name.to_owned())
+        .name(labels.thread_name.to_owned())
         .spawn(move || {
             // RecommendedWatcher unregisters its OS handles when dropped.
             // Move it into the worker even though the loop never calls it
@@ -406,8 +419,10 @@ pub(crate) fn spawn_source_watcher(
     let report_root = watch_path.clone();
     spawn_settled_watcher(
         watch_path,
-        "pill source watcher",
-        "file watcher error",
+        WatcherLabels {
+            thread_name: "pill source watcher",
+            callback_error_message: "file watcher error",
+        },
         is_relevant_event,
         move |path| is_relevant_path(path, &accept_root),
         move |_root, touched_paths| {
@@ -671,8 +686,10 @@ mod tests {
         let accept_root = root.clone();
         spawn_settled_watcher(
             root.clone(),
-            "recursive-probe",
-            "file watcher error",
+            WatcherLabels {
+                thread_name: "recursive-probe",
+                callback_error_message: "file watcher error",
+            },
             is_relevant_event,
             move |path| is_relevant_path(path, &accept_root),
             move |_root, _paths| {

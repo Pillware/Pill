@@ -509,44 +509,8 @@ fn changed_dependency_names(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    /// A throwaway directory that is removed with the test.
-    struct ScratchDirectory {
-        path: PathBuf,
-    }
-
-    impl ScratchDirectory {
-        fn new(label: &str) -> Self {
-            let unique = format!(
-                "pill_layout_record_{label}_{}",
-                std::process::id() as u64 * 1_000_000
-                    + std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|elapsed| u64::from(elapsed.subsec_nanos()))
-                        .unwrap_or(0)
-            );
-            let path = std::env::temp_dir().join(unique);
-            std::fs::create_dir_all(&path).expect("a scratch directory");
-            Self { path }
-        }
-
-        fn write(&self, relative: &str, contents: &str) {
-            let path = self.path.join(relative);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).expect("a scratch subdirectory");
-            }
-            std::fs::write(path, contents).expect("a scratch file");
-        }
-    }
-
-    impl Drop for ScratchDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
+    use crate::scratch::ScratchDirectory;
 
     /// A declaration naming one source and no crates.
     fn declaration(sources: &[&str], dependencies: &[&str]) -> KeptLayoutDeclaration {
@@ -567,12 +531,12 @@ mod tests {
 
         let before = measure_layout(
             &declaration(&["src/witness.rs"], &[]),
-            &scratch.path,
+            scratch.path(),
             &lockfile,
         );
         let unchanged = measure_layout(
             &declaration(&["src/witness.rs"], &[]),
-            &scratch.path,
+            scratch.path(),
             &lockfile,
         );
         assert_eq!(before.fingerprint, unchanged.fingerprint);
@@ -580,7 +544,7 @@ mod tests {
         scratch.write("src/witness.rs", "pub struct Witness { extra: u32 }");
         let after = measure_layout(
             &declaration(&["src/witness.rs"], &[]),
-            &scratch.path,
+            scratch.path(),
             &lockfile,
         );
         assert_ne!(before.fingerprint, after.fingerprint);
@@ -597,16 +561,16 @@ mod tests {
             "Cargo.lock",
             "[[package]]\nname = \"fixture_dependency\"\nversion = \"1.0.0\"\n",
         );
-        let lockfile = LockfileVersions::read(&scratch.path.join("Cargo.lock"));
+        let lockfile = LockfileVersions::read(&scratch.path().join("Cargo.lock"));
 
         let forward = measure_layout(
             &declaration(&["src/first.rs", "src/second.rs"], &["fixture_dependency"]),
-            &scratch.path,
+            scratch.path(),
             &lockfile,
         );
         let reversed = measure_layout(
             &declaration(&["src/second.rs", "src/first.rs"], &["fixture_dependency"]),
-            &scratch.path,
+            scratch.path(),
             &lockfile,
         );
         assert_eq!(forward.fingerprint, reversed.fingerprint);
@@ -615,10 +579,10 @@ mod tests {
             "Cargo.lock",
             "[[package]]\nname = \"fixture_dependency\"\nversion = \"1.1.0\"\n",
         );
-        let upgraded_lockfile = LockfileVersions::read(&scratch.path.join("Cargo.lock"));
+        let upgraded_lockfile = LockfileVersions::read(&scratch.path().join("Cargo.lock"));
         let upgraded = measure_layout(
             &declaration(&["src/first.rs", "src/second.rs"], &["fixture_dependency"]),
-            &scratch.path,
+            scratch.path(),
             &upgraded_lockfile,
         );
         assert_ne!(forward.fingerprint, upgraded.fingerprint);
@@ -630,9 +594,9 @@ mod tests {
     fn a_record_round_trips_through_the_file_and_an_old_version_is_discarded() {
         let scratch = ScratchDirectory::new("record_round_trip");
         scratch.write("module/src/witness.rs", "contents");
-        std::fs::create_dir_all(scratch.path.join("module/src")).expect("the crate root");
-        let watch_directory = scratch.path.join("module/src");
-        let target = LayoutRecordTarget::new(&scratch.path, &watch_directory, "fixture_module");
+        std::fs::create_dir_all(scratch.path().join("module/src")).expect("the crate root");
+        let watch_directory = scratch.path().join("module/src");
+        let target = LayoutRecordTarget::new(scratch.path(), &watch_directory, "fixture_module");
 
         let entry = ResourceLayoutRecord {
             resource: "fixture::Witness".to_owned(),

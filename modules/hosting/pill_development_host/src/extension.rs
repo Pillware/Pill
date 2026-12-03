@@ -86,22 +86,17 @@ mod slot {
         /// a flag of its own, not part of the watcher's counter, so a fast-path
         /// patch of a source edit cannot consume it by accident.
         cascade_reload_queued: bool,
-        /// The persistable component type names the last `init` registered,
-        /// used to detect types the next generation forgets to re-register.
-        registered_type_names: Vec<String>,
-        /// The schema hash of each of those types, as the last `init` declared
-        /// it. Comparing them with the world's current hashes finds the types
-        /// whose layout another module's reload has replaced since.
-        registered_schema_hashes: Vec<(String, u64)>,
-        /// The resource ids the last `init` registered. They let the reload
-        /// drop a resource this module stops owning while the image that
-        /// created it is still mapped.
-        registered_resource_ids: Vec<pill_engine::ResourceId>,
-        /// Every component type name, plain or persistable, that the last
-        /// `init` registered. The C# mirror codegen binds the module's native
-        /// components from this list, and the renderer's capability check uses
-        /// it to name the components the active renderer does not draw.
-        exposed_component_names: Vec<String>,
+        /// What the generation this slot is running declared. The reload
+        /// compares it before the swap and replaces it after, and the C# mirror
+        /// and the renderer's capability check read the component names from it.
+        registrations: crate::reload::GenerationRegistrations,
+        /// This module's per-function fast path, or `None` when it annotated
+        /// nothing to patch.
+        ///
+        /// It lives on the slot rather than in a list beside the slots so the
+        /// two cannot fall out of step: a session belongs to the module it
+        /// patches, and every traversal reaches it from that module.
+        patch_session: Option<crate::hot_patch::HotPatchSession>,
     }
 
     impl ExtensionSlot {
@@ -285,10 +280,12 @@ mod slot {
                 source_edit_generation,
                 last_processed_source_edit_generation: 0,
                 cascade_reload_queued: false,
-                registered_type_names: initialized_generation.registered_type_names,
-                registered_schema_hashes: initialized_generation.registered_schemas,
-                registered_resource_ids: initialized_generation.registered_resource_ids,
-                exposed_component_names: initialized_generation.component_names,
+                registrations: crate::reload::GenerationRegistrations::from_init(
+                    initialized_generation,
+                ),
+                // The fast path is attached after the slot loads, by the host
+                // that owns the workspace root and the patch switches.
+                patch_session: None,
             })
         }
 
@@ -483,7 +480,7 @@ mod slot {
         /// another module's reload has replaced since. The list is empty while
         /// this generation is current. See [`crate::reload::stale_components`].
         pub(crate) fn stale_components(&self, world: &pill_engine::World) -> Vec<String> {
-            crate::reload::stale_components(world, &self.registered_schema_hashes)
+            crate::reload::stale_components(world, &self.registrations.schemas)
         }
 
         /// The owner tag this module's systems are registered under.
@@ -491,10 +488,36 @@ mod slot {
             self.system_owner
         }
 
+        /// This module's per-function fast path, when it has one.
+        pub(crate) fn patch_session(&self) -> Option<&crate::hot_patch::HotPatchSession> {
+            self.patch_session.as_ref()
+        }
+
+        /// The same session, for the caller that is about to patch.
+        pub(crate) fn patch_session_mut(
+            &mut self,
+        ) -> Option<&mut crate::hot_patch::HotPatchSession> {
+            self.patch_session.as_mut()
+        }
+
+        /// Takes the session out, for a call that also borrows this slot's
+        /// libraries. The caller puts it back when it returns.
+        pub(crate) fn take_patch_session(&mut self) -> Option<crate::hot_patch::HotPatchSession> {
+            self.patch_session.take()
+        }
+
+        /// Attaches the fast path this module's sources are patched through.
+        pub(crate) fn set_patch_session(
+            &mut self,
+            session: Option<crate::hot_patch::HotPatchSession>,
+        ) {
+            self.patch_session = session;
+        }
+
         /// Every component type name the current generation registered, for
         /// the C# mirror codegen and the renderer's capability check.
         pub(crate) fn exposed_component_names(&self) -> &[String] {
-            &self.exposed_component_names
+            &self.registrations.component_names
         }
 
         /// The `#[derive(PillMirror)]` value-type descriptors of this module's
@@ -574,9 +597,7 @@ mod slot {
                 owner: self.system_owner,
                 current: &mut self.current_library,
                 old_libraries: &mut self.retired_libraries,
-                registered_type_names: &mut self.registered_type_names,
-                registered_schemas: &mut self.registered_schema_hashes,
-                registered_resource_ids: &mut self.registered_resource_ids,
+                registrations: &mut self.registrations,
                 peer_component_names,
                 layout_record: crate::layout_record::LayoutRecordTarget::new(
                     workspace_root,
@@ -599,7 +620,7 @@ mod slot {
             };
             // Refresh the C#-exposed component set with what the new generation
             // registered (plain and persistable alike).
-            self.exposed_component_names = commit.exposed_component_names;
+            self.registrations.component_names = commit.exposed_component_names;
             ReloadOutcome::Reloaded { generation }
         }
     }
@@ -607,10 +628,11 @@ mod slot {
     impl Drop for ExtensionSlot {
         /// Announces the unload of this module's images, current and retired.
         ///
-        /// The fields are dropped right after this body, and each library field
-        /// unmaps an image that engine-owned pointers may still point into.
-        /// That is the riskiest moment in a host's life, so each module names
-        /// itself in the log before its images go.
+        /// The library fields drop right after this body, and none of them
+        /// unmaps an image: a released image stays mapped for the life of the
+        /// process (see [`NativeLibrary::drop`](crate::native_library::NativeLibrary)).
+        /// The line is still worth printing, because a module's code goes out of
+        /// use here and the log says which one.
         fn drop(&mut self) {
             crate::startup_progress::mark_unloading(self.extension_config.name.as_str());
             info!(

@@ -51,7 +51,6 @@ use crate::analytics;
 use crate::config::project_depends_on_crate;
 use crate::csharp::{BuildCollection, BuildOutcome, BuildReport, ModuleExposedComponent};
 use crate::extension::{ExtensionSlot, ReloadOutcome};
-use crate::hot_patch::{BeginOutcome, PatchOutcome};
 use crate::native_library::cleanup_temporary_files;
 use crate::notices::{self, HostNotice};
 use crate::project_module::{LoadedProject, ManagedReloadStart};
@@ -209,12 +208,6 @@ pub struct DevHost {
     /// the project does not also build an `rlib`. In all three cases the
     /// existing whole-module reload stays the only path.
     hot_patch: Option<crate::hot_patch::HotPatchSession>,
-    /// Per-function fast path for each extension, positionally paired
-    /// with `extensions`.
-    ///
-    /// An entry is `None` when that module annotated nothing, so a module that
-    /// has not opted in costs nothing beyond one source scan at startup.
-    module_hot_patch: Vec<Option<crate::hot_patch::HotPatchSession>>,
     /// The patch build running on its own thread, when one is.
     ///
     /// Every reload step defers while this is `Some`: a reload rebuilds the
@@ -278,7 +271,11 @@ impl DevHost {
         if let Some(session) = &self.hot_patch {
             all.extend(session.generations());
         }
-        for session in self.module_hot_patch.iter().flatten() {
+        for session in self
+            .extensions
+            .iter()
+            .filter_map(|slot| slot.patch_session())
+        {
             all.extend(session.generations());
         }
         all
@@ -302,7 +299,6 @@ impl DevHost {
     pub fn rollback_patch(&mut self, function: &str, generation: u32) -> Result<(), String> {
         let DevHost {
             hot_patch,
-            module_hot_patch,
             loaded_patches,
             extensions,
             loaded_project,
@@ -313,18 +309,41 @@ impl DevHost {
 
         // The owning session is whichever one patched this function; searching
         // avoids making callers know whether it came from the project or a
-        // module.
-        let session = hot_patch
-            .iter_mut()
-            .chain(module_hot_patch.iter_mut().flatten())
-            .find(|session| session.knows_function(function))
-            .ok_or_else(|| format!("`{function}` has not been patched in this session"))?;
-
+        // module. It is taken out of its owner for the call, because the target
+        // list borrows the libraries the slots hold.
+        let owner = if hot_patch
+            .as_ref()
+            .is_some_and(|session| session.knows_function(function))
+        {
+            Some(PatchSubject::Project)
+        } else {
+            extensions
+                .iter()
+                .position(|slot| {
+                    slot.patch_session()
+                        .is_some_and(|session| session.knows_function(function))
+                })
+                .map(PatchSubject::Module)
+        };
+        let Some(owner) = owner else {
+            return Err(format!("`{function}` has not been patched in this session"));
+        };
+        let mut session = match owner {
+            PatchSubject::Project => hot_patch.take(),
+            PatchSubject::Module(index) => extensions[index].take_patch_session(),
+        };
+        let Some(session_ref) = session.as_mut() else {
+            return Err(format!("`{function}` has not been patched in this session"));
+        };
         let targets = patch_targets(loaded_project, extensions);
         // A successful rollback is logged by the session itself
         // ("patch generation rolled back").
-        let result = session.rollback(engine, &targets, loaded_patches, function, generation);
+        let result = session_ref.rollback(engine, &targets, loaded_patches, function, generation);
         drop(targets);
+        match owner {
+            PatchSubject::Project => *hot_patch = session,
+            PatchSubject::Module(index) => extensions[index].set_patch_session(session),
+        }
         result
     }
 
@@ -503,10 +522,9 @@ impl DevHost {
                         );
                     }
                 }
-                self.extensions.push(slot);
-                // With patching switched off the slot stays empty: the fast
-                // path has nothing to build against, so the module's edits go
-                // to the reload below instead.
+                // With patching switched off the slot keeps no session: the
+                // fast path has nothing to build against, so the module's edits
+                // go to the reload below instead.
                 let module_patch_session = if self.switches.function_hot_patching {
                     crate::hot_patch::HotPatchSession::new(
                         &self.workspace_root,
@@ -518,7 +536,9 @@ impl DevHost {
                 } else {
                     None
                 };
-                self.module_hot_patch.push(module_patch_session);
+                let mut slot = slot;
+                slot.set_patch_session(module_patch_session);
+                self.extensions.push(slot);
                 // The module moved out of the pending set into the loaded one
                 // under the owner it reserved; the set as a whole must still be
                 // one owner per subject.
@@ -1456,11 +1476,11 @@ fn index_project_assets(engine: &mut pill_engine::Engine, asset_directory: &Path
 
 /// Report a setup failure and hand the error back to the caller.
 ///
-/// The host state built so far unwinds as soon as the error is returned, and
-/// what it owns is loaded module images. Dropping one unmaps code the engine
-/// may still be running, and a fault in that unmap would destroy the only copy
-/// of this error. Reporting first is what keeps the failure legible when the
-/// unload then crashes.
+/// The report comes before the caller drops anything, so the message is the
+/// last thing printed even if a teardown panics. Nothing in this host unmaps an
+/// image, so the report cannot be lost to an unload either: a released image
+/// stays mapped for the life of the process (see
+/// [`NativeLibrary::drop`](crate::native_library::NativeLibrary)).
 fn report_setup_failure(error: HostError) -> HostError {
     let cause_chain = format_error_chain(&error);
     // "Host setup failed" is what the suites wait for when a start must fail.
@@ -1474,15 +1494,21 @@ fn report_setup_failure(error: HostError) -> HostError {
 
 /// Report a setup failure, then tear the half-built host down world-first.
 ///
-/// Locals drop in reverse declaration order, so the loaded module images would
-/// unmap while the world is still alive. A resource a module inserted keeps its
-/// drop function in that module's image, so the world's teardown would call
-/// into unmapped code. That is an access violation, and it can crash a failed
-/// startup after it has already printed the reason.
+/// The runtime's own fields drop after this body runs, in reverse declaration
+/// order, so the module images would go after the world. Dropping the world
+/// first keeps that order: a resource whose drop function lives in a module
+/// image runs it while the image is still mapped. No image is unmapped either
+/// way, because a released image stays mapped for the life of the process (see
+/// [`NativeLibrary::drop`](crate::native_library::NativeLibrary)), so the order
+/// is a tidy-up and not a crash guard.
 ///
-/// Dropping the world first runs those drops while the images are still
-/// mapped; the slots then unmap with nothing pointing into them. The error is
-/// reported before either drop, so it survives whatever the teardown does.
+/// The order would matter again if an image were ever unmapped on drop: a
+/// returned error drops the runtime's fields in declaration order, images
+/// before the world. That is why every fallible step in `setup` returns its
+/// error through this function instead of an early `?`.
+///
+/// The error is reported before either drop, so it survives whatever the
+/// teardown does.
 fn fail_setup(runtime: Runtime, error: HostError) -> HostError {
     let reported = report_setup_failure(error);
     drop(runtime);
@@ -1512,7 +1538,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // and apply the project's log levels so the build and load below are
     // already logged at them.
     let host_config = host_config.into();
-    if let Err(error) = pill_player::apply_logging_settings(&host_config.logging) {
+    if let Err(error) = pill_player::apply_logging_settings(host_config.settings.logging()) {
         pill_core::warn!(
             target: telemetry_target::ENGINE,
             "the project's logging settings were not applied: {error}"
@@ -1572,12 +1598,12 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // from its first frame.
     runtime
         .engine_mut()
-        .set_frame_breakdown(host_config.frame_breakdown);
+        .set_frame_breakdown(host_config.settings.frame_breakdown());
     // The settings' startup scene is queued here, before any artifact loads.
     // The project's entry point takes it between component registration and
     // its own `init`, so a project that seeds its world finds the scene
     // already in it instead of duplicating it.
-    if let Some(startup_scene) = host_config.startup_scene.as_deref() {
+    if let Some(startup_scene) = host_config.settings.startup_scene() {
         pill_engine::queue_startup_scene(runtime.engine_mut().world_mut(), startup_scene);
     }
     // Debug drawing starts switched off, because a headless run has no renderer
@@ -1600,33 +1626,33 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // Announce every module this start builds, in build order: the
     // extensions, the project, and - in a windowed host - the renderer's GPU
     // module, which loads once the window opens.
-    let mut planned_builds: Vec<crate::build_progress::PlannedBuild> = host_config
+    let mut planned_builds: Vec<crate::startup_progress::PlannedBuild> = host_config
         .extensions
         .iter()
-        .map(|extension| crate::build_progress::PlannedBuild {
+        .map(|extension| crate::startup_progress::PlannedBuild {
             module: extension.name.clone(),
             kind: "extension",
         })
         .collect();
-    planned_builds.push(crate::build_progress::PlannedBuild {
+    planned_builds.push(crate::startup_progress::PlannedBuild {
         module: project_module_config.name.clone(),
         kind: "project",
     });
     if cfg!(feature = "rendering") {
         if let Some(renderer) = &host_config.renderer {
-            planned_builds.push(crate::build_progress::PlannedBuild {
+            planned_builds.push(crate::startup_progress::PlannedBuild {
                 module: renderer.clone(),
                 kind: "renderer",
             });
         }
     }
     if let Some(project_editor) = &host_config.project_editor {
-        planned_builds.push(crate::build_progress::PlannedBuild {
+        planned_builds.push(crate::startup_progress::PlannedBuild {
             module: project_editor.name.clone(),
             kind: "editor",
         });
     }
-    crate::build_progress::announce_plan(&host_config.name, planned_builds);
+    crate::startup_progress::publish_plan(&host_config.name, planned_builds);
 
     // Build every native module in one cargo invocation: the extensions, the
     // project, and in a windowed host the renderer's wrapper, an ordinary
@@ -1658,11 +1684,9 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // is what keeps later reloads from affecting each other.
     let mut extensions = Vec::with_capacity(host_config.extensions.len());
     let mut pending_modules: Vec<PendingModule> = Vec::new();
-    // One patch session per LOADED extension, index-aligned with
-    // `extensions`, because the frame's fast path reads both lists by the same
-    // index. A module whose first load failed - or waits for a retry - has
+    // Each loaded extension carries its own patch session, attached as it
+    // loads. A module whose first load failed - or waits for a retry - has
     // none until it loads.
-    let mut module_hot_patch: Vec<Option<crate::hot_patch::HotPatchSession>> = Vec::new();
     for (index, extension_config) in host_config.extensions.iter().enumerate() {
         let module_generation = Arc::new(AtomicU64::new(0));
         let slot = match ExtensionSlot::start(
@@ -1718,7 +1742,6 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
                 return Err(fail_setup(runtime, error.into()));
             }
         }
-        extensions.push(slot);
         let module_patch_session = if switches.function_hot_patching {
             crate::hot_patch::HotPatchSession::new(
                 &workspace_root,
@@ -1730,7 +1753,9 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
         } else {
             None
         };
-        module_hot_patch.push(module_patch_session);
+        let mut slot = slot;
+        slot.set_patch_session(module_patch_session);
+        extensions.push(slot);
     }
     // A project's shaders name their vertex stage under a renderer's
     // `res/shaders`, and the project initializes before any renderer module
@@ -1780,11 +1805,17 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             // The returned change flag is ignored at startup, because the
             // mirror is always written before the project compiles. The reload
             // path uses it to decide whether to queue a C# project rebuild.
-            let (exposed, methods, accessors, _changed) = regenerate_module_csharp_mirror(
+            let mirror = regenerate_module_csharp_mirror(
                 &workspace_root,
                 slot,
                 mirror_ownership[index].clone(),
-            )?;
+            );
+            let (exposed, methods, accessors, _changed) = match mirror {
+                Ok(mirror) => mirror,
+                // Every other fallible step in this function reports the
+                // same way, so a failure here names the host's setup.
+                Err(error) => return Err(fail_setup(runtime, error.into())),
+            };
             module_exposed_components.extend(exposed);
             all_mirror_methods.extend(methods);
             // Container accessors are appended to the mirror-method table, so
@@ -1895,7 +1926,7 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
 
     // Import the project's source assets when its settings ask for it, once
     // every module has registered its imported asset types.
-    if host_config.assets.scan_on_start {
+    if host_config.settings.scan_assets_on_start() {
         if let Some(asset_directory) = &host_config.asset_directory {
             scan_project_assets(runtime.engine_mut(), asset_directory);
         }
@@ -1987,7 +2018,6 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
         source_trigger_log,
         stale_suspended_owners: Vec::new(),
         hot_patch,
-        module_hot_patch,
         patch_attempt: None,
         loaded_patches: Vec::new(),
         asset_watcher: start_asset_watcher(
@@ -2168,7 +2198,7 @@ fn module_resources_directory(workspace_root: &Path, module: &str) -> PathBuf {
 fn renderer_shader_tree(workspace_root: &Path, renderer: &str) -> (String, PathBuf) {
     let renderer_directory = workspace_root
         .join(ExtensionConfig::located_workspace_member(workspace_root, renderer).crate_directory);
-    let shader_crate = crate::config::declared_shader_crate(&renderer_directory)
+    let shader_crate = crate::generated_members::declared_shader_crate(&renderer_directory)
         .unwrap_or_else(|| renderer.to_string());
     let resources_directory = module_resources_directory(workspace_root, &shader_crate);
     (shader_crate, resources_directory)
@@ -2406,8 +2436,10 @@ fn forget_prologue_records(host: &mut DevHost) {
     if let Some(session) = host.hot_patch.as_mut() {
         session.forget_prologue_patches();
     }
-    for session in host.module_hot_patch.iter_mut().flatten() {
-        session.forget_prologue_patches();
+    for slot in &mut host.extensions {
+        if let Some(session) = slot.patch_session_mut() {
+            session.forget_prologue_patches();
+        }
     }
 }
 
@@ -2561,7 +2593,6 @@ fn advance_patch_attempt(host: &mut DevHost) -> (bool, Option<Instant>) {
     {
         let DevHost {
             hot_patch,
-            module_hot_patch,
             extensions,
             loaded_patches,
             loaded_project,
@@ -2569,13 +2600,16 @@ fn advance_patch_attempt(host: &mut DevHost) -> (bool, Option<Instant>) {
             ..
         } = &mut *host;
         let engine = runtime.engine_mut();
-        let session = match in_flight.subject {
-            PatchSubject::Project => hot_patch.as_mut(),
-            PatchSubject::Module(index) => module_hot_patch
+        let owner = in_flight.subject;
+        // Taken out of its owner for the call, as the target list borrows the
+        // libraries the slots hold.
+        let mut session = match owner {
+            PatchSubject::Project => hot_patch.take(),
+            PatchSubject::Module(index) => extensions
                 .get_mut(index)
-                .and_then(|slot| slot.as_mut()),
+                .and_then(|slot| slot.take_patch_session()),
         };
-        let Some(session) = session else {
+        let Some(session_ref) = session.as_mut() else {
             warn!(
                 target: telemetry_target::HOT_RELOAD,
                 "the patch build's session is gone; falling back to a reload"
@@ -2583,10 +2617,19 @@ fn advance_patch_attempt(host: &mut DevHost) -> (bool, Option<Instant>) {
             return (true, Some(attempt_started));
         };
         let targets = patch_targets(loaded_project, extensions);
-        let outcome = session.activate_attempt(engine, &targets, loaded_patches, attempt, outcomes);
+        let outcome =
+            session_ref.activate_attempt(engine, &targets, loaded_patches, attempt, outcomes);
         // The borrow of the module list ends here, so the slot below can be
         // updated.
         drop(targets);
+        match owner {
+            PatchSubject::Project => *hot_patch = session,
+            PatchSubject::Module(index) => {
+                if let Some(slot) = extensions.get_mut(index) {
+                    slot.set_patch_session(session);
+                }
+            }
+        }
         patched = report_patch_outcome(outcome);
         if patched {
             // The generation this build was started for is handled now; a
@@ -2619,7 +2662,7 @@ struct SettingsWatch {
     /// The values in effect.
     settings: crate::project_settings::ProjectSettings,
     /// The generated wrappers, in the order the host wrote them.
-    wrappers: Vec<crate::config::WrapperTarget>,
+    wrappers: Vec<crate::generated_members::WrapperTarget>,
 }
 
 /// Re-applies the project's settings where they can still change something.
@@ -2648,7 +2691,7 @@ fn apply_settings_edits(host: &mut DevHost) {
     if let Some((stamp, fresh)) = host.settings_watch.stamp.reread(&directory) {
         host.settings_watch.stamp = stamp;
         let previous = std::mem::replace(&mut host.settings_watch.settings, fresh);
-        let rewritten = crate::config::rewrite_wrappers_for_settings(
+        let rewritten = crate::generated_members::rewrite_wrappers_for_settings(
             host.workspace_root.as_path(),
             &host.settings_watch.wrappers,
             &previous,
@@ -2738,48 +2781,27 @@ fn try_module_fast_path(host: &mut DevHost, may_start: bool) {
     // Disjoint field borrows, as the reload steps below do.
     let DevHost {
         extensions,
-        module_hot_patch,
         patch_attempt,
         ..
     } = &mut *host;
 
-    for index in 0..module_hot_patch.len() {
+    for (index, slot) in extensions.iter_mut().enumerate() {
         // Captured before the attempt begins. A save that arrives while it
         // compiles advances the counter past this value and must stay
         // pending, because nothing has delivered it.
-        let Some(pending_generation) = extensions[index].pending_reload_generation() else {
+        let Some(pending_generation) = slot.pending_reload_generation() else {
             continue;
         };
-        let Some(session) = module_hot_patch[index].as_mut() else {
+        let Some(session) = slot.patch_session_mut() else {
             continue;
         };
-        match session.begin_attempt() {
-            BeginOutcome::Unchanged => {}
-            BeginOutcome::NotPatchable { refusal } => {
-                report_patch_outcome(PatchOutcome::NotPatchable { refusal });
-            }
-            BeginOutcome::Failed {
-                function,
-                active_generation,
-                failure,
-            } => {
-                report_patch_outcome(PatchOutcome::Failed {
-                    function,
-                    active_generation,
-                    failure,
-                });
-            }
-            BeginOutcome::Ready(attempt) => {
-                // The build runs on its own thread; the pending generation
-                // counts as handled only once its replacement is installed,
-                // and every reload step waits for that outcome.
-                *patch_attempt = Some(start_patch_build(
-                    attempt,
-                    PatchSubject::Module(index),
-                    pending_generation,
-                ));
-                break;
-            }
+        if begin_patch_attempt(
+            session,
+            PatchSubject::Module(index),
+            pending_generation,
+            patch_attempt,
+        ) {
+            break;
         }
     }
 }
@@ -2813,31 +2835,37 @@ fn try_project_fast_path(host: &mut DevHost, may_start: bool) {
     let Some(session) = hot_patch else {
         return;
     };
+    begin_patch_attempt(
+        session,
+        PatchSubject::Project,
+        pending_generation,
+        patch_attempt,
+    );
+}
+
+/// Starts one session's patch build, or reports why there will not be one.
+///
+/// Returns `true` when a build started, so the module loop stops at the first
+/// edit it can deliver. Everything else - nothing relevant changed, the edit is
+/// out of scope, preparing the replacement failed - is reported here with what
+/// is still running, and the reload below delivers the edit instead.
+fn begin_patch_attempt(
+    session: &mut crate::hot_patch::HotPatchSession,
+    subject: PatchSubject,
+    pending_generation: u64,
+    patch_attempt: &mut Option<InFlightPatch>,
+) -> bool {
     match session.begin_attempt() {
-        BeginOutcome::Unchanged => {}
-        BeginOutcome::NotPatchable { refusal } => {
-            report_patch_outcome(PatchOutcome::NotPatchable { refusal });
+        Ok(attempt) => {
+            // The build runs on its own thread. The pending generation counts
+            // as handled only once its replacement is installed, which is what
+            // lets a save that lands mid-build stay pending.
+            *patch_attempt = Some(start_patch_build(attempt, subject, pending_generation));
+            true
         }
-        BeginOutcome::Failed {
-            function,
-            active_generation,
-            failure,
-        } => {
-            report_patch_outcome(PatchOutcome::Failed {
-                function,
-                active_generation,
-                failure,
-            });
-        }
-        BeginOutcome::Ready(attempt) => {
-            // The edit counts as handled only once the replacement is
-            // installed; that is what lets a save landing mid-build stay
-            // pending.
-            *patch_attempt = Some(start_patch_build(
-                attempt,
-                PatchSubject::Project,
-                pending_generation,
-            ));
+        Err(outcome) => {
+            report_patch_outcome(outcome);
+            false
         }
     }
 }
@@ -2868,7 +2896,11 @@ fn resync_patch_baselines(
         }
     }
     for index in reloaded_module_indices {
-        if let Some(Some(session)) = host.module_hot_patch.get_mut(*index) {
+        if let Some(session) = host
+            .extensions
+            .get_mut(*index)
+            .and_then(|slot| slot.patch_session_mut())
+        {
             session.refresh_snapshots();
         }
     }
@@ -3055,14 +3087,6 @@ fn finish_managed_build(host: &mut DevHost, report: BuildReport) {
     }
 }
 
-/// Everything a replaced managed assembly invalidates, whichever site saw the
-/// swap. The recorded prologue addresses point into the retired image, the
-/// patch classifier's baseline is stale, and the editor needs its toast and a
-/// new revision to drop its caches.
-///
-/// Both sites call this: the build completion, which shortens the loader's
-/// debounce and polls, and the frame-boundary poll that catches a swap whose
-/// wait outlived Step 5.
 /// Reloads the project's own editor crate when its sources moved, or when the
 /// project it belongs to reloaded.
 ///
@@ -3115,22 +3139,17 @@ fn reload_project_editor_if_changed(host: &mut DevHost) {
     }
 }
 
+/// Reports a managed project's swap: it finishes the reload timing, records
+/// it, and runs the shared bookkeeping below.
+///
+/// Both managed sites call this: the build completion, which shortens the
+/// loader's debounce and polls, and the frame-boundary poll that catches a
+/// swap whose wait outlived Step 5.
 fn note_managed_swap(host: &mut DevHost) {
-    forget_prologue_records(host);
-    // The project's editor crate follows the project's reload, as it does on
-    // the native path: queued here, run by the module pass.
-    if let Some(slot) = &mut host.project_editor {
-        info!(
-            target: telemetry_target::HOT_RELOAD,
-            module = slot.name(),
-            "the project reloaded; queuing its editor crate's reload"
-        );
-        slot.queue_cascade_reload();
-    }
     // The swap ends the reload, so its timing is finished here, at the one
-    // place both swap sites reach. A swap with no armed timing - an assembly
-    // this host did not build - records zeros, which is what the report says
-    // for a phase that did not run.
+    // place both managed swap sites reach. A swap with no armed timing - an
+    // assembly this host did not build - records zeros, which is what the
+    // report says for a phase that did not run.
     let summary = host.loaded_project.finish_managed_reload_timing();
     let (stage_ms, build_ms, load_ms) = match &summary {
         Some(summary) => (summary.stage_ms(), summary.build_ms, summary.swap_ms),
@@ -3142,15 +3161,40 @@ fn note_managed_swap(host: &mut DevHost) {
         build_ms,
         load_ms,
     );
-    // The editor's side of the swap, mirroring the extension reload's: a toast
-    // carrying the measured build and a cleared problem list for the project.
-    notices::push(HostNotice::Reloaded {
-        module: host.project_module_config.name.clone(),
-        build_ms: if build_ms.is_finite() {
+    note_replaced_project(
+        host,
+        if build_ms.is_finite() {
             build_ms.round() as u64
         } else {
             0
         },
+    );
+}
+
+/// Everything a replaced project invalidates, whichever kind of project it was
+/// and whichever site saw the swap. The recorded prologue addresses point into
+/// the retired image, the patch classifier's baseline is stale, and the editor
+/// needs its toast and a new revision to drop its caches.
+///
+/// `build_ms` is the measured build time the toast carries; the managed sites
+/// take it from their armed timing, the native path from the analytics record.
+fn note_replaced_project(host: &mut DevHost, build_ms: u64) {
+    forget_prologue_records(host);
+    // The project's editor crate follows the project's reload: queued here,
+    // run by the module pass, which owns building and swapping it.
+    if let Some(slot) = &mut host.project_editor {
+        info!(
+            target: telemetry_target::HOT_RELOAD,
+            module = slot.name(),
+            "the project reloaded; queuing its editor crate's reload"
+        );
+        slot.queue_cascade_reload();
+    }
+    // The editor's side of the swap, mirroring the extension reload's: a toast
+    // carrying the measured build and a cleared problem list for the project.
+    notices::push(HostNotice::Reloaded {
+        module: host.project_module_config.name.clone(),
+        build_ms,
     });
     resync_patch_baselines(host, true, &[]);
     host.bump_editor_revision();
@@ -3520,34 +3564,20 @@ fn run_reload_steps(host: &mut DevHost) -> Vec<String> {
                 // are still installed and its recorded prologues are still the
                 // rollback route, so the records are dropped only on a real swap.
                 if replaced {
-                    forget_prologue_records(host);
-                    // The editor part exists to change the editor the project
-                    // runs in, so it follows the project's reload. Queued, not
-                    // run here: the module pass owns building and swapping it.
-                    if let Some(slot) = &mut host.project_editor {
-                        info!(
-                            target: telemetry_target::HOT_RELOAD,
-                            module = slot.name(),
-                            "the project reloaded; queuing its editor crate's reload"
-                        );
-                        slot.queue_cascade_reload();
-                    }
-                    // The editor sees a toast and a cleared problem list, as
-                    // on an extension reload. Without it, a fixed compile
-                    // error would stay in the Problems panel until the next
-                    // module reload.
-                    notices::push(HostNotice::Reloaded {
-                        module: host.project_module_config.name.clone(),
-                        build_ms: analytics::module_build_ms(&host.project_module_config.name)
-                            .unwrap_or(0),
-                    });
+                    note_replaced_project(
+                        host,
+                        analytics::module_build_ms(&host.project_module_config.name).unwrap_or(0),
+                    );
+                } else {
+                    // The project now runs the sources on disk, so the patch
+                    // classifier's baseline has to say so too. Skipping this
+                    // is what makes one refused patch disable the fast path for
+                    // the rest of the session.
+                    resync_patch_baselines(host, true, &[]);
+                    // A project reload replaced the running image; the editor
+                    // must refresh.
+                    host.bump_editor_revision();
                 }
-                // The project now runs the sources on disk, so the patch classifier's
-                // baseline has to say so too. Skipping this is what makes one refused
-                // patch disable the fast path for the rest of the session.
-                resync_patch_baselines(host, true, &[]);
-                // A project reload replaced the running image; the editor must refresh.
-                host.bump_editor_revision();
             }
             // The build worker could not start, so the build runs on this
             // thread. Its report goes through the same handler the worker's
@@ -3754,7 +3784,6 @@ fn guid_text(guid: Option<AssetGuid>) -> String {
     guid.map_or_else(|| "none".to_owned(), |guid| guid.to_string())
 }
 
-/// Applies every manager's settings asset once the project has loaded, writing
 /// Applies every loaded module's declared settings to its live manager.
 ///
 /// A module declares its settings in its own crate and registers the surface
@@ -4498,16 +4527,24 @@ mod tests {
     fn every_managed_swap_site_runs_the_same_bookkeeping() {
         let source = include_str!("runtime.rs");
         // Spelled in two pieces so this test does not match itself.
-        let call = concat!("note_managed_swap", "(host);");
+        let managed_call = concat!("note_managed_swap", "(host);");
         assert_eq!(
-            source.matches(call).count(),
+            source.matches(managed_call).count(),
             2,
-            "the build completion and the loader poll each call the helper once"
+            "the build completion and the loader poll each call the managed wrapper once"
+        );
+        // The native swap used to hand-copy the bookkeeping; it calls the one
+        // helper now, so a missing step cannot survive on that path.
+        let native_call = concat!("note_replaced_project", "(host, analytics::module_build_ms");
+        assert_eq!(
+            source.matches(native_call).count(),
+            1,
+            "the native swap calls the shared bookkeeping rather than repeating it"
         );
         let helper = source
-            .split("fn note_managed_swap")
+            .split("fn note_replaced_project")
             .nth(1)
-            .expect("a managed swap helper")
+            .expect("a replaced-project helper")
             .split("\n}")
             .next()
             .expect("a body");

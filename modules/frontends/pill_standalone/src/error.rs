@@ -37,7 +37,7 @@ use pill_core_macros::engine_error;
 #[engine_error(namespace = host::frontend, runtime = ::pill_core::error)]
 pub enum FrontendError {
     /// The `winit` event loop could not be created, or failed while running.
-    #[message("failed to create the event loop")]
+    #[message("failed to create or run the event loop")]
     EventLoopCreation {
         #[source]
         source: winit::error::EventLoopError,

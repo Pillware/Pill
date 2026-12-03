@@ -241,34 +241,6 @@ pub(crate) enum PatchOutcome {
     },
 }
 
-/// What starting a patch attempt found, and whether a build is owed.
-///
-/// The frame loop reads them this way: `Unchanged` and `NotPatchable` leave the
-/// pending edit for the reload path, `Failed` reports what is still running, and
-/// `Ready` hands the build to a worker whose product is installed by
-/// [`HotPatchSession::activate_attempt`].
-pub(crate) enum BeginOutcome {
-    /// Nothing relevant changed.
-    Unchanged,
-    /// The change is real but out of scope; the caller should reload normally.
-    NotPatchable {
-        /// Stable code and the sentence explaining it.
-        refusal: PatchRefusal,
-    },
-    /// Preparing the replacement failed; the caller should reload normally.
-    Failed {
-        /// Which function was being prepared.
-        function: String,
-        /// Which generation is still running, so the console says what the
-        /// process is executing rather than only what did not happen.
-        active_generation: u32,
-        /// Stable code and the first line of the failure.
-        failure: PatchRefusal,
-    },
-    /// A build is owed: hand it to a worker, then activate its product.
-    Ready(worker::PatchAttempt),
-}
-
 /// Where one patch spent its time, in milliseconds.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct PatchStages {
@@ -336,6 +308,45 @@ struct ApplyResult {
     /// registry, which is process-wide; otherwise one per artifact that links
     /// the crate.
     copies: usize,
+}
+
+/// Which of the three mechanisms delivers one patch.
+///
+/// The generated patch crate, the install and the recorded generation all ask
+/// this type instead of each re-deriving the condition, so they cannot disagree
+/// about the route a function takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallRoute {
+    /// A system, dispatched through the engine's own registry. The engine is one
+    /// shared library, so the registry lives once per process.
+    EngineRegistry,
+    /// An un-annotated plain function. Nothing in the running artifact was
+    /// prepared for it, so the host overwrites the first bytes of every running
+    /// copy with a jump.
+    Prologue,
+    /// An annotated plain function. Its redirect slot is a static compiled into
+    /// every artifact that links the crate, so the replacement is offered to
+    /// each of them.
+    ArtifactSlot,
+}
+
+impl InstallRoute {
+    /// The route one declaration takes.
+    ///
+    /// The scanner defaults every un-annotated function to
+    /// [`source::HotFunctionKind::PlainFunction`], which is why the annotation -
+    /// not the kind alone - decides between the prologue and the slot. That rule
+    /// is stated here, where the route is chosen, rather than assumed in the
+    /// other crate.
+    fn of(declaration: &source::HotFunction) -> Self {
+        match declaration.kind {
+            source::HotFunctionKind::System => Self::EngineRegistry,
+            source::HotFunctionKind::PlainFunction if declaration.is_annotated => {
+                Self::ArtifactSlot
+            }
+            source::HotFunctionKind::PlainFunction => Self::Prologue,
+        }
+    }
 }
 
 /// One watched source file as this session last read it.
@@ -571,7 +582,7 @@ impl HotPatchSession {
     /// The expensive half, `rustc` and `LoadLibrary`, belongs to
     /// [`worker::build_attempt`]. The finished patch is installed by
     /// [`Self::activate_attempt`].
-    pub(crate) fn begin_attempt(&mut self) -> BeginOutcome {
+    pub(crate) fn begin_attempt(&mut self) -> Result<worker::PatchAttempt, PatchOutcome> {
         let started_at = Instant::now();
         let mut stages = PatchStages::default();
 
@@ -583,8 +594,8 @@ impl HotPatchSession {
 
         let edit = match classified_edit {
             Ok(Some(found)) => found,
-            Ok(None) => return BeginOutcome::Unchanged,
-            Err(refusal) => return BeginOutcome::NotPatchable { refusal },
+            Ok(None) => return Err(PatchOutcome::Unchanged),
+            Err(refusal) => return Err(PatchOutcome::NotPatchable { refusal }),
         };
         let path = edit.path;
 
@@ -614,16 +625,16 @@ impl HotPatchSession {
                 // reports which generation is still executing rather than
                 // only what failed.
                 Err(failure) => {
-                    return BeginOutcome::Failed {
+                    return Err(PatchOutcome::Failed {
                         active_generation: self.active_generation(&qualified),
                         function: qualified,
                         failure,
-                    };
+                    });
                 }
             }
         }
 
-        BeginOutcome::Ready(worker::PatchAttempt {
+        Ok(worker::PatchAttempt {
             path,
             new_contents: edit.new_contents,
             modified: edit.modified,
@@ -1136,11 +1147,12 @@ impl HotPatchSession {
         // This is what the function runs now. The fan-out below puts its
         // copies back on it if one copy refuses the replacement.
         let previous_installation = self.previous_install(qualified);
-        match function_kind {
+        let route = InstallRoute::of(declaration);
+        match route {
             // A system is dispatched through the engine's own registry. The
             // engine is one shared library, so the registry lives once per
             // process and one install reaches every caller.
-            source::HotFunctionKind::System => {
+            InstallRoute::EngineRegistry => {
                 let lookup_name = format!("{PATCH_NAME_PREFIX}{qualified}");
                 let (found_address, found_signature_hash) = resolve_in(library, &lookup_name)
                     .map_err(|detail| PatchRefusal::new(failure_code::RESOLVE, detail))?;
@@ -1154,7 +1166,7 @@ impl HotPatchSession {
                 patch_route = crate::analytics::PatchRoute::EngineSlot;
                 copy_count = 1;
             }
-            // This arm handles a plain function with no attribute, so no slot
+            // This route handles a plain function with no attribute, so no slot
             // exists to install into. Its running copies are redirected by
             // overwriting their first bytes.
             //
@@ -1164,7 +1176,7 @@ impl HotPatchSession {
             // module it depends on, and so does every other module that links
             // it. Offering the replacement to all of them is what avoids the
             // cascading project reload this edit would otherwise trigger.
-            source::HotFunctionKind::PlainFunction if !declaration.is_annotated => {
+            InstallRoute::Prologue => {
                 let found_address = resolve_patch_address(library)
                     .map_err(|detail| PatchRefusal::new(failure_code::RESOLVE, detail))?;
                 prologue_restores = prologue_patch_everywhere(
@@ -1179,10 +1191,11 @@ impl HotPatchSession {
                 patch_route = crate::analytics::PatchRoute::Prologue;
                 copy_count = prologue_restores.len();
             }
-            source::HotFunctionKind::PlainFunction => {
-                // A method patch registers under the prefixed running name,
-                // because its body lives in a local trait instead of at the
-                // patch crate's own module path.
+            // An annotated plain function has a redirect slot in every artifact
+            // that links the crate. A method patch registers under the prefixed
+            // running name, because its body lives in a local trait instead of
+            // at the patch crate's own module path.
+            InstallRoute::ArtifactSlot => {
                 let lookup_name = if declaration.takes_receiver {
                     format!("{PATCH_NAME_PREFIX}{qualified}")
                 } else {
@@ -1211,10 +1224,8 @@ impl HotPatchSession {
             function: qualified.to_string(),
             // The form the delivering route looks up, so a rollback asks the
             // same question the install did.
-            lookup_name: match function_kind {
-                source::HotFunctionKind::PlainFunction if declaration.is_annotated => {
-                    slot_name.to_string()
-                }
+            lookup_name: match route {
+                InstallRoute::ArtifactSlot => slot_name.to_string(),
                 _ => qualified.to_string(),
             },
             number: generation,
@@ -1266,7 +1277,6 @@ impl HotPatchSession {
         qualified: &str,
     ) -> Result<String, String> {
         let function = declaration.name.as_str();
-        let function_kind = declaration.kind;
         // A method is found through its own `impl` block, not by bare name.
         // Two types may each implement `Default::default`, and one type may
         // have an inherent `draw` beside a trait `draw`. Taking the first
@@ -1281,7 +1291,7 @@ impl HotPatchSession {
             )
             .ok_or_else(|| {
                 format!(
-                    "cannot locate `{function}` in the `impl` block for `{self_type}`                      in the changed source"
+                    "cannot locate `{function}` in the `impl` block for `{self_type}` in the changed source"
                 )
             })?,
             _ => source::find_function(new_contents, function)
@@ -1303,13 +1313,14 @@ impl HotPatchSession {
             )
             .join("\n");
         let package = &self.package;
+        let route = InstallRoute::of(declaration);
 
         // An un-annotated function is redirected by overwriting its prologue.
         // Nothing in the running artifact was prepared for this, so the patch
         // needs no slot, no descriptor and no signature text. It exports one
         // address, and the host writes a jump to it. A method still goes into a
         // local trait so its body can keep using `self`.
-        if !declaration.is_annotated {
+        if route == InstallRoute::Prologue {
             let (definition, address_expression) = if declaration.takes_receiver {
                 let self_type = declaration
                     .self_type
@@ -1331,31 +1342,27 @@ impl HotPatchSession {
             } else {
                 (located_function.text.clone(), function.to_string())
             };
-            return Ok(format!(
-                "// GENERATED by pill_development_host hot patching - do not edit.\n\
-                 //\n\
+            return Ok(patch_crate_source(
+                &imports,
+                package,
+                "//\n\
                  // One edited function, compiled against the same artifacts the\n\
                  // running module linked. The host overwrites the prologue of\n\
                  // every loaded copy with a jump to the address exported below.\n\
-                 #![allow(unused_imports, dead_code, unused_mut)]\n\
-                 \n\
-                 {imports}\n\
-                 use {package}::*;\n\
-                 \n\
-                 {definition}\n\
-                 \n\
-                 /// Where this patch's new body is.\n\
-                 #[no_mangle]\n\
-                 pub extern \"C\" fn pill_patch_address() -> usize {{\n\
-                 {address_expression} as *const () as usize\n\
-                 }}\n\
-                 \n\
                  // A patch links its own copy of everything the body calls, and\n\
                  // those copies are as patchable as any other artifact's. The\n\
                  // resolver is what lets a later patch reach them, so a chain of\n\
                  // hot functions composes instead of freezing at whatever the\n\
-                 // callee looked like when this patch was compiled.\n\
-                 ::pill_engine::pill_hot_resolver!(pill_patch_resolve);\n"
+                 // callee looked like when this patch was compiled.\n",
+                &format!(
+                    "{definition}\n\
+                     \n\
+                     /// Where this patch's new body is.\n\
+                     #[no_mangle]\n\
+                     pub extern \"C\" fn pill_patch_address() -> usize {{\n\
+                     {address_expression} as *const () as usize\n\
+                     }}\n"
+                ),
             ));
         }
 
@@ -1365,84 +1372,66 @@ impl HotPatchSession {
         // instead. The same macro generates the signature text on both sides,
         // so the two always match instead of depending on the host rebuilding
         // the string.
-        if function_kind == source::HotFunctionKind::PlainFunction && declaration.takes_receiver {
+        if route == InstallRoute::ArtifactSlot && declaration.takes_receiver {
             let self_type = declaration
                 .self_type
                 .as_deref()
                 .ok_or_else(|| format!("`{function}` has no known receiver type"))?;
-            return Ok(format!(
-                "// GENERATED by pill_development_host hot patching - do not edit.\n\
-                 //\n\
+            return Ok(patch_crate_source(
+                &imports,
+                package,
+                "//\n\
                  // One edited method, compiled against the same artifacts the\n\
                  // running module linked. The body is carried into a local trait\n\
                  // implemented for the receiver type, which is what lets it keep\n\
-                 // using `self`.\n\
-                 #![allow(unused_imports, dead_code, unused_mut)]\n\
-                 \n\
-                 {imports}\n\
-                 use {package}::*;\n\
-                 \n\
-                 #[::pill_engine::pill_hot_fn(\n\
-                 name = \"{PATCH_NAME_PREFIX}{qualified}\",\n\
-                 self_type = {self_type}\n\
-                 )]\n\
-                 {body}\n\
-                 \n\
-                 // A distinct export name: the linked rlib already provides\n\
-                 // `pill_hot_resolve`.\n\
-                 ::pill_engine::pill_hot_resolver!(pill_patch_resolve);\n",
-                body = located_function.text
+                 // using `self`.\n",
+                &format!(
+                    "#[::pill_engine::pill_hot_fn(\n\
+                     name = \"{PATCH_NAME_PREFIX}{qualified}\",\n\
+                     self_type = {self_type}\n\
+                     )]\n\
+                     {body}\n",
+                    body = located_function.text
+                ),
             ));
         }
 
-        // A plain function needs no registry entry. The generated source adds
+        // A free function needs no registry entry. The generated source adds
         // `#[pill_hot_fn]` again, and the function is looked up under the patch
         // crate's own name. That name is unique per patch, so it cannot be
         // confused with the copy of the same function the linked rlib also
         // contributes.
-        if function_kind == source::HotFunctionKind::PlainFunction {
-            return Ok(format!(
-                "// GENERATED by pill_development_host hot patching - do not edit.\n\
-                 //\n\
+        if route == InstallRoute::ArtifactSlot {
+            return Ok(patch_crate_source(
+                &imports,
+                package,
+                "//\n\
                  // One edited function, compiled against the same artifacts the\n\
-                 // running module linked.\n\
-                 #![allow(unused_imports, dead_code, unused_mut)]\n\
-                 \n\
-                 {imports}\n\
-                 use {package}::*;\n\
-                 \n\
-                 // The same attribute the module itself uses, so the signature\n\
-                 // text the two sides compare is produced by one macro from one\n\
-                 // piece of source rather than reconstructed by hand.\n\
-                 #[::pill_engine::pill_hot_fn]\n\
-                 {body}\n\
-                 \n\
-                 // A distinct export name: the linked rlib already provides\n\
-                 // `pill_hot_resolve`.\n\
-                 ::pill_engine::pill_hot_resolver!(pill_patch_resolve);\n",
-                body = located_function.text
+                 // running module linked.\n",
+                &format!(
+                    "// The same attribute the module itself uses, so the signature\n\
+                     // text the two sides compare is produced by one macro from one\n\
+                     // piece of source rather than reconstructed by hand.\n\
+                     #[::pill_engine::pill_hot_fn]\n\
+                     {body}\n",
+                    body = located_function.text
+                ),
             ));
         }
 
-        Ok(format!(
-            "// GENERATED by pill_development_host hot patching - do not edit.\n\
-             //\n\
+        Ok(patch_crate_source(
+            &imports,
+            package,
+            "//\n\
              // One edited function, compiled against the same artifacts the\n\
-             // running module linked.\n\
-             #![allow(unused_imports, dead_code, unused_mut)]\n\
-             \n\
-             {imports}\n\
-             use {package}::*;\n\
-             \n\
-             // `name` pins the registry entry to the ORIGINAL path, prefixed so\n\
-             // it cannot collide with the copy the linked rlib also carries.\n\
-             #[::pill_engine::pill_hot(name = \"{PATCH_NAME_PREFIX}{qualified}\")]\n\
-             {body}\n\
-             \n\
-             // A distinct export name: the linked rlib already provides\n\
-             // `pill_hot_resolve`.\n\
-             ::pill_engine::pill_hot_resolver!(pill_patch_resolve);\n",
-            body = located_function.text
+             // running module linked.\n",
+            &format!(
+                "// `name` pins the registry entry to the ORIGINAL path, prefixed so\n\
+                 // it cannot collide with the copy the linked rlib also carries.\n\
+                 #[::pill_engine::pill_hot(name = \"{PATCH_NAME_PREFIX}{qualified}\")]\n\
+                 {body}\n",
+                body = located_function.text
+            ),
         ))
     }
 
@@ -1643,6 +1632,29 @@ impl HotPatchSession {
 // =============================================================================
 // Free Functions
 // =============================================================================
+
+/// The fixed shape of a patch crate's source.
+///
+/// The banner, the allow-list, the changed file's imports, the crate's own
+/// glob and the resolver every patch exports are the same in every patch. An
+/// arm supplies only its own `header` comment and `declaration`, so the parts
+/// they share are written once and cannot drift apart.
+fn patch_crate_source(imports: &str, package: &str, header: &str, declaration: &str) -> String {
+    format!(
+        "// GENERATED by pill_development_host hot patching - do not edit.\n\
+         {header}\
+         #![allow(unused_imports, dead_code, unused_mut)]\n\
+         \n\
+         {imports}\n\
+         use {package}::*;\n\
+         \n\
+         {declaration}\n\
+         \n\
+         // A distinct export name: the linked rlib already provides\n\
+         // `pill_hot_resolve`.\n\
+         ::pill_engine::pill_hot_resolver!(pill_patch_resolve);\n"
+    )
+}
 
 /// Every `.rs` file under `root`, in stable order.
 fn rust_sources(root: &Path) -> Vec<PathBuf> {
