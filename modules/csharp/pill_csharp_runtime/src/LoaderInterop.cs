@@ -124,7 +124,7 @@ public static unsafe class LoaderInterop
     /// version-and-size check instead of misreading every slot after a new one.
     /// New slots go at the end of the table; no existing slot moves.
     /// </remarks>
-    public const uint InteropContractVersion = 19;
+    public const uint InteropContractVersion = 20;
 
     /// <summary>Return the unmanaged ABI contract version for host validation.</summary>
 #if !PILL_AOT

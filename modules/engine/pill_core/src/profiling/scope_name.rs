@@ -69,6 +69,20 @@ impl ScopeName {
         self.id
     }
 
+    /// The handle an interned id names, or `None` for `0` and for an id this
+    /// table never handed out.
+    ///
+    /// A zone that arrives **by id** - one a managed runtime interned once and
+    /// kept - is opened with this handle, so the text it was interned under
+    /// reaches the backends without being sent again.
+    pub fn from_id(id: u32) -> Option<Self> {
+        if id == 0 {
+            return None;
+        }
+        let text = name_table().texts.get(id as usize - 1).copied()?;
+        Some(Self { id, text })
+    }
+
     /// Whether this is [`ScopeName::NONE`].
     pub fn is_none(self) -> bool {
         self.id == 0
@@ -176,14 +190,7 @@ fn intern_global(text: &str, address: Option<usize>) -> (&'static str, u32) {
 /// Only the recorder's node lines ask for it.
 #[cfg(feature = "metrics")]
 pub(crate) fn text_by_id(id: u32) -> &'static str {
-    if id == 0 {
-        return "";
-    }
-    name_table()
-        .texts
-        .get(id as usize - 1)
-        .copied()
-        .unwrap_or("")
+    ScopeName::from_id(id).map_or("", ScopeName::text)
 }
 
 fn hash_text(text: &str) -> u64 {

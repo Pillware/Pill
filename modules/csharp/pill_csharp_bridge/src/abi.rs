@@ -222,6 +222,10 @@ pub(super) struct CsEngineApi {
     /// no managed system is scheduled, `5` the handle or an output half was
     /// null.
     entity_stable_id: extern "C" fn(*const Entity, *mut u64, *mut u64) -> u8,
+    /// Intern a managed zone name and answer its id, `0` for an empty name.
+    csharp_zone_name_intern: extern "C" fn(*const u8, u32) -> u32,
+    /// Open a managed zone from an interned name id and return its token.
+    csharp_zone_begin_named: extern "C" fn(u32) -> u64,
 }
 
 impl CsEngineApi {
@@ -266,6 +270,8 @@ impl CsEngineApi {
             get_native_resource: super::mirror_calls::ffi_get_native_resource,
             asset_loader_read: super::mirror_calls::ffi_asset_loader_read,
             entity_stable_id: ffi_entity_stable_id,
+            csharp_zone_name_intern: ffi_csharp_zone_name_intern,
+            csharp_zone_begin_named: ffi_csharp_zone_begin_named,
         }
     }
 }
@@ -473,6 +479,46 @@ extern "C" fn ffi_csharp_zone_begin(name: *const u8, name_len: u32) -> u64 {
     token
 }
 
+/// How many managed names the process has interned, for the tests that pin
+/// that opening a zone by id sends no name again.
+#[cfg(test)]
+static ZONE_NAMES_INTERNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Interns a managed zone name and answers the id zones are opened with.
+///
+/// The name crosses the ABI once: a runtime keeps the id and opens its later
+/// zones through [`ffi_csharp_zone_begin_named`]. An empty name answers `0`,
+/// which opens an unnamed zone.
+extern "C" fn ffi_csharp_zone_name_intern(name: *const u8, name_len: u32) -> u32 {
+    if name_len == 0 {
+        return 0;
+    }
+    #[cfg(test)]
+    ZONE_NAMES_INTERNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let bytes = copy_managed_bytes(name, name_len);
+    let name = String::from_utf8_lossy(&bytes);
+    if name.is_empty() {
+        return 0;
+    }
+    pill_core::profiling::ScopeName::intern(&name).id()
+}
+
+/// Opens a managed zone from an interned name id and returns its token.
+///
+/// An id the intern table does not know opens an unnamed zone, exactly as an
+/// empty name does, so a stale id degrades to "a zone with no name".
+extern "C" fn ffi_csharp_zone_begin_named(name_id: u32) -> u64 {
+    let token = NEXT_CSHARP_ZONE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !pill_core::profiling::coarse_zone_wanted() {
+        return token;
+    }
+    let name = pill_core::profiling::ScopeName::from_id(name_id)
+        .unwrap_or(pill_core::profiling::ScopeName::NONE);
+    let zone = pill_core::profiling::TracyZone::new_dynamic_named(name);
+    CSHARP_ZONES.with(|zones| zones.borrow_mut().push((token, zone)));
+    token
+}
+
 /// Ends the dynamic managed Tracy zone that `token` names.
 extern "C" fn ffi_csharp_zone_end(token: u64) {
     CSHARP_ZONES.with(|zones| {
@@ -610,6 +656,38 @@ pub fn publish_mirror_methods(mirror_methods: &[ResolvedMirrorMethod]) {
 #[cfg(test)]
 pub(super) fn begin_managed_zone_for_test(name: &str) -> u64 {
     ffi_csharp_zone_begin(name.as_ptr(), name.len() as u32)
+}
+
+/// Intern `name` for a native test, answering the id a zone opens with.
+#[cfg(test)]
+pub(super) fn intern_managed_zone_name_for_test(name: &str) -> u32 {
+    ffi_csharp_zone_name_intern(name.as_ptr(), name.len() as u32)
+}
+
+/// Open a zone by interned id for a native test, returning its token.
+#[cfg(test)]
+pub(super) fn begin_managed_zone_named_for_test(name_id: u32) -> u64 {
+    ffi_csharp_zone_begin_named(name_id)
+}
+
+/// End a managed zone by its token, for a native test.
+#[cfg(test)]
+pub(super) fn end_managed_zone_for_test(token: u64) {
+    ffi_csharp_zone_end(token);
+}
+
+/// How many managed names the process has interned, for a native test.
+#[cfg(test)]
+pub(super) fn interned_zone_names_for_test() -> u64 {
+    ZONE_NAMES_INTERNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Serializes the tests that read the intern counter, which is a process
+/// global: a name interned beside one of them would move the count it checks.
+#[cfg(test)]
+pub(super) fn zone_name_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// How many zones are still open on the current thread, for a native test.

@@ -123,7 +123,7 @@ pub(super) const MAX_ACCESSES_PER_SYSTEM: u32 = 1024;
 /// loading, in the host's `resolve_unmanaged_function_pointer`, and the error
 /// names the export it could not find. A numeric kind would instead dispatch
 /// wrongly at run time, on a live ABI that AOT projects forward by hand.
-pub const INTEROP_CONTRACT_VERSION: u32 = 19;
+pub const INTEROP_CONTRACT_VERSION: u32 = 20;
 
 // =============================================================================
 // Types + Impls

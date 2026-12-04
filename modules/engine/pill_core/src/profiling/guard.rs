@@ -155,6 +155,24 @@ impl ScopeGuard {
         )
     }
 
+    /// Opens a zone a managed caller names by an interned handle.
+    ///
+    /// A bridge interns a managed name once and opens every later zone from the
+    /// handle, so the name stops crossing the ABI and the intern table is read
+    /// only when the name is new.
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn new_dynamic_named(name: ScopeName) -> Self {
+        if !backend_wanted_for(MANAGED_CALL_SITE.zone_decision(), Lane::Coarse) {
+            return Self::empty();
+        }
+        Self::open(
+            &MANAGED_CALL_SITE,
+            name,
+            crate::profiling::DEFAULT_ZONE_COLOR,
+        )
+    }
+
     /// Adds a diagnostic message to this zone. Tracy shows it in the zone's
     /// tooltip and detail view.
     #[inline]
@@ -455,6 +473,13 @@ impl ScopeGuard {
     #[doc(hidden)]
     #[inline(always)]
     pub fn new_dynamic(_name: &str, _function: &str, _file: &str, _line: u32) -> Self {
+        Self
+    }
+
+    /// Compile-time no-op: opens no zone named by an interned handle.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn new_dynamic_named(_name: ScopeName) -> Self {
         Self
     }
 

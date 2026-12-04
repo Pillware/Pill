@@ -31,8 +31,9 @@ use pill_engine::{
 
 // Current crate
 use super::abi::{
-    begin_managed_zone_for_test, managed_zone_count_for_test, ComponentChunk, NativeComponentBlob,
-    NativeSystemAccess,
+    begin_managed_zone_for_test, begin_managed_zone_named_for_test, end_managed_zone_for_test,
+    intern_managed_zone_name_for_test, interned_zone_names_for_test, managed_zone_count_for_test,
+    zone_name_test_lock, ComponentChunk, NativeComponentBlob, NativeSystemAccess,
 };
 use super::backend::{
     checked_access_count, checked_system_count, derive_system_access, run_phase_from_export,
@@ -3613,5 +3614,58 @@ fn a_managed_zone_keeps_nothing_while_nothing_records() {
         managed_zone_count_for_test(),
         0,
         "the invocation boundary has nothing to close"
+    );
+}
+
+/// A managed name interns to one id, so a runtime that keeps it sends the
+/// name across the ABI once and opens every later zone by that id.
+#[test]
+fn a_managed_name_interns_to_one_id() {
+    let _lock = zone_name_test_lock();
+    let first = intern_managed_zone_name_for_test("bridge interned zone");
+    let second = intern_managed_zone_name_for_test("bridge interned zone");
+    assert_ne!(first, 0, "a name interns to an id");
+    assert_eq!(first, second, "the same name interns to the same id");
+    assert_ne!(
+        intern_managed_zone_name_for_test("bridge interned zone two"),
+        first,
+        "another name gets another id"
+    );
+    assert_eq!(
+        intern_managed_zone_name_for_test(""),
+        0,
+        "an empty name has no id, which opens an unnamed zone"
+    );
+}
+
+/// A zone opened by id answers a token and keeps nothing while nothing
+/// records, exactly as the name-carrying path does; an id the table does not
+/// know degrades to an unnamed zone instead of failing.
+#[test]
+fn a_zone_opened_by_id_behaves_like_the_name_carrying_one() {
+    let _lock = zone_name_test_lock();
+    let mut engine = Engine::new();
+    let bindings = ComponentBindings::default();
+    let _guard = ActiveScopeGuard::install_query_scope(engine.world_mut(), &[], &bindings);
+
+    let name_id = intern_managed_zone_name_for_test("bridge named zone");
+    let interned = interned_zone_names_for_test();
+    let token = begin_managed_zone_named_for_test(name_id);
+    assert_ne!(token, 0, "a token is always returned");
+    assert_eq!(
+        managed_zone_count_for_test(),
+        0,
+        "nothing records, so no guard is kept"
+    );
+    end_managed_zone_for_test(token);
+
+    let unknown = begin_managed_zone_named_for_test(u32::MAX);
+    assert_ne!(unknown, 0, "an unknown id still opens a zone");
+    assert_eq!(managed_zone_count_for_test(), 0);
+    end_managed_zone_for_test(unknown);
+    assert_eq!(
+        interned_zone_names_for_test(),
+        interned,
+        "opening a zone by id sends no name across the ABI"
     );
 }

@@ -16,11 +16,35 @@ public static class Log
 public static class Profiler
 {
     /// <summary>
+    /// The zone names this process has interned, by name. A name is encoded and
+    /// sent across the ABI the first time it is used, and every later zone for
+    /// the same name opens by its id.
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, uint>
+        ZoneNames = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The most names this process remembers. A game whose zone names are
+    /// dynamic (one per entity, say) stops growing the cache here and pays the
+    /// old per-zone encode instead.
+    /// </summary>
+    private const int ZoneNameCacheLimit = 1024;
+
+    /// <summary>
     /// Opens a zone that closes when the returned guard is disposed, or when
     /// the managed invocation that opened it returns - whichever comes first,
     /// so a leaked guard cannot outlive its system.
     /// </summary>
-    public static IDisposable Zone(string name) => new ZoneGuard(Engine.BeginZone(name));
+    public static IDisposable Zone(string name)
+    {
+        if (ZoneNames.TryGetValue(name, out uint nameId))
+            return new ZoneGuard(Engine.BeginZoneNamed(nameId));
+        if (ZoneNames.Count >= ZoneNameCacheLimit)
+            return new ZoneGuard(Engine.BeginZone(name));
+        nameId = Engine.InternZoneName(name);
+        ZoneNames.TryAdd(name, nameId);
+        return new ZoneGuard(Engine.BeginZoneNamed(nameId));
+    }
 
     private sealed class ZoneGuard : IDisposable
     {

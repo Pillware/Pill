@@ -154,6 +154,22 @@ public static unsafe class Engine
             return _api.CSharpZoneBegin(pointer, (uint)bytes.Length);
     }
 
+    internal static uint InternZoneName(string name)
+    {
+        if (_api.CSharpZoneNameIntern == null)
+            return 0;
+        byte[] bytes = Encoding.UTF8.GetBytes(name);
+        fixed (byte* pointer = bytes)
+            return _api.CSharpZoneNameIntern(pointer, (uint)bytes.Length);
+    }
+
+    internal static ulong BeginZoneNamed(uint nameId)
+    {
+        if (_api.CSharpZoneBeginNamed == null)
+            return 0;
+        return _api.CSharpZoneBeginNamed(nameId);
+    }
+
     internal static void EndZone(ulong token)
     {
         if (token != 0 && _api.CSharpZoneEnd != null)

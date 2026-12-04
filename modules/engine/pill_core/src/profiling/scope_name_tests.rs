@@ -40,3 +40,35 @@ fn an_empty_name_is_the_none_handle() {
     assert_eq!(ScopeName::NONE.text(), "");
     assert!(!ScopeName::intern("scope name test non-empty").is_none());
 }
+
+/// The handle an id names is the handle the name was interned under, so a zone
+/// that arrives by id carries the text Tracy draws.
+#[test]
+fn an_interned_id_answers_the_handle_it_was_made_from() {
+    let interned = ScopeName::intern("scope name test by id");
+    let found = ScopeName::from_id(interned.id()).expect("the id names a name");
+    assert_eq!(found, interned);
+    assert_eq!(found.text(), "scope name test by id");
+}
+
+#[test]
+fn the_none_id_and_an_unknown_id_answer_no_handle() {
+    assert_eq!(ScopeName::from_id(0), None);
+    assert_eq!(
+        ScopeName::from_id(u32::MAX),
+        None,
+        "an id the table never handed out names nothing"
+    );
+}
+
+#[cfg(feature = "metrics")]
+#[test]
+fn the_recorder_text_lookup_reads_through_the_handle() {
+    let interned = ScopeName::intern("scope name test recorder text");
+    assert_eq!(
+        crate::profiling::scope_name::text_by_id(interned.id()),
+        "scope name test recorder text"
+    );
+    assert_eq!(crate::profiling::scope_name::text_by_id(0), "");
+    assert_eq!(crate::profiling::scope_name::text_by_id(u32::MAX), "");
+}

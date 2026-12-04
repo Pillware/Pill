@@ -11,5 +11,7 @@ version = "0.0.0"
 edition = "2021"
 build = false
 
-# Explicit opt-out for workspace lints.
+# Not a member of the engine workspace - it is `pill_standalone`'s optional
+# path dependency - so there are no workspace lints to inherit. The empty table
+# is the explicit opt-out Cargo asks for.
 [lints]

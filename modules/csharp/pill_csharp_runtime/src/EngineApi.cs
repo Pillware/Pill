@@ -173,6 +173,15 @@ public unsafe struct EngineApi
     /// half was missing.
     /// </summary>
     public delegate* unmanaged[Cdecl]<Entity*, ulong*, ulong*, byte> EntityStableId;
+
+    /// <summary>
+    /// Intern a managed zone name and return the id zones are opened with, or
+    /// <c>0</c> for an empty name.
+    /// </summary>
+    public delegate* unmanaged[Cdecl]<byte*, uint, uint> CSharpZoneNameIntern;
+
+    /// <summary>Begin a managed zone from an interned name id.</summary>
+    public delegate* unmanaged[Cdecl]<uint, ulong> CSharpZoneBeginNamed;
 }
 
 /// <summary>

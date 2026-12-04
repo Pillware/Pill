@@ -255,3 +255,26 @@ fn a_call_site_set_to_off_records_nothing_while_another_records() {
         "a silenced call site is decided before it interns, so it never reaches a backend"
     );
 }
+
+/// A zone opened from an interned handle carries the name it was interned
+/// under, which is what a managed runtime that kept the id relies on.
+#[test]
+fn a_named_dynamic_zone_carries_its_interned_name() {
+    let _lock = begin(RecordingLevel::Standard);
+    let interned = name("recorder test managed name");
+    let zone = ScopeGuard::new_dynamic_named(interned);
+    drop(zone);
+    end_frame();
+
+    let frame = took_frame().expect("the zone hands a frame over");
+    let node = frame
+        .nodes
+        .iter()
+        .find(|node| node.name == interned.id())
+        .expect("the node carries the interned name id");
+    assert_eq!(node.calls, 1);
+    assert_eq!(
+        crate::profiling::scope_name::text_by_id(node.name),
+        "recorder test managed name"
+    );
+}
