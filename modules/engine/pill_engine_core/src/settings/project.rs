@@ -37,7 +37,7 @@ use std::error::Error;
 use std::fmt;
 
 // Current crate
-// Current crate
+use super::build_targets::{BuildTargetId, ProjectSettingsDocument, GENERAL_SECTION};
 use crate::ecs::world::World;
 use crate::resource::Resource;
 
@@ -381,6 +381,16 @@ impl ApplyTiming {
             ApplyTiming::Live => "live",
         }
     }
+
+    /// The timing a name spells, when it is one of the three.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "build" => Some(ApplyTiming::Build),
+            "startup" => Some(ApplyTiming::Startup),
+            "live" => Some(ApplyTiming::Live),
+            _ => None,
+        }
+    }
 }
 
 // =============================================================================
@@ -407,6 +417,9 @@ pub struct SettingSpec {
     pub maximum: Option<f64>,
     /// When a changed value takes effect.
     pub timing: ApplyTiming,
+    /// Whether only a board may set this value: a capability of the hardware,
+    /// which a project cannot invent.
+    pub board_only: bool,
 }
 
 impl SettingSpec {
@@ -426,6 +439,7 @@ impl SettingSpec {
             minimum: None,
             maximum: None,
             timing: ApplyTiming::Startup,
+            board_only: false,
         }
     }
 
@@ -465,6 +479,16 @@ impl SettingSpec {
         self
     }
 
+    /// The same setting, as something only a board may set.
+    ///
+    /// A capability is what the hardware can do - a shading tier, a texture
+    /// filter - so a project that wrote one would be claiming hardware it may
+    /// not have. Such a value is refused outside a board file.
+    pub const fn with_board_only(mut self) -> Self {
+        self.board_only = true;
+        self
+    }
+
     /// What kind of value the setting holds.
     pub fn kind(&self) -> SettingKind {
         self.default.kind()
@@ -488,21 +512,7 @@ impl SettingSpec {
     /// The environment variable that overrides the setting:
     /// `PILL__<ENTRY>__<GROUP>__<KEY>`.
     pub fn environment_variable(&self, entry: &str) -> String {
-        let group = if self.group.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "{}{}",
-                self.group.to_ascii_uppercase(),
-                ENVIRONMENT_SEPARATOR
-            )
-        };
-        format!(
-            "{ENVIRONMENT_PREFIX}{}{}{group}{}",
-            entry.to_ascii_uppercase(),
-            ENVIRONMENT_SEPARATOR,
-            self.key.to_ascii_uppercase()
-        )
+        environment_variable_name(entry, self.group, self.key)
     }
 }
 
@@ -535,6 +545,233 @@ impl ModuleSettingsSchema {
     pub fn paths(&self) -> Vec<String> {
         self.settings.iter().map(SettingSpec::path).collect()
     }
+}
+
+// =============================================================================
+// SettingView
+// =============================================================================
+
+/// One declared setting, borrowed from whichever declaration states it.
+///
+/// A compiled schema keeps its values as constants; a schema a source scan
+/// produced keeps them as text it read. A resolution reads both through this
+/// view, so one implementation serves a loaded module and a module the tool
+/// only knows from its source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingView<'a> {
+    /// The group the setting sits in; empty for a key directly under the entry.
+    pub group: &'a str,
+    /// The setting's own name.
+    pub key: &'a str,
+    /// What the setting is when nothing overrides it.
+    pub default: SettingsValue,
+    /// One line saying what the setting does.
+    pub description: &'a str,
+    /// The smallest accepted value, for a number.
+    pub minimum: Option<f64>,
+    /// The largest accepted value, for a number.
+    pub maximum: Option<f64>,
+    /// When a changed value takes effect.
+    pub timing: ApplyTiming,
+    /// Whether only a board may set this value.
+    pub board_only: bool,
+}
+
+impl SettingView<'_> {
+    /// What kind of value the setting holds.
+    pub fn kind(&self) -> SettingKind {
+        self.default.kind()
+    }
+
+    /// The setting's path inside its entry: `group.key`, or just `key`.
+    pub fn path(&self) -> String {
+        if self.group.is_empty() {
+            self.key.to_string()
+        } else {
+            format!("{}.{}", self.group, self.key)
+        }
+    }
+
+    /// The setting's full dotted path, entry first.
+    pub fn full_path(&self, entry: &str) -> String {
+        format!("{entry}.{}", self.path())
+    }
+
+    /// The environment variable that overrides the setting.
+    pub fn environment_variable(&self, entry: &str) -> String {
+        environment_variable_name(entry, self.group, self.key)
+    }
+}
+
+// =============================================================================
+// OwnedSettingsSchema
+// =============================================================================
+
+/// One setting an owned schema declares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnedSettingSpec {
+    /// The group the setting sits in; empty for a key directly under the entry.
+    pub group: String,
+    /// The setting's own name.
+    pub key: String,
+    /// What the setting is when nothing overrides it.
+    pub default: SettingsValue,
+    /// One line saying what the setting does.
+    pub description: String,
+    /// The smallest accepted value, for a number.
+    pub minimum: Option<f64>,
+    /// The largest accepted value, for a number.
+    pub maximum: Option<f64>,
+    /// When a changed value takes effect.
+    pub timing: ApplyTiming,
+    /// Whether only a board may set this value.
+    pub board_only: bool,
+}
+
+impl OwnedSettingSpec {
+    /// A setting that applies at startup and accepts any value of its kind.
+    pub fn new(
+        group: impl Into<String>,
+        key: impl Into<String>,
+        default: SettingsValue,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            group: group.into(),
+            key: key.into(),
+            default,
+            description: description.into(),
+            minimum: None,
+            maximum: None,
+            timing: ApplyTiming::Startup,
+            board_only: false,
+        }
+    }
+}
+
+/// Every setting one entry declares, owned: what a source scan produces.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnedSettingsSchema {
+    /// The entry's name: a crate name, or `engine`, `host` or `editor`.
+    pub module: String,
+    /// The declared settings, `enabled` first.
+    pub settings: Vec<OwnedSettingSpec>,
+}
+
+// =============================================================================
+// DeclaredSchema
+// =============================================================================
+
+/// One entry's declared settings, whichever declaration holds them.
+///
+/// A hosted run resolves against schemas the loaded artifacts compiled; a tool
+/// that reads a project before anything is built resolves against the index a
+/// source scan produces. Both answer the same questions.
+#[derive(Clone, Copy, Debug)]
+pub enum DeclaredSchema<'a> {
+    /// A schema a module, the engine, the host or the editor declares in code.
+    Compiled(&'a ModuleSettingsSchema),
+    /// A schema a source scan produced.
+    Scanned(&'a OwnedSettingsSchema),
+}
+
+impl<'a> DeclaredSchema<'a> {
+    /// The entry's name.
+    pub fn module(&self) -> &'a str {
+        match self {
+            DeclaredSchema::Compiled(schema) => schema.module,
+            DeclaredSchema::Scanned(schema) => &schema.module,
+        }
+    }
+
+    /// The declared setting at `path` (`group.key` or `key`).
+    pub fn spec(&self, path: &str) -> Option<SettingView<'a>> {
+        match self {
+            DeclaredSchema::Compiled(schema) => schema.spec(path).map(|spec| SettingView {
+                group: spec.group,
+                key: spec.key,
+                default: spec.default.value(),
+                description: spec.description,
+                minimum: spec.minimum,
+                maximum: spec.maximum,
+                timing: spec.timing,
+                board_only: spec.board_only,
+            }),
+            DeclaredSchema::Scanned(schema) => schema
+                .settings
+                .iter()
+                .find(|spec| setting_path(&spec.group, &spec.key) == path)
+                .map(|spec| SettingView {
+                    group: &spec.group,
+                    key: &spec.key,
+                    default: spec.default.clone(),
+                    description: &spec.description,
+                    minimum: spec.minimum,
+                    maximum: spec.maximum,
+                    timing: spec.timing,
+                    board_only: spec.board_only,
+                }),
+        }
+    }
+
+    /// Every declared setting, in declaration order.
+    pub fn settings(&self) -> Vec<SettingView<'a>> {
+        match self {
+            DeclaredSchema::Compiled(schema) => schema
+                .settings
+                .iter()
+                .map(|spec| SettingView {
+                    group: spec.group,
+                    key: spec.key,
+                    default: spec.default.value(),
+                    description: spec.description,
+                    minimum: spec.minimum,
+                    maximum: spec.maximum,
+                    timing: spec.timing,
+                    board_only: spec.board_only,
+                })
+                .collect(),
+            DeclaredSchema::Scanned(schema) => schema
+                .settings
+                .iter()
+                .map(|spec| SettingView {
+                    group: &spec.group,
+                    key: &spec.key,
+                    default: spec.default.clone(),
+                    description: &spec.description,
+                    minimum: spec.minimum,
+                    maximum: spec.maximum,
+                    timing: spec.timing,
+                    board_only: spec.board_only,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The path a setting's group and key spell.
+fn setting_path(group: &str, key: &str) -> String {
+    if group.is_empty() {
+        key.to_string()
+    } else {
+        format!("{group}.{key}")
+    }
+}
+
+/// The environment variable that overrides a setting,
+/// `PILL__<ENTRY>__<GROUP>__<KEY>`.
+fn environment_variable_name(entry: &str, group: &str, key: &str) -> String {
+    let group = if group.is_empty() {
+        String::new()
+    } else {
+        format!("{}{}", group.to_ascii_uppercase(), ENVIRONMENT_SEPARATOR)
+    };
+    format!(
+        "{ENVIRONMENT_PREFIX}{}{}{group}{}",
+        entry.to_ascii_uppercase(),
+        ENVIRONMENT_SEPARATOR,
+        key.to_ascii_uppercase()
+    )
 }
 
 // =============================================================================
@@ -642,25 +879,43 @@ pub struct ModuleSettingsRegistration {
 // =============================================================================
 
 /// Where a resolved value came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SettingSource {
     /// The declared default.
     Default,
+    /// A board folder's `pill_software_renderer.yaml`, under the board's name.
+    Board(String),
     /// `project_settings.yaml`.
     Project,
     /// `project_settings.local.yaml`.
     Local,
+    /// A build target's overlay, spelled `<frontend>.<name>`.
+    Target(String),
     /// A `PILL__` environment variable.
     Environment,
 }
 
 impl SettingSource {
     /// The source's name in a log line, a tooltip or the settings dump.
-    pub const fn as_str(self) -> &'static str {
+    pub fn describe(&self) -> String {
+        match self {
+            SettingSource::Default => "default".to_string(),
+            SettingSource::Board(name) => format!("board {name}"),
+            SettingSource::Project => "project_settings.yaml".to_string(),
+            SettingSource::Local => "project_settings.local.yaml".to_string(),
+            SettingSource::Target(name) => format!("target {name}"),
+            SettingSource::Environment => "environment".to_string(),
+        }
+    }
+
+    /// The source's name, borrowed when it needs no formatting.
+    pub fn as_str(&self) -> &'static str {
         match self {
             SettingSource::Default => "default",
+            SettingSource::Board(_) => "board",
             SettingSource::Project => "project_settings.yaml",
             SettingSource::Local => "project_settings.local.yaml",
+            SettingSource::Target(_) => "target",
             SettingSource::Environment => "environment",
         }
     }
@@ -668,7 +923,7 @@ impl SettingSource {
 
 impl fmt::Display for SettingSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+        formatter.write_str(&self.describe())
     }
 }
 
@@ -858,7 +1113,7 @@ pub struct SettingsDocumentError {
 }
 
 impl SettingsDocumentError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(super) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -913,6 +1168,33 @@ impl SettingsDocument {
             module_entries: BTreeSet::new(),
             misplaced_keys: Vec::new(),
         }
+    }
+
+    /// A document holding one module's own settings, as a board folder writes
+    /// them: the module's body without a `modules:` wrapper.
+    ///
+    /// A key written with nothing after it means "not set", so it is dropped
+    /// rather than read as a value of no kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the value is not a mapping, or holds something a
+    /// setting cannot.
+    pub fn module_body(
+        module: &str,
+        value: serde_norway::Value,
+    ) -> Result<Self, SettingsDocumentError> {
+        if value.is_null() {
+            return Ok(Self::empty());
+        }
+        let serde_norway::Value::Mapping(_) = value else {
+            return Err(SettingsDocumentError::new(format!(
+                "{module}: the module's settings are a mapping"
+            )));
+        };
+        let settings = SettingsValue::from_yaml(drop_empty_values(value))
+            .map_err(|error| SettingsDocumentError::new(format!("{module}: {error}")))?;
+        Ok(Self::from_entries(vec![(module.to_string(), settings)]))
     }
 
     /// Reads a YAML file's text.
@@ -1199,6 +1481,155 @@ impl Error for SettingsErrors {}
 // Resolution
 // =============================================================================
 
+// =============================================================================
+// SettingsLayer
+// =============================================================================
+
+/// One layer of a resolution: a document, and where a value it sets comes
+/// from.
+///
+/// Layers are given lowest priority first. A project build's layers are the
+/// board folder, the project file's base and its overlays, and the local
+/// file's base and its overlays; the environment always wins over all of them.
+#[derive(Clone, Debug)]
+pub struct SettingsLayer<'a> {
+    /// The document this layer writes.
+    pub document: &'a SettingsDocument,
+    /// Where a value this layer sets comes from.
+    pub source: SettingSource,
+    /// What to call the layer in a diagnostic, when the source alone does not
+    /// say which overlay wrote the key: `<frontend>.general` or
+    /// `<frontend>.<name>`.
+    pub origin: Option<String>,
+    /// Whether this layer is a build's overlay - `<frontend>.general` or one
+    /// named target - rather than the base document or a board folder.
+    ///
+    /// An overlay describes a shipped build, so it may only set what a build
+    /// reads: a cargo feature or an entry's `enabled` switch. A runtime value
+    /// written there would take effect only once a build bakes it.
+    pub overlay: bool,
+}
+
+impl<'a> SettingsLayer<'a> {
+    /// The base document of a settings file.
+    pub fn base(document: &'a SettingsDocument, source: SettingSource) -> Self {
+        Self {
+            document,
+            source,
+            origin: None,
+            overlay: false,
+        }
+    }
+
+    /// A board folder's document for one module.
+    pub fn board(name: &str, document: &'a SettingsDocument) -> Self {
+        Self {
+            document,
+            source: SettingSource::Board(name.to_string()),
+            origin: None,
+            overlay: false,
+        }
+    }
+
+    /// One overlay: `<frontend>.general` or `<frontend>.<name>`.
+    pub fn overlay(document: &'a SettingsDocument, source: SettingSource, origin: String) -> Self {
+        Self {
+            document,
+            source,
+            origin: Some(origin),
+            overlay: true,
+        }
+    }
+}
+
+// =============================================================================
+// BuildLayers
+// =============================================================================
+
+/// Everything the layers of one build come from.
+///
+/// The order is the design's: the board folder, the project file's base
+/// document and its overlays, then the local file's, and finally the
+/// `PILL__` environment, which [`resolve_layers`] applies itself.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildLayers<'a> {
+    /// The project's own file, as parsed.
+    pub project: Option<&'a ProjectSettingsDocument>,
+    /// The local override, when the caller reads one. A dev run reads it; a
+    /// shipping build reads it only when asked.
+    pub local: Option<&'a ProjectSettingsDocument>,
+    /// The build the overlays are for; `None` for a dev run, which reads the
+    /// base documents only.
+    pub target: Option<&'a BuildTargetId>,
+    /// The board folder's renderer document under its name, when the build
+    /// names a board.
+    pub board: Option<(&'a str, &'a SettingsDocument)>,
+}
+
+/// The layers one build resolves, lowest priority first.
+pub fn build_layers(input: BuildLayers<'_>) -> Vec<SettingsLayer<'_>> {
+    let mut layers = Vec::new();
+    if let Some((name, document)) = input.board {
+        layers.push(SettingsLayer::board(name, document));
+    }
+    for (file, source) in [
+        (input.project, SettingSource::Project),
+        (input.local, SettingSource::Local),
+    ] {
+        let Some(file) = file else {
+            continue;
+        };
+        layers.push(SettingsLayer::base(file.base(), source.clone()));
+        let Some(target) = input.target else {
+            continue;
+        };
+        let Some(frontend) = file.overrides().frontend(target.frontend()) else {
+            continue;
+        };
+        layers.push(SettingsLayer::overlay(
+            frontend.general().settings(),
+            source.clone(),
+            format!("{}.{GENERAL_SECTION}", target.frontend()),
+        ));
+        if let Some(overlay) = target.name().and_then(|name| frontend.target(name)) {
+            layers.push(SettingsLayer::overlay(
+                overlay.settings(),
+                SettingSource::Target(target.to_string()),
+                target.to_string(),
+            ));
+        }
+    }
+    layers
+}
+
+// =============================================================================
+// LayeredResolutionInput
+// =============================================================================
+
+/// Everything one layered resolution reads.
+#[derive(Clone, Copy, Debug)]
+pub struct LayeredResolutionInput<'a> {
+    /// The declared schemas, in any order: the loaded ones and any the caller
+    /// read from source.
+    pub schemas: &'a [DeclaredSchema<'a>],
+    /// The entries whose code is present.
+    pub loaded_entries: &'a [&'a str],
+    /// The entries the project turned off.
+    pub disabled_entries: &'a [&'a str],
+    /// The entries whose schema is not known to this resolution.
+    pub deferred_entries: &'a [&'a str],
+    /// The documents, lowest priority first.
+    pub layers: &'a [SettingsLayer<'a>],
+    /// The environment variables that override settings.
+    pub environment: &'a SettingsEnvironment,
+    /// Whether a report is fatal.
+    pub strict: bool,
+}
+
+// =============================================================================
+// Resolution
+// =============================================================================
+
 /// Resolves every declared setting, in the order default < project < local <
 /// environment.
 ///
@@ -1207,11 +1638,46 @@ impl Error for SettingsErrors {}
 /// With `strict`, returns every report the resolution made instead of recording
 /// it on the result.
 pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, SettingsErrors> {
+    let mut layers = Vec::new();
+    if let Some(project) = input.project {
+        layers.push(SettingsLayer::base(project, SettingSource::Project));
+    }
+    if let Some(local) = input.local {
+        layers.push(SettingsLayer::base(local, SettingSource::Local));
+    }
+    let schemas: Vec<DeclaredSchema<'_>> =
+        input.schemas.iter().map(DeclaredSchema::Compiled).collect();
+    resolve_layers(LayeredResolutionInput {
+        schemas: &schemas,
+        loaded_entries: input.loaded_entries,
+        disabled_entries: input.disabled_entries,
+        deferred_entries: input.deferred_entries,
+        layers: &layers,
+        environment: input.environment,
+        strict: input.strict,
+    })
+}
+
+/// Resolves every declared setting out of a stack of layers.
+///
+/// The stack is read lowest priority first, so a value in a later layer
+/// replaces the one before it key by key, and the `PILL__` environment
+/// replaces every layer. A capability - a value only a board may set - is
+/// accepted from a board layer only, and a project, local override or
+/// environment variable that sets one is reported and ignored.
+///
+/// # Errors
+///
+/// With `strict`, returns every report the resolution made instead of recording
+/// it on the result.
+pub fn resolve_layers(
+    input: LayeredResolutionInput<'_>,
+) -> Result<ResolvedSettings, SettingsErrors> {
     let mut resolved = ResolvedSettings::default();
-    let schemas: BTreeMap<&str, &ModuleSettingsSchema> = input
+    let schemas: BTreeMap<&str, DeclaredSchema<'_>> = input
         .schemas
         .iter()
-        .map(|schema| (schema.module, schema))
+        .map(|schema| (schema.module(), *schema))
         .collect();
     let loaded: BTreeSet<&str> = input.loaded_entries.iter().copied().collect();
     let disabled: BTreeSet<&str> = input.disabled_entries.iter().copied().collect();
@@ -1229,9 +1695,9 @@ pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, S
         if !loaded.contains(module) {
             continue;
         }
-        for spec in schema.settings {
+        for spec in schema.settings() {
             let path = spec.path();
-            let (value, report) = resolve_setting(module, spec, &input);
+            let (value, report) = resolve_setting(module, &spec, input.layers, input.environment);
             resolved.insert(module, &path, value);
             if let Some(report) = report {
                 resolved.report(report);
@@ -1240,18 +1706,19 @@ pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, S
     }
 
     // Step 2: what the documents set that no schema declares.
-    for document in [input.project, input.local] {
-        let Some(document) = document else {
-            continue;
-        };
-        for (entry, settings) in document.entries() {
+    for layer in input.layers {
+        for (entry, settings) in layer.document.entries() {
             let declared = schemas.get(entry).copied();
             if disabled.contains(entry) || (declared.is_none() && deferred.contains(entry)) {
                 continue;
             }
             if declared.is_none() && !loaded.contains(entry) {
+                let path = match &layer.origin {
+                    Some(origin) => format!("{origin}.{entry}"),
+                    None => entry.to_string(),
+                };
                 let mut diagnostic = SettingsDiagnostic::new(
-                    entry,
+                    path,
                     "no such entry: it is neither a listed module nor the engine, host or editor",
                 );
                 if let Some(suggestion) =
@@ -1262,11 +1729,22 @@ pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, S
                 resolved.report(diagnostic);
                 continue;
             }
-            report_unknown_paths(entry, settings, declared, &mut resolved, &schemas);
+            report_unknown_paths(
+                entry,
+                settings,
+                declared,
+                layer.origin.as_deref(),
+                &mut resolved,
+                &schemas,
+            );
         }
-        for key in document.misplaced_keys() {
+        for key in layer.document.misplaced_keys() {
+            let path = match &layer.origin {
+                Some(origin) => format!("{origin}.{key}"),
+                None => key.clone(),
+            };
             resolved.report(SettingsDiagnostic::new(
-                key,
+                path,
                 "a top-level key is not a setting; put it under a module entry, `engine:`, \
                  `host:` or `editor:`",
             ));
@@ -1309,19 +1787,87 @@ pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, S
     Ok(resolved)
 }
 
-/// Resolves one declared setting from the four sources, in order.
+/// Resolves one declared setting out of the layers, then the environment.
 fn resolve_setting(
     module: &str,
-    spec: &SettingSpec,
-    input: &SettingsResolutionInput<'_>,
+    spec: &SettingView<'_>,
+    layers: &[SettingsLayer<'_>],
+    environment: &SettingsEnvironment,
 ) -> (ResolvedValue, Option<SettingsDiagnostic>) {
     let path = spec.path();
-    let default = spec.default.value();
-
-    // Step 1: the environment wins over both files.
+    let default = spec.default.clone();
+    let full_path = spec.full_path(module);
     let variable = spec.environment_variable(module);
-    if let Some(raw) = input.environment.get(&variable) {
-        return match parse_environment_value(spec, raw) {
+
+    // A capability is what the hardware can do, so only a board folder may
+    // state it: a project that wrote one would claim hardware it may not have.
+    if spec.board_only {
+        let mut report = None;
+        for layer in layers.iter().rev() {
+            if matches!(layer.source, SettingSource::Board(_))
+                || layer.document.value_at(module, &path).is_none()
+            {
+                continue;
+            }
+            report = Some(SettingsDiagnostic::new(
+                full_path.clone(),
+                format!(
+                    "{} sets a capability; only a board folder that the build names in \
+                     `device.board` may set it",
+                    layer.source
+                ),
+            ));
+            break;
+        }
+        if report.is_none() {
+            if let Some(raw) = environment.get(&variable) {
+                report = Some(SettingsDiagnostic::new(
+                    full_path.clone(),
+                    format!(
+                        "`{raw}` from {variable} sets a capability; only a board folder may set it"
+                    ),
+                ));
+            }
+        }
+        for layer in layers.iter().rev() {
+            if !matches!(layer.source, SettingSource::Board(_)) {
+                continue;
+            }
+            let Some(value) = layer.document.value_at(module, &path) else {
+                continue;
+            };
+            return match accept(spec, value) {
+                Ok(value) => (
+                    ResolvedValue {
+                        value,
+                        source: layer.source.clone(),
+                    },
+                    report,
+                ),
+                Err(reason) => (
+                    ResolvedValue {
+                        value: default.clone(),
+                        source: SettingSource::Default,
+                    },
+                    Some(SettingsDiagnostic::new(
+                        full_path,
+                        format!("{} is not usable: {reason}", layer.source),
+                    )),
+                ),
+            };
+        }
+        return (
+            ResolvedValue {
+                value: default,
+                source: SettingSource::Default,
+            },
+            report,
+        );
+    }
+
+    // Step 1: the environment wins over every document.
+    if let Some(raw) = environment.get(&variable) {
+        return match parse_value_of_kind(spec.kind(), raw) {
             Ok(value) => (
                 ResolvedValue {
                     value,
@@ -1335,34 +1881,51 @@ fn resolve_setting(
                     source: SettingSource::Default,
                 },
                 Some(SettingsDiagnostic::new(
-                    spec.full_path(module),
+                    full_path,
                     format!("`{raw}` from {variable} is not usable: {reason}"),
                 )),
             ),
         };
     }
 
-    // Step 2: the local file over the project file.
-    for (document, source) in [
-        (input.local, SettingSource::Local),
-        (input.project, SettingSource::Project),
-    ] {
-        let Some(document) = document else {
+    // Step 2: the highest layer that sets the path wins, unless the layer may
+    // not set that value: an overlay describes a shipped build, so it writes
+    // only what a build reads - a cargo feature, or the entry's switch - and
+    // a runtime value written there is reported instead of half-applied.
+    let mut refusal = None;
+    for layer in layers.iter().rev() {
+        let Some(value) = layer.document.value_at(module, &path) else {
             continue;
         };
-        let Some(value) = document.value_at(module, &path) else {
+        if layer.overlay && !overlay_may_set(module, spec) {
+            if refusal.is_none() {
+                refusal = Some(SettingsDiagnostic::new(
+                    full_path.clone(),
+                    format!(
+                        "{} sets a runtime value; a shipped build bakes only the build-time \
+                         values an overlay writes, so this one is ignored",
+                        layer.source
+                    ),
+                ));
+            }
             continue;
-        };
+        }
         return match accept(spec, value) {
-            Ok(value) => (ResolvedValue { value, source }, None),
+            Ok(value) => (
+                ResolvedValue {
+                    value,
+                    source: layer.source.clone(),
+                },
+                refusal,
+            ),
             Err(reason) => (
                 ResolvedValue {
                     value: default.clone(),
                     source: SettingSource::Default,
                 },
                 Some(SettingsDiagnostic::new(
-                    spec.full_path(module),
-                    format!("{} is not usable: {reason}", source.as_str()),
+                    full_path,
+                    format!("{} is not usable: {reason}", layer.source),
                 )),
             ),
         };
@@ -1374,12 +1937,35 @@ fn resolve_setting(
             value: default,
             source: SettingSource::Default,
         },
-        None,
+        refusal,
     )
 }
 
+/// Whether an overlay layer may set this value.
+///
+/// A build's overlay says how a shipped build differs: the cargo features it
+/// turns on, which entries it loads, and the settings the host itself reads
+/// (`engine:`, `host:`, `editor:`), which the bundle writes into a shipped
+/// build. A module's runtime settings take effect inside the module, in code an
+/// overlay never reaches, so they wait for a build that bakes them.
+fn overlay_may_set(module: &str, spec: &SettingView<'_>) -> bool {
+    if spec.timing == ApplyTiming::Build || (spec.group.is_empty() && spec.key == ENABLED_KEY) {
+        return true;
+    }
+    is_host_entry(module)
+}
+
+/// Whether an entry is one of the three the host reads itself: `engine`,
+/// `host` or `editor`. Every other entry is a module.
+pub fn is_host_entry(module: &str) -> bool {
+    HOST_ENTRIES.contains(&module)
+}
+
+/// The entries the host reads itself, beside every module's own.
+pub const HOST_ENTRIES: [&str; 3] = ["engine", "host", "editor"];
+
 /// Checks a document value against its declaration.
-fn accept(spec: &SettingSpec, value: &SettingsValue) -> Result<SettingsValue, String> {
+fn accept(spec: &SettingView<'_>, value: &SettingsValue) -> Result<SettingsValue, String> {
     let expected = spec.kind();
     let accepted = match (expected, value) {
         (SettingKind::Float, SettingsValue::Integer(integer)) => {
@@ -1399,7 +1985,7 @@ fn accept(spec: &SettingSpec, value: &SettingsValue) -> Result<SettingsValue, St
 }
 
 /// Checks a numeric value against the setting's declared range.
-fn check_range(spec: &SettingSpec, value: &SettingsValue) -> Result<(), String> {
+fn check_range(spec: &SettingView<'_>, value: &SettingsValue) -> Result<(), String> {
     let Some(number) = value.as_float() else {
         return Ok(());
     };
@@ -1426,8 +2012,13 @@ fn check_range(spec: &SettingSpec, value: &SettingsValue) -> Result<(), String> 
 ///
 /// Returns why the text cannot be the setting's kind.
 pub fn parse_environment_value(spec: &SettingSpec, raw: &str) -> Result<SettingsValue, String> {
+    parse_value_of_kind(spec.kind(), raw)
+}
+
+/// Reads an environment variable's text as a value of `kind`.
+fn parse_value_of_kind(kind: SettingKind, raw: &str) -> Result<SettingsValue, String> {
     let text = raw.trim();
-    match spec.kind() {
+    match kind {
         SettingKind::Bool => match text.to_ascii_lowercase().as_str() {
             "0" | "false" | "no" | "off" => Ok(SettingsValue::Bool(false)),
             "1" | "true" | "yes" | "on" => Ok(SettingsValue::Bool(true)),
@@ -1458,16 +2049,24 @@ pub fn parse_environment_value(spec: &SettingSpec, raw: &str) -> Result<Settings
 }
 
 /// Reports the paths a document sets that its entry does not declare.
+///
+/// `origin` names the overlay the document came from, when it is not one of
+/// the project's two files, so a report says which build target wrote the key.
 fn report_unknown_paths(
     entry: &str,
     settings: &SettingsValue,
-    declared: Option<&ModuleSettingsSchema>,
+    declared: Option<DeclaredSchema<'_>>,
+    origin: Option<&str>,
     resolved: &mut ResolvedSettings,
-    schemas: &BTreeMap<&str, &ModuleSettingsSchema>,
+    schemas: &BTreeMap<&str, DeclaredSchema<'_>>,
 ) {
+    let entry_path = match origin {
+        Some(origin) => format!("{origin}.{entry}"),
+        None => entry.to_string(),
+    };
     let Some(settings) = settings.as_table() else {
         resolved.report(SettingsDiagnostic::new(
-            entry,
+            entry_path,
             "an entry is a mapping of settings, not a value",
         ));
         return;
@@ -1482,7 +2081,7 @@ fn report_unknown_paths(
             .collect();
         if !undeclared.is_empty() {
             resolved.report(SettingsDiagnostic::new(
-                entry,
+                entry_path,
                 "this entry declares no runtime settings",
             ));
         }
@@ -1500,8 +2099,10 @@ fn report_unknown_paths(
                     let path = format!("{key}.{child}");
                     if schema.spec(&path).is_none() {
                         let full = format!("{entry}.{path}");
-                        let mut diagnostic =
-                            SettingsDiagnostic::new(full.clone(), "no such setting");
+                        let mut diagnostic = SettingsDiagnostic::new(
+                            format!("{entry_path}.{path}"),
+                            "no such setting",
+                        );
                         if let Some(suggestion) = closest_setting(&full, schemas) {
                             diagnostic = diagnostic.with_suggestion(suggestion);
                         }
@@ -1512,7 +2113,8 @@ fn report_unknown_paths(
             _ => {
                 if schema.spec(key).is_none() {
                     let full = format!("{entry}.{key}");
-                    let mut diagnostic = SettingsDiagnostic::new(full.clone(), "no such setting");
+                    let mut diagnostic =
+                        SettingsDiagnostic::new(format!("{entry_path}.{key}"), "no such setting");
                     if let Some(suggestion) = closest_setting(&full, schemas) {
                         diagnostic = diagnostic.with_suggestion(suggestion);
                     }
@@ -1543,12 +2145,13 @@ fn split_environment_name(name: &str) -> Option<(String, String)> {
 
 /// The declared full path closest to `path`, when one is close enough to be a
 /// typo.
-fn closest_setting(path: &str, schemas: &BTreeMap<&str, &ModuleSettingsSchema>) -> Option<String> {
+fn closest_setting(path: &str, schemas: &BTreeMap<&str, DeclaredSchema<'_>>) -> Option<String> {
     let candidates = schemas.values().flat_map(|schema| {
+        let module = schema.module();
         schema
-            .settings
-            .iter()
-            .map(move |spec| spec.full_path(schema.module))
+            .settings()
+            .into_iter()
+            .map(move |spec| spec.full_path(module))
     });
     closest(path, candidates)
 }

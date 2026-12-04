@@ -15,7 +15,7 @@
 //!
 //! A profile is data and nothing else: no device is asked, no adapter is
 //! queried. The numbers themselves are not in this crate. A board folder holds
-//! its board's whole profile in `render_profile.yaml`, the build and the host
+//! its board's whole profile, out of that board's settings, the build and the host
 //! read it from there, and a bundle carries the resolved profile as a value -
 //! so no board's limits are written twice and no crate has to look a profile up
 //! by name.
@@ -415,13 +415,13 @@ impl ProfileOverride {
 
 /// What one target can draw.
 ///
-/// A device target's profile is its board's `render_profile.yaml` with the
+/// A device build's profile is its board's renderer settings with the
 /// target's [`ProfileOverride`] applied; a target with no board keeps the
 /// renderer's own defaults. A renderer reads these values, reports them as its
 /// capabilities and follows them; it makes no capability decision of its own.
 ///
 /// The serde form is the board file: every field is required and no other key
-/// is allowed, so a board's `render_profile.yaml` either states the whole
+/// is allowed, so a board's `pill_software_renderer.yaml` either states the whole
 /// profile or is refused with the field that is wrong.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

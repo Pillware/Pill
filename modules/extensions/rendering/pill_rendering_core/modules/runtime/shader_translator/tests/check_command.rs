@@ -9,23 +9,13 @@
 //!   stops a shipping build, and one that can meet it exits zero.
 //! - Proves the resolved plan is written where the bundle reads it, and that a
 //!   command that cannot run fails instead of reporting a pass.
-//! - Proves a target's limits come from the board folder the caller names: a
-//!   board with no profile, or none named at all, is a command that failed.
+//! - Proves a target's limits come from the one settings resolution: a build the
+//!   project does not declare, or a project still writing `targets:`, is a
+//!   command that failed.
 
 // Standard library
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-/// The repository's C6 DevKitC board folder, the one an embedded build reads its
-/// settings and its render profile from.
-///
-/// The command is given the folder the way a build gives it, rather than a copy:
-/// the file it reads is then the board's own, and a board that loses its profile
-/// fails these tests rather than passing on a fixture.
-fn c6_board_directory() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../../../frontends/pill_embedded/res/board_configs/esp32_c6_devkitc_1_n8")
-}
 
 /// A scratch project on disk, removed when the test ends.
 struct Project {
@@ -44,7 +34,14 @@ impl Project {
         std::fs::create_dir_all(root.join("res")).expect("a scratch project");
         std::fs::write(
             root.join("project_settings.yaml"),
-            "targets:\n  board:\n    board: esp32_c6_devkitc_1_n8\n    renderer: pill_software_renderer\n    on_unsupported: refuse\n  lenient:\n    board: esp32_c6_devkitc_1_n8\n    renderer: pill_software_renderer\n    accept_fallbacks: [skip_fullscreen_pass]\n",
+            "modules:\n  pill_software_renderer:\n    enabled: true\n\
+             build_target_overrides:\n  embedded:\n    targets:\n      board:\n\
+             \x20       device:\n          board: esp32_c6_devkitc_1_n8\n\
+             \x20       modules:\n          pill_software_renderer:\n\
+             \x20           on_unsupported: refuse\n\
+             \x20     lenient:\n        device:\n          board: esp32_c6_devkitc_1_n8\n\
+             \x20       modules:\n          pill_software_renderer:\n\
+             \x20           accept_fallbacks: [skip_fullscreen_pass]\n",
         )
         .expect("a settings file");
         std::fs::write(
@@ -55,30 +52,29 @@ impl Project {
         Project { root }
     }
 
-    /// Runs the check command against this project, returning the exit code,
-    /// stdout and the plan file's text.
-    fn check(&self, target: &str) -> (i32, String, String) {
-        self.check_on_board(target, &c6_board_directory())
+    /// Runs the check command against one of this project's builds, returning
+    /// the exit code, stdout and the plan file's text.
+    fn check(&self, build: &str) -> (i32, String, String) {
+        let plan = self.root.join(format!("plan-{build}.json"));
+        let output = self.run(build, Some(&plan));
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let written = std::fs::read_to_string(&plan).unwrap_or_default();
+        (output.status.code().unwrap_or(-1), stdout, written)
     }
 
-    /// Runs the check command with `board` as the target's board folder.
-    fn check_on_board(&self, target: &str, board: &Path) -> (i32, String, String) {
-        let plan = self.root.join(format!("plan-{target}.json"));
-        let output = Command::new(env!("CARGO_BIN_EXE_pill_shader_check"))
+    /// Runs the check command, optionally writing the plan.
+    fn run(&self, build: &str, plan: Option<&Path>) -> std::process::Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pill_shader_check"));
+        command
             .arg("check")
             .arg("--project")
             .arg(&self.root)
             .arg("--target")
-            .arg(target)
-            .arg("--board-config")
-            .arg(board)
-            .arg("--plan")
-            .arg(&plan)
-            .output()
-            .expect("the command runs");
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let written = std::fs::read_to_string(&plan).unwrap_or_default();
-        (output.status.code().unwrap_or(-1), stdout, written)
+            .arg(build);
+        if let Some(plan) = plan {
+            command.arg("--plan").arg(plan);
+        }
+        command.output().expect("the command runs")
     }
 }
 
@@ -94,10 +90,10 @@ impl Drop for Project {
 #[test]
 fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
     let project = Project::fullscreen_pass("refused");
-    let (code, stdout, plan) = project.check("board");
+    let (code, stdout, plan) = project.check("embedded.board");
 
     assert!(
-        stdout.contains("target board (profile esp32c6)"),
+        stdout.contains("target embedded.board (profile esp32_c6_devkitc_1_n8)"),
         "the report names the target and its profile: {stdout}"
     );
     assert!(
@@ -110,7 +106,7 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
     );
     assert_ne!(code, 0, "a refusal is a non-zero exit: {stdout}");
     assert!(
-        plan.contains("\"target\": \"board\""),
+        plan.contains("\"target\": \"embedded.board\""),
         "the resolved plan names the target: {plan}"
     );
     assert!(
@@ -118,7 +114,7 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
         "the resolved plan names the pass: {plan}"
     );
 
-    let (accepted, accepted_stdout, accepted_plan) = project.check("lenient");
+    let (accepted, accepted_stdout, accepted_plan) = project.check("embedded.lenient");
     assert_eq!(
         accepted, 0,
         "a target that accepts the fallback degrades instead: {accepted_stdout}"
@@ -133,61 +129,43 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
     );
 }
 
-/// A command that cannot do its work says so and fails, rather than reporting a
-/// pass the build would trust.
+/// A build the project does not declare fails the command, naming it, rather
+/// than reporting on a target that does not exist.
 #[test]
-fn an_unknown_target_fails_the_command() {
+fn an_undeclared_build_fails_the_command() {
     let project = Project::fullscreen_pass("unknown_target");
-    let output = Command::new(env!("CARGO_BIN_EXE_pill_shader_check"))
-        .arg("check")
-        .arg("--project")
-        .arg(&project.root)
-        .arg("--target")
-        .arg("elsewhere")
-        .arg("--board-config")
-        .arg(c6_board_directory())
-        .output()
-        .expect("the command runs");
+    let output = project.run("embedded.elsewhere", None);
 
     assert_eq!(output.status.code(), Some(2), "a broken command exits 2");
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(
         message.contains("elsewhere"),
-        "the message names the missing target: {message}"
+        "the message names the missing build: {message}"
     );
 }
 
-/// A target whose board folder carries no profile is refused with the folder it
-/// looked in, instead of being drawn with another board's limits.
+/// A project that still writes the old `targets:` shape fails the command: the
+/// check reads one resolution, and that resolution refuses the old shape.
 #[test]
-fn a_board_folder_without_a_profile_fails_the_command() {
-    let project = Project::fullscreen_pass("no_board_profile");
-    let empty_board = project.root.join("empty_board");
-    std::fs::create_dir_all(&empty_board).expect("an empty board folder");
+fn a_project_still_writing_targets_fails_the_command() {
+    let project = Project::fullscreen_pass("legacy_shape");
+    std::fs::write(
+        project.root.join("project_settings.yaml"),
+        "targets:\n  board:\n    board: esp32_c6_devkitc_1_n8\n    renderer: pill_software_renderer\n",
+    )
+    .expect("the old shape");
 
-    let (code, _, _) = project.check_on_board("board", &empty_board);
+    let output = project.run("embedded.board", None);
 
-    assert_eq!(code, 2, "a check that cannot read a profile exits 2");
-}
-
-/// The command will not guess a board: without `--board-config` it fails rather
-/// than reading some other board's numbers.
-#[test]
-fn a_check_without_a_board_folder_fails_the_command() {
-    let project = Project::fullscreen_pass("no_board_config");
-    let output = Command::new(env!("CARGO_BIN_EXE_pill_shader_check"))
-        .arg("check")
-        .arg("--project")
-        .arg(&project.root)
-        .arg("--target")
-        .arg("board")
-        .output()
-        .expect("the command runs");
-
-    assert_eq!(output.status.code(), Some(2), "a broken command exits 2");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "a check that cannot resolve exits 2"
+    );
+    let message = String::from_utf8_lossy(&output.stderr);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("--board-config"),
-        "the message names the argument the build must pass"
+        message.contains("build_target_overrides"),
+        "the message names the key that replaced it: {message}"
     );
 }
 

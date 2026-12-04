@@ -244,17 +244,27 @@ def check_settings_list(failures: list) -> None:
         "a module's build options reach the list under `build`",
         failures,
     )
-    build_target = (settings.get("targets") or {}).get("<name>") or {}
+    overrides = settings.get("build_target_overrides") or {}
     check(
-        {"triple", "board", "profile", "on_unsupported"} <= set(build_target)
-        and build_target.get("on_unsupported") == "degrade",
-        "the keys of one build target reach the list, with the default policy",
+        {"standalone", "web", "embedded"} <= set(overrides),
+        "the per-build overrides are grouped by frontend",
         failures,
     )
-    profile_overrides = build_target.get("profile_overrides")
     check(
-        isinstance(profile_overrides, dict) and "max_resolution" in profile_overrides,
-        "a build target's nested struct is followed into its own fields",
+        "targets" not in settings,
+        "the old `targets:` section is not offered",
+        failures,
+    )
+    embedded = overrides.get("embedded") or {}
+    device = (embedded.get("general") or {}).get("device") or {}
+    check(
+        "board" in device and device.get("flash_use_limit_percent") == 90,
+        "an embedded build names its board and its flash limit under `device:`",
+        failures,
+    )
+    check(
+        "<name>" in (embedded.get("targets") or {}),
+        "an embedded build's targets are documents under the frontend",
         failures,
     )
     check(

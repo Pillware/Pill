@@ -2727,6 +2727,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pill_settings"
+version = "0.1.0"
+dependencies = [
+ "pill_engine_core",
+ "serde_json",
+ "serde_norway",
+]
+
+[[package]]
 name = "pill_shader_generated"
 version = "0.1.0"
 dependencies = [
@@ -2745,7 +2754,9 @@ name = "pill_shader_translator"
 version = "0.1.0"
 dependencies = [
  "naga",
+ "pill_engine",
  "pill_renderer_api",
+ "pill_settings",
  "pill_shader_runtime",
  "serde_json",
  "serde_norway",

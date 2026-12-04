@@ -35,11 +35,10 @@ use tracing::{info, warn};
 use pill_core::error::ConfigError;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::{
-    parse_environment_value, resolve, ApplyTiming, ModuleSettingsSchema, ResolvedSettings,
-    SettingDefault, SettingSpec, SettingsDocument, SettingsEnvironment, SettingsResolutionInput,
+    parse_environment_value, resolve, ApplyTiming, BuildTargetOverrides, ModuleSettingsSchema,
+    Overlay, ProjectSettingsDocument, ResolvedSettings, SettingDefault, SettingSpec,
+    SettingsDocument, SettingsEnvironment, SettingsResolutionInput,
 };
-
-use crate::build_targets::BuildTarget;
 
 // =============================================================================
 // Constants
@@ -294,8 +293,6 @@ pub struct ProjectSettings {
     /// The build options each enabled module's entry turns on, from
     /// `modules.<module>.build`.
     build_options: BTreeMap<String, BTreeMap<String, bool>>,
-    /// The project's `targets:` map, by the name each target chose.
-    build_targets: BTreeMap<String, BuildTarget>,
     /// `project_settings.yaml`, as read: the editor's tab shows which values
     /// come from here.
     project_document: SettingsDocument,
@@ -332,7 +329,6 @@ impl Default for ProjectSettings {
             enabled_modules: Vec::new(),
             disabled_modules: Vec::new(),
             build_options: BTreeMap::new(),
-            build_targets: BTreeMap::new(),
             project_document: SettingsDocument::empty(),
             local_document: SettingsDocument::empty(),
             logging: pill_player::LoggingSettings::default(),
@@ -359,14 +355,15 @@ pub(crate) fn resolve_with_modules(
     module_schemas: &[ModuleSettingsSchema],
 ) -> Result<ResolvedSettings, ConfigError> {
     let SettingsFiles { project, local, .. } = read_documents(project_directory)?;
+    let (project, local) = (project.base(), local.base());
     let environment = SettingsEnvironment::from_process();
-    let (enabled_modules, disabled_modules) = declared_modules(&project, &local, &environment);
+    let (enabled_modules, disabled_modules) = declared_modules(project, local, &environment);
     let strict = declared_boolean(
         "host",
         "strict_settings",
         false,
-        &project,
-        &local,
+        project,
+        local,
         &environment,
     );
     let mut loaded_entries: Vec<&str> = enabled_modules.iter().map(String::as_str).collect();
@@ -380,8 +377,8 @@ pub(crate) fn resolve_with_modules(
         loaded_entries: &loaded_entries,
         disabled_entries: &disabled_entries,
         deferred_entries: &[],
-        project: Some(&project),
-        local: Some(&local),
+        project: Some(project),
+        local: Some(local),
         environment: &environment,
         strict,
     })
@@ -403,17 +400,16 @@ pub fn declared_settings_schemas() -> [ModuleSettingsSchema; 3] {
     [HOST_SETTINGS, ENGINE_SETTINGS, EDITOR_SETTINGS]
 }
 
-/// The project's two settings files, read once each: each file's text and the
-/// document parsed from it.
+/// The project's two settings files, read once each: each file's text, the
+/// document parsed from it and the per-build overrides beside that document.
 ///
 /// Every later step reads the same text, so resolution, the metadata struct
-/// and the `targets:` map cannot disagree about what the file said.
+/// and the overlays cannot disagree about what the file said.
 struct SettingsFiles {
     project_path: PathBuf,
     project_text: String,
-    project: SettingsDocument,
-    local_text: String,
-    local: SettingsDocument,
+    project: ProjectSettingsDocument,
+    local: ProjectSettingsDocument,
 }
 
 /// Reads the project's two settings files: its own, and the local override
@@ -428,18 +424,16 @@ fn read_documents(project_directory: &Path) -> Result<SettingsFiles, ConfigError
     let project_text = read_settings_text(&project_path)?;
     let project = parse_document(&project_path, &project_text)?;
     let local_path = project_directory.join(PROJECT_SETTINGS_LOCAL_FILE);
-    let (local_text, local) = if local_path.is_file() {
+    let local = if local_path.is_file() {
         let text = read_settings_text(&local_path)?;
-        let document = parse_document(&local_path, &text)?;
-        (text, document)
+        parse_document(&local_path, &text)?
     } else {
-        (String::new(), SettingsDocument::empty())
+        ProjectSettingsDocument::empty()
     };
     Ok(SettingsFiles {
         project_path,
         project_text,
         project,
-        local_text,
         local,
     })
 }
@@ -461,30 +455,23 @@ impl ProjectSettings {
             project_path,
             project_text,
             project,
-            local_text,
             local,
         } = read_documents(project_directory)?;
         let metadata: ProjectMetadataFile =
             serde_norway::from_str(&project_text).unwrap_or_default();
+        // The per-build overrides are not applied by a development run: a run
+        // uses the base settings, and a shipped build is what resolves a
+        // target. They are logged so a project's targets are visible here.
+        let overrides = project.overrides().clone();
+        let local_overrides = local.overrides().clone();
+        let project = project.base().clone();
+        let local = local.base().clone();
 
-        // Step 2: the `targets:` map, which is not a scalar setting and so is
-        // read on its own. A broken entry names its target and its key instead
-        // of being dropped, because a misspelt board would otherwise draw with
-        // another board's limits and say nothing. A target's profile comes from
-        // its board folder, which sits in the engine workspace.
-        let workspace_root = crate::config::engine_workspace_root()?;
-        let build_targets =
-            crate::build_targets::read_targets(&workspace_root, &project_text, &local_text)
-                .map_err(|details| ConfigError::InvalidSettings {
-                    path: project_path.display().to_string(),
-                    details,
-                })?;
-
-        // Step 3: which modules this project turns on, in its own order.
+        // Step 2: which modules this project turns on, in its own order.
         let environment = SettingsEnvironment::from_process();
         let (enabled_modules, disabled_modules) = declared_modules(&project, &local, &environment);
 
-        // Step 4: resolve the entries the host declares, strictly when asked.
+        // Step 3: resolve the entries the host declares, strictly when asked.
         let strict = declared_boolean(
             "host",
             "strict_settings",
@@ -523,7 +510,7 @@ impl ProjectSettings {
                 target: telemetry_target::ENGINE,
                 setting = path.as_str(),
                 value = value.value.describe().as_str(),
-                source = value.source.as_str(),
+                source = value.source.describe().as_str(),
                 "a setting overrides its default"
             );
         }
@@ -547,7 +534,6 @@ impl ProjectSettings {
             build_binary_name: metadata.build_binary_name,
             resolved,
             build_options: declared_build_options(&enabled_modules, &project, &local, &environment),
-            build_targets,
             enabled_modules,
             disabled_modules,
             project_document: project,
@@ -560,21 +546,8 @@ impl ProjectSettings {
             settings.startup_scene_text(),
             &project_path,
         )?;
-        for (name, target) in &settings.build_targets {
-            info!(
-                target: telemetry_target::ENGINE,
-                build_target = name.as_str(),
-                renderer = target.renderer.as_str(),
-                triple = target.triple.as_deref().unwrap_or("the host"),
-                tier = target
-                    .profile()
-                    .map(|profile| profile.default_tier.name())
-                    .unwrap_or("the renderer's own"),
-                fallbacks = target.accept_fallbacks.len(),
-                on_unsupported = target.on_unsupported.name(),
-                "the project declares this build target"
-            );
-        }
+        log_overrides(PROJECT_SETTINGS_FILE, &overrides);
+        log_overrides(PROJECT_SETTINGS_LOCAL_FILE, &local_overrides);
         Ok(settings)
     }
 
@@ -794,14 +767,55 @@ fn read_settings_text(path: &Path) -> Result<String, ConfigError> {
     })
 }
 
-/// Parses a settings file's text into a document.
-fn parse_document(path: &Path, text: &str) -> Result<SettingsDocument, ConfigError> {
-    SettingsDocument::from_yaml_text(text).map_err(|error| {
+/// Parses a settings file's text into a document and its per-build overrides.
+fn parse_document(path: &Path, text: &str) -> Result<ProjectSettingsDocument, ConfigError> {
+    ProjectSettingsDocument::from_yaml_text(text).map_err(|error| {
         ConfigError::ProjectSettingsFileParseFailed {
             path: path.display().to_string(),
             details: error.to_string(),
         }
     })
+}
+
+/// Logs the build targets one settings file declares, and what each one sets.
+///
+/// A development run applies no overlay: an overlay's values reach a shipped
+/// build, which resolves the target it is built for. Logging them here keeps a
+/// project's targets visible without any run obeying them.
+fn log_overrides(file: &str, overrides: &BuildTargetOverrides) {
+    for (frontend, frontend_overrides) in overrides.frontends() {
+        log_overlay(
+            file,
+            frontend.as_str(),
+            "general",
+            frontend_overrides.general(),
+        );
+        for (name, overlay) in frontend_overrides.targets() {
+            log_overlay(file, &format!("{frontend}.{name}"), name, overlay);
+        }
+    }
+}
+
+/// Logs one overlay: the board it names and the settings it sets.
+fn log_overlay(file: &str, build: &str, layer: &str, overlay: &Overlay) {
+    let mut sets: Vec<String> = Vec::new();
+    for (entry, value) in overlay.settings().entries() {
+        match value.as_table() {
+            Some(table) if !table.is_empty() => {
+                sets.extend(table.keys().map(|key| format!("{entry}.{key}")));
+            }
+            _ => sets.push(entry.to_string()),
+        }
+    }
+    info!(
+        target: telemetry_target::ENGINE,
+        settings_file = file,
+        build = build,
+        layer = layer,
+        board = overlay.device().board().unwrap_or("none"),
+        sets = %sets.join(", "),
+        "the project declares this build overlay; a development run uses the base settings"
+    );
 }
 
 /// The modules a project turns on and off, in the order the files list them.
@@ -1117,7 +1131,15 @@ modules:
             if path.is_dir() {
                 let skipped = matches!(
                     &*name,
-                    "target" | ".git" | "bin" | "obj" | "node_modules" | ".construction_site"
+                    "target"
+                        | ".git"
+                        | "bin"
+                        | "obj"
+                        | "node_modules"
+                        | ".construction_site"
+                        // The scratch folder a build and the suites write into:
+                        // a project a suite leaves there is not the tree's.
+                        | "build"
                 );
                 if !skipped {
                     settings_files_under(&path, found);
@@ -1159,11 +1181,24 @@ modules:
         let mut files = Vec::new();
         settings_files_under(&repository, &mut files);
         files.sort();
-        assert!(
-            files.len() >= 20,
-            "the tree should hold the examples and the suites' projects, found {}",
-            files.len()
-        );
+        // The tree has to hold the projects this test is about: the suites'
+        // own, and the examples a person runs. A count would pass on a folder
+        // some suite left behind and miss a project that moved.
+        for project in [
+            "devops/tests/projects/native",
+            "devops/tests/projects/scene",
+            "devops/tests/projects/managed",
+            "devops/tests/projects/editor_api",
+            "examples/cube/cube_rust",
+            "examples/headless/headless_rust",
+        ] {
+            let expected = repository.join(project).join(PROJECT_SETTINGS_FILE);
+            assert!(
+                files.contains(&expected),
+                "`{}` is one of the projects this test resolves",
+                expected.display()
+            );
+        }
 
         for file in files {
             let directory = file.parent().expect("a settings file sits in a folder");

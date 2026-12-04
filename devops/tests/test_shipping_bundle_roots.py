@@ -279,22 +279,15 @@ def main() -> int:
         generator.renderer_shader_asset_roots(REPOSITORY_ROOT, ["pill_rendering"]) == [],
     )
 
-    # A renderer that tags a target is linked for that target only: the bundle
-    # names one dependency and one `StaticRenderer` arm per target, and Cargo
-    # picks the arm. A device build therefore links no GPU crate and a desktop
-    # build no display one, without the generator guessing which is being
-    # built; `renderer: none` links neither.
-    modules_root = REPOSITORY_ROOT / "modules"
-    arms = generator.renderer_target_arms(REPOSITORY_ROOT, RENDERER)
+    # A build links the renderer its modules enable, and nothing else decides:
+    # the generated bundle names one dependency and one `StaticRenderer`, with
+    # no cfg arm, because the generator ran for this build alone.
     expect(
-        "the display renderer serves the device target and the GPU one the targets left over",
-        arms
-        == [
-            ('cfg(target_os = "espidf")', "pill_software_renderer"),
-            ('cfg(not(any(target_os = "espidf")))', RENDERER),
-        ],
+        "the software renderer serves the device and the GPU one does not",
+        generator.renderer_serves_embedded(REPOSITORY_ROOT, "pill_software_renderer")
+        and not generator.renderer_serves_embedded(REPOSITORY_ROOT, RENDERER),
     )
-    targeted_manifest = generator.build_cargo_manifest(
+    linked_manifest = generator.build_cargo_manifest(
         BUNDLE_DIRECTORY,
         PROJECT_ROOT,
         "native",
@@ -302,19 +295,12 @@ def main() -> int:
         set(),
         REPOSITORY_ROOT,
         renderer=RENDERER,
-        renderer_arms=arms,
-    )
-    plain_table = targeted_manifest.split("[target.")[0]
-    expect(
-        "the display renderer is a dependency of its own target only",
-        '[target.\'cfg(target_os = "espidf")\'.dependencies]\npill_software_renderer = { path = '
-        in targeted_manifest
-        and "pill_software_renderer" not in plain_table,
     )
     expect(
-        "the GPU renderer is the dependency of the targets left over",
-        "[target.'cfg(not(any(target_os = \"espidf\")))'.dependencies]\n"
-        f"{RENDERER} = {{ path = " in targeted_manifest,
+        "the linked renderer is a plain dependency, with no cfg deciding it",
+        f"{RENDERER} = {{ path = " in linked_manifest
+        and "[target." not in linked_manifest
+        and "pill_software_renderer" not in linked_manifest,
     )
     headless_manifest = generator.build_cargo_manifest(
         BUNDLE_DIRECTORY,
@@ -331,14 +317,13 @@ def main() -> int:
     )
 
     # `renderer_features:` reaches cargo on the renderer's own edge, because a
-    # shipped build links that renderer with its default features off. A
-    # target-specific arm is given only the names it declares.
-    feature_arms = generator.renderer_features_for_arms(
-        REPOSITORY_ROOT, arms, ["ray_tracing"]
+    # shipped build links that renderer with its default features off.
+    link_features = generator.renderer_features_for_link(
+        REPOSITORY_ROOT, RENDERER, ["ray_tracing"]
     )
     expect(
-        "the project's renderer features land on the renderer that declares them",
-        feature_arms == {"pill_software_renderer": [], RENDERER: ["ray_tracing"]},
+        "the project's renderer features go to the renderer that declares them",
+        link_features == ["ray_tracing"],
     )
     featured_manifest = generator.build_cargo_manifest(
         BUNDLE_DIRECTORY,
@@ -348,26 +333,18 @@ def main() -> int:
         set(),
         REPOSITORY_ROOT,
         renderer=RENDERER,
-        renderer_arms=arms,
-        renderer_features=feature_arms,
+        renderer_features=link_features,
     )
     renderer_lines = [
         line
         for line in featured_manifest.splitlines()
-        if line.startswith(f"{RENDERER} = ") or line.startswith("pill_software_renderer = ")
+        if line.startswith(f"{RENDERER} = ")
     ]
     expect(
         "the shipped renderer keeps its default features off and names the one asked for",
         any(
             'default-features = false, features = ["ray_tracing"]' in line
             and line.startswith(f"{RENDERER} = ")
-            for line in renderer_lines
-        ),
-    )
-    expect(
-        "a target arm that declares no such feature names none",
-        any(
-            line.startswith("pill_software_renderer = ") and "features = [" not in line
             for line in renderer_lines
         ),
     )
@@ -379,21 +356,23 @@ def main() -> int:
         set(),
         REPOSITORY_ROOT,
         renderer=RENDERER,
-        renderer_arms=arms,
     )
     expect(
         "a project that asks for no renderer feature names none",
         "features = [" not in unfiltered,
     )
     try:
-        generator.renderer_features_for_arms(REPOSITORY_ROOT, arms, ["ray_tracin"])
+        generator.renderer_features_for_link(REPOSITORY_ROOT, RENDERER, ["ray_tracin"])
     except ValueError as error:
         expect(
-            "a feature no linked renderer declares is reported, not dropped",
+            "a feature the linked renderer does not declare is reported, not dropped",
             "ray_tracin" in str(error) and RENDERER in str(error),
         )
     else:
-        expect("a feature no linked renderer declares is reported, not dropped", False)
+        expect(
+            "a feature the linked renderer does not declare is reported, not dropped",
+            False,
+        )
 
     # The options are read from the renderer's own module entry.
     with tempfile.TemporaryDirectory() as temporary:
@@ -435,27 +414,22 @@ def main() -> int:
             generator.load_renderer_features(project) == ["ray_tracing", "another"],
         )
 
-    targeted_source = generator.build_library_source(
+    linked_source = generator.build_library_source(
         "bundle_package",
         "Bundle Project",
         modules,
         "native",
         "../../example",
         BUNDLE_DIRECTORY,
-        modules_root,
+        REPOSITORY_ROOT / "modules",
         renderer=RENDERER,
-        renderer_arms=arms,
     )
     expect(
-        "the bundle hands the host one renderer per target, under matching cfgs",
-        '    #[cfg(target_os = "espidf")]\n'
-        "    return Some(StaticRenderer {\n"
-        "        init: pill_software_renderer::register,"
-        in targeted_source
-        and '    #[cfg(not(any(target_os = "espidf")))]\n'
-        "    return Some(StaticRenderer {\n"
+        "the bundle hands the host the renderer the build links, with no cfg",
+        "    Some(StaticRenderer {\n"
         f"        init: {RENDERER}::register,"
-        in targeted_source,
+        in linked_source
+        and "#[cfg(" not in linked_source.split("pub fn static_renderer")[1].split("\n}")[0],
     )
     headless_source = generator.build_library_source(
         "bundle_package",
@@ -464,7 +438,7 @@ def main() -> int:
         "native",
         "../../example",
         BUNDLE_DIRECTORY,
-        modules_root,
+        REPOSITORY_ROOT / "modules",
     )
     expect(
         "a build without a renderer hands over none",
@@ -472,17 +446,12 @@ def main() -> int:
         and "None" in headless_source.split("pub fn static_renderer")[1].split("}")[0],
     )
 
-    # A project that names a target-specific renderer gets no renderer on the
-    # targets it leaves over, rather than one it did not ask for, and so does a
-    # build that links none at all: an arm for every target is what keeps the
-    # generated `static_renderer` from having an empty body.
+    # The tag that used to pick a cfg arm still decides whether a renderer can be
+    # built into an image: the generator refuses an embedded build whose renderer
+    # is not written for the device, and says why.
     expect(
-        "a build that links no renderer still arms the targets left over",
-        generator.renderer_target_arms(REPOSITORY_ROOT, None)
-        == [
-            ('cfg(target_os = "espidf")', "pill_software_renderer"),
-            ('cfg(not(any(target_os = "espidf")))', None),
-        ],
+        "a renderer with no tag serves no device",
+        not generator.renderer_serves_embedded(REPOSITORY_ROOT, RENDERER),
     )
     with tempfile.TemporaryDirectory() as temporary:
         tagged = Path(temporary) / "modules" / "extensions" / "rendering"
@@ -495,12 +464,8 @@ def main() -> int:
             encoding="utf-8",
         )
         expect(
-            "naming a target-specific renderer leaves the other targets without one",
-            generator.renderer_target_arms(Path(temporary), "device_renderer")
-            == [
-                ('cfg(target_os = "espidf")', "device_renderer"),
-                ('cfg(not(any(target_os = "espidf")))', None),
-            ],
+            "a renderer that tags the device serves it",
+            generator.renderer_serves_embedded(Path(temporary), "device_renderer"),
         )
 
     # The plan names the shaders a build generated code for, and the module the
@@ -576,7 +541,7 @@ def main() -> int:
         "../../example",
         BUNDLE_DIRECTORY,
         REPOSITORY_ROOT / "modules",
-        renderer_arms=[(None, generator.PROJECT_SHADER_RENDERER)],
+        renderer=generator.PROJECT_SHADER_RENDERER,
         shader_modules=shader_modules,
     )
     expect(
@@ -593,7 +558,7 @@ def main() -> int:
         "../../example",
         BUNDLE_DIRECTORY,
         REPOSITORY_ROOT / "modules",
-        renderer_arms=[(None, generator.PROJECT_SHADER_RENDERER)],
+        renderer=generator.PROJECT_SHADER_RENDERER,
     )
     expect(
         "a build with no project shaders attaches the plain way",

@@ -18,4 +18,9 @@
 /// project writes, and the one resolution that composes them.
 pub mod project;
 
+/// The per-build overrides a project writes, and the build a resolution is
+/// for.
+pub mod build_targets;
+
+pub use self::build_targets::*;
 pub use self::project::*;

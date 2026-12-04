@@ -86,6 +86,7 @@ pub mod targets;
 /// The software renderer itself: the contract implementation and the panel's
 /// resolution.
 pub mod renderer;
+pub mod settings;
 
 /// The RGB565 copies of the textures a frame samples.
 pub mod texture_cache;

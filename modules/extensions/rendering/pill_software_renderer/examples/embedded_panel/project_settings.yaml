@@ -14,18 +14,20 @@ modules:
   pill_software_renderer:
     enabled: true
 
-# The boards this project is proved on. A target is keyed by a name this file
+# The board this project is proved on. A target is keyed by a name this file
 # chooses, because the ESP32-S3 with and without PSRAM build for one triple.
-# `board:` names the folder under
+# `device.board` names the folder under
 # `modules/frontends/pill_embedded/res/board_configs/` the build takes its
 # settings and its render profile from.
-# `pill_shader_check check --project <this folder> --target c6 --board-config
-# <that folder>` is what a build asks before it compiles: the report says
-# whether the C6 can draw what this project uses, and the resolved plan is what
-# the device follows.
-targets:
-  c6:
-    triple: riscv32imac-esp-espidf
-    board: esp32_c6_devkitc_1_n8
-    renderer: pill_software_renderer
-    on_unsupported: degrade
+# `pill_shader_check check --project <this folder> --target embedded.c6` is what
+# a build asks before it compiles: the report says whether the C6 can draw what
+# this project uses, and the resolved plan is what the device follows.
+build_target_overrides:
+  embedded:
+    targets:
+      c6:
+        device:
+          board: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            on_unsupported: degrade

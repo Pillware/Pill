@@ -7,9 +7,9 @@
 //! - Read a shader's structural needs - derivatives, `discard` and storage
 //!   buffers - out of its WGSL ([`shader_features`]), which is the part of the
 //!   scan that needs naga and therefore cannot live in the build tooling.
-//! - Read one build target's limits out of `project_settings.yaml`
+//! - Read one build target's limits out of the project's settings
 //!   ([`target_limits`]), so the check CLI and any other caller resolve the
-//!   same profile from the same keys.
+//!   same profile the build ships.
 //!
 //! # Design
 //!
@@ -32,15 +32,21 @@
 // Standard library
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 // External crates
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+use pill_engine::BuildTargetId;
 use pill_renderer_api::frame::PassKind;
 use pill_renderer_api::profile::{
     Fallback, MaterialRequirement, OffscreenFormat, OffscreenTarget, PassRequirement,
-    ProfileOverride, RenderProfile, Requirement, ShaderFeatures, ShadingTier, TargetLimits,
-    UnsupportedPolicy,
+    RenderProfile, Requirement, ShaderFeatures, ShadingTier, TargetLimits, UnsupportedPolicy,
 };
+use pill_settings::index::SettingsIndex;
+use pill_settings::resolve::{profile_json, resolve_project, ResolveRequest};
+
+/// The renderer's own settings entry: the values its profile is built from.
+const SOFTWARE_RENDERER_MODULE: &str = "pill_software_renderer";
 
 // =============================================================================
 // Scan
@@ -430,122 +436,71 @@ impl fmt::Display for TargetDefinition {
     }
 }
 
-/// Reads one target out of `project_settings.yaml`, and its profile out of the
-/// board folder the caller names.
+/// Reads the build `name` one project's settings resolve to.
 ///
-/// The profile is a board's, not a project's: the target says which board it
-/// builds for, and the caller resolved that board already (the build's own
-/// board selection, or the editor's). Its `render_profile.yaml` is the file the
-/// renderer's numbers come from, so the check cannot pass a target whose board
-/// was never measured or never written down.
+/// The project's settings resolve in one place - `pill_settings`, the crate the
+/// shipping tools read - so the profile this check draws with is the one the
+/// bundle carries, and the build, the editor and the device cannot disagree
+/// about a number. The board layer, the target's own values and the project's
+/// are already applied when the profile arrives.
 ///
 /// # Errors
 ///
-/// Returns a message when the settings do not read, the section does not
-/// declare the target, or the board folder has no readable profile: a board
-/// whose file is missing or misspelt must be refused rather than drawn with
-/// another board's limits.
-pub fn target_limits(
-    project_root: &Path,
-    name: &str,
-    board_directory: &Path,
-) -> Result<TargetDefinition, String> {
-    let settings = project_root.join("project_settings.yaml");
-    let text = std::fs::read_to_string(&settings)
-        .map_err(|error| format!("{} does not read: {error}", settings.display()))?;
-    let value: serde_norway::Value = serde_norway::from_str(&text)
-        .map_err(|error| format!("{} does not parse: {error}", settings.display()))?;
-    let target = value
-        .get("targets")
-        .and_then(|targets| targets.get(name))
-        .ok_or_else(|| {
-            format!(
-                "{} declares no target `{name}` under `targets:`",
-                settings.display()
-            )
-        })?;
-    let profile = board_profile(board_directory, name)?;
-    let overrides = profile_override(target.get("profile_overrides"))?;
-    let accept_fallbacks = match target.get("accept_fallbacks") {
-        Some(serde_norway::Value::Sequence(names)) => names
-            .iter()
-            .map(|name| {
-                name.as_str()
-                    .and_then(Fallback::from_name)
-                    .ok_or_else(|| format!("{name:?} is not a fallback"))
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("{}: target `{name}`: {error}", settings.display()))?,
-        _ => Vec::new(),
-    };
-    let on_unsupported = match target
-        .get("on_unsupported")
-        .and_then(|policy| policy.as_str())
-    {
-        Some("refuse") => UnsupportedPolicy::Refuse,
-        _ => UnsupportedPolicy::Degrade,
-    };
+/// Returns a message when the settings do not read, the project declares no
+/// such build, or the build names no board: a project that was never written
+/// down for a device must be refused rather than checked against another
+/// board's numbers.
+pub fn target_limits(project_root: &Path, name: &str) -> Result<TargetDefinition, String> {
+    let build = BuildTargetId::parse(name)?;
+    let root = pill_settings::repository_root()?;
+    let index = settings_index(&root)?;
+    let resolution = resolve_project(
+        &root,
+        index,
+        &ResolveRequest {
+            project_directory: project_root.to_path_buf(),
+            build_target: Some(build),
+            read_local: false,
+        },
+    )?;
+    let profile: RenderProfile = serde_json::from_str(&profile_json(&resolution)?)
+        .map_err(|error| format!("the resolved render profile does not read: {error}"))?;
+    let accept_fallbacks = resolution
+        .settings
+        .list(SOFTWARE_RENDERER_MODULE, "accept_fallbacks")
+        .iter()
+        .map(|value| {
+            value
+                .as_text()
+                .and_then(Fallback::from_name)
+                .ok_or_else(|| format!("`{value:?}` is not a fallback this build accepts"))
+        })
+        .collect::<Result<Vec<Fallback>, String>>()
+        .map_err(|error| format!("target `{name}`: {error}"))?;
+    let on_unsupported =
+        match resolution
+            .settings
+            .text(SOFTWARE_RENDERER_MODULE, "on_unsupported", "degrade")
+        {
+            "refuse" => UnsupportedPolicy::Refuse,
+            _ => UnsupportedPolicy::Degrade,
+        };
     Ok(TargetDefinition {
         name: name.to_string(),
-        profile: profile.with_override(&overrides),
+        profile,
         accept_fallbacks,
         on_unsupported,
     })
 }
 
-/// The file each board folder carries its render profile in.
-const PROFILE_FILE_NAME: &str = "render_profile.yaml";
-
-/// The render profile the board folder `directory` describes, read on behalf of
-/// `target`.
-///
-/// Every field has to be there: the profile refuses a key it does not know and
-/// a field that is missing, so a board folder that is only partly written down
-/// stops the build instead of drawing with whatever the vocabulary defaults to.
-///
-/// # Errors
-///
-/// Returns a message naming the folder and the field when the file does not
-/// read or does not hold a whole profile, prefixed with the target it was read
-/// for: a build log has several targets in it.
-fn board_profile(directory: &Path, target: &str) -> Result<RenderProfile, String> {
-    let path = directory.join(PROFILE_FILE_NAME);
-    let text = std::fs::read_to_string(&path).map_err(|error| {
-        format!(
-            "target `{target}`: {} does not read: {error}",
-            path.display()
-        )
-    })?;
-    serde_norway::from_str(&text).map_err(|error| format!("target `{target}`: {error}"))
-}
-
-/// The single limits a target changes on its profile.
-fn profile_override(value: Option<&serde_norway::Value>) -> Result<ProfileOverride, String> {
-    let mut overrides = ProfileOverride::default();
-    let Some(value) = value else {
-        return Ok(overrides);
-    };
-    let number = |key: &str| value.get(key).and_then(|value| value.as_u64());
-    overrides.ram_budget_bytes = number("ram_budget_bytes");
-    overrides.texture_ram_budget_bytes = number("texture_ram_budget_bytes");
-    overrides.surface_budget_bytes = number("surface_budget_bytes");
-    overrides.max_extra_outputs =
-        number("max_extra_outputs").map(|outputs| outputs.min(u64::from(u8::MAX)) as u8);
-    overrides.depth_bits = number("depth_bits").map(|bits| bits.min(u64::from(u8::MAX)) as u8);
-    overrides.max_resolution = value
-        .get("max_resolution")
-        .and_then(|resolution| resolution.as_sequence())
-        .and_then(|resolution| {
-            let [width, height] = resolution.as_slice() else {
-                return None;
-            };
-            Some((width.as_u64()? as u32, height.as_u64()? as u32))
-        });
-    overrides.default_tier = value
-        .get("default_tier")
-        .and_then(|tier| tier.as_str())
-        .and_then(ShadingTier::from_name);
-    Ok(overrides)
+/// The settings index, read once for the whole process: scanning the crates'
+/// sources is the same answer for every project this command checks.
+fn settings_index(root: &Path) -> Result<&'static SettingsIndex, String> {
+    static INDEX: OnceLock<Result<SettingsIndex, String>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| SettingsIndex::read(root).map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 // =============================================================================
@@ -589,39 +544,15 @@ mod tests {
         }
     }
 
-    /// A project settings file declaring one target.
+    /// A project settings file declaring one embedded target on the C6 XIAO's
+    /// board, for the tests that only need a project to exist.
     fn settings(target: &str) -> String {
-        format!("targets:\n  {target}:\n    renderer: pill_software_renderer\n")
+        format!(
+            "modules:\n  pill_software_renderer:\n    enabled: true\n\
+             build_target_overrides:\n  embedded:\n    targets:\n      {target}:\n\
+             \x20       device:\n          board: xiao_esp32c6\n"
+        )
     }
-
-    /// A board's render profile, as a board folder carries it: every field of
-    /// `RenderProfile`, with numbers a test can tell from a default.
-    const BOARD_PROFILE: &str = "\
-name: test_board
-tiers: [flat, gouraud]
-default_tier: flat
-pass_kinds: [Geometry]
-fullscreen_downscale_at_least: 1
-offscreen_formats: []
-offscreen_memory: unavailable
-ram_budget_bytes: 65536
-texture_ram_budget_bytes: 8192
-surface_budget_bytes: 131072
-flash_use_limit_permille: 900
-double_buffering: unavailable
-max_extra_outputs: 0
-skybox: clear_or_gradient
-filtering: nearest
-mipmaps: false
-cubemaps: false
-depth_bits: 16
-shader_features:
-  derivatives: false
-  discard: false
-  storage_buffers: false
-max_resolution: [240, 240]
-ray_tracing: false
-";
 
     /// A material whose shader is the guid it names.
     fn material(shader: &str, tier: Option<f32>) -> String {
@@ -794,92 +725,63 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(plain, ShaderFeatures::default());
     }
 
-    /// A target reads its profile from the board folder it is given, applies its
-    /// own overrides on top, and a target or board folder that is not there is
-    /// refused by name.
+    /// A build resolves from its board and the values its own overlay sets: the
+    /// profile the check reads is the one the bundle carries.
     #[test]
-    fn a_target_reads_its_limits_from_the_board_and_the_settings() {
+    fn a_target_resolves_from_its_board_and_its_own_values() {
         let project = Project::new(
             "target",
-            &[
-                (
-                    "project_settings.yaml",
-                    "targets:\n  board:\n    renderer: pill_software_renderer\n    profile_overrides:\n      default_tier: gouraud\n      max_resolution: [160, 120]\n      surface_budget_bytes: 196608\n    accept_fallbacks: [tier_capped]\n    on_unsupported: refuse\n",
-                ),
-                ("board/render_profile.yaml", BOARD_PROFILE),
-            ],
+            &[(
+                "project_settings.yaml",
+                "modules:\n  pill_software_renderer:\n    enabled: true\n\
+                 build_target_overrides:\n  embedded:\n    targets:\n      c6:\n\
+                 \x20       device:\n          board: xiao_esp32c6\n\
+                 \x20       modules:\n          pill_software_renderer:\n\
+                 \x20           default_tier: gouraud\n\
+                 \x20           max_resolution: [160, 120]\n\
+                 \x20           accept_fallbacks: [tier_capped]\n\
+                 \x20           on_unsupported: refuse\n",
+            )],
         );
-        let board = project.root.join("board");
 
-        let target = target_limits(&project.root, "board", &board).expect("the declared target");
+        let target = target_limits(&project.root, "embedded.c6").expect("the declared build");
         assert_eq!(target.profile.max_resolution, (160, 120));
         assert_eq!(target.profile.default_tier, ShadingTier::Gouraud);
         assert_eq!(
-            target.profile.surface_budget_bytes,
-            Some(196_608),
-            "the target's own contiguous run replaces the board's measured one"
+            target.profile.ram_budget_bytes,
+            Some(16_544),
+            "the board's own measurement is the profile's"
         );
         assert_eq!(target.accept_fallbacks, [Fallback::TierCapped]);
         assert_eq!(target.on_unsupported, UnsupportedPolicy::Refuse);
-
-        let missing =
-            target_limits(&project.root, "elsewhere", &board).expect_err("no such target");
-        assert!(
-            missing.contains("elsewhere"),
-            "the message names the target"
-        );
-
-        let no_profile = Project::new(
-            "target_profile",
-            &[("project_settings.yaml", &settings("board"))],
-        );
-        let refused = target_limits(&no_profile.root, "board", &no_profile.root.join("board"))
-            .expect_err("a board folder with no profile is refused");
-        assert!(
-            refused.contains("board"),
-            "the message names the target: {refused}"
-        );
-        assert!(
-            refused.contains(PROFILE_FILE_NAME),
-            "the message names the file it wanted: {refused}"
-        );
+        assert_eq!(target.profile.name, "xiao_esp32c6");
     }
 
-    /// A board file with a key the profile has no field for is refused, and the
-    /// message names the key: a misspelt limit must not be ignored.
+    /// A build the project does not declare is refused, naming it: a check that
+    /// silently passed would be reporting on a build that does not exist.
     #[test]
-    fn a_board_file_with_an_unknown_key_is_refused() {
-        let text = format!("{BOARD_PROFILE}colour_depth: 8\n");
+    fn a_build_the_project_does_not_declare_is_refused() {
         let project = Project::new(
-            "board_unknown_key",
-            &[
-                ("project_settings.yaml", &settings("board")),
-                ("board/render_profile.yaml", &text),
-            ],
+            "target_missing",
+            &[("project_settings.yaml", &settings("c6"))],
         );
-        let error = target_limits(&project.root, "board", &project.root.join("board"))
-            .expect_err("an unknown key");
-        assert!(error.contains("colour_depth"), "{error}");
+        let error = target_limits(&project.root, "embedded.nowhere")
+            .expect_err("a build the project does not declare");
+        assert!(error.contains("nowhere"), "{error}");
     }
 
-    /// A board file that leaves a field out is refused, and the message names the
-    /// field: a board that forgets a limit has no business being drawn.
+    /// A project that still writes the old `targets:` shape is refused, with the
+    /// message pointing at the key that replaced it.
     #[test]
-    fn a_board_file_missing_a_field_is_refused() {
-        let text = BOARD_PROFILE
-            .lines()
-            .filter(|line| !line.starts_with("depth_bits:"))
-            .collect::<Vec<_>>()
-            .join("\n");
+    fn a_project_still_writing_targets_is_refused() {
         let project = Project::new(
-            "board_missing_field",
-            &[
-                ("project_settings.yaml", &settings("board")),
-                ("board/render_profile.yaml", &text),
-            ],
+            "target_legacy",
+            &[(
+                "project_settings.yaml",
+                "targets:\n  board:\n    renderer: pill_software_renderer\n",
+            )],
         );
-        let error = target_limits(&project.root, "board", &project.root.join("board"))
-            .expect_err("a missing field");
-        assert!(error.contains("depth_bits"), "{error}");
+        let error = target_limits(&project.root, "embedded.board").expect_err("the old shape");
+        assert!(error.contains("build_target_overrides"), "{error}");
     }
 }

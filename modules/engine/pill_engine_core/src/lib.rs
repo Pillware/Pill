@@ -226,13 +226,20 @@ pub use services::input::{
     PlayerId, RumbleRequest, ScrollDelta,
 };
 pub use services::time::Time;
+pub use settings::build_targets::{
+    BuildTargetId, BuildTargetOverrides, DeviceSettings, Frontend, FrontendOverrides, Overlay,
+    ProjectSettingsDocument, BUILD_TARGET_OVERRIDES_KEY, DEVICE_ENTRY, GENERAL_SECTION,
+    LEGACY_TARGETS_KEY,
+};
 pub use settings::project::{
-    apply_module_settings, parse_environment_value, register_settings, resolve, ApplyTiming,
-    DeclaredSettings, ModuleSettings, ModuleSettingsRegistration, ModuleSettingsSchema,
-    ProjectMetadataKey, ResolvedSettings, ResolvedValue, SettingDefault, SettingKind,
-    SettingSource, SettingSpec, SettingsDiagnostic, SettingsDocument, SettingsDocumentError,
-    SettingsEnvironment, SettingsErrors, SettingsOutcome, SettingsResolutionInput, SettingsValue,
-    ENABLED_KEY, ENVIRONMENT_PREFIX, ENVIRONMENT_SEPARATOR, PROJECT_METADATA_KEYS,
+    apply_module_settings, build_layers, parse_environment_value, register_settings, resolve,
+    resolve_layers, ApplyTiming, BuildLayers, DeclaredSchema, DeclaredSettings,
+    LayeredResolutionInput, ModuleSettings, ModuleSettingsRegistration, ModuleSettingsSchema,
+    OwnedSettingSpec, OwnedSettingsSchema, ProjectMetadataKey, ResolvedSettings, ResolvedValue,
+    SettingDefault, SettingKind, SettingSource, SettingSpec, SettingView, SettingsDiagnostic,
+    SettingsDocument, SettingsDocumentError, SettingsEnvironment, SettingsErrors, SettingsLayer,
+    SettingsOutcome, SettingsResolutionInput, SettingsValue, ENABLED_KEY, ENVIRONMENT_PREFIX,
+    ENVIRONMENT_SEPARATOR, PROJECT_METADATA_KEYS,
 };
 pub use systems::scheduler::{RunPhase, SystemAccess, SystemScheduler, TypeKey};
 pub use systems::scripting::{

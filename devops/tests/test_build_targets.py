@@ -1,37 +1,39 @@
 #!/usr/bin/env python3
 """
-A project's `targets:` map reaches the build and the bundle.
+A project's build targets reach the build and the bundle.
 
-PROTECTS: A build asked for a target by name builds that target's triple, and the bundle it generates carries the profile that target draws with - so two boards that share one triple are still told apart.
+PROTECTS: A build asked for by name builds the triple its board states, and the bundle it generates carries the profile that build draws with - so two boards that share one triple are still told apart.
 TIER: static
 
-REQUIREMENTS: Python 3.8+ and PyYAML (both scripts read the settings with it). No build runs.
+REQUIREMENTS: Python 3.8+, PyYAML and the Rust toolchain (the settings resolver
+              is a cargo binary, built on first use). No project is compiled.
 
 DESCRIPTION
-    A project lists its targets in a top-level `targets:` map, keyed by a name
-    it chooses, because a profile per triple cannot work: the ESP32-S3 with and
-    without PSRAM both build for `xtensa-esp32s3-espidf`, and a desktop target
-    could pick the processor renderer. `build_shipping.py --target <name>`
-    builds one of them and the generator writes it into the bundle.
+    A project lists its builds under `build_target_overrides:`, grouped by
+    frontend, because a profile per triple cannot work: the ESP32-S3 with and
+    without PSRAM both build for `xtensa-esp32s3-espidf`, and a host build has
+    no triple at all. Each build names its board under `device:`, and the board
+    folder's `board.yaml` states the triple and the chip.
 
-    This suite imports `devops/tools/generate_shipping_bundle.py` and
-    `devops/ci_cd/build_shipping.py` and asserts, against a project written into
-    a temporary directory:
+    Nothing here reads those files itself: `build_shipping.py` and the bundle
+    generator ask `pill_settings`, the one resolver, so this suite asserts what
+    they do with its answer. Against a project written into a temporary
+    directory it checks that:
 
-      - two targets that share a triple both load, and each keeps its own
-        profile and overrides;
-      - an unknown key inside a target, an unknown override, an unknown
-        `on_unsupported` and an unknown `default_tier` are each refused with a
-        message naming the target and the key that is wrong;
-      - a `targets:` value that is not a mapping is refused;
-      - the generated `build_target` module names the profile, the renderer, the
-        triple, the accepted fallbacks and the overrides, and a target that
-        names no profile emits `None` for both;
-      - the build picks a declared target's triple for cargo, swaps the name for
-        it on the command line, and leaves a target that builds for the host
-        with no `--target` flag at all;
-      - a name the project does not declare is not a target, and the generator
-        refuses to bake it.
+      - a build resolves to its board's triple, its renderer, and the policy and
+        fallbacks its own overlay sets;
+      - two builds that share a triple are told apart by their board;
+      - a build the project does not declare, a project still writing the old
+        `targets:` shape, and a project setting a capability are each refused
+        with a message naming what is wrong;
+      - the bundle's profile literal is built from the resolved profile;
+      - the build picks the build's triple for cargo, swaps the name for it on
+        the command line, and leaves a build that names no triple with no
+        `--target` flag at all;
+      - the chip an embedded build names is its board's, and a board that
+        builds for another triple names none;
+      - the capability check is asked about the project's own build, with no
+        board folder named, and writes the plan where the bundle reads it.
 
 USAGE
   python devops/tests/test_build_targets.py
@@ -50,34 +52,46 @@ import tempfile
 from pathlib import Path
 
 DEVOPS_ROOT = Path(__file__).resolve().parent.parent
+if str(DEVOPS_ROOT) not in sys.path:
+    sys.path.insert(0, str(DEVOPS_ROOT))
 
 GENERATOR_PATH = DEVOPS_ROOT / "tools" / "generate_shipping_bundle.py"
 BUILD_SHIPPING_PATH = DEVOPS_ROOT / "ci_cd" / "build_shipping.py"
 
-# A project with two targets on one triple, one target on its own, and a
-# desktop target that names no triple.
+# A project with two builds on one triple, one on its own, and a host frontend
+# whose shared settings name a panel size.
 TARGETS_PROJECT = """\
-targets:
-  board_s3:
-    triple: xtensa-esp32s3-espidf
-    board: xiao_esp32s3
-    renderer: pill_software_renderer
-    accept_fallbacks: [skip_fullscreen_pass]
-    on_unsupported: refuse
-  board_s3_psram:
-    triple: xtensa-esp32s3-espidf
-    board: xiao_esp32s3_psram
-    renderer: pill_software_renderer
-    profile_overrides:
-      default_tier: gouraud
-      max_resolution: [240, 280]
-      surface_budget_bytes: 262144
-  board_c6:
-    triple: riscv32imac-esp-espidf
-    board: xiao_esp32c6
-    renderer: pill_software_renderer
-  desktop:
-    renderer: pill_renderer
+modules:
+  pill_rendering:
+    enabled: true
+  pill_software_renderer:
+    enabled: true
+build_target_overrides:
+  standalone:
+    general:
+      modules:
+        pill_software_renderer:
+          max_resolution: [320, 240]
+  embedded:
+    targets:
+      board_s3:
+        device:
+          board: xiao_esp32s3
+        modules:
+          pill_software_renderer:
+            accept_fallbacks: [skip_fullscreen_pass]
+            on_unsupported: refuse
+      board_s3_psram:
+        device:
+          board: xiao_esp32s3_psram
+        modules:
+          pill_software_renderer:
+            default_tier: gouraud
+            max_resolution: [240, 280]
+            surface_budget_bytes: 262144
+      board_c6:
+        device:
+          board: xiao_esp32c6
 """
 
 
@@ -102,11 +116,10 @@ def expect(failures: list, description: str, ok: bool) -> None:
         failures.append(description)
 
 
-def refusal(build_targets, settings: str, directory: Path) -> str:
-    """Returns the message the generator refuses `settings` with, or ""."""
-    project = write_project(directory, settings)
+def refusal(build_targets, project: Path, build: str) -> str:
+    """Returns the message the resolver refuses `build` with, or ""."""
     try:
-        build_targets.load_build_targets(project)
+        build_targets.resolve_build_target(project, build)
     except ValueError as error:
         return str(error)
     return ""
@@ -121,202 +134,124 @@ def main() -> int:
         root = Path(temporary)
         project = write_project(root / "declared", TARGETS_PROJECT)
 
-        targets = build_targets.load_build_targets(project)
-        expect(failures, "every declared target loads", len(targets) == 4)
+        # The resolver is a cargo binary, so this suite asks it about a handful
+        # of builds rather than once per assertion.
+        s3 = build_targets.resolve_build_target(project, "embedded.board_s3")
+        s3_psram = build_targets.resolve_build_target(project, "embedded.board_s3_psram")
+        c6 = build_targets.resolve_build_target(project, "embedded.board_c6")
+        host = build_targets.resolve_build_target(project, "standalone")
+
         expect(
             failures,
-            "two targets on one triple are told apart by their board",
-            targets["board_s3"]["triple"] == targets["board_s3_psram"]["triple"]
-            and targets["board_s3"]["board"] == "xiao_esp32s3"
-            and targets["board_s3_psram"]["board"] == "xiao_esp32s3_psram",
+            "two builds on one triple are told apart by their board",
+            s3["triple"] == s3_psram["triple"] == "xtensa-esp32s3-espidf"
+            and s3["board"] == "xiao_esp32s3"
+            and s3_psram["board"] == "xiao_esp32s3_psram",
         )
         expect(
             failures,
-            "a target keeps its policy and the fallbacks it accepts",
-            targets["board_s3"]["on_unsupported"] == "refuse"
-            and targets["board_s3"]["accept_fallbacks"] == ["skip_fullscreen_pass"]
-            and targets["desktop"].get("board") is None,
+            "a build keeps the policy and the fallbacks its own overlay sets",
+            s3["on_unsupported"] == "refuse"
+            and s3["accept_fallbacks"] == ["skip_fullscreen_pass"]
+            and s3_psram["on_unsupported"] == "degrade",
         )
         expect(
             failures,
-            "a target that names no triple builds for the host",
-            targets["desktop"]["triple"] is None,
+            "a build names the renderer the project's modules link",
+            c6["renderer"] == "pill_software_renderer",
+        )
+        expect(
+            failures,
+            "a build that names no board and no triple builds for the host",
+            host["board"] is None and host["triple"] is None,
+        )
+
+        message = refusal(build_targets, project, "embedded.board_c3")
+        expect(
+            failures,
+            "a build the project does not declare is refused, naming it",
+            "board_c3" in message and "build_target_overrides" in message,
         )
 
         message = refusal(
             build_targets,
-            "targets:\n  board_s3:\n    renderer: pill_software_renderer\n"
-            "    rendrer: pill_renderer\n",
-            root / "unknown-key",
-        )
-        expect(
-            failures,
-            "an unknown key is refused with the target and the key",
-            "board_s3" in message and "rendrer" in message,
-        )
-
-        message = refusal(
-            build_targets,
-            "targets:\n  board_c6:\n    renderer: x\n    profile_overrides:\n"
-            "      tier: flat\n",
-            root / "unknown-override",
-        )
-        expect(
-            failures,
-            "an unknown override is refused with the target and the limit",
-            "board_c6" in message and "tier" in message,
-        )
-
-        # A board is the folder whose SDK settings an embedded build reads, so a
-        # device target may name one and a host target may not.
-        message = refusal(
-            build_targets,
-            "targets:\n  board_c6:\n    renderer: x\n    board: xiao_esp32c6\n",
-            root / "board-on-host",
-        )
-        expect(
-            failures,
-            "a board on a target that builds for the host is refused",
-            "board_c6" in message and "host" in message,
-        )
-
-        message = refusal(
-            build_targets,
-            "targets:\n  board_c6:\n    triple: riscv32imac-esp-espidf\n"
-            "    renderer: x\n    board: not-a-board\n",
-            root / "missing-board",
-        )
-        expect(
-            failures,
-            "a board folder that does not exist is refused by name",
-            "board_c6" in message and "not-a-board" in message,
-        )
-
-        devkit = build_targets.load_build_targets(
             write_project(
-                root / "board-declared",
-                "targets:\n  board_c6:\n    triple: riscv32imac-esp-espidf\n"
-                "    renderer: x\n    board: xiao_esp32c6\n",
-            )
+                root / "old-shape",
+                "targets:\n  board_c6:\n    renderer: pill_software_renderer\n",
+            ),
+            "embedded.board_c6",
         )
         expect(
             failures,
-            "a device target keeps the board it names",
-            devkit["board_c6"]["board"] == "xiao_esp32c6",
+            "a project still writing `targets:` is refused, naming the new key",
+            "build_target_overrides" in message,
         )
 
-        message = refusal(
-            build_targets,
-            "targets:\n  board_c6:\n    renderer: x\n    on_unsupported: warn\n",
-            root / "unknown-policy",
+        # A capability is what the hardware can do, so a project that writes one
+        # does not get it: the board's value stands and the resolution says why.
+        capability_project = write_project(
+            root / "capability",
+            "build_target_overrides:\n  embedded:\n    targets:\n      board_c6:\n"
+            "        device:\n          board: xiao_esp32c6\n"
+            "        modules:\n          pill_software_renderer:\n"
+            "            tiers: [flat]\n",
+        )
+        report = build_targets.settings_tool.resolve_build(
+            build_targets.repository_root(), capability_project, "embedded.board_c6"
+        )
+        refusals = [item for item in report.get("diagnostics") or [] if "capability" in item]
+        expect(
+            failures,
+            "a capability a project tries to set is refused, naming the key",
+            bool(refusals) and "tiers" in refusals[0],
         )
         expect(
             failures,
-            "an unknown policy is refused with its value",
-            "board_c6" in message and "warn" in message,
+            "the board's own capability stands over the project's",
+            report["settings"]["pill_software_renderer.tiers"]["value"] != ["flat"]
+            and report["settings"]["pill_software_renderer.tiers"]["source"].startswith("board"),
         )
 
-        message = refusal(
-            build_targets,
-            "targets:\n  board_c6:\n    renderer: x\n    profile_overrides:\n"
-            "      surface_budget_bytes: lots\n",
-            root / "surface-budget-not-a-number",
+        # The bundle's profile comes from the same resolution: the literal it
+        # builds is the resolved profile, with the build's own values on top of
+        # the board's.
+        literal = build_targets.profile_literal(
+            build_targets.resolved_render_profile(project, s3_psram)
         )
         expect(
             failures,
-            "a surface budget that is not a number is refused with the limit",
-            "board_c6" in message and "surface_budget_bytes" in message,
+            "the bundle's profile literal carries the build's own tier and size",
+            "default_tier: pill_renderer_api::profile::ShadingTier::Gouraud" in literal
+            and "max_resolution: (240, 280)" in literal
+            and "surface_budget_bytes: Some(262144)" in literal
+            and "pill_renderer_api::profile::RenderProfile {" in literal,
+        )
+        expect(
+            failures,
+            "the bundle's profile literal carries the board's own capabilities",
+            "pill_renderer_api::profile::DoubleBuffering::PsramFramebuffer" in literal,
+        )
+        expect(
+            failures,
+            "a build that names no board carries no profile",
+            build_targets.resolved_render_profile(project, host) is None,
         )
 
-        message = refusal(
-            build_targets,
-            "targets:\n  board_c6:\n    renderer: x\n    profile_overrides:\n"
-            "      default_tier: pixel\n",
-            root / "unknown-tier",
-        )
+        source = build_targets.build_build_target_source(s3)
         expect(
             failures,
-            "an unknown default tier is refused with its value",
-            "board_c6" in message and "pixel" in message,
-        )
-
-        message = refusal(
-            build_targets,
-            "targets:\n  - board_c6\n",
-            root / "not-a-mapping",
-        )
-        expect(
-            failures,
-            "a targets section that is not a mapping is refused",
-            "mapping" in message,
-        )
-
-        try:
-            build_targets.selected_build_target(project, "board_c3")
-            selected_refusal = ""
-        except ValueError as error:
-            selected_refusal = str(error)
-        expect(
-            failures,
-            "the generator refuses to bake a target the project does not declare",
-            "board_c3" in selected_refusal,
-        )
-
-        source = build_targets.build_build_target_source(
-            build_targets.selected_build_target(project, "board_s3_psram")
-        )
-        expect(
-            failures,
-            "the generated module names the target, its renderer, triple and policy",
-            'pub const NAME: &str = "board_s3_psram";' in source
+            "the generated module names the build, its renderer, triple and policy",
+            'pub const NAME: &str = "embedded.board_s3";' in source
             and 'pub const RENDERER: &str = "pill_software_renderer";' in source
-            and 'pub const TRIPLE: Option<&str> = Some("xtensa-esp32s3-espidf");'
-            in source
-            and 'pub const ON_UNSUPPORTED: &str = "degrade";' in source,
+            and 'pub const TRIPLE: Option<&str> = Some("xtensa-esp32s3-espidf");' in source
+            and 'pub const ON_UNSUPPORTED: &str = "refuse";' in source
+            and 'pub const ACCEPT_FALLBACKS: &[&str] = &["skip_fullscreen_pass"];' in source,
         )
-        profile_source = build_targets.build_static_profile_field(
-            build_targets.selected_build_target(project, "board_s3_psram"),
-            build_targets.resolved_render_profile(
-                build_targets.selected_build_target(project, "board_s3_psram")
-            ),
-        )
+        host_source = build_targets.build_build_target_source(host)
         expect(
             failures,
-            "the bundle carries the board's whole profile with the overrides applied",
-            'name: "esp32s3_psram".to_string()' in profile_source
-            and "pill_renderer_api::profile::ShadingTier::Gouraud" in profile_source
-            and "max_resolution: (240, 280)" in profile_source
-            and "surface_budget_bytes: Some(262144)" in profile_source
-            and "pill_renderer_api::profile::RenderProfile {" in profile_source,
-        )
-        expect(
-            failures,
-            "the board decides the profile, not the target",
-            "pill_renderer_api::profile::DoubleBuffering::PsramFramebuffer"
-            in profile_source,
-        )
-        expect(
-            failures,
-            "the generated module carries the accepted fallbacks",
-            'pub const ACCEPT_FALLBACKS: &[&str] = &["skip_fullscreen_pass"];'
-            in build_targets.build_build_target_source(
-                build_targets.selected_build_target(project, "board_s3")
-            ),
-        )
-        desktop_source = build_targets.build_build_target_source(
-            build_targets.selected_build_target(project, "desktop")
-        )
-        expect(
-            failures,
-            "a target that names no triple emits None for it and no profile",
-            "pub const TRIPLE: Option<&str> = None;" in desktop_source
-            and build_targets.build_static_profile_field(
-                build_targets.selected_build_target(project, "desktop"),
-                build_targets.resolved_render_profile(
-                    build_targets.selected_build_target(project, "desktop")
-                ),
-            )
-            == "None",
+            "a build that names no triple emits None for it",
+            "pub const TRIPLE: Option<&str> = None;" in host_source,
         )
         expect(
             failures,
@@ -324,7 +259,6 @@ def main() -> int:
             build_targets.build_build_target_source(None) == "",
         )
 
-        selected = build_targets.selected_build_target(project, "board_s3")
         with_module = build_targets.build_library_source(
             "pill_shipping_bundle",
             "Board S3",
@@ -333,7 +267,8 @@ def main() -> int:
             "p",
             build_targets.repository_root() / "build" / "pill_shipping_bundle",
             build_targets.repository_root() / "modules",
-            build_target=selected,
+            build_target=s3,
+            render_profile=build_targets.resolved_render_profile(project, s3),
         )
         without_module = build_targets.build_library_source(
             "pill_shipping_bundle",
@@ -346,9 +281,9 @@ def main() -> int:
         )
         expect(
             failures,
-            "a bundle generated for a target carries its module",
+            "a bundle generated for a build carries it, under its full spelling",
             "pub mod build_target {" in with_module
-            and 'pub const NAME: &str = "board_s3";' in with_module,
+            and 'pub const NAME: &str = "embedded.board_s3";' in with_module,
         )
         expect(
             failures,
@@ -356,36 +291,23 @@ def main() -> int:
             "pub mod build_target {" not in without_module,
         )
 
+        # The build: a build's name is told from a triple by its frontend, and
+        # is swapped for the triple cargo takes.
         expect(
             failures,
-            "the build finds a declared target's triple",
-            build_shipping.build_target_triple(
-                build_shipping.declared_build_target(project, "board_s3_psram")
-            )
-            == "xtensa-esp32s3-espidf",
+            "a build is told from a triple by its frontend",
+            build_shipping.names_a_build_target("embedded.board_s3")
+            and build_shipping.names_a_build_target("standalone")
+            and not build_shipping.names_a_build_target("riscv32imac-esp-espidf"),
         )
         expect(
             failures,
-            "a name the project does not declare is not a target",
-            build_shipping.declared_build_target(project, "board_c3") is None,
-        )
-        expect(
-            failures,
-            "a target that builds for the host keeps its entry and names no triple",
-            build_shipping.declared_build_target(project, "desktop") is not None
-            and build_shipping.build_target_triple(
-                build_shipping.declared_build_target(project, "desktop")
-            )
-            is None,
-        )
-        expect(
-            failures,
-            "the name is swapped for the triple on the command line",
+            "the build's name is swapped for the triple on the command line",
             build_shipping.replace_target_argument(
                 [
                     "--no-default-features",
                     "--target",
-                    "board_s3",
+                    "embedded.board_s3",
                     "--features",
                     "shipping",
                 ],
@@ -401,10 +323,8 @@ def main() -> int:
         )
         expect(
             failures,
-            "a target that builds for the host leaves no target flag",
-            build_shipping.replace_target_argument(
-                ["--target=desktop", "--release"], None
-            )
+            "a build that names no triple leaves no target flag",
+            build_shipping.replace_target_argument(["--target=standalone", "--release"], None)
             == ["--release"],
         )
 
@@ -416,21 +336,21 @@ def main() -> int:
                 "--features",
                 "shipping",
                 "--target",
-                "board_c6",
+                "embedded.board_c6",
             ]
         )
         expect(
             failures,
-            "a build asked for a target by name builds that target's triple",
+            "a build asked for by name builds the triple its board states",
             request.target == "riscv32imac-esp-espidf"
-            and request.build_target == "board_c6"
+            and request.build_target == "embedded.board_c6"
             and request.shipping,
         )
         expect(
             failures,
             "the resolved arguments carry the triple, never the name",
             "riscv32imac-esp-espidf" in request.arguments
-            and "board_c6" not in request.arguments,
+            and "embedded.board_c6" not in request.arguments,
         )
 
         host_request = build_shipping.resolve_build_request(
@@ -441,18 +361,65 @@ def main() -> int:
                 "--features",
                 "shipping",
                 "--target",
-                "desktop",
+                "standalone",
             ]
         )
         expect(
             failures,
-            "a target that builds for the host resolves to no triple",
+            "a build that names no triple resolves to none",
             host_request.target is None
-            and host_request.build_target == "desktop"
+            and host_request.build_target == "standalone"
             and "--target" not in host_request.arguments
             and not any(
                 argument.startswith("--target=") for argument in host_request.arguments
             ),
+        )
+
+        # The chip is the board's: `riscv32imac-esp-espidf` fits three chips, and
+        # `esp-idf-sys` refuses to guess, so the board that builds for the triple
+        # names it.
+        identity = build_shipping.board_identity(
+            build_targets.repository_root(), "xiao_esp32c6"
+        )
+        expect(
+            failures,
+            "a board states its own triple and chip",
+            identity.get("triple") == "riscv32imac-esp-espidf"
+            and identity.get("chip") == "esp32c6",
+        )
+        previous_board = os.environ.get(build_shipping.EMBEDDED_BOARD_ENV)
+        previous_mcu = os.environ.pop("MCU", None)
+        try:
+            os.environ[build_shipping.EMBEDDED_BOARD_ENV] = "xiao_esp32c6"
+            c6_environment = build_shipping.embedded_cargo_environment(
+                build_targets.repository_root(),
+                "riscv32imac-esp-espidf",
+                root / "c6-target",
+                build_shipping.EMBEDDED_PROFILE,
+            )
+            os.environ[build_shipping.EMBEDDED_BOARD_ENV] = "xiao_esp32s3"
+            other_triple = build_shipping.embedded_cargo_environment(
+                build_targets.repository_root(),
+                "riscv32imac-esp-espidf",
+                root / "s3-target",
+                build_shipping.EMBEDDED_PROFILE,
+            )
+        finally:
+            if previous_board is None:
+                os.environ.pop(build_shipping.EMBEDDED_BOARD_ENV, None)
+            else:
+                os.environ[build_shipping.EMBEDDED_BOARD_ENV] = previous_board
+            if previous_mcu is not None:
+                os.environ["MCU"] = previous_mcu
+        expect(
+            failures,
+            "the embedded build names the chip its board states",
+            c6_environment.get("MCU") == "esp32c6",
+        )
+        expect(
+            failures,
+            "a board that builds for another triple names no chip",
+            "MCU" not in other_triple,
         )
 
         # The capability check runs before anything is generated or compiled:
@@ -488,7 +455,7 @@ def main() -> int:
                 "--features",
                 "shipping",
                 "--target",
-                "board_c6",
+                "embedded.board_c6",
             ]
         )
         real_run = build_shipping.subprocess.run
@@ -510,7 +477,8 @@ def main() -> int:
                 and build_shipping.SHADER_CHECK_PACKAGE in commands[0]
                 and build_shipping.SHADER_CHECK_BIN in commands[0]
                 and "--target" in commands[0]
-                and commands[0][commands[0].index("--target") + 1] == "board_c6"
+                and commands[0][commands[0].index("--target") + 1] == "embedded.board_c6"
+                and "--board-config" not in commands[0]
                 and commands[0][commands[0].index("--project") + 1] == expected_tail
                 and build_shipping.RESOLVED_PLAN_FILE
                 in commands[0][commands[0].index("--plan") + 1],
@@ -534,7 +502,7 @@ def main() -> int:
         finally:
             build_shipping.subprocess.run = real_run
 
-        plan_json = '{"target": "board_c6", "profile": {"name": "esp32c6"}, "materials": []}'
+        plan_json = '{"target": "embedded.board_c6", "profile": {"name": "esp32c6"}, "materials": []}'
         plan_source = build_targets.build_resolved_plan_source(plan_json)
         expect(
             failures,
@@ -578,7 +546,7 @@ def main() -> int:
             failures,
             "a bundle generated with a plan carries it",
             "pub mod resolved_plan {" in with_plan
-            and 'pub const JSON: &str = r#"{"target": "board_c6"' in with_plan,
+            and 'pub const JSON: &str = r#"{"target": "embedded.board_c6"' in with_plan,
         )
 
         # Each board is built from the shared SDK settings plus its own: both S3

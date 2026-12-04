@@ -151,6 +151,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+# Third-party
+import yaml
+
+# The devops package, for the settings resolver every shipping tool calls.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core import settings_tool  # noqa: E402
+
 # The analysis report uses box-drawing glyphs and a check mark; Windows
 # defaults stdout to the ANSI codepage (cp1252), which cannot encode them, so
 # force UTF-8 on any stream that supports reconfiguration (Python 3.7+).
@@ -220,14 +227,16 @@ EMBEDDED_TARGET_DIR_ENV = "PILL_EMBEDDED_TARGET_DIR"
 # the newest image at the same path. Override with this environment variable.
 ARTIFACTS_DIR_ENV = "PILL_ARTIFACTS_DIR"
 
-# The chip each embedded triple builds for. `riscv32imac-esp-espidf` fits the
-# ESP32-H2, -C5 and -C6, so `esp-idf-sys` refuses to guess and needs `MCU`
-# named; the C6 is the board this project targets. A triple missing here is
-# left to the caller's environment.
-CHIP_BY_TARGET = {
-    "riscv32imac-esp-espidf": "esp32c6",
-    "xtensa-esp32s3-espidf": "esp32s3",
-}
+# The frontends a build target is grouped under, as `project_settings.yaml`
+# spells them. A `--target` value that starts with one of these names a build
+# rather than a triple.
+BUILD_FRONTENDS = ("standalone", "web", "embedded")
+
+# The chip each embedded triple builds for lives in the board's own
+# `board.yaml`: `riscv32imac-esp-espidf` fits the ESP32-H2, -C5 and -C6, so
+# `esp-idf-sys` refuses to guess and needs `MCU` named. A board whose triple is
+# not the one being built says nothing about it.
+BOARD_IDENTITY_FILE_NAME = "board.yaml"
 
 # Where the board settings live. Each board has a folder of its own here, holding
 # its `sdk_config` and its partition layout (`memory_partitions_config.csv`); the
@@ -270,6 +279,22 @@ def embedded_board() -> str:
 def embedded_board_directory(repository_root: Path) -> Path:
     """The folder holding this board's settings, defaults file and layout."""
     return repository_root / EMBEDDED_BOARD_CONFIGS_DIRECTORY / embedded_board()
+
+
+def board_identity(repository_root: Path, board: str) -> Dict[str, str]:
+    """One board folder's `board.yaml`: the triple it builds for and its chip.
+
+    An unreadable or absent file reports nothing, so a caller falls back to its
+    own environment rather than failing a build over a file it does not need.
+    """
+    path = repository_root / EMBEDDED_BOARD_CONFIGS_DIRECTORY / board / BOARD_IDENTITY_FILE_NAME
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return {}
+    if not isinstance(document, dict):
+        return {}
+    return {str(key): str(value) for key, value in document.items()}
 
 
 def embedded_partition_csv(repository_root: Path) -> Path:
@@ -656,8 +681,10 @@ def embedded_cargo_environment(
     """
     environment: Dict[str, str] = {}
     # A triple that fits more than one chip needs the chip named; an explicit
-    # `MCU` in the environment wins.
-    mcu = CHIP_BY_TARGET.get(target)
+    # `MCU` in the environment wins. The chip is the board's, and only a board
+    # that builds for this triple can name it.
+    identity = board_identity(repository_root, embedded_board())
+    mcu = identity.get("chip") if identity.get("triple") == target else None
     if mcu and "MCU" not in os.environ:
         environment["MCU"] = mcu
     # An espidf image links through `ldproxy`, which rewrites the linker
@@ -1382,18 +1409,19 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         resolve_project_root(repository_root, project_path) if project_path else None
     )
     target = extract_target(arguments)
-    # A `--target` value may name one of the project's build targets instead of a
-    # triple. The map exists so two boards can share one triple - the ESP32-S3
-    # with and without PSRAM both build for `xtensa-esp32s3-espidf` - so a name
-    # is the only stable way to choose between them.
+    # A `--target` value may name one of the project's builds instead of a
+    # triple, spelled `<frontend>[.<name>]` - `embedded.c6`, or `embedded` for
+    # the frontend's shared settings. A build is what separates two boards that
+    # share a triple (the ESP32-S3 with and without PSRAM both build for
+    # `xtensa-esp32s3-espidf`), and the resolver is what says which board, triple
+    # and chip it is.
     build_target_name = ""
-    if target and project_root is not None:
-        selected = declared_build_target(project_root, target)
-        if selected is not None:
-            build_target_name = target
-            target = build_target_triple(selected)
-            arguments = replace_target_argument(arguments, target)
-            select_board(selected)
+    if target and project_root is not None and names_a_build_target(target):
+        selected = resolved_build_target(repository_root, project_root, target)
+        build_target_name = target
+        target = selected["triple"]
+        arguments = replace_target_argument(arguments, target)
+        select_board(selected)
     arguments = apply_shipping_host_default(arguments, project_root, target)
 
     requested_features = collect_requested_features(arguments)
@@ -1492,9 +1520,9 @@ def run_capability_check(request: BuildRequest) -> int:
     where the build was started. A project that declares no targets has no
     profile to check against, and nothing to decide, so it passes.
 
-    The target's limits come from a board folder, which is the board this build
-    selected: its `board:`, `PILL_EMBEDDED_BOARD`, or the default board. The
-    check is told that folder rather than deriving it, so the profile, the SDK
+    The target's limits come from the one settings resolution, which is the same
+    one the bundle is generated from: the check is told the project and the
+    build, and reads the board and the profile itself, so the profile, the SDK
     settings and the flash layout always describe one board.
 
     The resolved plan is written beside the build's metadata, and the generator
@@ -1520,8 +1548,6 @@ def run_capability_check(request: BuildRequest) -> int:
         str(request.project_root),
         "--target",
         request.build_target,
-        "--board-config",
-        str(embedded_board_directory(request.repository_root)),
         "--plan",
         str(plan),
     ]
@@ -1958,38 +1984,46 @@ def extract_target(arguments: List[str]) -> Optional[str]:
     return None
 
 
-def declared_build_target(project_root: Path, name: str) -> Optional[Dict[str, object]]:
-    """Returns the project's `targets:` entry `name`, or None when the project
-    declares no target of that name.
+def names_a_build_target(value: str) -> bool:
+    """Whether a `--target` value names a project build rather than a triple.
 
-    The whole entry comes back rather than its triple, because a target may
-    build for the host and name no triple at all; only the caller can tell that
-    apart from a name that is not a target. The generator validates the entry
-    and writes it into the bundle, so a target's keys have one checker.
+    A build is `<frontend>` or `<frontend>.<name>`; a triple carries dashes and
+    never starts with a frontend name, so the two spellings cannot be confused.
     """
-    settings = load_project_settings(project_root)
-    targets = settings.get("targets")
-    entry = targets.get(name) if isinstance(targets, dict) else None
-    return entry if isinstance(entry, dict) else None
+    return value.split(".", 1)[0] in BUILD_FRONTENDS
 
 
-def build_target_triple(entry: Dict[str, object]) -> Optional[str]:
-    """Returns the triple a target entry builds for, or None for the host."""
-    triple = entry.get("triple")
-    return triple.strip() if isinstance(triple, str) and triple.strip() else None
+def resolved_build_target(
+    repository_root: Path, project_root: Path, name: str
+) -> Dict[str, object]:
+    """The build `name` describes, as the settings resolver reports it.
+
+    The resolver is the one reader of a project's settings, so the build takes
+    the target's board and triple from it instead of a map of its own.
+    """
+    try:
+        report = settings_tool.resolve_build(repository_root, project_root, name)
+    except ValueError as error:
+        raise BuildRequestError(str(error)) from error
+    return {
+        "name": name,
+        "board": report.get("board"),
+        "triple": report.get("triple"),
+        "chip": report.get("chip"),
+    }
 
 
-def select_board(entry: Dict[str, object]) -> None:
+def select_board(selected: Dict[str, object]) -> None:
     """Points the build at the board a target names, unless the caller named one.
 
-    A target's `board:` is the folder under
+    A target's board is the folder under
     `modules/frontends/pill_embedded/res/board_configs/` whose `sdk_config` and
-    layout the image is built with, and whose name reaches
-    the project's own build script as `PILL_EMBEDDED_BOARD` - that is how the
-    project knows which pins its panel is wired to. The environment wins over the
-    target, because it is the caller's deliberate override for one build.
+    layout the image is built with, and whose name reaches the project's own
+    build script as `PILL_EMBEDDED_BOARD` - that is how the project knows which
+    pins its panel is wired to. The environment wins over the target, because it
+    is the caller's deliberate override for one build.
     """
-    board = entry.get("board")
+    board = selected.get("board")
     if not isinstance(board, str) or not board.strip():
         return
     board = board.strip()

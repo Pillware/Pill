@@ -1,6 +1,4 @@
-# The cube example's device build. No module is listed: the project registers
-# the renderer's data itself when built with `rendering`, and without it the
-# serial console is the only output.
+# The cube example's device build.
 
 name: "Cube ESP32"
 build_binary_name: "CubeEsp32Rust"
@@ -12,70 +10,79 @@ description: "The cube example for the ESP32-C6: logs hello, and with rendering 
 engine:
   frame_breakdown: true
 
-modules: {}
+# The renderer's data crate and the renderer that draws with it. Which renderer
+# a build links is the module list's answer, so every build links the same pair;
+# the targets below say which board each one is for.
+modules:
+  pill_rendering:
+    enabled: true
+  pill_software_renderer:
+    enabled: true
 
-# Every target builds the same cube; they differ in the board and in the tier a
-# material without its own request draws at, which makes a flat-against-Gouraud
-# comparison one build apart. `board:` names the folder under
-# `modules/frontends/pill_embedded/res/board_configs/` that the build takes its
-# settings and its render profile from, and `build.rs` reads the same name for
-# the pins; a target that builds for a device always names one. `c6_gouraud` and
-# `c6_strips` build the DevKitC with one limit changed. The panel is 240x280, so
-# every target raises the profile's largest surface from the 240x240 it assumes.
-targets:
-  c6:
-    triple: riscv32imac-esp-espidf
-    board: esp32_c6_devkitc_1_n8
-    renderer: pill_software_renderer
-    profile_overrides:
-      max_resolution: [240, 280]
-  # Seeed's XIAO ESP32C6: 4 MB of flash and the panel on the D pads. The board
-  # folder carries those differences and the pins `build.rs` picks.
-  c6_xiao:
-    triple: riscv32imac-esp-espidf
-    board: xiao_esp32c6
-    renderer: pill_software_renderer
-    profile_overrides:
-      max_resolution: [240, 280]
-  c6_gouraud:
-    triple: riscv32imac-esp-espidf
-    board: esp32_c6_devkitc_1_n8
-    renderer: pill_software_renderer
-    profile_overrides:
-      max_resolution: [240, 280]
-      default_tier: gouraud
-  # The same board handing the frame over in bands instead of whole, for the
-  # comparison against the whole-frame path.
-  c6_strips:
-    triple: riscv32imac-esp-espidf
-    board: esp32_c6_devkitc_1_n8
-    renderer: pill_software_renderer
-    profile_overrides:
-      max_resolution: [240, 280]
-      double_buffering: internal_strips
-  # The S3 XIAO, with and without PSRAM. `s3` builds the `xiao_esp32s3` folder,
-  # which leaves PSRAM off and carries no second buffer; `s3_psram` builds
-  # `xiao_esp32s3_psram`, which turns PSRAM on and carries the second buffer
-  # that draws per pixel.
-  s3:
-    triple: xtensa-esp32s3-espidf
-    board: xiao_esp32s3
-    renderer: pill_software_renderer
-    profile_overrides:
-      max_resolution: [240, 280]
-  s3_psram:
-    triple: xtensa-esp32s3-espidf
-    board: xiao_esp32s3_psram
-    renderer: pill_software_renderer
-    profile_overrides:
-      max_resolution: [240, 280]
-  # Seeed's XIAO ESP32S3: the same six `D` pads as the C6 XIAO, 8 MB of flash and
-  # PSRAM. The board folder carries the console move, the PSRAM settings and the
-  # partition layout. Its PSRAM profile draws a whole frame rather than bands,
-  # so this builds the same image as `s3_psram`.
-  s3_xiao:
-    triple: xtensa-esp32s3-espidf
-    board: xiao_esp32s3_psram
-    renderer: pill_software_renderer
-    profile_overrides:
-      max_resolution: [240, 280]
+# Every target builds the same cube; they differ in the board and in the values
+# the renderer draws with, which makes a flat-against-Gouraud comparison one
+# build apart. `device.board` names the folder under
+# `modules/frontends/pill_embedded/res/board_configs/` whose settings and
+# `board.yaml` the build reads, and `build.rs` reads the same name for the
+# pins; an embedded target always names one. `c6_gouraud` and `c6_strips` build
+# the DevKitC with one value changed. The panel is 240x280, so every target
+# raises the renderer's largest surface from the 240x240 the board assumes.
+build_target_overrides:
+  embedded:
+    targets:
+      c6:
+        device:
+          board: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      # Seeed's XIAO ESP32C6: 4 MB of flash and the panel on the D pads. The
+      # board folder carries those differences and the pins `build.rs` picks.
+      c6_xiao:
+        device:
+          board: xiao_esp32c6
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      c6_gouraud:
+        device:
+          board: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+            default_tier: gouraud
+      # The same board handing the frame over in bands instead of whole, for the
+      # comparison against the whole-frame path.
+      c6_strips:
+        device:
+          board: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+            double_buffering: internal_strips
+      # The S3 XIAO, with and without PSRAM. `s3` builds the `xiao_esp32s3`
+      # folder, which leaves PSRAM off and carries no second buffer;
+      # `s3_psram` builds `xiao_esp32s3_psram`, which turns PSRAM on and carries
+      # the second buffer that draws per pixel.
+      s3:
+        device:
+          board: xiao_esp32s3
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      s3_psram:
+        device:
+          board: xiao_esp32s3_psram
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      # Seeed's XIAO ESP32S3: the same six `D` pads as the C6 XIAO, 8 MB of flash
+      # and PSRAM. The board folder carries the console move, the PSRAM settings
+      # and the partition layout. Its PSRAM profile draws a whole frame rather
+      # than bands, so this builds the same image as `s3_psram`.
+      s3_xiao:
+        device:
+          board: xiao_esp32s3_psram
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]

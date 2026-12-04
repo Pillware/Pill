@@ -5594,15 +5594,19 @@ fn capture_project_settings(host: &pill_development_host::DevHost) -> ProjectSet
                         .map(|value| value.value.clone())
                         .unwrap_or_else(|| spec.default.value()),
                 ),
-                provenance: match imported.map(|value| value.source) {
+                provenance: match imported.map(|value| value.source.clone()) {
                     Some(pill_engine_core::SettingSource::Project) => SettingProvenance::Project,
                     Some(pill_engine_core::SettingSource::Local) => SettingProvenance::Local,
                     Some(pill_engine_core::SettingSource::Environment) => {
                         SettingProvenance::Environment
                     }
-                    Some(pill_engine_core::SettingSource::Default) | None => {
-                        SettingProvenance::Default
-                    }
+                    // The tab reads the base documents only, so a build layer
+                    // cannot reach it yet; the editor's overlay stage gives the
+                    // view a layer of its own.
+                    Some(pill_engine_core::SettingSource::Board(_))
+                    | Some(pill_engine_core::SettingSource::Target(_))
+                    | Some(pill_engine_core::SettingSource::Default)
+                    | None => SettingProvenance::Default,
                 },
             });
         }

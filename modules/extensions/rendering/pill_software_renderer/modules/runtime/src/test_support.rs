@@ -8,7 +8,7 @@
 //!
 //! # Design
 //!
-//! A board's numbers live in that board's `render_profile.yaml`, because a
+//! A board's numbers live in that board's `pill_software_renderer.yaml`, because a
 //! board is what they describe. The desktop reference is nobody's board: no
 //! board folder carries it and no build ships it, so it exists here, beside the
 //! tests that need a target that refuses nothing. The numbers say the same
@@ -27,7 +27,7 @@ use pill_renderer_api::profile::{
 /// These fixtures describe *shapes* the renderer must handle - a board that can
 /// barely draw, one with an FPU, one with PSRAM - and their numbers are round
 /// on purpose: the numbers a real board draws with live in its
-/// `render_profile.yaml`, not in a test.
+/// `pill_software_renderer.yaml`, not in a test.
 pub(crate) fn narrow_profile() -> RenderProfile {
     RenderProfile {
         name: "narrow".to_string(),

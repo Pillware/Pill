@@ -146,6 +146,28 @@ entries, so one file answers what a run loads and how it behaves; the
 resolution order is the declared default, the file, `project_settings.local.yaml`
 and a `PILL__` environment variable.
 
+A project that builds for a board - or for one frontend only - writes those
+values under `build_target_overrides:`, grouped by frontend, and names the board
+there:
+
+```yaml
+build_target_overrides:
+  embedded:
+    targets:
+      c6:
+        device:
+          board: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+```
+
+Nothing under `devops/` reads that file itself: `modules/hosting/pill_settings`
+is the one resolver, and `build_shipping.py`, the bundle generator and the
+capability check ask it - `resolve` for a build's values and identity, `list`
+for every key the file accepts (`tools/run_pill.py --list-settings` prints the
+same list). The rule behind it is in `AGENTS.md`, "Settings".
+
 `res/editor/` is editor-only content: game packs never carry it. The pipeline
 is described in `AGENTS.md` ("The theme pipeline"), and
 `tests/test_ui_theme.py` proves the game half end to end while

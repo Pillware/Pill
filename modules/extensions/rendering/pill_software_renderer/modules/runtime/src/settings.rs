@@ -1,0 +1,219 @@
+//! The software renderer's settings: what a build declares about the device it
+//! draws on, and what a project may choose.
+//!
+//! # Responsibilities
+//!
+//! - Declare [`SOFTWARE_RENDERER_SETTINGS`], the entry
+//!   `modules.pill_software_renderer` in a project's settings file, as one
+//!   [`ModuleSettingsSchema`].
+//! - Split the entry into the choices a project may make and the capabilities
+//!   only a board may state.
+//!
+//! # Design
+//!
+//! A board folder holds its renderer's numbers in `pill_software_renderer.yaml`,
+//! and these keys are exactly that file: every value the profile used to carry
+//! is one flat setting here, so the board, a project and a build target write
+//! the same names and one resolution reads them.
+//!
+//! The entry is written as a constant rather than derived, because the derive
+//! spells one scalar per field and a profile has lists and a table. Every row
+//! applies at build time: these values decide what the renderer compiles and
+//! what a bundle bakes, never something a running frame changes.
+//!
+//! A capability - what the hardware can do - is marked board-only, so a project
+//! that writes one is refused: a project cannot give a chip a feature it does
+//! not have. A choice is what a project or a target may set to make the same
+//! board draw differently.
+
+// External crates
+use pill_engine::{ModuleSettingsSchema, SettingDefault, SettingSpec};
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// The entry these settings sit in.
+pub const MODULE: &str = "pill_software_renderer";
+
+/// What a target does with a requirement its capabilities cannot meet, when
+/// neither the board nor the project says.
+pub const DEFAULT_ON_UNSUPPORTED: &str = "degrade";
+
+/// The software renderer's settings, as a project's file and a board folder
+/// write them.
+///
+/// The entry's name is written out here rather than taken from [`MODULE`]
+/// because the settings index reads a schema's name from the literal: a scan
+/// cannot evaluate a constant, and a name it could not read would list these
+/// settings under nothing.
+pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::new(
+    "pill_software_renderer",
+    &[
+        SettingSpec::enabled(),
+        // ---------------------------------------------------------------
+        // Choices: what a project or a build target may set.
+        // ---------------------------------------------------------------
+        SettingSpec::new(
+            "",
+            "default_tier",
+            SettingDefault::Text("flat"),
+            "The tier a material without its own request draws at: `flat`, `gouraud` or `per_pixel`.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "max_resolution",
+            SettingDefault::List(&[]),
+            "The largest surface the renderer draws, as `[width, height]`. Empty takes the panel's own size.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "ram_budget_bytes",
+            SettingDefault::Integer(0),
+            "Free heap for everything the renderer keeps, in bytes, once a board has been measured; 0 means unmeasured.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "texture_ram_budget_bytes",
+            SettingDefault::Integer(0),
+            "The part of the RAM budget textures may use, in bytes; 0 means unmeasured.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "surface_budget_bytes",
+            SettingDefault::Integer(0),
+            "The largest run of free memory the renderer's own surface must fit in, in bytes; 0 means unmeasured.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "double_buffering",
+            SettingDefault::Text("unavailable"),
+            "How the panel is fed: `psram_framebuffer` for a second whole frame, `internal_strips` for staging bands, or `unavailable`.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "max_extra_outputs",
+            SettingDefault::Integer(0),
+            "How many colour outputs one pass may write beside its target.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "depth_bits",
+            SettingDefault::Integer(16),
+            "How many bits the depth buffer has.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "on_unsupported",
+            SettingDefault::Text(DEFAULT_ON_UNSUPPORTED),
+            "What a build does with something the board cannot draw: `degrade` to a fallback, or `refuse` the build.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "accept_fallbacks",
+            SettingDefault::List(&[]),
+            "The fallbacks this build accepts beyond the ones allowed by default, by name.",
+        )
+        .with_timing(pill_engine::ApplyTiming::Build),
+        // ---------------------------------------------------------------
+        // Capabilities: what the board's hardware can do.
+        // ---------------------------------------------------------------
+        SettingSpec::new(
+            "",
+            "tiers",
+            SettingDefault::List(&["flat"]),
+            "The shading tiers the hardware can draw, cheapest first.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "pass_kinds",
+            SettingDefault::List(&["Geometry"]),
+            "The kinds of pass the hardware can run: `Geometry`, `Fullscreen` or `Skybox`.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "offscreen_formats",
+            SettingDefault::List(&[]),
+            "The offscreen colour formats the hardware can render into, ascending by precision: `rgba8` or `rgba16f`.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "offscreen_memory",
+            SettingDefault::Text("unavailable"),
+            "Where an offscreen target's bytes live, once the board has room for one.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "filtering",
+            SettingDefault::Text("nearest"),
+            "How textures are sampled: `nearest` or `bilinear`.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "mipmaps",
+            SettingDefault::Bool(false),
+            "Whether mipmaps are kept and sampled.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "cubemaps",
+            SettingDefault::Bool(false),
+            "Whether a cubemap may be sampled.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "skybox",
+            SettingDefault::Text("clear_or_gradient"),
+            "How well the sky is drawn: `clear_or_gradient` or `per_pixel`.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "fullscreen_downscale_at_least",
+            SettingDefault::Integer(1),
+            "The smallest downscale a fullscreen pass may run at: 1 for any, 2 for half resolution or less.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "ray_tracing",
+            SettingDefault::Bool(false),
+            "Whether the hardware traces rays.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+        SettingSpec::new(
+            "",
+            "shader_features",
+            SettingDefault::EmptyTable,
+            "The shader features the hardware runs: `derivatives`, `discard` and `storage_buffers`.",
+        )
+        .with_board_only()
+        .with_timing(pill_engine::ApplyTiming::Build),
+    ],
+);

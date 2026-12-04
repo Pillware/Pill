@@ -1,0 +1,1242 @@
+//! Build targets: the per-build overrides a project writes, and the layers one
+//! build resolves.
+//!
+//! # Responsibilities
+//!
+//! - Reads `build_target_overrides:` ([`BuildTargetOverrides`]): the three
+//!   frontends, each with the settings every build of it shares (`general:`)
+//!   and one document per named target (`targets:`).
+//! - Holds one project file as a base document plus its overrides
+//!   ([`ProjectSettingsDocument`]).
+//! - Names a build ([`BuildTargetId`]): a frontend, and the target's name when
+//!   one is selected, spelled `<frontend>` or `<frontend>.<name>`.
+//! - Reads the `device:` entry ([`DeviceSettings`]) that a device build writes,
+//!   which picks the board folder the build resolves against.
+//!
+//! # Design
+//!
+//! An overlay is a sparse settings tree, so it is a [`SettingsDocument`] like
+//! any other file: `host:`, `engine:`, `editor:` and `modules:` mean there what
+//! they mean in the base file, and the resolution merges them key by key.
+//! What this module adds is the structure around them - which frontend a
+//! document belongs to, which target, and the `device:` entry only a device
+//! build may write - and the refusals for the shape that came before
+//! `build_target_overrides:`.
+//!
+//! Nothing here reads a file: a caller hands in the parsed YAML, and the board
+//! lookup that turns `device.board` into a document sits with the host, which
+//! knows where the engine's board folders are.
+
+// Standard library
+use std::fmt;
+
+// Current crate
+use super::project::{SettingsDocument, SettingsDocumentError};
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// The key that holds a project's per-build overrides.
+pub const BUILD_TARGET_OVERRIDES_KEY: &str = "build_target_overrides";
+
+/// The key the old shape wrote its targets under. Refused, never read.
+pub const LEGACY_TARGETS_KEY: &str = "targets";
+
+/// The entry a device build writes to name its board.
+pub const DEVICE_ENTRY: &str = "device";
+
+/// The two keys a frontend section holds.
+pub const FRONTEND_SECTION_KEYS: [&str; 2] = ["general", "targets"];
+
+/// The name a target may not take: it already means the frontend's shared
+/// settings.
+pub const GENERAL_SECTION: &str = "general";
+
+// =============================================================================
+// Frontend
+// =============================================================================
+
+/// The frontend a build runs on: the three kinds of artifact a project makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Frontend {
+    /// A native program and the development host: the default build.
+    Standalone,
+    /// A WebAssembly module and the page that loads it.
+    Web,
+    /// An ESP-IDF image for a board.
+    Embedded,
+}
+
+impl Frontend {
+    /// Every frontend, in the order the documentation names them.
+    pub const ALL: [Frontend; 3] = [Frontend::Standalone, Frontend::Web, Frontend::Embedded];
+
+    /// The frontend's name, which is also its key under
+    /// `build_target_overrides:`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Frontend::Standalone => "standalone",
+            Frontend::Web => "web",
+            Frontend::Embedded => "embedded",
+        }
+    }
+
+    /// The frontend a name spells, or `None` when it is another word.
+    pub fn parse(text: &str) -> Option<Self> {
+        Frontend::ALL
+            .into_iter()
+            .find(|frontend| frontend.as_str() == text)
+    }
+}
+
+impl fmt::Display for Frontend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+// =============================================================================
+// BuildTargetId
+// =============================================================================
+
+/// One build a project can resolve for: a frontend, and a named target under
+/// it when one is selected.
+///
+/// A build is spelled `<frontend>` for the frontend's shared settings or
+/// `<frontend>.<name>` for one named target, which is the spelling a `--build-target`
+/// argument takes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BuildTargetId {
+    /// The frontend this build runs on.
+    frontend: Frontend,
+    /// The named target, or `None` for the frontend's shared settings.
+    name: Option<String>,
+}
+
+impl BuildTargetId {
+    /// A build of `frontend`, for the named target `name` when one is given.
+    pub fn new(frontend: Frontend, name: Option<String>) -> Self {
+        Self { frontend, name }
+    }
+
+    /// The build a `<frontend>[.<name>]` spelling names.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the spelling, the frontend it should start
+    /// with, or the empty target name after the dot.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let (frontend, name) = match text.split_once('.') {
+            Some((frontend, name)) => (frontend, Some(name)),
+            None => (text, None),
+        };
+        let Some(frontend) = Frontend::parse(frontend) else {
+            return Err(format!(
+                "`{text}` does not name a frontend; a build target is `{}`, `{}`, `{}`, or one \
+                 of them followed by `.<target>`",
+                Frontend::Standalone.as_str(),
+                Frontend::Web.as_str(),
+                Frontend::Embedded.as_str()
+            ));
+        };
+        let name = match name {
+            Some(name) if name.trim().is_empty() => {
+                return Err(format!("`{text}` names no target after the dot"));
+            }
+            Some(name) => {
+                if name == GENERAL_SECTION {
+                    return Err(format!(
+                        "`{text}` names `{GENERAL_SECTION}`, which is the frontend's shared \
+                         settings; write `{frontend}` for those"
+                    ));
+                }
+                Some(name.to_string())
+            }
+            None => None,
+        };
+        Ok(Self { frontend, name })
+    }
+
+    /// The frontend this build runs on.
+    pub fn frontend(&self) -> Frontend {
+        self.frontend
+    }
+
+    /// The named target, when one is selected.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// This build without its target name: the frontend's shared settings.
+    pub fn shared(&self) -> Self {
+        Self {
+            frontend: self.frontend,
+            name: None,
+        }
+    }
+}
+
+impl fmt::Display for BuildTargetId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.frontend.as_str())?;
+        if let Some(name) = &self.name {
+            write!(formatter, ".{name}")?;
+        }
+        Ok(())
+    }
+}
+
+// =============================================================================
+// DeviceSettings
+// =============================================================================
+
+/// The `device:` entry: which board a device build is for, and how full its
+/// flash may get.
+///
+/// Only a device build writes one, and only under
+/// `build_target_overrides.embedded`, so a host build cannot name a board the
+/// build would never read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceSettings {
+    /// The board folder under `modules/frontends/pill_embedded/res/board_configs/`
+    /// whose settings this build resolves with.
+    board: Option<String>,
+    /// The percentage of the board's flash the image may fill before the build
+    /// fails.
+    flash_use_limit_percent: Option<u8>,
+}
+
+impl DeviceSettings {
+    /// The limit a build applies when the project names none, matching the
+    /// gate the shipping build has always enforced.
+    pub const DEFAULT_FLASH_USE_LIMIT_PERCENT: u8 = 90;
+
+    /// The board this build is for, when it names one.
+    pub fn board(&self) -> Option<&str> {
+        self.board.as_deref()
+    }
+
+    /// The flash limit this build applies: the project's, or the default.
+    pub fn flash_use_limit_percent(&self) -> u8 {
+        self.flash_use_limit_percent
+            .unwrap_or(Self::DEFAULT_FLASH_USE_LIMIT_PERCENT)
+    }
+
+    /// Whether this entry sets anything.
+    pub fn is_empty(&self) -> bool {
+        self.board.is_none() && self.flash_use_limit_percent.is_none()
+    }
+
+    /// Reads one `device:` mapping.
+    fn from_yaml_value(
+        path: &str,
+        value: serde_norway::Value,
+    ) -> Result<Self, SettingsDocumentError> {
+        let serde_norway::Value::Mapping(mapping) = value else {
+            return Err(SettingsDocumentError::new(format!(
+                "{path}: `{DEVICE_ENTRY}:` must be a mapping of `board:` and \
+                 `flash_use_limit_percent:`"
+            )));
+        };
+        let mut device = Self::default();
+        for (key, item) in mapping {
+            let serde_norway::Value::String(key) = key else {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}: a key under `{DEVICE_ENTRY}:` is not text"
+                )));
+            };
+            match key.as_str() {
+                "board" => {
+                    let serde_norway::Value::String(board) = item else {
+                        return Err(SettingsDocumentError::new(format!(
+                            "{path}.{DEVICE_ENTRY}.board: must be the name of a board folder"
+                        )));
+                    };
+                    if board.trim().is_empty() {
+                        return Err(SettingsDocumentError::new(format!(
+                            "{path}.{DEVICE_ENTRY}.board: names no board"
+                        )));
+                    }
+                    device.board = Some(board);
+                }
+                "flash_use_limit_percent" => {
+                    let percent = match item {
+                        serde_norway::Value::Number(number) => number.as_u64(),
+                        _ => None,
+                    };
+                    let Some(percent) = percent.filter(|percent| (1..=100).contains(percent))
+                    else {
+                        return Err(SettingsDocumentError::new(format!(
+                            "{path}.{DEVICE_ENTRY}.flash_use_limit_percent: must be a whole \
+                             number from 1 to 100"
+                        )));
+                    };
+                    device.flash_use_limit_percent = Some(percent as u8);
+                }
+                unknown => {
+                    return Err(SettingsDocumentError::new(format!(
+                        "{path}.{DEVICE_ENTRY}.{unknown}: `{DEVICE_ENTRY}:` holds `board:` and \
+                         `flash_use_limit_percent:`"
+                    )));
+                }
+            }
+        }
+        Ok(device)
+    }
+}
+
+// =============================================================================
+// Overlay
+// =============================================================================
+
+/// One layer a project writes for a frontend or a target: its settings, and
+/// for a device build the `device:` entry that picks its board.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overlay {
+    /// The settings this layer sets.
+    settings: SettingsDocument,
+    /// The `device:` entry, which only an embedded overlay may write.
+    device: DeviceSettings,
+}
+
+impl Overlay {
+    /// An overlay that sets nothing.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// The settings this layer sets.
+    pub fn settings(&self) -> &SettingsDocument {
+        &self.settings
+    }
+
+    /// The `device:` entry this layer writes.
+    pub fn device(&self) -> &DeviceSettings {
+        &self.device
+    }
+
+    /// Whether this layer sets nothing.
+    pub fn is_empty(&self) -> bool {
+        self.settings.is_empty() && self.device.is_empty()
+    }
+
+    /// Reads one layer, which must be a mapping of settings.
+    fn from_yaml_value(
+        path: &str,
+        frontend: Frontend,
+        value: serde_norway::Value,
+    ) -> Result<Self, SettingsDocumentError> {
+        if value.is_null() {
+            return Ok(Self::empty());
+        }
+        let serde_norway::Value::Mapping(mut mapping) = value else {
+            return Err(SettingsDocumentError::new(format!(
+                "{path}: must be a mapping of settings"
+            )));
+        };
+        // Step 1: the project's own keys, which no overlay may change.
+        for key in ["name", "build_binary_name"] {
+            if mapping.contains_key(serde_norway::Value::String(key.to_string())) {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}.{key}: the project's identity is not overridden per build"
+                )));
+            }
+        }
+        // Step 2: keys that would restructure the file instead of setting
+        // values.
+        for key in [BUILD_TARGET_OVERRIDES_KEY, LEGACY_TARGETS_KEY] {
+            if mapping.contains_key(serde_norway::Value::String(key.to_string())) {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}.{key}: overrides do not nest; write the build under \
+                     `{BUILD_TARGET_OVERRIDES_KEY}:` at the top of the file"
+                )));
+            }
+        }
+        // Step 3: the `device:` entry, which only a device build reads.
+        let device = match mapping.remove(serde_norway::Value::String(DEVICE_ENTRY.to_string())) {
+            Some(item) if frontend == Frontend::Embedded => {
+                DeviceSettings::from_yaml_value(path, item)?
+            }
+            Some(_) => {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}.{DEVICE_ENTRY}: only an embedded build names a device; move it under \
+                     `{BUILD_TARGET_OVERRIDES_KEY}.{}`",
+                    Frontend::Embedded.as_str()
+                )));
+            }
+            None => DeviceSettings::default(),
+        };
+        let settings = SettingsDocument::from_yaml_value(serde_norway::Value::Mapping(mapping))
+            .map_err(|error| SettingsDocumentError::new(format!("{path}: {error}")))?;
+        Ok(Self { settings, device })
+    }
+}
+
+// =============================================================================
+// FrontendOverrides
+// =============================================================================
+
+/// The overrides of one frontend: the settings every build of it shares, and
+/// one overlay per named target.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrontendOverrides {
+    /// What `general:` sets.
+    general: Overlay,
+    /// What `targets:` sets, one overlay per name the project chose, in the
+    /// order the file lists them.
+    targets: Vec<(String, Overlay)>,
+}
+
+impl FrontendOverrides {
+    /// What every build of this frontend shares.
+    pub fn general(&self) -> &Overlay {
+        &self.general
+    }
+
+    /// One named target's overlay, when the project declares it.
+    pub fn target(&self, name: &str) -> Option<&Overlay> {
+        self.targets
+            .iter()
+            .find(|(target, _)| target == name)
+            .map(|(_, overlay)| overlay)
+    }
+
+    /// Every named target, in the order the file lists them.
+    pub fn targets(&self) -> impl Iterator<Item = (&str, &Overlay)> {
+        self.targets
+            .iter()
+            .map(|(name, overlay)| (name.as_str(), overlay))
+    }
+
+    /// Whether this frontend sets nothing.
+    pub fn is_empty(&self) -> bool {
+        self.general.is_empty() && self.targets.is_empty()
+    }
+
+    /// Reads one frontend's section, which holds `general:` and `targets:`.
+    fn from_yaml_value(
+        path: &str,
+        frontend: Frontend,
+        value: serde_norway::Value,
+    ) -> Result<Self, SettingsDocumentError> {
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        let serde_norway::Value::Mapping(mapping) = value else {
+            return Err(SettingsDocumentError::new(format!(
+                "{path}: must be a mapping of `{GENERAL_SECTION}:` and `targets:`"
+            )));
+        };
+        let mut overrides = Self::default();
+        for (key, item) in mapping {
+            let serde_norway::Value::String(key) = key else {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}: a key is not text"
+                )));
+            };
+            match key.as_str() {
+                GENERAL_SECTION => {
+                    overrides.general = Overlay::from_yaml_value(
+                        &format!("{path}.{GENERAL_SECTION}"),
+                        frontend,
+                        item,
+                    )?;
+                }
+                LEGACY_TARGETS_KEY => {
+                    overrides.targets = Self::read_targets(
+                        &format!("{path}.{LEGACY_TARGETS_KEY}"),
+                        frontend,
+                        item,
+                    )?;
+                }
+                other => {
+                    return Err(SettingsDocumentError::new(format!(
+                        "{path}.{other}: a frontend holds `{GENERAL_SECTION}:` and `targets:`; \
+                         the settings of a build go in one of those"
+                    )));
+                }
+            }
+        }
+        Ok(overrides)
+    }
+
+    /// Reads the `targets:` map: one overlay per name the project chose.
+    fn read_targets(
+        path: &str,
+        frontend: Frontend,
+        value: serde_norway::Value,
+    ) -> Result<Vec<(String, Overlay)>, SettingsDocumentError> {
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        let serde_norway::Value::Mapping(mapping) = value else {
+            return Err(SettingsDocumentError::new(format!(
+                "{path}: must be a mapping of target names to their settings"
+            )));
+        };
+        let mut targets: Vec<(String, Overlay)> = Vec::with_capacity(mapping.len());
+        for (key, item) in mapping {
+            let serde_norway::Value::String(name) = key else {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}: a target name is not text"
+                )));
+            };
+            if name.trim().is_empty() {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}: a target has no name"
+                )));
+            }
+            if name == GENERAL_SECTION {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}.{name}: a target cannot be named `{GENERAL_SECTION}`; that name is \
+                     the frontend's shared settings"
+                )));
+            }
+            if targets.iter().any(|(existing, _)| *existing == name) {
+                return Err(SettingsDocumentError::new(format!(
+                    "{path}: `{name}` is declared twice"
+                )));
+            }
+            let overlay = Overlay::from_yaml_value(&format!("{path}.{name}"), frontend, item)?;
+            targets.push((name, overlay));
+        }
+        Ok(targets)
+    }
+}
+
+// =============================================================================
+// BuildTargetOverrides
+// =============================================================================
+
+/// A project's `build_target_overrides:`, in the order the file lists it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BuildTargetOverrides {
+    /// One section per frontend the project writes overrides for.
+    frontends: Vec<(Frontend, FrontendOverrides)>,
+}
+
+impl BuildTargetOverrides {
+    /// Overrides that change nothing.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// One frontend's overrides, when the project declares any.
+    pub fn frontend(&self, frontend: Frontend) -> Option<&FrontendOverrides> {
+        self.frontends
+            .iter()
+            .find(|(existing, _)| *existing == frontend)
+            .map(|(_, overrides)| overrides)
+    }
+
+    /// Every frontend the project writes overrides for, in file order.
+    pub fn frontends(&self) -> impl Iterator<Item = (Frontend, &FrontendOverrides)> {
+        self.frontends
+            .iter()
+            .map(|(frontend, overrides)| (*frontend, overrides))
+    }
+
+    /// Whether any frontend has overrides.
+    pub fn is_empty(&self) -> bool {
+        self.frontends.is_empty()
+    }
+
+    /// The board the selected build resolves with, taken from the
+    /// `device:` entry of the target's overlay, or of its frontend's shared
+    /// overlay when the target names none.
+    pub fn board(&self, target: &BuildTargetId) -> Option<&str> {
+        if target.frontend() != Frontend::Embedded {
+            return None;
+        }
+        let overrides = self.frontend(Frontend::Embedded)?;
+        let named = target
+            .name()
+            .and_then(|name| overrides.target(name))
+            .and_then(|overlay| overlay.device().board());
+        named.or_else(|| overrides.general().device().board())
+    }
+
+    /// The flash limit the selected build applies.
+    pub fn flash_use_limit_percent(&self, target: &BuildTargetId) -> u8 {
+        if target.frontend() != Frontend::Embedded {
+            return DeviceSettings::DEFAULT_FLASH_USE_LIMIT_PERCENT;
+        }
+        let named = self.frontend(Frontend::Embedded).and_then(|overrides| {
+            target
+                .name()
+                .and_then(|name| overrides.target(name))
+                .and_then(|overlay| overlay.device().flash_use_limit_percent)
+        });
+        named
+            .or_else(|| {
+                self.frontend(Frontend::Embedded)
+                    .and_then(|overrides| overrides.general().device().flash_use_limit_percent)
+            })
+            .unwrap_or(DeviceSettings::DEFAULT_FLASH_USE_LIMIT_PERCENT)
+    }
+
+    /// Reads the `build_target_overrides:` mapping.
+    fn from_yaml_value(value: serde_norway::Value) -> Result<Self, SettingsDocumentError> {
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        let serde_norway::Value::Mapping(mapping) = value else {
+            return Err(SettingsDocumentError::new(format!(
+                "{BUILD_TARGET_OVERRIDES_KEY}: must be a mapping of frontends to their overrides"
+            )));
+        };
+        let mut overrides = Self::default();
+        for (key, item) in mapping {
+            let serde_norway::Value::String(name) = key else {
+                return Err(SettingsDocumentError::new(format!(
+                    "{BUILD_TARGET_OVERRIDES_KEY}: a frontend name is not text"
+                )));
+            };
+            let Some(frontend) = Frontend::parse(&name) else {
+                return Err(SettingsDocumentError::new(format!(
+                    "{BUILD_TARGET_OVERRIDES_KEY}.{name}: `{name}` is not a frontend; use `{}`, \
+                     `{}` or `{}`",
+                    Frontend::Standalone.as_str(),
+                    Frontend::Web.as_str(),
+                    Frontend::Embedded.as_str()
+                )));
+            };
+            if overrides.frontend(frontend).is_some() {
+                return Err(SettingsDocumentError::new(format!(
+                    "{BUILD_TARGET_OVERRIDES_KEY}.{name}: the frontend is declared twice"
+                )));
+            }
+            let section = FrontendOverrides::from_yaml_value(
+                &format!("{BUILD_TARGET_OVERRIDES_KEY}.{name}"),
+                frontend,
+                item,
+            )?;
+            overrides.frontends.push((frontend, section));
+        }
+        Ok(overrides)
+    }
+}
+
+// =============================================================================
+// ProjectSettingsDocument
+// =============================================================================
+
+/// One settings file: the base document every build resolves, and the
+/// per-build overrides beside it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectSettingsDocument {
+    /// Everything outside `build_target_overrides:`.
+    base: SettingsDocument,
+    /// What `build_target_overrides:` holds.
+    overrides: BuildTargetOverrides,
+}
+
+impl ProjectSettingsDocument {
+    /// A file that sets nothing.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Reads one settings file's text.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the text is not valid YAML, when the top level
+    /// is not a mapping, when an overlay is malformed, or when the file still
+    /// uses the `targets:` shape.
+    pub fn from_yaml_text(text: &str) -> Result<Self, SettingsDocumentError> {
+        let value: serde_norway::Value = serde_norway::from_str(text)
+            .map_err(|error| SettingsDocumentError::new(format!("not valid YAML: {error}")))?;
+        Self::from_yaml_value(value)
+    }
+
+    /// Reads one settings file that has already been parsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the value is not a mapping, when an overlay is
+    /// malformed, or when the file still uses the `targets:` shape.
+    pub fn from_yaml_value(value: serde_norway::Value) -> Result<Self, SettingsDocumentError> {
+        if value.is_null() {
+            return Ok(Self::empty());
+        }
+        let serde_norway::Value::Mapping(mut mapping) = value else {
+            return Err(SettingsDocumentError::new(
+                "the top level is not a mapping of settings",
+            ));
+        };
+        // Step 1: the shape the file has to use now. `targets:` was replaced,
+        // and a shim would let a project keep two spellings of one thing.
+        if mapping.contains_key(serde_norway::Value::String(LEGACY_TARGETS_KEY.to_string())) {
+            return Err(SettingsDocumentError::new(format!(
+                "`{LEGACY_TARGETS_KEY}:` was replaced by `{BUILD_TARGET_OVERRIDES_KEY}:`, which \
+                 groups each target under its frontend; move each entry to \
+                 `{BUILD_TARGET_OVERRIDES_KEY}.<frontend>.{LEGACY_TARGETS_KEY}.<name>`"
+            )));
+        }
+        // Step 2: `device:` describes one build, so it belongs in that build's
+        // overlay rather than in the document every build reads.
+        if mapping.contains_key(serde_norway::Value::String(DEVICE_ENTRY.to_string())) {
+            return Err(SettingsDocumentError::new(format!(
+                "`{DEVICE_ENTRY}:` belongs under `{BUILD_TARGET_OVERRIDES_KEY}.{}`, beside the \
+                 build it describes",
+                Frontend::Embedded.as_str()
+            )));
+        }
+        let overrides = match mapping.remove(serde_norway::Value::String(
+            BUILD_TARGET_OVERRIDES_KEY.to_string(),
+        )) {
+            Some(item) => BuildTargetOverrides::from_yaml_value(item)?,
+            None => BuildTargetOverrides::empty(),
+        };
+        let base = SettingsDocument::from_yaml_value(serde_norway::Value::Mapping(mapping))?;
+        Ok(Self { base, overrides })
+    }
+
+    /// The document every build resolves.
+    pub fn base(&self) -> &SettingsDocument {
+        &self.base
+    }
+
+    /// The per-build overrides beside it.
+    pub fn overrides(&self) -> &BuildTargetOverrides {
+        &self.overrides
+    }
+
+    /// Whether the file sets nothing.
+    pub fn is_empty(&self) -> bool {
+        self.base.is_empty() && self.overrides.is_empty()
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::project::{
+        build_layers, resolve_layers, ApplyTiming, BuildLayers, DeclaredSchema,
+        LayeredResolutionInput, ModuleSettingsSchema, ResolvedSettings, ResolvedValue,
+        SettingDefault, SettingSource, SettingSpec, SettingsEnvironment, SettingsValue,
+    };
+
+    /// The renderer's small schema: build-time choices, a capability and one
+    /// runtime value.
+    const RENDERER: ModuleSettingsSchema = ModuleSettingsSchema::new(
+        "pill_software_renderer",
+        &[
+            SettingSpec::enabled(),
+            SettingSpec::new(
+                "",
+                "default_tier",
+                SettingDefault::Text("flat"),
+                "The tier a material without its own request draws at.",
+            )
+            .with_timing(ApplyTiming::Build),
+            SettingSpec::new(
+                "",
+                "max_resolution",
+                SettingDefault::List(&[]),
+                "The largest panel the renderer draws.",
+            )
+            .with_timing(ApplyTiming::Build),
+            SettingSpec::new(
+                "",
+                "tiers",
+                SettingDefault::List(&["flat"]),
+                "The tiers the hardware can shade.",
+            )
+            .with_board_only()
+            .with_timing(ApplyTiming::Build),
+            SettingSpec::new(
+                "runtime",
+                "watch",
+                SettingDefault::Bool(false),
+                "Whether the renderer logs a frame every second.",
+            ),
+        ],
+    );
+
+    /// The engine's one setting the test needs: a value the host reads itself.
+    const ENGINE: ModuleSettingsSchema = ModuleSettingsSchema::new(
+        "engine",
+        &[
+            SettingSpec::enabled(),
+            SettingSpec::new(
+                "",
+                "frame_breakdown",
+                SettingDefault::Bool(false),
+                "Whether the run logs a frame breakdown every few seconds.",
+            ),
+        ],
+    );
+
+    /// Resolves the layers of one build against the test's schemas.
+    fn resolve_build(
+        file: &ProjectSettingsDocument,
+        local: Option<&ProjectSettingsDocument>,
+        target: Option<&BuildTargetId>,
+        board_document: Option<(&str, &SettingsDocument)>,
+    ) -> ResolvedSettings {
+        let layers = build_layers(BuildLayers {
+            project: Some(file),
+            local,
+            target,
+            board: board_document,
+        });
+        let schemas = [
+            DeclaredSchema::Compiled(&RENDERER),
+            DeclaredSchema::Compiled(&ENGINE),
+        ];
+        resolve_layers(LayeredResolutionInput {
+            schemas: &schemas,
+            loaded_entries: &["pill_software_renderer", "engine"],
+            disabled_entries: &[],
+            deferred_entries: &[],
+            layers: &layers,
+            environment: &SettingsEnvironment::empty(),
+            strict: false,
+        })
+        .expect("not strict")
+    }
+
+    /// A project file from YAML text.
+    fn project(text: &str) -> Result<ProjectSettingsDocument, SettingsDocumentError> {
+        ProjectSettingsDocument::from_yaml_text(text)
+    }
+
+    /// A board folder's renderer document: the module body itself, without a
+    /// `modules:` wrapper.
+    fn board(text: &str) -> SettingsDocument {
+        let value: serde_norway::Value = serde_norway::from_str(text).expect("the board reads");
+        let settings = SettingsValue::from_yaml(value).expect("the board holds settings");
+        SettingsDocument::from_entries(vec![("pill_software_renderer".to_string(), settings)])
+    }
+
+    #[test]
+    fn the_three_frontends_parse_and_another_word_is_refused() {
+        for frontend in Frontend::ALL {
+            assert_eq!(Frontend::parse(frontend.as_str()), Some(frontend));
+        }
+        let error = project("build_target_overrides:\n  mobile:\n    general: {}\n")
+            .expect_err("an unknown frontend");
+        assert!(error.message.contains("mobile"), "{}", error.message);
+        assert!(error.message.contains("embedded"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_frontend_holds_general_and_targets_and_nothing_else() {
+        let file = project(
+            r#"
+build_target_overrides:
+  embedded:
+    general:
+      modules:
+        pill_software_renderer: { enabled: true }
+    targets:
+      c6:
+        device: { board: esp32_c6_devkitc_1_n8 }
+"#,
+        )
+        .expect("a valid file");
+        let embedded = file
+            .overrides()
+            .frontend(Frontend::Embedded)
+            .expect("the embedded section");
+        assert!(!embedded.general().is_empty());
+        assert!(embedded.target("c6").is_some());
+
+        let error = project("build_target_overrides:\n  web:\n    settings: {}\n")
+            .expect_err("an unknown section");
+        assert!(error.message.contains("settings"), "{}", error.message);
+        assert!(error.message.contains("general"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_old_targets_key_is_refused_and_names_its_replacement() {
+        let error = project("targets:\n  c6:\n    board: esp32_c6_devkitc_1_n8\n")
+            .expect_err("the old shape");
+        assert!(error.message.contains("targets"), "{}", error.message);
+        assert!(
+            error.message.contains(BUILD_TARGET_OVERRIDES_KEY),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_device_belongs_to_an_embedded_build_only() {
+        let error = project("device:\n  board: xiao_esp32c6\n").expect_err("a top-level device");
+        assert!(error.message.contains("device"), "{}", error.message);
+        assert!(error.message.contains("embedded"), "{}", error.message);
+
+        let error = project(
+            "build_target_overrides:\n  standalone:\n    general:\n      device: { board: xiao_esp32c6 }\n",
+        )
+        .expect_err("a host build with a board");
+        assert!(
+            error.message.contains("standalone.general.device"),
+            "{}",
+            error.message
+        );
+
+        let file = project(
+            "build_target_overrides:\n  embedded:\n    general:\n      device:\n        board: xiao_esp32c6\n",
+        )
+        .expect("an embedded device");
+        let c6 = BuildTargetId::parse("embedded.c6").expect("a build spelling");
+        assert_eq!(file.overrides().board(&c6), Some("xiao_esp32c6"));
+    }
+
+    #[test]
+    fn a_targets_own_board_wins_over_its_frontends() {
+        let file = project(
+            r#"
+build_target_overrides:
+  embedded:
+    general:
+      device: { board: esp32_c6_devkitc_1_n8 }
+    targets:
+      c6_xiao:
+        device: { board: xiao_esp32c6 }
+"#,
+        )
+        .expect("a valid file");
+        let xiao = BuildTargetId::parse("embedded.c6_xiao").expect("a spelling");
+        let c6 = BuildTargetId::parse("embedded.c6").expect("a spelling");
+        assert_eq!(file.overrides().board(&xiao), Some("xiao_esp32c6"));
+        assert_eq!(file.overrides().board(&c6), Some("esp32_c6_devkitc_1_n8"));
+        let standalone = BuildTargetId::parse("standalone").expect("a spelling");
+        assert_eq!(file.overrides().board(&standalone), None);
+    }
+
+    #[test]
+    fn the_flash_limit_defaults_to_ninety_and_a_target_may_lower_it() {
+        let file = project(
+            r#"
+build_target_overrides:
+  embedded:
+    targets:
+      c6:
+        device: { flash_use_limit_percent: 75 }
+"#,
+        )
+        .expect("a valid file");
+        let c6 = BuildTargetId::parse("embedded.c6").expect("a spelling");
+        let other = BuildTargetId::parse("embedded.other").expect("a spelling");
+        assert_eq!(file.overrides().flash_use_limit_percent(&c6), 75);
+        assert_eq!(file.overrides().flash_use_limit_percent(&other), 90);
+
+        let error = project(
+            "build_target_overrides:\n  embedded:\n    general:\n      device: { flash_use_limit_percent: 120 }\n",
+        )
+        .expect_err("a limit over a hundred");
+        assert!(
+            error.message.contains("flash_use_limit_percent"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_target_cannot_be_named_general() {
+        let error =
+            project("build_target_overrides:\n  embedded:\n    targets:\n      general: {}\n")
+                .expect_err("a target named general");
+        assert!(error.message.contains("general"), "{}", error.message);
+    }
+
+    #[test]
+    fn the_project_name_is_not_overridden_per_build() {
+        let error = project("build_target_overrides:\n  web:\n    general:\n      name: another\n")
+            .expect_err("a renamed build");
+        assert!(error.message.contains("name"), "{}", error.message);
+        assert!(error.message.contains("identity"), "{}", error.message);
+    }
+
+    #[test]
+    fn overrides_do_not_nest() {
+        let error = project(
+            "build_target_overrides:\n  web:\n    general:\n      build_target_overrides: {}\n",
+        )
+        .expect_err("nested overrides");
+        assert!(
+            error.message.contains(BUILD_TARGET_OVERRIDES_KEY),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_build_is_spelled_frontend_or_frontend_dot_name() {
+        let embedded = BuildTargetId::parse("embedded.c6_gouraud").expect("a named target");
+        assert_eq!(embedded.frontend(), Frontend::Embedded);
+        assert_eq!(embedded.name(), Some("c6_gouraud"));
+        assert_eq!(embedded.to_string(), "embedded.c6_gouraud");
+
+        let standalone = BuildTargetId::parse("standalone").expect("a frontend alone");
+        assert_eq!(standalone.name(), None);
+
+        assert!(
+            BuildTargetId::parse("gouraud").is_err(),
+            "the frontend is missing"
+        );
+        assert!(
+            BuildTargetId::parse("web.general").is_err(),
+            "general is the shared section"
+        );
+        assert!(BuildTargetId::parse("embedded.").is_err(), "an empty name");
+    }
+
+    #[test]
+    fn the_overlays_merge_key_by_key_into_the_base_document() {
+        let file = project(
+            r#"
+modules:
+  pill_software_renderer:
+    enabled: true
+    max_resolution: [240, 240]
+build_target_overrides:
+  embedded:
+    general:
+      modules:
+        pill_software_renderer:
+          max_resolution: [240, 280]
+    targets:
+      c6_gouraud:
+        modules:
+          pill_software_renderer:
+            default_tier: gouraud
+"#,
+        )
+        .expect("a valid file");
+        let target = BuildTargetId::parse("embedded.c6_gouraud").expect("a spelling");
+        let board_document = board("tiers: [flat, gouraud]\n");
+        let resolved = resolve_build(
+            &file,
+            None,
+            Some(&target),
+            Some(("esp32_c6_devkitc_1_n8", &board_document)),
+        );
+
+        assert_eq!(
+            resolved.value("pill_software_renderer", "default_tier"),
+            Some(&ResolvedValue {
+                value: SettingsValue::Text("gouraud".to_string()),
+                source: SettingSource::Target("embedded.c6_gouraud".to_string()),
+            }),
+            "the target's tier wins over the declared default"
+        );
+        assert_eq!(
+            resolved
+                .value("pill_software_renderer", "max_resolution")
+                .map(|value| value.source.clone()),
+            Some(SettingSource::Project),
+            "the general section's panel replaces the base file's"
+        );
+        assert_eq!(
+            resolved
+                .value("pill_software_renderer", "tiers")
+                .map(|value| value.source.clone()),
+            Some(SettingSource::Board("esp32_c6_devkitc_1_n8".to_string())),
+            "the board supplies the capability"
+        );
+    }
+
+    #[test]
+    fn the_local_file_layers_over_the_project_and_a_dev_run_reads_no_overlay() {
+        let file = project(
+            r#"
+modules:
+  pill_software_renderer:
+    enabled: true
+    default_tier: flat
+build_target_overrides:
+  embedded:
+    targets:
+      c6:
+        modules:
+          pill_software_renderer:
+            default_tier: gouraud
+"#,
+        )
+        .expect("a valid file");
+        let local = project(
+            r#"
+build_target_overrides:
+  embedded:
+    general:
+      modules:
+        pill_software_renderer:
+          default_tier: flat
+"#,
+        )
+        .expect("a valid local file");
+        let target = BuildTargetId::parse("embedded.c6").expect("a spelling");
+
+        let shipping = resolve_build(&file, Some(&local), Some(&target), None);
+        assert_eq!(
+            shipping
+                .value("pill_software_renderer", "default_tier")
+                .map(|value| value.source.clone()),
+            Some(SettingSource::Local),
+            "the local general section sits above the project's target"
+        );
+
+        let dev = resolve_build(&file, Some(&local), None, None);
+        assert_eq!(
+            dev.value("pill_software_renderer", "default_tier"),
+            Some(&ResolvedValue {
+                value: SettingsValue::Text("flat".to_string()),
+                source: SettingSource::Project,
+            }),
+            "a dev run reads the base document only"
+        );
+
+        let without_local = resolve_build(&file, None, Some(&target), None);
+        assert_eq!(
+            without_local
+                .value("pill_software_renderer", "default_tier")
+                .map(|value| value.source.clone()),
+            Some(SettingSource::Target("embedded.c6".to_string())),
+            "the project's own target applies without the local file"
+        );
+    }
+
+    #[test]
+    fn an_overlay_may_not_set_a_runtime_value() {
+        let file = project(
+            r#"
+build_target_overrides:
+  standalone:
+    targets:
+      desktop_rt:
+        modules:
+          pill_software_renderer:
+            runtime:
+              watch: true
+"#,
+        )
+        .expect("a valid file");
+        let target = BuildTargetId::parse("standalone.desktop_rt").expect("a spelling");
+        let resolved = resolve_build(&file, None, Some(&target), None);
+
+        assert_eq!(
+            resolved.value("pill_software_renderer", "runtime.watch"),
+            Some(&ResolvedValue {
+                value: SettingsValue::Bool(false),
+                source: SettingSource::Default,
+            }),
+            "the runtime value stays at its default"
+        );
+        let reported: Vec<String> = resolved
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect();
+        assert!(
+            reported
+                .iter()
+                .any(|message| message.contains("runtime.watch") && message.contains("ignored")),
+            "{reported:?}"
+        );
+    }
+
+    #[test]
+    fn an_overlay_may_set_a_setting_the_host_reads_itself() {
+        let file = project(
+            r#"
+build_target_overrides:
+  standalone:
+    targets:
+      debug_build:
+        engine:
+          frame_breakdown: true
+"#,
+        )
+        .expect("a valid file");
+        let target = BuildTargetId::parse("standalone.debug_build").expect("a spelling");
+        let resolved = resolve_build(&file, None, Some(&target), None);
+
+        assert_eq!(
+            resolved.value("engine", "frame_breakdown"),
+            Some(&ResolvedValue {
+                value: SettingsValue::Bool(true),
+                source: SettingSource::Target("standalone.debug_build".to_string()),
+            }),
+            "the host reads its own entries out of the build's overlay"
+        );
+        assert!(
+            !resolved
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.to_string().contains("frame_breakdown")),
+            "{:?}",
+            resolved.diagnostics()
+        );
+    }
+
+    #[test]
+    fn a_capability_set_outside_a_board_is_reported_and_ignored() {
+        let file = project(
+            r#"
+modules:
+  pill_software_renderer:
+    enabled: true
+    tiers: [flat, gouraud]
+"#,
+        )
+        .expect("a valid file");
+        let resolved = resolve_build(&file, None, None, None);
+
+        assert_eq!(
+            resolved
+                .value("pill_software_renderer", "tiers")
+                .map(|value| value.source.clone()),
+            Some(SettingSource::Default),
+            "the declared default stays"
+        );
+        assert!(
+            resolved
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| diagnostic.to_string().contains("capability")),
+            "the file's claim is reported: {:?}",
+            resolved.diagnostics()
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_in_an_overlay_is_reported_with_its_build_target() {
+        let file = project(
+            r#"
+build_target_overrides:
+  embedded:
+    targets:
+      c6:
+        modules:
+          pill_software_renderer:
+            default_tierr: gouraud
+"#,
+        )
+        .expect("a valid file");
+        let target = BuildTargetId::parse("embedded.c6").expect("a spelling");
+        let resolved = resolve_build(&file, None, Some(&target), None);
+
+        let reported: Vec<String> = resolved
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect();
+        assert!(
+            reported
+                .iter()
+                .any(|message| message.contains("embedded.c6") && message.contains("default_tierr")),
+            "{reported:?}"
+        );
+    }
+}

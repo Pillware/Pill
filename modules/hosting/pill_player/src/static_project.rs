@@ -144,9 +144,9 @@ pub struct StaticRenderer {
     /// that named no target and for a target that builds for the host.
     ///
     /// The bundle carries the board's whole profile with the project's overrides
-    /// already applied, so the numbers live in one place - the board's
-    /// `render_profile.yaml` - and the renderer draws them from the first frame
-    /// without parsing anything.
+    /// already applied, so the numbers live in one place - the board's own
+    /// settings - and the renderer draws them from the first frame without
+    /// parsing anything.
     pub profile: Option<RenderProfile>,
 }
 

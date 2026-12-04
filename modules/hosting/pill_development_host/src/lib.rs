@@ -35,8 +35,6 @@ mod analytics;
 /// Build commands for the project and its extensions, artifact staging and
 /// output-path resolution.
 mod build_runner;
-/// A project's `targets:` map: what each of its builds draws on.
-mod build_targets;
 /// Project and extension configuration shared by every host frontend.
 mod config;
 /// C# development tooling on top of `pill_csharp_bridge`: generates the C#
@@ -46,18 +44,14 @@ mod config;
 /// A shipped C# project needs none of it: it starts through the bridge's
 /// `CSharpBackend`, run by the bridge's runtime.
 mod csharp;
-/// Per-function hot patching: decides which edits can be patched, then
-/// generates, compiles and activates the patch.
-mod hot_patch;
-/// The render profile one board folder carries, read into the profile that
-/// board's target draws with.
-mod render_profile_file;
-
 /// Builds, loads and reloads the extension modules.
 mod extension;
 /// The generated workspace members: the project's and each extension's
 /// wrapper crate, written and pruned before the first build.
 mod generated_members;
+/// Per-function hot patching: decides which edits can be patched, then
+/// generates, compiles and activates the patch.
+mod hot_patch;
 /// What a module's resources declared their layouts are made of, and whether
 /// that changed since the last load.
 mod layout_record;

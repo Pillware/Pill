@@ -100,8 +100,13 @@ import os
 import sys
 import tomllib
 from pathlib import Path
+
 # Third-party
 import yaml
+
+# The devops package, for the settings resolver every shipping tool calls.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core import settings_tool  # noqa: E402
 
 # The generated crate's name and its location relative to the REPOSITORY root.
 # The location is shared by every project, so `pill_standalone`'s manifest
@@ -384,36 +389,18 @@ def declared_renderer_target(directory: Path):
     return renderer_target
 
 
-# Pairs each renderer that tags a target with the cfg it serves, and the
-# project's renderer with the targets the tagging ones leave over. One entry
-# per target, so the bundle declares one dependency and one `StaticRenderer`
-# arm per target instead of the generator guessing which one is being built.
-def renderer_target_arms(root: Path, renderer):
-    declared = []
-    selected_is_declared = False
-    for directory in extension_crate_directories(root):
-        renderer_target = declared_renderer_target(directory)
-        package_name = declared_package_name(directory)
-        if renderer_target is None or package_name is None:
-            continue
-        declared.append((renderer_target, package_name))
-        if package_name == renderer:
-            selected_is_declared = True
-    if not renderer:
-        # A build that links no renderer still ships the target-specific ones a
-        # module declares, and every other target must hand over none: without
-        # that arm the generated `static_renderer` has an empty body wherever no
-        # declared target applies, which does not compile.
-        predicates = [cfg_predicate(target) for target, _ in declared]
-        left_over = f"cfg(not(any({', '.join(predicates)})))" if predicates else ""
-        return declared + ([(left_over, None)] if left_over else [])
-    predicates = [cfg_predicate(target) for target, _ in declared]
-    left_over = f"cfg(not(any({', '.join(predicates)})))" if predicates else ""
-    if selected_is_declared:
-        # The project named a renderer that serves one target. The targets it
-        # leaves over get no renderer, rather than one it did not ask for.
-        return declared + ([(left_over, None)] if left_over else [])
-    return declared + [(left_over, renderer)]
+# Returns whether the renderer `directory` tags itself for the embedded target
+# through `renderer_target` under `[package.metadata.pill]`.
+def renderer_serves_embedded(root: Path, renderer: str) -> bool:
+    """Whether a renderer is written for the device.
+
+    The tag says which platform a renderer serves: the software renderer tags
+    `cfg(target_os = "espidf")` and the GPU one tags nothing. A build that names
+    a board links the renderer its modules enable, so an embedded build is only
+    a build this generator can make when that renderer serves the device.
+    """
+    renderer_target = declared_renderer_target(module_crate_directory(root, renderer))
+    return bool(renderer_target) and "espidf" in renderer_target
 
 
 # Yields the directory of every editor module, in directory name order: each
@@ -608,26 +595,19 @@ LOG_LEVELS = {"off", "error", "warn", "info", "debug", "trace"}
 # `pill_core::telemetry::TimestampFormat` reads them.
 TIMESTAMP_FORMATS = {"date_time", "time"}
 
-# The top-level key holding a project's build targets.
-BUILD_TARGETS_KEY = "targets"
+# The renderer's setting entry: every value the bundle's profile carries is a
+# setting there, so the resolver has already applied the board and the target
+# by the time this generator reads them.
+SOFTWARE_RENDERER_MODULE = "pill_software_renderer"
 
-# The keys one target may carry. Every key inside a target belongs to this map,
-# so an unknown one is refused rather than ignored: a misspelt `board` would
-# otherwise draw with another board's limits and say nothing.
-BUILD_TARGET_KEYS = frozenset(
-    (
-        "triple",
-        "board",
-        "renderer",
-        "profile_overrides",
-        "accept_fallbacks",
-        "on_unsupported",
-    )
-)
+# What a build does with something the board cannot draw, when the project
+# names no policy.
+DEFAULT_ON_UNSUPPORTED = "degrade"
 
-# Where a board's settings live, relative to the repository root. A target names
-# a folder here; its `sdk_config`, `memory_partitions_config.csv` and
-# `render_profile.yaml` are what an embedded build of that target reads.
+# Where a board's settings live, relative to the repository root: a build names
+# a folder here, and its `sdk_config` and `memory_partitions_config.csv` are
+# what an embedded build of that board reads. The renderer's numbers come from
+# the same folder's `pill_software_renderer.yaml`, through the resolver.
 EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
     Path("modules") / "frontends" / "pill_embedded" / "res" / "board_configs"
 )
@@ -637,37 +617,14 @@ EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
 EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
 EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
 
-# The file each board folder carries its render profile in, and the fields that
-# profile states. Every field has to be there: a board's file is its whole
-# profile, with nothing inherited, so a build reads it or stops.
-RENDER_PROFILE_FILE_NAME = "render_profile.yaml"
-RENDER_PROFILE_FIELDS = (
-    "name",
-    "tiers",
-    "default_tier",
-    "pass_kinds",
-    "fullscreen_downscale_at_least",
-    "offscreen_formats",
-    "offscreen_memory",
-    "ram_budget_bytes",
-    "texture_ram_budget_bytes",
-    "surface_budget_bytes",
-    "flash_use_limit_permille",
-    "double_buffering",
-    "max_extra_outputs",
-    "skybox",
-    "filtering",
-    "mipmaps",
-    "cubemaps",
-    "depth_bits",
-    "shader_features",
-    "max_resolution",
-    "ray_tracing",
-)
+# The board an embedded build uses when neither the project nor the caller
+# names one, as `build_shipping.py` spells it.
+EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
+EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
 
-# The Rust spelling of each value a profile file writes in snake_case, with the
-# type that names the variant, so the bundle builds the profile as a literal
-# instead of parsing it on the device.
+# The Rust spelling of each value a profile writes in snake_case, with the type
+# that names the variant, so the bundle builds the profile as a literal instead
+# of parsing it on the device.
 PROFILE_VARIANTS = {
     "tiers": ("ShadingTier", {"flat": "Flat", "gouraud": "Gouraud", "per_pixel": "PerPixel"}),
     "default_tier": (
@@ -690,39 +647,6 @@ PROFILE_VARIANTS = {
     "skybox": ("SkyboxSupport", {"clear_or_gradient": "ClearOrGradient", "per_pixel": "PerPixel"}),
     "filtering": ("Filtering", {"nearest": "Nearest", "bilinear": "Bilinear"}),
 }
-
-# The single limits a target may change on top of its profile, as
-# `pill_renderer_api::profile::ProfileOverride` reads them.
-PROFILE_OVERRIDE_KEYS = frozenset(
-    (
-        "default_tier",
-        "ram_budget_bytes",
-        "texture_ram_budget_bytes",
-        "surface_budget_bytes",
-        "max_extra_outputs",
-        "depth_bits",
-        "max_resolution",
-        "double_buffering",
-    )
-)
-
-# The ways a target may feed its panel, as
-# `pill_renderer_api::profile::DoubleBuffering` reads them. A target chooses one
-# because a board's measurement, not its profile, says which keeps up.
-DOUBLE_BUFFERING_MODES = ("unavailable", "psram_framebuffer", "internal_strips")
-
-# What a target does with a requirement its profile cannot meet, as
-# `pill_renderer_api::profile::UnsupportedPolicy` reads it.
-UNSUPPORTED_POLICIES = ("degrade", "refuse")
-
-# The tiers a profile override may name as the target's default.
-SHADING_TIERS = ("flat", "gouraud", "per_pixel")
-
-# The characters a target's name may use: it is written into generated Rust and
-# typed on a command line, so it stays identifier-shaped.
-BUILD_TARGET_NAME_CHARACTERS = frozenset(
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
-)
 
 
 def check_log_level(settings_path: Path, where: str, level) -> str:
@@ -828,245 +752,82 @@ def load_startup_scene(project_root: Path) -> str:
     return text
 
 
-def load_build_targets(project_root: Path) -> dict:
-    """Loads the project's `targets:` map, validated, by the name each target chose.
+def resolve_build_target(project_root: Path, name: str) -> dict:
+    """The build a `--build-target` names, as the settings resolver reports it.
 
-    The map is keyed by a name the project chooses rather than by the triple,
-    because two boards can share one triple: the ESP32-S3 with and without PSRAM
-    both build for `xtensa-esp32s3-espidf`. A project with no section has no
-    targets. Raises ValueError naming the target and the key that is wrong.
+    The resolver is the one reader of a project's settings, so this generator
+    keeps no reader of its own: it asks for the build and writes what it is
+    given. The report holds the board, the triple, the chip, the renderer the
+    build links and every resolved value with its source.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
-    section = load_settings(project_root).get(BUILD_TARGETS_KEY) or {}
-    if not isinstance(section, dict):
+    try:
+        report = settings_tool.resolve_build(
+            repository_root(), project_root, name, INCLUDE_LOCAL_SETTINGS
+        )
+    except ValueError as error:
+        raise ValueError(f"{settings_path}: {error}")
+    renderer = str(report.get("renderer") or "").strip()
+    if not renderer:
         raise ValueError(
-            f"{settings_path}: `{BUILD_TARGETS_KEY}:` must be a mapping of targets"
+            f"{settings_path}: target `{name}` links no renderer; list one in `modules:` "
+            "or name it in `host.renderer`"
+        )
+    board = report.get("board")
+    named = os.environ.get(EMBEDDED_BOARD_ENV, "").strip()
+    if board and named and named != board:
+        raise ValueError(
+            f"{settings_path}: target `{name}` builds board `{board}`, and "
+            f"{EMBEDDED_BOARD_ENV} names `{named}`: the board's settings and its "
+            "renderer's numbers would describe two boards"
         )
     return {
-        str(name): check_build_target(settings_path, str(name), entry)
-        for name, entry in section.items()
+        "name": name,
+        "triple": report.get("triple"),
+        "board": board,
+        "renderer": renderer,
+        "accept_fallbacks": [
+            str(item) for item in (renderer_setting(report, "accept_fallbacks") or [])
+        ],
+        "on_unsupported": renderer_setting(report, "on_unsupported")
+        or DEFAULT_ON_UNSUPPORTED,
     }
 
 
-def load_build_target(project_root: Path, name: str):
-    """Returns the validated target called `name`, or None when a project
-    declares no target of that name.
-    """
-    return load_build_targets(project_root).get(name)
+def renderer_setting(report: dict, key: str):
+    """One resolved value of the renderer's own entry, or None."""
+    entry = report.get("settings", {}).get(f"{SOFTWARE_RENDERER_MODULE}.{key}")
+    return entry.get("value") if isinstance(entry, dict) else None
 
 
 def selected_build_target(project_root: Path, name: str):
-    """Returns the `(name, target)` pair a build selected, refusing an unknown
-    name: a build that asked for a target the project does not declare must not
-    quietly generate a bundle that carries none.
+    """The target a build selected, or None when the line named none.
+
+    A name the project does not declare is refused by the resolver rather than
+    quietly generating a bundle that carries no target.
     """
-    target = load_build_target(project_root, name)
-    if target is None:
-        raise ValueError(
-            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `{BUILD_TARGETS_KEY}:` "
-            f"declares no target `{name}`"
-        )
-    return (name, target)
+    if not name:
+        return None
+    return resolve_build_target(project_root, name)
 
 
-def check_build_target(settings_path: Path, name: str, entry) -> dict:
-    """Validates one entry of the `targets:` map and returns it normalised.
-
-    The keys are checked here because this generator is what writes the target
-    into the bundle. The render profile is not one of them: a target that builds
-    for a device names the board whose folder holds its profile, and a target
-    that builds for the host has none. `board:` is required on a device target
-    for the same reason - the board is what decides the numbers.
-    """
-    if not name or not set(name) <= BUILD_TARGET_NAME_CHARACTERS:
-        raise ValueError(
-            f"{settings_path}: `{BUILD_TARGETS_KEY}:` target `{name}` must be letters, "
-            "digits, `_` or `-`"
-        )
-    if not isinstance(entry, dict):
-        raise ValueError(f"{settings_path}: target `{name}` must be a mapping")
-    unknown = set(entry) - BUILD_TARGET_KEYS
-    if unknown:
-        raise ValueError(
-            f"{settings_path}: target `{name}` has unknown keys {sorted(unknown)}"
-        )
-    renderer = entry.get("renderer")
-    if not isinstance(renderer, str) or not renderer.strip():
-        raise ValueError(f"{settings_path}: target `{name}` names no renderer")
-    triple = entry.get("triple")
-    if triple is not None and (not isinstance(triple, str) or not triple.strip()):
-        raise ValueError(f"{settings_path}: target `{name}` names an empty triple")
-    board = entry.get("board")
-    if board is not None:
-        if not isinstance(board, str) or not board.strip():
-            raise ValueError(f"{settings_path}: target `{name}` names an empty board")
-        if not set(board) <= BUILD_TARGET_NAME_CHARACTERS:
-            raise ValueError(
-                f"{settings_path}: target `{name}` names board `{board}`; a board is a "
-                "folder of letters, digits, `_` or `-`"
-            )
-        if triple is None:
-            raise ValueError(
-                f"{settings_path}: target `{name}` names board `{board}` but builds for "
-                "the host, which reads no board settings"
-            )
-        board_directory = repository_root() / EMBEDDED_BOARD_CONFIGS_DIRECTORY / board
-        if not board_directory.is_dir():
-            raise ValueError(
-                f"{settings_path}: target `{name}` names board `{board}`, and "
-                f"{(EMBEDDED_BOARD_CONFIGS_DIRECTORY / board).as_posix()} does not exist"
-            )
-    if triple is not None and board is None:
-        raise ValueError(
-            f"{settings_path}: target `{name}` builds for a device but names no board, "
-            "so it has no render profile"
-        )
-    policy = entry.get("on_unsupported", UNSUPPORTED_POLICIES[0])
-    if policy not in UNSUPPORTED_POLICIES:
-        raise ValueError(
-            f"{settings_path}: target `{name}` has `on_unsupported: {policy}`; use "
-            + " or ".join(UNSUPPORTED_POLICIES)
-        )
-    fallbacks = entry.get("accept_fallbacks") or []
-    if not isinstance(fallbacks, list) or not all(
-        isinstance(item, str) for item in fallbacks
-    ):
-        raise ValueError(
-            f"{settings_path}: target `{name}` has `accept_fallbacks` that is not a "
-            "list of names"
-        )
-    overrides = entry.get("profile_overrides") or {}
-    if not isinstance(overrides, dict):
-        raise ValueError(
-            f"{settings_path}: target `{name}` has `profile_overrides` that is not a "
-            "mapping"
-        )
-    unknown = set(overrides) - PROFILE_OVERRIDE_KEYS
-    if unknown:
-        raise ValueError(
-            f"{settings_path}: target `{name}` overrides unknown limits {sorted(unknown)}"
-        )
-    if "default_tier" in overrides and overrides["default_tier"] not in SHADING_TIERS:
-        raise ValueError(
-            f"{settings_path}: target `{name}` has `default_tier: "
-            f"{overrides['default_tier']}`; use " + " or ".join(SHADING_TIERS)
-        )
-    if (
-        "double_buffering" in overrides
-        and overrides["double_buffering"] not in DOUBLE_BUFFERING_MODES
-    ):
-        raise ValueError(
-            f"{settings_path}: target `{name}` has `double_buffering: "
-            f"{overrides['double_buffering']}`; use " + " or ".join(DOUBLE_BUFFERING_MODES)
-        )
-    for key in (
-        "ram_budget_bytes",
-        "texture_ram_budget_bytes",
-        "surface_budget_bytes",
-        "max_extra_outputs",
-        "depth_bits",
-    ):
-        value = overrides.get(key)
-        if value is None:
-            continue
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(
-                f"{settings_path}: target `{name}` has `{key}: {value}`; use a whole "
-                "number of zero or more"
-            )
-    resolution = overrides.get("max_resolution")
-    if resolution is not None:
-        if (
-            not isinstance(resolution, (list, tuple))
-            or len(resolution) != 2
-            or not all(
-                isinstance(value, int) and not isinstance(value, bool) and value > 0
-                for value in resolution
-            )
-        ):
-            raise ValueError(
-                f"{settings_path}: target `{name}` has `max_resolution: {resolution}`; "
-                "use [width, height]"
-            )
-    return {
-        "name": name,
-        "triple": triple.strip() if triple else None,
-        "board": board.strip() if board else None,
-        "renderer": renderer.strip(),
-        "profile_overrides": dict(overrides),
-        "accept_fallbacks": list(fallbacks),
-        "on_unsupported": policy,
-    }
-
-
-def embedded_board(target) -> str:
-    """The board folder a bundle reads its render profile from.
-
-    The board the build selected wins: `PILL_EMBEDDED_BOARD` when it is set
-    (`build_shipping.py` sets it from the target's `board:`), else the target's
-    own `board:`, else the default board. The profile, the SDK settings and the
-    flash layout then describe one board rather than two.
-    """
-    named = os.environ.get(EMBEDDED_BOARD_ENV, "").strip()
-    if named:
-        return named
-    board = target.get("board") if target else None
-    return board or EMBEDDED_DEFAULT_BOARD
-
-
-def read_render_profile(board: str) -> dict:
-    """Reads one board's `render_profile.yaml`, refusing anything but a whole
-    profile.
-
-    Every field has to be there and nothing else may be: a board's file is its
-    complete profile with nothing inherited or defaulted, which is what lets the
-    bundle build it as a literal instead of filling gaps at run time.
-    """
-    path = repository_root() / EMBEDDED_BOARD_CONFIGS_DIRECTORY / board / RENDER_PROFILE_FILE_NAME
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise ValueError(f"{path} does not read: {error}")
-    try:
-        profile = yaml.safe_load(text)
-    except yaml.YAMLError as error:
-        raise ValueError(f"{path}: {error}")
-    if not isinstance(profile, dict):
-        raise ValueError(f"{path}: a render profile must be a mapping of its fields")
-    unknown = set(profile) - set(RENDER_PROFILE_FIELDS)
-    if unknown:
-        raise ValueError(f"{path}: unknown render profile fields {sorted(unknown)}")
-    missing = [field for field in RENDER_PROFILE_FIELDS if field not in profile]
-    if missing:
-        raise ValueError(f"{path}: the render profile is missing {missing}")
-    return profile
-
-
-def render_profile_with_overrides(profile: dict, overrides: dict) -> dict:
-    """This profile with a target's own limits applied.
-
-    The overrides name profile fields (`default_tier`, `max_resolution`, ...),
-    so applying one is replacing that field: the bundle carries the resolved
-    profile and the device keeps no override machinery.
-    """
-    return {**profile, **overrides}
-
-
-def resolved_render_profile(build_target):
+def resolved_render_profile(project_root: Path, build_target):
     """The profile the bundle carries for the selected target, or None.
 
-    A target that builds for a device names a board, and that board's folder
-    holds its complete profile; the target's own limits are applied on top. A
-    build that named no target, or a target that builds for the host, has no
-    board and so carries no profile: the renderer keeps its own defaults.
+    The resolver has already applied the board and the target's own limits, and
+    writes the profile in its own shape, so the bundle builds a literal from it
+    and parses nothing. A build that names no board has no profile: the
+    renderer keeps its own defaults, which is what a desktop build wants.
     """
-    if build_target is None:
+    if build_target is None or build_target["triple"] is None:
         return None
-    _, target = build_target
-    if target["triple"] is None:
-        return None
-    board = embedded_board(target)
-    return render_profile_with_overrides(read_render_profile(board), target["profile_overrides"])
+    text = settings_tool.render_profile(
+        repository_root(), project_root, build_target["name"], INCLUDE_LOCAL_SETTINGS
+    )
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"the resolved render profile does not read: {error}")
 
 
 def build_static_profile_field(build_target, render_profile) -> str:
@@ -1145,14 +906,14 @@ def profile_literal(profile: dict) -> str:
 def build_build_target_source(build_target) -> str:
     """Renders the `build_target` module a bundle carries, or "" for none.
 
-    `build_target` is the `(name, target)` pair the build selected, or None. The
+    `build_target` is the resolved target the build selected, or None. The
     profile itself travels as the value the renderer is handed, so this module
     names the target, the renderer, the triple and the policy, and nothing has
     to be looked up at run time.
     """
     if build_target is None:
         return ""
-    name, target = build_target
+    target = build_target
     triple = "None" if target["triple"] is None else f'Some("{target["triple"]}")'
     fallbacks = ", ".join(f'"{item}"' for item in target["accept_fallbacks"])
     return "\n".join(
@@ -1163,7 +924,7 @@ def build_build_target_source(build_target) -> str:
             "/// so a profile's limits are written in one place only: its board.",
             "pub mod build_target {",
             "    /// The name the project gave this target.",
-            f'    pub const NAME: &str = "{name}";',
+            f'    pub const NAME: &str = "{target["name"]}";',
             "    /// The renderer that draws on it.",
             f'    pub const RENDERER: &str = "{target["renderer"]}";',
             "    /// The triple it builds for, or `None` for the host.",
@@ -1580,37 +1341,25 @@ def declared_feature_names(manifest_path: Path) -> set:
     return features
 
 
-def renderer_features_for_arms(root: Path, renderer_arms, requested: list) -> dict:
-    """Returns the features each linked renderer can carry, keyed by crate name.
+def renderer_features_for_link(root: Path, renderer, requested: list) -> list:
+    """Returns the `renderer_features:` names the linked renderer can carry.
 
-    A name has to be declared by at least one linked renderer, or the project is
-    asking for something no renderer in this build has - which is reported
-    rather than dropped. A name a target-specific arm does not declare is left
-    off that arm, so a device build never asks its renderer for a desktop-only
-    feature.
+    A name has to be one the renderer's manifest declares, or the project is
+    asking for something this renderer does not have - which is reported rather
+    than dropped.
     """
-    declared = {}
-    for _, crate_name in renderer_arms:
-        if not crate_name:
-            continue
-        declared[crate_name] = declared_feature_names(
-            module_crate_directory(root, crate_name) / PROJECT_MANIFEST_FILE_NAME
-        )
-    unknown = [
-        name
-        for name in requested
-        if not any(name in names for names in declared.values())
-    ]
+    if not renderer:
+        return []
+    declared = declared_feature_names(
+        module_crate_directory(root, renderer) / PROJECT_MANIFEST_FILE_NAME
+    )
+    unknown = [name for name in requested if name not in declared]
     if unknown:
-        renderers = ", ".join(sorted(declared)) or "the renderers this build links"
         raise ValueError(
-            f"`renderer_features:` names {', '.join(unknown)}, which {renderers} "
+            f"`renderer_features:` names {', '.join(unknown)}, which {renderer} "
             "does not declare"
         )
-    return {
-        crate_name: [name for name in requested if name in names]
-        for crate_name, names in declared.items()
-    }
+    return list(requested)
 
 
 def find_csproj_manifest(project_root: Path) -> Path:
@@ -1655,19 +1404,21 @@ def build_cargo_manifest(
     root: Path,
     managed: bool = False,
     renderer=None,
-    renderer_arms=None,
     renderer_features=None,
     packs_assets: bool = False,
     shader_modules=None,
+    names_renderer_api: bool = False,
 ) -> str:
     """Builds the generated bundle's Cargo.toml text.
 
-    `renderer` is the GPU crate a windowed build links, or None.
-    `renderer_arms` pairs each renderer with the target cfg it serves, from
-    `renderer_target_arms`; it defaults to `renderer` for every target.
-    `renderer_features` maps a renderer crate to the feature names this build
-    turns on in it, from `renderer_features_for_arms`.
+    `renderer` is the renderer this build links, or None for a headless one: it
+    is the crate the modules enable, so the bundle depends on it directly and
+    lets no cfg decide.
+    `renderer_features` is the feature names this build turns on in it, from
+    `renderer_features_for_link`.
     `packs_assets` adds the asset packer the bundle's build script runs.
+    `names_renderer_api` adds the contract crate the generated profile literal
+    and the project-shader table are written against.
     `shader_modules` is one `(module, shader_name)` pair per project shader this
     build generated code for; the bundle then depends on the crate its table is
     typed with.
@@ -1691,13 +1442,15 @@ def build_cargo_manifest(
         f'"{manifest_relative_path(bundle_directory, root / RUNTIME_CRATE_DIRECTORY)}" }}',
     ]
     if shader_modules:
-        # The two crates the project-shader table is typed with: the values a
-        # generated shader is handed, and the window and future an attach entry
-        # point names.
+        # The crate the generated shader table's values are typed with.
         lines.append(
             "pill_shader_runtime = { path = "
             f'"{manifest_relative_path(bundle_directory, root / SHADER_RUNTIME_CRATE_DIRECTORY)}" }}'
         )
+    if names_renderer_api:
+        # The renderer contract: the profile the bundle builds as a literal, and
+        # the window and future an attach entry point names. Written fully
+        # qualified in the generated source, so the crate has to be here by name.
         lines.append(
             "pill_renderer_api = { path = "
             f'"{manifest_relative_path(bundle_directory, root / RENDERER_API_CRATE_DIRECTORY)}" }}'
@@ -1736,32 +1489,22 @@ def build_cargo_manifest(
         lines.append(
             f'{module} = {{ path = "{relative_path}", default-features = false }}'
         )
-    if renderer_arms is None:
-        renderer_arms = [(None, renderer)] if renderer else []
-    # The renderer, linked statically: the bundle is the only crate that
-    # depends on it for real, and hands the host its two entry points. Nothing
-    # loads this binary as a module, so it carries no wrapper. A renderer that
-    # serves one target is a target-specific dependency, so a build for another
-    # target never links it; the arm serving everything else stays a plain
-    # `[dependencies]` entry, which has to come before any target table.
-    for cfg_expression, crate_name in sorted(
-        renderer_arms, key=lambda arm: arm[0] is not None
-    ):
-        if crate_name is None:
-            continue
-        if cfg_expression:
-            lines += ["", f"[target.'{cfg_expression}'.dependencies]"]
+    if renderer:
+        # The renderer, linked statically: the bundle is the only crate that
+        # depends on it for real, and hands the host its two entry points.
+        # Nothing loads this binary as a module, so it carries no wrapper, and
+        # the cfg the build is for decided which renderer that is - long before
+        # cargo runs - so the dependency itself carries no cfg.
         renderer_path = manifest_relative_path(
-            bundle_directory, module_crate_directory(root, crate_name)
+            bundle_directory, module_crate_directory(root, renderer)
         )
         # Default features stay off and the project's own choices are named one
         # by one: a feature reaches a shipped renderer only because a project
         # asked for it on this edge.
-        enabled = (renderer_features or {}).get(crate_name) or []
-        feature_names = ", ".join(f'"{name}"' for name in sorted(enabled))
-        feature_clause = f", features = [{feature_names}]" if enabled else ""
+        feature_names = ", ".join(f'"{name}"' for name in sorted(renderer_features or []))
+        feature_clause = f", features = [{feature_names}]" if feature_names else ""
         lines.append(
-            f'{crate_name} = {{ path = "{renderer_path}", default-features = false'
+            f'{renderer} = {{ path = "{renderer_path}", default-features = false'
             + feature_clause
             + " }"
         )
@@ -1898,7 +1641,6 @@ def build_library_source(
     aot: bool = False,
     rid: str = "win-x64",
     renderer=None,
-    renderer_arms=None,
     packs_assets: bool = False,
     logging=(None, None, None, []),
     debug_draw: bool = False,
@@ -1912,19 +1654,18 @@ def build_library_source(
 ) -> str:
     """Builds the generated bundle's src/lib.rs text.
 
-    `renderer` is the GPU crate a windowed build links, or None.
-    `renderer_arms` pairs each renderer with the target cfg it serves, from
-    `renderer_target_arms`; it defaults to `renderer` for every target.
+    `renderer` is the renderer this build links, or None for a headless one -
+    the crate the project's modules enable, so `static_renderer` carries no cfg.
     `packs_assets` packs the project's `res` directory with the build script.
     `logging` is the validated `logging:` section, from `load_logging`.
     `debug_draw` is the `debug_draw:` key, from `load_debug_draw`.
     `frame_breakdown` is the `frame_breakdown:` key, from `load_frame_breakdown`.
     `web` emits the browser posture's asset fields: a fetched pack instead of
     an embedded one.
-    `render_profile` is the selected board's render profile with the target's
-    own limits applied, from `read_render_profile`, or None when the build named
-    no target that draws; the bundle then builds it as a literal, so no field is
-    filled in at run time.
+    `render_profile` is the selected build's render profile with the board and
+    the target's own limits already applied, from `resolved_render_profile`, or
+    None when the build names no board that draws; the bundle then builds it as
+    a literal, so no field is filled in at run time.
     `resolved_plan_json` is the plan the capability check wrote, or "" when the
     build ran no check.
     `shader_modules` is one `(module, shader_name)` pair per project shader this
@@ -2037,28 +1778,17 @@ def build_library_source(
         ]
     lines += [
         "",
-        "/// The renderer this binary links for the target being built, or `None`",
-        "/// for a headless build.",
+        "/// The renderer this binary links, or `None` for a headless build.",
         "pub fn static_renderer() -> Option<StaticRenderer> {",
     ]
-    if renderer_arms is None:
-        renderer_arms = [(None, renderer)] if renderer else []
-    # One arm per target: the renderer that serves it, and the one serving the
-    # targets left over. Cargo compiles exactly one, so a bundle built for the
-    # device links no GPU crate and the desktop build links no display one.
-    for cfg_expression, crate_name in renderer_arms:
-        predicate = cfg_predicate(cfg_expression) if cfg_expression else ""
-        attribute = f"    #[cfg({predicate})]" if predicate else None
-        if attribute:
-            lines.append(attribute)
-        if crate_name is None:
-            lines.append("    return None;")
-            continue
+    # One renderer, named by the build rather than by a cfg: the generator ran
+    # for this build alone, so there is nothing for cargo to choose between.
+    if renderer:
         # The processor renderer draws a project's own shader from the code this
-        # build generated for it, so its arm attaches through a wrapper that
-        # hands that code over. A GPU renderer builds its pipelines from the
-        # shader sources the pack carries and needs no table.
-        takes_table = bool(shader_modules) and crate_name == PROJECT_SHADER_RENDERER
+        # build generated for it, so it attaches through a wrapper that hands
+        # that code over. A GPU renderer builds its pipelines from the shader
+        # sources the pack carries and needs no table.
+        takes_table = bool(shader_modules) and renderer == PROJECT_SHADER_RENDERER
         if takes_table:
             lines += [
                 "    /// Attaches the renderer that draws the project's own shaders",
@@ -2076,23 +1806,22 @@ def build_library_source(
                 "        // SAFETY: the caller of this function keeps the window alive",
                 "        // for as long as the renderer draws into it.",
                 "        unsafe {",
-                f"            {crate_name}::attach_with_project_shaders(",
+                f"            {renderer}::attach_with_project_shaders(",
                 "                window, width, height, &project_shaders::SHADERS,",
                 "            )",
                 "        }",
                 "    }",
+                "",
             ]
-            if attribute:
-                lines.append(attribute)
-        attach_entry = "project_shader_attach" if takes_table else f"{crate_name}::attach"
+        attach_entry = "project_shader_attach" if takes_table else f"{renderer}::attach"
         lines += [
-            "    return Some(StaticRenderer {",
-            f"        init: {crate_name}::register,",
+            "    Some(StaticRenderer {",
+            f"        init: {renderer}::register,",
             f"        attach: {attach_entry},",
             f"        profile: {build_static_profile_field(build_target, render_profile)},",
-            "    });",
+            "    })",
         ]
-    if not renderer_arms:
+    else:
         lines.append("    None")
     lines.append("}")
     project_shaders_source = build_project_shaders_source(shader_modules)
@@ -2397,8 +2126,9 @@ def main() -> int:
         elif argument.startswith("--editor-frontend="):
             editor_frontend = argument[len("--editor-frontend=") :]
         elif argument == "--build-target":
-            # The target the build selected by name, from the project's
-            # `targets:` map; the bundle carries it as constants.
+            # The build this bundle is generated for, spelled
+            # `<frontend>[.<name>]`; the resolver says what it is and the
+            # bundle carries it as constants.
             index += 1
             if index >= len(arguments):
                 print("error: --build-target requires a name", file=sys.stderr)
@@ -2494,10 +2224,14 @@ def main() -> int:
     # Step 1: read the project's scripting language, module selection, package
     # name, and required display name + artifact binary name. A native project
     # names its crate in Cargo.toml; a managed project names its assembly in
-    # the .csproj file stem.
+    # the .csproj file stem. The build the line names is resolved first: it is
+    # what says which renderer this bundle links.
     try:
+        selected_target = selected_build_target(project_root, build_target_name)
+        renderer_name = (
+            selected_target["renderer"] if selected_target else load_renderer(project_root)
+        )
         kind = project_kind(project_root)
-        renderer_name = load_renderer(project_root)
         modules = modules_with_renderer_data(
             root, renderer_name, load_module_list(project_root)
         )
@@ -2570,19 +2304,30 @@ def main() -> int:
         modules = modules + editor_modules
 
     # Step 2: validate every selected module exists in an extension folder under
-    # modules/extensions/, the renderer's data crate included, and the GPU
-    # crate a windowed build links.
+    # modules/extensions/, the renderer's data crate included, and the renderer
+    # a windowed build links.
     linked_renderer = (
         renderer_name if renderer_name and RENDERING_FEATURE in requested_features else None
     )
-    # One arm per target, so a device bundle links the display renderer and a
-    # desktop bundle the GPU one; `renderer: none` links neither.
-    renderer_arms = renderer_target_arms(root, linked_renderer)
+    # A build that names a board links the renderer its modules enable, and that
+    # renderer has to be written for the device: the tag says which platform a
+    # renderer serves, so a GPU renderer cannot be baked into an image.
+    if (
+        linked_renderer
+        and selected_target
+        and selected_target["triple"]
+        and not renderer_serves_embedded(root, linked_renderer)
+    ):
+        print(
+            f"error: the build `{selected_target['name']}` is for "
+            f"{selected_target['triple']}, and `{linked_renderer}` is not written "
+            "for the device; list a renderer its manifest tags for `espidf`",
+            file=sys.stderr,
+        )
+        return 1
     missing_modules = [
         name
-        for name in modules
-        + ([linked_renderer] if linked_renderer else [])
-        + [crate_name for _, crate_name in renderer_arms if crate_name]
+        for name in modules + ([linked_renderer] if linked_renderer else [])
         if not (module_crate_directory(root, name) / PROJECT_MANIFEST_FILE_NAME).is_file()
     ]
     if missing_modules:
@@ -2607,8 +2352,8 @@ def main() -> int:
         )
         return 1
     try:
-        arm_features = renderer_features_for_arms(
-            root, renderer_arms, renderer_features
+        link_features = renderer_features_for_link(
+            root, linked_renderer, renderer_features
         )
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
@@ -2642,11 +2387,12 @@ def main() -> int:
     module_roots = module_asset_roots(
         root, modules + ([linked_renderer] if linked_renderer else [])
     )
-    # The shader sources a linked renderer draws with live in a crate of their
+    # The shader sources the linked renderer draws with live in a crate of their
     # own, which rides the same pack: the renderer's chain names those shaders
     # by path, and a shipped build has no module directory to read them from.
-    linked_renderers = [name for _target, name in renderer_arms if name]
-    shader_roots = renderer_shader_asset_roots(root, linked_renderers)
+    shader_roots = renderer_shader_asset_roots(
+        root, [linked_renderer] if linked_renderer else []
+    )
     module_roots += shader_roots
     packs_assets = assets_directory.is_dir() or bool(module_roots)
     # The shaders the check kept become the code this build generates for them,
@@ -2655,6 +2401,9 @@ def main() -> int:
     shader_modules = [
         (shader_module_name(name), name) for name in plan_shader_names(resolved_plan_json)
     ]
+    # The build the line selected was resolved above; the profile it draws with
+    # is the renderer's, with the board's own numbers already applied.
+    render_profile = resolved_render_profile(project_root, selected_target)
     cargo_manifest = build_cargo_manifest(
         bundle_directory,
         project_root,
@@ -2664,10 +2413,10 @@ def main() -> int:
         root,
         managed=(kind == "managed"),
         renderer=linked_renderer,
-        renderer_arms=renderer_arms,
-        renderer_features=arm_features,
+        renderer_features=link_features,
         packs_assets=packs_assets,
         shader_modules=shader_modules,
+        names_renderer_api=bool(shader_modules) or render_profile is not None,
     )
     library_source = build_library_source(
         package_name,
@@ -2680,23 +2429,14 @@ def main() -> int:
         aot=aot and kind == "managed",
         rid=rid,
         renderer=linked_renderer,
-        renderer_arms=renderer_arms,
         packs_assets=packs_assets,
         logging=load_logging(project_root),
         debug_draw=load_debug_draw(project_root),
         frame_breakdown=load_frame_breakdown(project_root),
         startup_scene=load_startup_scene(project_root),
         web=web,
-        build_target=(
-            selected_build_target(project_root, build_target_name)
-            if build_target_name
-            else None
-        ),
-        render_profile=resolved_render_profile(
-            selected_build_target(project_root, build_target_name)
-            if build_target_name
-            else None
-        ),
+        build_target=selected_target,
+        render_profile=render_profile,
         resolved_plan_json=resolved_plan_json,
         shader_modules=shader_modules,
     )
