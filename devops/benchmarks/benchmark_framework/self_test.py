@@ -134,7 +134,7 @@ def check_parsers() -> None:
         "│ ──────────────────────────────────────",
         "│ startup batch   extension  1.88s      -         -        -      -        -",
         "│ pill_rendering  extension      -  2.4ms     1.1ms    1.7ms  4.0MB       11",
-        "│ pills_rust      project        -  7.3ms  1389.4ms  952.0ms  4.5MB       13",
+        "│ ecs_performance_rust      project        -  7.3ms  1389.4ms  952.0ms  4.5MB       13",
         "│ total                      1.88s  9.7ms  1390.5ms  953.8ms  8.4MB",
         "[23:53:37:119] INFO  engine::engine  Entering project loop.",
     ]
@@ -155,7 +155,7 @@ def check_parsers() -> None:
     assert analytics is not None
     assert analytics["elapsed_ms"] == 2990.0 and analytics["host_rss_megabytes"] == 85.6
     names = [row["name"] for row in analytics["modules"]]
-    assert names == ["startup batch", "pill_rendering", "pills_rust"], names
+    assert names == ["startup batch", "pill_rendering", "ecs_performance_rust"], names
     assert analytics["modules"][2]["load_ms"] == 1389.4
 
 
@@ -166,14 +166,14 @@ def check_module_spans() -> None:
         (380.0, 'module DLL loaded successfully | module="pill_rendering" abi_version=1'),
         (390.0, 'loadable artifact loaded | module="pill_rendering" owner=1 kind="extension"'),
         (420.0, 'watching for source changes | module="pill_rendering" watch_directory=x'),
-        (430.0, 'module build started | step=2 steps=2 module="pills_rust"'),
-        (2100.0, 'module DLL loaded successfully | module="pills_rust" abi_version=1'),
-        (3000.0, 'watching for source changes | module="pills_rust" watch_directory=y'),
+        (430.0, 'module build started | step=2 steps=2 module="ecs_performance_rust"'),
+        (2100.0, 'module DLL loaded successfully | module="ecs_performance_rust" abi_version=1'),
+        (3000.0, 'watching for source changes | module="ecs_performance_rust" watch_directory=y'),
         (3010.0, "Entering project loop. Edit ..."),
     ]
     lines = [TimedLine(index, seconds / 1000.0, text) for index, (seconds, text) in enumerate(texts)]
     spans = module_spans(lines)
-    assert [span.module for span in spans] == ["pill_rendering", "pills_rust"]
+    assert [span.module for span in spans] == ["pill_rendering", "ecs_performance_rust"]
     first, second = spans
     assert math.isclose(first.ended - first.started, 330.0) and math.isclose(first.registered, 390.0)
     assert math.isclose(second.registered, 3000.0) and math.isclose(second.ended, 3010.0)

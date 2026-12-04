@@ -32,7 +32,7 @@ USAGE
 EXAMPLE USAGE
     python devops/benchmarks/bench_host_startup.py
     python devops/benchmarks/bench_host_startup.py --repetitions 10 --label baseline
-    python devops/benchmarks/bench_host_startup.py --project examples/pills/pills_rust --windowed
+    python devops/benchmarks/bench_host_startup.py --project devops/benchmarks/projects/ecs_performance/ecs_performance_rust --windowed
     python devops/benchmarks/pill_lab.py run host_startup --compare-to previous
 
 --- SCRIPT ---
@@ -77,7 +77,10 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     startup_log_tokens,
 )
 
-DEFAULT_PROJECT = "devops/tests/projects/native"
+# Shared devops code: the project catalogue the suites read too.
+from core.projects import MINIMAL_SCENE_PROJECT_ROOT  # noqa: E402
+
+DEFAULT_PROJECT = repository_relative(MINIMAL_SCENE_PROJECT_ROOT)
 # A first launch may compile the project and its modules; later ones do not.
 STARTUP_TIMEOUT_SECONDS = 900.0
 FIRST_FRAME_TIMEOUT_SECONDS = 120.0
@@ -183,7 +186,7 @@ DEFINITION = runner.BenchmarkDefinition(
     default_repetitions=5,
     example_usage=(
         "python devops/benchmarks/bench_host_startup.py",
-        "python devops/benchmarks/bench_host_startup.py --project examples/pills/pills_rust --windowed",
+        "python devops/benchmarks/bench_host_startup.py --project devops/benchmarks/projects/ecs_performance/ecs_performance_rust --windowed",
     ),
 )
 

@@ -1236,10 +1236,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_editor_api"
+name = "host_project_ecs_performance_rust"
 version = "0.1.0"
 dependencies = [
+ "glam 0.33.7",
+ "pill_core",
  "pill_engine",
+ "pill_project_ui",
  "pill_rendering",
  "serde",
 ]

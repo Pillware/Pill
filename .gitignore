@@ -6,6 +6,7 @@
 # its own folder when cargo is run there rather than through the host.
 /examples/*/*/target/
 /devops/tests/projects/*/target/
+/devops/benchmarks/projects/*/*/target/
 /modules/extensions/*/examples/*/target/
 # An extension crate run from its own folder builds beside it, one level below
 # the extension's `modules/` folder (two for the master renderer's crates).

@@ -40,7 +40,7 @@ USAGE
 
 EXAMPLE USAGE
     python devops/benchmarks/bench_editor_startup.py
-    python devops/benchmarks/bench_editor_startup.py --project examples/cube/cube_rust --repetitions 8
+    python devops/benchmarks/bench_editor_startup.py --project devops/benchmarks/projects/minimal_scene/minimal_scene_csharp --repetitions 8
     python devops/benchmarks/pill_lab.py run editor_startup --compare-to previous
 
 --- SCRIPT ---
@@ -81,7 +81,10 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     startup_log_tokens,
 )
 
-DEFAULT_PROJECT = "devops/tests/projects/native"
+# Shared devops code: the project catalogue the suites read too.
+from core.projects import MINIMAL_SCENE_PROJECT_ROOT  # noqa: E402
+
+DEFAULT_PROJECT = repository_relative(MINIMAL_SCENE_PROJECT_ROOT)
 STARTUP_TIMEOUT_SECONDS = 900.0
 SHUTDOWN_TIMEOUT_SECONDS = 120.0
 # The editor's own safety net: it quits by itself after this long, so a
@@ -252,7 +255,7 @@ DEFINITION = runner.BenchmarkDefinition(
     default_repetitions=5,
     example_usage=(
         "python devops/benchmarks/bench_editor_startup.py",
-        "python devops/benchmarks/bench_editor_startup.py --project examples/cube/cube_rust",
+        "python devops/benchmarks/bench_editor_startup.py --project devops/benchmarks/projects/minimal_scene/minimal_scene_csharp",
     ),
 )
 

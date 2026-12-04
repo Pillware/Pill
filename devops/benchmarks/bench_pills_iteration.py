@@ -7,11 +7,11 @@ REQUIREMENTS
   - The Rust toolchain on PATH (the host is built before it is measured)
 
 DESCRIPTION
-    Runs `examples/pills/pills_rust` - 100,000 entities moved through a curl
-    noise field every frame - and measures its frames. Headless by default:
-    the headless loop has no frame pacing, so a frame is the engine's update
-    work (the curl noise system, the camera, the queries over every pill) and
-    nothing else. `--windowed` adds the renderer, uncapped through
+    Runs the `ecs_performance_rust` benchmark project - 100,000 entities moved
+    through a curl noise field every frame - and measures its frames. Headless
+    by default: the headless loop has no frame pacing, so a frame is the
+    engine's update work (the curl noise system, the camera, the queries over
+    every pill) and nothing else. `--windowed` adds the renderer, uncapped through
     `PILL_PRESENT_MODE=immediate`, so a frame includes drawing every pill.
 
     The host is built with the `metrics` cargo feature and started with
@@ -84,7 +84,10 @@ from benchmark_framework.metrics_export import EXPORT_ENVIRONMENT_VARIABLE, Metr
 from benchmark_framework.processes import BenchmarkFailure, TimedProcess  # noqa: E402
 from benchmark_framework.statistics import percentile_of_sorted  # noqa: E402
 
-DEFAULT_PROJECT = "examples/pills/pills_rust"
+# Shared devops code: the project catalogue the suites read too.
+from core.projects import ECS_PERFORMANCE_PROJECT_ROOT  # noqa: E402
+
+DEFAULT_PROJECT = repository_relative(ECS_PERFORMANCE_PROJECT_ROOT)
 STARTUP_TIMEOUT_SECONDS = 900.0
 # A Heartbeat window is about three seconds; a missing one means a stall.
 HEARTBEAT_TIMEOUT_SECONDS = 60.0

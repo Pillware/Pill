@@ -60,7 +60,7 @@ USAGE
 
 EXAMPLE USAGE
     python devops/benchmarks/bench_shipping_release_build.py
-    python devops/benchmarks/bench_shipping_release_build.py --project examples/pills/pills_rust --windowed
+    python devops/benchmarks/bench_shipping_release_build.py --project devops/benchmarks/projects/ecs_performance/ecs_performance_rust --windowed
     python devops/benchmarks/bench_shipping_release_build.py --state warm --repetitions 5
     python devops/benchmarks/pill_lab.py run shipping_release_build --compare-to previous
 
@@ -95,7 +95,10 @@ from benchmark_framework.processes import BenchmarkFailure, TimedProcess  # noqa
 from benchmark_framework.log_tokens import milestone_token  # noqa: E402
 from benchmark_framework.startup_timeline import Milestone, milestone_times, record_milestones  # noqa: E402
 
-DEFAULT_PROJECT = "devops/tests/projects/native"
+# Shared devops code: the project catalogue the suites read too.
+from core.projects import MINIMAL_SCENE_PROJECT_ROOT  # noqa: E402
+
+DEFAULT_PROJECT = repository_relative(MINIMAL_SCENE_PROJECT_ROOT)
 SHIPPING_SCRIPT = REPOSITORY_ROOT / "devops" / "ci_cd" / "build_shipping.py"
 # The generated bundle crate the shipping build links (tracked as a stub).
 BUNDLE_CRATE = "pill_shipping_bundle"
@@ -399,7 +402,7 @@ DEFINITION = runner.BenchmarkDefinition(
     include_dotnet=True,
     example_usage=(
         "python devops/benchmarks/bench_shipping_release_build.py",
-        "python devops/benchmarks/bench_shipping_release_build.py --project examples/pills/pills_rust --windowed",
+        "python devops/benchmarks/bench_shipping_release_build.py --project devops/benchmarks/projects/ecs_performance/ecs_performance_rust --windowed",
     ),
 )
 

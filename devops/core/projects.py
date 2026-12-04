@@ -42,7 +42,7 @@ USAGE
 import os
 from pathlib import Path
 
-from .paths import MODULES_ROOT, REPOSITORY_ROOT, TESTS_ROOT
+from .paths import DEVOPS_ROOT, MODULES_ROOT, REPOSITORY_ROOT, TESTS_ROOT
 
 # The examples directory, relative to the repository root. It is the single
 # knob: the root below, every project path, and the globs and display paths of
@@ -62,6 +62,20 @@ TEST_PROJECT_NAMES = (
     "managed",
     "editor_api",
 )
+
+# The projects the Pill Lab benchmarks drive. They are benchmark-owned for the
+# same reason the test projects are test-owned: a benchmark edits their sources,
+# and a change made to an example or a test project never moves a stored
+# measurement. Each group holds one Rust and one C# project running the same
+# scene, and each project is named after its own directory, so its package name
+# is unique and the host never shares its staged DLL with another project.
+BENCHMARK_PROJECTS_ROOT = DEVOPS_ROOT / "benchmarks" / "projects"
+BENCHMARK_PROJECTS = {
+    "minimal_scene_rust": BENCHMARK_PROJECTS_ROOT / "minimal_scene" / "minimal_scene_rust",
+    "minimal_scene_csharp": BENCHMARK_PROJECTS_ROOT / "minimal_scene" / "minimal_scene_csharp",
+    "ecs_performance_rust": BENCHMARK_PROJECTS_ROOT / "ecs_performance" / "ecs_performance_rust",
+    "ecs_performance_csharp": BENCHMARK_PROJECTS_ROOT / "ecs_performance" / "ecs_performance_csharp",
+}
 
 # The official examples, the tracked counterpart of the local checkout above:
 # each group holds one Rust project and one C# project running the same demo,
@@ -209,9 +223,14 @@ def test_project_roots() -> list[Path]:
     return [TEST_PROJECTS_ROOT / name for name in TEST_PROJECT_NAMES]
 
 
+def benchmark_project_roots() -> list[Path]:
+    """Returns the benchmark projects the Pill Lab benchmarks drive, in path order."""
+    return sorted(BENCHMARK_PROJECTS.values())
+
+
 def project_roots() -> list[Path]:
-    """Returns every project the repository ships: examples plus test projects."""
-    return example_project_roots() + test_project_roots()
+    """Returns every project the repository ships: examples, test and benchmark projects."""
+    return example_project_roots() + test_project_roots() + benchmark_project_roots()
 
 
 # =============================================================================
@@ -293,3 +312,21 @@ THEMED_PROJECT_FONT = SCENE_PROJECT_RES / "fonts" / "Silkscreen-Regular.ttf"
 # build and there is no second project to keep in step. `NATIVE_PROJECT_LIB_RS`
 # is the file the native scenarios edit and whose restore settles with a
 # project reload rather than a module reload.
+
+
+# =============================================================================
+# The benchmark projects: the startup, build, reload and frame time measurements
+# =============================================================================
+
+# The smallest drawn scene - one cube, one camera, one light - so a startup,
+# build or reload measurement is the engine's own cost. It also loads
+# `pill_spline` and depends on that crate, which is what lets the hot reload
+# benchmark time a module reload and the project reload it cascades into.
+MINIMAL_SCENE_PROJECT_ROOT = BENCHMARK_PROJECTS["minimal_scene_rust"]
+MINIMAL_SCENE_PROJECT_LIB_RS = MINIMAL_SCENE_PROJECT_ROOT / "src" / "lib.rs"
+MINIMAL_SCENE_CSHARP_PROJECT_ROOT = BENCHMARK_PROJECTS["minimal_scene_csharp"]
+
+# One hundred thousand entities moved through a curl noise field every frame:
+# the load the frame time benchmarks measure, headless and windowed.
+ECS_PERFORMANCE_PROJECT_ROOT = BENCHMARK_PROJECTS["ecs_performance_rust"]
+ECS_PERFORMANCE_CSHARP_PROJECT_ROOT = BENCHMARK_PROJECTS["ecs_performance_csharp"]

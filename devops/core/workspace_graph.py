@@ -37,6 +37,7 @@ from typing import Dict, List, NamedTuple, Optional
 
 from .paths import REPOSITORY_ROOT
 from .projects import (
+    BENCHMARK_PROJECTS,
     EXAMPLES_RELATIVE_PATH,
     OFFICIAL_EXAMPLE_PROJECTS,
     TEST_PROJECT_NAMES,
@@ -148,10 +149,11 @@ def workspace_members(modules: Path) -> List[Crate]:
     return members
 
 
-# The example and test projects: every `<examples>/*/Cargo.toml` in the local
-# checkout, every official project the catalog names, and every test project under
-# `devops/tests/projects`. A project without a manifest is a managed-language
-# one and has no cargo tree to measure.
+# The example, test and benchmark projects: every `<examples>/*/Cargo.toml` in
+# the local checkout, every official project the catalog names, every test
+# project under `devops/tests/projects` and every benchmark project under
+# `devops/benchmarks/projects`. A project without a manifest is a
+# managed-language one and has no cargo tree to measure.
 #
 # The local checkout uses both layouts: a project directory, and a group
 # directory holding one Rust and one C# project (as `pills_awakens` does), so
@@ -166,9 +168,11 @@ def example_projects(repository: Path) -> List[Crate]:
     # generated with - the renderer-boundary suite's self test builds one - has
     # neither the official examples nor the test projects, and a path a tree does not
     # hold is not one of its projects.
-    catalog = [
-        path.relative_to(REPOSITORY_ROOT) for path in OFFICIAL_EXAMPLE_PROJECTS.values()
-    ] + [TEST_PROJECTS_ROOT.relative_to(REPOSITORY_ROOT) / name for name in TEST_PROJECT_NAMES]
+    catalog = (
+        [path.relative_to(REPOSITORY_ROOT) for path in OFFICIAL_EXAMPLE_PROJECTS.values()]
+        + [TEST_PROJECTS_ROOT.relative_to(REPOSITORY_ROOT) / name for name in TEST_PROJECT_NAMES]
+        + [path.relative_to(REPOSITORY_ROOT) for path in BENCHMARK_PROJECTS.values()]
+    )
     manifests.extend(
         manifest
         for manifest in (repository / relative / "Cargo.toml" for relative in catalog)

@@ -1,0 +1,34 @@
+# Benchmark projects
+
+A **benchmark project** is a Pill project that exists only so the Pill Lab
+benchmarks in `devops/benchmarks` have something to measure: a benchmark starts
+a host or the editor with `PROJECT_PATH` pointing at one, sometimes edits its
+files, and reads the timings from the log and the metrics export.
+
+They are benchmark-owned rather than examples or test projects, for the same
+reason the test projects are test-owned: a change made to a demo or for a suite
+never moves a stored measurement, and a clean checkout can run every benchmark
+without a developer's `examples/local` checkout.
+
+No benchmark spells a path to one. `devops/core/projects.py` names them
+(`BENCHMARK_PROJECTS`, and the roles `MINIMAL_SCENE_*` and `ECS_PERFORMANCE_*`),
+and each benchmark takes its default `--project` from there.
+
+| Group | What it is | Benchmarks |
+| --- | --- | --- |
+| [`minimal_scene/`](minimal_scene/README.md) | One cube, one camera, one light, spinning. | `host_startup`, `editor_startup`, `editor_scene_startup`, `development_clean_build_and_launch`, `shipping_release_build`, `hot_reload` |
+| [`ecs_performance/`](ecs_performance/README.md) | 100,000 pills moved through a curl noise field every frame. | `pills_iteration`, `pills_windowed` |
+
+## Conventions
+
+- A group holds one Rust project and one C# project running the same scene,
+  named `<group>_rust` and `<group>_csharp`. The Rust one is the default a
+  benchmark runs; `--project` picks the C# one.
+- A project is named after its directory, and the name is unique in the
+  repository. The host keys its generated wrapper and the staged DLLs by package
+  name, so a project sharing a name with an example would share them too.
+- A change to a project changes what a benchmark measures. Stored runs keep the
+  project they ran on as a parameter, and a comparison lists it when it differs,
+  but a change to a project's contents under the same path does not show there:
+  say so in the next run's `--note`.
+- Build output (`target/`, `build/`, `bin/`, `obj/`) is gitignored.
