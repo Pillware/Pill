@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use pill_renderer_api::frame::PassKind;
 use pill_renderer_api::profile::{
-    built_in, Fallback, MaterialRequirement, OffscreenFormat, OffscreenTarget, PassRequirement,
+    Fallback, MaterialRequirement, OffscreenFormat, OffscreenTarget, PassRequirement,
     ProfileOverride, RenderProfile, Requirement, ShaderFeatures, ShadingTier, TargetLimits,
     UnsupportedPolicy,
 };
@@ -430,14 +430,26 @@ impl fmt::Display for TargetDefinition {
     }
 }
 
-/// Reads one target out of `project_settings.yaml`.
+/// Reads one target out of `project_settings.yaml`, and its profile out of the
+/// board folder the caller names.
+///
+/// The profile is a board's, not a project's: the target says which board it
+/// builds for, and the caller resolved that board already (the build's own
+/// board selection, or the editor's). Its `render_profile.yaml` is the file the
+/// renderer's numbers come from, so the check cannot pass a target whose board
+/// was never measured or never written down.
 ///
 /// # Errors
 ///
-/// Returns a message when the file does not read, the section does not declare
-/// the target, or the target names a profile no built-in has: a misspelt
-/// profile must be refused rather than drawn with another board's limits.
-pub fn target_limits(project_root: &Path, name: &str) -> Result<TargetDefinition, String> {
+/// Returns a message when the settings do not read, the section does not
+/// declare the target, or the board folder has no readable profile: a board
+/// whose file is missing or misspelt must be refused rather than drawn with
+/// another board's limits.
+pub fn target_limits(
+    project_root: &Path,
+    name: &str,
+    board_directory: &Path,
+) -> Result<TargetDefinition, String> {
     let settings = project_root.join("project_settings.yaml");
     let text = std::fs::read_to_string(&settings)
         .map_err(|error| format!("{} does not read: {error}", settings.display()))?;
@@ -452,17 +464,7 @@ pub fn target_limits(project_root: &Path, name: &str) -> Result<TargetDefinition
                 settings.display()
             )
         })?;
-    let profile_name = target
-        .get("profile")
-        .and_then(|profile| profile.as_str())
-        .ok_or_else(|| format!("{}: target `{name}` names no profile", settings.display()))?;
-    let profile = built_in(profile_name).ok_or_else(|| {
-        format!(
-            "{}: target `{name}` names the profile `{profile_name}`, which is not one of {}",
-            settings.display(),
-            pill_renderer_api::profile::BUILT_IN_PROFILE_NAMES.join(", ")
-        )
-    })?;
+    let profile = board_profile(board_directory, name)?;
     let overrides = profile_override(target.get("profile_overrides"))?;
     let accept_fallbacks = match target.get("accept_fallbacks") {
         Some(serde_norway::Value::Sequence(names)) => names
@@ -489,6 +491,32 @@ pub fn target_limits(project_root: &Path, name: &str) -> Result<TargetDefinition
         accept_fallbacks,
         on_unsupported,
     })
+}
+
+/// The file each board folder carries its render profile in.
+const PROFILE_FILE_NAME: &str = "render_profile.yaml";
+
+/// The render profile the board folder `directory` describes, read on behalf of
+/// `target`.
+///
+/// Every field has to be there: the profile refuses a key it does not know and
+/// a field that is missing, so a board folder that is only partly written down
+/// stops the build instead of drawing with whatever the vocabulary defaults to.
+///
+/// # Errors
+///
+/// Returns a message naming the folder and the field when the file does not
+/// read or does not hold a whole profile, prefixed with the target it was read
+/// for: a build log has several targets in it.
+fn board_profile(directory: &Path, target: &str) -> Result<RenderProfile, String> {
+    let path = directory.join(PROFILE_FILE_NAME);
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "target `{target}`: {} does not read: {error}",
+            path.display()
+        )
+    })?;
+    serde_norway::from_str(&text).map_err(|error| format!("target `{target}`: {error}"))
 }
 
 /// The single limits a target changes on its profile.
@@ -561,12 +589,39 @@ mod tests {
         }
     }
 
-    /// A project settings file declaring one target on `profile`.
-    fn settings(target: &str, profile: &str) -> String {
-        format!(
-            "targets:\n  {target}:\n    renderer: pill_software_renderer\n    profile: {profile}\n"
-        )
+    /// A project settings file declaring one target.
+    fn settings(target: &str) -> String {
+        format!("targets:\n  {target}:\n    renderer: pill_software_renderer\n")
     }
+
+    /// A board's render profile, as a board folder carries it: every field of
+    /// `RenderProfile`, with numbers a test can tell from a default.
+    const BOARD_PROFILE: &str = "\
+name: test_board
+tiers: [flat, gouraud]
+default_tier: flat
+pass_kinds: [Geometry]
+fullscreen_downscale_at_least: 1
+offscreen_formats: []
+offscreen_memory: unavailable
+ram_budget_bytes: 65536
+texture_ram_budget_bytes: 8192
+surface_budget_bytes: 131072
+flash_use_limit_permille: 900
+double_buffering: unavailable
+max_extra_outputs: 0
+skybox: clear_or_gradient
+filtering: nearest
+mipmaps: false
+cubemaps: false
+depth_bits: 16
+shader_features:
+  derivatives: false
+  discard: false
+  storage_buffers: false
+max_resolution: [240, 240]
+ray_tracing: false
+";
 
     /// A material whose shader is the guid it names.
     fn material(shader: &str, tier: Option<f32>) -> String {
@@ -610,7 +665,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let project = Project::new(
             "material",
             &[
-                ("project_settings.yaml", &settings("board", "esp32c6")),
+                ("project_settings.yaml", &settings("board")),
                 (
                     "res/materials/painted.material",
                     &material("1111", Some(2.0)),
@@ -648,7 +703,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let project = Project::new(
             "pass",
             &[
-                ("project_settings.yaml", &settings("board", "esp32c6")),
+                ("project_settings.yaml", &settings("board")),
                 (
                     "res/bloom.render_pass",
                     "asset:\n  enabled: true\n  kind: Fullscreen\n  target: Bloom\n  target_scale: 0.5\n  extra_targets:\n  - name: bloom_a\n",
@@ -682,10 +737,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     /// asks a target for nothing, so the scan says so and the build goes on.
     #[test]
     fn a_project_with_no_res_folder_scans_to_nothing() {
-        let project = Project::new(
-            "no_res",
-            &[("project_settings.yaml", &settings("board", "esp32c6"))],
-        );
+        let project = Project::new("no_res", &[("project_settings.yaml", &settings("board"))]);
 
         let scan = project.scan();
 
@@ -706,7 +758,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let project = Project::new(
             "empty",
             &[
-                ("project_settings.yaml", &settings("board", "esp32c6")),
+                ("project_settings.yaml", &settings("board")),
                 ("res/readme.txt", "no assets yet\n"),
             ],
         );
@@ -742,19 +794,24 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(plain, ShaderFeatures::default());
     }
 
-    /// A target reads its profile, its overrides and its policy, and a target or
-    /// profile that is not there is refused by name.
+    /// A target reads its profile from the board folder it is given, applies its
+    /// own overrides on top, and a target or board folder that is not there is
+    /// refused by name.
     #[test]
-    fn a_target_reads_its_limits_from_the_settings() {
+    fn a_target_reads_its_limits_from_the_board_and_the_settings() {
         let project = Project::new(
             "target",
-            &[(
-                "project_settings.yaml",
-                "targets:\n  board:\n    renderer: pill_software_renderer\n    profile: esp32c6\n    profile_overrides:\n      default_tier: gouraud\n      max_resolution: [160, 120]\n      surface_budget_bytes: 196608\n    accept_fallbacks: [tier_capped]\n    on_unsupported: refuse\n",
-            )],
+            &[
+                (
+                    "project_settings.yaml",
+                    "targets:\n  board:\n    renderer: pill_software_renderer\n    profile_overrides:\n      default_tier: gouraud\n      max_resolution: [160, 120]\n      surface_budget_bytes: 196608\n    accept_fallbacks: [tier_capped]\n    on_unsupported: refuse\n",
+                ),
+                ("board/render_profile.yaml", BOARD_PROFILE),
+            ],
         );
+        let board = project.root.join("board");
 
-        let target = target_limits(&project.root, "board").expect("the declared target");
+        let target = target_limits(&project.root, "board", &board).expect("the declared target");
         assert_eq!(target.profile.max_resolution, (160, 120));
         assert_eq!(target.profile.default_tier, ShadingTier::Gouraud);
         assert_eq!(
@@ -765,17 +822,64 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(target.accept_fallbacks, [Fallback::TierCapped]);
         assert_eq!(target.on_unsupported, UnsupportedPolicy::Refuse);
 
-        let missing = target_limits(&project.root, "elsewhere").expect_err("no such target");
+        let missing =
+            target_limits(&project.root, "elsewhere", &board).expect_err("no such target");
         assert!(
             missing.contains("elsewhere"),
             "the message names the target"
         );
-        let unknown_profile = Project::new(
+
+        let no_profile = Project::new(
             "target_profile",
-            &[("project_settings.yaml", &settings("board", "esp32c7"))],
+            &[("project_settings.yaml", &settings("board"))],
         );
-        let refused = target_limits(&unknown_profile.root, "board")
-            .expect_err("an unknown profile is refused");
-        assert!(refused.contains("esp32c7"), "the message names the profile");
+        let refused = target_limits(&no_profile.root, "board", &no_profile.root.join("board"))
+            .expect_err("a board folder with no profile is refused");
+        assert!(
+            refused.contains("board"),
+            "the message names the target: {refused}"
+        );
+        assert!(
+            refused.contains(PROFILE_FILE_NAME),
+            "the message names the file it wanted: {refused}"
+        );
+    }
+
+    /// A board file with a key the profile has no field for is refused, and the
+    /// message names the key: a misspelt limit must not be ignored.
+    #[test]
+    fn a_board_file_with_an_unknown_key_is_refused() {
+        let text = format!("{BOARD_PROFILE}colour_depth: 8\n");
+        let project = Project::new(
+            "board_unknown_key",
+            &[
+                ("project_settings.yaml", &settings("board")),
+                ("board/render_profile.yaml", &text),
+            ],
+        );
+        let error = target_limits(&project.root, "board", &project.root.join("board"))
+            .expect_err("an unknown key");
+        assert!(error.contains("colour_depth"), "{error}");
+    }
+
+    /// A board file that leaves a field out is refused, and the message names the
+    /// field: a board that forgets a limit has no business being drawn.
+    #[test]
+    fn a_board_file_missing_a_field_is_refused() {
+        let text = BOARD_PROFILE
+            .lines()
+            .filter(|line| !line.starts_with("depth_bits:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let project = Project::new(
+            "board_missing_field",
+            &[
+                ("project_settings.yaml", &settings("board")),
+                ("board/render_profile.yaml", &text),
+            ],
+        );
+        let error = target_limits(&project.root, "board", &project.root.join("board"))
+            .expect_err("a missing field");
+        assert!(error.contains("depth_bits"), "{error}");
     }
 }

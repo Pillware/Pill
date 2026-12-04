@@ -229,10 +229,10 @@ pub use services::time::Time;
 pub use settings::project::{
     apply_module_settings, parse_environment_value, register_settings, resolve, ApplyTiming,
     DeclaredSettings, ModuleSettings, ModuleSettingsRegistration, ModuleSettingsSchema,
-    ResolvedSettings, ResolvedValue, SettingDefault, SettingKind, SettingSource, SettingSpec,
-    SettingsDiagnostic, SettingsDocument, SettingsDocumentError, SettingsEnvironment,
-    SettingsErrors, SettingsOutcome, SettingsResolutionInput, SettingsValue, ENABLED_KEY,
-    ENVIRONMENT_PREFIX, ENVIRONMENT_SEPARATOR, PROJECT_METADATA_KEYS,
+    ProjectMetadataKey, ResolvedSettings, ResolvedValue, SettingDefault, SettingKind,
+    SettingSource, SettingSpec, SettingsDiagnostic, SettingsDocument, SettingsDocumentError,
+    SettingsEnvironment, SettingsErrors, SettingsOutcome, SettingsResolutionInput, SettingsValue,
+    ENABLED_KEY, ENVIRONMENT_PREFIX, ENVIRONMENT_SEPARATOR, PROJECT_METADATA_KEYS,
 };
 pub use systems::scheduler::{RunPhase, SystemAccess, SystemScheduler, TypeKey};
 pub use systems::scripting::{

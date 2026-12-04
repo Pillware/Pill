@@ -104,13 +104,11 @@ pub use gizmos::{
 pub use lights::{DirectionalLightBlock, LightBlock, DIRECTIONAL_LIGHT_CAPACITY};
 pub use panel_output::{PanelOutput, PanelOutputSlot, StripHandover};
 pub use profile::{
-    built_in, desktop_reference, esp32c6, esp32s3, esp32s3_psram, CapabilityFinding,
-    CapabilityOutcome, CapabilityReport, CheckResult, DoubleBuffering, Fallback, Filtering,
-    MaterialRequirement, OffscreenFormat, OffscreenMemory, OffscreenTarget, PassOutcome,
+    CapabilityFinding, CapabilityOutcome, CapabilityReport, CheckResult, DoubleBuffering, Fallback,
+    Filtering, MaterialRequirement, OffscreenFormat, OffscreenMemory, OffscreenTarget, PassOutcome,
     PassRequirement, PlannedMaterial, PlannedPass, PlannedTexture, ProfileOverride, RenderProfile,
     Requirement, ResolvedPlan, SceneRequirement, ShaderFeatures, ShadingTier, SkyboxSupport,
     StoredTextureFormat, TargetLimits, TextureRequirement, UnsupportedPolicy,
-    BUILT_IN_PROFILE_NAMES,
 };
 pub use raw_window::{RawWindowData, RawWindowKind};
 pub use reflections::RayTracedReflections;

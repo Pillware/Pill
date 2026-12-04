@@ -94,7 +94,9 @@ pub mod texture_cache;
 /// reaches a frame without a build. Only a development-host build has it.
 #[cfg(feature = "interpreter")]
 pub mod interpret;
-
+/// Test-only fixtures: the profiles the renderer's tests draw under.
+#[cfg(test)]
+mod test_support;
 /// The frame's UI draw lists.
 pub mod ui;
 

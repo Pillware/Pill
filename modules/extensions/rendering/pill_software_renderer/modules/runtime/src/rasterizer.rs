@@ -481,8 +481,10 @@ impl SceneRasterizer {
     ///
     /// The plan decides two things the renderer must not decide for itself: the
     /// profile the target offered, which caps every tier request, and the tier
-    /// each material draws at. A renderer given no plan keeps drawing at its
-    /// own tier, which is what a host without a target does.
+    /// each material draws at. The profile arrives with the target's own limits
+    /// already applied, so a board that overrode one is followed rather than the
+    /// profile as shipped. A renderer given no plan keeps drawing at its own
+    /// tier, which is what a host without a target does.
     pub fn set_plan(&mut self, plan: &pill_renderer_api::profile::ResolvedPlan) {
         self.planned_tiers.clear();
         self.planned_tiers.extend(
@@ -490,7 +492,7 @@ impl SceneRasterizer {
                 .iter()
                 .map(|material| (material.asset.clone(), material.tier)),
         );
-        self.profile = pill_renderer_api::profile::built_in(&plan.profile);
+        self.profile = Some(plan.profile.clone());
     }
 
     /// The profile the frame draws under, when a plan named one.

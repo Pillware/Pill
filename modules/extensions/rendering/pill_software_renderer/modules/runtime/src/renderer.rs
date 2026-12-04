@@ -910,6 +910,8 @@ mod tests {
     };
     use pill_rendering_core::materials;
 
+    use crate::test_support::{desktop_reference, narrow_profile, psram_profile};
+
     /// An attach with no window draws at the size it was given, and an attach
     /// to a window keeps the panel from the environment whatever the window's
     /// size.
@@ -1241,7 +1243,7 @@ mod tests {
     /// material's own `software_tier`.
     fn planned_scene(
         ceiling: ShadingTier,
-        profile: &str,
+        profile: pill_renderer_api::profile::RenderProfile,
         planned: ShadingTier,
         slot: Option<ShadingTier>,
     ) -> (Vec<u16>, Option<String>) {
@@ -1289,12 +1291,14 @@ mod tests {
         renderer.set_shading_tier(ceiling);
         renderer.set_plan(&pill_renderer_api::profile::ResolvedPlan {
             target: "board".to_string(),
-            profile: profile.to_string(),
+            profile,
             materials: vec![pill_renderer_api::profile::PlannedMaterial {
                 asset: "materials/lambert.material".to_string(),
                 tier: planned,
             }],
-            ..Default::default()
+            passes: Vec::new(),
+            textures: Vec::new(),
+            shaders: Vec::new(),
         });
         renderer
             .render(
@@ -1315,12 +1319,20 @@ mod tests {
     /// the profile reports both the picture and itself.
     #[test]
     fn a_lambert_material_draws_at_the_flat_and_gouraud_tiers() {
-        let (flat, profile) =
-            planned_scene(ShadingTier::PerPixel, "esp32c6", ShadingTier::Flat, None);
-        let (gouraud, _) =
-            planned_scene(ShadingTier::PerPixel, "esp32c6", ShadingTier::Gouraud, None);
+        let (flat, profile) = planned_scene(
+            ShadingTier::PerPixel,
+            narrow_profile(),
+            ShadingTier::Flat,
+            None,
+        );
+        let (gouraud, _) = planned_scene(
+            ShadingTier::PerPixel,
+            narrow_profile(),
+            ShadingTier::Gouraud,
+            None,
+        );
 
-        assert_eq!(profile.as_deref(), Some("esp32c6"));
+        assert_eq!(profile.as_deref(), Some("narrow"));
         assert_ne!(
             flat, gouraud,
             "the two tiers drew the same picture, so this test proves nothing"
@@ -1332,11 +1344,15 @@ mod tests {
     /// per-pixel tier on a board that offers flat and Gouraud draws Gouraud.
     #[test]
     fn the_profile_caps_the_tier_a_material_asks_for() {
-        let (gouraud, _) =
-            planned_scene(ShadingTier::PerPixel, "esp32c6", ShadingTier::Gouraud, None);
+        let (gouraud, _) = planned_scene(
+            ShadingTier::PerPixel,
+            narrow_profile(),
+            ShadingTier::Gouraud,
+            None,
+        );
         let (capped, _) = planned_scene(
             ShadingTier::PerPixel,
-            "esp32c6",
+            narrow_profile(),
             ShadingTier::PerPixel,
             Some(ShadingTier::PerPixel),
         );
@@ -1351,12 +1367,21 @@ mod tests {
     /// check resolved the project to.
     #[test]
     fn the_plans_tier_wins_over_the_materials_field() {
-        let (flat, _) = planned_scene(ShadingTier::PerPixel, "esp32c6", ShadingTier::Flat, None);
-        let (gouraud, _) =
-            planned_scene(ShadingTier::PerPixel, "esp32c6", ShadingTier::Gouraud, None);
+        let (flat, _) = planned_scene(
+            ShadingTier::PerPixel,
+            narrow_profile(),
+            ShadingTier::Flat,
+            None,
+        );
+        let (gouraud, _) = planned_scene(
+            ShadingTier::PerPixel,
+            narrow_profile(),
+            ShadingTier::Gouraud,
+            None,
+        );
         let (planned, _) = planned_scene(
             ShadingTier::PerPixel,
-            "esp32c6",
+            narrow_profile(),
             ShadingTier::Gouraud,
             Some(ShadingTier::Flat),
         );
@@ -1386,7 +1411,7 @@ mod tests {
     /// device, where nothing else sets the tier.
     #[test]
     fn a_bundle_profile_sets_the_tier_the_next_frames_draw_at() {
-        let mut flat_profile = pill_renderer_api::profile::esp32c6();
+        let mut flat_profile = narrow_profile();
         flat_profile.default_tier = ShadingTier::Flat;
         let mut gouraud_profile = flat_profile.clone();
         gouraud_profile.default_tier = ShadingTier::Gouraud;
@@ -1405,13 +1430,13 @@ mod tests {
     #[test]
     fn a_bundle_profile_is_reported_as_the_renderers_profile() {
         let mut renderer = SoftwareRenderer::default();
-        let mut profile = pill_renderer_api::profile::esp32c6();
+        let mut profile = narrow_profile();
         profile.default_tier = ShadingTier::Gouraud;
 
         renderer.apply_profile(&profile);
 
         assert_eq!(renderer.shading_tier(), ShadingTier::Gouraud);
-        assert_eq!(renderer.capabilities().profile.as_deref(), Some("esp32c6"));
+        assert_eq!(renderer.capabilities().profile.as_deref(), Some("narrow"));
     }
 
     /// A profile whose tier list stops at flat is never asked for more, even
@@ -1420,7 +1445,7 @@ mod tests {
     #[test]
     fn a_profile_that_cannot_draw_gouraud_is_asked_only_for_flat() {
         let mut renderer = SoftwareRenderer::default();
-        let mut profile = pill_renderer_api::profile::esp32c6();
+        let mut profile = narrow_profile();
         profile.tiers = vec![ShadingTier::Flat];
         profile.default_tier = ShadingTier::Gouraud;
 
@@ -1436,7 +1461,7 @@ mod tests {
     fn two_geometry_passes_draw_into_their_own_targets() {
         let (assets, mesh, material) = lit_assets(None);
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
+        renderer.apply_profile(&desktop_reference());
         let mut frame = frame_with(vec![instance(
             mesh,
             material,
@@ -1493,7 +1518,7 @@ mod tests {
         let instance = instance(mesh, material, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
 
         let mut presented = SoftwareRenderer::default();
-        presented.apply_profile(&pill_renderer_api::profile::desktop_reference());
+        presented.apply_profile(&desktop_reference());
         let mut frame = frame_with(vec![instance]);
         frame.passes = vec![pass_writing_offscreen("bloom", 1), pass_writing_surface()];
         presented
@@ -1575,7 +1600,7 @@ mod tests {
     fn a_fullscreen_pass_is_skipped_and_reported_once() {
         let (assets, mesh, material) = lit_assets(None);
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
+        renderer.apply_profile(&desktop_reference());
         let mut bloom = pass_writing_offscreen("bloom", 2);
         bloom.settings.kind = PassKind::Fullscreen;
         let mut frame = frame_with(vec![instance(
@@ -1621,10 +1646,10 @@ mod tests {
             "a renderer given no profile keeps one level"
         );
 
-        renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
+        renderer.apply_profile(&desktop_reference());
         assert!(renderer.textures.mipmaps(), "the desktop keeps a chain");
 
-        renderer.apply_profile(&pill_renderer_api::profile::esp32c6());
+        renderer.apply_profile(&narrow_profile());
         assert!(
             !renderer.textures.mipmaps(),
             "a board profile that keeps no chain gets none"
@@ -1638,7 +1663,7 @@ mod tests {
         let mut assets = AssetManager::new();
         let key = shader_key(&mut assets, "shaders/builtin_shaders/unlit_fragment.hlsl");
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
+        renderer.apply_profile(&desktop_reference());
         let mut pass = pass_writing_offscreen("screen", 1);
         pass.settings.kind = PassKind::Fullscreen;
         pass.shader = Some(key);
@@ -1680,7 +1705,7 @@ mod tests {
             "albedo".to_owned(),
         );
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
+        renderer.apply_profile(&desktop_reference());
         let mut frame = frame_with(vec![instance(
             mesh,
             material,
@@ -1715,7 +1740,7 @@ mod tests {
         let mut assets = AssetManager::new();
         let key = shader_key(&mut assets, "shaders/builtin_shaders/unlit_fragment.hlsl");
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&pill_renderer_api::profile::desktop_reference());
+        renderer.apply_profile(&desktop_reference());
         let mut half = pass_writing_offscreen("half", 2);
         half.settings.kind = PassKind::Fullscreen;
         half.shader = Some(key);
@@ -1755,7 +1780,7 @@ mod tests {
     #[test]
     fn a_skybox_pass_on_a_profile_without_a_per_pixel_sky_is_a_clear_colour() {
         let (assets, mesh, material) = lit_assets(None);
-        let mut profile = pill_renderer_api::profile::esp32s3_psram();
+        let mut profile = psram_profile();
         profile.skybox = SkyboxSupport::ClearOrGradient;
         let mut sky = pass_writing_offscreen("sky", 1);
         sky.settings.kind = PassKind::Skybox;
@@ -1799,7 +1824,7 @@ mod tests {
         frame.passes.push(pass_writing_offscreen("bloom", 2));
 
         let mut device = SoftwareRenderer::default();
-        device.apply_profile(&pill_renderer_api::profile::esp32c6());
+        device.apply_profile(&narrow_profile());
         assert_eq!(
             device.render(&frame, &assets).expect("the frame is drawn"),
             FrameOutcome::Presented
@@ -1810,7 +1835,7 @@ mod tests {
         );
 
         let mut desktop = SoftwareRenderer::default();
-        desktop.apply_profile(&pill_renderer_api::profile::desktop_reference());
+        desktop.apply_profile(&desktop_reference());
         assert_eq!(
             desktop.render(&frame, &assets).expect("the frame is drawn"),
             FrameOutcome::Presented

@@ -25,6 +25,12 @@ DESCRIPTION
     wrapper and its feature list comes from `modules.<module>.build`, so a
     command naming them would be a second, drifting source of truth.
 
+    `--list-settings` prints every key `project_settings.yaml` accepts, read
+    from the Rust declarations and the manifests. The checks pin that the
+    output is one valid YAML document and that each kind of declaration
+    reaches it: the host's own entries, a module's `#[derive(PillSettings)]`
+    struct, a module's build options and the keys of a build target.
+
 USAGE
     python devops/tests/test_run_pill.py
 
@@ -38,6 +44,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import yaml
 
 SUITES_DIRECTORY = Path(__file__).resolve().parent
 DEVOPS_ROOT = SUITES_DIRECTORY.parent
@@ -180,6 +188,88 @@ def check_module_features_stay_out_of_the_command(failures: list) -> None:
     )
 
 
+def run_launcher(*arguments: str) -> subprocess.CompletedProcess:
+    """Runs the launcher with `arguments` from the repository root."""
+    return subprocess.run(
+        [sys.executable, str(LAUNCHER), *arguments],
+        cwd=str(REPOSITORY_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def check_settings_list(failures: list) -> None:
+    """`--list-settings` prints one YAML document holding every kind of declaration."""
+    completed = run_launcher("--list-settings")
+    check(completed.returncode == 0, "--list-settings runs without a project", failures)
+    if completed.returncode != 0:
+        print(completed.stderr)
+        return
+    check(
+        "\033[" not in completed.stdout,
+        "the settings list is plain when its output is piped, with no color codes",
+        failures,
+    )
+    try:
+        settings = yaml.safe_load(completed.stdout)
+    except yaml.YAMLError as error:
+        check(False, f"the settings list is valid YAML: {error}", failures)
+        return
+    check(isinstance(settings, dict), "the settings list is one YAML mapping", failures)
+    if not isinstance(settings, dict):
+        return
+    host = settings.get("host") or {}
+    check(
+        host.get("hot_reloading") is True and (host.get("logging") or {}).get("targets") == {},
+        "the host's own entries reach the list, groups included",
+        failures,
+    )
+    check(
+        "name" in settings and "build_binary_name" in settings,
+        "the project metadata keys reach the list",
+        failures,
+    )
+    modules = settings.get("modules") or {}
+    physics = modules.get("pill_physics") or {}
+    check(
+        physics.get("enabled") is False
+        and isinstance((physics.get("physics") or {}).get("gravity_y"), float),
+        "a module's PillSettings struct reaches the list, after its `enabled` switch",
+        failures,
+    )
+    renderer_build = (modules.get("pill_renderer") or {}).get("build") or {}
+    check(
+        renderer_build.get("ray_tracing") is False,
+        "a module's build options reach the list under `build`",
+        failures,
+    )
+    build_target = (settings.get("targets") or {}).get("<name>") or {}
+    check(
+        {"triple", "board", "profile", "on_unsupported"} <= set(build_target)
+        and build_target.get("on_unsupported") == "degrade",
+        "the keys of one build target reach the list, with the default policy",
+        failures,
+    )
+    profile_overrides = build_target.get("profile_overrides")
+    check(
+        isinstance(profile_overrides, dict) and "max_resolution" in profile_overrides,
+        "a build target's nested struct is followed into its own fields",
+        failures,
+    )
+    check(
+        "# The project's display name" in completed.stdout,
+        "the metadata keys carry the descriptions their Rust declaration holds",
+        failures,
+    )
+    with_project = run_launcher("--list-settings", str(RENDERING_PROJECT))
+    check(
+        with_project.returncode != 0 and "--list-settings takes no project path" in with_project.stderr,
+        "--list-settings refuses a project path instead of ignoring it",
+        failures,
+    )
+
+
 def main() -> int:
     """Runs every launcher check; returns 0 when they all pass."""
     failures: list = []
@@ -188,6 +278,7 @@ def main() -> int:
     check_window_follows_the_renderer(failures)
     check_flags_choose_the_posture(failures)
     check_module_features_stay_out_of_the_command(failures)
+    check_settings_list(failures)
     print()
     if failures:
         print(f"FAILED: {len(failures)} check(s)")

@@ -46,3 +46,8 @@ raw-window-handle = { version = "0.6", features = ["alloc", "std"] }
 # (`forks/inventory/README.pill.md`), so a newer minimum would conflict with
 # the patch.
 inventory = "0.3"
+
+[dev-dependencies]
+# The plan a check resolves is carried as JSON by a shipping bundle; a test
+# reads one back to prove the profile survives the trip.
+serde_json = "1"

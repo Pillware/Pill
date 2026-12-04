@@ -1492,6 +1492,11 @@ def run_capability_check(request: BuildRequest) -> int:
     where the build was started. A project that declares no targets has no
     profile to check against, and nothing to decide, so it passes.
 
+    The target's limits come from a board folder, which is the board this build
+    selected: its `board:`, `PILL_EMBEDDED_BOARD`, or the default board. The
+    check is told that folder rather than deriving it, so the profile, the SDK
+    settings and the flash layout always describe one board.
+
     The resolved plan is written beside the build's metadata, and the generator
     carries it into the bundle.
     """
@@ -1515,6 +1520,8 @@ def run_capability_check(request: BuildRequest) -> int:
         str(request.project_root),
         "--target",
         request.build_target,
+        "--board-config",
+        str(embedded_board_directory(request.repository_root)),
         "--plan",
         str(plan),
     ]

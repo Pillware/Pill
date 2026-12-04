@@ -1,0 +1,48 @@
+# The ESP32-C6 DevKitC-1-N8's render profile: what its processor renderer can
+# draw. Every field is written out, and the reader refuses a key it does not
+# know and a field that is missing, so this file is the board's complete answer
+# with nothing inherited from another board.
+#
+# The budgets are measurements from this board, not guesses. The heap figures
+# come from a capture with rendering on: 31 900 bytes were free at panel-ready
+# and the run's low-water mark was 32 928 bytes, so the worst moment is the
+# number a budget starts from. Sixteen kilobytes of that are reserved for the
+# allocations nobody planned, which leaves 16 544 bytes for everything the
+# renderer keeps.
+#
+# The surface run is a separate measurement: at panel readiness, before the
+# renderer asked for a framebuffer, this board had 278 KB of contiguous memory
+# free, which held the two 134 400-byte buffers a 240x280 panel needs. A project
+# that allocates before the renderer starts declares its own number on top of
+# this profile.
+name: esp32c6
+# No floating point unit, so a material is shaded once per triangle or once per
+# vertex, never once per pixel.
+tiers: [flat, gouraud]
+default_tier: flat
+# Geometry only: there is no RAM left over for an offscreen target, so a
+# fullscreen or skybox pass has nowhere to draw.
+pass_kinds: [Geometry]
+fullscreen_downscale_at_least: 1
+offscreen_formats: []
+offscreen_memory: unavailable
+ram_budget_bytes: 16544
+# 8 KiB of the budget: a 240x280 RGB565 texture is 134 KB, more than this board
+# has left, so textures are drawn from flash and RAM holds only what a frame
+# packs.
+texture_ram_budget_bytes: 8192
+surface_budget_bytes: 284672
+flash_use_limit_permille: 900
+double_buffering: unavailable
+max_extra_outputs: 0
+skybox: clear_or_gradient
+filtering: nearest
+mipmaps: false
+cubemaps: false
+depth_bits: 16
+shader_features:
+  derivatives: false
+  discard: false
+  storage_buffers: false
+max_resolution: [240, 240]
+ray_tracing: false

@@ -550,7 +550,9 @@ fn decode_half(bytes: &[u8]) -> f32 {
 mod tests {
     use super::*;
 
-    use pill_renderer_api::profile::{desktop_reference, esp32c6, esp32s3, esp32s3_psram};
+    use crate::test_support::{
+        desktop_reference, floating_point_profile, narrow_profile, psram_profile,
+    };
 
     /// A pass that writes the offscreen target `name` at `scale`.
     fn pass_naming(name: &str, scale: u32) -> ResolvedPass {
@@ -634,7 +636,7 @@ mod tests {
     #[test]
     fn a_profile_with_no_offscreen_memory_allocates_nothing_and_says_so_once() {
         let passes = [pass_naming("bloom", 2)];
-        let allowance = offscreen_allowance(Some(&esp32c6()));
+        let allowance = offscreen_allowance(Some(&narrow_profile()));
         assert_eq!(allowance, TargetAllowance::NoMemory);
 
         let mut store = TargetStore::new();
@@ -659,16 +661,16 @@ mod tests {
     #[test]
     fn the_widest_format_a_profile_allows_is_the_one_a_target_is_stored_in() {
         assert_eq!(
-            offscreen_allowance(Some(&esp32c6())),
+            offscreen_allowance(Some(&narrow_profile())),
             TargetAllowance::NoMemory
         );
         assert_eq!(
-            offscreen_allowance(Some(&esp32s3())),
+            offscreen_allowance(Some(&floating_point_profile())),
             TargetAllowance::NoMemory,
             "an S3 without PSRAM has nowhere to put a target either"
         );
         assert_eq!(
-            offscreen_allowance(Some(&esp32s3_psram())),
+            offscreen_allowance(Some(&psram_profile())),
             TargetAllowance::Format(OffscreenFormat::Rgba8),
             "the S3 allows eight-bit targets only"
         );

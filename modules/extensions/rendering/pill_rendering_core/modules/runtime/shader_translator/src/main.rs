@@ -37,20 +37,21 @@ const FAILED: u8 = 2;
 
 /// The usage text, printed for `--help` and for a command it cannot read.
 const USAGE: &str = "\
-pill_shader_check check --project <dir> --target <name> [--plan <path>]
+pill_shader_check check --project <dir> --target <name> --board-config <dir> [--plan <path>]
 pill_shader_check emit --name <shader> --vertex <file> --fragment <file> [--out <file>]
 
 Splits a project's assets into the requirements one target must meet, prints
 the report and exits non-zero when the target refuses something, or writes one
 shader's generated Rust module, which a bundle links beside the built-ins.
 
-  --project <dir>   the project folder holding project_settings.yaml and res
-  --target <name>   one of the targets that file declares
-  --plan <path>     write the resolved plan there as JSON
-  --name <shader>   the name the emitted module's `ShaderInfo` carries
-  --vertex <file>   the vertex stage the shader pairs with, as WGSL
-  --fragment <file> the fragment stage, as WGSL
-  --out <file>      write the module there instead of stdout
+  --project <dir>       the project folder holding project_settings.yaml and res
+  --target <name>       one of the targets that file declares
+  --board-config <dir>  the board folder holding that target's render_profile.yaml
+  --plan <path>         write the resolved plan there as JSON
+  --name <shader>       the name the emitted module's `ShaderInfo` carries
+  --vertex <file>       the vertex stage the shader pairs with, as WGSL
+  --fragment <file>     the fragment stage, as WGSL
+  --out <file>          write the module there instead of stdout
 ";
 
 fn main() -> ExitCode {
@@ -86,8 +87,15 @@ fn run(arguments: &[String]) -> Result<u8, String> {
     }
     let project = value_of(arguments, "--project").ok_or("`check` needs --project <dir>")?;
     let target_name = value_of(arguments, "--target").ok_or("`check` needs --target <name>")?;
+    let board_config =
+        value_of(arguments, "--board-config").ok_or("`check` needs --board-config <dir>")?;
     let plan = value_of(arguments, "--plan").map(PathBuf::from);
-    check(Path::new(&project), &target_name, plan.as_deref())
+    check(
+        Path::new(&project),
+        &target_name,
+        Path::new(&board_config),
+        plan.as_deref(),
+    )
 }
 
 /// The value of `--flag value` or `--flag=value` in `arguments`.
@@ -130,8 +138,13 @@ fn emit(arguments: &[String]) -> Result<u8, String> {
 }
 
 /// Runs the check for one project and target, printing its report.
-fn check(project: &Path, target_name: &str, plan_path: Option<&Path>) -> Result<u8, String> {
-    let target = pill_shader_translator::check::target_limits(project, target_name)?;
+fn check(
+    project: &Path,
+    target_name: &str,
+    board_config: &Path,
+    plan_path: Option<&Path>,
+) -> Result<u8, String> {
+    let target = pill_shader_translator::check::target_limits(project, target_name, board_config)?;
     let resolution = target.profile.max_resolution;
     let scan = pill_shader_translator::check::scan(project, resolution)?;
     for note in &scan.notes {

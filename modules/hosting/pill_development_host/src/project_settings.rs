@@ -469,13 +469,16 @@ impl ProjectSettings {
 
         // Step 2: the `targets:` map, which is not a scalar setting and so is
         // read on its own. A broken entry names its target and its key instead
-        // of being dropped, because a misspelt profile would otherwise draw
-        // with another board's limits and say nothing.
-        let build_targets = crate::build_targets::read_targets(&project_text, &local_text)
-            .map_err(|details| ConfigError::InvalidSettings {
-                path: project_path.display().to_string(),
-                details,
-            })?;
+        // of being dropped, because a misspelt board would otherwise draw with
+        // another board's limits and say nothing. A target's profile comes from
+        // its board folder, which sits in the engine workspace.
+        let workspace_root = crate::config::engine_workspace_root()?;
+        let build_targets =
+            crate::build_targets::read_targets(&workspace_root, &project_text, &local_text)
+                .map_err(|details| ConfigError::InvalidSettings {
+                    path: project_path.display().to_string(),
+                    details,
+                })?;
 
         // Step 3: which modules this project turns on, in its own order.
         let environment = SettingsEnvironment::from_process();

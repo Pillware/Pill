@@ -1,0 +1,41 @@
+# The Seeed Studio XIAO ESP32S3's render profile, with its PSRAM left off: what
+# its processor renderer can draw. Every field is written out, and the reader
+# refuses a key it does not know and a field that is missing, so this file is
+# the board's complete answer with nothing inherited from another board.
+#
+# This board has a floating point unit, so it shades per pixel when a material
+# asks, and its filter can blend four texels. It has no PSRAM, so there is no
+# second framebuffer and no offscreen target: the panel can still be fed in
+# bands of internal RAM, one filling while the previous one drains.
+#
+# No heap or surface figure is written here. Those budgets belong to a board
+# that has been measured with rendering on, and this one has not: a missing
+# measurement is not the same number as a budget of zero, so the fields stay
+# empty until this board reports its own.
+name: esp32s3
+tiers: [flat, gouraud, per_pixel]
+default_tier: gouraud
+pass_kinds: [Geometry]
+fullscreen_downscale_at_least: 1
+offscreen_formats: []
+offscreen_memory: unavailable
+ram_budget_bytes: null
+texture_ram_budget_bytes: null
+surface_budget_bytes: null
+flash_use_limit_permille: 900
+# No PSRAM to hold a second frame, so the overlap this board can have is the
+# banded one: the frame is copied into two strip buffers and the panel drains
+# one while the next is filled.
+double_buffering: internal_strips
+max_extra_outputs: 0
+skybox: clear_or_gradient
+filtering: bilinear
+mipmaps: false
+cubemaps: false
+depth_bits: 16
+shader_features:
+  derivatives: false
+  discard: false
+  storage_buffers: false
+max_resolution: [240, 240]
+ray_tracing: false

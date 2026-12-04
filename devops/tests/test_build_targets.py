@@ -60,22 +60,22 @@ TARGETS_PROJECT = """\
 targets:
   board_s3:
     triple: xtensa-esp32s3-espidf
+    board: xiao_esp32s3
     renderer: pill_software_renderer
-    profile: esp32s3
     accept_fallbacks: [skip_fullscreen_pass]
     on_unsupported: refuse
   board_s3_psram:
     triple: xtensa-esp32s3-espidf
+    board: xiao_esp32s3_psram
     renderer: pill_software_renderer
-    profile: esp32s3_psram
     profile_overrides:
       default_tier: gouraud
       max_resolution: [240, 280]
       surface_budget_bytes: 262144
   board_c6:
     triple: riscv32imac-esp-espidf
+    board: xiao_esp32c6
     renderer: pill_software_renderer
-    profile: esp32c6
   desktop:
     renderer: pill_renderer
 """
@@ -125,17 +125,17 @@ def main() -> int:
         expect(failures, "every declared target loads", len(targets) == 4)
         expect(
             failures,
-            "two targets on one triple are told apart by their profile",
+            "two targets on one triple are told apart by their board",
             targets["board_s3"]["triple"] == targets["board_s3_psram"]["triple"]
-            and targets["board_s3"]["profile"] == "esp32s3"
-            and targets["board_s3_psram"]["profile"] == "esp32s3_psram",
+            and targets["board_s3"]["board"] == "xiao_esp32s3"
+            and targets["board_s3_psram"]["board"] == "xiao_esp32s3_psram",
         )
         expect(
             failures,
             "a target keeps its policy and the fallbacks it accepts",
             targets["board_s3"]["on_unsupported"] == "refuse"
             and targets["board_s3"]["accept_fallbacks"] == ["skip_fullscreen_pass"]
-            and targets["desktop"].get("profile") is None,
+            and targets["desktop"].get("board") is None,
         )
         expect(
             failures,
@@ -274,13 +274,26 @@ def main() -> int:
             in source
             and 'pub const ON_UNSUPPORTED: &str = "degrade";' in source,
         )
+        profile_source = build_targets.build_static_profile_field(
+            build_targets.selected_build_target(project, "board_s3_psram"),
+            build_targets.resolved_render_profile(
+                build_targets.selected_build_target(project, "board_s3_psram")
+            ),
+        )
         expect(
             failures,
-            "the generated module carries the profile and its overrides",
-            'pub const PROFILE: Option<&str> = Some("esp32s3_psram");' in source
-            and '("default_tier", "gouraud")' in source
-            and '("max_resolution", "240x280")' in source
-            and '("surface_budget_bytes", "262144")' in source,
+            "the bundle carries the board's whole profile with the overrides applied",
+            'name: "esp32s3_psram".to_string()' in profile_source
+            and "pill_renderer_api::profile::ShadingTier::Gouraud" in profile_source
+            and "max_resolution: (240, 280)" in profile_source
+            and "surface_budget_bytes: Some(262144)" in profile_source
+            and "pill_renderer_api::profile::RenderProfile {" in profile_source,
+        )
+        expect(
+            failures,
+            "the board decides the profile, not the target",
+            "pill_renderer_api::profile::DoubleBuffering::PsramFramebuffer"
+            in profile_source,
         )
         expect(
             failures,
@@ -295,9 +308,15 @@ def main() -> int:
         )
         expect(
             failures,
-            "a target that names no profile or triple emits None for both",
-            "pub const PROFILE: Option<&str> = None;" in desktop_source
-            and "pub const TRIPLE: Option<&str> = None;" in desktop_source,
+            "a target that names no triple emits None for it and no profile",
+            "pub const TRIPLE: Option<&str> = None;" in desktop_source
+            and build_targets.build_static_profile_field(
+                build_targets.selected_build_target(project, "desktop"),
+                build_targets.resolved_render_profile(
+                    build_targets.selected_build_target(project, "desktop")
+                ),
+            )
+            == "None",
         )
         expect(
             failures,
@@ -329,7 +348,7 @@ def main() -> int:
             failures,
             "a bundle generated for a target carries its module",
             "pub mod build_target {" in with_module
-            and 'pub const PROFILE: Option<&str> = Some("esp32s3");' in with_module,
+            and 'pub const NAME: &str = "board_s3";' in with_module,
         )
         expect(
             failures,
@@ -515,7 +534,7 @@ def main() -> int:
         finally:
             build_shipping.subprocess.run = real_run
 
-        plan_json = '{"target": "board_c6", "profile": "esp32c6", "materials": []}'
+        plan_json = '{"target": "board_c6", "profile": {"name": "esp32c6"}, "materials": []}'
         plan_source = build_targets.build_resolved_plan_source(plan_json)
         expect(
             failures,

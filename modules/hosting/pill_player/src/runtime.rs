@@ -232,15 +232,18 @@ impl Runtime {
     pub(crate) fn static_renderer(
         &self,
     ) -> Option<(crate::StaticRenderer, pill_engine::SystemOwner)> {
-        self.static_renderer
+        self.static_renderer.clone()
     }
 
     /// The profile the build target gives the linked renderer, when the build
-    /// named a target and that target named a profile.
+    /// named a target that builds for a board.
     #[cfg(feature = "panel")]
-    pub(crate) fn static_renderer_profile(&self) -> Option<crate::StaticRenderProfile> {
+    pub(crate) fn static_renderer_profile(
+        &self,
+    ) -> Option<pill_renderer_api::profile::RenderProfile> {
         self.static_renderer
-            .and_then(|(renderer, _)| renderer.profile)
+            .as_ref()
+            .and_then(|(renderer, _)| renderer.profile.clone())
     }
 
     /// Run one scheduler frame and its reporting: systems, deferred commands,

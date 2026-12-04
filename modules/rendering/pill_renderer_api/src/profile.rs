@@ -1,4 +1,5 @@
-//! What a target can draw: the profile vocabulary and the built-in profiles.
+//! What a target can draw: the profile vocabulary, and the checker that decides
+//! what one target may run.
 //!
 //! # Responsibilities
 //!
@@ -7,23 +8,24 @@
 //! - Define the fixed fallback table ([`Fallback`]), the target's policy for
 //!   what it cannot do ([`UnsupportedPolicy`]), and the findings a capability
 //!   check reports ([`CapabilityFinding`], [`CapabilityReport`]).
-//! - Define the four built-in profiles - `esp32c6`, `esp32s3`,
-//!   `esp32s3_psram` and `desktop_reference` - as constructors, so the build,
-//!   the editor and every renderer read the same values.
+//! - Turn what a project uses into the plan one target follows
+//!   ([`TargetLimits::check`], [`ResolvedPlan`]).
 //!
 //! # Design
 //!
 //! A profile is data and nothing else: no device is asked, no adapter is
-//! queried. A project names the target it builds, that target names a profile,
-//! and the resolved profile is what the bundle bakes and a renderer follows. A
-//! renderer loaded as a module builds these values inside its own image, which
+//! queried. The numbers themselves are not in this crate. A board folder holds
+//! its board's whole profile in `render_profile.yaml`, the build and the host
+//! read it from there, and a bundle carries the resolved profile as a value -
+//! so no board's limits are written twice and no crate has to look a profile up
+//! by name.
+//!
+//! A renderer loaded as a module builds these values inside its own image, which
 //! a reload unmaps, so every field is owned - a `String`, a `Vec`, a number -
 //! and never a `&'static str`.
 //!
-//! The budgets are hardware facts. The RAM and texture budgets come from a
-//! heap capture taken on the board with rendering on, so they stay
-//! `Option<u64>` until a board has been measured: a budget nobody has measured
-//! is not the same number as a budget of zero.
+//! A budget nobody has measured stays `None` rather than becoming zero: a board
+//! that has not reported its free heap is not a board with no room.
 //!
 //! A profile never refuses anything itself. It says what it allows, and
 //! [`Fallback`] says which substitute each refusal may take; whether a target
@@ -196,49 +198,6 @@ impl fmt::Display for Fallback {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())
     }
-}
-
-/// The RAM a profile must leave free for everything the renderer does not own.
-///
-/// A heap capture measures the free heap with rendering on; the budget is what
-/// is left after this reserve, which covers the panel transfer, the driver's
-/// own buffers and the next allocation nobody planned for. It is subtracted
-/// once, here, so every target's budget means the same thing.
-///
-/// Sixteen kilobytes, not sixty-four: the C6 measured 32,928 bytes free with
-/// rendering on, so a 64 KiB reserve would leave every board of its size with no
-/// budget at all - the reserve would describe a board nobody has rather than
-/// protect the one that exists. The reserve's job is the headroom an unexpected
-/// allocation needs between frames, and a quarter of what this board has left
-/// does that job.
-pub const HEAP_RESERVE_BYTES: u64 = 16 * 1024;
-
-/// The free heap the ESP32-C6 reported with rendering on, as its low-water mark.
-///
-/// Measured on the board: `free_heap_bytes=310912` at panel-ready and
-/// `embedded free heap low-water mark | free_bytes=32928` through the run, on the cube
-/// with the 240x280 panel, at both tiers. The lowest figure is the one a budget
-/// is taken from, because it is the worst moment rather than the best.
-pub const C6_MEASURED_FREE_HEAP_BYTES: u64 = 32_928;
-
-/// The largest contiguous run the ESP32-C6 reported with the cube, in bytes.
-///
-/// Measured at panel readiness, before the renderer asked for its framebuffer:
-/// with the cube's mesh baked into the image the board left 278 KB contiguous,
-/// which held the two 134,400-byte buffers the 240x280 panel needs. The same
-/// board with an OBJ decoded at start-up left a 188 KB block instead and the
-/// second buffer could not be found, so this figure belongs to the project that
-/// was measured - a project that allocates before the renderer starts declares
-/// its own number on top of the profile.
-pub const C6_MEASURED_SURFACE_BUDGET_BYTES: u64 = 278 * 1024;
-
-/// The RAM budget a heap capture implies.
-///
-/// `free_heap_bytes` is what the board reported with rendering on. The answer
-/// is what the renderer may keep, and a capture smaller than the reserve leaves
-/// nothing rather than wrapping around.
-pub fn measured_ram_budget(free_heap_bytes: u64) -> u64 {
-    free_heap_bytes.saturating_sub(HEAP_RESERVE_BYTES)
 }
 
 // =============================================================================
@@ -456,11 +415,16 @@ impl ProfileOverride {
 
 /// What one target can draw.
 ///
-/// The values are the design's table for each built-in board, resolved from
-/// [`built_in`] and then adjusted by the target's [`ProfileOverride`]. A
-/// renderer reads them, reports them as its capabilities and follows them; it
-/// makes no capability decision of its own.
+/// A device target's profile is its board's `render_profile.yaml` with the
+/// target's [`ProfileOverride`] applied; a target with no board keeps the
+/// renderer's own defaults. A renderer reads these values, reports them as its
+/// capabilities and follows them; it makes no capability decision of its own.
+///
+/// The serde form is the board file: every field is required and no other key
+/// is allowed, so a board's `render_profile.yaml` either states the whole
+/// profile or is refused with the field that is wrong.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenderProfile {
     /// The profile's name, as a project's settings spell it.
     pub name: String,
@@ -569,158 +533,6 @@ impl RenderProfile {
             profile.double_buffering = buffering;
         }
         profile
-    }
-}
-
-// =============================================================================
-// Built-in profiles
-// =============================================================================
-
-/// The names of the profiles this crate ships.
-pub const BUILT_IN_PROFILE_NAMES: [&str; 4] =
-    ["esp32c6", "esp32s3", "esp32s3_psram", "desktop_reference"];
-
-/// The built-in profile with this name, or `None` when no built-in has it.
-///
-/// An unknown name is answered with `None` rather than a default profile: a
-/// target that spells its profile wrong must be refused, not quietly drawn
-/// with another board's limits.
-pub fn built_in(name: &str) -> Option<RenderProfile> {
-    match name {
-        "esp32c6" => Some(esp32c6()),
-        "esp32s3" => Some(esp32s3()),
-        "esp32s3_psram" => Some(esp32s3_psram()),
-        "desktop_reference" => Some(desktop_reference()),
-        _ => None,
-    }
-}
-
-/// The ESP32-C6: no FPU, 512 KB of RAM, and no RAM left for an offscreen
-/// target once the framebuffer and the depth buffer have theirs.
-///
-/// Its RAM budget is the measured capture
-/// ([`C6_MEASURED_FREE_HEAP_BYTES`]) with the reserve taken out, so it is a
-/// number a board reported rather than one this profile guessed. The texture
-/// slice of it is small on purpose: a 240x280 RGB565 texture is 134 KB, more
-/// than this board has left, so textures are drawn from flash here (the
-/// placement stage's own fallback) and RAM holds only what a frame packs.
-pub fn esp32c6() -> RenderProfile {
-    RenderProfile {
-        name: "esp32c6".to_string(),
-        tiers: vec![ShadingTier::Flat, ShadingTier::Gouraud],
-        default_tier: ShadingTier::Flat,
-        pass_kinds: vec![crate::frame::PassKind::Geometry],
-        fullscreen_downscale_at_least: 1,
-        offscreen_formats: Vec::new(),
-        offscreen_memory: OffscreenMemory::Unavailable,
-        ram_budget_bytes: Some(measured_ram_budget(C6_MEASURED_FREE_HEAP_BYTES)),
-        texture_ram_budget_bytes: Some(8 * 1024),
-        surface_budget_bytes: Some(C6_MEASURED_SURFACE_BUDGET_BYTES),
-        flash_use_limit_permille: 900,
-        double_buffering: DoubleBuffering::Unavailable,
-        max_extra_outputs: 0,
-        skybox: SkyboxSupport::ClearOrGradient,
-        filtering: Filtering::Nearest,
-        mipmaps: false,
-        cubemaps: false,
-        depth_bits: 16,
-        shader_features: ShaderFeatures::default(),
-        max_resolution: (240, 240),
-        ray_tracing: false,
-    }
-}
-
-/// The ESP32-S3 without PSRAM: the C6's limits plus an FPU, so it can draw per
-/// pixel when asked, and bilinear filtering.
-pub fn esp32s3() -> RenderProfile {
-    RenderProfile {
-        name: "esp32s3".to_string(),
-        tiers: ShadingTier::ALL.to_vec(),
-        default_tier: ShadingTier::Gouraud,
-        filtering: Filtering::Bilinear,
-        // No PSRAM to hold a second frame, so the overlap this board can have is
-        // the banded one: the frame is copied into two strip buffers and the
-        // panel drains one while the next is filled. A board that measures
-        // otherwise says so here.
-        double_buffering: DoubleBuffering::InternalStrips,
-        // The S3 is a different board from the C6, so nothing the C6's capture
-        // measured carries over: its budgets stay unmeasured until its own
-        // board reports them.
-        ram_budget_bytes: None,
-        texture_ram_budget_bytes: None,
-        surface_budget_bytes: None,
-        ..esp32c6()
-    }
-}
-
-/// The ESP32-S3 with PSRAM: an offscreen target, a second framebuffer and
-/// textures may live outside internal RAM, and derivatives work.
-///
-/// Whether the second framebuffer sits in PSRAM or in strips of internal RAM
-/// depends on the rate the DMA that feeds the panel sustains, which a board
-/// measures; [`DoubleBuffering::PsramFramebuffer`] is the first choice and the
-/// measurement may replace it.
-pub fn esp32s3_psram() -> RenderProfile {
-    RenderProfile {
-        name: "esp32s3_psram".to_string(),
-        pass_kinds: vec![
-            crate::frame::PassKind::Geometry,
-            crate::frame::PassKind::Fullscreen,
-        ],
-        fullscreen_downscale_at_least: 2,
-        offscreen_formats: vec![OffscreenFormat::Rgba8],
-        offscreen_memory: OffscreenMemory::Psram,
-        double_buffering: DoubleBuffering::PsramFramebuffer,
-        max_extra_outputs: 2,
-        skybox: SkyboxSupport::PerPixel,
-        mipmaps: true,
-        cubemaps: true,
-        shader_features: ShaderFeatures {
-            derivatives: true,
-            discard: true,
-            storage_buffers: true,
-        },
-        ..esp32s3()
-    }
-}
-
-/// The desktop's processor renderer: every tier, every pass kind, an offscreen
-/// target in either format, and the widest surface the renderer targets.
-///
-/// It draws on one thread and holds no ray tracing, so it is a device preview
-/// and a reference for image comparisons rather than a shippable desktop
-/// renderer.
-pub fn desktop_reference() -> RenderProfile {
-    RenderProfile {
-        name: "desktop_reference".to_string(),
-        tiers: ShadingTier::ALL.to_vec(),
-        default_tier: ShadingTier::PerPixel,
-        pass_kinds: vec![
-            crate::frame::PassKind::Geometry,
-            crate::frame::PassKind::Fullscreen,
-            crate::frame::PassKind::Skybox,
-        ],
-        fullscreen_downscale_at_least: 1,
-        offscreen_formats: vec![OffscreenFormat::Rgba8, OffscreenFormat::Rgba16f],
-        offscreen_memory: OffscreenMemory::Internal,
-        ram_budget_bytes: None,
-        texture_ram_budget_bytes: None,
-        surface_budget_bytes: None,
-        flash_use_limit_permille: 900,
-        double_buffering: DoubleBuffering::Unavailable,
-        max_extra_outputs: 4,
-        skybox: SkyboxSupport::PerPixel,
-        filtering: Filtering::Bilinear,
-        mipmaps: true,
-        cubemaps: true,
-        depth_bits: 32,
-        shader_features: ShaderFeatures {
-            derivatives: true,
-            discard: true,
-            storage_buffers: true,
-        },
-        max_resolution: (640, 480),
-        ray_tracing: false,
     }
 }
 
@@ -1026,12 +838,17 @@ pub struct PlannedTexture {
 /// What the target draws, decided once and followed by everything: the tier of
 /// each material, what each pass does, how each texture is stored, and the
 /// shaders to generate code for.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedPlan {
     /// The target's name.
     pub target: String,
-    /// The profile it resolved to.
-    pub profile: String,
+    /// The profile it resolved to, with the target's own limits already
+    /// applied.
+    ///
+    /// The profile travels as a value, not as a name, so a renderer that follows
+    /// the plan draws with the numbers the check agreed to: a target that
+    /// overrode a limit keeps that limit.
+    pub profile: RenderProfile,
     /// One entry per material.
     pub materials: Vec<PlannedMaterial>,
     /// One entry per pass.
@@ -1125,8 +942,11 @@ impl TargetLimits {
         let mut report = CapabilityReport::for_target(target, &self.profile);
         let mut plan = ResolvedPlan {
             target: target.to_string(),
-            profile: self.profile.name.clone(),
-            ..ResolvedPlan::default()
+            profile: self.profile.clone(),
+            materials: Vec::new(),
+            passes: Vec::new(),
+            textures: Vec::new(),
+            shaders: Vec::new(),
         };
         for requirement in requirements {
             match requirement {
@@ -1588,6 +1408,117 @@ fn format_name_filtering(filtering: Filtering) -> &'static str {
 mod tests {
     use super::*;
 
+    /// A board with no floating point unit: flat and Gouraud shading, geometry
+    /// passes only, no offscreen target and no measured budgets.
+    fn limited_profile() -> RenderProfile {
+        RenderProfile {
+            name: "limited".to_string(),
+            tiers: vec![ShadingTier::Flat, ShadingTier::Gouraud],
+            default_tier: ShadingTier::Flat,
+            pass_kinds: vec![crate::frame::PassKind::Geometry],
+            fullscreen_downscale_at_least: 1,
+            offscreen_formats: Vec::new(),
+            offscreen_memory: OffscreenMemory::Unavailable,
+            ram_budget_bytes: Some(24 * 1024),
+            texture_ram_budget_bytes: Some(8 * 1024),
+            surface_budget_bytes: Some(256 * 1024),
+            flash_use_limit_permille: 900,
+            double_buffering: DoubleBuffering::Unavailable,
+            max_extra_outputs: 0,
+            skybox: SkyboxSupport::ClearOrGradient,
+            filtering: Filtering::Nearest,
+            mipmaps: false,
+            cubemaps: false,
+            depth_bits: 16,
+            shader_features: ShaderFeatures::default(),
+            max_resolution: (240, 240),
+            ray_tracing: false,
+        }
+    }
+
+    /// The limited board with a floating point unit: every tier, bilinear
+    /// filtering, a second frame sent in bands of internal RAM and no measured
+    /// budget, which is a board nobody has captured yet.
+    fn floating_point_profile() -> RenderProfile {
+        RenderProfile {
+            name: "floating_point".to_string(),
+            tiers: ShadingTier::ALL.to_vec(),
+            default_tier: ShadingTier::Gouraud,
+            filtering: Filtering::Bilinear,
+            double_buffering: DoubleBuffering::InternalStrips,
+            ram_budget_bytes: None,
+            texture_ram_budget_bytes: None,
+            surface_budget_bytes: None,
+            ..limited_profile()
+        }
+    }
+
+    /// A board with PSRAM: an RGBA8 offscreen target in PSRAM, mipmaps, cubemaps
+    /// and the three shader features.
+    fn psram_profile() -> RenderProfile {
+        RenderProfile {
+            name: "psram".to_string(),
+            pass_kinds: vec![
+                crate::frame::PassKind::Geometry,
+                crate::frame::PassKind::Fullscreen,
+            ],
+            fullscreen_downscale_at_least: 2,
+            offscreen_formats: vec![OffscreenFormat::Rgba8],
+            offscreen_memory: OffscreenMemory::Psram,
+            double_buffering: DoubleBuffering::PsramFramebuffer,
+            max_extra_outputs: 2,
+            skybox: SkyboxSupport::PerPixel,
+            mipmaps: true,
+            cubemaps: true,
+            shader_features: ShaderFeatures {
+                derivatives: true,
+                discard: true,
+                storage_buffers: true,
+            },
+            ..floating_point_profile()
+        }
+    }
+
+    /// A profile that refuses nothing: every tier, every pass kind, both
+    /// offscreen formats, four extra outputs and a per-pixel sky.
+    ///
+    /// The checker's tests need a target nothing is degraded by. No board folder
+    /// carries this one - a board is what a profile's numbers describe, and
+    /// nobody measured this machine - so the fixture lives beside the tests.
+    fn permissive_profile() -> RenderProfile {
+        RenderProfile {
+            name: "permissive".to_string(),
+            tiers: ShadingTier::ALL.to_vec(),
+            default_tier: ShadingTier::PerPixel,
+            pass_kinds: vec![
+                crate::frame::PassKind::Geometry,
+                crate::frame::PassKind::Fullscreen,
+                crate::frame::PassKind::Skybox,
+            ],
+            fullscreen_downscale_at_least: 1,
+            offscreen_formats: vec![OffscreenFormat::Rgba8, OffscreenFormat::Rgba16f],
+            offscreen_memory: OffscreenMemory::Internal,
+            ram_budget_bytes: None,
+            texture_ram_budget_bytes: None,
+            surface_budget_bytes: None,
+            flash_use_limit_permille: 900,
+            double_buffering: DoubleBuffering::Unavailable,
+            max_extra_outputs: 4,
+            skybox: SkyboxSupport::PerPixel,
+            filtering: Filtering::Bilinear,
+            mipmaps: true,
+            cubemaps: true,
+            depth_bits: 32,
+            shader_features: ShaderFeatures {
+                derivatives: true,
+                discard: true,
+                storage_buffers: true,
+            },
+            max_resolution: (640, 480),
+            ray_tracing: false,
+        }
+    }
+
     /// A target's overrides are read from the pairs a bundle carries: a tier,
     /// a resolution written `WxH`, and byte counts, with an unknown limit or a
     /// value of the wrong shape refused by name.
@@ -1630,226 +1561,16 @@ mod tests {
         );
     }
 
-    /// The four profiles state the values the design fixes for the boards.
+    /// Every profile lists its tiers cheapest first and names a default it
+    /// allows, which is what makes capping a request a comparison.
     #[test]
-    fn the_built_in_profiles_state_what_the_design_says() {
-        let c6 = esp32c6();
-        assert_eq!(c6.tiers, [ShadingTier::Flat, ShadingTier::Gouraud]);
-        assert_eq!(c6.default_tier, ShadingTier::Flat);
-        assert!(c6.offscreen_formats.is_empty());
-        assert_eq!(c6.offscreen_memory, OffscreenMemory::Unavailable);
-        assert_eq!(c6.double_buffering, DoubleBuffering::Unavailable);
-        assert_eq!(c6.max_extra_outputs, 0);
-        assert_eq!(c6.filtering, Filtering::Nearest);
-        assert!(!c6.mipmaps && !c6.cubemaps);
-        assert!(!c6.shader_features.derivatives);
-        assert_eq!(c6.depth_bits, 16);
-        assert!(!c6.ray_tracing);
-
-        let s3 = esp32s3();
-        assert_eq!(s3.tiers, ShadingTier::ALL);
-        assert_eq!(s3.default_tier, ShadingTier::Gouraud);
-        assert_eq!(s3.filtering, Filtering::Bilinear);
-        assert!(s3.offscreen_formats.is_empty());
-        // No PSRAM for a second frame, so what the board overlaps with is the
-        // banded copy of one: the panel drains a strip while the next fills.
-        assert_eq!(s3.double_buffering, DoubleBuffering::InternalStrips);
-
-        let psram = esp32s3_psram();
-        assert_eq!(psram.offscreen_formats, [OffscreenFormat::Rgba8]);
-        assert_eq!(psram.offscreen_memory, OffscreenMemory::Psram);
-        assert_eq!(psram.double_buffering, DoubleBuffering::PsramFramebuffer);
-        assert_eq!(psram.fullscreen_downscale_at_least, 2);
-        assert_eq!(psram.max_extra_outputs, 2);
-        assert_eq!(psram.skybox, SkyboxSupport::PerPixel);
-        assert!(psram.mipmaps && psram.cubemaps);
-        assert!(psram.shader_features.derivatives);
-
-        let desktop = desktop_reference();
-        assert_eq!(desktop.tiers, ShadingTier::ALL);
-        assert_eq!(desktop.default_tier, ShadingTier::PerPixel);
-        assert_eq!(
-            desktop.offscreen_formats,
-            [OffscreenFormat::Rgba8, OffscreenFormat::Rgba16f]
-        );
-        assert_eq!(desktop.offscreen_memory, OffscreenMemory::Internal);
-        assert_eq!(desktop.max_extra_outputs, 4);
-        assert_eq!(desktop.depth_bits, 32);
-        assert_eq!(desktop.max_resolution, (640, 480));
-        assert!(!desktop.ray_tracing);
-    }
-
-    /// Every built-in profile lists its tiers cheapest first and names a
-    /// default it allows.
-    /// A heap capture becomes a budget by losing the reserve, and a capture
-    /// smaller than the reserve leaves no budget rather than wrapping.
-    #[test]
-    fn a_heap_capture_becomes_a_budget_by_losing_the_reserve() {
-        assert_eq!(
-            measured_ram_budget(HEAP_RESERVE_BYTES + 4096),
-            4096,
-            "the reserve is what a capture loses, and nothing else"
-        );
-        assert_eq!(
-            measured_ram_budget(HEAP_RESERVE_BYTES),
-            0,
-            "a capture of exactly the reserve leaves nothing"
-        );
-        assert_eq!(
-            measured_ram_budget(1024),
-            0,
-            "a capture under the reserve is not a negative budget"
-        );
-    }
-
-    /// The C6's budgets are the numbers its own board reported: the capture
-    /// minus the reserve, with a texture slice of it carved out and no larger
-    /// than the whole.
-    #[test]
-    fn the_c6s_budgets_are_its_measured_capture() {
-        let c6 = esp32c6();
-        assert_eq!(
-            c6.ram_budget_bytes,
-            Some(C6_MEASURED_FREE_HEAP_BYTES - HEAP_RESERVE_BYTES)
-        );
-        assert_eq!(c6.ram_budget_bytes, Some(measured_ram_budget(32_928)));
-        let texture_slice = c6.texture_ram_budget_bytes.expect("a texture slice");
-        assert!(
-            texture_slice <= c6.ram_budget_bytes.expect("a budget"),
-            "the texture slice is part of the budget, not a second one"
-        );
-        assert!(
-            texture_slice > 0,
-            "a board whose textures are all drawn from flash still packs some texels"
-        );
-    }
-
-    /// The C6's surface budget is the contiguous run its own board reported, and
-    /// it holds the surface of the panel that board draws on.
-    #[test]
-    fn the_c6s_surface_budget_is_the_run_its_board_reported() {
-        let c6 = esp32c6();
-        assert_eq!(
-            c6.surface_budget_bytes,
-            Some(C6_MEASURED_SURFACE_BUDGET_BYTES)
-        );
-        // The two u16 buffers the renderer takes at start-up, at the cube's
-        // 240x280 panel.
-        let cube_surface: u64 = 240 * 280 * 2 * 2;
-        assert!(
-            C6_MEASURED_SURFACE_BUDGET_BYTES >= cube_surface,
-            "the cube's {cube_surface} bytes did not fit the run {}",
-            C6_MEASURED_SURFACE_BUDGET_BYTES
-        );
-        assert_eq!(
-            desktop_reference().surface_budget_bytes,
-            None,
-            "a machine nobody has measured carries no contiguous run"
-        );
-    }
-
-    /// A board's measured budgets stay on that board: the S3 profiles build on
-    /// the C6's vocabulary but not on its capture, so they carry no budgets
-    /// until an S3 reports them.
-    #[test]
-    fn another_boards_measurement_is_not_the_s3s() {
-        for name in ["esp32s3", "esp32s3_psram"] {
-            let profile = built_in(name).expect("a built-in profile");
-            assert_eq!(profile.ram_budget_bytes, None, "{name} inherited a budget");
-            assert_eq!(
-                profile.texture_ram_budget_bytes, None,
-                "{name} inherited a texture budget"
-            );
-            assert_eq!(
-                profile.surface_budget_bytes, None,
-                "{name} inherited the C6's contiguous run"
-            );
-        }
-    }
-
-    /// The surface the target draws at is weighed against the profile's
-    /// contiguous run, so the pair of buffers that aborted a board is refused
-    /// before the build instead of on the device.
-    #[test]
-    fn a_surface_that_cannot_fit_its_profiles_run_is_refused() {
-        let recorded = RenderProfile {
-            max_resolution: (240, 280),
-            surface_budget_bytes: Some(188 * 1024),
-            ..esp32c6()
-        };
-        let result = TargetLimits::new(recorded).check("board_c6", &[]);
-        let finding = result.report.findings.last().expect("the surface finding");
-
-        assert_eq!(finding.asset, "surface");
-        assert_eq!(finding.outcome, CapabilityOutcome::Refused);
-        assert!(
-            finding.detail.contains("268800") && finding.detail.contains("192512"),
-            "the finding names the bytes and the run: {}",
-            finding.detail
-        );
-        assert!(
-            result.report.is_refused(),
-            "a surface that cannot fit stops the build"
-        );
-
-        let cube = RenderProfile {
-            max_resolution: (240, 280),
-            ..esp32c6()
-        };
-        let fits = TargetLimits::new(cube).check("board_c6", &[]);
-        assert_eq!(
-            fits.report.findings[0].outcome,
-            CapabilityOutcome::Supported,
-            "the panel the C6 board really draws fitted: {}",
-            fits.report.findings[0].detail
-        );
-    }
-
-    /// A profile nobody has measured has no run to weigh the surface against: the
-    /// bytes are reported and nothing is refused.
-    #[test]
-    fn an_unmeasured_profile_reports_the_surface_and_refuses_nothing() {
-        let result = TargetLimits::new(desktop_reference()).check("desktop", &[]);
-        let finding = &result.report.findings[0];
-
-        assert_eq!(finding.asset, "surface");
-        assert_eq!(finding.outcome, CapabilityOutcome::Supported);
-        assert!(
-            finding.detail.contains("640x480") && finding.detail.contains("no contiguous run"),
-            "the finding says what the surface needs and that nothing measured it: {}",
-            finding.detail
-        );
-        assert!(!result.report.is_refused());
-    }
-
-    /// The surface is the last finding, so every requirement keeps the place it
-    /// was given in and a report reads asset by asset.
-    #[test]
-    fn the_surface_finding_follows_the_requirements() {
-        let result = TargetLimits::new(esp32c6()).check(
-            "board_c6",
-            &[Requirement::Scene(SceneRequirement {
-                asset: "scenes/lit.scene".to_string(),
-                directional_lights: 1,
-                skybox: false,
-                traced_shadows: false,
-                traced_reflections: false,
-            })],
-        );
-
-        let assets: Vec<&str> = result
-            .report
-            .findings
-            .iter()
-            .map(|finding| finding.asset.as_str())
-            .collect();
-        assert_eq!(assets, ["scenes/lit.scene", "surface"]);
-    }
-
-    #[test]
-    fn every_built_in_profile_can_draw_its_default_tier() {
-        for name in BUILT_IN_PROFILE_NAMES {
-            let profile = built_in(name).expect("a built-in profile");
+    fn a_requested_tier_is_capped_to_the_highest_the_profile_allows() {
+        for profile in [
+            limited_profile(),
+            floating_point_profile(),
+            psram_profile(),
+            permissive_profile(),
+        ] {
             assert!(
                 profile.tiers.windows(2).all(|pair| pair[0] < pair[1]),
                 "{} lists its tiers out of order",
@@ -1860,15 +1581,6 @@ mod tests {
                 "{} default is not among its tiers",
                 profile.name
             );
-        }
-        assert_eq!(built_in("esp32c3"), None);
-    }
-
-    /// A request is capped to the highest tier the profile allows.
-    #[test]
-    fn a_requested_tier_is_capped_to_the_highest_the_profile_allows() {
-        for name in BUILT_IN_PROFILE_NAMES {
-            let profile = built_in(name).expect("a built-in profile");
             for requested in ShadingTier::ALL {
                 let chosen = profile.tier_within_limit(requested);
                 assert!(
@@ -1892,11 +1604,11 @@ mod tests {
             }
         }
         assert_eq!(
-            esp32c6().tier_within_limit(ShadingTier::PerPixel),
+            limited_profile().tier_within_limit(ShadingTier::PerPixel),
             ShadingTier::Gouraud
         );
         assert_eq!(
-            esp32c6().tier_within_limit(ShadingTier::Flat),
+            limited_profile().tier_within_limit(ShadingTier::Flat),
             ShadingTier::Flat
         );
     }
@@ -1936,7 +1648,7 @@ mod tests {
     /// An override replaces the limits it names and leaves the rest alone.
     #[test]
     fn an_override_replaces_only_the_limits_it_names() {
-        let c6 = esp32c6();
+        let c6 = limited_profile();
         let overridden = c6.with_override(&ProfileOverride {
             default_tier: Some(ShadingTier::Gouraud),
             ram_budget_bytes: Some(200 * 1024),
@@ -1945,7 +1657,7 @@ mod tests {
         assert_eq!(overridden.default_tier, ShadingTier::Gouraud);
         assert_eq!(overridden.ram_budget_bytes, Some(200 * 1024));
         assert_eq!(overridden.tiers, c6.tiers);
-        assert_eq!(overridden.name, "esp32c6");
+        assert_eq!(overridden.name, "limited");
         assert_eq!(overridden.depth_bits, c6.depth_bits);
         assert_eq!(c6.with_override(&ProfileOverride::default()), c6);
     }
@@ -1954,7 +1666,7 @@ mod tests {
     /// refusal count.
     #[test]
     fn the_report_lists_every_finding_and_counts_its_refusals() {
-        let mut report = CapabilityReport::for_target("board_c6", &esp32c6());
+        let mut report = CapabilityReport::for_target("board_c6", &limited_profile());
         report.push(
             "passes/bloom_prefilter.render_pass",
             CapabilityOutcome::Refused,
@@ -1975,7 +1687,7 @@ mod tests {
 
         let printed = report.to_string();
         let lines: Vec<&str> = printed.lines().collect();
-        assert_eq!(lines[0], "target board_c6 (profile esp32c6)");
+        assert_eq!(lines[0], "target board_c6 (profile limited)");
         assert_eq!(
             lines[1],
             format!(
@@ -1999,19 +1711,16 @@ mod tests {
         );
         assert_eq!(lines[4], "1 refused: build stopped");
 
-        let clean = CapabilityReport::for_target("desktop", &desktop_reference());
+        let clean = CapabilityReport::for_target("desktop", &permissive_profile());
         assert!(!clean.is_refused());
-        assert_eq!(
-            clean.to_string(),
-            "target desktop (profile desktop_reference)\n"
-        );
+        assert_eq!(clean.to_string(), "target desktop (profile permissive)\n");
     }
 
     /// A tier above the profile's limit is capped, and the plan draws at the
     /// capped tier.
     #[test]
     fn a_tier_above_the_profile_is_capped_in_the_plan() {
-        let result = TargetLimits::new(esp32c6()).check(
+        let result = TargetLimits::new(limited_profile()).check(
             "board_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/rock.material".to_string(),
@@ -2038,7 +1747,7 @@ mod tests {
     /// A material that asks for nothing draws at the profile's default.
     #[test]
     fn a_material_that_asks_for_nothing_draws_at_the_profile_default() {
-        let result = TargetLimits::new(esp32c6()).check(
+        let result = TargetLimits::new(limited_profile()).check(
             "board_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/plain.material".to_string(),
@@ -2066,7 +1775,8 @@ mod tests {
             scale: 1.0,
             extra_outputs: 0,
         });
-        let c6 = TargetLimits::new(esp32c6()).check("board_c6", std::slice::from_ref(&pass));
+        let c6 =
+            TargetLimits::new(limited_profile()).check("board_c6", std::slice::from_ref(&pass));
         assert_eq!(
             c6.report.findings[0].outcome,
             CapabilityOutcome::Degraded(Fallback::SkyboxToClearColour)
@@ -2074,7 +1784,7 @@ mod tests {
         assert_eq!(c6.plan.passes[0].outcome, PassOutcome::SkyboxToClearColour);
 
         let desktop =
-            TargetLimits::new(desktop_reference()).check("desktop", std::slice::from_ref(&pass));
+            TargetLimits::new(permissive_profile()).check("desktop", std::slice::from_ref(&pass));
         assert_eq!(
             desktop.report.findings[0].outcome,
             CapabilityOutcome::Supported
@@ -2092,14 +1802,15 @@ mod tests {
             scale: 1.0,
             extra_outputs: 0,
         });
-        let refused = TargetLimits::new(esp32c6()).check("board_c6", std::slice::from_ref(&pass));
+        let refused =
+            TargetLimits::new(limited_profile()).check("board_c6", std::slice::from_ref(&pass));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
         );
         assert!(refused.report.is_refused());
 
-        let accepted = TargetLimits::new(esp32c6())
+        let accepted = TargetLimits::new(limited_profile())
             .accepting(vec![Fallback::SkipFullscreenPass])
             .check("board_c6", std::slice::from_ref(&pass));
         assert_eq!(
@@ -2115,7 +1826,7 @@ mod tests {
     fn an_offscreen_target_over_the_ram_budget_is_refused() {
         let profile = RenderProfile {
             ram_budget_bytes: Some(64 * 1024),
-            ..desktop_reference()
+            ..permissive_profile()
         };
         let result = TargetLimits::new(profile).check(
             "desktop",
@@ -2159,14 +1870,14 @@ mod tests {
             scale: 0.5,
             extra_outputs: 0,
         });
-        let profile = esp32s3_psram();
+        let profile = psram_profile();
         let refused = TargetLimits::new(profile).check("board_s3", std::slice::from_ref(&pass));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
         );
 
-        let accepted = TargetLimits::new(esp32s3_psram())
+        let accepted = TargetLimits::new(psram_profile())
             .accepting(vec![Fallback::HdrToLdr])
             .check("board_s3", std::slice::from_ref(&pass));
         assert_eq!(
@@ -2180,7 +1891,7 @@ mod tests {
     /// that has neither.
     #[test]
     fn bilinear_and_mipmaps_degrade_together_on_one_line() {
-        let result = TargetLimits::new(esp32c6()).check(
+        let result = TargetLimits::new(limited_profile()).check(
             "board_c6",
             &[Requirement::Texture(TextureRequirement {
                 asset: "textures/rock.png".to_string(),
@@ -2218,13 +1929,13 @@ mod tests {
             shader: Some("shaders/glass_fragment.hlsl".to_string()),
         });
         let refused =
-            TargetLimits::new(esp32c6()).check("board_c6", std::slice::from_ref(&material));
+            TargetLimits::new(limited_profile()).check("board_c6", std::slice::from_ref(&material));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
         );
 
-        let accepted = TargetLimits::new(esp32c6())
+        let accepted = TargetLimits::new(limited_profile())
             .accepting(vec![Fallback::DefaultShader])
             .check("board_c6", std::slice::from_ref(&material));
         assert_eq!(
@@ -2240,7 +1951,7 @@ mod tests {
     /// A project's own shader falls back to the default shader with a warning.
     #[test]
     fn a_project_shader_falls_back_with_a_warning() {
-        let result = TargetLimits::new(esp32c6()).check(
+        let result = TargetLimits::new(limited_profile()).check(
             "board_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/custom.material".to_string(),
@@ -2260,7 +1971,7 @@ mod tests {
     /// A cubemap and an extra output beyond the limit have no fallback.
     #[test]
     fn a_cubemap_and_extra_outputs_are_refused() {
-        let result = TargetLimits::new(esp32c6()).check(
+        let result = TargetLimits::new(limited_profile()).check(
             "board_c6",
             &[
                 Requirement::Texture(TextureRequirement {
@@ -2295,7 +2006,7 @@ mod tests {
     /// A scene asks for traced shadows and for more lights than a frame holds.
     #[test]
     fn a_scene_is_refused_for_rays_and_for_too_many_lights() {
-        let result = TargetLimits::new(desktop_reference()).check(
+        let result = TargetLimits::new(permissive_profile()).check(
             "desktop",
             &[
                 Requirement::Scene(SceneRequirement {
@@ -2340,7 +2051,7 @@ mod tests {
     /// A target set to refuse turns every degradation into a refusal.
     #[test]
     fn a_target_that_refuses_turns_degrades_into_refusals() {
-        let result = TargetLimits::new(esp32c6())
+        let result = TargetLimits::new(limited_profile())
             .with_policy(UnsupportedPolicy::Refuse)
             .check(
                 "board_c6",
@@ -2362,5 +2073,49 @@ mod tests {
             ShadingTier::Gouraud,
             "the plan still says what the target would draw"
         );
+    }
+
+    /// A plan carries the profile the target resolved, limits and all, so a
+    /// renderer that follows it draws with the target's numbers rather than
+    /// with the profile as it ships.
+    #[test]
+    fn a_plan_carries_the_profile_the_target_resolved() {
+        let overridden = limited_profile().with_override(&ProfileOverride {
+            max_resolution: Some((320, 240)),
+            surface_budget_bytes: Some(196_608),
+            ..ProfileOverride::default()
+        });
+
+        let result = TargetLimits::new(overridden.clone()).check("board_c6", &[]);
+
+        assert_eq!(result.plan.profile, overridden);
+        assert_eq!(
+            result.plan.profile.max_resolution,
+            (320, 240),
+            "the target's own surface size is what the plan carries"
+        );
+        assert_eq!(
+            result.plan.profile.surface_budget_bytes,
+            Some(196_608),
+            "the target's contiguous run replaces the profile's"
+        );
+    }
+
+    /// A plan survives a round trip through its serialized form with the whole
+    /// profile intact: that is how a bundle carries what the check decided.
+    #[test]
+    fn a_plan_survives_a_round_trip_with_its_profile() {
+        let profile = psram_profile().with_override(&ProfileOverride {
+            default_tier: Some(ShadingTier::Flat),
+            ..ProfileOverride::default()
+        });
+        let plan = TargetLimits::new(profile).check("s3", &[]).plan;
+
+        let json = serde_json::to_string(&plan).expect("a plan as JSON");
+        let back: ResolvedPlan = serde_json::from_str(&json).expect("the plan back");
+
+        assert_eq!(back, plan);
+        assert_eq!(back.profile.name, "psram");
+        assert_eq!(back.profile.default_tier, ShadingTier::Flat);
     }
 }

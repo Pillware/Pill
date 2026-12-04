@@ -49,6 +49,9 @@ mod csharp;
 /// Per-function hot patching: decides which edits can be patched, then
 /// generates, compiles and activates the patch.
 mod hot_patch;
+/// The render profile one board folder carries, read into the profile that
+/// board's target draws with.
+mod render_profile_file;
 
 /// Builds, loads and reloads the extension modules.
 mod extension;

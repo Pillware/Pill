@@ -343,17 +343,14 @@ pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, Re
     let mut renderer = pill_core::platform::futures::block_on(attach)?;
     renderer.resize_surface(SurfaceId::PRIMARY, width, height);
     renderer.set_panel_byte_order(byte_order);
-    // Step 4: where the build named a target, the renderer draws by that
-    // target's profile from the first frame: its tier and its budgets come from
-    // the board the image was made for, not from the renderer's own defaults.
-    // A bundle with no target keeps them, which is what a host without one
-    // wants.
+    // Step 4: where the build named a board, the renderer draws by that board's
+    // profile from the first frame: its tier and its budgets come from the board
+    // the image was made for, not from the renderer's own defaults. The profile
+    // arrives with the project's overrides already applied. A bundle with no
+    // target keeps the defaults, which is what a host without one wants.
     let mut overlapped = false;
     let mut handover = None;
-    if let Some(resolved) = runtime
-        .static_renderer_profile()
-        .and_then(|named| named.resolve())
-    {
+    if let Some(resolved) = runtime.static_renderer_profile() {
         // Which mechanism the target's profile chose decides how frames leave.
         // A second framebuffer is the best case and needs nothing else; strips
         // need a panel that takes bands, and an output that does not gets the

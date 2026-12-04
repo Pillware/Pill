@@ -612,14 +612,13 @@ TIMESTAMP_FORMATS = {"date_time", "time"}
 BUILD_TARGETS_KEY = "targets"
 
 # The keys one target may carry. Every key inside a target belongs to this map,
-# so an unknown one is refused rather than ignored: a misspelt `profile` would
+# so an unknown one is refused rather than ignored: a misspelt `board` would
 # otherwise draw with another board's limits and say nothing.
 BUILD_TARGET_KEYS = frozenset(
     (
         "triple",
         "board",
         "renderer",
-        "profile",
         "profile_overrides",
         "accept_fallbacks",
         "on_unsupported",
@@ -627,11 +626,70 @@ BUILD_TARGET_KEYS = frozenset(
 )
 
 # Where a board's settings live, relative to the repository root. A target names
-# a folder here; its `sdk_config` and `memory_partitions_config.csv` are what an
-# embedded build of that target reads.
+# a folder here; its `sdk_config`, `memory_partitions_config.csv` and
+# `render_profile.yaml` are what an embedded build of that target reads.
 EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
     Path("modules") / "frontends" / "pill_embedded" / "res" / "board_configs"
 )
+
+# The board an embedded build uses when neither the project nor the caller
+# names one, as `build_shipping.py` spells it.
+EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
+EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
+
+# The file each board folder carries its render profile in, and the fields that
+# profile states. Every field has to be there: a board's file is its whole
+# profile, with nothing inherited, so a build reads it or stops.
+RENDER_PROFILE_FILE_NAME = "render_profile.yaml"
+RENDER_PROFILE_FIELDS = (
+    "name",
+    "tiers",
+    "default_tier",
+    "pass_kinds",
+    "fullscreen_downscale_at_least",
+    "offscreen_formats",
+    "offscreen_memory",
+    "ram_budget_bytes",
+    "texture_ram_budget_bytes",
+    "surface_budget_bytes",
+    "flash_use_limit_permille",
+    "double_buffering",
+    "max_extra_outputs",
+    "skybox",
+    "filtering",
+    "mipmaps",
+    "cubemaps",
+    "depth_bits",
+    "shader_features",
+    "max_resolution",
+    "ray_tracing",
+)
+
+# The Rust spelling of each value a profile file writes in snake_case, with the
+# type that names the variant, so the bundle builds the profile as a literal
+# instead of parsing it on the device.
+PROFILE_VARIANTS = {
+    "tiers": ("ShadingTier", {"flat": "Flat", "gouraud": "Gouraud", "per_pixel": "PerPixel"}),
+    "default_tier": (
+        "ShadingTier",
+        {"flat": "Flat", "gouraud": "Gouraud", "per_pixel": "PerPixel"},
+    ),
+    "offscreen_formats": ("OffscreenFormat", {"rgba8": "Rgba8", "rgba16f": "Rgba16f"}),
+    "offscreen_memory": (
+        "OffscreenMemory",
+        {"unavailable": "Unavailable", "internal": "Internal", "psram": "Psram"},
+    ),
+    "double_buffering": (
+        "DoubleBuffering",
+        {
+            "unavailable": "Unavailable",
+            "psram_framebuffer": "PsramFramebuffer",
+            "internal_strips": "InternalStrips",
+        },
+    ),
+    "skybox": ("SkyboxSupport", {"clear_or_gradient": "ClearOrGradient", "per_pixel": "PerPixel"}),
+    "filtering": ("Filtering", {"nearest": "Nearest", "bilinear": "Bilinear"}),
+}
 
 # The single limits a target may change on top of its profile, as
 # `pill_renderer_api::profile::ProfileOverride` reads them.
@@ -815,8 +873,10 @@ def check_build_target(settings_path: Path, name: str, entry) -> dict:
     """Validates one entry of the `targets:` map and returns it normalised.
 
     The keys are checked here because this generator is what writes the target
-    into the bundle; the profile's *name* is not, because the profiles live in
-    `pill_renderer_api` and the renderer there resolves the name it is given.
+    into the bundle. The render profile is not one of them: a target that builds
+    for a device names the board whose folder holds its profile, and a target
+    that builds for the host has none. `board:` is required on a device target
+    for the same reason - the board is what decides the numbers.
     """
     if not name or not set(name) <= BUILD_TARGET_NAME_CHARACTERS:
         raise ValueError(
@@ -856,9 +916,11 @@ def check_build_target(settings_path: Path, name: str, entry) -> dict:
                 f"{settings_path}: target `{name}` names board `{board}`, and "
                 f"{(EMBEDDED_BOARD_CONFIGS_DIRECTORY / board).as_posix()} does not exist"
             )
-    profile = entry.get("profile")
-    if profile is not None and (not isinstance(profile, str) or not profile.strip()):
-        raise ValueError(f"{settings_path}: target `{name}` names an empty profile")
+    if triple is not None and board is None:
+        raise ValueError(
+            f"{settings_path}: target `{name}` builds for a device but names no board, "
+            "so it has no render profile"
+        )
     policy = entry.get("on_unsupported", UNSUPPORTED_POLICIES[0])
     if policy not in UNSUPPORTED_POLICIES:
         raise ValueError(
@@ -931,74 +993,174 @@ def check_build_target(settings_path: Path, name: str, entry) -> dict:
         "triple": triple.strip() if triple else None,
         "board": board.strip() if board else None,
         "renderer": renderer.strip(),
-        "profile": profile.strip() if profile else None,
         "profile_overrides": dict(overrides),
         "accept_fallbacks": list(fallbacks),
         "on_unsupported": policy,
     }
 
 
-def format_override_pair(key: str, value) -> str:
-    """One `profile_overrides` entry as the pair of strings a bundle carries.
+def embedded_board(target) -> str:
+    """The board folder a bundle reads its render profile from.
 
-    `max_resolution` is a two-number list in the settings and travels as the
-    `WxH` text a person writes and the renderer parses; everything else is
-    already one value.
+    The board the build selected wins: `PILL_EMBEDDED_BOARD` when it is set
+    (`build_shipping.py` sets it from the target's `board:`), else the target's
+    own `board:`, else the default board. The profile, the SDK settings and the
+    flash layout then describe one board rather than two.
     """
-    text = f"{value[0]}x{value[1]}" if key == "max_resolution" else str(value)
-    return f'("{key}", "{text}")'
+    named = os.environ.get(EMBEDDED_BOARD_ENV, "").strip()
+    if named:
+        return named
+    board = target.get("board") if target else None
+    return board or EMBEDDED_DEFAULT_BOARD
 
 
-def build_static_profile_field(build_target) -> str:
-    """The `profile:` value a bundle's `StaticRenderer` carries.
+def read_render_profile(board: str) -> dict:
+    """Reads one board's `render_profile.yaml`, refusing anything but a whole
+    profile.
 
-    A target that names a profile gives the renderer its limits from the first
-    frame, with the limits the project overrode on it; a target that names none,
-    and a build that named no target at all, leaves the renderer drawing by its
-    own defaults. Only the name and the overrides travel - the numbers stay in
-    `pill_renderer_api`, where the host, the editor and the capability check
-    read them too.
+    Every field has to be there and nothing else may be: a board's file is its
+    complete profile with nothing inherited or defaulted, which is what lets the
+    bundle build it as a literal instead of filling gaps at run time.
+    """
+    path = repository_root() / EMBEDDED_BOARD_CONFIGS_DIRECTORY / board / RENDER_PROFILE_FILE_NAME
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError(f"{path} does not read: {error}")
+    try:
+        profile = yaml.safe_load(text)
+    except yaml.YAMLError as error:
+        raise ValueError(f"{path}: {error}")
+    if not isinstance(profile, dict):
+        raise ValueError(f"{path}: a render profile must be a mapping of its fields")
+    unknown = set(profile) - set(RENDER_PROFILE_FIELDS)
+    if unknown:
+        raise ValueError(f"{path}: unknown render profile fields {sorted(unknown)}")
+    missing = [field for field in RENDER_PROFILE_FIELDS if field not in profile]
+    if missing:
+        raise ValueError(f"{path}: the render profile is missing {missing}")
+    return profile
+
+
+def render_profile_with_overrides(profile: dict, overrides: dict) -> dict:
+    """This profile with a target's own limits applied.
+
+    The overrides name profile fields (`default_tier`, `max_resolution`, ...),
+    so applying one is replacing that field: the bundle carries the resolved
+    profile and the device keeps no override machinery.
+    """
+    return {**profile, **overrides}
+
+
+def resolved_render_profile(build_target):
+    """The profile the bundle carries for the selected target, or None.
+
+    A target that builds for a device names a board, and that board's folder
+    holds its complete profile; the target's own limits are applied on top. A
+    build that named no target, or a target that builds for the host, has no
+    board and so carries no profile: the renderer keeps its own defaults.
     """
     if build_target is None:
-        return "None"
+        return None
     _, target = build_target
-    name = target["profile"]
-    if name is None:
+    if target["triple"] is None:
+        return None
+    board = embedded_board(target)
+    return render_profile_with_overrides(read_render_profile(board), target["profile_overrides"])
+
+
+def build_static_profile_field(build_target, render_profile) -> str:
+    """The `profile:` value a bundle's `StaticRenderer` carries.
+
+    A device build carries its board's whole profile, with the target's own
+    limits already applied, so the renderer draws the board's numbers from the
+    first frame and parses nothing. A target that builds for the host has no
+    board and so no profile: the renderer keeps its own defaults, which is what
+    a desktop build wants.
+    """
+    if render_profile is None:
         return "None"
-    overrides = ", ".join(
-        format_override_pair(key, value)
-        for key, value in sorted(target["profile_overrides"].items())
-    )
-    return f'Some(pill_player::StaticRenderProfile {{ name: "{name}", overrides: &[{overrides}] }})'
+    return profile_literal(render_profile)
+
+
+def profile_literal(profile: dict) -> str:
+    """One render profile as the `RenderProfile` literal a bundle builds.
+
+    Every field is written out in the order `RenderProfile` declares them, and
+    each variant is spelled with its own type, fully qualified: the bundle names
+    no profile type in its imports, so the literal works whether or not the
+    build links a renderer whose code would otherwise bring the names in.
+    """
+
+    profile_api = "pill_renderer_api::profile"
+
+    def variant(field, value):
+        type_name, spellings = PROFILE_VARIANTS[field]
+        return f"{profile_api}::{type_name}::{spellings[value]}"
+
+    def variants(field):
+        return ", ".join(variant(field, value) for value in profile[field])
+
+    def budget(field):
+        value = profile[field]
+        return "None" if value is None else f"Some({value})"
+
+    features = profile["shader_features"]
+    width, height = profile["max_resolution"]
+    fields = [
+        f'name: "{profile["name"]}".to_string()',
+        f"tiers: vec![{variants('tiers')}]",
+        f"default_tier: {variant('default_tier', profile['default_tier'])}",
+        "pass_kinds: vec!["
+        + ", ".join(
+            f"pill_renderer_api::frame::PassKind::{kind}"
+            for kind in profile["pass_kinds"]
+        )
+        + "]",
+        f"fullscreen_downscale_at_least: {profile['fullscreen_downscale_at_least']}",
+        f"offscreen_formats: vec![{variants('offscreen_formats')}]",
+        f"offscreen_memory: {variant('offscreen_memory', profile['offscreen_memory'])}",
+        f"ram_budget_bytes: {budget('ram_budget_bytes')}",
+        f"texture_ram_budget_bytes: {budget('texture_ram_budget_bytes')}",
+        f"surface_budget_bytes: {budget('surface_budget_bytes')}",
+        f"flash_use_limit_permille: {profile['flash_use_limit_permille']}",
+        f"double_buffering: {variant('double_buffering', profile['double_buffering'])}",
+        f"max_extra_outputs: {profile['max_extra_outputs']}",
+        f"skybox: {variant('skybox', profile['skybox'])}",
+        f"filtering: {variant('filtering', profile['filtering'])}",
+        f"mipmaps: {'true' if profile['mipmaps'] else 'false'}",
+        f"cubemaps: {'true' if profile['cubemaps'] else 'false'}",
+        f"depth_bits: {profile['depth_bits']}",
+        f"shader_features: {profile_api}::ShaderFeatures {{"
+        f" derivatives: {'true' if features['derivatives'] else 'false'},"
+        f" discard: {'true' if features['discard'] else 'false'},"
+        f" storage_buffers: {'true' if features['storage_buffers'] else 'false'} }}",
+        f"max_resolution: ({width}, {height})",
+        f"ray_tracing: {'true' if profile['ray_tracing'] else 'false'}",
+    ]
+    body = "".join(f"\n        {field}," for field in fields)
+    return f"Some({profile_api}::RenderProfile {{" + body + "\n    })"
 
 
 def build_build_target_source(build_target) -> str:
     """Renders the `build_target` module a bundle carries, or "" for none.
 
     `build_target` is the `(name, target)` pair the build selected, or None. The
-    profile travels by name with the target's overrides, so the bundle holds one
-    spelling of the limits and the renderer resolves it with
-    `pill_renderer_api::profile::built_in` - the same function the host, the
-    editor and the check use.
+    profile itself travels as the value the renderer is handed, so this module
+    names the target, the renderer, the triple and the policy, and nothing has
+    to be looked up at run time.
     """
     if build_target is None:
         return ""
     name, target = build_target
-    profile = (
-        "None" if target["profile"] is None else f'Some("{target["profile"]}")'
-    )
     triple = "None" if target["triple"] is None else f'Some("{target["triple"]}")'
     fallbacks = ", ".join(f'"{item}"' for item in target["accept_fallbacks"])
-    overrides = ", ".join(
-        format_override_pair(key, value)
-        for key, value in sorted(target["profile_overrides"].items())
-    )
     return "\n".join(
         [
             "/// The build target this bundle was generated for.",
             "///",
-            "/// The renderer reads the profile by name and applies the overrides,",
-            "/// so a profile's limits are written in one place only.",
+            "/// The render profile itself is the value the renderer is handed,",
+            "/// so a profile's limits are written in one place only: its board.",
             "pub mod build_target {",
             "    /// The name the project gave this target.",
             f'    pub const NAME: &str = "{name}";',
@@ -1006,14 +1168,10 @@ def build_build_target_source(build_target) -> str:
             f'    pub const RENDERER: &str = "{target["renderer"]}";',
             "    /// The triple it builds for, or `None` for the host.",
             f"    pub const TRIPLE: Option<&str> = {triple};",
-            "    /// The profile it draws with, or `None` for the renderer's own.",
-            f"    pub const PROFILE: Option<&str> = {profile};",
             "    /// The fallbacks it accepts beyond the ones allowed by default.",
             f"    pub const ACCEPT_FALLBACKS: &[&str] = &[{fallbacks}];",
             "    /// What it does with a requirement its profile cannot meet.",
             f'    pub const ON_UNSUPPORTED: &str = "{target["on_unsupported"]}";',
-            "    /// The limits it changes on its profile, as (name, value) pairs.",
-            f"    pub const PROFILE_OVERRIDES: &[(&str, &str)] = &[{overrides}];",
             "}",
         ]
     )
@@ -1748,6 +1906,7 @@ def build_library_source(
     startup_scene: str = "",
     web: bool = False,
     build_target=None,
+    render_profile=None,
     resolved_plan_json: str = "",
     shader_modules=None,
 ) -> str:
@@ -1762,6 +1921,10 @@ def build_library_source(
     `frame_breakdown` is the `frame_breakdown:` key, from `load_frame_breakdown`.
     `web` emits the browser posture's asset fields: a fetched pack instead of
     an embedded one.
+    `render_profile` is the selected board's render profile with the target's
+    own limits applied, from `read_render_profile`, or None when the build named
+    no target that draws; the bundle then builds it as a literal, so no field is
+    filled in at run time.
     `resolved_plan_json` is the plan the capability check wrote, or "" when the
     build ran no check.
     `shader_modules` is one `(module, shader_name)` pair per project shader this
@@ -1926,7 +2089,7 @@ def build_library_source(
             "    return Some(StaticRenderer {",
             f"        init: {crate_name}::register,",
             f"        attach: {attach_entry},",
-            f"        profile: {build_static_profile_field(build_target)},",
+            f"        profile: {build_static_profile_field(build_target, render_profile)},",
             "    });",
         ]
     if not renderer_arms:
@@ -2525,6 +2688,11 @@ def main() -> int:
         startup_scene=load_startup_scene(project_root),
         web=web,
         build_target=(
+            selected_build_target(project_root, build_target_name)
+            if build_target_name
+            else None
+        ),
+        render_profile=resolved_render_profile(
             selected_build_target(project_root, build_target_name)
             if build_target_name
             else None

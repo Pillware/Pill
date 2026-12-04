@@ -56,15 +56,40 @@ pub const ENVIRONMENT_SEPARATOR: &str = "__";
 /// The key every entry declares first: whether it is on.
 pub const ENABLED_KEY: &str = "enabled";
 
+/// One top-level `project_settings.yaml` key that describes the project
+/// instead of configuring anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectMetadataKey {
+    /// The key, as the file spells it.
+    pub key: &'static str,
+    /// What the key holds and what reads it.
+    pub description: &'static str,
+}
+
 /// Top-level `project_settings.yaml` keys that describe the project instead of
 /// configuring anything. Every other top-level scalar is reported as a setting
 /// that is in the wrong place.
-pub const PROJECT_METADATA_KEYS: [&str; 5] = [
-    "name",
-    "build_binary_name",
-    "version",
-    "author",
-    "description",
+pub const PROJECT_METADATA_KEYS: [ProjectMetadataKey; 5] = [
+    ProjectMetadataKey {
+        key: "name",
+        description: "The project's display name, used in logs and as the window title.",
+    },
+    ProjectMetadataKey {
+        key: "build_binary_name",
+        description: "The file name a build gives the project's executable or image.",
+    },
+    ProjectMetadataKey {
+        key: "version",
+        description: "The project's version, shown in the shipping build's report.",
+    },
+    ProjectMetadataKey {
+        key: "author",
+        description: "The project's author, shown in the shipping build's report.",
+    },
+    ProjectMetadataKey {
+        key: "description",
+        description: "One line about the project, shown in the shipping build's report.",
+    },
 ];
 
 // =============================================================================
@@ -956,7 +981,10 @@ impl SettingsDocument {
                 }
                 continue;
             }
-            if PROJECT_METADATA_KEYS.contains(&key.as_str()) {
+            if PROJECT_METADATA_KEYS
+                .iter()
+                .any(|metadata| metadata.key == key.as_str())
+            {
                 continue;
             }
             if matches!(item, serde_norway::Value::Mapping(_)) {

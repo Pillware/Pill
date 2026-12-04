@@ -1,0 +1,137 @@
+//! Test-only fixtures: the profiles the renderer's tests draw under.
+//!
+//! # Responsibilities
+//!
+//! - Provide [`desktop_reference`]: the widest profile the vocabulary allows, so
+//!   a test can exercise the renderer without a board's limits getting in the
+//!   way.
+//!
+//! # Design
+//!
+//! A board's numbers live in that board's `render_profile.yaml`, because a
+//! board is what they describe. The desktop reference is nobody's board: no
+//! board folder carries it and no build ships it, so it exists here, beside the
+//! tests that need a target that refuses nothing. The numbers say the same
+//! thing they said when this profile lived in `pill_renderer_api`: every tier,
+//! every pass kind, an offscreen target in either format, and one thread.
+
+// External crates
+use pill_renderer_api::profile::{
+    DoubleBuffering, Filtering, OffscreenFormat, OffscreenMemory, RenderProfile, ShaderFeatures,
+    ShadingTier, SkyboxSupport,
+};
+
+/// A board with no floating point unit: flat and Gouraud shading, geometry
+/// passes only, no offscreen target and a budget measured on nobody's desk.
+///
+/// These fixtures describe *shapes* the renderer must handle - a board that can
+/// barely draw, one with an FPU, one with PSRAM - and their numbers are round
+/// on purpose: the numbers a real board draws with live in its
+/// `render_profile.yaml`, not in a test.
+pub(crate) fn narrow_profile() -> RenderProfile {
+    RenderProfile {
+        name: "narrow".to_string(),
+        tiers: vec![ShadingTier::Flat, ShadingTier::Gouraud],
+        default_tier: ShadingTier::Flat,
+        pass_kinds: vec![pill_renderer_api::frame::PassKind::Geometry],
+        fullscreen_downscale_at_least: 1,
+        offscreen_formats: Vec::new(),
+        offscreen_memory: OffscreenMemory::Unavailable,
+        ram_budget_bytes: Some(24 * 1024),
+        texture_ram_budget_bytes: Some(8 * 1024),
+        surface_budget_bytes: Some(256 * 1024),
+        flash_use_limit_permille: 900,
+        double_buffering: DoubleBuffering::Unavailable,
+        max_extra_outputs: 0,
+        skybox: SkyboxSupport::ClearOrGradient,
+        filtering: Filtering::Nearest,
+        mipmaps: false,
+        cubemaps: false,
+        depth_bits: 16,
+        shader_features: ShaderFeatures::default(),
+        max_resolution: (240, 240),
+        ray_tracing: false,
+    }
+}
+
+/// The narrow board with a floating point unit: every tier, bilinear filtering,
+/// a second frame sent in bands of internal RAM and no measured budget.
+pub(crate) fn floating_point_profile() -> RenderProfile {
+    RenderProfile {
+        name: "floating_point".to_string(),
+        tiers: ShadingTier::ALL.to_vec(),
+        default_tier: ShadingTier::Gouraud,
+        filtering: Filtering::Bilinear,
+        double_buffering: DoubleBuffering::InternalStrips,
+        ram_budget_bytes: None,
+        texture_ram_budget_bytes: None,
+        surface_budget_bytes: None,
+        ..narrow_profile()
+    }
+}
+
+/// A board with PSRAM: an RGBA8 offscreen target in PSRAM, a second framebuffer
+/// there, mipmaps, cubemaps and the three shader features.
+pub(crate) fn psram_profile() -> RenderProfile {
+    RenderProfile {
+        name: "psram".to_string(),
+        pass_kinds: vec![
+            pill_renderer_api::frame::PassKind::Geometry,
+            pill_renderer_api::frame::PassKind::Fullscreen,
+        ],
+        fullscreen_downscale_at_least: 2,
+        offscreen_formats: vec![OffscreenFormat::Rgba8],
+        offscreen_memory: OffscreenMemory::Psram,
+        double_buffering: DoubleBuffering::PsramFramebuffer,
+        max_extra_outputs: 2,
+        skybox: SkyboxSupport::PerPixel,
+        mipmaps: true,
+        cubemaps: true,
+        shader_features: ShaderFeatures {
+            derivatives: true,
+            discard: true,
+            storage_buffers: true,
+        },
+        ..floating_point_profile()
+    }
+}
+
+/// The desktop's processor renderer: every tier, every pass kind, an offscreen
+/// target in either format, and the widest surface the renderer targets.
+///
+/// It draws on one thread and holds no ray tracing, so it is a device preview
+/// and a reference for image comparisons rather than a shippable desktop
+/// renderer.
+pub(crate) fn desktop_reference() -> RenderProfile {
+    RenderProfile {
+        name: "desktop_reference".to_string(),
+        tiers: ShadingTier::ALL.to_vec(),
+        default_tier: ShadingTier::PerPixel,
+        pass_kinds: vec![
+            pill_renderer_api::frame::PassKind::Geometry,
+            pill_renderer_api::frame::PassKind::Fullscreen,
+            pill_renderer_api::frame::PassKind::Skybox,
+        ],
+        fullscreen_downscale_at_least: 1,
+        offscreen_formats: vec![OffscreenFormat::Rgba8, OffscreenFormat::Rgba16f],
+        offscreen_memory: OffscreenMemory::Internal,
+        ram_budget_bytes: None,
+        texture_ram_budget_bytes: None,
+        surface_budget_bytes: None,
+        flash_use_limit_permille: 900,
+        double_buffering: DoubleBuffering::Unavailable,
+        max_extra_outputs: 4,
+        skybox: SkyboxSupport::PerPixel,
+        filtering: Filtering::Bilinear,
+        mipmaps: true,
+        cubemaps: true,
+        depth_bits: 32,
+        shader_features: ShaderFeatures {
+            derivatives: true,
+            discard: true,
+            storage_buffers: true,
+        },
+        max_resolution: (640, 480),
+        ray_tracing: false,
+    }
+}
