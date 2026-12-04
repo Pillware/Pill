@@ -184,7 +184,7 @@ pub struct StaticProject {
     /// posture, whose pack is fetched instead (see [`Self::asset_pack_url`]).
     pub asset_pack: Option<&'static [u8]>,
     /// Where the browser posture fetches its asset pack from, relative to the
-    /// page. The shipping bundle names the file that `build_web.py` puts beside
+    /// page. The shipping bundle names the file that the web build puts beside
     /// it.
     ///
     /// `pill_web` is the only code that reads it. A native build embeds its

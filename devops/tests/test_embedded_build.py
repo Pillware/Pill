@@ -20,7 +20,7 @@ REQUIREMENTS
     message.
 
 DESCRIPTION
-    Runs `devops/ci_cd/build_shipping.py` for `riscv32imac-esp-espidf` on the
+    Runs `pill.py build --build-target embedded` on the
     headless example. That covers the embedded posture end to end as far as a
     machine without the board can: the dependency graph resolves, std is built
     from source, the image links through `ldproxy` against the ESP-IDF runtime,
@@ -107,7 +107,7 @@ def skip_reason() -> str:
 
 
 def embedded_build_directory() -> Path:
-    """The target directory an embedded build uses, mirroring build_shipping.py."""
+    """The target directory an embedded build uses, mirroring core/build.py."""
     override = os.environ.get("PILL_EMBEDDED_TARGET_DIR")
     if override:
         return Path(override)
@@ -123,11 +123,11 @@ def newest(paths) -> Optional[Path]:
 
 
 def shipping_build():
-    """The build script, for the parsers the build and this suite share."""
-    sys.path.insert(0, str(REPOSITORY_ROOT / "devops" / "ci_cd"))
-    import build_shipping
+    """The build module, for the parsers the build and this suite share."""
+    sys.path.insert(0, str(REPOSITORY_ROOT / "devops"))
+    from core import build
 
-    return build_shipping
+    return build
 
 
 def read_partition_table(path: Path) -> List[dict]:
@@ -148,11 +148,11 @@ def declared_flash_bytes(sdkconfig: Path) -> Optional[int]:
 
 def image_flash_bytes(elf_path: Path) -> Optional[int]:
     """The flash the linked image occupies, measured as the size gate measures it."""
-    build_shipping = shipping_build()
-    size_tool = build_shipping.find_embedded_size_tool(TARGET)
+    build_module = shipping_build()
+    size_tool = build_module.find_embedded_size_tool(TARGET)
     if size_tool is None:
         return None
-    sections = build_shipping.embedded_size_sections(elf_path, size_tool)
+    sections = build_module.embedded_size_sections(elf_path, size_tool)
     return sections["flash_bytes"] if sections else None
 
 
@@ -219,13 +219,13 @@ def run_frontend_clippy() -> int:
     build just generated is what makes it compile at all, so this runs before
     the stub is restored.
     """
-    build_shipping = shipping_build()
-    target_directory = build_shipping.embedded_target_directory(REPOSITORY_ROOT)
+    build_module = shipping_build()
+    target_directory = build_module.embedded_target_directory(REPOSITORY_ROOT)
     environment = dict(os.environ, RUSTFLAGS="")
     environment["CARGO_TARGET_DIR"] = str(target_directory)
     environment.update(
-        build_shipping.embedded_cargo_environment(
-            REPOSITORY_ROOT, TARGET, target_directory, build_shipping.EMBEDDED_PROFILE
+        build_module.embedded_cargo_environment(
+            REPOSITORY_ROOT, TARGET, target_directory, build_module.EMBEDDED_PROFILE
         )
     )
     completed = subprocess.run(
@@ -235,7 +235,7 @@ def run_frontend_clippy() -> int:
             "clippy",
             "--offline",
             "--profile",
-            build_shipping.EMBEDDED_PROFILE,
+            build_module.EMBEDDED_PROFILE,
             "--target",
             TARGET,
             "--no-default-features",
@@ -246,7 +246,7 @@ def run_frontend_clippy() -> int:
             "-D",
             "warnings",
         ],
-        cwd=str(build_shipping.embedded_crate_directory(REPOSITORY_ROOT)),
+        cwd=str(build_module.embedded_crate_directory(REPOSITORY_ROOT)),
         env=environment,
     )
     return completed.returncode
@@ -262,11 +262,11 @@ def main() -> int:
     completed = subprocess.run(
         [
             sys.executable,
-            str(REPOSITORY_ROOT / "devops" / "ci_cd" / "build_shipping.py"),
-            "--project",
+            str(REPOSITORY_ROOT / "devops" / "tools" / "pill.py"),
+            "build",
             EXAMPLE_PROJECT,
-            "--target",
-            TARGET,
+            "--build-target",
+            "embedded",
         ],
         cwd=str(REPOSITORY_ROOT),
     )

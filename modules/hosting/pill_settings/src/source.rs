@@ -20,10 +20,10 @@
 //! text. Everything else - the bracket matcher, the top-level splitter, the
 //! string reader - works on both.
 //!
-//! This is the same reader `devops/tools/run_pill.py --list-settings` used to
-//! do in Python, moved here so the schema index and the resolution are one
-//! program: a file needs no interpreter, and the editor and the build read the
-//! same index the tool prints.
+//! This is the same reader that used to live in Python behind
+//! `devops/tools/pill.py settings`; it moved here so the schema index and the
+//! resolution are one program: a file needs no interpreter, and the editor and
+//! the build read the same index the tool prints.
 
 // Standard library
 use std::collections::BTreeMap;

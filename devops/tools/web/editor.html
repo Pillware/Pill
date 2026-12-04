@@ -3,7 +3,7 @@
   REQUIREMENTS: a browser with WebGPU (Chrome/Edge 113+, Safari 18+, Firefox 141+),
                 served over HTTP (module scripts do not load from file://).
   DESCRIPTION:  The page a Pill *editor* web build runs in.
-                `devops/tools/build_web.py --editor` copies it beside the
+                `pill.py run --web --editor` copies it beside the
                 generated `pkg/` directory; the shell it links is the egui
                 one. Two stacked, pixel-aligned canvases: `pill-canvas`
                 below (the scene), `pill-editor-ui` above (the shell's

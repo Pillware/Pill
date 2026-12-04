@@ -15,7 +15,7 @@ DESCRIPTION
     no triple at all. Each build names its board under `device:`, and the board
     folder's `board.yaml` states the triple and the chip.
 
-    Nothing here reads those files itself: `build_shipping.py` and the bundle
+    Nothing here reads those files itself: `core/build.py` and the bundle
     generator ask `pill_settings`, the one resolver, so this suite asserts what
     they do with its answer. Against a project written into a temporary
     directory it checks that:
@@ -56,7 +56,8 @@ if str(DEVOPS_ROOT) not in sys.path:
     sys.path.insert(0, str(DEVOPS_ROOT))
 
 GENERATOR_PATH = DEVOPS_ROOT / "tools" / "generate_shipping_bundle.py"
-BUILD_SHIPPING_PATH = DEVOPS_ROOT / "ci_cd" / "build_shipping.py"
+# The build half of the CLI, which the checks below drive directly.
+from core import build  # noqa: E402
 
 # A project with two builds on one triple, one on its own, and a host frontend
 # whose shared settings name a panel size.
@@ -127,7 +128,7 @@ def refusal(build_targets, project: Path, build: str) -> str:
 
 def main() -> int:
     build_targets = load_module("generate_shipping_bundle", GENERATOR_PATH)
-    build_shipping = load_module("build_shipping", BUILD_SHIPPING_PATH)
+    build_module = build
     failures = []
 
     with tempfile.TemporaryDirectory() as temporary:
@@ -296,14 +297,14 @@ def main() -> int:
         expect(
             failures,
             "a build is told from a triple by its frontend",
-            build_shipping.names_a_build_target("embedded.board_s3")
-            and build_shipping.names_a_build_target("standalone")
-            and not build_shipping.names_a_build_target("riscv32imac-esp-espidf"),
+            build_module.names_a_build_target("embedded.board_s3")
+            and build_module.names_a_build_target("standalone")
+            and not build_module.names_a_build_target("riscv32imac-esp-espidf"),
         )
         expect(
             failures,
             "the build's name is swapped for the triple on the command line",
-            build_shipping.replace_target_argument(
+            build_module.replace_target_argument(
                 [
                     "--no-default-features",
                     "--target",
@@ -324,11 +325,11 @@ def main() -> int:
         expect(
             failures,
             "a build that names no triple leaves no target flag",
-            build_shipping.replace_target_argument(["--target=standalone", "--release"], None)
+            build_module.replace_target_argument(["--target=standalone", "--release"], None)
             == ["--release"],
         )
 
-        request = build_shipping.resolve_build_request(
+        request = build_module.resolve_build_request(
             [
                 "--project",
                 str(project),
@@ -353,7 +354,7 @@ def main() -> int:
             and "embedded.board_c6" not in request.arguments,
         )
 
-        host_request = build_shipping.resolve_build_request(
+        host_request = build_module.resolve_build_request(
             [
                 "--project",
                 str(project),
@@ -378,7 +379,7 @@ def main() -> int:
         # The chip is the board's: `riscv32imac-esp-espidf` fits three chips, and
         # `esp-idf-sys` refuses to guess, so the board that builds for the triple
         # names it.
-        identity = build_shipping.board_identity(
+        identity = build_module.board_identity(
             build_targets.repository_root(), "xiao_esp32c6"
         )
         expect(
@@ -387,28 +388,28 @@ def main() -> int:
             identity.get("triple") == "riscv32imac-esp-espidf"
             and identity.get("chip") == "esp32c6",
         )
-        previous_board = os.environ.get(build_shipping.EMBEDDED_BOARD_ENV)
+        previous_board = os.environ.get(build_module.EMBEDDED_BOARD_ENV)
         previous_mcu = os.environ.pop("MCU", None)
         try:
-            os.environ[build_shipping.EMBEDDED_BOARD_ENV] = "xiao_esp32c6"
-            c6_environment = build_shipping.embedded_cargo_environment(
+            os.environ[build_module.EMBEDDED_BOARD_ENV] = "xiao_esp32c6"
+            c6_environment = build_module.embedded_cargo_environment(
                 build_targets.repository_root(),
                 "riscv32imac-esp-espidf",
                 root / "c6-target",
-                build_shipping.EMBEDDED_PROFILE,
+                build_module.EMBEDDED_PROFILE,
             )
-            os.environ[build_shipping.EMBEDDED_BOARD_ENV] = "xiao_esp32s3"
-            other_triple = build_shipping.embedded_cargo_environment(
+            os.environ[build_module.EMBEDDED_BOARD_ENV] = "xiao_esp32s3"
+            other_triple = build_module.embedded_cargo_environment(
                 build_targets.repository_root(),
                 "riscv32imac-esp-espidf",
                 root / "s3-target",
-                build_shipping.EMBEDDED_PROFILE,
+                build_module.EMBEDDED_PROFILE,
             )
         finally:
             if previous_board is None:
-                os.environ.pop(build_shipping.EMBEDDED_BOARD_ENV, None)
+                os.environ.pop(build_module.EMBEDDED_BOARD_ENV, None)
             else:
-                os.environ[build_shipping.EMBEDDED_BOARD_ENV] = previous_board
+                os.environ[build_module.EMBEDDED_BOARD_ENV] = previous_board
             if previous_mcu is not None:
                 os.environ["MCU"] = previous_mcu
         expect(
@@ -447,7 +448,7 @@ def main() -> int:
             build_targets.repository_root() / "build" / "test_build_targets_scratch"
         )
         shipped_project = write_project(scratch, TARGETS_PROJECT)
-        shipped = build_shipping.resolve_build_request(
+        shipped = build_module.resolve_build_request(
             [
                 "--project",
                 str(shipped_project),
@@ -458,11 +459,11 @@ def main() -> int:
                 "embedded.board_c6",
             ]
         )
-        real_run = build_shipping.subprocess.run
-        build_shipping.subprocess.run = fake_run
+        real_run = build_module.subprocess.run
+        build_module.subprocess.run = fake_run
         try:
             answers[:] = [1, 0]
-            stopped = build_shipping.generate_bundle(request)
+            stopped = build_module.generate_bundle(request)
             expected_tail = str(project)
             expect(
                 failures,
@@ -474,20 +475,20 @@ def main() -> int:
                 "the check is asked about the project's own target, and writes the plan",
                 commands
                 and commands[0][:3] == ["cargo", "run", "--quiet"]
-                and build_shipping.SHADER_CHECK_PACKAGE in commands[0]
-                and build_shipping.SHADER_CHECK_BIN in commands[0]
+                and build_module.SHADER_CHECK_PACKAGE in commands[0]
+                and build_module.SHADER_CHECK_BIN in commands[0]
                 and "--target" in commands[0]
                 and commands[0][commands[0].index("--target") + 1] == "embedded.board_c6"
                 and "--board-config" not in commands[0]
                 and commands[0][commands[0].index("--project") + 1] == expected_tail
-                and build_shipping.RESOLVED_PLAN_FILE
+                and build_module.RESOLVED_PLAN_FILE
                 in commands[0][commands[0].index("--plan") + 1],
             )
 
             commands.clear()
             answers[:] = [0, 1]
             try:
-                built = build_shipping.generate_bundle(shipped)
+                built = build_module.generate_bundle(shipped)
             finally:
                 shutil.rmtree(scratch, ignore_errors=True)
             expect(
@@ -496,11 +497,11 @@ def main() -> int:
                 built == 1
                 and len(commands) == 2
                 and "--resolved-plan" in commands[1]
-                and build_shipping.RESOLVED_PLAN_FILE
+                and build_module.RESOLVED_PLAN_FILE
                 in commands[1][commands[1].index("--resolved-plan") + 1],
             )
         finally:
-            build_shipping.subprocess.run = real_run
+            build_module.subprocess.run = real_run
 
         plan_json = '{"target": "embedded.board_c6", "profile": {"name": "esp32c6"}, "materials": []}'
         plan_source = build_targets.build_resolved_plan_source(plan_json)
@@ -555,23 +556,23 @@ def main() -> int:
         # C6 has no PSRAM.
         def overlay_for(triple: str, board: str) -> str:
             target_directory = root / f"overlay-{triple}-{board}"
-            previous_board = os.environ.get(build_shipping.EMBEDDED_BOARD_ENV)
-            os.environ[build_shipping.EMBEDDED_BOARD_ENV] = board
+            previous_board = os.environ.get(build_module.EMBEDDED_BOARD_ENV)
+            os.environ[build_module.EMBEDDED_BOARD_ENV] = board
             try:
-                written = build_shipping.write_embedded_sdkconfig_defaults(
+                written = build_module.write_embedded_sdkconfig_defaults(
                     build_targets.repository_root(), target_directory, triple, "release-embedded"
                 )
             finally:
                 # Restore the caller's board so later checks see their own.
                 if previous_board is None:
-                    os.environ.pop(build_shipping.EMBEDDED_BOARD_ENV, None)
+                    os.environ.pop(build_module.EMBEDDED_BOARD_ENV, None)
                 else:
-                    os.environ[build_shipping.EMBEDDED_BOARD_ENV] = previous_board
+                    os.environ[build_module.EMBEDDED_BOARD_ENV] = previous_board
             return written.read_text(encoding="utf-8") if written else ""
 
         s3_overlay = overlay_for("xtensa-esp32s3-espidf", "xiao_esp32s3")
         s3_psram_overlay = overlay_for("xtensa-esp32s3-espidf", "xiao_esp32s3_psram")
-        c6_overlay = overlay_for("riscv32imac-esp-espidf", build_shipping.EMBEDDED_DEFAULT_BOARD)
+        c6_overlay = overlay_for("riscv32imac-esp-espidf", build_module.EMBEDDED_DEFAULT_BOARD)
         expect(
             failures,
             "the S3 XIAO build moves its console to USB and leaves PSRAM off",

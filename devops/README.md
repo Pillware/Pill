@@ -7,7 +7,7 @@ devops/
 ├── tests/        things that assert    - each runs standalone
 ├── benchmarks/   things that measure   - Pill Lab: benchmarks, stored runs, the viewer
 ├── core/         shared code every script imports
-├── ci_cd/        the CI gate (verify.py), shipping builds and shell entry points
+├── ci_cd/        the CI gate (verify.py) and its shell entry points
 ├── tools/        builders, probes and one-off repository tools
 └── setup/        host environment setup scripts
 ```
@@ -18,6 +18,12 @@ locates the repository root and runs Python scripts in `tests/` or `tools/`.
 
 The dependency direction is one-way: `tests/`, `tools/` and `benchmarks/`
 import `core/`. Nothing in `core/` imports upward.
+
+`tools/pill.py` is the one command a project is run, built and described
+with: `run` starts a host or builds the page, `build` produces the artifact
+the build target names, and `settings` lists the settings a project resolves.
+It only decides which `core/` module runs (`core/cli.py`), so every suite and
+benchmark drives a project through it rather than through a builder directly.
 
 Performance measurement lives in `benchmarks/` (Pill Lab). One Python script
 per benchmark measures host and editor startup, hot reload latency, incremental
@@ -88,9 +94,9 @@ when it is installed and through `cargo test` when it is not, and always run
 the doctests with `cargo test --doc`. See `tests/README.md` for what each suite
 pins down.
 
-`tools/build_web.py` builds a Rust project for the browser (bundle and web app
-generation, `wasm-pack`, the page from `tools/web/index.html`); the web smoke
-test drives it. `tools/wasm_size_report.py` explains a web build's size: the
+`core/web.py`, reached through `tools/pill.py run --web`, builds a Rust project
+for the browser (bundle and web app generation, `wasm-pack`, the page from
+`tools/web/index.html`); the web smoke test drives it through that command. `tools/wasm_size_report.py` explains a web build's size: the
 shipped module's sections, its gzip size, the embedded asset pack, and (with
 `twiggy` on PATH) the code by crate - engine, project, standard library and
 third-party families - from the binary wasm-opt has not stripped yet.
@@ -98,9 +104,8 @@ third-party families - from the binary wasm-opt has not stripped yet.
 directory: the license notices of every crate compiled in (through
 cargo-about, checked against the accepted list in `modules/about.toml`), the
 Rust standard library's notice file and, for a NativeAOT C# build, the .NET
-runtime's. `ci_cd/build_shipping.py` and `tools/build_web.py` run it after
-every build; an unaccepted license fails the build, a missing cargo-about only
-warns.
+runtime's. `core/build.py` and `core/web.py` run it after every build; an
+unaccepted license fails the build, a missing cargo-about only warns.
 `tools/comment_audit.py` ranks the Rust sources by comment debt for a cleanup
 pass: process references (work-item ids, stage numbers, plan decisions),
 history wording, overlong doc blocks and TODO markers, weighted by the file's
@@ -163,10 +168,10 @@ build_target_overrides:
 ```
 
 Nothing under `devops/` reads that file itself: `modules/hosting/pill_settings`
-is the one resolver, and `build_shipping.py`, the bundle generator and the
+is the one resolver, and `core/build.py`, the bundle generator and the
 capability check ask it - `resolve` for a build's values and identity, `list`
-for every key the file accepts (`tools/run_pill.py --list-settings` prints the
-same list). The rule behind it is in `AGENTS.md`, "Settings".
+for every key the file accepts (`tools/pill.py settings` prints the same
+list). The rule behind it is in `AGENTS.md`, "Settings".
 
 `res/editor/` is editor-only content: game packs never carry it. The pipeline
 is described in `AGENTS.md` ("The theme pipeline"), and
@@ -237,13 +242,12 @@ from core import criterion
 
 ## ci_cd/
 
-The CI gate, the shipping build and the shell entry points.
+The CI gate and the shell entry points.
 
 | File                        | What it is                                                                       |
 | --------------------------- | -------------------------------------------------------------------------------- |
 | `verify.py`                 | the CI gate: every check CI runs, as named steps (`--list`, `--only`, `--quick`) |
 | `check_relevant.py`         | runs only the checks a change set needs, by repository area                      |
-| `build_shipping.py` / `.sh` | shipping builds (they clear `RUSTFLAGS`; a plain `cargo build --release` fails)  |
 | `run_hot_reload_tests.sh`   | the hot-reload regression net: a fixed set of suites in `tests/`                 |
 | `generate_documentation.sh` | shell entry point for the Markdown documentation pipeline in `tools/`            |
 

@@ -7,8 +7,8 @@
 #               it the build warns and ships no notices). Run from anywhere;
 #               the script locates the repository root itself.
 
-# DESCRIPTION: Builds a shipping build in the release profile, which a plain
-#   `cargo build --release` cannot do.
+# DESCRIPTION: The `build` half of `devops/tools/pill.py`: a shipping build in
+#   the release profile, which a plain `cargo build --release` cannot do.
 #
 #   The obstacle is `-C prefer-dynamic` in `modules/.cargo/config.toml`. It is
 #   there so the host executable and every extension share one copy of the
@@ -24,11 +24,10 @@
 #   `--config build.rustflags=[]` does not work either: cargo MERGES config
 #   arrays under the same key, so an empty list joins with the existing one and
 #   changes nothing. Clearing `RUSTFLAGS` in the environment is the only
-#   mechanism that does, which is why this is a script rather than a cargo
-#   alias - an alias cannot set environment variables.
+#   mechanism that does, which is why this runs in a module rather than from a
+#   cargo alias - an alias cannot set environment variables.
 #
-#   Everything else about the build is ordinary cargo. With no package scoping
-#   the script defaults to the shipping host: the project comes from
+#   Everything else about the build is ordinary cargo. The project comes from
 #   `PROJECT_PATH` (or `--project`), the shipping bundle is regenerated from
 #   its `project_settings.yaml`, and `pill_standalone` is built with
 #   `--no-default-features --features shipping`, which runs the project
@@ -52,8 +51,8 @@
 #   artifacts are copied to `<project_root>/build/<timestamp>/` (e.g.
 #   build/01-09-2026_16-57).
 #
-#   A non-host `--target` (for example `riscv32imac-esp-espidf`) turns the same
-#   command into an embedded build: it builds the embedded frontend,
+#   A build whose target is `embedded` (or `<frontend>.<name>` on the embedded
+#   frontend) is an embedded build: it builds the embedded frontend,
 #   `pill_embedded`, whose own workspace holds it and which is excluded from
 #   `modules/` because a host build cannot resolve its SDK. The profile defaults
 #   to `release-embedded` (`panic = "abort"`, defined by that workspace), std is
@@ -67,13 +66,13 @@
 #   Boards differ in the flash chip, the console port and PSRAM, so the per-board
 #   settings live in a folder of their own under
 #   `modules/frontends/pill_embedded/res/board_configs/`. `esp32_c6_devkitc_1_n8`
-#   (the ESP32-C6-DevKitC-1-N8) is the C6 board this project is written for and
+#   (the ESP32-C6-DevKitC-1-N8) is the C6 board the cube is written for and
 #   the default, and its settings are the shared ones every build starts from.
 #   Every other board (`xiao_esp32c6`, `xiao_esp32s3`, `xiao_esp32s3_psram`) adds
-#   what it changes over them and carries its own partition layout. A target
-#   names its board with `board:` in
-#   `project_settings.yaml`, and `PILL_EMBEDDED_BOARD` names one for a build with
-#   no target or overrides the target's.
+#   what it changes over them and carries its own partition layout. A build
+#   names its board with `device.board` in
+#   `build_target_overrides.embedded`, and `PILL_EMBEDDED_BOARD` names one for a
+#   build with no target or overrides the target's.
 #
 #   A shipping host build also writes the third-party license notices into
 #   `licenses/` beside the binary (devops/tools/generate_third_party_licenses.py:
@@ -86,16 +85,14 @@
 #   folder per build. `PILL_ARTIFACTS_DIR` names the folder instead, so a script
 #   that flashes or debugs the image can use one fixed path.
 #
-#   On success the script prints a build analysis report: the project (name,
-#   path, author, description, version, modules), the target platform and
-#   toolchain, the profile and features, the git state, and the copied
-#   artifacts with sizes and SHA-256 checksums.
+#   On success it prints a build analysis report: the project (name, path,
+#   author, description, version, modules), the target platform and toolchain,
+#   the profile and features, the git state, and the copied artifacts with sizes
+#   and SHA-256 checksums.
 
-# USAGE: devops/ci_cd/build_shipping.py [cargo arguments...]
-#          (no arguments)      Build the shipping host (project from
-#                              PROJECT_PATH, bundle regenerated, feature
-#                              `shipping`; a C# project also gets its
-#                              assemblies built and copied)
+# USAGE: (through `pill.py build`, which owns the command line)
+#          pill.py build <project> [--build-target T] [--profile <name>]
+#                        [--csharp-aot] [--analyze-size]
 #          --project <path>    Project directory (workspace-relative) whose
 #                              project_settings.yaml drives the shipping bundle
 #                              (defaults to PROJECT_PATH)
@@ -106,14 +103,15 @@
 #                              PE section layout (always), then per-crate and
 #                              top-function attribution via cargo-bloat when
 #                              it is installed (cargo install cargo-bloat).
-#          --target <triple>   Build for another target. A non-host triple is an
-#                              embedded build: cargo runs in `pill_embedded`'s
-#                              workspace through the `esp` toolchain with
-#                              `-Zbuild-std=std,panic_abort`, the profile
-#                              defaults to `release-embedded`, the linked ELF is
-#                              copied instead of the host binary and its DLL
-#                              sidecars, and a C# project or `--csharp-aot` is
-#                              refused (no CLR on the embedded target).
+#          --target <T>        The build to make, spelled `<frontend>[.<name>]`:
+#                              `standalone`, `standalone.<name>`, or `embedded`
+#                              and its targets. An embedded build runs cargo in
+#                              `pill_embedded`'s workspace through the `esp`
+#                              toolchain with `-Zbuild-std=std,panic_abort`, the
+#                              profile defaults to `release-embedded`, the
+#                              linked ELF is copied instead of the host binary
+#                              and its DLL sidecars, and a C# project or
+#                              `--csharp-aot` is refused (no CLR on the board).
 #          --csharp-aot        For a managed C# project, ship the NativeAOT
 #                              posture: `dotnet publish -p:PublishAot=true`
 #                              produces one self-contained native library (no
@@ -126,13 +124,10 @@
 #          Any other argument is passed straight to cargo.
 
 # EXAMPLE USAGE:
-#   set PROJECT_PATH=devops/tests/projects/native
-#   python devops/ci_cd/build_shipping.py                        # native shipping build
-#   set PROJECT_PATH=devops/tests/projects/managed
-#   python devops/ci_cd/build_shipping.py                        # managed (C#) shipping build
-#   python devops/ci_cd/build_shipping.py --csharp-aot           # managed (C#) NativeAOT self-contained build
-#   python devops/ci_cd/build_shipping.py --profile release-fast # shipping host, throughput profile
-#   python devops/ci_cd/build_shipping.py -p pill_engine         # any package, release profile
+#   python devops/tools/pill.py build devops/tests/projects/native
+#   python devops/tools/pill.py build devops/tests/projects/managed --csharp-aot
+#   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
+#   python devops/tools/pill.py build devops/tests/projects/native --profile release-fast
 
 # --- SCRIPT ---
 
@@ -154,9 +149,8 @@ from typing import Dict, List, Optional, Set
 # Third-party
 import yaml
 
-# The devops package, for the settings resolver every shipping tool calls.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from core import settings_tool  # noqa: E402
+# The settings bridge beside this module: one resolver for every tool.
+from . import settings_tool
 
 # The analysis report uses box-drawing glyphs and a check mark; Windows
 # defaults stdout to the ANSI codepage (cp1252), which cannot encode them, so
@@ -1366,6 +1360,9 @@ class BuildRequest:
     # The project's build target this build selected by name, or "" when it
     # named a triple (or none) instead.
     build_target: str = ""
+    # The board the selected build names, or None for a build that has no
+    # profile to check: a host build draws with no board's limits.
+    board: Optional[str] = None
 
     @property
     def profile_name(self) -> str:
@@ -1416,9 +1413,13 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
     # `xtensa-esp32s3-espidf`), and the resolver is what says which board, triple
     # and chip it is.
     build_target_name = ""
+    build_target_board: Optional[str] = None
     if target and project_root is not None and names_a_build_target(target):
         selected = resolved_build_target(repository_root, project_root, target)
         build_target_name = target
+        selected_board = selected.get("board")
+        if isinstance(selected_board, str) and selected_board.strip():
+            build_target_board = selected_board.strip()
         target = selected["triple"]
         arguments = replace_target_argument(arguments, target)
         select_board(selected)
@@ -1508,6 +1509,7 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         start_time=start_time,
         target=target,
         build_target=build_target_name,
+        board=build_target_board,
     )
 
 
@@ -1517,8 +1519,9 @@ def run_capability_check(request: BuildRequest) -> int:
     The check is `pill_shader_check`, the same command the editor runs on save,
     so the build, the editor and the device give one answer per project and
     target. Its report goes straight to the console: a refusal must be readable
-    where the build was started. A project that declares no targets has no
-    profile to check against, and nothing to decide, so it passes.
+    where the build was started. A build that names no board has no profile to
+    check against - a host build draws with no board's limits - and nothing to
+    decide, so it passes.
 
     The target's limits come from the one settings resolution, which is the same
     one the bundle is generated from: the check is told the project and the
@@ -1528,7 +1531,7 @@ def run_capability_check(request: BuildRequest) -> int:
     The resolved plan is written beside the build's metadata, and the generator
     carries it into the bundle.
     """
-    if not request.build_target or request.project_root is None:
+    if not request.board or request.project_root is None:
         return 0
     plan = request.repository_root / "build" / "build_meta" / RESOLVED_PLAN_FILE
     plan.parent.mkdir(parents=True, exist_ok=True)
@@ -1895,6 +1898,19 @@ def embedded_size_sections(elf_path: Path, size_tool: str) -> Optional[dict]:
     return {"flash_bytes": flash_bytes, "ram_bytes": ram_bytes}
 
 
+def cargo_command(request: BuildRequest) -> List[str]:
+    """The `cargo build` a request runs, before the build's own extra flags."""
+    command = ["cargo"]
+    if is_embedded_target(request.target):
+        command.append("+esp")
+    return command + [
+        "build",
+        "--offline",
+        *request.profile_arguments,
+        *request.arguments,
+    ]
+
+
 def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
     """Runs the release profile build with `RUSTFLAGS` cleared."""
     embedded_target = is_embedded_target(request.target)
@@ -1926,15 +1942,7 @@ def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
                 request.profile_name,
             )
         )
-    command = ["cargo"]
-    if embedded_target:
-        command.append("+esp")
-    command += [
-        "build",
-        "--offline",
-        *request.profile_arguments,
-        *request.arguments,
-    ]
+    command = cargo_command(request)
     if embedded_target:
         command.append("-Zbuild-std=std,panic_abort")
     return subprocess.run(command, cwd=str(build_directory), env=environment)
@@ -2217,15 +2225,24 @@ def analyze_size(
         )
 
 
-def main() -> int:
-    """Runs the cargo build in the release profile with `RUSTFLAGS` cleared."""
+def main(argv=None, print_command: bool = False) -> int:
+    """Runs the cargo build in the release profile with `RUSTFLAGS` cleared.
+
+    With `print_command`, it prints the `cargo build` it would run and stops
+    before generating or compiling anything.
+    """
+    arguments = list(sys.argv[1:] if argv is None else argv)
     try:
-        request = resolve_build_request(sys.argv[1:])
+        request = resolve_build_request(arguments)
         if is_embedded_target(request.target):
             require_esp_idf_environment(request.target)
     except BuildRequestError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+
+    if print_command:
+        print(" ".join(cargo_command(request)))
+        return 0
 
     generated = generate_bundle(request)
     if generated != 0:

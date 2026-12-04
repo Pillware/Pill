@@ -10,16 +10,22 @@
 #               --locked --features cli`; without it the build warns and
 #               writes no notices).
 
-# DESCRIPTION: Builds a Rust project for the browser. It regenerates the
-#   shipping bundle and the web app crate (`generate_shipping_bundle.py
-#   --web`), builds the app for `wasm32-unknown-unknown` with wasm-pack, and
-#   puts the page (`devops/tools/web/index.html`) beside the generated
-#   `pkg/` in `<project>/build/web/`. Serve that directory over HTTP to play.
+# DESCRIPTION: The browser half of `devops/tools/pill.py`: builds a Rust project
+#   for the page. It regenerates the shipping bundle and the web app crate
+#   (`generate_shipping_bundle.py --web`), builds the app for
+#   `wasm32-unknown-unknown` with wasm-pack, and puts the page
+#   (`devops/tools/web/index.html`) beside the generated `pkg/` and the asset
+#   pack. Serve that directory over HTTP to play.
 #
-#   The project's assets travel beside the page, not inside the module:
-#   the bundle's build script packs them, this script copies
-#   `assets.pillpack` next to `index.html`, and `pill_web` fetches and mounts
-#   it before the project initializes.
+#   `pill.py build --build-target web` writes into the build's dated folder
+#   (`build/<date>/`, `PILL_ARTIFACTS_DIR` honoured) like every other ship;
+#   `pill.py run --web` writes the project's `build/web`, the folder a person
+#   serves while working.
+#
+#   The project's assets travel beside the page, not inside the module: the
+#   bundle's build script packs them, this module copies `assets.pillpack` next
+#   to `index.html`, and `pill_web` fetches and mounts it before the project
+#   initializes.
 #
 #   The web app crate has a workspace of its own and is built from its own
 #   directory, so the engine workspace's `.cargo/config.toml` (whose
@@ -28,32 +34,10 @@
 #   the same dependency versions as the native one. `RUSTC_WRAPPER` is cleared
 #   because sccache cannot spawn `web-sys`'s very long command line on Windows.
 #
-#   The third-party license notices of the crates compiled into the module
-#   are written into `licenses/` beside the page
-#   (devops/tools/generate_third_party_licenses.py). A crate under a license
-#   `modules/about.toml` does not accept fails the build.
-#
-#   Like a shipping build, this regenerates `build/pill_shipping_bundle`;
-#   restore the committed stub afterwards with
-#   `git checkout -- build/pill_shipping_bundle`.
-#
-# USAGE: python devops/tools/build_web.py [--dev] [--editor] [--editor-frontend egui]
-#          [--no-wasm-opt] [project_path]
-#          --dev           unoptimized build with debug info (faster to build)
-#          --editor        build the editor posture: the shell compiled into
-#                          the wasm, the two-canvas editor page beside it
-#          --editor-frontend
-#                          which editor shell an --editor build links:
-#                          only `egui` exists
-#          --no-wasm-opt   skip wasm-opt in a shipping build
-#          [project_path]  workspace-relative project directory; defaults to
-#                          the PROJECT_PATH environment variable
-#
-# EXAMPLE USAGE:
-#   python devops/tools/build_web.py devops/tests/projects/scene
-#   python devops/tools/build_web.py --dev devops/tests/projects/scene
-#   python devops/tools/build_web.py --dev --editor devops/tests/projects/native
-#   python -m http.server 8000 -d devops/tests/projects/scene/build/web
+#   The third-party license notices of the crates compiled into the module are
+#   written beside the page (`devops/tools/generate_third_party_licenses.py`).
+#   A crate under a license `modules/about.toml` does not accept fails the
+#   build.
 
 # --- SCRIPT ---
 
@@ -101,15 +85,20 @@ def run(command: list, working_directory: Path, environment=None) -> int:
     return subprocess.call(command, cwd=working_directory, env=environment)
 
 
-def main() -> int:
-    """Builds the web version of a project; returns the process exit code."""
-    # Parse the flags and the optional project path.
+def main(argv=None, output_directory=None, print_command: bool = False) -> int:
+    """Builds the browser version of a project; returns the process exit code.
+
+    `output_directory` is where the page, the module and the asset pack land.
+    The caller decides: a build writes into the build's dated folder, a
+    development run into the project's `build/web`. With `print_command`, the
+    two commands it would run are printed and nothing is built.
+    """
+    arguments = list(sys.argv[1:] if argv is None else argv)
     development = False
     wasm_opt = True
     editor = False
     editor_frontend = DEFAULT_EDITOR_FRONTEND
     positional = []
-    arguments = sys.argv[1:]
     index = 0
     while index < len(arguments):
         argument = arguments[index]
@@ -139,8 +128,8 @@ def main() -> int:
         return 2
     if len(positional) > 1:
         print(
-            "usage: build_web.py [--dev] [--editor] [--editor-frontend egui] "
-            "[--no-wasm-opt] [project_path]",
+            "usage: pill.py build --build-target web [--editor] "
+            "[--editor-frontend egui] [--no-wasm-opt] <project>",
             file=sys.stderr,
         )
         return 2
@@ -150,6 +139,8 @@ def main() -> int:
         return 2
     root = repository_root()
     project_root = (root / project_path).resolve()
+    if output_directory is None:
+        output_directory = project_root / "build" / "web"
 
     # Step 1: regenerate the shipping bundle and the web app crate. The
     # editor posture links a shell into the same wasm; `--editor-frontend`
@@ -158,6 +149,20 @@ def main() -> int:
     if editor:
         generator_command += ["--editor", "--editor-frontend", editor_frontend]
     generator_command.append(project_path)
+    if print_command:
+        # The two commands a web build runs, in the order it runs them.
+        print(" ".join(str(part) for part in generator_command))
+        print(
+            " ".join(
+                [
+                    "wasm-pack",
+                    "build",
+                    "--dev" if development else "--release",
+                    str(output_directory),
+                ]
+            )
+        )
+        return 0
     status = run(generator_command, root)
     if status != 0:
         return status
@@ -166,10 +171,10 @@ def main() -> int:
     web_app_directory = root / WEB_APP_DIRECTORY
     shutil.copyfile(root / WORKSPACE_LOCK, web_app_directory / "Cargo.lock")
 
-    # Step 3: build for the browser. The output lands straight in the web
-    # build directory; the page is copied next to it.
-    output_directory = project_root / "build" / "web"
+    # Step 3: build for the browser. The output lands straight in the caller's
+    # folder; the page is copied next to it.
     package_directory = output_directory / "pkg"
+    package_directory.mkdir(parents=True, exist_ok=True)
     environment = dict(
         os.environ,
         RUSTC_WRAPPER="",

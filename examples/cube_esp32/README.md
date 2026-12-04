@@ -48,8 +48,8 @@ root:
 . "C:\Users\<you>\.espressif\esp-idf\v5.1.3\export.ps1"
 $env:PATH = "D:\.embuild\espressif\tools\riscv32-esp-elf\esp-12.2.0_20230208\riscv32-esp-elf\bin;$env:PATH"
 
-python devops/ci_cd/build_shipping.py --project examples/cube_esp32/cube_esp32_rust --target embedded.c6
-python devops/ci_cd/build_shipping.py --project examples/cube_esp32/cube_esp32_rust --target embedded.c6 --features rendering
+python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
+python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6 --features rendering
 ```
 
 The same line with `--target embedded.c6_xiao` or `--target embedded.s3_xiao` builds the cube for

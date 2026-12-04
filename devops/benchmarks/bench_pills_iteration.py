@@ -14,8 +14,8 @@ DESCRIPTION
     nothing else. `--windowed` adds the renderer, uncapped through
     `PILL_PRESENT_MODE=immediate`, so a frame includes drawing every pill.
 
-    What runs is the shipping binary, built by `devops/ci_cd/build_shipping.py`
-    in a release profile: the project is linked in, there is no development
+    What runs is the shipping binary, built by `pill.py build` in a release
+    profile: the project is linked in, there is no development
     host and no reload machinery, so the numbers are what a player's machine
     does. The build generates the shipping bundle from the project, and the
     committed stub is put back after the run, whatever it did.
@@ -84,7 +84,7 @@ from benchmark_framework.host_logs import (  # noqa: E402
 )
 from benchmark_framework.host_runs import (  # noqa: E402
     SHIPPING_PROFILES,
-    build_shipping,
+    build_shipping_binary,
     exclusive_host,
     resolve_project,
     restore_shipping_bundle_stub,
@@ -489,7 +489,7 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                     )
             else:
                 context.step("building the shipping binary" + (" with the metrics feature" if use_metrics else ""))
-                binary = build_shipping(
+                binary = build_shipping_binary(
                     project,
                     feature_arguments,
                     arguments.profile,

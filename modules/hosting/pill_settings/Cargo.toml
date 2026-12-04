@@ -29,7 +29,7 @@ serde_json = "1"
 
 [[bin]]
 # `pill_settings list` and `pill_settings resolve`, which the tooling runs
-# instead of keeping a reader of its own (`devops/tools/run_pill.py`,
-# `devops/ci_cd/build_shipping.py`, `devops/tools/generate_shipping_bundle.py`).
+# instead of keeping a reader of its own (`devops/core/settings_tool.py`, which
+# the build, the web build and the bundle generator call).
 name = "pill_settings"
 path = "src/main.rs"

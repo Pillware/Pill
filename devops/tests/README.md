@@ -328,7 +328,7 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_keycode_mirror.py` | static |  | The C# KeyCode mirror names the same keys in the same order as the engine table. |
 | `test_log_contract.py` | static | hot-reload | Every host log token a suite waits for still exists in the Rust sources. |
 | `test_renderer_boundaries.py` | static |  | Only GPU modules link wgpu, the renderer API stays renderer-free, data crates GPU-free. |
-| `test_run_pill.py` | static |  | The one command line a project starts with, so a renderer project, a headless project and the editor posture are decided by the settings rather than by whoever typed the cargo line. |
+| `test_pill_cli.py` | static |  | The one command line a project starts with: `run`, `build` and `settings`, the artifact a build target names, and the five lines it refuses - so a renderer project, a headless project and the editor posture are decided by the settings rather than by whoever typed the command. |
 | `test_shipping_bundle_roots.py` | static |  | A shipped build reads a module's resources from its asset pack: the generated build script names every linked module's `res` (its shader tree included) and packs it with the multi-root writer. |
 | `test_suite_standards.py` | static |  | Suites keep their run_all header, stop re-forking the core helpers, say |
 | `test_ui_tooltips.py` | static |  | Every tooltip in the editor and the shared UI crates is asked for through `pill_ui_kit::tooltip`, which aims it above the widget; egui's own `Response::on_hover_text` and its siblings aim it below and cannot be reached from either tree any more. |

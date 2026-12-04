@@ -44,10 +44,10 @@ OPTIMIZED_DEVELOPMENT_PROFILE = "development-optimized"
 # development host is a development tool and never ships, and a release build
 # cannot host hot reload (fat LTO refuses `-C prefer-dynamic`).
 SHIPPING_PROFILES = ("release", "release-fast")
-# The scripts a shipping build runs: `build_shipping.py` regenerates the bundle
+# The commands a shipping build runs: `pill.py build` regenerates the bundle
 # from the project and clears the RUSTFLAGS the release profile cannot use, and
 # the generator puts the committed stub back afterwards.
-SHIPPING_BUILDER = REPOSITORY_ROOT / "devops" / "ci_cd" / "build_shipping.py"
+PILL = REPOSITORY_ROOT / "devops" / "tools" / "pill.py"
 SHIPPING_GENERATOR = REPOSITORY_ROOT / "devops" / "tools" / "generate_shipping_bundle.py"
 DEFAULT_BUILD_TIMEOUT_SECONDS = 3600.0
 
@@ -205,7 +205,7 @@ def shipping_artifact(artifacts_directory: Optional[Path], profile: str = "relea
     return binary if binary.is_file() else None
 
 
-def build_shipping(
+def build_shipping_binary(
     project: Path,
     feature_arguments: Sequence[str] = (),
     profile: str = "release",
@@ -215,12 +215,12 @@ def build_shipping(
 ) -> Path:
     """Builds the shipping binary for `project` and returns the executable.
 
-    The build goes through `devops/ci_cd/build_shipping.py`, never plain
-    `cargo build --release`: the workspace sets `-C prefer-dynamic`, which
-    rustc refuses to combine with the release profile's fat LTO, and only that
-    script clears the flag. It also regenerates the shipping bundle from the
-    project's settings, forwarding the requested features, so `rendering`
-    links the project's renderer components and `metrics` exports the numbers.
+    The build goes through `pill.py build`, never plain `cargo build
+    --release`: the workspace sets `-C prefer-dynamic`, which rustc refuses to
+    combine with the release profile's fat LTO, and only the build clears the
+    flag. It also regenerates the shipping bundle from the project's settings,
+    forwarding the requested features, so `rendering` links the project's
+    renderer components and `metrics` exports the numbers.
 
     `artifacts_directory` receives the copied binary and its sidecars instead
     of `build/<date>` in the project, so a measurement leaves no build output
@@ -228,11 +228,9 @@ def build_shipping(
     """
     command = [
         sys.executable,
-        str(SHIPPING_BUILDER),
-        "--project",
+        str(PILL),
+        "build",
         str(project),
-        "-p",
-        "pill_standalone",
         "--profile",
         profile,
         *feature_arguments,

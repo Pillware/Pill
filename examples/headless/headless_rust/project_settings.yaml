@@ -10,3 +10,12 @@ version: "0.1.0"
 description: "An ECS-only simulation with no renderer, no assets and no window."
 
 modules: {}
+
+# The board this project is built for when it ships as an image: it draws
+# nothing, so the only thing that differs from a desktop build is the board the
+# SDK settings, the partition layout and the chip come from.
+build_target_overrides:
+  embedded:
+    general:
+      device:
+        board: esp32_c6_devkitc_1_n8

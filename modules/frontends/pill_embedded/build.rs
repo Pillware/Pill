@@ -26,11 +26,11 @@
 //   the link arguments the `espidf` binary needs.
 //
 // USAGE
-//   Run by cargo. Build the crate through `devops/ci_cd/build_shipping.py`
-//   with an embedded `--target`, which picks the package and the feature.
+//   Run by cargo. Build the crate through `python devops/tools/pill.py build`
+//   with an embedded `--build-target`, which picks the package and the feature.
 //
 // EXAMPLE USAGE
-//   python devops/ci_cd/build_shipping.py --project examples/cube_esp32/cube_esp32_rust --target c6
+//   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
 //
 // --- SCRIPT ---
 

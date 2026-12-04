@@ -38,15 +38,15 @@
 #   cannot: a wasm module is downloaded whole, so `--web` packs the directories
 #   beside the crate instead and the bundle names the file in
 #   `StaticProject::asset_pack_url` for `pill_web` to fetch.
-#   `devops/tools/build_web.py` copies the file next to the page.
+#   `devops/core/web.py`, run by `pill.py run --web`, copies the file next to
+#   the page.
 #
 #   With `--web` it also writes the web app crate, `build/pill_web_app`: a
 #   `cdylib` whose `#[wasm_bindgen(start)]` shim runs the bundle's project
 #   through `pill_web` on the page's canvas (or, for `--editor`, through the
 #   browser editor frontend `pill_web_editor`). It has a `[workspace]` of its
 #   own, so the engine workspace's native feature choices and `.cargo`
-#   settings stay out of the wasm build. `devops/tools/build_web.py` builds
-#   it. The host links it by path (like the project itself), so no workspace
+#   settings stay out of the wasm build. `devops/core/web.py` builds it. The host links it by path (like the project itself), so no workspace
 #   edit is needed; the folder is gitignored, and regeneration is
 #   content-based: unchanged output is not rewritten, so a stable tree shows
 #   no diff.
@@ -613,12 +613,12 @@ EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
 )
 
 # The board an embedded build uses when neither the project nor the caller
-# names one, as `build_shipping.py` spells it.
+# names one, as `devops/core/build.py` spells it.
 EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
 EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
 
 # The board an embedded build uses when neither the project nor the caller
-# names one, as `build_shipping.py` spells it.
+# names one, as `devops/core/build.py` spells it.
 EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
 EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
 
@@ -1527,7 +1527,7 @@ def build_build_script(
     A native bundle packs into `OUT_DIR`, where `src/lib.rs` embeds it. A web
     bundle cannot embed it - the whole point of the split is that the
     module stays small - so it packs beside the crate instead, where
-    `build_web.py` picks the file up and puts it next to the page.
+    the web build picks the file up and puts it next to the page.
 
     Every directory is named relative to the bundle, like every dependency
     path, so the generated file does not change with the checkout's location.
@@ -1551,7 +1551,7 @@ def build_build_script(
         ]
         responsibilities = [
             "//! - Pack the project's `res` and the modules' roots beside this crate,",
-            "//!   where `build_web.py` copies them next to the page: a browser build",
+            "//!   where the web build copies them next to the page: a browser build",
             "//!   fetches them instead of embedding them.",
         ]
     else:

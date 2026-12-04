@@ -139,6 +139,21 @@ def resolved_value(resolved: dict, path: str):
     return entry.get("value") if isinstance(entry, dict) else None
 
 
+def run_settings_list(root: Path = REPOSITORY_ROOT) -> int:
+    """Prints every setting a project's file accepts, with its default.
+
+    The list is the documented YAML document: the project metadata, the entries
+    the host declares, every module under `modules:` and the per-build
+    overrides a build is written under.
+    """
+    try:
+        sys.stdout.write(run_settings_tool(["list"], root))
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: list) -> int:
     """Passes a command straight through, for a shell that needs one line."""
     try:

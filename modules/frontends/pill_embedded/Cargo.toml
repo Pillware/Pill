@@ -50,7 +50,7 @@ espidf = ["dep:esp-idf-sys", "dep:embuild"]
 # Draw the project on the display it registered. Once the project is set up,
 # the linked renderer is attached without a window, and every frame goes to the
 # project's panel output. A project that registered no display still runs
-# headless. `build_shipping.py --features rendering` turns this on, together
+# headless. `pill.py build --features rendering` turns this on, together
 # with the project's own `rendering` feature when the project has one.
 rendering = ["pill_player/panel"]
 
