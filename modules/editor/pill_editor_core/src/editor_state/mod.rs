@@ -1823,6 +1823,110 @@ fn with_rollback_paths(message: String, left_behind_paths: &[String]) -> String 
 mod tests {
     use super::*;
 
+    /// A settings edit is one undo step: it keeps the text the file held, and
+    /// running that inverse puts every byte back without touching the scene's
+    /// unsaved marker.
+    #[test]
+    fn a_settings_edit_records_the_file_text_it_replaced() {
+        let root = std::env::temp_dir().join("pill-editor-settings-undo-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("project_settings.yaml");
+        let original = "name: \"Probe\"\n\nengine:\n  debug_draw: false\n";
+        std::fs::write(&file, original).unwrap();
+
+        let mut engine = Engine::new();
+        crate::scene_workflow::SceneSession::ensure(engine.world_mut());
+        let edit = EditorCommand::SetProjectSetting {
+            directory: root.display().to_string(),
+            write_path: "engine.debug_draw".to_string(),
+            value: "true".to_string(),
+            local: false,
+        };
+        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&edit));
+        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
+        assert!(recorded.fully_invertible, "a settings edit is a step");
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("debug_draw: true"),
+            "the edit lands"
+        );
+        assert!(
+            !engine
+                .world()
+                .get_resource::<crate::scene_workflow::SceneSession>()
+                .unwrap()
+                .dirty,
+            "a settings edit is not the scene's to own"
+        );
+
+        let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
+        assert!(undone.failures.is_empty(), "{:?}", undone.failures);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            original,
+            "the undo restores every byte"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A reset that names no file clears both, and its one inverse puts both
+    /// back; a target that was added leaves no trace once undone.
+    #[test]
+    fn a_two_file_reset_and_a_target_add_undo_to_the_same_bytes() {
+        let root = std::env::temp_dir().join("pill-editor-settings-undo-both-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let project = root.join("project_settings.yaml");
+        let local = root.join("project_settings.local.yaml");
+        let project_text = "name: \"Probe\"\nengine:\n  debug_draw: true\n";
+        let local_text = "engine:\n  debug_draw: false\n";
+        std::fs::write(&project, project_text).unwrap();
+        std::fs::write(&local, local_text).unwrap();
+
+        let mut engine = Engine::new();
+        let reset = EditorCommand::ResetProjectSetting {
+            directory: root.display().to_string(),
+            write_path: "engine.debug_draw".to_string(),
+            local: None,
+        };
+        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&reset));
+        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
+        assert!(recorded.fully_invertible);
+        assert!(!std::fs::read_to_string(&project)
+            .unwrap()
+            .contains("debug_draw"));
+        assert!(!std::fs::read_to_string(&local)
+            .unwrap()
+            .contains("debug_draw"));
+
+        let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
+        assert!(undone.failures.is_empty(), "{:?}", undone.failures);
+        assert_eq!(std::fs::read_to_string(&project).unwrap(), project_text);
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), local_text);
+
+        let add = EditorCommand::AddBuildTarget {
+            directory: root.display().to_string(),
+            local: true,
+            frontend: "embedded".to_string(),
+            name: "c6".to_string(),
+        };
+        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&add));
+        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
+        assert!(std::fs::read_to_string(&local).unwrap().contains("c6"));
+        let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
+        assert!(undone.failures.is_empty(), "{:?}", undone.failures);
+        assert_eq!(
+            std::fs::read_to_string(&local).unwrap(),
+            local_text,
+            "the added target leaves no trace"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A click replaces the selection, Ctrl adds to it, and Shift covers the
     /// rows between the anchor and the clicked row.
     #[test]

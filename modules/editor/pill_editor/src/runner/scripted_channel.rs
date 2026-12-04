@@ -1883,7 +1883,8 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push(vec![EditorCommand::ResetProjectSetting {
                 directory,
-                path: path.to_string(),
+                write_path: pill_editor_core::project_settings::base_write_path(path),
+                local: None,
             }]);
         }
         info!(
@@ -1970,7 +1971,7 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push(vec![EditorCommand::SetProjectSetting {
                 directory,
-                path: path.to_string(),
+                write_path: pill_editor_core::project_settings::base_write_path(path),
                 value: value.to_string(),
                 local,
             }]);

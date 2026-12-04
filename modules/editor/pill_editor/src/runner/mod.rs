@@ -5594,25 +5594,36 @@ fn capture_project_settings(host: &pill_development_host::DevHost) -> ProjectSet
                         .map(|value| value.value.clone())
                         .unwrap_or_else(|| spec.default.value()),
                 ),
+                board_only: spec.board_only,
                 provenance: match imported.map(|value| value.source.clone()) {
                     Some(pill_engine_core::SettingSource::Project) => SettingProvenance::Project,
                     Some(pill_engine_core::SettingSource::Local) => SettingProvenance::Local,
                     Some(pill_engine_core::SettingSource::Environment) => {
                         SettingProvenance::Environment
                     }
-                    // The tab reads the base documents only, so a build layer
-                    // cannot reach it yet; the editor's overlay stage gives the
-                    // view a layer of its own.
-                    Some(pill_engine_core::SettingSource::Board(_))
-                    | Some(pill_engine_core::SettingSource::Target(_))
-                    | Some(pill_engine_core::SettingSource::Default)
-                    | None => SettingProvenance::Default,
+                    // The resolver reports a board's and a build target's own
+                    // values by name; the tab shows which board or target set
+                    // the value in effect.
+                    Some(pill_engine_core::SettingSource::Board(name)) => {
+                        SettingProvenance::Board(name.clone())
+                    }
+                    Some(pill_engine_core::SettingSource::Target(name)) => {
+                        SettingProvenance::Target(name.clone())
+                    }
+                    Some(pill_engine_core::SettingSource::Default) | None => {
+                        SettingProvenance::Default
+                    }
                 },
             });
         }
     }
     ProjectSettingsView {
         directory: Some(directory.display().to_string()),
+        layers: pill_editor_core::project_settings::offered_layers(
+            settings.project_overrides(),
+            settings.local_overrides(),
+        ),
+        boards: pill_editor_core::project_settings::board_names(host.workspace_root()),
         rows,
         refusal: None,
     }

@@ -78,36 +78,191 @@ pub(super) fn apply(
 
         EditorCommand::SetProjectSetting {
             directory,
-            path,
+            write_path,
             value,
             local,
         } => {
-            crate::project_settings::write_setting(
-                std::path::Path::new(directory),
-                path,
-                value,
-                *local,
-            )
-            .map_err(|message| format!("{command:?}: {message}"))?;
+            let root = std::path::Path::new(directory);
+            let before = crate::project_settings::file_text(root, *local)
+                .map_err(|message| format!("{command:?}: {message}"))?;
+            crate::project_settings::write_setting(root, write_path, value, *local)
+                .map_err(|message| format!("{command:?}: {message}"))?;
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                setting = path.as_str(),
+                setting = write_path.as_str(),
                 local = *local,
                 "project setting written"
             );
-            Ok(CommandOutcome::plain())
+            Ok(CommandOutcome::inverse(
+                EditorCommand::RestoreSettingsFile {
+                    directory: directory.clone(),
+                    texts: vec![(*local, before)],
+                },
+            ))
         }
 
-        EditorCommand::ResetProjectSetting { directory, path } => {
-            crate::project_settings::remove_setting_everywhere(
-                std::path::Path::new(directory),
-                path,
-            )
+        EditorCommand::ResetProjectSetting {
+            directory,
+            write_path,
+            local,
+        } => {
+            let files: Vec<bool> = match local {
+                Some(local) => vec![*local],
+                None => vec![false, true],
+            };
+            let root = std::path::Path::new(directory);
+            let mut texts: Vec<(bool, Option<String>)> = Vec::new();
+            for file in &files {
+                let before = crate::project_settings::file_text(root, *file)
+                    .map_err(|message| format!("{command:?}: {message}"))?;
+                crate::project_settings::remove_setting_from(root, *file, write_path)
+                    .map_err(|message| format!("{command:?}: {message}"))?;
+                texts.push((*file, before));
+            }
+            pill_core::info!(
+                target: telemetry_target::EDITOR,
+                setting = write_path.as_str(),
+                local = local.map(|local| if local { "local" } else { "project" }),
+                "project setting reset"
+            );
+            Ok(CommandOutcome::inverse(
+                EditorCommand::RestoreSettingsFile {
+                    directory: directory.clone(),
+                    texts,
+                },
+            ))
+        }
+
+        EditorCommand::AddBuildTarget {
+            directory,
+            local,
+            frontend,
+            name,
+        } => {
+            let root = std::path::Path::new(directory);
+            let before = crate::project_settings::file_text(root, *local)
+                .map_err(|message| format!("{command:?}: {message}"))?;
+            crate::project_settings::edit_file(root, *local, |text| {
+                crate::project_settings_file::add_target(text, frontend, name)
+            })
             .map_err(|message| format!("{command:?}: {message}"))?;
             pill_core::info!(
                 target: telemetry_target::EDITOR,
-                setting = path.as_str(),
-                "project setting reset"
+                frontend = frontend.as_str(),
+                target = name.as_str(),
+                local = *local,
+                "build target added"
+            );
+            Ok(CommandOutcome::inverse(
+                EditorCommand::RestoreSettingsFile {
+                    directory: directory.clone(),
+                    texts: vec![(*local, before)],
+                },
+            ))
+        }
+
+        EditorCommand::RenameBuildTarget {
+            directory,
+            local,
+            frontend,
+            from,
+            to,
+        } => {
+            let root = std::path::Path::new(directory);
+            let before = crate::project_settings::file_text(root, *local)
+                .map_err(|message| format!("{command:?}: {message}"))?;
+            crate::project_settings::edit_file(root, *local, |text| {
+                crate::project_settings_file::rename_target(text, frontend, from, to)
+            })
+            .map_err(|message| format!("{command:?}: {message}"))?;
+            pill_core::info!(
+                target: telemetry_target::EDITOR,
+                frontend = frontend.as_str(),
+                from = from.as_str(),
+                to = to.as_str(),
+                local = *local,
+                "build target renamed"
+            );
+            Ok(CommandOutcome::inverse(
+                EditorCommand::RestoreSettingsFile {
+                    directory: directory.clone(),
+                    texts: vec![(*local, before)],
+                },
+            ))
+        }
+
+        EditorCommand::DeleteBuildTarget {
+            directory,
+            local,
+            frontend,
+            name,
+        } => {
+            let root = std::path::Path::new(directory);
+            let before = crate::project_settings::file_text(root, *local)
+                .map_err(|message| format!("{command:?}: {message}"))?;
+            crate::project_settings::edit_file(root, *local, |text| {
+                crate::project_settings_file::delete_target(text, frontend, name)
+            })
+            .map_err(|message| format!("{command:?}: {message}"))?;
+            pill_core::info!(
+                target: telemetry_target::EDITOR,
+                frontend = frontend.as_str(),
+                target = name.as_str(),
+                local = *local,
+                "build target deleted"
+            );
+            Ok(CommandOutcome::inverse(
+                EditorCommand::RestoreSettingsFile {
+                    directory: directory.clone(),
+                    texts: vec![(*local, before)],
+                },
+            ))
+        }
+
+        EditorCommand::SetBuildTargetBoard {
+            directory,
+            local,
+            frontend,
+            name,
+            board,
+        } => {
+            let path = crate::project_settings_file::target_board_path(frontend, name);
+            let root = std::path::Path::new(directory);
+            let before = crate::project_settings::file_text(root, *local)
+                .map_err(|message| format!("{command:?}: {message}"))?;
+            crate::project_settings::edit_file(root, *local, |text| match board {
+                Some(board) => {
+                    crate::project_settings_file::set_setting(text, path.as_str(), board)
+                }
+                None => crate::project_settings_file::remove_setting(text, path.as_str()),
+            })
+            .map_err(|message| format!("{command:?}: {message}"))?;
+            pill_core::info!(
+                target: telemetry_target::EDITOR,
+                frontend = frontend.as_str(),
+                target = name.as_str(),
+                board = board.as_deref().unwrap_or("-"),
+                local = *local,
+                "build target board set"
+            );
+            Ok(CommandOutcome::inverse(
+                EditorCommand::RestoreSettingsFile {
+                    directory: directory.clone(),
+                    texts: vec![(*local, before)],
+                },
+            ))
+        }
+
+        EditorCommand::RestoreSettingsFile { directory, texts } => {
+            let root = std::path::Path::new(directory);
+            for (local, text) in texts {
+                crate::project_settings::restore_file(root, *local, text)
+                    .map_err(|message| format!("{command:?}: {message}"))?;
+            }
+            pill_core::info!(
+                target: telemetry_target::EDITOR,
+                files = texts.len(),
+                "project settings restored"
             );
             Ok(CommandOutcome::plain())
         }

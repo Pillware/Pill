@@ -41,6 +41,9 @@ use serde_norway::Value;
 /// The indentation one nesting level adds, in spaces.
 const INDENT_STEP: usize = 2;
 
+/// The section a build's per-frontend overrides live under.
+const BUILD_TARGET_OVERRIDES_KEY: &str = "build_target_overrides";
+
 // =============================================================================
 // Line kinds
 // =============================================================================
@@ -187,6 +190,223 @@ pub fn remove_setting(text: &str, dotted_path: &str) -> Result<String, String> {
         }
     }
     Ok(join_lines(&lines))
+}
+
+// =============================================================================
+// Build targets
+// =============================================================================
+
+/// Where a settings file writes a target's board.
+pub fn target_board_path(frontend: &str, name: &str) -> String {
+    format!("build_target_overrides.{frontend}.targets.{name}.device.board")
+}
+
+/// Where a settings file writes one setting of a named target.
+///
+/// `setting` is the path a module's own settings file uses: `entry.path`, or
+/// `entry` for its `enabled` switch.
+pub fn target_setting_path(frontend: &str, name: &str, setting: &str) -> String {
+    format!("build_target_overrides.{frontend}.targets.{name}.modules.{setting}")
+}
+
+/// The header line of the target `name` under `frontend`, when the file has it.
+fn find_target(lines: &[String], frontend: &str, name: &str) -> Option<usize> {
+    let (targets, targets_indent) = targets_block(lines, frontend)?;
+    find_entry(lines, targets, Some(targets_indent), name)
+}
+
+/// The lines inside `frontend`'s `targets:` block, and that header's indent.
+fn targets_block(lines: &[String], frontend: &str) -> Option<(Range<usize>, usize)> {
+    let (frontend_header, _) = frontend_entry(lines, frontend)?;
+    let frontend_indent = indent_of(&lines[frontend_header]);
+    let entry_block = (frontend_header + 1)..block_end(lines, frontend_header);
+    let targets = find_entry(lines, entry_block, Some(frontend_indent), "targets")?;
+    Some((
+        (targets + 1)..block_end(lines, targets),
+        indent_of(&lines[targets]),
+    ))
+}
+
+/// The header of the `frontend` entry under `build_target_overrides:`, and the
+/// `build_target_overrides:` header's own indent.
+fn frontend_entry(lines: &[String], frontend: &str) -> Option<(usize, usize)> {
+    let overrides = find_entry(lines, 0..lines.len(), None, BUILD_TARGET_OVERRIDES_KEY)?;
+    let overrides_indent = indent_of(&lines[overrides]);
+    let block = (overrides + 1)..block_end(lines, overrides);
+    let frontend_header = find_entry(lines, block, Some(overrides_indent), frontend)?;
+    Some((frontend_header, overrides_indent))
+}
+
+/// Where a missing entry named by `segments` goes, and at what indent.
+///
+/// The walk stops at the deepest ancestor the file already has, so a new target
+/// lands inside the `targets:` group its siblings sit in rather than at the end
+/// of the file.
+fn deepest_block(lines: &[String], segments: &[&str]) -> (usize, Option<usize>) {
+    let mut parent_indent: Option<usize> = None;
+    let mut block = 0..lines.len();
+    let mut insert_at = lines.len();
+    for segment in segments {
+        let Some(index) = find_entry(lines, block.clone(), parent_indent, segment) else {
+            return (insert_at, parent_indent);
+        };
+        parent_indent = Some(indent_of(&lines[index]));
+        block = (index + 1)..block_end(lines, index);
+        insert_at = child_insert_index(lines, &block);
+    }
+    (insert_at, parent_indent)
+}
+
+/// Inserts one header per segment at `insert_at`, one level deeper each time.
+fn insert_headers(
+    lines: &mut Vec<String>,
+    insert_at: usize,
+    parent_indent: Option<usize>,
+    segments: &[&str],
+) {
+    let mut indent = parent_indent.map_or(0, |parent| parent + INDENT_STEP);
+    let mut written: Vec<String> = Vec::new();
+    for segment in segments {
+        written.push(format!("{}{segment}:", " ".repeat(indent)));
+        indent += INDENT_STEP;
+    }
+    for (offset, line) in written.into_iter().enumerate() {
+        lines.insert(insert_at + offset, line);
+    }
+}
+
+/// Adds the target `name` under `frontend`, unless the file already names it.
+///
+/// An empty target carries nothing of its own yet: it resolves to the frontend's
+/// shared settings until a row writes into it. The block lands below the targets
+/// already listed, at their indentation, so the file keeps its order.
+///
+/// # Errors
+///
+/// Returns a message when the name cannot be a key.
+pub fn add_target(text: &str, frontend: &str, name: &str) -> Result<String, String> {
+    let name = named_target(name)?;
+    let mut lines = split_lines(text);
+    if find_target(&lines, frontend, name).is_some() {
+        return Ok(join_lines(&lines));
+    }
+    let segments = [BUILD_TARGET_OVERRIDES_KEY, frontend, "targets", name];
+    // How much of the chain the file already has decides how much to write.
+    let mut missing_from = segments.len() - 1;
+    for depth in 1..segments.len() {
+        if entry_at_path(&lines, &segments[..depth]).is_none() {
+            missing_from = depth - 1;
+            break;
+        }
+    }
+    let (insert_at, parent_indent) = deepest_block(&lines, &segments[..missing_from]);
+    insert_headers(
+        &mut lines,
+        insert_at,
+        parent_indent,
+        &segments[missing_from..],
+    );
+    Ok(join_lines(&lines))
+}
+
+/// The header line of the entry a whole path names, when the file has it.
+fn entry_at_path(lines: &[String], segments: &[&str]) -> Option<usize> {
+    let mut parent_indent: Option<usize> = None;
+    let mut block = 0..lines.len();
+    let mut found = None;
+    for segment in segments {
+        let index = find_entry(lines, block.clone(), parent_indent, segment)?;
+        parent_indent = Some(indent_of(&lines[index]));
+        block = (index + 1)..block_end(lines, index);
+        found = Some(index);
+    }
+    found
+}
+
+/// Renames the target `from` to `to` under `frontend`, keeping everything in it.
+///
+/// # Errors
+///
+/// Returns a message when either name cannot be a key, when the file has no such
+/// target, and when it already has the one the edit would create.
+pub fn rename_target(text: &str, frontend: &str, from: &str, to: &str) -> Result<String, String> {
+    let from = named_target(from)?;
+    let to = named_target(to)?;
+    let mut lines = split_lines(text);
+    let Some(header) = find_target(&lines, frontend, from) else {
+        return Err(format!("{frontend}: no target `{from}` in this file"));
+    };
+    if to != from && find_target(&lines, frontend, to).is_some() {
+        return Err(format!("{frontend}: the file already has a target `{to}`"));
+    }
+    let indent = indent_of(&lines[header]);
+    lines[header] = format!("{}{to}:", " ".repeat(indent));
+    Ok(join_lines(&lines))
+}
+
+/// Removes the target `name` under `frontend`, with the comment above it.
+///
+/// A target the file does not hold leaves the text exactly as it was, so a
+/// delete is idempotent. The last target of a frontend takes the now-empty
+/// `targets:` group with it, and the frontend entry when it is empty in turn.
+///
+/// # Errors
+///
+/// Returns a message when the name cannot be a key.
+pub fn delete_target(text: &str, frontend: &str, name: &str) -> Result<String, String> {
+    let name = named_target(name)?;
+    let mut lines = split_lines(text);
+    let Some(header) = find_target(&lines, frontend, name) else {
+        return Ok(join_lines(&lines));
+    };
+    let end = block_end(&lines, header);
+    let indent = indent_of(&lines[header]);
+    lines.drain(header..end);
+    // The comment block that introduces the target explains that target, so it
+    // goes with it; a blank line or a comment for something else ends it.
+    let mut cursor = header;
+    while cursor > 0 {
+        let previous = &lines[cursor - 1];
+        if !previous.trim_start().starts_with('#') || indent_of(previous) < indent {
+            break;
+        }
+        lines.remove(cursor - 1);
+        cursor -= 1;
+    }
+    // An emptied `targets:` group goes, and the frontend entry with it.
+    if let Some((targets, _)) = targets_block(&lines, frontend) {
+        let targets_header = targets.start - 1;
+        if block_is_empty(&lines, targets_header) {
+            lines.remove(targets_header);
+        }
+    }
+    if let Some((frontend_header, _)) = frontend_entry(&lines, frontend) {
+        if block_is_empty(&lines, frontend_header) {
+            lines.remove(frontend_header);
+        }
+    }
+    if let Some(overrides) = find_entry(
+        lines.as_slice(),
+        0..lines.len(),
+        None,
+        BUILD_TARGET_OVERRIDES_KEY,
+    ) {
+        if block_is_empty(&lines, overrides) {
+            lines.remove(overrides);
+        }
+    }
+    Ok(join_lines(&lines))
+}
+
+/// A target name as a settings key, refusing what a key cannot hold.
+fn named_target(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains('.') || trimmed.contains(':') {
+        return Err(format!(
+            "`{name}` cannot name a build target: use letters, digits, `-` and `_`"
+        ));
+    }
+    Ok(trimmed)
 }
 
 // =============================================================================
@@ -402,6 +622,160 @@ fn render_value(value_text: &str) -> String {
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    const FILE: &str = "name: \"Probe\"
+
+build_target_overrides:
+  embedded:
+    targets:
+      # The C6 board, headless.
+      c6:
+        device:
+          board: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      s3:
+        device:
+          board: xiao_esp32s3
+";
+
+    /// The board a target names in `text`.
+    fn board_of(text: &str, frontend: &str, name: &str) -> Option<String> {
+        let lines = split_lines(text);
+        let header = find_target(&lines, frontend, name)?;
+        let block = (header + 1)..block_end(&lines, header);
+        let device = find_entry(&lines, block, Some(indent_of(&lines[header])), "device")?;
+        let device_block = (device + 1)..block_end(&lines, device);
+        let board = find_entry(
+            &lines,
+            device_block,
+            Some(indent_of(&lines[device])),
+            "board",
+        )?;
+        Some(
+            lines[board]
+                .split_once(':')
+                .map(|(_, value)| value.trim().to_string())
+                .unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn a_target_setting_lands_in_its_own_block() {
+        let path = target_setting_path("embedded", "s3", "pill_software_renderer.default_tier");
+        let written = set_setting(FILE, &path, "gouraud").expect("the path writes");
+
+        assert!(written.contains("# The C6 board, headless."), "{written}");
+        assert_eq!(
+            Some("xiao_esp32s3".to_string()),
+            board_of(&written, "embedded", "s3"),
+            "the other target keeps its board"
+        );
+        assert!(
+            written.contains("default_tier: gouraud"),
+            "the setting is written: {written}"
+        );
+    }
+
+    #[test]
+    fn a_board_is_set_and_reset_on_a_target() {
+        let path = target_board_path("embedded", "s3");
+        let written = set_setting(FILE, &path, "xiao_esp32s3_psram").expect("it writes");
+        assert_eq!(
+            Some("xiao_esp32s3_psram".to_string()),
+            board_of(&written, "embedded", "s3")
+        );
+
+        let reset = remove_setting(&written, &path).expect("it removes");
+        assert_eq!(None, board_of(&reset, "embedded", "s3"));
+        assert!(
+            reset.contains("board: esp32_c6_devkitc_1_n8"),
+            "the other target stays"
+        );
+    }
+
+    #[test]
+    fn adding_a_target_appends_it_below_the_others() {
+        let written = add_target(FILE, "embedded", "s3_psram").expect("it adds");
+
+        let lines: Vec<&str> = written.lines().collect();
+        let added = lines
+            .iter()
+            .position(|line| line.trim() == "s3_psram:")
+            .expect("the new target is there");
+        assert!(
+            lines[..added].iter().any(|line| line.trim() == "s3:"),
+            "the new target goes after the ones the file had: {written}"
+        );
+        assert!(
+            written.contains("# The C6 board, headless."),
+            "comments stay"
+        );
+        assert_eq!(
+            add_target(&written, "embedded", "s3_psram").expect("it is idempotent"),
+            written
+        );
+    }
+
+    #[test]
+    fn adding_the_first_target_writes_the_groups_it_needs() {
+        let written = add_target("name: \"Probe\"\n", "embedded", "c6").expect("it adds");
+
+        assert_eq!(
+            "name: \"Probe\"\nbuild_target_overrides:\n  embedded:\n    targets:\n      c6:\n",
+            written
+        );
+    }
+
+    #[test]
+    fn renaming_a_target_keeps_what_is_in_it() {
+        let written = rename_target(FILE, "embedded", "c6", "c6_devkit").expect("it renames");
+
+        assert_eq!(
+            Some("esp32_c6_devkitc_1_n8".to_string()),
+            board_of(&written, "embedded", "c6_devkit")
+        );
+        assert_eq!(None, board_of(&written, "embedded", "c6"));
+        assert!(
+            written.contains("# The C6 board, headless."),
+            "the comment stays"
+        );
+        assert!(
+            rename_target(&written, "embedded", "c6_devkit", "s3").is_err(),
+            "a name the file already has is refused"
+        );
+    }
+
+    #[test]
+    fn deleting_a_target_takes_its_comment_and_an_empty_group_with_it() {
+        let written = delete_target(FILE, "embedded", "c6").expect("it deletes");
+
+        assert_eq!(None, board_of(&written, "embedded", "c6"));
+        assert!(!written.contains("c6_devkitc_1_n8"), "{written}");
+        assert!(!written.contains("# The C6 board, headless."), "{written}");
+        assert!(written.contains("xiao_esp32s3"), "the other target stays");
+
+        let last = delete_target(&written, "embedded", "s3").expect("it deletes");
+        assert!(!last.contains("targets:"), "an emptied group goes: {last}");
+        assert!(!last.contains("build_target_overrides:"), "{last}");
+        assert_eq!(
+            delete_target(&last, "embedded", "s3").expect("it is idempotent"),
+            last
+        );
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_a_key_is_refused() {
+        assert!(add_target(FILE, "embedded", "a.b").is_err());
+        assert!(add_target(FILE, "embedded", " ").is_err());
+        assert!(rename_target(FILE, "embedded", "c6", "x:y").is_err());
+    }
+}
 
 #[cfg(test)]
 mod tests {

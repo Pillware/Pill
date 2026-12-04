@@ -458,25 +458,96 @@ pub enum EditorCommand {
     SetProjectSetting {
         /// The project root the settings files live in.
         directory: String,
-        /// The setting's full dotted path, entry first:
-        /// `modules.pill_audio.audio.ambient_sinks`.
-        path: String,
+        /// The path inside the file, entry first, as the file spells it:
+        /// `modules.pill_audio.audio.ambient_sinks`, `host.logging.level`, or
+        /// the same two shapes inside a `build_target_overrides:` block.
+        write_path: String,
         /// The text the row holds. It is read as YAML, so a number stays a
         /// number and anything else is stored as text.
         value: String,
         /// Whether the write goes to `project_settings.local.yaml`.
         local: bool,
     },
-    /// Remove one setting from whichever settings files hold it.
+    /// Remove one setting from a settings file.
     ///
-    /// A reset removes the key from `project_settings.yaml` and from the local
-    /// override, so the declared default is what is left, and it takes the
-    /// groups the removal empties with it.
+    /// A reset removes the key and takes the groups the removal empties with
+    /// it. The file to touch is `local`; naming no file clears the key from
+    /// both, which is what a reset of a row with no layer picked does.
     ResetProjectSetting {
         /// The project root the settings files live in.
         directory: String,
-        /// The setting's full dotted path, entry first.
-        path: String,
+        /// The path inside the file, entry first.
+        write_path: String,
+        /// The file to clear: `false` for the project file, `true` for the
+        /// local override, and `None` for both.
+        local: Option<bool>,
+    },
+    /// Add a named build target to one of the project's settings files.
+    ///
+    /// The target is written with nothing in it, which a build resolves to the
+    /// frontend's shared settings; the rows then write what the person picks
+    /// into it. Adding a target the file already names changes nothing.
+    AddBuildTarget {
+        /// The project root the settings files live in.
+        directory: String,
+        /// Whether the edit goes to `project_settings.local.yaml`.
+        local: bool,
+        /// The frontend the target belongs to: `embedded` or `standalone`.
+        frontend: String,
+        /// The target's name, which is the key the file writes.
+        name: String,
+    },
+    /// Rename a named build target, keeping everything inside it.
+    RenameBuildTarget {
+        /// The project root the settings files live in.
+        directory: String,
+        /// Whether the edit goes to `project_settings.local.yaml`.
+        local: bool,
+        /// The frontend the target belongs to.
+        frontend: String,
+        /// The name the file holds.
+        from: String,
+        /// The name the file should hold.
+        to: String,
+    },
+    /// Delete a named build target, with the comment above it.
+    DeleteBuildTarget {
+        /// The project root the settings files live in.
+        directory: String,
+        /// Whether the edit goes to `project_settings.local.yaml`.
+        local: bool,
+        /// The frontend the target belongs to.
+        frontend: String,
+        /// The name the file holds.
+        name: String,
+    },
+    /// Point a named build target at a board, or clear the board when `board`
+    /// names none.
+    SetBuildTargetBoard {
+        /// The project root the settings files live in.
+        directory: String,
+        /// Whether the edit goes to `project_settings.local.yaml`.
+        local: bool,
+        /// The frontend the target belongs to.
+        frontend: String,
+        /// The target whose board this sets.
+        name: String,
+        /// The board's own name, as `board_configs/` spells it; `None` clears
+        /// the choice.
+        board: Option<String>,
+    },
+    /// Put the settings files back to the text an earlier edit replaced.
+    ///
+    /// This is the inverse a settings edit carries, so undoing a write, a reset
+    /// or a target edit restores the files byte for byte, comments and layout
+    /// included. One pair per file the edit touched: `false` is
+    /// `project_settings.yaml` and `true` is the local override, whose text is
+    /// `None` when the edit created it, so the undo removes it again.
+    RestoreSettingsFile {
+        /// The project root the settings files live in.
+        directory: String,
+        /// The text each touched file held, project file first.
+        texts: Vec<(bool, Option<String>)>,
     },
     /// Start an empty scene: every entity is removed, no file is open, and the
     /// selection and history are cleared.
@@ -561,7 +632,32 @@ impl EditorCommand {
                 | EditorCommand::SetElementSelection { .. }
                 | EditorCommand::SelectResource { .. }
                 | EditorCommand::RestoreSelection { .. }
+                | EditorCommand::SetProjectSetting { .. }
+                | EditorCommand::ResetProjectSetting { .. }
+                | EditorCommand::AddBuildTarget { .. }
+                | EditorCommand::RenameBuildTarget { .. }
+                | EditorCommand::DeleteBuildTarget { .. }
+                | EditorCommand::SetBuildTargetBoard { .. }
                 | EditorCommand::ExtensionEdit { .. }
+        )
+    }
+
+    /// Whether this command edits a project settings file rather than the
+    /// scene.
+    ///
+    /// The settings edits are undoable, so they enter the history, but the
+    /// document they change is not the open scene: applying one must leave the
+    /// unsaved marker alone.
+    pub fn edits_settings(&self) -> bool {
+        matches!(
+            self,
+            EditorCommand::SetProjectSetting { .. }
+                | EditorCommand::ResetProjectSetting { .. }
+                | EditorCommand::AddBuildTarget { .. }
+                | EditorCommand::RenameBuildTarget { .. }
+                | EditorCommand::DeleteBuildTarget { .. }
+                | EditorCommand::SetBuildTargetBoard { .. }
+                | EditorCommand::RestoreSettingsFile { .. }
         )
     }
 
@@ -620,6 +716,11 @@ impl EditorCommand {
             | EditorCommand::SetPreferences { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
+            | EditorCommand::AddBuildTarget { .. }
+            | EditorCommand::RenameBuildTarget { .. }
+            | EditorCommand::DeleteBuildTarget { .. }
+            | EditorCommand::SetBuildTargetBoard { .. }
+            | EditorCommand::RestoreSettingsFile { .. }
             | EditorCommand::ImportFiles { .. }
             | EditorCommand::RemoveFiles { .. }
             | EditorCommand::CreateStandaloneAsset { .. }
@@ -723,6 +824,11 @@ impl EditorCommand {
             | EditorCommand::SetPreferences { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
+            | EditorCommand::AddBuildTarget { .. }
+            | EditorCommand::RenameBuildTarget { .. }
+            | EditorCommand::DeleteBuildTarget { .. }
+            | EditorCommand::SetBuildTargetBoard { .. }
+            | EditorCommand::RestoreSettingsFile { .. }
             | EditorCommand::ImportFiles { .. }
             | EditorCommand::RemoveFiles { .. }
             | EditorCommand::CreateStandaloneAsset { .. }
@@ -785,6 +891,11 @@ impl EditorCommand {
             EditorCommand::SetPreferences { .. }
             | EditorCommand::SetProjectSetting { .. }
             | EditorCommand::ResetProjectSetting { .. }
+            | EditorCommand::AddBuildTarget { .. }
+            | EditorCommand::RenameBuildTarget { .. }
+            | EditorCommand::DeleteBuildTarget { .. }
+            | EditorCommand::SetBuildTargetBoard { .. }
+            | EditorCommand::RestoreSettingsFile { .. }
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }
             | EditorCommand::SceneSave

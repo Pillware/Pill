@@ -613,11 +613,53 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
             // the only thing it keeps alive.
             EditorCommand::SetProjectSetting {
                 directory,
-                path,
+                write_path,
                 value,
                 ..
-            } => directory.len() + path.len() + value.len(),
-            EditorCommand::ResetProjectSetting { directory, path } => directory.len() + path.len(),
+            } => directory.len() + write_path.len() + value.len(),
+            EditorCommand::ResetProjectSetting {
+                directory,
+                write_path,
+                ..
+            } => directory.len() + write_path.len(),
+            EditorCommand::AddBuildTarget {
+                directory,
+                frontend,
+                name,
+                ..
+            }
+            | EditorCommand::DeleteBuildTarget {
+                directory,
+                frontend,
+                name,
+                ..
+            } => directory.len() + frontend.len() + name.len(),
+            EditorCommand::RenameBuildTarget {
+                directory,
+                frontend,
+                from,
+                to,
+                ..
+            } => directory.len() + frontend.len() + from.len() + to.len(),
+            EditorCommand::SetBuildTargetBoard {
+                directory,
+                frontend,
+                name,
+                board,
+                ..
+            } => {
+                directory.len()
+                    + frontend.len()
+                    + name.len()
+                    + board.as_ref().map(String::len).unwrap_or(0)
+            }
+            EditorCommand::RestoreSettingsFile { directory, texts } => {
+                directory.len()
+                    + texts
+                        .iter()
+                        .map(|(_, text)| text.as_ref().map(String::len).unwrap_or(0))
+                        .sum::<usize>()
+            }
         };
         bytes += payload_bytes;
     }

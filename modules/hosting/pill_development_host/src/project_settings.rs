@@ -298,6 +298,10 @@ pub struct ProjectSettings {
     project_document: SettingsDocument,
     /// `project_settings.local.yaml`, as read, or an empty document.
     local_document: SettingsDocument,
+    /// `project_settings.yaml`'s per-build overrides, as the file spells them.
+    project_overrides: BuildTargetOverrides,
+    /// `project_settings.local.yaml`'s per-build overrides.
+    local_overrides: BuildTargetOverrides,
     /// The `logging:` section, validated once when the files were read.
     logging: pill_player::LoggingSettings,
     /// The `engine.startup_scene:` value, checked when the files were read.
@@ -331,6 +335,8 @@ impl Default for ProjectSettings {
             build_options: BTreeMap::new(),
             project_document: SettingsDocument::empty(),
             local_document: SettingsDocument::empty(),
+            project_overrides: BuildTargetOverrides::default(),
+            local_overrides: BuildTargetOverrides::default(),
             logging: pill_player::LoggingSettings::default(),
             startup_scene: None,
         }
@@ -529,6 +535,10 @@ impl ProjectSettings {
             );
         }
 
+        // Step 6: say which targets the project declares, which a development
+        // run keeps as layers the editor can edit but does not apply.
+        log_overrides(PROJECT_SETTINGS_FILE, &overrides);
+        log_overrides(PROJECT_SETTINGS_LOCAL_FILE, &local_overrides);
         let mut settings = Self {
             name: metadata.name,
             build_binary_name: metadata.build_binary_name,
@@ -538,6 +548,8 @@ impl ProjectSettings {
             disabled_modules,
             project_document: project,
             local_document: local,
+            project_overrides: overrides,
+            local_overrides,
             logging: pill_player::LoggingSettings::default(),
             startup_scene: None,
         };
@@ -546,8 +558,6 @@ impl ProjectSettings {
             settings.startup_scene_text(),
             &project_path,
         )?;
-        log_overrides(PROJECT_SETTINGS_FILE, &overrides);
-        log_overrides(PROJECT_SETTINGS_LOCAL_FILE, &local_overrides);
         Ok(settings)
     }
 
@@ -560,6 +570,17 @@ impl ProjectSettings {
     /// project has none.
     pub fn local_document(&self) -> &SettingsDocument {
         &self.local_document
+    }
+
+    /// `project_settings.yaml`'s per-build overrides: the layers a shipped
+    /// build picks from, which a development run does not apply.
+    pub fn project_overrides(&self) -> &BuildTargetOverrides {
+        &self.project_overrides
+    }
+
+    /// `project_settings.local.yaml`'s per-build overrides.
+    pub fn local_overrides(&self) -> &BuildTargetOverrides {
+        &self.local_overrides
     }
 
     /// The resolved values of the host, engine and editor entries, with where
