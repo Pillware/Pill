@@ -15,6 +15,7 @@ using TracyLive;
 using TracyLive.Loader;
 // The renderer's components, generated from their Rust registration.
 using pill_rendering;
+using pill_engine;
 
 namespace TracyLive.Tests;
 
