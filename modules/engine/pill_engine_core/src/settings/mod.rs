@@ -22,5 +22,9 @@ pub mod project;
 /// for.
 pub mod build_targets;
 
+/// The resolution a shipped build carries, and the values it starts with.
+pub mod baked;
+
+pub use self::baked::*;
 pub use self::build_targets::*;
 pub use self::project::*;

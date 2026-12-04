@@ -38,12 +38,12 @@ use std::sync::OnceLock;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use pill_engine::BuildTargetId;
 use pill_renderer_api::frame::PassKind;
-use pill_renderer_api::profile::{
+use pill_settings::index::SettingsIndex;
+use pill_settings::resolve::{profile_json, resolve_project, ResolveRequest};
+use pill_software_renderer_profile::{
     Fallback, MaterialRequirement, OffscreenFormat, OffscreenTarget, PassRequirement,
     RenderProfile, Requirement, ShaderFeatures, ShadingTier, TargetLimits, UnsupportedPolicy,
 };
-use pill_settings::index::SettingsIndex;
-use pill_settings::resolve::{profile_json, resolve_project, ResolveRequest};
 
 /// The renderer's own settings entry: the values its profile is built from.
 const SOFTWARE_RENDERER_MODULE: &str = "pill_software_renderer";

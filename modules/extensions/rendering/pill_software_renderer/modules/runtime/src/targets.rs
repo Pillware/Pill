@@ -36,9 +36,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // External crates
 use half::f16;
-use pill_renderer_api::profile::{OffscreenFormat, OffscreenMemory, RenderProfile};
 use pill_renderer_api::{PassTarget, ResolvedPass};
 use pill_rendering::color_space::srgb_to_linear;
+use pill_software_renderer_profile::{OffscreenFormat, OffscreenMemory, RenderProfile};
 
 // Current crate
 use crate::framebuffer::{encode_channel, pack_rgb565, unpack_rgb565, Framebuffer};

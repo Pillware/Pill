@@ -48,7 +48,7 @@ pub const NORMAL_TEXTURE_SLOT: &str = "normal";
 ///
 /// A processor renderer draws flat when it can and per pixel when it must, and
 /// this is how a material says which it needs: the tier's index in
-/// [`ShadingTier::ALL`](pill_renderer_api::ShadingTier::ALL), as a scalar.
+/// [`ShadingTier::ALL`](pill_software_renderer_profile::ShadingTier::ALL), as a scalar.
 pub const SOFTWARE_TIER_SLOT: &str = "software_tier";
 
 /// The slot the lit shaders read the roughness factor from.
@@ -127,9 +127,9 @@ pub fn double_sided(material: &Material) -> bool {
 /// that is a single colour needs nothing finer: the slot lets the material say
 /// so instead of a renderer guessing from its shader. It is
 /// [`SOFTWARE_TIER_SLOT`] as a scalar, the tier's index in
-/// [`ShadingTier::ALL`](pill_renderer_api::ShadingTier::ALL); a value outside
+/// [`ShadingTier::ALL`](pill_software_renderer_profile::ShadingTier::ALL); a value outside
 /// that range means the material said nothing.
-pub fn softest_tier(material: &Material) -> Option<pill_renderer_api::ShadingTier> {
+pub fn softest_tier(material: &Material) -> Option<pill_software_renderer_profile::ShadingTier> {
     let Some(MaterialParameter::Scalar(value)) = material.parameters.get(SOFTWARE_TIER_SLOT) else {
         return None;
     };
@@ -138,7 +138,7 @@ pub fn softest_tier(material: &Material) -> Option<pill_renderer_api::ShadingTie
     if !value.is_finite() || *value < 0.0 {
         return None;
     }
-    pill_renderer_api::ShadingTier::ALL
+    pill_software_renderer_profile::ShadingTier::ALL
         .get(*value as usize)
         .copied()
 }
@@ -238,7 +238,7 @@ mod tests {
     /// means it has no opinion.
     #[test]
     fn a_material_names_the_cheapest_tier_it_looks_right_at() {
-        use pill_renderer_api::ShadingTier;
+        use pill_software_renderer_profile::ShadingTier;
 
         assert_eq!(softest_tier(&material("unstated").build()), None);
         for (position, tier) in ShadingTier::ALL.into_iter().enumerate() {

@@ -226,6 +226,7 @@ pub use services::input::{
     PlayerId, RumbleRequest, ScrollDelta,
 };
 pub use services::time::Time;
+pub use settings::baked::{unknown_paths, BakedSettings, BakedValue};
 pub use settings::build_targets::{
     BuildTargetId, BuildTargetOverrides, DeviceSettings, Frontend, FrontendOverrides, Overlay,
     ProjectSettingsDocument, BUILD_TARGET_OVERRIDES_KEY, DEVICE_ENTRY, GENERAL_SECTION,

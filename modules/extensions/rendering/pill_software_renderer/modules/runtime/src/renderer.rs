@@ -43,13 +43,13 @@
 
 // Standard library
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 // External crates
 use pill_core::platform::Instant;
 use pill_core::telemetry::telemetry_target;
-use pill_core::warn;
+use pill_core::{info, warn};
 use pill_engine::AssetManager;
-use pill_renderer_api::profile::SkyboxSupport;
 use pill_renderer_api::{
     FrameOutcome, PassKind, PassTarget, PillRenderer, RawWindowData, RawWindowKind,
     RenderCapabilities, RenderFrame, RenderMetrics, RenderViewport, RendererError, ResolvedPass,
@@ -62,6 +62,7 @@ use pill_rendering_core::frame::consumed_component_names;
 use pill_rendering_core::materials;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{Texture2d, Vec3, Vec4};
+use pill_software_renderer_profile::{DoubleBuffering, SkyboxSupport};
 
 // Current crate
 use crate::debug_draw;
@@ -226,6 +227,22 @@ pub struct SoftwareRenderer {
     target_scratch: Vec<u16>,
 }
 
+/// The profile the build this binary belongs to resolved, when one set it.
+///
+/// A shipped build calls [`set_build_profile`] once, before anything attaches:
+/// the profile is the same one the capability check agreed with the board, with
+/// the project's overrides already applied. A development run never sets it, so
+/// the renderer keeps its own defaults there.
+static BUILD_PROFILE: OnceLock<pill_software_renderer_profile::RenderProfile> = OnceLock::new();
+
+/// Gives every renderer built after this call the profile its build resolved.
+///
+/// Only the first call counts: the profile describes the binary, not one
+/// attach, and a second caller would be claiming another board's numbers.
+pub fn set_build_profile(profile: pill_software_renderer_profile::RenderProfile) {
+    let _ = BUILD_PROFILE.set(profile);
+}
+
 impl SoftwareRenderer {
     /// Builds a renderer for a panel of the given resolution.
     ///
@@ -290,7 +307,7 @@ impl SoftwareRenderer {
     /// A per-pixel tier runs each material's generated shader per pixel; the
     /// flat tier shades each triangle once. Which one a frame should use is the
     /// profile's call, so this takes the answer rather than deciding it.
-    pub fn set_shading_tier(&mut self, tier: pill_renderer_api::ShadingTier) {
+    pub fn set_shading_tier(&mut self, tier: pill_software_renderer_profile::ShadingTier) {
         self.rasterizer.set_tier(tier);
     }
 
@@ -315,14 +332,14 @@ impl SoftwareRenderer {
     /// caps every request to the profile and takes the texture budget from the
     /// same numbers. A renderer given no plan keeps drawing at its own tier,
     /// which is what a host without a target does.
-    pub fn set_plan(&mut self, plan: &pill_renderer_api::profile::ResolvedPlan) {
+    pub fn set_plan(&mut self, plan: &pill_software_renderer_profile::ResolvedPlan) {
         self.rasterizer.set_plan(plan);
         let (budget, mipmaps) = self.texture_settings();
         self.set_texture_settings(budget, mipmaps);
     }
 
     /// The profile the frames draw under, when a plan named one.
-    pub fn profile(&self) -> Option<&pill_renderer_api::profile::RenderProfile> {
+    pub fn profile(&self) -> Option<&pill_software_renderer_profile::RenderProfile> {
         self.rasterizer.profile()
     }
 
@@ -333,10 +350,32 @@ impl SoftwareRenderer {
     /// stops keeping its own default tier. The tier it asks for is the
     /// profile's default capped by the profile itself, so a board that only
     /// draws flat is never asked for more.
-    pub fn apply_profile(&mut self, profile: &pill_renderer_api::profile::RenderProfile) {
+    pub fn apply_profile(&mut self, profile: &pill_software_renderer_profile::RenderProfile) {
         self.rasterizer.set_profile(profile.clone());
         self.set_shading_tier(profile.tier_within_limit(profile.default_tier));
         self.set_texture_settings(profile.texture_ram_budget_bytes, profile.mipmaps);
+    }
+
+    /// Draws from now on under the profile the build this binary belongs to
+    /// resolved for this board, when there is one.
+    ///
+    /// A shipped image starts here: the tier, the budgets and the way frames
+    /// leave all come from the board's own settings, so the renderer stops
+    /// keeping its own defaults and the frontend never sees a profile.
+    pub fn configure_from_build(&mut self) {
+        let Some(profile) = BUILD_PROFILE.get() else {
+            return;
+        };
+        info!(
+            target: telemetry_target::RENDERING,
+            profile = %profile.name,
+            tier = profile.default_tier.name(),
+            double_buffering = ?profile.double_buffering,
+            "[panel] drawing under the target's profile"
+        );
+        self.apply_profile(profile);
+        let spare = profile.double_buffering == DoubleBuffering::PsramFramebuffer;
+        self.enable_double_buffering(spare);
     }
 
     /// Keeps a second framebuffer from now on, or gives the second one back.
@@ -349,7 +388,7 @@ impl SoftwareRenderer {
     /// buffer and the frame loop waits for its transfer before drawing into it
     /// again.
     ///
-    /// [`DoubleBuffering`]: pill_renderer_api::profile::DoubleBuffering
+    /// [`DoubleBuffering`]: pill_software_renderer_profile::DoubleBuffering
     ///
     /// A second frame that cannot be allocated leaves the renderer drawing into
     /// one buffer, and says so once: a board that has no room for it can still
@@ -381,7 +420,7 @@ impl SoftwareRenderer {
     }
 
     /// The tier this renderer draws at.
-    pub fn shading_tier(&self) -> pill_renderer_api::ShadingTier {
+    pub fn shading_tier(&self) -> pill_software_renderer_profile::ShadingTier {
         self.rasterizer.tier()
     }
 
@@ -703,8 +742,14 @@ impl PillRenderer for SoftwareRenderer {
         self.metrics
     }
 
-    fn apply_profile(&mut self, profile: &pill_renderer_api::profile::RenderProfile) {
-        Self::apply_profile(self, profile);
+    fn panel_handover(&self) -> pill_renderer_api::PanelHandover {
+        match self.profile() {
+            Some(profile) => pill_renderer_api::PanelHandover::new(
+                profile.double_buffering == DoubleBuffering::PsramFramebuffer,
+                profile.double_buffering == DoubleBuffering::InternalStrips,
+            ),
+            None => pill_renderer_api::PanelHandover::SINGLE,
+        }
     }
 
     fn resize_surface(&mut self, id: SurfaceId, width: u32, height: u32) {
@@ -844,10 +889,6 @@ impl PillRenderer for SoftwareRenderer {
         self.textures.clear();
     }
 
-    fn enable_double_buffering(&mut self, enabled: bool) {
-        Self::enable_double_buffering(self, enabled);
-    }
-
     fn panel_frame(&self) -> Option<pill_renderer_api::PanelFrame<'_>> {
         Some(pill_renderer_api::PanelFrame {
             width: self.framebuffer.width(),
@@ -902,13 +943,13 @@ mod tests {
 
     use pill_engine::common_components::TransformComponent;
     use pill_engine::{Entity, Handle};
-    use pill_renderer_api::{
-        profile::RenderProfile, AssetKey, CameraComponent, RenderInstance, ShadingTier, SurfaceView,
-    };
+    use pill_renderer_api::{AssetKey, CameraComponent, RenderInstance, SurfaceView};
     use pill_rendering::assets::{
         asset_key, Material, Mesh, MeshVertex, Shader, Texture, TextureType,
     };
     use pill_rendering_core::materials;
+    use pill_software_renderer_profile::RenderProfile;
+    use pill_software_renderer_profile::ShadingTier;
 
     use crate::test_support::{desktop_reference, narrow_profile, psram_profile};
 
@@ -1243,7 +1284,7 @@ mod tests {
     /// material's own `software_tier`.
     fn planned_scene(
         ceiling: ShadingTier,
-        profile: pill_renderer_api::profile::RenderProfile,
+        profile: pill_software_renderer_profile::RenderProfile,
         planned: ShadingTier,
         slot: Option<ShadingTier>,
     ) -> (Vec<u16>, Option<String>) {
@@ -1289,10 +1330,10 @@ mod tests {
 
         let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(ceiling);
-        renderer.set_plan(&pill_renderer_api::profile::ResolvedPlan {
+        renderer.set_plan(&pill_software_renderer_profile::ResolvedPlan {
             target: "board".to_string(),
             profile,
-            materials: vec![pill_renderer_api::profile::PlannedMaterial {
+            materials: vec![pill_software_renderer_profile::PlannedMaterial {
                 asset: "materials/lambert.material".to_string(),
                 tier: planned,
             }],
@@ -1844,7 +1885,7 @@ mod tests {
         assert_eq!((bloom.width(), bloom.height()), (120, 120));
         assert_eq!(
             bloom.format(),
-            pill_renderer_api::OffscreenFormat::Rgba16f,
+            pill_software_renderer_profile::OffscreenFormat::Rgba16f,
             "the desktop stores a target in the widest format it allows"
         );
     }

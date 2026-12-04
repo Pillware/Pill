@@ -30,7 +30,7 @@ use pill_engine::AssetManager;
 
 // Current crate
 use crate::{
-    profile::RenderProfile, RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId,
+    PanelHandover, RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId,
     SurfaceOptions,
 };
 
@@ -308,28 +308,18 @@ pub trait PillRenderer {
         RenderCapabilities::default()
     }
 
-    /// Draws from now on under the limits of the target this build was made
-    /// for.
+    /// How this renderer hands its frames to the panel output the project
+    /// registered.
     ///
-    /// A frontend calls this once, right after the renderer is built, with the
-    /// profile its bundle carries: the target's built-in profile with the
-    /// limits the project overrode on it. A renderer whose device has no
-    /// profile to follow - a GPU backend reading its own limits from the
-    /// device - keeps the default, which ignores it.
-    fn apply_profile(&mut self, profile: &RenderProfile) {
-        let _ = profile;
-    }
-
-    /// Keeps a second framebuffer from now on, so a frame can be drawn while
-    /// the previous one is still being sent to the display.
-    ///
-    /// A renderer that can afford a second buffer implements this; the frontend
-    /// turns it on from the target's profile and then stops waiting for the
-    /// previous frame's transfer before it draws. The default ignores it, which
-    /// is right for a renderer that already owns two buffers - a GPU swapchain
-    /// - or one that cannot spare the memory.
-    fn enable_double_buffering(&mut self, enabled: bool) {
-        let _ = enabled;
+    /// A processor renderer decides this from the profile its build carries, so
+    /// the profile stays inside the renderer and its own crate: the frontend
+    /// only needs to know whether it may hand the next frame over before the
+    /// previous one has been sent, and whether the renderer wants the panel to
+    /// take the frame in bands. The default is a renderer that hands one whole
+    /// frame at a time and waits for its transfer - every renderer with a
+    /// graphics device behind it, whose frames are already on their surface.
+    fn panel_handover(&self) -> PanelHandover {
+        PanelHandover::SINGLE
     }
 
     /// Returns the statistics of the most recent frame that drew.

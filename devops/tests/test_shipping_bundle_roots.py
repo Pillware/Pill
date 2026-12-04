@@ -238,6 +238,35 @@ def main() -> int:
         "a bundle built without it carries the switch off",
         "frame_breakdown: false," in source,
     )
+    # The settings the build resolved travel in the bundle: a shipped build has
+    # no settings file, so its modules would otherwise run at their defaults.
+    baked = (
+        '{"entries":{"pill_physics":{"physics.gravity_y":'
+        '{"value":{"float":-9.81},"source":"project"}}}}'
+    )
+    baked_source = generator.build_library_source(
+        "bundle_package",
+        "Bundle Project",
+        modules,
+        "native",
+        "../../example",
+        BUNDLE_DIRECTORY,
+        REPOSITORY_ROOT / "modules",
+        resolved_settings_json=baked,
+    )
+    expect(
+        "a bundle built with resolved settings carries them, and the project reads them",
+        "settings: Some(resolved_settings::JSON)," in baked_source
+        and 'pub const JSON: &str = r#"' + baked + '"#;' in baked_source,
+    )
+    expect(
+        "a build that resolved no settings says so",
+        "settings: None," in source,
+    )
+    expect(
+        "a payload the bundle cannot carry is refused",
+        raises(lambda: generator.build_resolved_settings_source('{"x": "#"}')),
+    )
     with tempfile.TemporaryDirectory() as temporary:
         project = Path(temporary)
         settings = project / generator.PROJECT_SETTINGS_FILE_NAME

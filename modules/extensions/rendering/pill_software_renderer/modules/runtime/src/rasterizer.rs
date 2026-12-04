@@ -57,15 +57,16 @@ use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
 use pill_engine::{Asset, AssetManager, Handle};
 use pill_renderer_api::lights::LightBlock;
-use pill_renderer_api::profile::{Filtering, RenderProfile};
 use pill_renderer_api::{
-    AssetKey, CullMode, PixelByteOrder, RenderInstance, RenderViewport, RendererError, ShadingTier,
+    AssetKey, CullMode, PixelByteOrder, RenderInstance, RenderViewport, RendererError,
 };
 use pill_rendering::assets::{Material, Mesh};
 use pill_rendering_core::instance::model_rows;
 use pill_rendering_core::materials;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{GeneratedProjectShader, Vec2, Vec3, Vec4};
+use pill_software_renderer_profile::ShadingTier;
+use pill_software_renderer_profile::{Filtering, RenderProfile};
 
 // Current crate
 use crate::framebuffer::{pack_rgb565_linear, surface_allocation_failed, Framebuffer};
@@ -485,7 +486,7 @@ impl SceneRasterizer {
     /// already applied, so a board that overrode one is followed rather than the
     /// profile as shipped. A renderer given no plan keeps drawing at its own
     /// tier, which is what a host without a target does.
-    pub fn set_plan(&mut self, plan: &pill_renderer_api::profile::ResolvedPlan) {
+    pub fn set_plan(&mut self, plan: &pill_software_renderer_profile::ResolvedPlan) {
         self.planned_tiers.clear();
         self.planned_tiers.extend(
             plan.materials

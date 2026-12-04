@@ -192,6 +192,8 @@ SHADER_CHECK_MANIFEST = (
     "shader_translator/Cargo.toml"
 )
 RESOLVED_PLAN_FILE = "resolved_plan.json"
+# The resolution a shipped build starts with, written beside the plan.
+BAKED_SETTINGS_FILE = "resolved_settings.json"
 # Where the generated bundle lives, and what the generator leaves there for this
 # build to emit: one request per shader the check kept, and the module directory
 # their generated code lands in.
@@ -1578,6 +1580,26 @@ def generate_bundle(request: BuildRequest) -> int:
             file=sys.stderr,
         )
         return refused
+    # The resolution the shipped build starts with. It is written beside the
+    # build's metadata and handed to the generator, which carries it into the
+    # bundle: a shipped build has no settings file, so this is how a module's
+    # runtime settings become the project's values on a device.
+    if request.project_root is None:
+        print("error: a shipping build needs a project", file=sys.stderr)
+        return 1
+    try:
+        baked = settings_tool.baked_settings(
+            request.repository_root,
+            request.project_root,
+            request.build_target or None,
+            request.local_project_settings,
+        )
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    settings_file = request.repository_root / "build" / "build_meta" / BAKED_SETTINGS_FILE
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    settings_file.write_text(baked + "\n", encoding="utf-8")
     generator_script = (
         request.repository_root / "devops" / "tools" / "generate_shipping_bundle.py"
     )
@@ -1593,6 +1615,10 @@ def generate_bundle(request: BuildRequest) -> int:
         command += ["--feature", feature]
     if request.local_project_settings:
         command.append("--local_project_settings")
+    command += [
+        "--resolved-settings",
+        os.path.relpath(settings_file, request.repository_root),
+    ]
     if request.build_target:
         # The target the build chose by name; the bundle carries it as constants
         # beside the logging section.

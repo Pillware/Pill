@@ -222,15 +222,15 @@ def main() -> int:
         expect(
             failures,
             "the bundle's profile literal carries the build's own tier and size",
-            "default_tier: pill_renderer_api::profile::ShadingTier::Gouraud" in literal
+            "default_tier: pill_software_renderer_profile::ShadingTier::Gouraud" in literal
             and "max_resolution: (240, 280)" in literal
             and "surface_budget_bytes: Some(262144)" in literal
-            and "pill_renderer_api::profile::RenderProfile {" in literal,
+            and "pill_software_renderer_profile::RenderProfile {" in literal,
         )
         expect(
             failures,
             "the bundle's profile literal carries the board's own capabilities",
-            "pill_renderer_api::profile::DoubleBuffering::PsramFramebuffer" in literal,
+            "pill_software_renderer_profile::DoubleBuffering::PsramFramebuffer" in literal,
         )
         expect(
             failures,
@@ -433,11 +433,20 @@ def main() -> int:
         answers = []
 
         class FakeCompleted:
-            def __init__(self, returncode):
+            def __init__(self, returncode, stdout=""):
                 self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = ""
+
+        # The settings resolution a bundle carries is asked for before the
+        # generator runs, and it is not what this suite is about: it answers
+        # with an empty payload rather than consuming one of the queued answers.
+        BAKED_SETTINGS = '{"entries":{}}'
 
         def fake_run(command, **kwargs):
             commands.append(command)
+            if "baked" in command:
+                return FakeCompleted(0, BAKED_SETTINGS)
             return FakeCompleted(answers.pop(0))
 
         # A project inside the repository, because the generator call takes a
@@ -491,14 +500,16 @@ def main() -> int:
                 built = build_module.generate_bundle(shipped)
             finally:
                 shutil.rmtree(scratch, ignore_errors=True)
+            # The settings resolution sits between the check and the
+            # generator, so the generator is the last command of the three.
             expect(
                 failures,
                 "a target that meets its requirements reaches the generator, with the plan",
                 built == 1
-                and len(commands) == 2
-                and "--resolved-plan" in commands[1]
+                and len(commands) == 3
+                and "--resolved-plan" in commands[2]
                 and build_module.RESOLVED_PLAN_FILE
-                in commands[1][commands[1].index("--resolved-plan") + 1],
+                in commands[2][commands[2].index("--resolved-plan") + 1],
             )
         finally:
             build_module.subprocess.run = real_run

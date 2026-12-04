@@ -121,6 +121,10 @@ PROJECT_SETTINGS_FILE_NAME = "project_settings.yaml"
 LOCAL_PROJECT_SETTINGS_FILE_NAME = "project_settings.local.yaml"
 # Set from `--local_project_settings`; every settings reader obeys it.
 INCLUDE_LOCAL_SETTINGS = False
+# The entries the host reads itself: `engine`, `host` and `editor`. They reach
+# the engine and the frontend before any module registers, so a baked payload
+# always carries them.
+HOST_SETTINGS_ENTRIES = ("engine", "host", "editor")
 PROJECT_MANIFEST_FILE_NAME = "Cargo.toml"
 # Where a native project's sources live; the generator scans them for the
 # `register` half of the project's entry point.
@@ -195,6 +199,10 @@ SHADER_RUNTIME_CRATE_DIRECTORY = (
     / "shader_runtime"
 )
 RENDERER_API_CRATE_DIRECTORY = Path("modules") / "rendering" / "pill_renderer_api"
+# What a target can draw, in the crate the renderer that draws under it owns.
+PROFILE_CRATE_DIRECTORY = (
+    Path("modules") / "extensions" / "rendering" / "pill_software_renderer" / "modules" / "profile"
+)
 # The renderer that draws a project's own shader from code the build generated
 # for it. A GPU renderer builds its own pipelines from the shader sources the
 # pack carries, so only the processor renderer takes a table.
@@ -830,20 +838,6 @@ def resolved_render_profile(project_root: Path, build_target):
         raise ValueError(f"the resolved render profile does not read: {error}")
 
 
-def build_static_profile_field(build_target, render_profile) -> str:
-    """The `profile:` value a bundle's `StaticRenderer` carries.
-
-    A device build carries its board's whole profile, with the target's own
-    limits already applied, so the renderer draws the board's numbers from the
-    first frame and parses nothing. A target that builds for the host has no
-    board and so no profile: the renderer keeps its own defaults, which is what
-    a desktop build wants.
-    """
-    if render_profile is None:
-        return "None"
-    return profile_literal(render_profile)
-
-
 def profile_literal(profile: dict) -> str:
     """One render profile as the `RenderProfile` literal a bundle builds.
 
@@ -853,7 +847,7 @@ def profile_literal(profile: dict) -> str:
     build links a renderer whose code would otherwise bring the names in.
     """
 
-    profile_api = "pill_renderer_api::profile"
+    profile_api = "pill_software_renderer_profile"
 
     def variant(field, value):
         type_name, spellings = PROFILE_VARIANTS[field]
@@ -900,7 +894,7 @@ def profile_literal(profile: dict) -> str:
         f"ray_tracing: {'true' if profile['ray_tracing'] else 'false'}",
     ]
     body = "".join(f"\n        {field}," for field in fields)
-    return f"Some({profile_api}::RenderProfile {{" + body + "\n    })"
+    return f"{profile_api}::RenderProfile {{" + body + "\n    }}"
 
 
 def build_build_target_source(build_target) -> str:
@@ -953,6 +947,76 @@ def load_resolved_plan(root: Path, path: str) -> str:
     if not plan.is_file():
         raise ValueError(f"the resolved plan {plan} does not exist")
     return plan.read_text(encoding="utf-8").strip()
+
+
+def load_resolved_settings(root: Path, path: str) -> str:
+    """Returns the resolved settings' JSON, or "" when the build carries none.
+
+    A path that names no file is an error rather than an empty payload: a build
+    that meant to bake a project's settings and did not would ship a game whose
+    modules run at their declared defaults.
+    """
+    if not path:
+        return ""
+    settings = Path(path)
+    if not settings.is_absolute():
+        settings = root / settings
+    if not settings.is_file():
+        raise ValueError(f"the resolved settings {settings} do not exist")
+    return settings.read_text(encoding="utf-8").strip()
+
+
+def settings_for_linked_entries(settings_json, modules, renderer) -> str:
+    """Keeps the resolved entries this build links, and drops the rest.
+
+    A project lists what a development run loads; a shipped build links a subset
+    of it - a renderer a headless build does not draw with, a module the target
+    turns off. The resolution covers every entry the project's file mentions, so
+    the payload is narrowed to the entries the binary carries, plus the three the
+    host reads itself. What is left is exactly what startup can apply, and the
+    game then has nothing to warn about.
+    """
+    if not settings_json:
+        return ""
+    document = json.loads(settings_json)
+    linked = set(modules)
+    if renderer:
+        linked.add(renderer)
+    linked.update(HOST_SETTINGS_ENTRIES)
+    entries = document.get("entries") or {}
+    document["entries"] = {
+        entry: values for entry, values in entries.items() if entry in linked
+    }
+    return json.dumps(document, indent=None, separators=(",", ":"))
+
+
+def build_resolved_settings_source(settings_json) -> str:
+    """Renders the `resolved_settings` module a bundle carries, or "" for none.
+
+    `settings_json` is what `pill_settings baked` printed, or None when the build
+    baked no settings. It travels as JSON for the same reason the plan does: the
+    values keep their exact kinds, and the bundle names no engine type for them.
+    The engine's own reader parses it at startup, after the modules have
+    registered.
+    """
+    if not settings_json:
+        return ""
+    if '"#' in settings_json:
+        raise ValueError(
+            "the resolved settings hold `\"#`, which the bundle cannot carry"
+        )
+    return "\n".join(
+        [
+            "/// The settings this build resolved, which the game applies at start.",
+            "///",
+            "/// Every value with the layer that set it, as JSON: a shipped build",
+            "/// has no settings file, so this is where a project's values reach it.",
+            "pub mod resolved_settings {",
+            "    /// The resolution, as the settings tool wrote it.",
+            '    pub const JSON: &str = r#"' + settings_json + '"#;',
+            "}",
+        ]
+    )
 
 
 def build_resolved_plan_source(plan_json) -> str:
@@ -1407,7 +1471,8 @@ def build_cargo_manifest(
     renderer_features=None,
     packs_assets: bool = False,
     shader_modules=None,
-    names_renderer_api: bool = False,
+    has_profile_literal: bool = False,
+    names_renderer_api=None,
 ) -> str:
     """Builds the generated bundle's Cargo.toml text.
 
@@ -1417,12 +1482,18 @@ def build_cargo_manifest(
     `renderer_features` is the feature names this build turns on in it, from
     `renderer_features_for_link`.
     `packs_assets` adds the asset packer the bundle's build script runs.
+    `has_profile_literal` says the build writes the target's profile into its
+    source, from `resolved_render_profile`.
     `names_renderer_api` adds the contract crate the generated profile literal
-    and the project-shader table are written against.
+    and the project-shader table are written against. It defaults to whether
+    this build has either, so a caller cannot forget it.
     `shader_modules` is one `(module, shader_name)` pair per project shader this
     build generated code for; the bundle then depends on the crate its table is
     typed with.
     """
+    profile_literal = has_profile_literal
+    if names_renderer_api is None:
+        names_renderer_api = bool(shader_modules)
     lines = [
         "[package]",
         f'name = "{BUNDLE_CRATE_NAME}"',
@@ -1447,10 +1518,17 @@ def build_cargo_manifest(
             "pill_shader_runtime = { path = "
             f'"{manifest_relative_path(bundle_directory, root / SHADER_RUNTIME_CRATE_DIRECTORY)}" }}'
         )
+    if profile_literal:
+        # The crate the profile literal's values are typed with: the renderer that
+        # draws under a profile owns its vocabulary, so the bundle names that crate.
+        lines.append(
+            "pill_software_renderer_profile = { path = "
+            f'"{manifest_relative_path(bundle_directory, root / PROFILE_CRATE_DIRECTORY)}" }}'
+        )
     if names_renderer_api:
-        # The renderer contract: the profile the bundle builds as a literal, and
-        # the window and future an attach entry point names. Written fully
-        # qualified in the generated source, so the crate has to be here by name.
+        # The renderer contract: the window and future an attach entry point
+        # names. Written fully qualified in the generated source, so the crate
+        # has to be here by name.
         lines.append(
             "pill_renderer_api = { path = "
             f'"{manifest_relative_path(bundle_directory, root / RENDERER_API_CRATE_DIRECTORY)}" }}'
@@ -1650,6 +1728,7 @@ def build_library_source(
     build_target=None,
     render_profile=None,
     resolved_plan_json: str = "",
+    resolved_settings_json: str = "",
     shader_modules=None,
 ) -> str:
     """Builds the generated bundle's src/lib.rs text.
@@ -1664,10 +1743,13 @@ def build_library_source(
     an embedded one.
     `render_profile` is the selected build's render profile with the board and
     the target's own limits already applied, from `resolved_render_profile`, or
-    None when the build names no board that draws; the bundle then builds it as
-    a literal, so no field is filled in at run time.
+    None when the build names no board that draws; the bundle then hands it to
+    the renderer it links, which configures itself from it.
     `resolved_plan_json` is the plan the capability check wrote, or "" when the
     build ran no check.
+    `resolved_settings_json` is the resolution the build starts with, from
+    `pill_settings baked`, or "" for a build that carries none; the bundle then
+    embeds it and the game applies the project's values at startup.
     `shader_modules` is one `(module, shader_name)` pair per project shader this
     build generated code for, from the plan; the bundle then carries the table
     the renderer looks a project shader up in, and attaches through the
@@ -1814,11 +1896,16 @@ def build_library_source(
                 "",
             ]
         attach_entry = "project_shader_attach" if takes_table else f"{renderer}::attach"
+        # The profile stays inside the renderer that draws under it: this build
+        # hands it over once, before anything attaches, and the frontend never
+        # names it. A GPU renderer reads its own limits from its device and takes
+        # none.
+        if render_profile is not None and renderer == PROJECT_SHADER_RENDERER:
+            lines.append(f"    {renderer}::set_build_profile({profile_literal(render_profile)});")
         lines += [
             "    Some(StaticRenderer {",
             f"        init: {renderer}::register,",
             f"        attach: {attach_entry},",
-            f"        profile: {build_static_profile_field(build_target, render_profile)},",
             "    })",
         ]
     else:
@@ -1842,6 +1929,9 @@ def build_library_source(
     plan_source = build_resolved_plan_source(resolved_plan_json)
     if plan_source:
         lines += ["", plan_source]
+    settings_source = build_resolved_settings_source(resolved_settings_json)
+    if settings_source:
+        lines += ["", settings_source]
     lines += [
         "",
         "/// The complete shipping project: modules first, then the project.",
@@ -1868,6 +1958,11 @@ def build_library_source(
             else "        asset_pack_url: None,"
         ),
         "        logging: LOGGING,",
+        (
+            "        settings: Some(resolved_settings::JSON),"
+            if resolved_settings_json
+            else "        settings: None,"
+        ),
         f"        debug_draw: {'true' if debug_draw else 'false'},",
         f"        frame_breakdown: {'true' if frame_breakdown else 'false'},",
         (
@@ -2087,6 +2182,7 @@ def main() -> int:
     rid = "win-x64"
     build_target_name = ""
     resolved_plan_path = ""
+    resolved_settings_path = ""
     positional = []
     index = 0
     while index < len(arguments):
@@ -2146,6 +2242,17 @@ def main() -> int:
             resolved_plan_path = arguments[index]
         elif argument.startswith("--resolved-plan="):
             resolved_plan_path = argument[len("--resolved-plan=") :]
+        elif argument == "--resolved-settings":
+            # The resolution the build starts with: every module's runtime
+            # settings, as the tool resolved them, which the bundle carries so a
+            # shipped game reads its project's values instead of the defaults.
+            index += 1
+            if index >= len(arguments):
+                print("error: --resolved-settings requires a path", file=sys.stderr)
+                return 2
+            resolved_settings_path = arguments[index]
+        elif argument.startswith("--resolved-settings="):
+            resolved_settings_path = argument[len("--resolved-settings=") :]
         elif argument == "--rid":
             index += 1
             if index >= len(arguments):
@@ -2401,6 +2508,15 @@ def main() -> int:
     shader_modules = [
         (shader_module_name(name), name) for name in plan_shader_names(resolved_plan_json)
     ]
+    # The settings this build resolved, which the game applies at startup: a
+    # shipped build has no settings file, so the values travel with the binary.
+    # Only the entries it links are carried - the rest of the project's list is
+    # what a development run loads.
+    resolved_settings_json = settings_for_linked_entries(
+        load_resolved_settings(root, resolved_settings_path),
+        modules,
+        linked_renderer,
+    )
     # The build the line selected was resolved above; the profile it draws with
     # is the renderer's, with the board's own numbers already applied.
     render_profile = resolved_render_profile(project_root, selected_target)
@@ -2416,7 +2532,7 @@ def main() -> int:
         renderer_features=link_features,
         packs_assets=packs_assets,
         shader_modules=shader_modules,
-        names_renderer_api=bool(shader_modules) or render_profile is not None,
+        has_profile_literal=render_profile is not None,
     )
     library_source = build_library_source(
         package_name,
@@ -2438,6 +2554,7 @@ def main() -> int:
         build_target=selected_target,
         render_profile=render_profile,
         resolved_plan_json=resolved_plan_json,
+        resolved_settings_json=resolved_settings_json,
         shader_modules=shader_modules,
     )
     wrote_manifest = write_if_changed(

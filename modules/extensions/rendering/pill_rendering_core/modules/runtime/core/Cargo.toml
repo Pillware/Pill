@@ -26,6 +26,10 @@ pill_engine = { path = "../../../../../../engine/pill_engine" }
 # The renderer contract: the frame a renderer fills, the camera it draws
 # through, and the pick and preview requests it answers.
 pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
+
+# The shading tiers a material asks for: the processor renderer's vocabulary,
+# in the crate that draws under it.
+pill_software_renderer_profile = { path = "../../../../pill_software_renderer/modules/profile" }
 # The rendering data: the components and the assets the frame is built from.
 pill_rendering = { path = "../data" }
 glam = { version = "0.33", features = ["serde", "bytemuck"] }

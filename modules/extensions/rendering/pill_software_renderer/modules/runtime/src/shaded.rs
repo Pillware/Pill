@@ -42,7 +42,7 @@ use pill_core::math::Matrix4f;
 #[cfg(feature = "interpreter")]
 use pill_dev_interpreter::{Globals, Program, Resource, Value};
 use pill_renderer_api::lights::LightBlock;
-use pill_renderer_api::{CullMode, RenderViewport, ShadingTier};
+use pill_renderer_api::{CullMode, RenderViewport};
 #[cfg(feature = "interpreter")]
 use pill_rendering_core::materials;
 use pill_shader_generated::{lambert, simple_lit, toon, unlit, GeneratedShader};
@@ -50,6 +50,7 @@ use pill_shader_runtime::{
     FragmentInput, GeneratedProjectShader, Lane, Mat4, Quad, Texture2d, Vec2, Vec3, Vec4,
     QUAD_LANES,
 };
+use pill_software_renderer_profile::ShadingTier;
 
 // Current crate
 use crate::framebuffer::{pack_rgb565_linear, Framebuffer};

@@ -190,8 +190,9 @@ pub unsafe fn attach(
     height: u32,
 ) -> pill_renderer_api::AttachFuture {
     Box::pin(async move {
-        let renderer =
+        let mut renderer =
             SoftwareRenderer::try_new(renderer::panel_for_attach(window, width, height))?;
+        renderer.configure_from_build();
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
     })
 }
@@ -222,6 +223,7 @@ pub unsafe fn attach_with_project_shaders(
     Box::pin(async move {
         let mut renderer =
             SoftwareRenderer::try_new(renderer::panel_for_attach(window, width, height))?;
+        renderer.configure_from_build();
         renderer.set_project_shaders(shaders);
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
     })

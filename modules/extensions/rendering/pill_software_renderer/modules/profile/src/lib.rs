@@ -1,5 +1,5 @@
 //! What a target can draw: the profile vocabulary, and the checker that decides
-//! what one target may run.
+//! what one target may run, for the processor renderer.
 //!
 //! # Responsibilities
 //!
@@ -13,23 +13,22 @@
 //!
 //! # Design
 //!
+//! The profile belongs to the renderer that draws under it, not to the contract
+//! every renderer implements: the contract carries the frame and the frame's
+//! vocabulary, and this crate carries what the processor renderer may draw with.
+//! A renderer reads its profile inside its own image; the frontend never names
+//! one.
+//!
 //! A profile is data and nothing else: no device is asked, no adapter is
 //! queried. The numbers themselves are not in this crate. A board folder holds
-//! its board's whole profile, out of that board's settings, the build and the host
-//! read it from there, and a bundle carries the resolved profile as a value -
-//! so no board's limits are written twice and no crate has to look a profile up
-//! by name.
+//! its board's whole profile, out of that board's settings, the build and the
+//! host read it from there, and a bundle hands the resolved profile to the
+//! renderer it links - so no board's limits are written twice and no crate has
+//! to look a profile up by name.
 //!
 //! A renderer loaded as a module builds these values inside its own image, which
 //! a reload unmaps, so every field is owned - a `String`, a `Vec`, a number -
 //! and never a `&'static str`.
-//!
-//! A budget nobody has measured stays `None` rather than becoming zero: a board
-//! that has not reported its free heap is not a board with no room.
-//!
-//! A profile never refuses anything itself. It says what it allows, and
-//! [`Fallback`] says which substitute each refusal may take; whether a target
-//! degrades or refuses is the target's own [`UnsupportedPolicy`].
 
 // Standard library
 use core::fmt;
@@ -433,10 +432,10 @@ pub struct RenderProfile {
     /// The tier a material without its own request draws at.
     pub default_tier: ShadingTier,
     /// The kinds of pass the target can run.
-    pub pass_kinds: Vec<crate::frame::PassKind>,
+    pub pass_kinds: Vec<pill_renderer_api::frame::PassKind>,
     /// The smallest downscale a fullscreen pass may run at: 1 for any, 2 for
     /// half resolution or less. Ignored when `pass_kinds` has no
-    /// [`crate::frame::PassKind::Fullscreen`].
+    /// [`pill_renderer_api::frame::PassKind::Fullscreen`].
     pub fullscreen_downscale_at_least: u8,
     /// The offscreen colour formats the target can render into, ascending by
     /// precision; empty when it can afford no offscreen target.
@@ -688,7 +687,7 @@ pub struct PassRequirement {
     /// The pass, as a project-relative path.
     pub asset: String,
     /// What it draws.
-    pub kind: crate::frame::PassKind,
+    pub kind: pill_renderer_api::frame::PassKind,
     /// The colour target it renders into, if it renders off screen.
     pub target: Option<OffscreenTarget>,
     /// The scale it renders at, relative to the target surface; 1 is full
@@ -1014,7 +1013,7 @@ impl TargetLimits {
         plan: &mut ResolvedPlan,
     ) {
         let kind_allowed = self.profile.pass_kinds.contains(&pass.kind);
-        if pass.kind == crate::frame::PassKind::Skybox
+        if pass.kind == pill_renderer_api::frame::PassKind::Skybox
             && (self.profile.skybox != SkyboxSupport::PerPixel || !kind_allowed)
         {
             let outcome = self.outcome_for(Fallback::SkyboxToClearColour);
@@ -1034,7 +1033,7 @@ impl TargetLimits {
             );
             return;
         }
-        if pass.kind == crate::frame::PassKind::Fullscreen {
+        if pass.kind == pill_renderer_api::frame::PassKind::Fullscreen {
             let scale_ok =
                 pass.scale <= 1.0 / f32::from(self.profile.fullscreen_downscale_at_least.max(1));
             if !kind_allowed || !scale_ok {
@@ -1352,14 +1351,14 @@ impl TargetLimits {
             );
             return;
         }
-        if scene.directional_lights > crate::lights::DIRECTIONAL_LIGHT_CAPACITY {
+        if scene.directional_lights > pill_renderer_api::lights::DIRECTIONAL_LIGHT_CAPACITY {
             report.push(
                 &scene.asset,
                 CapabilityOutcome::Refused,
                 format!(
                     "{} directional lights, capacity {}",
                     scene.directional_lights,
-                    crate::lights::DIRECTIONAL_LIGHT_CAPACITY
+                    pill_renderer_api::lights::DIRECTIONAL_LIGHT_CAPACITY
                 ),
             );
             return;
@@ -1415,7 +1414,7 @@ mod tests {
             name: "limited".to_string(),
             tiers: vec![ShadingTier::Flat, ShadingTier::Gouraud],
             default_tier: ShadingTier::Flat,
-            pass_kinds: vec![crate::frame::PassKind::Geometry],
+            pass_kinds: vec![pill_renderer_api::frame::PassKind::Geometry],
             fullscreen_downscale_at_least: 1,
             offscreen_formats: Vec::new(),
             offscreen_memory: OffscreenMemory::Unavailable,
@@ -1459,8 +1458,8 @@ mod tests {
         RenderProfile {
             name: "psram".to_string(),
             pass_kinds: vec![
-                crate::frame::PassKind::Geometry,
-                crate::frame::PassKind::Fullscreen,
+                pill_renderer_api::frame::PassKind::Geometry,
+                pill_renderer_api::frame::PassKind::Fullscreen,
             ],
             fullscreen_downscale_at_least: 2,
             offscreen_formats: vec![OffscreenFormat::Rgba8],
@@ -1491,9 +1490,9 @@ mod tests {
             tiers: ShadingTier::ALL.to_vec(),
             default_tier: ShadingTier::PerPixel,
             pass_kinds: vec![
-                crate::frame::PassKind::Geometry,
-                crate::frame::PassKind::Fullscreen,
-                crate::frame::PassKind::Skybox,
+                pill_renderer_api::frame::PassKind::Geometry,
+                pill_renderer_api::frame::PassKind::Fullscreen,
+                pill_renderer_api::frame::PassKind::Skybox,
             ],
             fullscreen_downscale_at_least: 1,
             offscreen_formats: vec![OffscreenFormat::Rgba8, OffscreenFormat::Rgba16f],
@@ -1770,7 +1769,7 @@ mod tests {
     fn a_skybox_a_profile_cannot_draw_becomes_a_clear_colour() {
         let pass = Requirement::Pass(PassRequirement {
             asset: "passes/sky.render_pass".to_string(),
-            kind: crate::frame::PassKind::Skybox,
+            kind: pill_renderer_api::frame::PassKind::Skybox,
             target: None,
             scale: 1.0,
             extra_outputs: 0,
@@ -1797,7 +1796,7 @@ mod tests {
     fn a_fullscreen_pass_needs_an_opt_in_to_be_skipped() {
         let pass = Requirement::Pass(PassRequirement {
             asset: "passes/tonemap.render_pass".to_string(),
-            kind: crate::frame::PassKind::Fullscreen,
+            kind: pill_renderer_api::frame::PassKind::Fullscreen,
             target: None,
             scale: 1.0,
             extra_outputs: 0,
@@ -1832,7 +1831,7 @@ mod tests {
             "desktop",
             &[Requirement::Pass(PassRequirement {
                 asset: "passes/bloom_prefilter.render_pass".to_string(),
-                kind: crate::frame::PassKind::Fullscreen,
+                kind: pill_renderer_api::frame::PassKind::Fullscreen,
                 target: Some(OffscreenTarget {
                     name: "bloom_half".to_string(),
                     format: OffscreenFormat::Rgba8,
@@ -1860,7 +1859,7 @@ mod tests {
     fn an_hdr_target_needs_an_opt_in() {
         let pass = Requirement::Pass(PassRequirement {
             asset: "passes/bloom.render_pass".to_string(),
-            kind: crate::frame::PassKind::Fullscreen,
+            kind: pill_renderer_api::frame::PassKind::Fullscreen,
             target: Some(OffscreenTarget {
                 name: "bloom".to_string(),
                 format: OffscreenFormat::Rgba16f,
@@ -1984,7 +1983,7 @@ mod tests {
                 }),
                 Requirement::Pass(PassRequirement {
                     asset: "passes/mrt.render_pass".to_string(),
-                    kind: crate::frame::PassKind::Geometry,
+                    kind: pill_renderer_api::frame::PassKind::Geometry,
                     target: None,
                     scale: 1.0,
                     extra_outputs: 2,

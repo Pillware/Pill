@@ -139,7 +139,12 @@ impl fmt::Display for SettingKind {
 // =============================================================================
 
 /// One setting's value, in the plain form a resolved setting is stored in.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The serde derives are for a shipped build's payload, which carries the
+/// resolution as JSON: the variant name is the kind, so a value keeps its kind
+/// across the trip (`{"integer": 3}` stays an integer).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SettingsValue {
     /// On or off.
     Bool(bool),
@@ -879,9 +884,15 @@ pub struct ModuleSettingsRegistration {
 // =============================================================================
 
 /// Where a resolved value came from.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// The serde derives are for a shipped build's payload: a baked value keeps the
+/// layer that set it, so a shipped run reports provenance the way a development
+/// run does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SettingSource {
     /// The declared default.
+    #[default]
     Default,
     /// A board folder's `pill_software_renderer.yaml`, under the board's name.
     Board(String),
@@ -1048,6 +1059,14 @@ impl ResolvedSettings {
     }
 
     fn insert(&mut self, entry: &str, path: &str, value: ResolvedValue) {
+        self.set(entry, path, value)
+    }
+
+    /// Puts one value in `entry` at `path`, replacing what was there.
+    ///
+    /// A resolution fills itself through this, and a shipped build reads its
+    /// baked values in the same way, so the two hold their values alike.
+    pub fn set(&mut self, entry: &str, path: &str, value: ResolvedValue) {
         self.entries
             .entry(entry.to_string())
             .or_default()
@@ -1504,9 +1523,9 @@ pub struct SettingsLayer<'a> {
     /// Whether this layer is a build's overlay - `<frontend>.general` or one
     /// named target - rather than the base document or a board folder.
     ///
-    /// An overlay describes a shipped build, so it may only set what a build
-    /// reads: a cargo feature or an entry's `enabled` switch. A runtime value
-    /// written there would take effect only once a build bakes it.
+    /// An overlay describes a shipped build, which carries and bakes the
+    /// resolution it was built with, so a runtime value written there is legal:
+    /// the bundle bakes it and the game applies it at startup.
     pub overlay: bool,
 }
 
@@ -1888,28 +1907,14 @@ fn resolve_setting(
         };
     }
 
-    // Step 2: the highest layer that sets the path wins, unless the layer may
-    // not set that value: an overlay describes a shipped build, so it writes
-    // only what a build reads - a cargo feature, or the entry's switch - and
-    // a runtime value written there is reported instead of half-applied.
-    let mut refusal = None;
+    // Step 2: the highest layer that sets the path wins. An overlay is a layer
+    // like the others, so a value a build's overlay writes is the value the
+    // build carries and bakes - a module's runtime setting included.
+    let refusal = None;
     for layer in layers.iter().rev() {
         let Some(value) = layer.document.value_at(module, &path) else {
             continue;
         };
-        if layer.overlay && !overlay_may_set(module, spec) {
-            if refusal.is_none() {
-                refusal = Some(SettingsDiagnostic::new(
-                    full_path.clone(),
-                    format!(
-                        "{} sets a runtime value; a shipped build bakes only the build-time \
-                         values an overlay writes, so this one is ignored",
-                        layer.source
-                    ),
-                ));
-            }
-            continue;
-        }
         return match accept(spec, value) {
             Ok(value) => (
                 ResolvedValue {
@@ -1939,20 +1944,6 @@ fn resolve_setting(
         },
         refusal,
     )
-}
-
-/// Whether an overlay layer may set this value.
-///
-/// A build's overlay says how a shipped build differs: the cargo features it
-/// turns on, which entries it loads, and the settings the host itself reads
-/// (`engine:`, `host:`, `editor:`), which the bundle writes into a shipped
-/// build. A module's runtime settings take effect inside the module, in code an
-/// overlay never reaches, so they wait for a build that bakes them.
-fn overlay_may_set(module: &str, spec: &SettingView<'_>) -> bool {
-    if spec.timing == ApplyTiming::Build || (spec.group.is_empty() && spec.key == ENABLED_KEY) {
-        return true;
-    }
-    is_host_entry(module)
 }
 
 /// Whether an entry is one of the three the host reads itself: `engine`,

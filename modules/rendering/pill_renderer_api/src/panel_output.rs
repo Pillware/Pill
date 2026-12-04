@@ -217,6 +217,38 @@ impl Resource for PanelOutputSlot {
 }
 
 // =============================================================================
+// PanelHandover
+// =============================================================================
+
+/// How a renderer hands its frames to a panel output.
+///
+/// The renderer decides this from the profile its build carries, inside its own
+/// crate: the frontend asks, and the profile never crosses the contract.
+pub struct PanelHandover {
+    /// The renderer keeps a second framebuffer, so the frame it hands out is
+    /// never the one the panel was handed last.
+    pub overlaps: bool,
+    /// The renderer draws in bands, so the panel output takes one band at a
+    /// time instead of a whole frame.
+    pub strips: bool,
+}
+
+impl PanelHandover {
+    /// One whole frame at a time, waited for: what a renderer needs when it
+    /// keeps a single buffer.
+    pub const SINGLE: Self = Self {
+        overlaps: false,
+        strips: false,
+    };
+
+    /// The handover a renderer draws under: `overlaps` for a second
+    /// framebuffer, `strips` for a frame the panel takes in bands.
+    pub const fn new(overlaps: bool, strips: bool) -> Self {
+        Self { overlaps, strips }
+    }
+}
+
+// =============================================================================
 // StripHandover
 // =============================================================================
 

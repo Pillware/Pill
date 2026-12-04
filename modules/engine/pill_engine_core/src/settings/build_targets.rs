@@ -1108,7 +1108,7 @@ build_target_overrides:
     }
 
     #[test]
-    fn an_overlay_may_not_set_a_runtime_value() {
+    fn an_overlay_may_set_a_runtime_value_a_build_bakes() {
         let file = project(
             r#"
 build_target_overrides:
@@ -1128,10 +1128,10 @@ build_target_overrides:
         assert_eq!(
             resolved.value("pill_software_renderer", "runtime.watch"),
             Some(&ResolvedValue {
-                value: SettingsValue::Bool(false),
-                source: SettingSource::Default,
+                value: SettingsValue::Bool(true),
+                source: SettingSource::Target("standalone.desktop_rt".to_string()),
             }),
-            "the runtime value stays at its default"
+            "the overlay's runtime value is the value the build carries"
         );
         let reported: Vec<String> = resolved
             .diagnostics()
@@ -1139,10 +1139,10 @@ build_target_overrides:
             .map(|diagnostic| diagnostic.to_string())
             .collect();
         assert!(
-            reported
+            !reported
                 .iter()
-                .any(|message| message.contains("runtime.watch") && message.contains("ignored")),
-            "{reported:?}"
+                .any(|message| message.contains("runtime.watch")),
+            "a runtime value an overlay sets is not reported: {reported:?}"
         );
     }
 

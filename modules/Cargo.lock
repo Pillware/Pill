@@ -2700,6 +2700,7 @@ dependencies = [
  "pill_engine",
  "pill_renderer_api",
  "pill_rendering",
+ "pill_software_renderer_profile",
  "pill_ui_frame",
 ]
 
@@ -2758,6 +2759,7 @@ dependencies = [
  "pill_renderer_api",
  "pill_settings",
  "pill_shader_runtime",
+ "pill_software_renderer_profile",
  "serde_json",
  "serde_norway",
 ]
@@ -2780,7 +2782,17 @@ dependencies = [
  "pill_rendering_core",
  "pill_shader_generated",
  "pill_shader_runtime",
+ "pill_software_renderer_profile",
  "pill_ui_frame",
+]
+
+[[package]]
+name = "pill_software_renderer_profile"
+version = "0.1.0"
+dependencies = [
+ "pill_renderer_api",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

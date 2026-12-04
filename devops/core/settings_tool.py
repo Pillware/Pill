@@ -139,6 +139,31 @@ def resolved_value(resolved: dict, path: str):
     return entry.get("value") if isinstance(entry, dict) else None
 
 
+def baked_settings(
+    root: Path,
+    project_root: Path,
+    build_target: Optional[str] = None,
+    read_local: bool = False,
+) -> str:
+    """One build's whole resolution, as the JSON a shipping bundle carries.
+
+    This is the resolution a shipped build starts with: the values the build
+    agreed to, each with the layer that set it, so the game needs no settings
+    file and no second resolver.
+
+    Raises ValueError when the resolution reported anything a shipped build
+    cannot carry - an unknown key, or a value its declaration refused - because
+    a shipped artifact must not silently ignore what its project wrote.
+    """
+    arguments = [
+        "baked",
+        "--project",
+        str(project_root),
+        *build_target_arguments(build_target, read_local),
+    ]
+    return run_settings_tool(arguments, root).strip()
+
+
 def run_settings_list(root: Path = REPOSITORY_ROOT) -> int:
     """Prints every setting a project's file accepts, with its default.
 

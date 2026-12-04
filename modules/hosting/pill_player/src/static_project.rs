@@ -43,7 +43,6 @@ use pill_core::info;
 use pill_core::telemetry::telemetry_target;
 use pill_engine::declarations::DeclarationBaseline;
 use pill_engine::{Engine, SystemOwner};
-use pill_renderer_api::profile::RenderProfile;
 
 // Current crate
 use crate::registration::{extension_owner, register_module, PROJECT_SCOPE};
@@ -140,14 +139,6 @@ pub struct StaticRenderer {
     /// module's own contract. This crate meets it by keeping the backend in a
     /// field declared before the window it was built on.
     pub attach: StaticRendererAttachFn,
-    /// The limits the build target gives this renderer, or `None` for a build
-    /// that named no target and for a target that builds for the host.
-    ///
-    /// The bundle carries the board's whole profile with the project's overrides
-    /// already applied, so the numbers live in one place - the board's own
-    /// settings - and the renderer draws them from the first frame without
-    /// parsing anything.
-    pub profile: Option<RenderProfile>,
 }
 
 /// `attach(window, width, height)`: a renderer backend being built on `window`.
@@ -194,6 +185,14 @@ pub struct StaticProject {
     /// The `logging:` section of the project's settings, as the bundle
     /// generator validated it; [`StaticLogging::NONE`] for none.
     pub logging: StaticLogging,
+    /// The settings this build resolved, as JSON, or `None` for a build that
+    /// baked none.
+    ///
+    /// This is how a module's runtime settings become the project's values: a
+    /// shipped build has no `project_settings.yaml`, so the resolution travels
+    /// in the binary and [`crate::settings`] applies it once the modules have
+    /// registered.
+    pub settings: Option<&'static str>,
     /// Whether debug drawing starts on: the settings' `engine.debug_draw`
     /// entry, `false` when absent. A system can still switch it at runtime.
     pub debug_draw: bool,
@@ -305,15 +304,11 @@ impl StaticProject {
             external = project_guard.is_some(),
             "project linked"
         );
-        // Step 3: The modules are up. A shipped build carries no
-        // `project_settings.yaml`, so every manager starts at its declared
-        // defaults; baking the project's values into the bundle is follow-up
-        // work, and until it lands a shipped build cannot tune them.
-        info!(
-            target: telemetry_target::LINK,
-            modules = self.modules.len(),
-            "[settings] a shipped build starts every module at its declared defaults"
-        );
+        // Step 3: The modules are up, so their settings are known: the
+        // resolution the build baked is applied now, through the same
+        // registration the development host uses. A module's manager then runs
+        // with the project's values rather than its declared defaults.
+        crate::settings::apply(engine, self.settings)?;
         Ok(project_guard)
     }
 }
@@ -499,6 +494,7 @@ pub(crate) fn test_project(backend: StaticProjectBackend) -> StaticProject {
         asset_pack: None,
         asset_pack_url: None,
         logging: StaticLogging::NONE,
+        settings: None,
         debug_draw: false,
         frame_breakdown: false,
         startup_scene: None,

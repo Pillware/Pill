@@ -16,7 +16,7 @@
 //! every pass kind, an offscreen target in either format, and one thread.
 
 // External crates
-use pill_renderer_api::profile::{
+use pill_software_renderer_profile::{
     DoubleBuffering, Filtering, OffscreenFormat, OffscreenMemory, RenderProfile, ShaderFeatures,
     ShadingTier, SkyboxSupport,
 };

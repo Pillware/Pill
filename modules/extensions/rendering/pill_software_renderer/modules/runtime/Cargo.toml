@@ -22,6 +22,10 @@ pill_engine = { path = "../../../../../engine/pill_engine" }
 # The renderer contract: the backend trait this crate implements, the frame it
 # draws, and the camera each surface draws through.
 pill_renderer_api = { path = "../../../../../rendering/pill_renderer_api" }
+
+# What this renderer may draw, its own crate: the tiers, the budgets and the
+# plan a build resolved for its board. Inside the image that draws under it.
+pill_software_renderer_profile = { path = "../profile" }
 # The rendering logic every renderer shares: frame building, the camera maths,
 # the model matrix and material reads by slot name. Plain functions, linked
 # into this image.

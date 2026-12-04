@@ -249,10 +249,13 @@ def run_project(line: dict, project: Path) -> int:
         page = [project_path, "--dev"]
         if line["editor"]:
             page.append("--editor")
+        # A page run is a development run: it carries the base settings, not a
+        # build's overlay, and never the uncommitted override.
         return web.main(
             page,
             output_directory=project / "build" / "web",
             print_command=line["print_command"],
+            read_local=False,
         )
     arguments = [repository_relative(project)]
     if line["editor"]:
@@ -276,10 +279,14 @@ def build_project(line: dict, project: Path, frontend: str) -> int:
             page.append("--editor")
         if line["no_wasm_opt"]:
             page.append("--no-wasm-opt")
+        # A shipped page carries the build's overlay, and the local override
+        # only when the caller asked for it.
         return web.main(
             page,
             output_directory=build.build_artifacts_directory(project),
             print_command=line["print_command"],
+            build_target=spelling,
+            read_local=line["local_project_settings"],
         )
     arguments = ["--project", str(project), "--target", spelling]
     if line["local_project_settings"]:

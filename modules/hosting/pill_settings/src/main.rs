@@ -6,6 +6,7 @@
 //!   documented YAML list.
 //! - `resolve` prints one project's resolved values with the source each came
 //!   from, as text or as JSON.
+//! - `baked` prints that resolution as the JSON a shipping bundle carries.
 //! - Finds the checkout it reads from, so the tools can run it from any folder.
 //!
 //! # Design
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 // External crates
-use pill_engine_core::{BuildTargetId, SettingsValue};
+use pill_engine_core::{BakedSettings, BuildTargetId, SettingsValue};
 
 // Current crate
 use pill_settings::index::SettingsIndex;
@@ -39,12 +40,15 @@ const USAGE: &str = "\
 usage:
   pill_settings list
   pill_settings resolve --project <dir> [--build-target <frontend>[.<name>]] [--local] [--json]
+  pill_settings baked --project <dir> [--build-target <frontend>[.<name>]] [--local]
   pill_settings profile --project <dir> --build-target <frontend>[.<name>] [--local]
 
 `list` prints every setting a project's settings file accepts, with its default.
 `resolve` prints one project's resolved values and where each came from;
 `--build-target` resolves the build that target describes, and without it the
 base documents are read, which is what a development run sees.
+`baked` prints that resolution as the JSON a shipping bundle carries, and fails
+when the resolution reported anything a shipped build must not ship with.
 `profile` prints that build's render profile as JSON, in the shape the bundle's
 literal and the capability check read; a build that names no board has none.";
 
@@ -98,7 +102,7 @@ impl Arguments {
                     return Err("`list` takes no project and no build target".to_string());
                 }
             }
-            "resolve" | "profile" => {
+            "resolve" | "baked" | "profile" => {
                 if parsed.project.is_none() {
                     return Err(format!("`{}` needs `--project <dir>`", parsed.command));
                 }
@@ -142,6 +146,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
             Ok(())
         }
         "resolve" => resolve(&root, &index, &arguments),
+        "baked" => baked(&root, &index, &arguments),
         "profile" => profile(&root, &index, &arguments),
         other => Err(format!("`{other}` is not a command")),
     }
@@ -182,6 +187,31 @@ fn profile(root: &Path, index: &SettingsIndex, arguments: &Arguments) -> Result<
     for diagnostic in resolution.settings.diagnostics() {
         eprintln!("warning: {diagnostic}");
     }
+    Ok(())
+}
+
+/// Prints the resolution a shipping bundle carries, as JSON.
+///
+/// A shipped build has no settings files, so this is the only place a project's
+/// values reach it. Anything the resolution reported stops the build here rather
+/// than shipping a value nobody used: a shipped artifact with a key it ignored
+/// is a bug its owner would find on the device instead.
+fn baked(root: &Path, index: &SettingsIndex, arguments: &Arguments) -> Result<(), String> {
+    let resolution = resolved(root, index, arguments)?;
+    let diagnostics = resolution.settings.diagnostics();
+    if !diagnostics.is_empty() {
+        for diagnostic in diagnostics {
+            eprintln!("error: {diagnostic}");
+        }
+        return Err(format!(
+            "the resolution reported {} setting(s) a shipped build cannot carry",
+            diagnostics.len()
+        ));
+    }
+    let settings =
+        BakedSettings::from_resolved(&resolution.settings, arguments.build_target.as_deref());
+    let json = settings.to_json()?;
+    println!("{json}");
     Ok(())
 }
 

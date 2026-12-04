@@ -54,6 +54,9 @@ mod render_window;
 mod rendering;
 /// Engine ownership and the frame every build runs.
 mod runtime;
+/// The settings a shipped build baked, applied once the modules have
+/// registered.
+mod settings;
 /// What a host reports and warms before the first frame: the machine report,
 /// the pool warm-up and the parallel options. The only module in this crate
 /// that differs per target.

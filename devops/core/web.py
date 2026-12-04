@@ -22,6 +22,10 @@
 #   `pill.py run --web` writes the project's `build/web`, the folder a person
 #   serves while working.
 #
+#   The project's settings travel in the module, as they do in every shipped
+#   build: the build resolves them (`pill_settings baked`) and the bundle
+#   embeds the result, so the page's project starts with the project's values.
+#
 #   The project's assets travel beside the page, not inside the module: the
 #   bundle's build script packs them, this module copies `assets.pillpack` next
 #   to `index.html`, and `pill_web` fetches and mounts it before the project
@@ -48,6 +52,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Current package
+from . import settings_tool
+
 # Locations, relative to the repository root.
 GENERATOR = Path("devops") / "tools" / "generate_shipping_bundle.py"
 PAGE_TEMPLATE = Path("devops") / "tools" / "web" / "index.html"
@@ -72,6 +79,8 @@ WEB_PACK_DIRECTORY = "pack"
 LICENSE_GENERATOR = Path("devops") / "tools" / "generate_third_party_licenses.py"
 LICENSE_GENERATOR_TOOL_MISSING = 3
 WEB_TARGET = "wasm32-unknown-unknown"
+# Where the build writes the resolution it hands the generator.
+RESOLVED_SETTINGS_FILE = Path("build") / "build_meta" / "resolved_settings.json"
 
 
 def repository_root() -> Path:
@@ -85,10 +94,19 @@ def run(command: list, working_directory: Path, environment=None) -> int:
     return subprocess.call(command, cwd=working_directory, env=environment)
 
 
-def main(argv=None, output_directory=None, print_command: bool = False) -> int:
+def main(
+    argv=None,
+    output_directory=None,
+    print_command: bool = False,
+    build_target=None,
+    read_local: bool = False,
+) -> int:
     """Builds the browser version of a project; returns the process exit code.
 
     `output_directory` is where the page, the module and the asset pack land.
+    `build_target` is the build whose overlay this page carries, or None for the
+    base settings a development preview reads; `read_local` lets the resolution
+    read the uncommitted override, which a released artifact never does.
     The caller decides: a build writes into the build's dated folder, a
     development run into the project's `build/web`. With `print_command`, the
     two commands it would run are printed and nothing is built.
@@ -148,6 +166,7 @@ def main(argv=None, output_directory=None, print_command: bool = False) -> int:
     generator_command = [sys.executable, root / GENERATOR, "--web"]
     if editor:
         generator_command += ["--editor", "--editor-frontend", editor_frontend]
+    generator_command += ["--resolved-settings", str(RESOLVED_SETTINGS_FILE)]
     generator_command.append(project_path)
     if print_command:
         # The two commands a web build runs, in the order it runs them.
@@ -163,6 +182,19 @@ def main(argv=None, output_directory=None, print_command: bool = False) -> int:
             )
         )
         return 0
+    # The resolution this page starts with is written beside the build's
+    # metadata: a browser build has no settings file either, so the values
+    # travel in the module.
+    try:
+        baked = settings_tool.baked_settings(
+            root, project_root, build_target, read_local
+        )
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    settings_file = root / RESOLVED_SETTINGS_FILE
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    settings_file.write_text(baked + "\n", encoding="utf-8")
     status = run(generator_command, root)
     if status != 0:
         return status

@@ -395,7 +395,8 @@ mod tests {
     fn an_edited_shader_draws_its_own_text() {
         use crate::shaded::{self, Draw, Shading};
         use pill_renderer_api::lights::LightBlock;
-        use pill_renderer_api::{CullMode, RenderViewport, ShadingTier};
+        use pill_renderer_api::{CullMode, RenderViewport};
+        use pill_software_renderer_profile::ShadingTier;
 
         let tint_line = "sampled_0.xyz * material_0.tint_0.xyz";
         let edited = UNLIT.replace(tint_line, "sampled_0.xyz");
@@ -488,9 +489,10 @@ mod tests {
         use super::*;
         use crate::shaded::{self, Draw, Shading};
         use pill_renderer_api::lights::{DirectionalLightBlock, LightBlock};
-        use pill_renderer_api::{CullMode, RenderViewport, ShadingTier};
+        use pill_renderer_api::{CullMode, RenderViewport};
         use pill_shader_generated::GeneratedShader;
         use pill_shader_runtime::Texture2d;
+        use pill_software_renderer_profile::ShadingTier;
 
         /// The one tolerance the corpus allows, in steps of an RGB565 channel.
         ///
