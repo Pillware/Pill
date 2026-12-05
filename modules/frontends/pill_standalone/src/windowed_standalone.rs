@@ -1,31 +1,34 @@
-//! The windowed run loop: a `winit` window, the renderer on it, and one frame
-//! per redraw.
+//! The windowed run loop: a `winit` window with the renderer attached, and
+//! the frames that window presents.
 //!
 //! # Responsibilities
 //!
-//! - Run the project in a `winit` window: create the window, attach the
+//! - Run the project in a `winit` window. Create the window, attach the
 //!   renderer, and forward window and device events.
-//! - Feed the run's input to the engine: keyboard and mouse from winit,
-//!   gamepads polled before every frame, and rumble played once the frame is
-//!   done.
+//! - Feed the run's input to the engine. Keyboard and mouse events come from
+//!   winit, gamepads are polled before every frame, and rumble is played once
+//!   the frame is done.
 //! - In a development build, start the optional second renderer surface
 //!   (`PILL_SECOND_VIEW=1`, [`SecondView`]).
-//! - Tear the run down between two log lines, so a crash inside the teardown
-//!   is visible in the log.
+//! - Tear the run down between two log lines, so a crash during teardown
+//!   shows as a missing closing line.
 //!
 //! # Design
 //!
-//! The loop is written against [`FrameDriver`], so the same code runs the
-//! development host and a shipped game; [`crate::posture`] provides each
-//! posture's project type, drivers and setup steps. Window-creation and setup
-//! failures are deferred until the event loop exits, and each is reported
-//! where it happens first. Input is forwarded through
-//! [`FrameDriver::push_input`] as `pill_input` translates it, the same
-//! translation the web uses.
+//! The loop is written against [`FrameDriver`], so the same code drives the
+//! development host and a shipped game. [`crate::posture`] supplies the
+//! project type, the drivers and the setup steps for the posture this binary
+//! was built with.
 //!
-//! This file is compiled only in a windowed build: `main.rs` declares it
-//! instead of `headless_standalone` while the `rendering` feature is on, which
-//! is why nothing here repeats that feature on each item.
+//! A setup or window failure is not returned from inside the loop. Each one
+//! is reported where it happens, then the loop is asked to exit, and `run`
+//! returns the failure after the loop has stopped. Input reaches the engine
+//! through [`FrameDriver::push_input`], translated by `pill_input`, which is
+//! the same translation the web frontends use.
+//!
+//! `main.rs` declares this module only when the `rendering` feature is on, in
+//! place of `headless_standalone`. That is why no item here repeats the
+//! feature on its own.
 
 // Standard library
 use std::sync::Arc;
@@ -42,7 +45,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 // Current crate
-use crate::error::{FrontendError, RunError};
+use crate::error::{RunError, WindowedFrontendError};
 use crate::posture;
 
 // =============================================================================
@@ -51,7 +54,7 @@ use crate::posture;
 
 /// Environment variable that opens a second window drawn as surface 1.
 #[cfg(feature = "development")]
-const SECOND_VIEW_ENVIRONMENT_VARIABLE: &str = "PILL_SECOND_VIEW";
+const SECOND_VIEW_ENABLED_ENVIRONMENT_VARIABLE: &str = "PILL_SECOND_VIEW";
 
 /// Environment variable that closes the second window after that many seconds.
 #[cfg(feature = "development")]
@@ -65,12 +68,12 @@ const SECOND_VIEW_SURFACE: pill_player::SurfaceId = pill_player::SurfaceId(1);
 // SecondView
 // =============================================================================
 
-/// The second renderer surface: the same scene drawn through a second camera
+/// The second renderer surface: the same scene, drawn through a second camera
 /// in a separate window.
 ///
 /// Its camera is a `CameraBinding::View`, which is plain data the driver
-/// holds, not an entity in the world, so the view needs nothing added to the
-/// project.
+/// holds rather than an entity in the world. The second view therefore needs
+/// nothing added to the project.
 #[cfg(feature = "development")]
 struct SecondView {
     /// The second window, kept alive while surface 1 draws on it.
@@ -96,6 +99,8 @@ struct WindowedApplication {
     windowed_driver: Option<posture::WindowedDriver>,
     /// The main window, once `resumed` has created it.
     window: Option<Arc<Window>>,
+    /// Whether the OS reports the main window as fully covered, so no frame is
+    /// drawn and no redraw is requested while it stays that way.
     occluded: bool,
     /// The first failure recorded inside the loop; returned after it exits.
     deferred_error: Option<RunError>,
@@ -113,7 +118,7 @@ impl WindowedApplication {
     /// the second view.
     fn open_second_view_if_requested(&mut self, event_loop: &ActiveEventLoop) {
         // Step 1: Leave unless the environment asked for the second view.
-        if std::env::var(SECOND_VIEW_ENVIRONMENT_VARIABLE).as_deref() != Ok("1") {
+        if std::env::var(SECOND_VIEW_ENABLED_ENVIRONMENT_VARIABLE).as_deref() != Ok("1") {
             return;
         }
         let Some(windowed_driver) = self.windowed_driver.as_mut() else {
@@ -141,8 +146,9 @@ impl WindowedApplication {
             report_failure("second view surface", &error);
             return;
         }
-        // Step 3: Show the same scene from higher up and further back, and
-        // record when to close the window if a deadline was given.
+        // Step 3: Point the second camera at the scene from a fixed position
+        // above and behind the origin, and record when to close the window if
+        // a deadline was given.
         windowed_driver.set_surface_camera(
             SECOND_VIEW_SURFACE,
             Some(pill_player::CameraBinding::View {
@@ -169,8 +175,8 @@ impl WindowedApplication {
         self.second_view = Some(SecondView { window, close_at });
     }
 
-    /// Route one event of the second window. It handles close and resize; its
-    /// redraws are drawn with the main window's frames.
+    /// Route one event of the second window. It handles close and resize only.
+    /// Its redraws are drawn together with the main window's frames.
     fn second_view_event(&mut self, event: WindowEvent) {
         let Some(windowed_driver) = self.windowed_driver.as_mut() else {
             return;
@@ -194,11 +200,11 @@ impl WindowedApplication {
 impl WindowedApplication {
     /// Present one frame while the window is still hidden, then reveal it.
     ///
-    /// The window opens holding a rendered frame, so the OS default white
-    /// startup background is never visible: `winit` has no way to set the
-    /// client area's background color instead. The frame is presented
-    /// synchronously because a hidden window never receives redraw requests
-    /// on Windows.
+    /// The window opens already holding a rendered frame, so the white
+    /// background the OS paints at startup is never visible. `winit` offers no
+    /// way to set that background color instead. The frame is presented
+    /// directly here because a hidden window never receives redraw requests on
+    /// Windows.
     fn present_first_frame_and_reveal(&mut self, event_loop: &ActiveEventLoop) {
         // Step 1: Do nothing until the window and the driver are ready.
         let Some(window) = self.window.clone() else {
@@ -234,10 +240,10 @@ impl WindowedApplication {
             return;
         };
 
-        // Step 2: Queue what happened since the last frame: the gamepad
-        // changes, since keyboard and mouse already arrived as window events.
-        // A development build also closes the second window here once its
-        // deadline has passed.
+        // Step 2: Queue the input that arrived since the last frame. Keyboard
+        // and mouse already came in as window events, so only the gamepads are
+        // polled here. A development build also closes the second window here
+        // once its deadline has passed.
         self.gamepads
             .poll(|input| windowed_driver.push_input(input));
         #[cfg(feature = "development")]
@@ -250,16 +256,15 @@ impl WindowedApplication {
             close_second_view(windowed_driver, &mut self.second_view, "its time is up");
         }
 
-        // Step 3: Advance simulation and rendering by one frame, play the
-        // rumble its systems asked for, and let the picking test read the frame
-        // it just drew.
+        // Step 3: Advance simulation and rendering by one frame, then play the
+        // rumble its systems asked for.
         match windowed_driver.run_frame() {
             Ok(()) => {
                 self.gamepads
                     .play_rumble(windowed_driver.take_rumble_requests());
 
                 // Step 4: Schedule the next redraw. The window title stays the
-                // project name; the frame statistics are logged by the runtime
+                // project name, and the runtime logs the frame statistics
                 // itself, under the project's own log settings.
                 //
                 // An occluded window presents nothing, so the loop waits for
@@ -282,20 +287,20 @@ impl WindowedApplication {
 impl ApplicationHandler for WindowedApplication {
     /// Create the native window and complete setup on resume.
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // A second resume stops here: the window half covers the success path,
-        // and the error half covers a failure that never reached a window, so
-        // setup is not repeated after it.
+        // A second resume stops here. The success path already stored the
+        // window, and a failure that never reached a window stored its error,
+        // so neither one runs setup again.
         if self.window.is_some() || self.deferred_error.is_some() {
             return;
         }
 
         // Step 1: Set the project up before creating any window. The first
         // development launch compiles the game, which takes tens of seconds,
-        // and a window created before that would show a blank surface for the
-        // whole time. `winit` only allows a window while the event loop is
-        // active, so setup cannot run before `resumed`.
-        let windowed_driver = match posture::setup_driver(self.project.clone()) {
-            Ok(windowed_driver) => windowed_driver,
+        // and a window created first would show a blank surface for that whole
+        // time. `winit` only allows a window while the event loop is active,
+        // so this setup cannot run before `resumed`.
+        let headless_driver = match posture::setup_driver(self.project.clone()) {
+            Ok(headless_driver) => headless_driver,
             Err(error) => {
                 report_failure("host setup", &error);
                 self.deferred_error = Some(error.into());
@@ -304,9 +309,8 @@ impl ApplicationHandler for WindowedApplication {
             }
         };
 
-        // Step 2: Create the native window, hidden. `present_first_frame_and_reveal`
-        // shows it holding its first frame, so the OS default white surface is
-        // never visible.
+        // Step 2: Create the native window, hidden.
+        // `present_first_frame_and_reveal` shows it holding its first frame.
         let window_attributes = Window::default_attributes()
             .with_title(self.project.name.to_owned())
             .with_inner_size(winit::dpi::LogicalSize::new(800.0, 600.0))
@@ -315,7 +319,7 @@ impl ApplicationHandler for WindowedApplication {
             Ok(window) => Arc::new(window),
             Err(source) => {
                 report_failure("window creation", &source);
-                self.deferred_error = Some(FrontendError::WindowCreation { source }.into());
+                self.deferred_error = Some(WindowedFrontendError::WindowCreation { source }.into());
                 event_loop.exit();
                 return;
             }
@@ -325,7 +329,7 @@ impl ApplicationHandler for WindowedApplication {
         // Step 3: Attach the renderer to the window. The project is already
         // set up, so the surface opens on a live world instead of a blank one.
         match posture::attach_renderer(
-            windowed_driver,
+            headless_driver,
             Arc::clone(&window),
             window_size.width,
             window_size.height,
@@ -349,7 +353,8 @@ impl ApplicationHandler for WindowedApplication {
 
     /// Route lifecycle, drawing and input events to the windowed driver.
     ///
-    /// An event of the second window goes to `second_view_event` instead.
+    /// In a development build, an event of the second window goes to
+    /// `second_view_event` instead.
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -449,11 +454,11 @@ fn close_second_view(
 
 /// Drop the frontend's state and log a line before and after it.
 ///
-/// The drop unmaps every module copy (in development) and drops the engine.
-/// This is the one step where the process can die without saying anything
-/// itself: a call into an already-unmapped image crashes natively. The two log
-/// lines bracket that step, so a crash inside the drop shows the first line
-/// and never the second.
+/// The drop releases the engine and the world the run built on it. In a
+/// development build, dropping the world runs drop functions that live in the
+/// project's module images, and a crash there ends the process with no
+/// message. The two log lines bracket the drop, so a crash inside it shows the
+/// first line and never the second.
 fn teardown_frontend_state<T>(frontend_state: T) {
     info!(target: telemetry_target::ENGINE, "Shutting down");
     drop(frontend_state);
@@ -470,11 +475,11 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
     // Step 1: Create the event loop, polling continuously so frames run as
     // fast as possible instead of waiting for user input.
     let event_loop =
-        EventLoop::new().map_err(|source| FrontendError::EventLoopCreation { source })?;
+        EventLoop::new().map_err(|source| WindowedFrontendError::EventLoopFailure { source })?;
     event_loop.set_control_flow(ControlFlow::Poll);
 
     // Step 2: Build the application state around the project.
-    let mut application = WindowedApplication {
+    let mut windowed_application = WindowedApplication {
         project,
         window: None,
         windowed_driver: None,
@@ -486,20 +491,19 @@ pub fn run(project: posture::ProjectSource) -> Result<(), RunError> {
     };
 
     // Step 3: Run the event loop until the window is closed, then tear the
-    // application down with the failure it recorded still held. The failure is
+    // application down, keeping the failure it recorded. The failure is
     // deliberately not reported here. Every path that records one reports it
-    // where it happens, before this teardown, because the drop unmaps the
-    // module images; a crash inside the drop would end the process before a
-    // report made here could reach the console.
-    let event_loop_result = event_loop.run_app(&mut application);
-    let deferred_error = application.deferred_error.take();
-    teardown_frontend_state(application);
+    // where it happens, before this teardown. A crash inside the drop would
+    // end the process before a report made here could reach the console.
+    let event_loop_result = event_loop.run_app(&mut windowed_application);
+    let deferred_error = windowed_application.deferred_error.take();
+    teardown_frontend_state(windowed_application);
 
     // Step 4: Return the first failure, so the event loop's own error cannot
     // hide the deferred one that explains it.
     if let Some(error) = deferred_error {
         return Err(error);
     }
-    event_loop_result.map_err(|source| FrontendError::EventLoopCreation { source })?;
+    event_loop_result.map_err(|source| WindowedFrontendError::EventLoopFailure { source })?;
     Ok(())
 }

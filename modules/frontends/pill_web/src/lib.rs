@@ -16,12 +16,12 @@
 //!
 //! The web counterpart of `pill_standalone`'s shipping posture, over the same
 //! `pill_player` and [`FrameDriver`]. Three things differ, all because the
-//! browser only does work when control returns to its event loop: the event
-//! loop is handed over with `spawn_app` instead of being run here, the
-//! renderer attach is a future spawned onto that loop instead of a call that
-//! blocks, and the asset pack is downloaded from beside the page instead of
-//! being embedded in the module, which the browser downloads whole. Frames
-//! start once the attach resolves.
+//! browser only does work when control returns to its event loop. The event
+//! loop is handed to the browser with `spawn_app` instead of being run here.
+//! The renderer attach is a future spawned onto that loop instead of a call
+//! that blocks. The asset pack is downloaded from beside the page instead of
+//! being embedded in the module, because the browser downloads the whole
+//! module at once. Frames start once the attach resolves.
 //!
 //! The browser editor frontend (`pill_web_editor`, under `modules/editor/`) is
 //! a separate crate that builds on this one's start-up and canvas helpers.
@@ -64,16 +64,38 @@ struct WebApplication {
     runtime: Option<Runtime>,
     /// The window on the canvas.
     window: Option<Arc<Window>>,
-    /// The frame driver once the renderer is attached: the project and its
-    /// renderer together. The attach future on the browser's event loop fills
-    /// it in.
-    driver: Rc<RefCell<Option<RenderingRuntime>>>,
+    /// The frame driver once the renderer is attached, holding the project and
+    /// its renderer together. The attach future on the browser's event loop
+    /// fills it in.
+    frame_driver: Rc<RefCell<Option<RenderingRuntime>>>,
+}
+
+impl WebApplication {
+    /// Run one frame and ask the browser for the next one.
+    ///
+    /// Does nothing until the renderer is attached. A failed frame is reported
+    /// and no further frame is requested, so the page stops on the error
+    /// instead of repeating it every frame.
+    fn redraw(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let mut frame_driver_borrow = self.frame_driver.borrow_mut();
+        let Some(frame_driver) = frame_driver_borrow.as_mut() else {
+            return;
+        };
+        match frame_driver.run_frame() {
+            Ok(()) => window.request_redraw(),
+            Err(error) => report_failure("frame render", &error),
+        }
+    }
 }
 
 impl ApplicationHandler for WebApplication {
     /// Create the canvas window and start attaching the renderer to it.
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Step 1: Only once: a later resume keeps the window that exists.
+        // Step 1: Take the project. It is only available once, so a later
+        // resume returns here and keeps any window already created.
         let Some(runtime) = self.runtime.take() else {
             return;
         };
@@ -90,17 +112,17 @@ impl ApplicationHandler for WebApplication {
                 return;
             }
         };
-        // The canvas's size as the page laid it out, in physical pixels. winit
-        // measures the canvas only when its resize observer reports, which can
-        // happen after the attach below.
+        // The size the page laid the canvas out at, in physical pixels. winit
+        // only learns the canvas's size when its resize observer reports,
+        // which can happen after the attach below.
         let canvas_laid_out_size = canvas_physical_size(&canvas);
         // Keyboard events only reach an element that can hold focus. Focusing
         // the canvas now saves the player a click before the first key works.
         let focus_target = canvas.clone();
-        let attributes = Window::default_attributes()
+        let window_attributes = Window::default_attributes()
             .with_canvas(Some(canvas))
             .with_focusable(true);
-        let window = match event_loop.create_window(attributes) {
+        let window = match event_loop.create_window(window_attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => return report_failure("canvas window creation", &error),
         };
@@ -123,27 +145,31 @@ impl ApplicationHandler for WebApplication {
         } else {
             canvas_laid_out_size
         };
-        let driver = Rc::clone(&self.driver);
+        let frame_driver = Rc::clone(&self.frame_driver);
         pill_core::platform::futures::spawn(async move {
-            let attach = pill_player::attach_renderer(runtime, Arc::clone(&window), width, height);
-            match attach.await {
+            let renderer_attach =
+                pill_player::attach_renderer(runtime, Arc::clone(&window), width, height);
+            match renderer_attach.await {
                 Ok(mut attached) => {
-                    // A resize that arrived during the attach went nowhere, so
+                    // A resize that arrived during the attach was dropped, so
                     // apply the canvas's size as winit measures it now. A zero
-                    // is not applied: winit has not measured the canvas yet,
-                    // and 0x0 reads as a minimized window.
-                    let window_size = window.inner_size();
-                    if window_size.width > 0
-                        && window_size.height > 0
-                        && (window_size.width, window_size.height) != (width, height)
+                    // is skipped, because winit has not measured the canvas
+                    // yet and a 0x0 surface reads as a minimized window.
+                    let window_size_after_attach = window.inner_size();
+                    if window_size_after_attach.width > 0
+                        && window_size_after_attach.height > 0
+                        && (
+                            window_size_after_attach.width,
+                            window_size_after_attach.height,
+                        ) != (width, height)
                     {
                         attached.resize_surface(
                             SurfaceId::PRIMARY,
-                            window_size.width,
-                            window_size.height,
+                            window_size_after_attach.width,
+                            window_size_after_attach.height,
                         );
                     }
-                    *driver.borrow_mut() = Some(attached);
+                    *frame_driver.borrow_mut() = Some(attached);
                     info!(target: telemetry_target::RENDERING, "renderer attached to the canvas");
                     window.request_redraw();
                 }
@@ -159,14 +185,14 @@ impl ApplicationHandler for WebApplication {
     /// and is dropped.
     fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         for input in translate_window_event(&event) {
-            if let Some(driver) = self.driver.borrow_mut().as_mut() {
-                driver.push_input(input);
+            if let Some(frame_driver) = self.frame_driver.borrow_mut().as_mut() {
+                frame_driver.push_input(input);
             }
         }
         match event {
             WindowEvent::Resized(size) => {
-                if let Some(driver) = self.driver.borrow_mut().as_mut() {
-                    driver.resize_surface(SurfaceId::PRIMARY, size.width, size.height);
+                if let Some(frame_driver) = self.frame_driver.borrow_mut().as_mut() {
+                    frame_driver.resize_surface(SurfaceId::PRIMARY, size.width, size.height);
                 }
             }
             WindowEvent::RedrawRequested => self.redraw(),
@@ -178,30 +204,9 @@ impl ApplicationHandler for WebApplication {
     /// than per window.
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let Some(input) = translate_device_event(&event) {
-            if let Some(driver) = self.driver.borrow_mut().as_mut() {
-                driver.push_input(input);
+            if let Some(frame_driver) = self.frame_driver.borrow_mut().as_mut() {
+                frame_driver.push_input(input);
             }
-        }
-    }
-}
-
-impl WebApplication {
-    /// Run one frame and ask the browser for the next one.
-    ///
-    /// Does nothing until the renderer is attached. A failed frame is reported
-    /// and no further frame is requested, so the page stops on the error
-    /// instead of repeating it every frame.
-    fn redraw(&mut self) {
-        let Some(window) = &self.window else {
-            return;
-        };
-        let mut driver = self.driver.borrow_mut();
-        let Some(driver) = driver.as_mut() else {
-            return;
-        };
-        match driver.run_frame() {
-            Ok(()) => window.request_redraw(),
-            Err(error) => report_failure("frame render", &error),
         }
     }
 }
@@ -212,8 +217,9 @@ impl WebApplication {
 
 /// Run `project` in the page's canvas with element id `canvas_id`.
 ///
-/// Returns once the event loop is handed to the browser; the game then runs on
-/// its animation frames. Every failure is reported to the browser console.
+/// Returns once the event loop is handed to the browser, and the game then
+/// runs on its animation frames. Every failure is reported to the browser
+/// console.
 pub fn run(project: StaticProject, canvas_id: &str) {
     let canvas_id = canvas_id.to_owned();
     start_project(project, move |runtime| {
@@ -228,7 +234,7 @@ pub fn run(project: StaticProject, canvas_id: &str) {
             canvas_id: canvas_id.clone(),
             runtime: Some(runtime),
             window: None,
-            driver: Rc::new(RefCell::new(None)),
+            frame_driver: Rc::new(RefCell::new(None)),
         });
     });
 }
@@ -236,12 +242,13 @@ pub fn run(project: StaticProject, canvas_id: &str) {
 /// Start `project` and pass its running [`Runtime`] to `launch`.
 ///
 /// Readable panics and console logging are set up first, because everything
-/// after them can fail. A project with an `asset_pack_url` keeps its assets in
-/// a pack beside the page instead of inside the module: that pack is
-/// downloaded and mounted before the project initializes, so an init that
-/// loads a `res` file finds it, exactly as it would with an embedded pack.
-/// Both browser frontends share this, so the game and editor postures cannot
-/// drift apart.
+/// after them can fail.
+///
+/// A project with an `asset_pack_url` keeps its assets in a pack beside the
+/// page instead of inside the module. That pack is downloaded and mounted
+/// before the project initializes, so an init that loads a `res` file finds
+/// it, exactly as it would with an embedded pack. Both browser frontends
+/// share this, so the game and the editor start the same way.
 pub fn start_project<F>(project: StaticProject, launch: F)
 where
     F: FnOnce(Runtime) + 'static,
@@ -267,22 +274,22 @@ where
     // project. The download runs on the browser's event loop, so the page
     // keeps painting while it waits.
     pill_core::platform::futures::spawn(async move {
-        let bytes = match fetch_asset_pack(url).await {
-            Ok(bytes) => bytes,
+        let pack_bytes = match fetch_asset_pack(url).await {
+            Ok(pack_bytes) => pack_bytes,
             Err(message) => {
                 error!(target: telemetry_target::ENGINE, error = %message, "asset pack download failed");
                 return;
             }
         };
-        let database = match pill_player::mount_asset_pack(
+        let asset_database = match pill_player::mount_asset_pack(
             project.name,
             pill_player::PackSource::Fetched,
-            bytes,
+            pack_bytes,
         ) {
-            Ok(database) => database,
+            Ok(asset_database) => asset_database,
             Err(error) => return report_failure("asset pack mount", &error),
         };
-        match pill_player::setup_with_asset_database(project, Some(database)) {
+        match pill_player::setup_with_asset_database(project, Some(asset_database)) {
             Ok(runtime) => launch(runtime),
             Err(error) => report_failure("project setup", &error),
         }
@@ -291,22 +298,26 @@ where
 
 /// Download the asset pack at `url`, relative to the page.
 ///
-/// The whole file arrives as one buffer: a pack is a single file with an index
-/// at the front, so there is nothing to stream before it is parsed.
+/// The whole file arrives as one buffer. A pack is a single file with an index
+/// at the front, so nothing can be read from it before the whole file is
+/// parsed.
 ///
 /// # Errors
 ///
-/// Returns a description of the failure: the page has no window, the fetch
-/// throws or answers with something that is not a response, the server answers
-/// with an error status, or the body cannot be read.
+/// Returns a description of the failure:
+///
+/// - the page has no window
+/// - the fetch throws, or answers with something that is not a response
+/// - the server answers with an error status
+/// - the body cannot be read
 async fn fetch_asset_pack(url: &str) -> Result<Vec<u8>, String> {
     // Step 1: Send the request and turn a missing window, a failed fetch or a
     // bad status into an error message.
     let window = web_sys::window().ok_or_else(|| "the page has no window".to_owned())?;
-    let response = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url))
+    let raw_response = wasm_bindgen_futures::JsFuture::from(window.fetch_with_str(url))
         .await
         .map_err(|error| format!("{url}: {error:?}"))?;
-    let response: web_sys::Response = response
+    let response: web_sys::Response = raw_response
         .dyn_into()
         .map_err(|_| format!("{url}: the fetch did not answer with a response"))?;
     if !response.ok() {
@@ -314,30 +325,30 @@ async fn fetch_asset_pack(url: &str) -> Result<Vec<u8>, String> {
     }
 
     // Step 2: Read the whole body as one buffer.
-    let buffer = wasm_bindgen_futures::JsFuture::from(
+    let array_buffer = wasm_bindgen_futures::JsFuture::from(
         response
             .array_buffer()
             .map_err(|error| format!("{url}: {error:?}"))?,
     )
     .await
     .map_err(|error| format!("{url}: {error:?}"))?;
-    Ok(js_sys::Uint8Array::new(&buffer).to_vec())
+    Ok(js_sys::Uint8Array::new(&array_buffer).to_vec())
 }
 
 /// The page's canvas element with id `canvas_id`.
 ///
 /// # Errors
 ///
-/// Returns a message saying what is wrong: the page has no document, it has no
+/// Returns a message saying what is wrong. The page has no document, it has no
 /// element with that id, or the element is not a canvas.
 pub fn canvas_element(canvas_id: &str) -> Result<HtmlCanvasElement, String> {
     let document = web_sys::window()
         .and_then(|window| window.document())
         .ok_or("the page has no document")?;
-    let element = document
+    let page_element = document
         .get_element_by_id(canvas_id)
         .ok_or_else(|| format!("the page has no element with id `{canvas_id}`"))?;
-    element
+    page_element
         .dyn_into::<HtmlCanvasElement>()
         .map_err(|_| format!("the element `{canvas_id}` is not a canvas"))
 }
@@ -351,10 +362,10 @@ pub fn canvas_element(canvas_id: &str) -> Result<HtmlCanvasElement, String> {
 ///
 /// # Errors
 ///
-/// Returns an error when the options cannot be set, when the element has no
-/// `focus` function, or when the call throws.
+/// Returns an error when the focus options cannot be set, when the element has
+/// no `focus` function, or when the call throws.
 pub fn focus_without_scrolling(canvas: &HtmlCanvasElement) -> Result<(), wasm_bindgen::JsValue> {
-    let canvas: &wasm_bindgen::JsValue = canvas.as_ref();
+    let canvas_value: &wasm_bindgen::JsValue = canvas.as_ref();
     let focus_options = js_sys::Object::new();
     js_sys::Reflect::set(
         &focus_options,
@@ -362,17 +373,17 @@ pub fn focus_without_scrolling(canvas: &HtmlCanvasElement) -> Result<(), wasm_bi
         &wasm_bindgen::JsValue::TRUE,
     )?;
 
-    let focus = js_sys::Reflect::get(canvas, &wasm_bindgen::JsValue::from_str("focus"))?;
-    let focus = focus
+    let focus = js_sys::Reflect::get(canvas_value, &wasm_bindgen::JsValue::from_str("focus"))?;
+    let focus_function = focus
         .dyn_into::<js_sys::Function>()
         .map_err(|_| wasm_bindgen::JsValue::from_str("focus is not a function"))?;
-    focus.call1(canvas, &focus_options)?;
+    focus_function.call1(canvas_value, &focus_options)?;
 
     Ok(())
 }
 
-/// The canvas's size as the page laid it out, in physical pixels; never
-/// smaller than 1x1.
+/// The size the page laid the canvas out at, in physical pixels. Never smaller
+/// than 1x1.
 pub fn canvas_physical_size(canvas: &HtmlCanvasElement) -> (u32, u32) {
     let device_pixel_ratio = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio());
     let to_physical_pixels = |css_pixels: i32| {

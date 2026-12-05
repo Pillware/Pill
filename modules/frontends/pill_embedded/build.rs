@@ -1,5 +1,5 @@
-//! The crate's build script: passes on the ESP-IDF link arguments, and stops a
-//! build whose SDK feature and target do not match.
+//! The crate's build script: stops a build whose SDK feature and target do not
+//! match, and passes on the ESP-IDF link arguments.
 //!
 //! # Responsibilities
 //!
@@ -10,26 +10,21 @@
 //!
 //! # Design
 //!
-//! A build script runs on the host machine, so `cfg!` here describes the host,
-//! not the board. The target and the feature are read from the environment
-//! variables cargo sets instead. The crate has one binary per SDK, and this
-//! check is what keeps `--features espidf` off a build that is not for an
-//! ESP-IDF target.
+//! A build script is compiled and run on the host machine, so a `target_os`
+//! check inside it describes the host, not the board. This file reads the
+//! target and the SDK feature from the environment variables cargo sets for
+//! build scripts instead. The crate has one binary per SDK, so a build that
+//! names the wrong SDK fails here, before anything is linked.
 //
 // REQUIREMENTS
 //   The espup `esp` Rust toolchain and an exported ESP-IDF 5.1.3 (see
 //   `examples/cube_esp32/README.md`). Cargo runs this file as the crate's build
 //   script.
 //
-// DESCRIPTION
-//   Checks the target and the SDK feature against each other, then passes on
-//   the link arguments the `espidf` binary needs.
-//
 // USAGE
 //   Run by cargo. Build the crate through `python devops/tools/pill.py build`
-//   with an embedded `--build-target`, which picks the package and the feature.
+//   with an embedded `--build-target`, which picks the package and the feature:
 //
-// EXAMPLE USAGE
 //   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
 //
 // --- SCRIPT ---
@@ -53,9 +48,10 @@ fn main() {
              `--no-default-features --features espidf`."
         );
     }
-    // Step 3: pass on the link arguments `esp-idf-sys` published, so the
-    // binary's link finds the ESP-IDF libraries. `embuild` only exists with the
-    // `espidf` feature, so this call is compiled in only for that feature.
+    // Step 3: pass on the link arguments `esp-idf-sys` published, so the link
+    // step finds the ESP-IDF libraries. `embuild` is an optional dependency
+    // that only the `espidf` feature turns on, so this call is compiled only
+    // into a build that has that feature.
     #[cfg(feature = "espidf")]
     embuild::espidf::sysenv::output();
 }

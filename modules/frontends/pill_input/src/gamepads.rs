@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Own the process's [`GamepadContext`] and give each gamepad a
+//! - Own the platform's [`GamepadContext`] and give each gamepad a
 //!   [`PlayerId`] slot when it connects ([`Gamepads::poll`]).
 //! - Translate the library's buttons and axes into the engine's.
 //! - Play the rumble the systems ask for, keeping each effect alive while it
@@ -16,11 +16,13 @@
 //! pushes them like any other input.
 //!
 //! Slots are given out in connection order, the lowest free one first. A fifth
-//! gamepad is ignored until a slot frees.
+//! gamepad is ignored. Nothing looks at an ignored gamepad again, so it gets
+//! no slot until it disconnects and connects once more.
 //!
-//! Dropping an `Effect` stops it, so a rumble that is playing must be kept
-//! alive until its duration has passed. That deadline also covers a gamepad
-//! that never reports completion (some XInput pads).
+//! Dropping an `Effect` stops it, so a rumble that is playing is kept alive
+//! until its duration has passed. These effects are left with the library's
+//! default of repeating forever, so it never reports that one finished; that
+//! deadline is the only thing that removes them.
 
 // Standard library
 use std::time::Duration;
@@ -57,19 +59,20 @@ pub struct Gamepads {
     /// failed to start.
     gamepad_context: Option<GamepadContext>,
     /// The gamepad holding each [`PlayerId`] slot.
-    slots: [Option<GamepadId>; GAMEPAD_SLOT_COUNT],
+    player_slots: [Option<GamepadId>; GAMEPAD_SLOT_COUNT],
     /// Gamepads that were connected before the first poll. The first poll
     /// announces them.
     gamepads_connected_at_start: Vec<GamepadId>,
-    /// Effects still playing.
+    /// Rumbles that are still playing.
     active_rumble_effects: Vec<ActiveRumble>,
 }
 
 impl Gamepads {
     /// Opens the platform's gamepad support.
     ///
-    /// Never fails. On a platform without gamepad support the result reports
-    /// no gamepads, and the reason is logged.
+    /// This never fails. On a platform without gamepad support the context
+    /// still exists but reports no gamepads, and when the library cannot start
+    /// at all there is no context. Both cases are logged as a warning.
     pub fn new() -> Self {
         let gamepad_context = match GamepadContext::new() {
             Ok(gamepad_context) => Some(gamepad_context),
@@ -98,7 +101,7 @@ impl Gamepads {
             .unwrap_or_default();
         Self {
             gamepad_context,
-            slots: [None; GAMEPAD_SLOT_COUNT],
+            player_slots: [None; GAMEPAD_SLOT_COUNT],
             gamepads_connected_at_start,
             active_rumble_effects: Vec::new(),
         }
@@ -109,8 +112,8 @@ impl Gamepads {
     /// Call it once per frame, before running the frame.
     pub fn poll(&mut self, mut push_input: impl FnMut(InputEvent)) {
         // Step 1: Announce the gamepads that were connected at startup.
-        for gamepad_id in std::mem::take(&mut self.gamepads_connected_at_start) {
-            self.connect(gamepad_id, &mut push_input);
+        for startup_gamepad_id in std::mem::take(&mut self.gamepads_connected_at_start) {
+            self.connect(startup_gamepad_id, &mut push_input);
         }
 
         // Step 2: Translate what happened since the last poll.
@@ -129,8 +132,8 @@ impl Gamepads {
                 EventType::ButtonReleased(button, _) => {
                     self.push_button(gamepad_id, button, ButtonState::Released, &mut push_input);
                 }
-                // On most pads the triggers' travel arrives as a button value,
-                // not an axis.
+                // A trigger's travel can arrive as a button value or as an
+                // axis, depending on how the pad is mapped.
                 EventType::ButtonChanged(Button::LeftTrigger2, trigger_value, _) => {
                     self.push_axis(
                         gamepad_id,
@@ -169,21 +172,21 @@ impl Gamepads {
 
     /// Plays every rumble request on the gamepads that support force feedback.
     ///
-    /// Call it after a frame, with the requests its systems made. A request
-    /// for an empty slot or a gamepad without force feedback is dropped, and
-    /// so is every request when there is no gamepad context.
+    /// Call it after a frame, with the requests that frame's systems made. A
+    /// request for an empty player slot or a gamepad without force feedback is
+    /// dropped, and so is every request when there is no gamepad context.
     pub fn play_rumble(&mut self, requests: Vec<RumbleRequest>) {
         let Some(gamepad_context) = self.gamepad_context.as_mut() else {
             return;
         };
         for request in requests {
-            let Some(gamepad_id) = self.slots[request.player.index()] else {
+            let Some(gamepad_id) = self.player_slots[request.player.index()] else {
                 continue;
             };
             if !gamepad_context.gamepad(gamepad_id).is_ff_supported() {
                 continue;
             }
-            match rumble_effect(gamepad_context, gamepad_id, &request).and_then(|effect| {
+            match build_rumble_effect(gamepad_context, gamepad_id, &request).and_then(|effect| {
                 effect.play()?;
                 Ok(effect)
             }) {
@@ -208,7 +211,7 @@ impl Gamepads {
         if self.player_of(gamepad_id).is_some() {
             return;
         }
-        let Some(index) = self.slots.iter().position(Option::is_none) else {
+        let Some(slot_index) = self.player_slots.iter().position(Option::is_none) else {
             debug!(
                 target: telemetry_target::ENGINE,
                 slots = GAMEPAD_SLOT_COUNT,
@@ -216,12 +219,13 @@ impl Gamepads {
             );
             return;
         };
-        // The slot count and `PlayerId::ALL` are one table today; a pad is
-        // ignored rather than placed in a slot no player names.
-        let Some(player) = PlayerId::from_index(index) else {
+        // `GAMEPAD_SLOT_COUNT` sizes the slot array and `PlayerId::ALL` names
+        // the players. Going through `from_index` keeps the two in step, so a
+        // pad is ignored rather than placed in a slot no player names.
+        let Some(player) = PlayerId::from_index(slot_index) else {
             return;
         };
-        self.slots[index] = Some(gamepad_id);
+        self.player_slots[slot_index] = Some(gamepad_id);
         if let Some(gamepad_context) = &self.gamepad_context {
             info!(
                 target: telemetry_target::ENGINE,
@@ -238,7 +242,7 @@ impl Gamepads {
         let Some(player) = self.player_of(gamepad_id) else {
             return;
         };
-        self.slots[player.index()] = None;
+        self.player_slots[player.index()] = None;
         self.active_rumble_effects
             .retain(|rumble| rumble.gamepad_id != gamepad_id);
         info!(target: telemetry_target::ENGINE, player = ?player, "gamepad disconnected");
@@ -281,7 +285,7 @@ impl Gamepads {
 
     /// Returns the slot `gamepad_id` holds, if any.
     fn player_of(&self, gamepad_id: GamepadId) -> Option<PlayerId> {
-        self.slots
+        self.player_slots
             .iter()
             .position(|slot| *slot == Some(gamepad_id))
             .and_then(PlayerId::from_index)
@@ -302,8 +306,9 @@ impl Default for Gamepads {
 ///
 /// # Errors
 ///
-/// Returns the gamepad library's error when the gamepad refuses the effect.
-fn rumble_effect(
+/// Returns the gamepad library's error when the gamepad is not connected, does
+/// not support force feedback, or the force feedback thread has stopped.
+fn build_rumble_effect(
     gamepad_context: &mut GamepadContext,
     gamepad_id: GamepadId,
     request: &RumbleRequest,
