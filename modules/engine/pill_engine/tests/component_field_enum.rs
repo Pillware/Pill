@@ -9,14 +9,14 @@
 //!
 //! # Design
 //!
-//! The enum is generated beside the component by the same walk that builds the
-//! field descriptors, so the fixture reads both and compares them. The tuple
-//! case pins that a type with no named fields keeps compiling.
+//! The macro builds the enum while it builds the field descriptors, so the
+//! fixture reads both lists and compares them. The tuple case checks that a
+//! type with no named fields still compiles.
 
 // External crates
 use pill_engine::{component, ComponentFieldId, ComponentFields};
 
-/// A component covering the field shapes the enum has to name.
+/// A component whose fields give the enum three different shapes to name.
 #[component]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,19 +29,20 @@ struct FieldEnumProbe {
     count: u32,
 }
 
-/// A component with no named fields: the derive emits no enum for it.
+/// A component with no named fields. The derive emits no enum for it.
 #[component]
 #[derive(Debug, Clone, Copy, Default)]
 struct TupleProbe(f32);
 
-/// Returns every field name a component's generated enum reports, through the
-/// generic trait bound rather than the concrete enum.
+/// Returns every field name a component's generated enum reports, reached
+/// through the generic bound instead of naming the enum type.
 fn field_names<T: ComponentFields>() -> Vec<&'static str> {
     T::Field::ALL.iter().map(|field| field.name()).collect()
 }
 
-/// The enum lists every field in declaration order, round-trips each name and
-/// reports the descriptor's own type tag.
+/// The enum lists every field in declaration order, maps each name back to its
+/// variant, reports the type tag of the descriptor beside it, and is reachable
+/// through the generic bound.
 #[test]
 fn the_field_enum_names_every_descriptor() {
     // Step 1: every enum variant corresponds to one descriptor, in order.
@@ -75,12 +76,12 @@ fn the_field_enum_names_every_descriptor() {
     );
 }
 
-/// A component without named fields derives, and its layout is empty; the
-/// derive generating no enum is what lets this file name no `<Type>Field` for
-/// it.
+/// A component without named fields still derives, and its layout is empty. The
+/// derive emits no enum for such a type, so there is no `<Type>Field` name to
+/// use here.
 #[test]
 fn a_tuple_component_derives_without_a_field_enum() {
-    let probe = TupleProbe(1.0);
-    assert_eq!(probe.0, 1.0);
+    let tuple_component = TupleProbe(1.0);
+    assert_eq!(tuple_component.0, 1.0);
     assert!(TupleProbe::FIELD_LAYOUT.is_empty());
 }

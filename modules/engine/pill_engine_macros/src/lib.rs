@@ -4,35 +4,36 @@
 //! # Responsibilities
 //!
 //! - [`component`], [`resource`], [`asset`]: the declaration an author writes.
-//!   Each expands to the matching derive plus its arguments, so the derive
+//!   Each one expands to the matching derive plus its arguments, so the derive
 //!   form stays the documented expansion.
-//! - [`PillComponent`]: the `Component` impl plus the descriptor a type submits
-//!   into this artifact's registry. A persistable component also registers for
+//! - [`PillComponent`]: the `Component` impl plus the descriptor the type adds
+//!   to this artifact's registry. A persistable component also registers for
 //!   schema migration and feeds the project schema fingerprint.
 //! - [`PillLayout`]: the compile-time field layout alone, for a type that
-//!   registers itself and must not auto-register in every artifact that links
-//!   it (engine types, host-linked extensions).
+//!   registers itself and must not register on its own in every artifact that
+//!   links it (engine types, host-linked extensions).
 //! - [`pill_value_type!`]: the layout of a foreign value type, with offsets
 //!   taken from the compiler.
 //! - [`script`]: the declaration a script component's implementation states -
 //!   which lifecycle methods it defines, their orders and its edit-mode flag -
 //!   plus the descriptor the artifact entry point registers the script from.
-//! - [`pill_module`] / [`pill_project`]: the loadable-artifact exports
-//!   (`pill_module_init`, `pill_module_abi_version`, the descriptor copies, the
-//!   project's schema fingerprint), behind the panic guard and engine-pointer
-//!   reconstruction every artifact would otherwise have to write itself.
+//! - [`pill_module`] / [`pill_project`]: the exports a loadable artifact needs
+//!   (`pill_module_init` and `pill_module_abi_version` from both, the
+//!   descriptor copies from a module, and the project's schema fingerprint).
+//!   Each one catches a panic and rebuilds the engine pointer, which every
+//!   artifact would otherwise have to write itself.
 //! - The mirror attributes ([`pill_mirror_impl`], [`pill_mirror_fn`],
-//!   [`pill_mirror_object`], [`pill_mirror_resource`], [`PillMirror`]): Rust
-//!   functions and types callable from C# through one C-ABI trampoline shape.
+//!   [`pill_mirror_object`], [`pill_mirror_resource`], [`PillMirror`]) make
+//!   Rust functions and types callable from C# through one C-ABI call shape.
 //!
 //! # Design
 //!
 //! Generated code names the engine through fully-qualified `::pill_engine::`
-//! paths, so no macro needs to know which crate uses it. Components are
-//! collected with the `inventory` crate, which builds one registry per linked
-//! artifact: each hot-reload generation DLL holds exactly the components its own
-//! sources declared, so a stale generation cannot re-register its types. The
-//! mirror lowering lives in `mirror`.
+//! paths, so no macro needs to know which crate uses it. The `inventory` crate
+//! collects components and builds one registry per linked artifact: each
+//! hot-reload generation DLL holds exactly the components its own sources
+//! declared, so a stale generation cannot register its types again. The code
+//! that lowers mirrored Rust items to the C ABI lives in `mirror`.
 
 extern crate proc_macro;
 
@@ -55,10 +56,10 @@ use syn::{parse_macro_input, spanned::Spanned, DeriveInput, ItemFn};
 /// attribute expands to this derive plus the `#[pill(...)]` arguments below,
 /// and this form stays available for a generated file.
 ///
-/// Generates `impl Component for T`, a descriptor submitted into this
-/// artifact's compile-time registry, the field layout read by the schema hash
-/// and the C# mirror codegen, and a `<Type>Field` enum naming every field in
-/// code (see `pill_engine::ComponentFields`).
+/// Generates `impl Component for T`, a descriptor added to this artifact's
+/// compile-time registry, the field layout read by the schema hash and the C#
+/// mirror codegen, and a `<Type>Field` enum naming every field in code (see
+/// `pill_engine::ComponentFields`).
 ///
 /// Type-level helpers (`#[pill(...)]` on the type):
 /// - `persistable` - the component survives a reload through schema migration.
@@ -68,18 +69,18 @@ use syn::{parse_macro_input, spanned::Spanned, DeriveInput, ItemFn};
 ///   binary that links it. Without it, each binary has its own `TypeId` and its
 ///   own column, and neither binary sees the other's entities. The identity is
 ///   `<crate>::<Type>` unless pinned, and must be unique across the whole
-///   process; a pin is `<prefix>::<Type>` too, for a type published under a
+///   process. A pin is `<prefix>::<Type>` as well, for a type published under a
 ///   family name rather than its crate's.
 /// - `former = "old::Name"` (repeatable) - a name the type was stored under
 ///   before this one. A scene written then still names the type by that name,
-///   and the name-keyed lookups read it as this type; the next save writes the
+///   and the lookups by name read it as this type. The next save writes the
 ///   current name. It is not an identity: nothing registers under it, and it
 ///   does not hash to the type's `ComponentId`.
 ///
-/// Field decorators (`#[pill(...)]` on a field, Unity's vocabulary). A field
-/// may take several, comma-separated or as one attribute each. They change
-/// presentation only: storage, persistence, the schema fingerprint and the
-/// generated C# mirror stay the same.
+/// Field decorators (`#[pill(...)]` on a field, Unity's names for them). A
+/// field may take several, comma-separated or as one attribute each. They
+/// change presentation only: storage, persistence, the schema fingerprint and
+/// the generated C# mirror stay the same.
 /// - `hide_in_inspector` (not drawn, still stored), `header("Text")` (a
 ///   separator line with text) and `space(10.0)` (a vertical gap);
 /// - `tooltip("Text")` (hover text) and `min(0.0)` (a drag value with that
@@ -95,8 +96,8 @@ use syn::{parse_macro_input, spanned::Spanned, DeriveInput, ItemFn};
 /// struct becomes a typed C# field. `String`, `Vec<E>` and `Vec<String>` are
 /// Rust-owned containers, mirrored as accessor members that call
 /// derive-generated C-ABI trampolines, so managed code reads and writes the
-/// live container in place. A `Vec` resizes through `E: Default + Clone`. The
-/// elements of a `Vec<String>` are allocated individually, so each one gets its
+/// live container in place. A `Vec` resizes through `E: Default + Clone`.
+/// `Vec<String>` allocates each element on its own, so each element gets its
 /// own accessor. `DynamicBuffer<E>` lives in engine-owned native memory: the
 /// mirror reads its `(ptr, len, cap)` handle straight out of the row and calls
 /// native code only to resize. `E` must be `Copy`, because the buffer runs no
@@ -125,11 +126,11 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
                     Ok(())
                 } else if meta.path.is_ident("shared") {
                     shared = true;
-                    // `shared` on its own names the type `<crate>::<Type>`;
-                    // `shared = "..."` pins another prefix explicitly. A shared
-                    // name is a process-wide identity: two types that hold it
-                    // become one component, one column and one set of rows, so
-                    // its shape is checked here, before a collision exists.
+                    // `shared` on its own names the type `<crate>::<Type>`, and
+                    // `shared = "..."` pins another prefix. A shared name is an
+                    // identity for the whole process: two types that share it
+                    // become one component, with one column and one set of rows.
+                    // So the shape is checked here, before any clash can exist.
                     if meta.input.peek(syn::Token![=]) {
                         let literal: syn::LitStr = meta.value()?.parse()?;
                         shared_name_override = Some(validated_shared_name(&literal, "component")?);
@@ -137,8 +138,8 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
                     Ok(())
                 } else if meta.path.is_ident("former") {
                     // A name the type was stored under before this one. A file
-                    // written then still names it, so the name-keyed lookups
-                    // accept it; it never becomes an identity of its own.
+                    // written then still names it, so the lookups by name accept
+                    // it. It never becomes an identity of its own.
                     let literal: syn::LitStr = meta.value()?.parse()?;
                     former_shared_names.push(validated_shared_name(&literal, "component")?);
                     Ok(())
@@ -179,7 +180,7 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
             }
         }
     }
-    // A switch with nothing to switch would read as a declaration that draws
+    // `gizmo_when` without `gizmo` would look like a declaration that draws
     // something, so it is refused here instead of being silently ignored.
     if gizmo_when_declared && gizmo_path.is_none() {
         return syn::Error::new(
@@ -204,17 +205,17 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
 
     // Step 3: Capture the compile-time field layout for the C# mirror codegen,
     // plus the accessor trampolines that let managed code reach a `Vec` or
-    // `String` field's live buffer. An unsupported field type is a compile
-    // error here, before the host would have to guess at a mirror.
+    // `String` field's live buffer. An unsupported field type fails here, at
+    // compile time, rather than leaving the host to guess at a mirror.
     let (declared_layout, layout_reference, field_accessors, field_enum) =
         match component_field_descriptors(&input, ident, LayoutSubject::Component) {
             Ok(field_descriptor_emissions) => field_descriptor_emissions,
             Err(error) => return error.to_compile_error().into(),
         };
 
-    // Step 4: Record each `Handle<T>` field's asset type, so the field layer
-    // knows what the field references. The generated function records it in
-    // this artifact, from `T`'s own shared name.
+    // Step 4: Record the asset type behind each `Handle<T>` field, so the
+    // editor knows what the field points at. The generated function records it
+    // in this artifact, from `T`'s own shared name.
     let asset_field_records = match handle_field_records(&input, ident) {
         Ok(asset_field_records) => asset_field_records,
         Err(error) => return error.to_compile_error().into(),
@@ -231,10 +232,10 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
         }
     };
     // A component that implements `Default` records that value, so the editor
-    // adds it - and a scene fills a field it leaves out - from the type's own
-    // defaults instead of zeros. Which of the two traits answers is decided by
-    // method lookup on the concrete type, so a type without `Default` compiles
-    // and simply records nothing.
+    // adds it, and a scene fills a field it leaves out, with the type's own
+    // defaults instead of zeros. Method lookup on the concrete type decides
+    // which of the two probes answers, so a type without `Default` still
+    // compiles and simply records nothing.
     let registration_call = quote! {
         #registration_call
         {
@@ -247,10 +248,10 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
                 .record_default_value(world);
         }
         {
-            // A component that implements `Clone` records a row-cloning
-            // function, so a storage copy clones its rows; a type without
-            // `Clone` records nothing and is copied as bytes when its rows own
-            // no heap data. Method lookup decides, exactly as it does for the
+            // A component that implements `Clone` records a function that
+            // clones a row, so copying storage clones its rows. A type without
+            // `Clone` records nothing, and its rows are copied as bytes when
+            // they own no heap data. Method lookup decides, as it does for the
             // default value above.
             #[allow(unused_imports)]
             use ::pill_engine::component_registry::{
@@ -278,10 +279,10 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
 
             fn shared_identity() -> ::core::option::Option<u128> {
                 // The identity is a `const` item rather than the trait's
-                // default method, because the default would hash the name on
-                // every `ComponentId::of` call, and that cost shows on the
-                // per-call random-access path. Computed here, the hash is folded
-                // at compile time.
+                // default method. The default would hash the name on every
+                // `ComponentId::of` call, and that cost shows on a path that
+                // runs many times per frame. Computed here, the hash is done
+                // once, at compile time.
                 const IDENTITY: u128 =
                     ::pill_engine::component::shared_component_identity(#shared_name);
                 ::core::option::Option::Some(IDENTITY)
@@ -292,12 +293,13 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
     };
     let former_names_impl = former_shared_names_impl(&former_shared_names);
 
-    // Step 5: a type that declared a gizmo gets a wrapper that walks its own
-    // entities, and a publication hook that registers the declaring artifact's
-    // gizmos for its owner. The walk belongs here, in the declaring artifact,
-    // because only this expansion knows the concrete component type; the
-    // engine's pass only calls the wrapper. Every generation regenerates it, so
-    // a reload replaces the pointer before the old image is unmapped.
+    // Step 5: A type that declared a gizmo gets a wrapper that draws it for
+    // each entity that carries the component, plus a hook that publishes the
+    // declaring artifact's gizmos for its owner. The loop has to live here, in
+    // the declaring artifact, because only this expansion knows the concrete
+    // component type. The engine's pass only calls the wrapper. Every
+    // generation generates it again, so a reload swaps the pointer before the
+    // old image is unmapped.
     let (gizmo_wrapper, gizmo_descriptor) = match &gizmo_path {
         Some(gizmo_fn) => {
             let wrapper_fn_name = format_ident!("__pill_gizmo_{}", ident);
@@ -417,11 +419,12 @@ pub fn derive_pill_component(input: TokenStream) -> TokenStream {
     expanded.into()
 }
 
-/// The registration statements that record each top-level `Handle<T>` field's
-/// asset type: `T`'s shared name, or its Rust type name without one.
+/// The registration statements that record the asset type behind each
+/// top-level `Handle<T>` field: `T`'s shared name, or its Rust type name when
+/// it has none.
 ///
-/// Fields of a struct that is not a named-field struct have no handle records;
-/// the layout code reports those shapes itself.
+/// Only a struct with named fields can have handle records. Any other shape
+/// produces nothing here, and the layout code reports those shapes itself.
 fn handle_field_records(
     input: &DeriveInput,
     type_ident: &syn::Ident,
@@ -485,12 +488,12 @@ fn handle_type_argument(field_type: &syn::Type) -> Option<&syn::Type> {
 /// impl.
 ///
 /// Use it for a type that registers itself explicitly: an engine type, a
-/// host-linked extension, or anything else that must not submit an inventory
-/// registration into every artifact that links it.
+/// host-linked extension, or anything else that must not add a registration to
+/// every artifact that links it.
 ///
-/// A nested struct field is tagged `struct:<path>`. The world flattens those
-/// into dotted leaf rows at registration, provided the nested type's own layout
-/// is registered first.
+/// A nested struct field is tagged `struct:<path>`. At registration the world
+/// flattens that into dotted rows, one per leaf, provided the nested type's own
+/// layout is registered first.
 ///
 /// [`ComponentLayout`]: ::pill_engine::component_registry::ComponentLayout
 #[proc_macro_derive(PillLayout, attributes(pill))]
@@ -540,12 +543,12 @@ fn empty_field_layout(type_ident: &syn::Ident) -> proc_macro2::TokenStream {
     layout_emission(type_ident, &quote! { &[] })
 }
 
-/// Which derive is asking for field descriptors, and so what the emission may
-/// contain.
+/// Which derive is asking for field descriptors, and therefore what the
+/// expansion may contain.
 ///
-/// The four variants are exactly the four callers, so every call site says what
-/// it wants. Two `bool` flags could not express whether the caller keeps the
-/// accessor stream.
+/// There are four variants because there are four callers, so each call site
+/// states what it wants. Two `bool` flags could not say whether the caller
+/// keeps the accessor code.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LayoutSubject {
     /// `#[derive(PillComponent)]`: container fields allowed, heap-field
@@ -575,7 +578,7 @@ impl LayoutSubject {
         matches!(self, Self::Component)
     }
 
-    /// Whether the inherently named field enum is emitted.
+    /// Whether the generated field enum (`<Type>Field`) is emitted.
     fn emits_field_enum(self) -> bool {
         matches!(self, Self::Component)
     }
@@ -587,15 +590,15 @@ impl LayoutSubject {
     }
 }
 
-/// Emit a `static` carrying one [`ComponentFieldDescriptor`] per named field,
-/// the expression that names it, the heap-field accessor machinery when the
-/// struct declares container fields, and the field enum when the subject is a
-/// component.
+/// Builds the field layout for one type: a `static` holding one
+/// [`ComponentFieldDescriptor`] per named field, the expression that names the
+/// list, the heap-field accessor code when the struct declares container
+/// fields, and the field enum when the caller is a component.
 ///
 /// `self_type` is the path every offset is taken through: the derived type's
 /// own name for the derives, or the declared path when `pill_value_type!`
 /// describes a foreign type. `layout_subject` says which derive is asking, and
-/// that is what decides container fields, accessors, consts and the enum.
+/// that decides container fields, accessors, consts and the enum.
 ///
 /// Enums, unions, unit structs and tuple structs have no named fields to mirror
 /// and produce an empty layout.
@@ -763,10 +766,11 @@ struct FieldEnumVariant {
     tag_text: String,
 }
 
-/// The variant name for one field: the field's name in PascalCase.
+/// Builds the variant name for one field by turning the field's name into
+/// PascalCase.
 ///
 /// A raw identifier (`r#type`) keeps the name after its prefix. Two fields can
-/// map to one variant (`foo_bar` and `foo__bar`), which the caller refuses
+/// map to one variant (`foo_bar` and `foo__bar`), and the caller refuses that
 /// rather than generating an enum that cannot compile.
 fn field_variant_ident(field_ident: &syn::Ident) -> syn::Result<syn::Ident> {
     let field_text = field_ident.to_string();
@@ -788,11 +792,11 @@ fn field_variant_ident(field_ident: &syn::Ident) -> syn::Result<syn::Ident> {
     Ok(format_ident!("{}", variant_name, span = field_ident.span()))
 }
 
-/// The `<Type>Field` enum and the `ComponentFields` link that names it from
-/// the component type.
+/// The `<Type>Field` enum, and the `ComponentFields` impl that ties it to the
+/// component type.
 ///
-/// The enum's inherent methods answer from its trait impl, so a direct call, a
-/// generic bound and the generated code all read one list.
+/// The enum's own methods call its trait impl, so a direct call, a generic
+/// bound and the generated code all read the same list.
 fn field_enum_emission(
     type_ident: &syn::Ident,
     variants: &[FieldEnumVariant],
@@ -811,8 +815,8 @@ fn field_enum_emission(
         .map(|variant| variant.tag_text.as_str())
         .collect();
     // Every list is spliced more than once (the enum, the name table and the
-    // trait impl), so the macro reads them through slices whose iterators
-    // clone.
+    // trait impl), so the macro holds them in slices, which can be spliced
+    // repeatedly.
     let variant_idents = variant_ident_storage.as_slice();
     let field_names = field_name_storage.as_slice();
     let tag_texts = tag_text_storage.as_slice();
@@ -820,9 +824,9 @@ fn field_enum_emission(
         /// The fields of this component, named in code; generated by
         /// `#[derive(PillComponent)]`.
         ///
-        /// One variant per field, in declaration order. `name` is the name the
-        /// field layer and the editor's commands spell, and `from_name` maps
-        /// that name back to the variant.
+        /// One variant per field, in declaration order. `name` gives the name
+        /// the engine and the editor's commands use, and `from_name` maps that
+        /// name back to the variant.
         #[allow(dead_code)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum #enum_ident {
@@ -889,12 +893,12 @@ fn field_enum_emission(
 type DecoratorArguments = syn::punctuated::Punctuated<syn::Lit, syn::Token![,]>;
 
 /// Every field decorator a field may declare, with the usage text a refusal
-/// shows.
+/// message shows.
 ///
 /// The parser and both refusal messages read this one list, so they cannot
-/// drift apart. A listed decorator the parser does not accept fails the test at
-/// the bottom of the file, and so does one the refusal text stops naming. A
-/// decorator with two forms (with or without parentheses) appears once per
+/// drift apart. Two mistakes fail the test at the bottom of the file: a listed
+/// decorator the parser does not accept, and one the refusal text stops naming.
+/// A decorator with two forms (with or without parentheses) appears once per
 /// form.
 const FIELD_DECORATOR_USAGE: &[(&str, &str)] = &[
     ("hide_in_inspector", "hide_in_inspector"),
@@ -919,11 +923,11 @@ fn field_decorator_list() -> String {
         .join(", ")
 }
 
-/// Parse the `#[pill(...)]` decorators a field declares into the expression
-/// the descriptor emission stores in `decorators`.
+/// Parses the `#[pill(...)]` decorators a field declares into the expression
+/// the field descriptor stores in `decorators`.
 ///
 /// A field that declares none yields an empty borrowed slice, so the descriptor
-/// literal stays const-constructible.
+/// literal can still be built in a `const`.
 fn parse_field_decorators(attributes: &[syn::Attribute]) -> syn::Result<proc_macro2::TokenStream> {
     let mut decorators: Vec<proc_macro2::TokenStream> = Vec::new();
     for attribute in attributes {
@@ -1191,12 +1195,12 @@ enum HeapFieldKind {
     String,
 }
 
-/// A field's wire tag, together with the accessor set the tag implies.
+/// A field's type tag, together with the accessor code that tag implies.
 ///
 /// The code that builds the tag already decides whether the field is a
-/// container and what its element is. Carrying that decision out with the text
-/// means no second function has to strip the prefixes off again. A mistake
-/// there would emit a `vec:f32` row with no accessor trampolines.
+/// container and what its element is. Keeping that decision beside the text
+/// means no second function has to strip the prefixes off again, and a
+/// `vec:f32` row can never come out without its accessor trampolines.
 struct FieldTag {
     /// The tag the descriptor carries (`f32`, `vec:f32`, `struct:<path>`, ...).
     tag_text: String,
@@ -1271,13 +1275,13 @@ fn emit_resize_trampoline(
     }
 }
 
-/// Emits the accessor trampolines and the descriptor submission for one
-/// heap-owning field.
+/// Emits the accessor trampolines and the descriptor for one heap-owning
+/// field.
 ///
 /// Every trampoline receives the address of the live component value, which is
 /// the row a managed query is iterating. The view reports `(data, length)` for
-/// any container, resize grows or shrinks a container, and set replaces a
-/// `String`'s contents from UTF-8 bytes. Nothing here serializes or copies a
+/// any container. Resize grows or shrinks a container. Set replaces the
+/// contents of a `String` from UTF-8 bytes. Nothing here serializes or copies a
 /// buffer: the managed side reads and writes elements through the pointer it
 /// receives.
 fn emit_heap_field_accessor(
@@ -1308,12 +1312,11 @@ fn emit_heap_field_accessor(
         /// `#[derive(PillComponent)]`.
         ///
         /// Writes what one borrowed view of the field can offer: the element
-        /// address and count for a contiguous run, or a null address and the
-        /// count for a `Vec<String>`, whose elements are separately allocated
-        /// and have no span. Returns 0, or returns 1 when a pointer is null.
-        /// The buffer stays owned by the component: the caller may read (and,
-        /// for a `Vec`, write) elements until the container is structurally
-        /// modified.
+        /// address and the count for a contiguous run, or a null address and
+        /// just the count for a `Vec<String>`, whose elements are allocated one
+        /// by one and have no span. Returns 0, or 1 when a pointer is null. The
+        /// buffer stays owned by the component: the caller may read elements
+        /// (and write them, for a `Vec`) until the container changes shape.
         ///
         /// # Safety
         ///
@@ -1377,9 +1380,9 @@ fn emit_heap_field_accessor(
                     /// Rewrites the buffer to `new_length` elements and returns 0,
                     /// or returns 1 when `row` is null. Growing fills the new
                     /// elements with the element type's `Default`. This is the one
-                    /// operation that can retire the block, so it ends every
-                    /// outstanding view of it; the handle is re-read from the row
-                    /// afterwards.
+                    /// operation that can free the memory block, so it ends every
+                    /// view still pointing into it, and the handle is read from the
+                    /// row again afterwards.
                     ///
                     /// # Safety
                     ///
@@ -1423,9 +1426,9 @@ fn emit_heap_field_accessor(
                 /// generated by `#[derive(PillComponent)]`.
                 ///
                 /// Writes element `index`'s UTF-8 bytes through
-                /// `out_data`/`out_length` and returns 0, returns 1 when a
-                /// pointer is null, or returns 2 when `index` is out of
-                /// range. The bytes borrow the element only for the call.
+                /// `out_data`/`out_length`. Returns 0 on success, 1 when a
+                /// pointer is null, and 2 when `index` is out of range. The
+                /// bytes borrow the element for the call only.
                 ///
                 /// # Safety
                 ///
@@ -1467,9 +1470,9 @@ fn emit_heap_field_accessor(
                 /// generated by `#[derive(PillComponent)]`.
                 ///
                 /// Replaces element `index` with the UTF-8 bytes
-                /// `utf8..utf8+length` and returns 0, returns 1 for a null
-                /// pointer, returns 2 when `index` is out of range, or returns
-                /// 3 when the bytes are not valid UTF-8.
+                /// `utf8..utf8+length`. Returns 0 on success, 1 for a null
+                /// pointer, 2 when `index` is out of range, and 3 when the bytes
+                /// are not valid UTF-8.
                 ///
                 /// # Safety
                 ///
@@ -1487,11 +1490,11 @@ fn emit_heap_field_accessor(
                     if row.is_null() || (utf8.is_null() && length != 0) {
                         return 1;
                     }
-                    // SAFETY: the caller promises `utf8` is readable for
-                    // `length` bytes; the slice borrows only for this call.
                     let bytes: &[u8] = if length == 0 {
                         &[]
                     } else {
+                        // SAFETY: the caller promises `utf8` is readable for
+                        // `length` bytes, and this borrow lasts for the call.
                         unsafe { ::core::slice::from_raw_parts(utf8, length) }
                     };
                     let Ok(text) = ::core::str::from_utf8(bytes) else {
@@ -1519,8 +1522,8 @@ fn emit_heap_field_accessor(
                 /// `#[derive(PillComponent)]`.
                 ///
                 /// Appends the UTF-8 bytes `utf8..utf8+length` as a new last
-                /// element and returns 0, returns 1 for a null pointer, or
-                /// returns 2 when the bytes are not valid UTF-8.
+                /// element. Returns 0 on success, 1 for a null pointer, and 2
+                /// when the bytes are not valid UTF-8.
                 ///
                 /// # Safety
                 ///
@@ -1537,17 +1540,17 @@ fn emit_heap_field_accessor(
                     if row.is_null() || (utf8.is_null() && length != 0) {
                         return 1;
                     }
-                    // SAFETY: the caller promises `utf8` is readable for
-                    // `length` bytes; the slice borrows only for this call.
                     let bytes: &[u8] = if length == 0 {
                         &[]
                     } else {
+                        // SAFETY: the caller promises `utf8` is readable for
+                        // `length` bytes, and this borrow lasts for the call.
                         unsafe { ::core::slice::from_raw_parts(utf8, length) }
                     };
                     let Ok(text) = ::core::str::from_utf8(bytes) else {
                         return 2;
                     };
-                    // SAFETY: as above: `row` addresses a live component value
+                    // SAFETY: as above, `row` addresses a live component value
                     // the caller holds write access to.
                     let component = unsafe { &mut *(row as *mut #type_ident) };
                     component.#field_ident.push(text.to_string());
@@ -1567,10 +1570,10 @@ fn emit_heap_field_accessor(
                 /// Replace-in-place trampoline for the `#field_ident` field,
                 /// generated by `#[derive(PillComponent)]`.
                 ///
-                /// Replaces the string with the UTF-8 bytes `utf8..utf8+length`
-                /// and returns 0, returns 1 for a null pointer, or returns 2
-                /// when the bytes are not valid UTF-8. Invalid input is
-                /// refused rather than lossily replaced, so an edit can never
+                /// Replaces the string with the UTF-8 bytes `utf8..utf8+length`.
+                /// Returns 0 on success, 1 for a null pointer, and 2 when the
+                /// bytes are not valid UTF-8. Invalid input is refused rather
+                /// than replaced with placeholder text, so an edit can never
                 /// silently corrupt the stored text.
                 ///
                 /// # Safety
@@ -1588,17 +1591,17 @@ fn emit_heap_field_accessor(
                     if row.is_null() || (utf8.is_null() && length != 0) {
                         return 1;
                     }
-                    // SAFETY: the caller promises `utf8` is readable for
-                    // `length` bytes; the slice borrows only for this call.
                     let bytes: &[u8] = if length == 0 {
                         &[]
                     } else {
+                        // SAFETY: the caller promises `utf8` is readable for
+                        // `length` bytes, and this borrow lasts for the call.
                         unsafe { ::core::slice::from_raw_parts(utf8, length) }
                     };
                     let Ok(text) = ::core::str::from_utf8(bytes) else {
                         return 2;
                     };
-                    // SAFETY: as in the view trampoline: `row` addresses a live
+                    // SAFETY: as in the view trampoline, `row` addresses a live
                     // component value the caller holds write access to.
                     let component = unsafe { &mut *(row as *mut #type_ident) };
                     component.#field_ident.clear();
@@ -1650,17 +1653,18 @@ fn emit_heap_field_accessor(
 
 /// The stored name of the type `ident` declares: `<crate>::<Type>`.
 ///
-/// `CARGO_CRATE_NAME` is the crate's name as every artifact that links it
-/// compiles it, so a module's DLL and a project depending on the same crate
-/// spell the same name, and moving the type to another module leaves it
-/// unchanged. The engine's runtime rule
-/// (`pill_engine::type_names::stable_type_name`) produces the same string for
-/// a type that declares no name of its own, except for `pill_engine_core`'s
-/// own types, which it writes under the public `pill_engine` name - the core
-/// declares its types by hand, so no attribute expands there.
+/// `CARGO_CRATE_NAME` is the crate's name exactly as each artifact that links
+/// it compiles it. So a module's DLL and a project that depends on the same
+/// crate spell the same name, and moving the type to another module changes
+/// nothing. The engine's runtime rule
+/// (`pill_engine::type_names::stable_type_name`) builds the same string for a
+/// type that declares no name of its own. The one exception is
+/// `pill_engine_core`'s own types, which it writes under the public
+/// `pill_engine` name, because the core declares its types by hand and no
+/// attribute expands there.
 ///
 /// Type names are unique within a crate, which keeps the short form
-/// unambiguous; the artifact entry point refuses an artifact that declares one
+/// unambiguous. The artifact entry point refuses an artifact that declares one
 /// name twice.
 pub(crate) fn crate_qualified_type_name(ident: &syn::Ident) -> proc_macro2::TokenStream {
     quote! {
@@ -1668,15 +1672,15 @@ pub(crate) fn crate_qualified_type_name(ident: &syn::Ident) -> proc_macro2::Toke
     }
 }
 
-/// Checks a pinned shared name and returns it: `<prefix>::<Type>`, two
-/// non-empty segments.
+/// Checks a pinned shared name and returns it. The name is `<prefix>::<Type>`:
+/// two non-empty segments.
 ///
-/// The prefix is the crate, or a family name several crates publish under
+/// The prefix is the crate, or a family name that several crates publish under
 /// (`pill_rendering::CameraComponent` is declared in `pill_renderer_api`). A
-/// name without a separator would let an unrelated
-/// crate declaring the same word bind to this type's identity; a name with a
-/// module path in the middle would break the rule every stored name follows,
-/// which is what lets a file written before it be read back
+/// name without a separator would let an unrelated crate that declares the same
+/// word bind to this type's identity. A name with a module path in the middle
+/// would break the shape every stored name has, and that shape is what lets a
+/// file written earlier be read back
 /// (`pill_engine::type_names::names_same_type`).
 ///
 /// # Errors
@@ -1710,12 +1714,12 @@ pub(crate) fn validated_shared_name(literal: &syn::LitStr, subject: &str) -> syn
 
 /// Joins a path's segments into one string, with `separator` between them.
 ///
-/// The result is a wire format in two places. One is the `struct:` tag a
+/// The result is a stored format in two places. One is the `struct:` tag a
 /// component field's nested type carries. The other is the descriptor name of a
 /// mirrored declaration, which the C# side matches against the artifact
 /// registries. The same function also builds the name of the synthetic struct a
-/// mirrored declaration parses through, where only uniqueness matters. Sharing
-/// one implementation keeps those spellings from drifting apart.
+/// mirrored declaration is parsed through, where only uniqueness matters. One
+/// implementation keeps those spellings from drifting apart.
 fn flattened_path(path: &syn::Path, separator: &str) -> String {
     path.segments
         .iter()
@@ -1724,18 +1728,19 @@ fn flattened_path(path: &syn::Path, separator: &str) -> String {
         .join(separator)
 }
 
-/// Maps a Rust field type to the closed C#-mirror type-tag vocabulary.
+/// Maps a Rust field type to one of the fixed set of type tags the C# mirror
+/// understands.
 ///
 /// Primitives and fixed-size arrays have a tag of their own. Any other path
-/// type is tagged as a nested struct by its fully-qualified name. The codegen
-/// resolves that against the artifact's `PillMirror` inventory, and falls back
-/// to an opaque blob of the field's size when no declaration exists.
+/// type is tagged as a nested struct, by its fully-qualified name. The codegen
+/// looks that up in the artifact's `PillMirror` declarations, and falls back to
+/// an opaque blob of the field's size when there is no declaration.
 ///
-/// `String`, `Vec<E>` and `DynamicBuffer<E>` become the heap-owning container
-/// tags `string`, `vec:<element>` and `dynbuf:<element>` when the caller allows
-/// containers. Component rows allow them, because managed code reaches their
-/// buffers through generated accessor members. Mirrored value types do not,
-/// because they cross the boundary as plain data.
+/// `String`, `Vec<E>` and `DynamicBuffer<E>` become the tags `string`,
+/// `vec:<element>` and `dynbuf:<element>` when the caller allows containers.
+/// Component fields allow them, because managed code reaches their buffers
+/// through generated accessor members. Mirrored value types do not, because
+/// they cross the boundary as plain data.
 ///
 /// A `char` field is rejected: Rust's `char` is 4 bytes and C#'s is 2.
 fn field_type_tag(field_type: &syn::Type, containers_allowed: bool) -> syn::Result<FieldTag> {
@@ -1767,7 +1772,7 @@ fn field_type_tag(field_type: &syn::Type, containers_allowed: bool) -> syn::Resu
                         return Err(heap_owned_rejection(field_type, &last_segment_name));
                     }
                     // The element type decides the span C# iterates, so it
-                    // must be inside the closed vocabulary too.
+                    // must be one of the supported tags too.
                     let element = container_element_type(segment, &last_segment_name)
                         .map_err(|message| syn::Error::new_spanned(field_type, message))?;
                     let element_tag = field_type_tag(element, containers_allowed)?.tag_text;
@@ -1837,14 +1842,13 @@ fn field_type_tag(field_type: &syn::Type, containers_allowed: bool) -> syn::Resu
                     Err(heap_owned_rejection(field_type, &last_segment_name))
                 }
                 // A field holding another entity's handle. It gets its own tag
-                // instead of a `struct:` tag, so the field layer reads and
-                // writes it as a reference the editor can pick, not as an
-                // opaque pair of numbers.
+                // instead of a `struct:` tag, so the editor reads and writes it
+                // as a reference it can pick, not as an opaque pair of numbers.
                 "Entity" => Ok(FieldTag::plain("entity".to_string())),
-                // An asset handle keeps the asset it names, so the C# mirror
-                // can type the field as `Handle<Mesh>` instead of an opaque
-                // `Handle`. The tag is still a `struct:` tag, so every reader
-                // that folds or resolves struct tags treats it like any other
+                // An asset handle carries the asset type it names, so the C#
+                // mirror can type the field as `Handle<Mesh>` instead of an
+                // opaque `Handle`. The tag is still a `struct:` tag, so every
+                // reader that handles struct tags treats it like any other
                 // struct.
                 "Handle" => {
                     let asset = segment
@@ -1868,8 +1872,9 @@ fn field_type_tag(field_type: &syn::Type, containers_allowed: bool) -> syn::Resu
                 }
                 _ => {
                     // A nested struct, or an enum, which the codegen cannot
-                    // resolve and renders opaque. Tagged by its fully-qualified
-                    // path so a `PillMirror` descriptor resolves it by name.
+                    // resolve and draws as an opaque blob. Tagged by its
+                    // fully-qualified path, so a `PillMirror` declaration can
+                    // resolve it by name.
                     let qualified = flattened_path(&path.path, "::");
                     Ok(FieldTag::plain(format!("struct:{qualified}")))
                 }
@@ -2037,21 +2042,20 @@ pub fn derive_pill_mirror(input: TokenStream) -> TokenStream {
 ///
 /// `#[derive(PillMirror)]` reads the type definition, so a type this crate does
 /// not define (say `glam::Vec3`) cannot carry the derive. This macro takes the
-/// declaration the derive would read: the type path and its `field: type` list.
-/// It emits the same
+/// declaration the derive would read instead: the type path and its
+/// `field: type` list. It emits the same
 /// [`PillValueTypeDescriptor`](::pill_engine::component_registry::PillValueTypeDescriptor)
 /// into the calling artifact's registry. Managed code then gets typed members
 /// for the fields instead of an opaque byte blob.
 ///
 /// The declaration is stored under the path's first and last segment
-/// (`pill_core::Vector2f`), the `<crate>::<Type>` shape every stored name has.
-/// The field tag stays the path as spelled at the field site (`Vector3f` for a
-/// `[Vector3f; 16]` field), and the readers resolve it against the stored name
-/// by its last segment. A generated
-/// assertion fails the build when the last declared field does not end the
-/// type, so a field added behind the declaration cannot go unseen. The
-/// declaration belongs to the artifact whose mirror needs it: another module's
-/// registry does not see it.
+/// (`pill_core::Vector2f`), which is the `<crate>::<Type>` shape every stored
+/// name has. The field tag keeps the path as spelled at the field site
+/// (`Vector3f` for a `[Vector3f; 16]` field), and the readers resolve it
+/// against the stored name by its last segment. A generated assertion fails the
+/// build when the last declared field does not end the type, so a field added
+/// behind the declaration cannot go unseen. The declaration belongs to the
+/// artifact whose mirror needs it: another module's registry does not see it.
 #[proc_macro]
 pub fn pill_value_type(input: TokenStream) -> TokenStream {
     let declaration = parse_macro_input!(input as ValueTypeDeclaration);
@@ -2065,11 +2069,11 @@ pub fn pill_value_type(input: TokenStream) -> TokenStream {
         .into();
     }
 
-    // The field walk runs over a synthetic struct, so tags and offsets come
-    // from the same code path as the derives. Its name only has to keep the
-    // generated `static` unique: two declarations whose paths end in the same
-    // segment would collide under the raw name, so the full path is flattened
-    // into the identifier.
+    // The fields are walked through a synthetic struct, so tags and offsets
+    // come from the same code path as the derives. Its name only has to keep
+    // the generated `static` unique. Two declarations whose paths end in the
+    // same segment would collide under the raw name, so the full path is
+    // flattened into the identifier.
     let flat_name = flattened_path(&declaration.type_path, "_");
     let synthetic_ident = syn::Ident::new(&flat_name, declaration.type_path.span());
     let field_names = declaration.fields.iter().map(|field| &field.field_name);
@@ -2200,9 +2204,10 @@ impl syn::parse::Parse for ValueTypeDeclaration {
 /// Every function inside the block that carries `#[pill_mirror_method]` becomes
 /// a member of the type's C# mirror:
 /// - a `&self` or `&mut self` method becomes an instance member that reaches the
-///   live value through its address: a component row, a `#[derive(PillMirror)]`
-///   value, the box of a `#[pill_mirror_object]`, or, on a
-///   `#[pill_mirror_resource]`, an extension method on `Res<T>` / `ResMut<T>`;
+///   live value through its address. That value is a component row, a
+///   `#[derive(PillMirror)]` value, the box of a `#[pill_mirror_object]`, or,
+///   on a `#[pill_mirror_resource]`, an extension method on `Res<T>` /
+///   `ResMut<T>`;
 /// - a `self` method consumes an object (a builder's `with_*` and `build`);
 /// - a function with no receiver becomes a static member (`Shader::new`).
 ///
@@ -2462,7 +2467,7 @@ pub fn pill_hot(attribute: TokenStream, item: TokenStream) -> TokenStream {
 /// A project or module writes only this attribute. The artifact entry point
 /// registers every declared system before its own `register` and `init` run,
 /// for a first load, every reload and a statically linked build alike, so the
-/// declaration reaches every posture that compiles the artifact.
+/// declaration takes effect however the artifact is built.
 ///
 /// ```ignore
 /// #[system]
@@ -2874,9 +2879,9 @@ fn self_type_ident(self_type: &syn::Type) -> Option<&syn::Ident> {
 /// and this form stays available for a generated file. The artifact entry point
 /// declares every declared type before its own `register` and `init` run, for a
 /// first load, every reload and a statically linked build alike, so the
-/// declaration reaches every posture that compiles the artifact. The value is
-/// still stored by `world.insert_resource(..)`, exactly as before; only the
-/// declaration call moves.
+/// declaration takes effect however the artifact is built. The value is
+/// stored by `world.insert_resource(..)`; this derive declares the type and
+/// inserts no value.
 ///
 /// ```ignore
 /// #[derive(PillResource)]
@@ -3089,7 +3094,8 @@ pub fn derive_pill_resource(input: TokenStream) -> TokenStream {
 /// for a generated file. The artifact entry point declares every declared type
 /// before its own `register` and `init` run, for a first load, every reload and
 /// a statically linked build alike. Loading (`import`, `load_asset`,
-/// `import_standalone`) is unchanged: only the declaration call moves.
+/// `import_standalone`) comes from the type's own trait implementations, not
+/// from this derive.
 ///
 /// The trait implementations themselves stay hand-written - which source
 /// extensions a type imports, how it decodes them, and its on-disk document
@@ -3418,8 +3424,7 @@ impl DeclarationAttribute {
 /// Only the names the type's own derive list below the attribute does not
 /// already carry are added, so a type that states its serde derives keeps
 /// them. The crate path always goes through the engine's re-export, so the
-/// generated implementation is the one the engine's own persistence bounds
-/// name.
+/// generated implementation is the one the engine's persistence bounds expect.
 fn serde_derive_attributes(
     arguments: &syn::punctuated::Punctuated<syn::Meta, syn::Token![,]>,
     listed_derives: &[syn::Ident],
@@ -3580,8 +3585,8 @@ pub fn component(attribute: TokenStream, item: TokenStream) -> TokenStream {
 /// Declares an ECS resource, so the artifact declares its type without a call.
 ///
 /// `#[resource]` expands to `#[derive(PillResource)]` plus the `#[pill(...)]`
-/// arguments below. The value is still stored with
-/// `world.insert_resource(..)`; only the declaration moves.
+/// arguments below. The value is stored with `world.insert_resource(..)`; this
+/// attribute declares the type and inserts no value.
 ///
 /// ```ignore
 /// #[resource(shared, layout_sources = ["src/frame_stats.rs"])]
@@ -3619,7 +3624,7 @@ pub fn resource(attribute: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[asset(..)]` expands to `#[derive(PillAsset)]`, the `#[pill(...)]`
 /// argument that names the kind, and the `impl_trait_accessible!` line every
 /// asset type needs to be reachable through the store's `dyn Asset` columns. A
-/// type migrated to this attribute therefore drops its hand-written accessor
+/// type declared with this attribute therefore needs no hand-written accessor
 /// line.
 ///
 /// The trait implementations themselves stay hand-written - which source
@@ -3752,19 +3757,18 @@ pub fn pill_hot_fn(attribute: TokenStream, item: TokenStream) -> TokenStream {
         .into();
     }
 
-    // An inherent method is supported, and takes a different shape: its body
-    // stays inline in the dispatcher rather than being hoisted into a function
-    // of its own. Hoisting is impossible for a method, because every item
-    // inside a method body is barred from naming `Self` (error E0401), and a
-    // hoisted body would have to name the receiver type.
+    // An inherent method is supported too, but takes a different shape: its
+    // body stays inline in the dispatcher instead of being hoisted into a
+    // function of its own. Hoisting cannot work for a method: an item inside a
+    // method body may not name `Self` (error E0401), and a hoisted body would
+    // have to name the receiver type.
     let receiver = signature.receiver().cloned();
 
     // Step 3: Build the parameter lists. A free function's body is hoisted
-    // under its original signature, so its dispatcher may rename every
+    // under its original signature, so its dispatcher can rename every
     // parameter and forward the renamed values. A method keeps its body inline
-    // and forwards through the names that body uses. Its declaration therefore
-    // keeps each pattern exactly as written, and the forwarded name is the one
-    // the pattern binds.
+    // and forwards through the names that body uses, so its declaration keeps
+    // each pattern exactly as written.
     let mut parameter_names = Vec::new();
     let mut parameter_declarations = Vec::new();
     let mut parameter_declaration_shapes = Vec::new();
@@ -3814,9 +3818,9 @@ pub fn pill_hot_fn(attribute: TokenStream, item: TokenStream) -> TokenStream {
     // functions sharing a name in one module therefore collide, which the
     // host source scanner detects and refuses with a clear message.
     let qualified_name = match &patch_arguments.registry_name {
-        // A generated patch is filed under the name the host asks for, which is
-        // the running function's own path behind a prefix that cannot collide
-        // with the copy the linked rlib also contributes.
+        // A generated patch is filed under the name the host asks for: the
+        // running function's own path, behind a prefix that cannot collide with
+        // the copy the linked rlib contributes.
         Some(name) => quote! { #name },
         None => quote! {
             ::core::concat!(::core::module_path!(), "::", ::core::stringify!(#fn_ident))
@@ -3856,11 +3860,11 @@ pub fn pill_hot_fn(attribute: TokenStream, item: TokenStream) -> TokenStream {
         None => quote! { #(#parameter_declarations),* },
     };
 
-    // The declaration used by the body-less trait a method patch is carried in:
-    // binding modifiers are stripped, because `mut value` in a signature without
-    // a body trips the `patterns_in_fns_without_body` lint. The implementation
-    // that carries the body keeps every pattern exactly as written, which is
-    // what the body itself needs.
+    // The declarations for the body-less trait that carries a method patch.
+    // Binding modifiers are stripped here, because `mut value` in a signature
+    // without a body trips the `patterns_in_fns_without_body` lint. The impl
+    // that carries the body keeps every pattern as written, which is what the
+    // body needs.
     let trait_declarations = match &receiver {
         Some(receiver) => quote! { #receiver #(, #parameter_declaration_shapes)* },
         None => quote! { #(#parameter_declarations),* },
@@ -3995,11 +3999,8 @@ pub fn pill_hot_fn(attribute: TokenStream, item: TokenStream) -> TokenStream {
                 // One acquire load from a hot cache line, then a call.
                 let installed = #slot_ident.installed();
                 if installed != 0 {
-                    // SAFETY: the slot holds an address accepted by
-                    // `install_plain_function`, which refuses any whose
-                    // signature text differs from the one recorded above. A
-                    // replacement lives in a patch library the host never
-                    // unloads, so it stays executable for the process lifetime.
+                    // SAFETY: the slot only holds an address `install_plain_function`
+                    // accepted for this exact signature, in a library never unloaded.
                     let implementation: #dispatch_type =
                         unsafe { ::core::mem::transmute(installed) };
                     return implementation(#dispatch_arguments);
@@ -4110,10 +4111,10 @@ fn hot_patch_resolver_export(
         /// How many of this artifact's functions have a length the exception
         /// directory records, packed as `(known << 32) | total`.
         ///
-        /// A prologue patch can only overwrite a function whose extent is
-        /// known, so this is what a host reports when one is refused: it
-        /// separates "this function happens to be a leaf" from "nothing in this
-        /// artifact is reachable by that route".
+        /// A prologue patch can only overwrite a function whose length is
+        /// known. When a host refuses such a patch, this count says which case
+        /// it hit: this one function has no recorded length (it is a leaf), or
+        /// nothing in the artifact can be patched that way at all.
         #gate
         #[no_mangle]
         pub extern "C" fn #coverage_name() -> u64 {
@@ -4326,12 +4327,12 @@ fn module_init_export_with(
             // generation. `catch_unwind` lives in `std::panic` (not `core`),
             // because unwinding is a std-level feature.
             let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                // SAFETY: The host guarantees `api` points at a live `EngineApi`
-                // whose `engine_handle` addresses the single engine instance,
-                // and that both outlive this call. The engine is not otherwise
-                // borrowed while an artifact initializes, so the reconstructed
-                // `&mut Engine` is unique.
+                // SAFETY: the host guarantees `api` points at a live
+                // `EngineApi` that outlives this call.
                 let api = unsafe { &*api };
+                // SAFETY: `engine_handle` addresses the single engine instance,
+                // which outlives this call and is not borrowed while an
+                // artifact initializes, so the reconstructed `&mut` is unique.
                 let engine = unsafe { &mut *(api.engine_handle as *mut ::pill_engine::Engine) };
                 // Register this artifact and run its init with the artifact's
                 // value types installed for the whole entry point, so a
@@ -4375,12 +4376,12 @@ fn module_register_export(
             // becomes a non-zero status and the host keeps the previous
             // generation.
             let result = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                // SAFETY: The host guarantees `api` points at a live `EngineApi`
-                // whose `engine_handle` addresses the single engine instance,
-                // and that both outlive this call. The engine is not otherwise
-                // borrowed while an artifact registers, so the reconstructed
-                // `&mut Engine` is unique.
+                // SAFETY: the host guarantees `api` points at a live
+                // `EngineApi` that outlives this call.
                 let api = unsafe { &*api };
+                // SAFETY: `engine_handle` addresses the single engine instance,
+                // which outlives this call and is not borrowed while an
+                // artifact registers, so the reconstructed `&mut` is unique.
                 let engine = unsafe { &mut *(api.engine_handle as *mut ::pill_engine::Engine) };
                 ::pill_engine::component_registry::run_artifact_registration(engine, #register_fn)
             }));
@@ -4420,7 +4421,7 @@ fn module_abi_version_export(gate: &proc_macro2::TokenStream) -> proc_macro2::To
 /// half: the repeatable work the host calls on every generation after the
 /// first, so the one-time `init` does not run against a world that already has
 /// its entities. Without the argument the artifact exports `pill_module_init`
-/// alone, which is what every module built before the split does.
+/// alone.
 ///
 /// Before calling it, the macro registers every component that
 /// `#[derive(PillComponent)]` declared in this artifact. It also derives the
@@ -4443,8 +4444,8 @@ pub fn pill_module(attribute: TokenStream, item: TokenStream) -> TokenStream {
 
     // `#[pill_module(register = path)]` names the extension's registration
     // half: the repeatable part of its body, which the host calls on every
-    // generation after the first. Without it the module keeps the single entry
-    // point it always had.
+    // generation after the first. Without it the module exports
+    // `pill_module_init` alone.
     let mut register_path: Option<syn::Path> = None;
     if !attribute.is_empty() {
         let parse_register = syn::meta::parser(|meta| {
@@ -4668,9 +4669,9 @@ pub fn pill_module(attribute: TokenStream, item: TokenStream) -> TokenStream {
 /// `register` hands to `pill_renderer_api::gizmos::override_gizmos`.
 ///
 /// Arguments: `type = <component path>` (required), `mode = Replace | Add`
-/// (required), `when = Always | Selected` (default `Always`) and `order = <n>`
-/// (default `0`), which decides between two overrides of one type: the higher
-/// number wins, then the last owner by name.
+/// (default `Replace`), `when = Always | Selected` (default `Always`) and
+/// `order = <n>` (default `0`), which decides between two overrides of one type:
+/// the higher number wins, then the last owner by name.
 #[proc_macro_attribute]
 pub fn gizmo_override(attribute: TokenStream, item: TokenStream) -> TokenStream {
     let item_fn = parse_macro_input!(item as ItemFn);
@@ -4727,8 +4728,8 @@ pub fn gizmo_override(attribute: TokenStream, item: TokenStream) -> TokenStream 
     quote! {
         #item_fn
 
-        /// Walks the entities that carry the component and draws the override
-        /// for each, generated from the annotated function.
+        /// Draws the override for every entity that carries the component,
+        /// generated from the annotated function.
         #[allow(non_snake_case)]
         fn #walker_fn(
             world: &::pill_engine::World,
@@ -4793,10 +4794,10 @@ pub fn gizmo_override(attribute: TokenStream, item: TokenStream) -> TokenStream 
 /// component cannot leave the fingerprint stale.
 ///
 /// The entry points are [`pill_module`]'s, because a project and an extension
-/// follow one DLL contract and are loaded and reloaded the same way. Two things
-/// are project-specific: the schema fingerprint, and the exports that carry no
-/// `#[cfg]` gate. A project is always built as its own artifact, so there is no
-/// second definition to collide with.
+/// follow one DLL contract and are loaded and reloaded the same way. A project
+/// adds the schema fingerprint and emits every export with no `#[cfg]` gate: it
+/// is always built as its own artifact, so there is no second definition to
+/// collide with.
 #[proc_macro_attribute]
 pub fn pill_project(attribute: TokenStream, item: TokenStream) -> TokenStream {
     let item_fn = parse_macro_input!(item as ItemFn);
@@ -4804,7 +4805,7 @@ pub fn pill_project(attribute: TokenStream, item: TokenStream) -> TokenStream {
 
     // `#[pill_project(register = path)]` names the project's registration
     // function: the half a reload repeats once `init` has run for the last
-    // time. Without it the project keeps the one entry point it always had.
+    // time. Without it the project exports `pill_module_init` alone.
     let mut register_path: Option<syn::Path> = None;
     if !attribute.is_empty() {
         let parse_register = syn::meta::parser(|meta| {

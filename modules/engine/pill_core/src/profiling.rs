@@ -6,7 +6,8 @@
 //! - Provide the macros call sites use: `profile_scope!`,
 //!   `profile_frame_mark!`, `profile_plot!` and the rest.
 //! - Compute the parallel-utilization metrics of a frame.
-//! - Compile every entry point away to a no-op when no profiling feature is
+//! - Compile the instrumentation entry points away to a no-op, and the
+//!   parallel-utilization metrics out entirely, when no profiling feature is
 //!   enabled.
 //!
 //! # Design
@@ -21,19 +22,20 @@
 //! A zone is recorded only when the telemetry builder installed its Tracy
 //! lane (`TelemetryBuilder::with_tracy`) and a profiler is connected; until
 //! then every call returns without recording anything. `profile_init!()`
-//! creates the shared client handle. With no profiling feature at all, every
-//! entry point is a no-op stub the compiler drops.
+//! creates the shared client handle. With no profiling feature at all, the
+//! instrumentation entry points are no-op stubs the compiler drops, and the
+//! parallel-utilization metrics are not compiled at all.
 
 // =============================================================================
 // Profiling Targets
 // =============================================================================
 
-/// The `tracing` target that filters the coarse profiling lane
-/// (`profile::coarse`).
+/// The `tracing` target that switches the coarse profiling lane
+/// (`profile::coarse`) on.
 ///
-/// With the `tracy` feature, [`TelemetryBuilder::with_tracy`] adds a layer
-/// that turns this target on at `TRACE`, whatever the terminal's own
-/// verbosity is. A zone checks that filter to learn whether the profiler
+/// With the `tracy` feature, [`TelemetryBuilder::with_tracy`] adds a layer to
+/// the `tracing` setup that turns this target on at `TRACE`, no matter how
+/// verbose the terminal log is. A zone asks this filter whether the profiler
 /// wants it.
 ///
 /// [`TelemetryBuilder::with_tracy`]: crate::telemetry::TelemetryBuilder::with_tracy
@@ -42,9 +44,9 @@ pub const PROFILE_COARSE_TARGET: &str = crate::telemetry::telemetry_target::PROF
 /// The `tracing` target that filters the fine investigative lane
 /// (`profile::fine`).
 ///
-/// It is turned on only when the telemetry builder was asked for fine
-/// profiling. Fine zones change the timing they measure, so they stay off by
-/// default.
+/// The filter turns this target on only when the telemetry builder was asked
+/// for fine profiling. A fine zone adds overhead that skews the timings it
+/// records, so fine zones stay off by default.
 pub const PROFILE_FINE_TARGET: &str = crate::telemetry::telemetry_target::PROFILE_FINE;
 
 // =============================================================================
@@ -58,9 +60,10 @@ compile_error!("`profiling` and `profiling-minimal` are mutually exclusive. Enab
 // Shared Profiling Data
 // =============================================================================
 
-// Neither type names anything from Tracy, so both are declared once for every
-// build and re-exported from whichever `enabled` module is compiled. A field
-// added here is compiled by every feature set, including a shipping build's.
+// `GpuApi` and `GpuStatistics` name nothing from Tracy, so they are declared
+// once for every build and re-exported from whichever `enabled` module is
+// compiled. A field added here has to compile under every feature set,
+// including a shipping build's.
 
 /// The zone color that leaves the choice to the Tracy viewer, which by default
 /// colors zones by the thread they ran on.
@@ -68,9 +71,9 @@ pub const DEFAULT_ZONE_COLOR: u32 = 0;
 
 /// The zone color of an ECS system the project registered, `0xRRGGBB`.
 ///
-/// Tracy colors every uncolored zone by its thread, so a project's ECS systems
-/// would look like the engine's own work around them. A fixed blue lets a
-/// reader find the project's code on the timeline at a glance.
+/// Tracy colors an uncolored zone by the thread it ran on, so a project's ECS
+/// systems would be hard to tell apart from the engine's own work around them.
+/// This blue makes the project's code easy to find on the timeline.
 pub const PROJECT_SYSTEM_ZONE_COLOR: u32 = 0x2F6FDF;
 
 /// The graphics API a GPU timeline's timestamps come from, so Tracy can label
@@ -121,8 +124,8 @@ mod enabled {
 
     /// The shared Tracy client handle, created the first time it is asked for.
     pub(crate) fn client() -> Client {
-        static CLIENT: OnceLock<Client> = OnceLock::new();
-        CLIENT.get_or_init(Client::start).clone()
+        static SHARED_TRACY_CLIENT: OnceLock<Client> = OnceLock::new();
+        SHARED_TRACY_CLIENT.get_or_init(Client::start).clone()
     }
 
     /// Creates the shared Tracy client handle.
@@ -136,14 +139,13 @@ mod enabled {
 
     /// A Tracy zone opened through the client itself.
     ///
-    /// Every call into Tracy's C API (open, add text, close) is made from a
-    /// function in this crate marked `#[inline(never)]`. The C functions exist
-    /// only inside `pill_core.dll`, which exports Rust symbols alone. A call
-    /// the compiler inlined into an extension or project DLL would therefore
-    /// fail to link there with "undefined symbol ___tracy_emit_zone_*". The
-    /// span is wrapped in `ManuallyDrop` for the same reason. Its drop has to
-    /// run in [`Drop::drop`] below, not in drop code generated wherever the
-    /// zone ends.
+    /// Every Tracy C call this type makes (open, add text, close) sits in a
+    /// function marked `#[inline(never)]`. Those C functions exist only inside
+    /// `pill_core.dll`, which exports Rust symbols alone. If the compiler
+    /// inlined one of them into an extension or project DLL, that DLL would
+    /// fail to link with "undefined symbol ___tracy_emit_zone_*". The span is
+    /// held in `ManuallyDrop` for the same reason: it has to be dropped in
+    /// [`Drop::drop`] below, not in drop code emitted wherever the zone ends.
     struct DirectZone {
         span: ManuallyDrop<tracy_client::Span>,
     }
@@ -154,7 +156,7 @@ mod enabled {
         #[inline(never)]
         fn open(name: &str, color: u32, function: &str, file: &str, line: u32) -> Option<Self> {
             Client::running().map(|client| {
-                // The last argument is the callstack depth to capture, none.
+                // The last argument is the call-stack depth to capture; 0 captures none.
                 let span = client.span_alloc(Some(name), function, file, line, 0);
                 // Tracy sets a zone's color after it opens. Color zero is
                 // left unsent, so the viewer keeps its own choice.
@@ -167,11 +169,11 @@ mod enabled {
             })
         }
 
-        /// Appends `text` to the zone, shown in Tracy's zone detail view.
+        /// Appends `message_text` to the zone, shown in Tracy's zone detail view.
         #[cfg(feature = "profiling")]
         #[inline(never)]
-        fn text(&self, text: &str) {
-            self.span.emit_text(text);
+        fn text(&self, message_text: &str) {
+            self.span.emit_text(message_text);
         }
     }
 
@@ -187,12 +189,11 @@ mod enabled {
     /// Whether a zone on the fine (`profile::fine`) or coarse
     /// (`profile::coarse`) lane would reach a connected profiler.
     ///
-    /// The lanes are switched by the telemetry stack's `tracing` filter. The
-    /// builder's Tracy layer turns `profile::coarse` on at `TRACE`, and fine
-    /// profiling does the same for `profile::fine`. Both happen whatever the
-    /// terminal's own verbosity is. The answer is checked before a dynamic
-    /// name is formatted, so a run with no profiler connected allocates
-    /// nothing.
+    /// A `tracing` filter switches each lane on. The telemetry builder's Tracy
+    /// layer turns `profile::coarse` on at `TRACE`, and fine profiling does the
+    /// same for `profile::fine`. Neither depends on how verbose the terminal
+    /// log is. Callers ask this before they format a dynamic name, so a run
+    /// with no profiler connected allocates nothing.
     #[inline(never)]
     fn lane_wanted(fine_lane: bool) -> bool {
         if !Client::is_running() || !Client::is_connected() {
@@ -208,15 +209,15 @@ mod enabled {
     /// Keeps a CPU zone open until it is dropped.
     ///
     /// `profile_scope!` and `profile_scope_fine!` create one, and the zone
-    /// closes when the guard drops. The zone is opened through the Tracy
-    /// client itself, not as a `tracing` span. A span gets its name when it is
+    /// ends when the guard drops. The zone opens through the Tracy client
+    /// itself, not as a `tracing` span: a span takes its name when it is
     /// created, from its fixed name and the fields known then, so a name or
-    /// text recorded later could never reach Tracy.
+    /// text added later could never reach Tracy.
     #[must_use = "zone closes on drop - bind to a variable"]
     pub struct TracyZone {
         // `None` when the lane is off or no profiler is connected.
         #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
-        zone: Option<DirectZone>,
+        direct_zone: Option<DirectZone>,
     }
 
     impl TracyZone {
@@ -224,10 +225,16 @@ mod enabled {
         #[inline]
         fn open(fine_lane: bool, name: &str, function: &str, file: &str, line: u32) -> Self {
             if !lane_wanted(fine_lane) {
-                return Self { zone: None };
+                return Self { direct_zone: None };
             }
             Self {
-                zone: DirectZone::open(name, super::DEFAULT_ZONE_COLOR, function, file, line),
+                direct_zone: DirectZone::open(
+                    name,
+                    super::DEFAULT_ZONE_COLOR,
+                    function,
+                    file,
+                    line,
+                ),
             }
         }
 
@@ -242,10 +249,10 @@ mod enabled {
             line: u32,
         ) -> Self {
             if !lane_wanted(fine_lane) {
-                return Self { zone: None };
+                return Self { direct_zone: None };
             }
             Self {
-                zone: DirectZone::open(&name(), color, function, file, line),
+                direct_zone: DirectZone::open(&name(), color, function, file, line),
             }
         }
 
@@ -316,8 +323,8 @@ mod enabled {
         #[cfg(feature = "profiling")]
         #[inline]
         pub fn text(&self, message_text: Arguments<'_>) {
-            if let Some(zone) = &self.zone {
-                zone.text(&message_text.to_string());
+            if let Some(direct_zone) = &self.direct_zone {
+                direct_zone.text(&message_text.to_string());
             }
         }
 
@@ -335,8 +342,8 @@ mod enabled {
         #[cfg(feature = "profiling")]
         #[inline]
         pub fn text_lazy(&self, build_message_text: impl FnOnce() -> String) {
-            if let Some(zone) = &self.zone {
-                zone.text(&build_message_text());
+            if let Some(direct_zone) = &self.direct_zone {
+                direct_zone.text(&build_message_text());
             }
         }
 
@@ -349,11 +356,11 @@ mod enabled {
     /// Shows GPU work as zones on a track of its own in Tracy, beside the CPU
     /// threads.
     ///
-    /// Every call into Tracy's C API happens in a function of this crate that
-    /// is never inlined, for the reason given on `DirectZone`: those functions
-    /// exist only inside `pill_core.dll`.
+    /// Every Tracy C call this type makes sits in a function that is never
+    /// inlined, for the reason given on `DirectZone`: those functions exist
+    /// only inside `pill_core.dll`.
     pub struct GpuTimeline {
-        context: ManuallyDrop<tracy_client::GpuContext>,
+        gpu_context: ManuallyDrop<tracy_client::GpuContext>,
     }
 
     impl GpuTimeline {
@@ -375,11 +382,11 @@ mod enabled {
                 GpuApi::OpenGL => tracy_client::GpuContextType::OpenGL,
                 GpuApi::Other => tracy_client::GpuContextType::Invalid,
             };
-            let context = Client::running()?
+            let gpu_context = Client::running()?
                 .new_gpu_context(Some(name), context_type, gpu_timestamp, period_nanoseconds)
                 .ok()?;
             Some(Self {
-                context: ManuallyDrop::new(context),
+                gpu_context: ManuallyDrop::new(gpu_context),
             })
         }
 
@@ -389,7 +396,7 @@ mod enabled {
         /// waiting for their timestamps.
         #[inline(never)]
         pub fn begin_span(&self, name: &str, file: &str, line: u32) -> Option<GpuTimelineSpan> {
-            let span = self.context.span_alloc(name, "", file, line).ok()?;
+            let span = self.gpu_context.span_alloc(name, "", file, line).ok()?;
             Some(GpuTimelineSpan {
                 span: ManuallyDrop::new(span),
             })
@@ -399,9 +406,9 @@ mod enabled {
     impl Drop for GpuTimeline {
         #[inline(never)]
         fn drop(&mut self) {
-            // SAFETY: `context` is dropped exactly once, here, and never used
-            // again: `self` is being dropped.
-            unsafe { ManuallyDrop::drop(&mut self.context) }
+            // SAFETY: `gpu_context` is dropped exactly once, here, and never
+            // used again: `self` is being dropped.
+            unsafe { ManuallyDrop::drop(&mut self.gpu_context) }
         }
     }
 
@@ -429,10 +436,10 @@ mod enabled {
             self.span.upload_timestamp_end(end_timestamp);
         }
 
-        /// Drops the zone without reporting anything to Tracy.
+        /// Drops the zone without telling Tracy anything.
         ///
-        /// It is for a zone whose timeline the profiler no longer knows: a
-        /// normal drop would send its end there.
+        /// Use it when the profiler no longer knows the zone's timeline. A
+        /// normal drop would send the zone's end to that timeline.
         pub fn discard(self) {
             std::mem::forget(self);
         }
@@ -754,9 +761,8 @@ mod enabled {
 
 pub use enabled::*;
 
-// `extras` exists only under the `profiling` feature. The macros reach the
-// module through `$crate::profiling::extras::*`, so the alias is cfg-gated the
-// same way.
+// `extras` exists only under the `profiling` feature. The macros reach it
+// through `$crate::profiling::extras`, so the alias is cfg-gated the same way.
 #[cfg(feature = "profiling")]
 pub use profiling_extras as extras;
 
@@ -764,18 +770,18 @@ pub use profiling_extras as extras;
 // Free Functions
 // =============================================================================
 
-/// Returns how much of a frame's thread capacity was busy, as a percentage.
+/// Returns how much of the frame's thread capacity was in use, as a percentage.
 ///
-/// The total of `system_durations_ns` is divided by the frame's full thread
-/// capacity (`frame_wall_time_ns` times `thread_count`). 100% means every
-/// thread was busy for the whole frame; anything below that left some
-/// capacity idle.
+/// The sum of `system_durations_ns` is divided by the frame's full thread
+/// capacity, which is `frame_wall_time_ns` times `thread_count`. A result of
+/// 100% means every thread was busy for the whole frame. Anything lower means
+/// some capacity sat idle.
 ///
-/// This is a lower-bound estimate because each system's wall-clock
-/// duration already includes internal Rayon parallelism - a system that
-/// takes 10 ms on 12 threads may represent up to 120 ms of CPU work.
-/// The metric treats each system as using one thread, so actual thread
-/// saturation is always at least this number.
+/// The result is a lower bound. Each system's wall-clock duration already
+/// includes the Rayon threads it used internally, but this metric counts the
+/// system as one thread. A system that takes 10 ms on 12 threads can therefore
+/// stand for up to 120 ms of CPU work, so the real thread usage is always at
+/// least this number.
 ///
 /// # Examples
 ///
@@ -793,28 +799,27 @@ pub fn compute_parallel_utilization(
     thread_count: usize,
 ) -> f64 {
     // Step 1: Add up the per-system durations to get the total CPU work done.
-    let total_work: u128 = system_durations_ns
+    let total_system_duration_ns: u128 = system_durations_ns
         .iter()
         .map(|&duration_nanoseconds| duration_nanoseconds as u128)
         .sum();
     // Step 2: Divide the total work by the frame's full thread capacity.
-    let capacity = frame_wall_time_ns as u128 * thread_count as u128;
-    if capacity == 0 {
+    let frame_thread_capacity_ns = frame_wall_time_ns as u128 * thread_count as u128;
+    if frame_thread_capacity_ns == 0 {
         return 0.0;
     }
-    (total_work as f64 / capacity as f64) * 100.0
+    (total_system_duration_ns as f64 / frame_thread_capacity_ns as f64) * 100.0
 }
 
-/// Returns how evenly the systems of each parallel batch share their work,
-/// as a percentage.
+/// Returns how evenly the systems of each parallel batch share their work, as a
+/// percentage.
 ///
-/// For one batch the score is its total duration divided by the product of its
-/// longest system's duration and the batch size. The frame score averages
-/// those batch scores, each weighted by the batch's ideal work (its longest
-/// duration times its size). 100% means every system of every batch takes the
-/// same time. Below that, the threads of the shorter systems sit idle while
-/// the longest one runs, because Rayon steals work inside a system, not
-/// between systems.
+/// One batch scores its total duration divided by its longest system's
+/// duration times the batch size. The frame score averages those batch scores,
+/// weighted by each batch's ideal work (its longest duration times its size).
+/// A result of 100% means every system in every batch takes the same time.
+/// Below that, the threads of the shorter systems sit idle while the longest
+/// one runs, because Rayon shares work inside a system, not between systems.
 ///
 /// # Examples
 ///
@@ -832,8 +837,8 @@ pub fn compute_batch_packing_efficiency(
     system_durations_ns: &[u64],
     execution_graph: &[Vec<usize>],
 ) -> f64 {
-    let mut total_ideal: u128 = 0;
-    let mut total_actual: u128 = 0;
+    let mut total_ideal_duration_ns: u128 = 0;
+    let mut total_actual_duration_ns: u128 = 0;
 
     // Step 1: Add up the ideal work (longest duration × batch size) and the
     // actual work (sum of durations) of every parallel batch.
@@ -841,25 +846,25 @@ pub fn compute_batch_packing_efficiency(
         if batch.is_empty() {
             continue;
         }
-        let max_duration = batch
+        let max_system_duration_ns = batch
             .iter()
             .filter_map(|&system_index| system_durations_ns.get(system_index).copied())
             .max()
             .unwrap_or(0);
-        let sum_durations: u64 = batch
+        let sum_system_durations_ns: u64 = batch
             .iter()
             .filter_map(|&system_index| system_durations_ns.get(system_index).copied())
             .sum();
 
-        total_ideal += max_duration as u128 * batch.len() as u128;
-        total_actual += sum_durations as u128;
+        total_ideal_duration_ns += max_system_duration_ns as u128 * batch.len() as u128;
+        total_actual_duration_ns += sum_system_durations_ns as u128;
     }
 
     // Step 2: Turn the two totals into a percentage.
-    if total_ideal == 0 {
+    if total_ideal_duration_ns == 0 {
         return 100.0; // No systems at all: nothing can be uneven.
     }
-    (total_actual as f64 / total_ideal as f64) * 100.0
+    (total_actual_duration_ns as f64 / total_ideal_duration_ns as f64) * 100.0
 }
 
 /// Computes the frame's parallel-utilization and batch-packing percentages and
@@ -1036,10 +1041,10 @@ macro_rules! profile_scope {
 
 /// Creates a fine-grained investigative CPU zone on the `profile::fine` lane.
 ///
-/// Only active under `profiling-fine` (which implies `profiling`). Fine zones
-/// perturb the timing they measure and are meant for temporary deep
-/// investigation. They compile away completely when `profiling-fine` is
-/// disabled.
+/// Only active under `profiling-fine`, which implies `profiling`. A fine zone
+/// adds overhead that skews the timings it records, so it is meant for
+/// temporary deep investigation. It compiles away completely when
+/// `profiling-fine` is disabled.
 ///
 /// A `profiling-fine` build records nothing here unless the telemetry builder
 /// also turned the fine lane on (`with_fine_profiling`), because the zone asks

@@ -16,12 +16,12 @@
 //!
 //! # Design
 //!
-//! Every mirrored function has the same trampoline signature, whatever the Rust
-//! function looks like. That is what lets the managed side call all of them
-//! through one C-ABI function pointer type: no delegate per signature, no
-//! marshalling stub, and nothing for NativeAOT to generate at build time. The
-//! cost is that the caller packs the arguments and this module unpacks them,
-//! which takes a handful of unaligned reads per call.
+//! Every mirrored function, whatever its Rust signature, crosses through the
+//! same trampoline. That lets the C# side call all of them through one C-ABI
+//! function pointer type. There is no delegate per signature, no marshalling
+//! stub, and nothing for NativeAOT to generate at build time. The cost is that
+//! the caller packs the arguments and this module unpacks them again, which
+//! takes a few unaligned reads per call.
 //!
 //! Slot layout, the contract with `TracyLive.MirrorCall` in the C# runtime:
 //!
@@ -84,8 +84,8 @@ pub const IMPORT_ALREADY_LOADED_OFFSET: usize = 8;
 /// Offset of an `assets.import` return's metadata-source byte.
 pub const IMPORT_METADATA_SOURCE_OFFSET: usize = 9;
 
-/// The result of a mirrored call: the value, or the message that explains the
-/// failure.
+/// The result of a mirrored call. It is either the value, or a message that
+/// says why the call failed.
 pub type MirrorResult<T> = Result<T, String>;
 
 // =============================================================================
@@ -111,8 +111,8 @@ pub fn take_last_error() -> Option<String> {
 }
 
 /// Record the string the current mirrored call returns.
-pub fn set_return_string(value: String) {
-    RETURN_STRING.with(|slot| *slot.borrow_mut() = Some(value));
+pub fn set_return_string(returned_string: String) {
+    RETURN_STRING.with(|slot| *slot.borrow_mut() = Some(returned_string));
 }
 
 /// Take the string the last mirrored call on this thread returned.
@@ -127,9 +127,9 @@ pub fn take_return_string() -> Option<String> {
 /// Run one trampoline body and turn its outcome into a status byte.
 ///
 /// An `Err` is recorded in the last-error channel. A panic is caught and
-/// recorded the same way, because a panic that unwinds out of an `extern "C"`
-/// function aborts the process, and a message lets the managed caller raise its
-/// own exception instead.
+/// recorded there too. A panic that leaves an `extern "C"` function aborts the
+/// process, so catching it here lets the C# caller raise an exception carrying
+/// the message instead.
 pub fn invoke(trampoline_body: impl FnOnce() -> MirrorResult<()>) -> u8 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(trampoline_body)) {
         Ok(Ok(())) => STATUS_OK,
@@ -217,7 +217,7 @@ pub unsafe fn read_span(address: *const u8) -> (*const u8, usize) {
 
 /// Borrow the value a `ref:` slot addresses.
 ///
-/// `value_label` names the value in the error a null slot produces.
+/// `value_label` is the name the error uses when the slot is null.
 ///
 /// # Errors
 ///
@@ -236,7 +236,8 @@ pub unsafe fn read_ref<'a, T>(address: *const u8, value_label: &str) -> MirrorRe
 
 /// Borrow the value a `mut:` slot addresses, mutably.
 ///
-/// `value_label` names the value in the error a null slot produces.
+/// When the slot is null, the error names the value, and `value_label` supplies
+/// that name.
 ///
 /// # Errors
 ///
@@ -384,10 +385,10 @@ pub unsafe fn read_option<T>(
 /// # Safety
 ///
 /// `return_buffer` must reference `size_of::<T>()` writable bytes.
-pub unsafe fn write<T: Copy>(return_buffer: *mut u8, value: T) {
+pub unsafe fn write<T: Copy>(return_buffer: *mut u8, plain_value: T) {
     // SAFETY: the caller's contract. The write is unaligned for the same reason
     // as `read`.
-    unsafe { std::ptr::write_unaligned(return_buffer.cast::<T>(), value) }
+    unsafe { std::ptr::write_unaligned(return_buffer.cast::<T>(), plain_value) }
 }
 
 /// Write an `option:` result: the presence byte, and the value when present.
@@ -398,14 +399,14 @@ pub unsafe fn write<T: Copy>(return_buffer: *mut u8, value: T) {
 /// writable bytes plus what `write_inner_value` writes.
 pub unsafe fn write_option<T>(
     return_buffer: *mut u8,
-    value: Option<T>,
+    option_value: Option<T>,
     write_inner_value: impl FnOnce(*mut u8, T),
 ) {
-    match value {
+    match option_value {
         // SAFETY: the caller's contract.
-        Some(value) => unsafe {
+        Some(present_value) => unsafe {
             *return_buffer = 1;
-            write_inner_value(return_buffer.add(OPTION_RETURN_VALUE_OFFSET), value);
+            write_inner_value(return_buffer.add(OPTION_RETURN_VALUE_OFFSET), present_value);
         },
         // SAFETY: the caller's contract.
         None => unsafe { *return_buffer = 0 },
@@ -418,15 +419,16 @@ pub unsafe fn write_option<T>(
 
 /// A type a mirrored call takes by value, read from a slot or a slice element.
 ///
-/// Implemented by the mirror attributes for the types they declare -
-/// `#[pill_mirror_object]` boxes, `#[derive(PillMirror)]` value types and
-/// enums - and here for the engine types the vocabulary names directly.
+/// The mirror attributes implement it for the types they declare: boxes from
+/// `#[pill_mirror_object]`, and value types and enums from
+/// `#[derive(PillMirror)]`. The engine types the vocabulary names directly are
+/// implemented here.
 ///
 /// # Safety
 ///
-/// An implementation must read exactly the encoding the C# runtime writes for
-/// the type. The tag the code generator gives the type is what selects that
-/// encoding.
+/// An implementation must read exactly the bytes the C# runtime writes for the
+/// type. The tag the code generator gives the type chooses which encoding that
+/// is.
 pub unsafe trait MirrorValue: Sized {
     /// Stride of one element in a `slice:` of this type.
     const ELEMENT_SIZE: usize;
@@ -471,7 +473,8 @@ pub unsafe trait MirrorReturn: Sized {
     unsafe fn write_return(self, return_buffer: *mut u8);
 }
 
-/// A Rust value C# holds by pointer: a boxed `T` it creates, passes and drops.
+/// A Rust value that C# holds by pointer. C# creates a boxed `T`, passes it to
+/// mirrored calls, and drops it again.
 ///
 /// `#[pill_mirror_object]` implements this trait and also generates the type's
 /// drop trampoline and its [`MirrorValue`] and [`MirrorReturn`] implementations.
@@ -503,8 +506,8 @@ pub unsafe fn object_from_raw<T: MirrorObject>(address: *const u8) -> MirrorResu
 }
 
 /// Box an object for the managed side and return its address.
-pub fn object_into_raw<T: MirrorObject>(value: T) -> *mut T {
-    Box::into_raw(Box::new(value))
+pub fn object_into_raw<T: MirrorObject>(mirror_object: T) -> *mut T {
+    Box::into_raw(Box::new(mirror_object))
 }
 
 /// Drop the boxed object a slot addresses. This is the body of every drop
@@ -644,10 +647,10 @@ unsafe impl MirrorReturn for bool {
 /// The asset store operations every mirrored asset type shares.
 ///
 /// `#[pill_mirror_object(asset)]` emits one trampoline per operation per type,
-/// each a single call into here. The C# runtime's `AssetManagerExtensions`
-/// methods reach them by name (`__asset_add`, ...). Slot 0 always holds the
-/// address of the world's `AssetManager`, which the managed side fetched under
-/// the running system's declared access.
+/// and each one is a single call into here. The C# runtime's
+/// `AssetManagerExtensions` methods reach them by name (`__asset_add`, ...).
+/// Slot 0 always holds the address of the world's `AssetManager`, which C#
+/// fetched with the access the running system declares for that resource.
 ///
 /// Every operation runs through [`invoke`](crate::mirror::invoke), so a failure
 /// returns [`STATUS_ERROR`](crate::mirror::STATUS_ERROR) and leaves its message
@@ -668,7 +671,7 @@ pub mod assets {
         unsafe { read_mut::<AssetManager>(slot(packed_arguments, 0), "the AssetManager") }
     }
 
-    /// `assets.add(value)`: slot 1 the value. Returns its handle.
+    /// `assets.add(asset)`: slot 1 the asset. Returns its handle.
     ///
     /// # Safety
     ///
@@ -682,14 +685,14 @@ pub mod assets {
             // SAFETY: the caller's contract.
             unsafe {
                 let asset_manager = asset_manager_from_slot(packed_arguments)?;
-                let value = T::read_slot(slot(packed_arguments, 1))?;
-                asset_manager.add(value).write_return(return_buffer);
+                let asset = T::read_slot(slot(packed_arguments, 1))?;
+                asset_manager.add(asset).write_return(return_buffer);
             }
             Ok(())
         })
     }
 
-    /// `assets.add_named(name, value)`: slot 1 the name, slot 2 the value.
+    /// `assets.add_named(name, asset)`: slot 1 the name, slot 2 the asset.
     ///
     /// # Safety
     ///
@@ -703,9 +706,9 @@ pub mod assets {
             unsafe {
                 let asset_manager = asset_manager_from_slot(packed_arguments)?;
                 let name = read_str(slot(packed_arguments, 1))?;
-                let value = T::read_slot(slot(packed_arguments, 2))?;
+                let asset = T::read_slot(slot(packed_arguments, 2))?;
                 asset_manager
-                    .add_named(name, value)
+                    .add_named(name, asset)
                     .map_err(error_message)?
                     .write_return(return_buffer);
             }
@@ -713,8 +716,8 @@ pub mod assets {
         })
     }
 
-    /// `assets.add_named_with_guid(name, guid, value)`: slot 1 the name, slot 2
-    /// the guid as 32 hexadecimal digits, slot 3 the value.
+    /// `assets.add_named_with_guid(name, guid, asset)`: slot 1 the name, slot 2
+    /// the guid as 32 hexadecimal digits, slot 3 the asset.
     ///
     /// # Safety
     ///
@@ -729,9 +732,9 @@ pub mod assets {
                 let asset_manager = asset_manager_from_slot(packed_arguments)?;
                 let name = read_str(slot(packed_arguments, 1))?;
                 let guid = parse_guid(read_str(slot(packed_arguments, 2))?)?;
-                let value = T::read_slot(slot(packed_arguments, 3))?;
+                let asset = T::read_slot(slot(packed_arguments, 3))?;
                 asset_manager
-                    .add_named_with_guid(name, guid, value)
+                    .add_named_with_guid(name, guid, asset)
                     .map_err(error_message)?
                     .write_return(return_buffer);
             }
@@ -739,8 +742,8 @@ pub mod assets {
         })
     }
 
-    /// `assets.remove(handle)`: slot 1 the handle. Returns the removed value's
-    /// box, or null when the handle was stale.
+    /// `assets.remove(asset_handle)`: slot 1 the asset handle. Returns the
+    /// removed value's box, or null when the handle was stale.
     ///
     /// # Safety
     ///
@@ -753,17 +756,18 @@ pub mod assets {
             // SAFETY: the caller's contract.
             unsafe {
                 let asset_manager = asset_manager_from_slot(packed_arguments)?;
-                let handle = Handle::<T>::read_slot(slot(packed_arguments, 1))?;
-                let removed = asset_manager
-                    .remove(handle)
+                let asset_handle = Handle::<T>::read_slot(slot(packed_arguments, 1))?;
+                let removed_asset_pointer = asset_manager
+                    .remove(asset_handle)
                     .map_or(std::ptr::null_mut(), object_into_raw);
-                write(return_buffer, removed as usize);
+                write(return_buffer, removed_asset_pointer as usize);
             }
             Ok(())
         })
     }
 
-    /// `assets.contains(handle)`: slot 1 the handle. Returns a `bool`.
+    /// `assets.contains(asset_handle)`: slot 1 the asset handle. Returns a
+    /// `bool`.
     ///
     /// # Safety
     ///
@@ -776,8 +780,10 @@ pub mod assets {
             // SAFETY: the caller's contract.
             unsafe {
                 let asset_manager = asset_manager_from_slot(packed_arguments)?;
-                let handle = Handle::<T>::read_slot(slot(packed_arguments, 1))?;
-                asset_manager.contains(handle).write_return(return_buffer);
+                let asset_handle = Handle::<T>::read_slot(slot(packed_arguments, 1))?;
+                asset_manager
+                    .contains(asset_handle)
+                    .write_return(return_buffer);
             }
             Ok(())
         })
@@ -833,8 +839,8 @@ pub mod assets {
         })
     }
 
-    /// `assets.guid_of(handle)`: slot 1 the handle. Returns the guid as a
-    /// string (empty when the asset has none).
+    /// `assets.guid_of(asset_handle)`: slot 1 the asset handle. Returns the guid
+    /// as a string (empty when the asset has none).
     ///
     /// # Safety
     ///
@@ -847,22 +853,23 @@ pub mod assets {
             // SAFETY: the caller's contract.
             unsafe {
                 let asset_manager = asset_manager_from_slot(packed_arguments)?;
-                let handle = Handle::<T>::read_slot(slot(packed_arguments, 1))?;
-                set_return_string(guid_text(asset_manager.guid_of(handle)));
+                let asset_handle = Handle::<T>::read_slot(slot(packed_arguments, 1))?;
+                set_return_string(guid_text(asset_manager.guid_of(asset_handle)));
             }
             Ok(())
         })
     }
 
-    /// `assets.import(path, policy, settings)`: slot 1 the path below `res`,
-    /// slot 2 the policy (`0` read if present, `1` create if missing), slot 3
-    /// the initial settings as JSON (empty for the type's defaults).
+    /// `assets.import(path, policy, settings_json)`: slot 1 the path below
+    /// `res`, slot 2 the policy (`0` read if present, `1` create if missing),
+    /// slot 3 the initial settings as JSON (empty for the type's defaults).
     ///
-    /// Writes the handle at offset 0, an "already loaded" byte at
-    /// [`IMPORT_ALREADY_LOADED_OFFSET`] and a metadata-source byte at
-    /// [`IMPORT_METADATA_SOURCE_OFFSET`] (`0` a file, `1` written now, `2`
-    /// memory only). Returns the guid through the string channel, empty when
-    /// the asset carries none. That is the encoding [`guid_of`] already uses.
+    /// The result is written in three parts. The handle goes at offset 0, an
+    /// "already loaded" byte goes at [`IMPORT_ALREADY_LOADED_OFFSET`], and a
+    /// metadata-source byte goes at [`IMPORT_METADATA_SOURCE_OFFSET`] (`0` a
+    /// file, `1` written now, `2` memory only). The guid travels through the
+    /// string channel and is empty when the asset has none, which is the
+    /// encoding [`guid_of`] uses too.
     ///
     /// # Safety
     ///
@@ -882,17 +889,18 @@ pub mod assets {
                     1 => MetadataPolicy::CreateIfMissing,
                     other => return Err(format!("unknown metadata policy {other}")),
                 };
-                let settings = read_str(slot(packed_arguments, 3))?;
+                let settings_json = read_str(slot(packed_arguments, 3))?;
                 // Step 2: Build the request, with the settings only when the
                 // managed side gave any.
                 let mut request = AssetImport::<T>::new(path, policy);
-                if !settings.trim().is_empty() {
-                    let initial_settings = serde_json::from_str(settings).map_err(|error| {
-                        format!(
-                            "the initial settings do not fit {}: {error}",
-                            T::metadata_type_name()
-                        )
-                    })?;
+                if !settings_json.trim().is_empty() {
+                    let initial_settings =
+                        serde_json::from_str(settings_json).map_err(|error| {
+                            format!(
+                                "the initial settings do not fit {}: {error}",
+                                T::metadata_type_name()
+                            )
+                        })?;
                     request = request.with_initial_settings(initial_settings);
                 }
                 // Step 3: Import, then write the result into the return buffer.
@@ -938,8 +946,8 @@ pub mod assets {
         AssetGuid::parse(text).ok_or_else(|| format!("`{text}` is not a 32-digit hexadecimal guid"))
     }
 
-    /// A guid as the string channel carries it: 32 hexadecimal digits, or the
-    /// empty string when the asset has none.
+    /// A guid in the form the string channel carries. It is 32 hexadecimal
+    /// digits, or the empty string when the asset has no guid.
     fn guid_text(guid: Option<AssetGuid>) -> String {
         guid.map(|guid| guid.to_string()).unwrap_or_default()
     }
@@ -1081,8 +1089,12 @@ mod tests {
             );
             write(packed_arguments.as_mut_ptr().add(24), path.len() as u32);
             *packed_arguments.as_mut_ptr().add(28) = 0;
-            let handle = Handle::<Mesh>::read_slot(slot(packed_arguments.as_ptr(), 0)).unwrap();
-            assert_eq!((handle.index(), handle.generation()), (7, 2));
+            let decoded_handle =
+                Handle::<Mesh>::read_slot(slot(packed_arguments.as_ptr(), 0)).unwrap();
+            assert_eq!(
+                (decoded_handle.index(), decoded_handle.generation()),
+                (7, 2)
+            );
             let loader = AssetLoader::read_slot(slot(packed_arguments.as_ptr(), 1)).unwrap();
             assert!(matches!(loader, AssetLoader::Path(found) if found == Path::new(path)));
         }

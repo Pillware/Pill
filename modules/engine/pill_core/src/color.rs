@@ -46,8 +46,9 @@ pub const DISTINCT_COLOR_PALETTE: &[(f32, f32, f32)] = &[
 
 /// Generates 100 colors from evenly spaced hues.
 ///
-/// The saturation and lightness stay fixed while the hue advances in 100
-/// equal steps around the circle, so the colors spread evenly.
+/// Saturation and lightness stay the same for every color, and only the hue
+/// changes. The hue takes 100 equal steps around the color wheel, one step
+/// per color.
 pub fn generate_color_palette() -> Vec<(f32, f32, f32)> {
     (0..100)
         .map(|i| {
@@ -59,8 +60,9 @@ pub fn generate_color_palette() -> Vec<(f32, f32, f32)> {
 
 /// Converts a hue, saturation and lightness triple (HSL) to an RGB triple.
 ///
-/// `hue`, `saturation` and `lightness` are expected in the 0.0-1.0 range, and
-/// every returned channel is in the same range.
+/// `hue` is a fraction of a full turn around the color wheel, so `0.5` is
+/// halfway round. `saturation` and `lightness` are also numbers from 0.0 to
+/// 1.0. Every returned channel is in the same range.
 ///
 /// # Examples
 ///
@@ -73,10 +75,11 @@ pub fn generate_color_palette() -> Vec<(f32, f32, f32)> {
 /// assert!(color.2 >= 0.0 && color.2 <= 1.0);
 /// ```
 pub fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> (f32, f32, f32) {
-    // `channel_amplitude` is how far a channel can move away from
-    // `lightness`: zero for gray and larger the more saturated the color is.
-    // `channel_value` returns one channel from its hue offset; the calls
-    // below pass the offsets for red, green and blue.
+    // `channel_amplitude` is how far one channel can move away from
+    // `lightness`. It is zero for gray and grows as the color gets more
+    // saturated.
+    // `channel_value` returns one channel of the result from that channel's
+    // hue offset. The calls below pass 0 for red, 8 for green and 4 for blue.
     let channel_amplitude = saturation * lightness.min(1.0 - lightness);
     let channel_value = |channel_offset: f32| {
         let hue_position = (channel_offset + hue * 12.0) % 12.0;

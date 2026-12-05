@@ -7,8 +7,8 @@
 //!   for work outside the engine frame, and from the engine each system's run
 //!   count and total time.
 //! - Formats a finished window as the body of one console block: one line per
-//!   row, milliseconds per frame, each row's share of the frame, and the part
-//!   nothing named.
+//!   row, the time per frame in one unit, each row's share of the frame, and
+//!   the part nothing named.
 //!
 //! # Design
 //!
@@ -33,8 +33,7 @@ use crate::scheduler::RunPhase;
 
 /// The frame steps the breakdown times, in the order the frame runs them.
 ///
-/// Only the steps the engine performs outside a system live here; a system's
-/// time is its own row.
+/// These are the engine's own steps. Each system's time is a row of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameStep {
     /// The systems that run before the first command flush.
@@ -130,8 +129,8 @@ pub struct FrameSectionTiming {
     /// the debug lines inside it.
     ///
     /// A part is not counted again in the block's named work, because its
-    /// parent already holds it, so a block whose rows came from split sections
-    /// still adds up to the frame. Only one level of parts is supported; a part
+    /// parent already holds it. So a block whose rows came from split sections
+    /// still adds up to the frame. Only one level of parts is supported. A part
     /// whose parent was never recorded is shown as a row of its own.
     pub parent: Option<String>,
 }
@@ -246,8 +245,8 @@ impl FrameBreakdown {
     /// frame with its steps under it, then the frontend's sections slowest
     /// first, then the time nothing named, then the systems slowest first.
     /// Every time is written in one unit for the whole block, chosen from the
-    /// frame period, so a loop that runs faster than a millisecond still shows
-    /// its rows as something other than zeros.
+    /// frame period. A loop that runs faster than a millisecond therefore
+    /// still shows its rows as something other than zeros.
     pub fn lines(&self, frame_period_nanos: u64) -> Vec<String> {
         // Step 1: An empty window has nothing to describe.
         if self.frame_count == 0 {
@@ -260,7 +259,7 @@ impl FrameBreakdown {
         // order they were recorded in.
         //
         // A section whose parent is in the window is a part of it and is
-        // printed under it; everything else is a row of its own, including a
+        // printed under it. Everything else is a row of its own, including a
         // part whose parent was never recorded.
         let has_recorded_parent = |section: &FrameSectionTiming| {
             section
@@ -268,12 +267,12 @@ impl FrameBreakdown {
                 .as_deref()
                 .is_some_and(|parent| self.sections.iter().any(|recorded| recorded.name == parent))
         };
-        let mut section_rows: Vec<&FrameSectionTiming> = self
+        let mut top_level_section_rows: Vec<&FrameSectionTiming> = self
             .sections
             .iter()
             .filter(|section| !has_recorded_parent(section))
             .collect();
-        section_rows.sort_by_key(|section| std::cmp::Reverse(section.total_nanos));
+        top_level_section_rows.sort_by_key(|section| std::cmp::Reverse(section.total_nanos));
         let all_section_rows: Vec<&FrameSectionTiming> = self.sections.iter().collect();
         let mut system_rows: Vec<&SystemTiming> = self.systems.iter().collect();
         system_rows.sort_by_key(|system| std::cmp::Reverse(system.total_nanos));
@@ -288,8 +287,12 @@ impl FrameBreakdown {
         );
 
         // Step 4: The engine's frame and its steps.
-        let engine_per_frame = per_frame_nanos(self.engine_total_nanos);
-        let mut lines = vec![layout.row(RowBranch::Middle, "engine frame", engine_per_frame)];
+        let engine_nanos_per_frame = per_frame_nanos(self.engine_total_nanos);
+        let mut lines = vec![layout.row(
+            RowBranch::TopLevelMiddle,
+            "engine frame",
+            engine_nanos_per_frame,
+        )];
         let last_step_index = FrameStep::ALL.len() - 1;
         for (step_index, step_timing) in self.steps.iter().enumerate() {
             let branch = if step_index == last_step_index {
@@ -308,14 +311,15 @@ impl FrameBreakdown {
             lines.push(line);
         }
 
-        // Step 5: The frontend's own sections, slowest first, each followed by
-        // the parts recorded inside it, then the time nothing named. A part is
-        // not added to the named work: its parent holds it.
-        let mut section_per_frame: u64 = 0;
-        for section in &section_rows {
+        // Step 5: The frontend's own sections, slowest first. Each one is
+        // followed by the parts recorded inside it, then comes the time
+        // nothing named. A part is not added to the named work, because its
+        // parent holds it.
+        let mut section_nanos_per_frame: u64 = 0;
+        for section in &top_level_section_rows {
             let section_nanos = per_frame_nanos(section.total_nanos);
-            section_per_frame += section_nanos;
-            lines.push(layout.row(RowBranch::Middle, &section.name, section_nanos));
+            section_nanos_per_frame += section_nanos;
+            lines.push(layout.row(RowBranch::TopLevelMiddle, &section.name, section_nanos));
             let mut parts: Vec<&FrameSectionTiming> = self
                 .sections
                 .iter()
@@ -332,17 +336,17 @@ impl FrameBreakdown {
                 lines.push(layout.row(branch, &part.name, per_frame_nanos(part.total_nanos)));
             }
         }
-        let named_per_frame = engine_per_frame + section_per_frame;
-        let unaccounted_per_frame = frame_period_nanos.saturating_sub(named_per_frame);
+        let named_nanos_per_frame = engine_nanos_per_frame + section_nanos_per_frame;
+        let unaccounted_nanos_per_frame = frame_period_nanos.saturating_sub(named_nanos_per_frame);
         let systems_follow = !system_rows.is_empty();
         lines.push(layout.row(
             if systems_follow {
-                RowBranch::Middle
+                RowBranch::TopLevelMiddle
             } else {
-                RowBranch::Last
+                RowBranch::TopLevelLast
             },
             "other",
-            unaccounted_per_frame,
+            unaccounted_nanos_per_frame,
         ));
 
         // Step 6: The systems, slowest first, each with its owner, phase and
@@ -379,14 +383,14 @@ impl FrameBreakdown {
             }
         }
 
-        // Step 7: Say so when the named work cannot fit the frame; a share
-        // above 100% in one row and a zero `other` would otherwise read as a
-        // quiet frame.
-        if named_per_frame > frame_period_nanos {
+        // Step 7: Say so when the named work cannot fit the frame. Otherwise a
+        // share above 100% in one row and a zero `other` would read as a quiet
+        // frame.
+        if named_nanos_per_frame > frame_period_nanos {
             lines.push(format!(
                 "   the named work adds up to {} per frame, more than the frame's {}",
-                layout.written(named_per_frame),
-                layout.written(frame_period_nanos)
+                layout.written_time(named_nanos_per_frame),
+                layout.written_time(frame_period_nanos)
             ));
         }
 
@@ -400,7 +404,7 @@ impl FrameBreakdown {
 
 /// The accumulator the engine fills while the frame runs.
 ///
-/// Recording costs nothing while it is off: every recording call returns at
+/// Recording costs nothing while it is off. Every recording call returns at
 /// once, and [`Self::step_started_at`] answers `None`, so the caller reads no
 /// clock for a step it is not timing.
 #[derive(Debug, Default)]
@@ -430,8 +434,8 @@ impl FrameBreakdownState {
 
     /// Turns recording on or off.
     ///
-    /// Turning it off discards the window in progress, so a window that
-    /// straddles the change never reports half of itself as a whole.
+    /// Turning it off discards the window in progress, so a window that spans
+    /// the switch never reports half of itself as a whole.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
@@ -476,8 +480,8 @@ impl FrameBreakdownState {
     /// breakdown is off.
     ///
     /// The parts of a section row are printed under it and are not counted
-    /// again in the block's named work, so splitting a section it already
-    /// reported costs a frontend nothing but the extra rows.
+    /// again in the block's named work. So splitting a section a frontend
+    /// already reported costs it nothing but the extra rows.
     pub fn record_subsection(&mut self, parent: &str, name: &str, elapsed_nanos: u64) {
         self.record_section_under(Some(parent), name, elapsed_nanos);
     }
@@ -541,13 +545,14 @@ impl FrameBreakdownState {
 /// name column starts that many characters further right.
 const SYSTEM_ROW_INDENT: usize = 3;
 
-/// Where a row sits in the block's tree, which is its glyphs and indent.
+/// Where a row sits in the block's tree. The position decides the glyphs and
+/// the indent the row opens with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowBranch {
     /// A top-level row with more rows under it.
-    Middle,
+    TopLevelMiddle,
     /// A top-level row that ends the block.
-    Last,
+    TopLevelLast,
     /// A step row under the engine frame, with a sibling after it.
     EngineStep,
     /// The last step row under the engine frame.
@@ -566,8 +571,8 @@ impl RowBranch {
     /// The glyphs and spaces a row of this kind opens with.
     const fn prefix(self) -> &'static str {
         match self {
-            Self::Middle => "├─ ",
-            Self::Last => "└─ ",
+            Self::TopLevelMiddle => "├─ ",
+            Self::TopLevelLast => "└─ ",
             Self::EngineStep => "│  ├─ ",
             Self::EngineStepLast => "│  └─ ",
             Self::SectionPart => "│  ├─ ",
@@ -580,9 +585,9 @@ impl RowBranch {
 
 /// The unit a block writes its times in.
 ///
-/// One unit covers a whole block, chosen from the frame period: a frame a
-/// person waits for is read in milliseconds, and a loop that runs faster than
-/// a millisecond would report every row as `0.0 ms`, which says nothing.
+/// One unit covers a whole block, and it is chosen from the frame period. A
+/// frame a person waits for is read in milliseconds. A loop that runs faster
+/// than a millisecond would report every row as `0.0 ms`, which says nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TimeUnit {
     /// Milliseconds, with one decimal.
@@ -618,7 +623,8 @@ impl TimeUnit {
     }
 }
 
-/// One window's fixed columns: its frame period, its unit and its name width.
+/// The fixed parts of one window's block: the frame period, the unit and the
+/// name width.
 struct RowLayout {
     /// The period every row's share is a share of, in nanoseconds.
     frame_period_nanos: u64,
@@ -670,7 +676,7 @@ impl RowLayout {
     }
 
     /// `nanos` with the block's unit, for a sentence rather than a row.
-    fn written(&self, nanos: u64) -> String {
+    fn written_time(&self, nanos: u64) -> String {
         format!("{:.1} {}", self.unit.of_nanos(nanos), self.unit.symbol())
     }
 
@@ -692,12 +698,16 @@ impl RowLayout {
     }
 }
 
+// =============================================================================
+// Free Functions
+// =============================================================================
+
 /// Whether the rows of a batched phase can add up to more than the phase took.
 ///
 /// They can only add up past it when one batch holds more than one system and
 /// more than one thread can run those systems at once. A single-core target
-/// dispatches the same batch as one task after another, so there the rows stay
-/// inside the phase's time and saying they overlap would be wrong.
+/// dispatches the same batch as one task after another. There the rows stay
+/// inside the phase's time, and saying they overlap would be wrong.
 pub fn phase_rows_overlap(batches: &[Vec<usize>], thread_count: usize) -> bool {
     thread_count > 1 && batches.iter().any(|batch| batch.len() > 1)
 }

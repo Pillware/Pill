@@ -2,11 +2,17 @@
 //!
 //! # Responsibilities
 //!
-//! - Defines the [`Resource`] marker trait for global/shared state types.
+//! - Defines the [`Resource`] trait for global/shared state types, and the
+//!   [`CloneResourceProbe`] that decides whether such a type can be copied.
+//! - Declares what a resource's value does at Play and Stop ([`PlayState`],
+//!   [`RestoreEpoch`]).
 //! - Provides [`ResourceId`], which names a resource type and stays the same
 //!   across artifacts when the type declares a shared name.
 //! - Implements [`ResHandle`] - a lightweight, copyable handle for deferred resource access.
-//! - Owns [`ErasedResource`], the storage one resource value lives in.
+//! - Owns [`ErasedResource`] and the [`ErasedResourceOps`] table it reads its
+//!   type's drop function, size and declared layout from.
+//! - Copies a declared layout into [`KeptLayoutDeclaration`], which readers
+//!   that outlive the declaring artifact keep.
 //!
 //! # Design
 //!
@@ -42,16 +48,23 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 // External crates
+use pill_core::error;
 use pill_core::telemetry::telemetry_target;
 
 // Current crate
-use pill_core::error;
-
 #[cfg(feature = "development")]
 use crate::archetype::FieldPlan;
 #[cfg(feature = "development")]
 use crate::error::WorldError;
 use crate::world::World;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Salt keeping a shared identity from colliding with a `TypeId`-derived hash
+/// on an identical low half. Arbitrary odd constant.
+const SHARED_RESOURCE_HASH_SALT: u64 = 0xd6e8_feb8_6659_fd93;
 
 // =============================================================================
 // Resource
@@ -89,9 +102,9 @@ pub trait Resource: Send + Sync + 'static {
     /// rebuilds from the world after a restore, such as the physics manager and
     /// its rapier world.
     ///
-    /// A `Restore` resource the engine cannot copy - one that is neither
-    /// `Clone` nor a foreign payload - refuses Play by name rather than being
-    /// silently left as it is.
+    /// A `Restore` resource the engine cannot copy - not `Clone`, not a foreign
+    /// payload, and with no persisted form - refuses Play by name rather than
+    /// being silently left as it is.
     fn play_state() -> crate::resource::PlayState
     where
         Self: Sized,
@@ -99,21 +112,24 @@ pub trait Resource: Send + Sync + 'static {
         crate::resource::PlayState::Restore
     }
 
-    /// A copy of `value`, when a resource of this type can be copied at Play.
+    /// A copy of `erased_resource`, when a resource of this type can be copied
+    /// at Play.
     ///
-    /// `None` means "not copyable", and a `Restore` resource that answers
-    /// `None` refuses Play by name instead of being silently left as it is.
+    /// `None` means "not copyable" by this method. Play still copies a foreign
+    /// payload byte for byte, and a type with a persisted form through its own
+    /// serializer. Otherwise a `Restore` resource is refused by name instead of
+    /// leaving the value silently as it is.
     ///
     /// `#[derive(PillResource)]` implements this for a type that also derives
     /// `Clone`; a type declared with a hand-written `impl Resource` gets the
     /// default and is therefore refused, unless it writes the method itself.
     fn clone_erased(
-        value: &crate::resource::ErasedResource,
+        erased_resource: &crate::resource::ErasedResource,
     ) -> Option<crate::resource::ErasedResource>
     where
         Self: Sized,
     {
-        let _ = value;
+        let _ = erased_resource;
         None
     }
 
@@ -176,10 +192,11 @@ pub trait Resource: Send + Sync + 'static {
     /// resource whose declaring types have different field types is caught
     /// here instead of being read through the wrong `T`.
     ///
-    /// The default is `None`, and a claim compares the hash only when both
-    /// sides carry one, so a type that does not need the check does not have
-    /// to make one up. When the type has a field vocabulary, derive the value
-    /// with [`component_schema_hash`](crate::component::component_schema_hash).
+    /// The default is `None`. A registration compares the hash only when both
+    /// sides carry one, so a type that does not need the check does not have to
+    /// make one up. When the type's fields are described by a list of field
+    /// descriptors, derive the value with
+    /// [`component_schema_hash`](crate::component::component_schema_hash).
     fn shared_schema_hash() -> Option<u64>
     where
         Self: Sized,
@@ -190,26 +207,27 @@ pub trait Resource: Send + Sync + 'static {
     /// The files whose contents define this type's layout, or `None`.
     ///
     /// A resource outlives the module that inserted it, so a reload keeps the
-    /// live value and re-points its function table at the new image. That is
-    /// safe only while the two images agree on the type's layout: a field
-    /// added, removed or retyped keeps the same bytes but changes what they
-    /// mean, and the value is then read through a type it was not built for.
+    /// live value and points its function table at the new image. That is safe
+    /// only while the two images agree on the type's layout. Adding, removing
+    /// or retyping a field keeps the same bytes but changes what they mean, and
+    /// the value is then read as a type it was not built for.
     ///
     /// Declaring the sources lets the development host fingerprint the layout
-    /// instead of assuming it. When the fingerprint is unchanged the value is
-    /// kept; when it changed the value is dropped through the retiring image's
-    /// own drop function and the module rebuilds it, with a warning naming the
-    /// resource and what changed. Paths are relative to the root of the crate
-    /// that declares the resource - the directory the host watches, builds and
-    /// reads the fingerprint from.
+    /// instead of assuming it did not change. When the fingerprint is unchanged
+    /// the value is kept. When it changed, the value is dropped through the
+    /// retiring image's own drop function and the module rebuilds it, with a
+    /// warning that names the resource and what changed.
     ///
-    /// The default is `None`, which keeps the behaviour that predates this
-    /// declaration: the value is kept whenever the next generation registers
-    /// the type again. Declaring a list is therefore opt-in and only costs a
-    /// rebuild of this one resource after an edit to these files.
+    /// Paths are relative to the root of the crate that declares the resource,
+    /// which is the parent of the `src` directory the host watches and builds.
     ///
-    /// List every file that can change the layout, including ones the type
-    /// embeds by value; a file that is missed is a file whose edit keeps a
+    /// The default is `None`, which keeps the plain rule: the value is kept
+    /// whenever the next generation registers the type again. Declaring a list
+    /// is therefore opt-in, and it only costs a rebuild of this one resource
+    /// after an edit to these files.
+    ///
+    /// List every file that can change the layout, including files the type
+    /// embeds by value. A file that is missed is a file whose edit keeps a
     /// stale value.
     fn layout_sources() -> Option<&'static [&'static str]>
     where
@@ -229,9 +247,10 @@ pub trait Resource: Send + Sync + 'static {
     /// from the lockfile is hashed as absent, so adding it later also reads as
     /// a change.
     ///
-    /// The default is `None`, and both lists being `None` means the type has
-    /// declared nothing and is handled as before. Names are package names as
-    /// `Cargo.lock` writes them (`serde`, not `serde-1.0.0`).
+    /// The default is `None`. When both lists are `None` the type declared
+    /// nothing, so its value is kept whenever the next generation registers the
+    /// type again. Names are package names as `Cargo.lock` writes them
+    /// (`serde`, not `serde-1.0.0`).
     fn layout_dependencies() -> Option<&'static [&'static str]>
     where
         Self: Sized,
@@ -271,8 +290,8 @@ pub enum PlayState {
 /// number, and a system cannot read the world. A manager that mirrors the world
 /// somewhere else - the physics simulation and its rapier world - cannot be
 /// copied into the session and put back either, so it compares this value with
-/// the one it built its mirror against: a value it has not seen means the world
-/// it describes was replaced and the mirror has to be dropped.
+/// the one it built its mirror against. A value it has not seen means the world
+/// it describes was replaced, and the mirror has to be dropped.
 ///
 /// The world writes it whenever a restore happens. It is a [`PlayState::Keep`]
 /// resource: putting back the pre-play number would hide the restore it
@@ -290,13 +309,14 @@ impl Resource for RestoreEpoch {
 // CloneResourceProbe
 // =============================================================================
 
-/// Lets a generic insert path record a resource's cloning function when the
-/// type implements `Clone`, and do nothing when it does not.
+/// Records how a resource is copied when its type implements `Clone`, and
+/// records nothing when it does not.
 ///
-/// The resource counterpart of
-/// [`CloneValueProbe`](crate::component_registry::CloneValueProbe), with the
-/// same autoref trick: [`RecordResourceClone`] answers on the probe itself when
-/// `T: Clone`, and [`SkipResourceClone`] on a reference to it otherwise.
+/// This is the resource counterpart of
+/// [`CloneValueProbe`](crate::component_registry::CloneValueProbe). Both rely
+/// on how Rust picks a method: the call is made on `&&CloneResourceProbe<T>`,
+/// so [`RecordResourceClone`] is found when `T: Clone` holds, and
+/// [`SkipResourceClone`] on one more reference otherwise.
 pub struct CloneResourceProbe<T>(std::marker::PhantomData<T>);
 
 impl<T> CloneResourceProbe<T> {
@@ -315,17 +335,18 @@ impl<T> std::default::Default for CloneResourceProbe<T> {
 
 /// Answers with a copy of the value when the probed type implements `Clone`.
 ///
-/// The first impl takes `self` by value on a double reference and the fallback
-/// takes one more reference, which is the arrangement method lookup resolves in
-/// that order. It only works at a site where the type is concrete: a generic
-/// caller cannot prove `T: Clone`, so it always reaches the fallback, which is
-/// why [`Resource::clone_erased`] exists and the derive answers from the type's
-/// own site.
+/// One impl is written for `&&CloneResourceProbe<T>` where `T: Clone` holds,
+/// and the fallback for `&&&CloneResourceProbe<T>`. Method lookup tries the
+/// first and falls back when the `Clone` bound is not met. The answer is only
+/// known at a site where the type is concrete: a generic caller cannot prove
+/// `T: Clone`, so it always reaches the fallback. That is why
+/// [`Resource::clone_erased`] exists, and why the derive answers from the
+/// type's own site.
 pub trait RecordResourceClone {
-    /// A copy of `value`, or `None` when the type cannot be copied.
+    /// A copy of `erased_resource`, or `None` when the type cannot be copied.
     fn copy_value(
         self,
-        value: &crate::resource::ErasedResource,
+        erased_resource: &crate::resource::ErasedResource,
     ) -> Option<crate::resource::ErasedResource>;
 }
 
@@ -335,27 +356,27 @@ where
 {
     fn copy_value(
         self,
-        value: &crate::resource::ErasedResource,
+        erased_resource: &crate::resource::ErasedResource,
     ) -> Option<crate::resource::ErasedResource> {
-        let copied = value.get::<T>()?.clone();
+        let copied = erased_resource.get::<T>()?.clone();
         Some(crate::resource::ErasedResource::new(copied))
     }
 }
 
-/// The fallback for a resource without `Clone`: reports that it cannot copy,
-/// so a copy of that resource is refused by name.
+/// The fallback for a resource without `Clone`: it answers `None`, and Play
+/// then looks for a foreign payload or a persisted form before it refuses.
 pub trait SkipResourceClone {
     /// Answers `None`.
     fn copy_value(
         self,
-        value: &crate::resource::ErasedResource,
+        erased_resource: &crate::resource::ErasedResource,
     ) -> Option<crate::resource::ErasedResource>;
 }
 
 impl<T> SkipResourceClone for &&&CloneResourceProbe<T> {
     fn copy_value(
         self,
-        _value: &crate::resource::ErasedResource,
+        _erased_resource: &crate::resource::ErasedResource,
     ) -> Option<crate::resource::ErasedResource> {
         None
     }
@@ -406,10 +427,10 @@ impl ResourceId {
 }
 
 /// `Hash` is written by hand so a 128-bit identity reaches the hasher as 64
-/// bits, exactly as [`ComponentId`](crate::component::ComponentId) does, and
-/// for the same reason: a hash map resolves a collision with `Eq`, which still
-/// compares every bit, so the second 8-byte block buys no correctness and
-/// costs a compression round.
+/// bits, exactly as [`ComponentId`](crate::component::ComponentId) does.
+/// Hashing part of a value is still correct: a hash map settles a collision
+/// with `Eq`, which compares every bit. Hashing the second 8-byte block would
+/// not make it safer and would cost another compression round.
 impl std::hash::Hash for ResourceId {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -420,10 +441,6 @@ impl std::hash::Hash for ResourceId {
         }
     }
 }
-
-/// Salt keeping a shared identity from colliding with a `TypeId`-derived hash
-/// on an identical low half. Arbitrary odd constant.
-const SHARED_RESOURCE_HASH_SALT: u64 = 0xd6e8_feb8_6659_fd93;
 
 // =============================================================================
 // ResHandle
@@ -531,19 +548,20 @@ impl<T: Resource> std::fmt::Debug for ResHandle<T> {
 /// Everything an [`ErasedResource`] needs to know about its value's type, as
 /// plain data.
 ///
-/// The table holds function pointers rather than a vtable, for the same reason
+/// The table holds function pointers instead of a vtable, for the same reason
 /// [`ColumnOps`](crate::archetype::ColumnOps) does on the component side. A
 /// `Box<dyn Any>` keeps its destructor in a vtable owned by the artifact that
-/// created the value, and a resource outlives the module that inserted it -
-/// nothing clears resources on reload - so that destructor could end up
-/// pointing into an unmapped image. Plain data can be replaced instead, right
-/// before the code it points at goes away.
+/// created the value. A resource outlives the module that inserted it, and
+/// nothing clears resources on reload, so that destructor could end up pointing
+/// into an image that is no longer mapped. Plain data can be replaced instead,
+/// right before the code it points at goes away.
 ///
-/// One table answers every question about a registration: the drop, the size
-/// and alignment a box needs for its own allocation, and, for a declaration
-/// from another language, the schema hash its manifest carried. The drop takes
-/// no row count, unlike a component column's `drop_range`, because a box holds
-/// exactly one value rather than a run of rows.
+/// One table answers every question about a registration. It holds the drop
+/// function, the size and alignment a box needs for its own allocation, and,
+/// for a declaration from another language, the schema hash its manifest
+/// carried. The drop takes no row count, unlike a component column's
+/// `drop_range`, because a box holds exactly one value rather than a run of
+/// rows.
 #[derive(Clone, Copy)]
 pub struct ErasedResourceOps {
     /// Drop the initialized value at `ptr`.
@@ -561,12 +579,14 @@ pub struct ErasedResourceOps {
     /// `None` for a Rust type, whose layout *is* its type.
     pub schema_hash: Option<u64>,
     /// Whether this table drops nothing because its values are blittable bytes
-    /// owned by another language.
+    /// (plain bytes with no pointers and nothing to release) owned by another
+    /// language.
     ///
-    /// [`World::rehome_resources`] leaves such a box's table alone - there is
-    /// no newer code to point it at, and no destructor to keep valid - and the
-    /// byte accessors and the relayout path read this flag to refuse a Rust
-    /// value.
+    /// [`World::rehome_resources`] leaves such a box's table alone: there is no
+    /// newer code to point it at and no destructor to keep valid. It also
+    /// reports a Rust value whose registered table claims foreign ownership,
+    /// because that value would leak without a word. A relayout needs a
+    /// registered foreign declaration, which is a table with this flag set.
     pub foreign: bool,
     /// Files the declaring type said define its layout, or `None` when it
     /// declared nothing.
@@ -620,7 +640,7 @@ impl ErasedResourceOps {
             foreign: true,
             // A foreign declaration describes bytes another language owns; it
             // has no Rust source to name and no crate whose type it embeds, so
-            // it declares nothing and keeps today's keep-on-re-register path.
+            // it declares nothing and keeps the plain keep-on-re-register rule.
             layout_sources: None,
             layout_dependencies: None,
             declaring_type_name: None,
@@ -648,9 +668,10 @@ pub struct KeptLayoutDeclaration {
 impl KeptLayoutDeclaration {
     /// Copies the declaration out of a registered type's table.
     ///
-    /// Returns `None` when the type declared nothing: that is the state that
-    /// keeps the behaviour which predates the declaration, so a caller that
-    /// gets `None` has no decision to make.
+    /// Returns `None` when the type declared nothing. A type like that is
+    /// handled by the plain rule - its value is kept whenever the next
+    /// generation registers the type again - so a caller that gets `None` has
+    /// no decision to make.
     #[must_use]
     pub fn from_ops(resource_ops: ErasedResourceOps) -> Option<Self> {
         if resource_ops.layout_sources.is_none() && resource_ops.layout_dependencies.is_none() {
@@ -701,7 +722,8 @@ unsafe fn drop_nothing(_ptr: *mut u8) {}
 /// 2. A `Box<dyn Any>`'s vtable - including its destructor - lives in the image
 ///    of the artifact that created the value. Resources are never cleared on
 ///    reload, so retiring a module that owned one leaves a destructor pointing
-///    into an unmapped image. The table here is plain data and can be re-homed.
+///    into an unmapped image. The table here is plain data, so it can be
+///    pointed at the new image instead.
 ///
 /// The allocation is owned by this value and released on drop.
 pub struct ErasedResource {
@@ -719,10 +741,10 @@ pub struct ErasedResource {
     has_shared_identity: bool,
     /// Per-type function table; replaceable via [`Self::refresh_ops`].
     ///
-    /// Boxed rather than stored inline: the table carries the type's layout
-    /// declaration, and the box travels by value out of
-    /// [`Self::take`]'s refusal, so an inline copy would make every refusal -
-    /// and every box - larger than an error value should be.
+    /// Boxed rather than stored inline. The table carries the type's layout
+    /// declaration, and [`Self::take`] hands the whole box back when it
+    /// refuses, so an inline table would make every refusal - and every box -
+    /// bigger than an error value should be.
     function_table: Box<ErasedResourceOps>,
 }
 
@@ -779,7 +801,7 @@ impl ErasedResource {
         Self {
             value_allocation,
             // No Rust type names this value, which is exactly what the
-            // layout-based `holds` branch above is for.
+            // layout-based `holds` branch below is for.
             type_id: None,
             size,
             align,
@@ -834,7 +856,7 @@ impl ErasedResource {
     ///
     /// The answer comes from the box's own creation: a Rust value was stored
     /// with a `TypeId`, a foreign payload without one. It never comes from the
-    /// function table, which a re-home can replace, so a table cannot turn a
+    /// function table, which a reload can replace, so a table cannot turn a
     /// Rust value into a foreign one.
     pub fn is_foreign(&self) -> bool {
         self.type_id.is_none()
@@ -868,8 +890,8 @@ impl ErasedResource {
     /// Only a foreign payload may change size, because a Rust value's size is
     /// its type; `World::relayout_foreign_resource` refuses that before this
     /// runs. The old bytes are copied aside first, the same way a descriptor
-    /// column migration works, so a plan that moves a field onto bytes it still
-    /// occupies reads the original value instead of what it just wrote.
+    /// column migration works. That way a plan that moves a field onto bytes it
+    /// still occupies reads the original value instead of what it just wrote.
     ///
     /// # Errors
     ///
@@ -886,10 +908,11 @@ impl ErasedResource {
         align: usize,
         plan: &FieldPlan,
     ) -> Result<(), WorldError> {
+        // Step 1: Check the plan against both shapes, then copy the old payload
+        // aside. A plan may move a field onto bytes its source field still
+        // occupies, so the copy is read before anything is written.
         plan.validate(self.size, size)?;
 
-        // Read the old payload out first: a plan is free to move a field onto
-        // bytes the field it came from still occupies.
         let mut scratch = vec![0_u8; self.size.max(size)];
         // SAFETY: the box holds `self.size` initialized bytes, and the scratch
         // buffer is at least that long.
@@ -901,12 +924,13 @@ impl ErasedResource {
             );
         }
 
+        // Step 2: Move the allocation to the new size and alignment.
         if size != self.size || align != self.align {
             if self.size != 0 {
-                let old_layout =
+                let previous_layout =
                     Layout::from_size_align(self.size, self.align).expect("valid resource layout");
                 // SAFETY: this is the live allocation, created with this layout.
-                unsafe { std::alloc::dealloc(self.value_allocation.as_ptr(), old_layout) };
+                unsafe { std::alloc::dealloc(self.value_allocation.as_ptr(), previous_layout) };
             }
             // SAFETY: the allocation is `size` bytes at `align`, and the writes
             // below fill it before anything reads it.
@@ -915,6 +939,9 @@ impl ErasedResource {
             self.align = align;
         }
 
+        // Step 3: Write the fields into the zeroed destination, then point the
+        // box's table at the new shape.
+        //
         // SAFETY: the destination holds `size` bytes, the plan was checked
         // against both sizes, and the scratch buffer holds the old payload.
         unsafe {
@@ -1081,7 +1108,7 @@ mod tests {
     }
     impl Resource for ProjectTime {}
 
-    /// Verifies that `ResourceId` stores the correct TypeId internally.
+    /// Verifies that `ResourceId::of` gives one id per type.
     #[test]
     fn test_resource_id() {
         let score_id = ResourceId::of::<Score>();
@@ -1327,8 +1354,8 @@ mod tests {
         erased.take::<ZeroSized>().expect("a ZeroSized comes back");
     }
 
-    /// The box reports the stored type's layout, which is what re-homing and
-    /// the identity checks are built on.
+    /// The box reports the stored type's layout, which the reload and the
+    /// identity checks are built on.
     #[test]
     fn an_erased_box_reports_the_stored_types_layout() {
         let erased = ErasedResource::new(tracked(0).0);
@@ -1338,7 +1365,7 @@ mod tests {
     }
 
     /// Replacing the function table leaves the stored value alone, which is the
-    /// whole point of re-homing across a reload.
+    /// whole point of refreshing the table across a reload.
     #[test]
     fn refreshing_an_erased_boxs_ops_leaves_the_value_alone() {
         let (probe, drop_count) = tracked(11);
@@ -1384,8 +1411,8 @@ mod tests {
         assert_eq!(declaration.dependencies, ["pill_engine"]);
     }
 
-    /// A resource that declares nothing reports nothing, which is what keeps
-    /// the behaviour that predates the declaration.
+    /// A resource that declares nothing reports nothing, so the plain
+    /// keep-on-re-register rule still applies to it.
     #[test]
     fn an_undeclared_layout_is_not_reported() {
         assert!(KeptLayoutDeclaration::from_ops(ErasedResourceOps::of::<Tracked>()).is_none());

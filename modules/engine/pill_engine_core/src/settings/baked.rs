@@ -21,12 +21,12 @@
 //! the source it came from, so a shipped run can say where a number came from
 //! exactly as a development run does.
 //!
-//! A build carries the whole resolution, including the entries the project's
-//! modules declare, because a module's runtime settings are the point: a shipped
-//! game starts with the project's values rather than the module's declared
-//! defaults. A path the linked build does not declare - a module the project
-//! turned off, or a key that a renamed setting left behind - is reported at
-//! startup rather than silently ignored.
+//! A build carries the resolution for every entry it runs, including the
+//! entries the project's modules declare, because a module's runtime settings
+//! are the point: a shipped game starts with the project's values rather than
+//! the module's declared defaults. A path the linked build does not declare - a
+//! module the project turned off, or a key that a renamed setting left behind
+//! - is reported at startup rather than silently ignored.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -71,8 +71,8 @@ impl From<&ResolvedValue> for BakedValue {
 ///
 /// The entries map is `entry -> path -> value`, the same shape a resolution
 /// holds, so reading it back needs no translation. `build_target` names the
-/// build the resolution was for, which is what a log line and a support
-/// question want; it is not a setting.
+/// build the resolution was for, which is what someone asking about a payload
+/// wants to know; it is not a setting.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BakedSettings {
     /// The build the values were resolved for, when the build named one.
@@ -86,29 +86,29 @@ pub struct BakedSettings {
 impl BakedSettings {
     /// The payload for a resolution.
     ///
-    /// Only the entries this build runs are carried: an entry the project
-    /// turned off - or a module the build does not link at all - keeps its
-    /// declared defaults in the binary's own schema, so baking its resolved
-    /// values would carry numbers nothing reads. The three entries the host
+    /// Only the entries this build runs are carried. An entry the project
+    /// turned off keeps its declared defaults in the binary's own schema, so
+    /// baking its resolved values would carry numbers nothing reads. A module
+    /// the build does not link reads nothing at all. The three entries the host
     /// reads itself are always carried, because the engine and the frontends
     /// read them before any module registers.
-    pub fn from_resolved(settings: &ResolvedSettings, build_target: Option<&str>) -> Self {
-        let mut entries = BTreeMap::new();
-        for (entry, values) in settings.entries() {
-            if !is_host_entry(entry) && !settings.is_enabled(entry) {
+    pub fn from_resolved(resolved_settings: &ResolvedSettings, build_target: Option<&str>) -> Self {
+        let mut baked_entries = BTreeMap::new();
+        for (entry, values) in resolved_settings.entries() {
+            if !is_host_entry(entry) && !resolved_settings.is_enabled(entry) {
                 continue;
             }
-            let baked: BTreeMap<String, BakedValue> = values
+            let baked_values: BTreeMap<String, BakedValue> = values
                 .iter()
                 .map(|(path, resolved)| (path.clone(), BakedValue::from(resolved)))
                 .collect();
-            if !baked.is_empty() {
-                entries.insert(entry.to_string(), baked);
+            if !baked_values.is_empty() {
+                baked_entries.insert(entry.to_string(), baked_values);
             }
         }
         Self {
             build_target: build_target.map(str::to_string),
-            entries,
+            entries: baked_entries,
         }
     }
 
@@ -116,8 +116,8 @@ impl BakedSettings {
     ///
     /// # Errors
     ///
-    /// Returns a message when the values cannot be written, which takes a map
-    /// key that is not a string and so cannot happen for a resolution.
+    /// Returns a message when the values cannot be written. That takes a map
+    /// key that is not a string, which a resolution never has.
     pub fn to_json(&self) -> Result<String, String> {
         serde_json::to_string(self)
             .map_err(|error| format!("the settings do not serialize: {error}"))
@@ -169,27 +169,30 @@ impl BakedSettings {
 /// setting left behind - is what this reports, and what a build with
 /// `host.strict_settings` refuses to start with.
 ///
-/// The three entries the player does not declare (`engine`, `host`, `editor`)
-/// are not reported: their values reach the engine and the frontend before the
-/// modules load, and the build applied them already.
-pub fn unknown_paths(settings: &ResolvedSettings, schemas: &[ModuleSettingsSchema]) -> Vec<String> {
-    let mut unknown = Vec::new();
-    for (entry, values) in settings.entries() {
+/// The three host entries (`engine`, `host`, `editor`) are not reported: no
+/// module declares them, their values reach the engine and the frontend before
+/// the modules load, and the build already resolved them.
+pub fn unknown_paths(
+    resolved_settings: &ResolvedSettings,
+    schemas: &[ModuleSettingsSchema],
+) -> Vec<String> {
+    let mut undeclared_paths = Vec::new();
+    for (entry, values) in resolved_settings.entries() {
         let Some(schema) = schemas.iter().find(|schema| schema.module == entry) else {
             if super::project::is_host_entry(entry) {
                 continue;
             }
-            unknown.extend(values.keys().map(|path| format!("{entry}.{path}")));
+            undeclared_paths.extend(values.keys().map(|path| format!("{entry}.{path}")));
             continue;
         };
-        unknown.extend(
+        undeclared_paths.extend(
             values
                 .keys()
                 .filter(|path| schema.spec(path).is_none())
                 .map(|path| format!("{entry}.{path}")),
         );
     }
-    unknown
+    undeclared_paths
 }
 
 // =============================================================================
@@ -203,24 +206,26 @@ mod tests {
     use super::*;
 
     /// A resolution holding exactly what the test wants, with no layers.
-    fn resolved(entries: &[(&str, &str, SettingsValue, SettingSource)]) -> ResolvedSettings {
-        let mut settings = ResolvedSettings::default();
-        for (entry, path, value, source) in entries {
-            settings.set(
+    fn resolution_from(
+        entry_values: &[(&str, &str, SettingsValue, SettingSource)],
+    ) -> ResolvedSettings {
+        let mut resolution = ResolvedSettings::default();
+        for (entry, path, setting_value, source) in entry_values {
+            resolution.set(
                 entry,
                 path,
                 ResolvedValue {
-                    value: value.clone(),
+                    value: setting_value.clone(),
                     source: source.clone(),
                 },
             );
         }
-        settings
+        resolution
     }
 
     #[test]
     fn a_baked_resolution_keeps_its_values_and_their_sources() {
-        let settings = resolved(&[
+        let resolution = resolution_from(&[
             (
                 "pill_test",
                 ENABLED_KEY,
@@ -241,7 +246,7 @@ mod tests {
             ),
         ]);
 
-        let baked = BakedSettings::from_resolved(&settings, Some("standalone.probe"));
+        let baked = BakedSettings::from_resolved(&resolution, Some("standalone.probe"));
         let read_back =
             BakedSettings::from_json(&baked.to_json().expect("it writes")).expect("it reads");
 
@@ -258,7 +263,7 @@ mod tests {
         assert_eq!(
             restored
                 .value("pill_test", "fixture.label")
-                .map(|value| value.source.clone()),
+                .map(|resolved| resolved.source.clone()),
             Some(SettingSource::Target("standalone.probe".to_string())),
             "a value keeps the layer that set it"
         );
@@ -266,7 +271,7 @@ mod tests {
 
     #[test]
     fn an_entry_the_build_does_not_run_is_left_out() {
-        let settings = resolved(&[
+        let resolution = resolution_from(&[
             (
                 "pill_test",
                 ENABLED_KEY,
@@ -299,7 +304,7 @@ mod tests {
             ),
         ]);
 
-        let baked = BakedSettings::from_resolved(&settings, None);
+        let baked = BakedSettings::from_resolved(&resolution, None);
 
         assert!(baked.entries.contains_key("pill_test"));
         assert!(
@@ -314,7 +319,7 @@ mod tests {
 
     #[test]
     fn a_path_no_schema_holds_is_reported() {
-        let settings = resolved(&[
+        let resolution = resolution_from(&[
             (
                 "pill_test",
                 ENABLED_KEY,
@@ -354,7 +359,7 @@ mod tests {
         let schemas = [SCHEMA];
 
         assert_eq!(
-            unknown_paths(&settings, &schemas),
+            unknown_paths(&resolution, &schemas),
             vec!["pill_test.fixture.rename_me".to_string()]
         );
     }

@@ -10,18 +10,19 @@
 //!
 //! # What is being simulated
 //!
-//! The situation these tests exist for cannot be reproduced literally in one
-//! test binary: it needs one component type compiled into two artifacts loaded
-//! into the same process, which is what gives that single type two `TypeId`s.
+//! These tests cannot reproduce the real situation literally. It needs one
+//! component type compiled into two artifacts that are loaded into the same
+//! process, because that is what gives the type two `TypeId`s.
 //!
-//! Two distinct Rust types declaring the *same* `#[pill(shared = "...")]` name
-//! reproduce it faithfully, because that is what the engine compares in the
-//! real case too: two `TypeId`s, one declared identity, the type's own name and
+//! Two distinct Rust types that declare the *same* `#[component(shared = "...")]`
+//! name reproduce it faithfully. The engine compares the same things in the
+//! real case: two `TypeId`s, one declared identity, the type's own name and
 //! identical layouts. `ProjectSpline` stands for the project's copy of the type
-//! and `ModuleSpline` for the module DLL's copy; everything below is written
-//! from that reading.
+//! and `ModuleSpline` for the module DLL's copy. Everything below treats those
+//! two modules as if they were the two binaries.
 
-// Relayout and re-homing are development-only engine APIs.
+// Re-laying out a shared component and migrating its rows are engine APIs that
+// only a development build has, so the whole file is gated on that feature.
 #![cfg(feature = "development")]
 
 // Standard library
@@ -44,8 +45,9 @@ const SHARED_NAME: &str = "pill_spline::Spline";
 
 // The two copies live in modules that stand for the two artifacts and share the
 // type's own name, as the real case does: `Spline` is `Spline` in whichever
-// binary compiled it. Only the module path differs, which is the one thing an
-// in-process simulation cannot reproduce.
+// binary compiled it. The one difference is the module path, because both
+// stand-ins are compiled into this test binary and cannot sit at the same path.
+// That is why the registry compares only the type's own name.
 
 /// The project's copy of the shared component.
 pub mod project_copy {
@@ -59,8 +61,9 @@ pub mod project_copy {
     }
 }
 
-/// The module DLL's copy of the same component: a different Rust type, hence a
-/// different `TypeId`, declaring the same shared name and the same layout.
+/// The module DLL's copy of the same component. It is a different Rust type,
+/// so it has a different `TypeId`, but it declares the same shared name and the
+/// same layout.
 pub mod module_copy {
     /// `pill_spline::Spline` as the module DLL compiled it.
     #[pill_engine::component(shared = "pill_spline::Spline")]
@@ -76,14 +79,14 @@ pub mod module_copy {
 #[component]
 #[derive(Clone, Debug, Default)]
 struct PlainMarker {
-    value: u32,
+    marker_number: u32,
 }
 
 /// A second ordinary component that forces a different archetype.
 #[component]
 #[derive(Clone, Debug, Default)]
 struct OtherMarker {
-    value: u32,
+    marker_number: u32,
 }
 
 // =============================================================================
@@ -177,7 +180,7 @@ fn the_second_registration_binds_instead_of_allocating() {
     );
 }
 
-/// Entities spawned through either copy land in the same archetype, which is
+/// Entities spawned through either copy end up in the same archetype, which is
 /// the outcome the whole feature exists to produce.
 #[test]
 fn entities_spawned_from_either_copy_share_one_archetype() {
@@ -261,11 +264,11 @@ fn a_write_through_one_copy_is_observed_through_the_other() {
     }
 
     // The project reads its own type back and sees the module's writes.
-    let observed = world
+    let observed_spline = world
         .get_component::<ProjectSpline>(entity)
         .expect("the project still reaches the row through its own type");
-    assert_eq!(observed.tension, 9.5);
-    assert_eq!(observed.segments, 16);
+    assert_eq!(observed_spline.tension, 9.5);
+    assert_eq!(observed_spline.segments, 16);
 }
 
 /// Reading through the other copy works for plain `&T` queries too, and yields
@@ -330,9 +333,10 @@ fn a_change_tick_written_by_one_copy_is_seen_by_the_other() {
     }
 
     // The project's `Changed` filter, keyed on its own type, observes it.
-    let mut query = Query::<(&ProjectSpline,), Changed<ProjectSpline>>::new(&mut world);
+    let mut changed_rows_query =
+        Query::<(&ProjectSpline,), Changed<ProjectSpline>>::new(&mut world);
     assert_eq!(
-        query.iter_mut().count(),
+        changed_rows_query.iter_mut().count(),
         1,
         "the mutation must be visible to the other copy's change filter"
     );
@@ -343,13 +347,13 @@ fn a_change_tick_written_by_one_copy_is_seen_by_the_other() {
 // =============================================================================
 
 /// Two systems writing the same shared component through different copies must
-/// report a conflict, or the scheduler would batch them in parallel and they
-/// would race on the same rows.
+/// report a conflict. The scheduler runs systems that report no conflict in
+/// parallel, so it would put these two in one batch and they would race on the
+/// same rows.
 ///
-/// This is about soundness, not only correctness: the scheduler runs systems
-/// that report no conflict in parallel, so batched writers would race on the
-/// same rows. It is also why the id and the column arrive together: both copies
-/// resolve to one id in the same registration step.
+/// That makes this a soundness requirement, not only a correctness one. Both
+/// registrations resolve to one component id, and that id is what the conflict
+/// check and the column lookup both use.
 #[test]
 fn two_systems_writing_through_different_copies_conflict() {
     use pill_engine::scheduler::SystemAccess;
@@ -532,12 +536,12 @@ fn ordinary_components_keep_separate_identities() {
 
     world
         .create_entity()
-        .with(PlainMarker { value: 1 })
+        .with(PlainMarker { marker_number: 1 })
         .build()
         .unwrap();
     world
         .create_entity()
-        .with(OtherMarker { value: 2 })
+        .with(OtherMarker { marker_number: 2 })
         .build()
         .unwrap();
 
@@ -578,7 +582,7 @@ fn a_shared_row_survives_an_archetype_move() {
     // Adding a second component moves the entity into a different archetype,
     // copying every existing column's row across.
     world
-        .add_component(entity, PlainMarker { value: 7 })
+        .add_component(entity, PlainMarker { marker_number: 7 })
         .unwrap();
 
     let moved_spline = world
@@ -609,7 +613,7 @@ fn a_shared_row_can_be_removed_without_disturbing_its_neighbours() {
             tension: 1.5,
             segments: 3,
         })
-        .with(PlainMarker { value: 11 })
+        .with(PlainMarker { marker_number: 11 })
         .build()
         .unwrap();
 
@@ -618,7 +622,10 @@ fn a_shared_row_can_be_removed_without_disturbing_its_neighbours() {
 
     assert!(world.get_component::<ProjectSpline>(entity).is_none());
     assert_eq!(
-        world.get_component::<PlainMarker>(entity).unwrap().value,
+        world
+            .get_component::<PlainMarker>(entity)
+            .unwrap()
+            .marker_number,
         11
     );
     assert_eq!(world.live_row_count(ComponentId::of::<ProjectSpline>()), 0);
@@ -754,10 +761,10 @@ fn a_shared_persistable_component_appears_once_in_the_manifest() {
 // Name collision between unrelated crates
 // =============================================================================
 
-// Two artifacts deliberately writing the *same qualified* name is the one
-// collision the derive cannot catch: at the macro, it looks exactly like two
-// copies of one type declaring it. A bare `"Transform"` is a compile error, so
-// a collision needs a qualified name written on purpose.
+// Two artifacts that deliberately write the *same qualified* name are the one
+// collision the derive cannot catch, because at the macro it looks exactly like
+// two copies of one type. A bare `"Transform"` is a compile error, so a
+// collision needs a qualified name written on purpose.
 
 /// One crate's `Transform`.
 #[component(shared = "engine::Transform")]
@@ -809,9 +816,9 @@ fn colliding_names_with_different_layouts_are_caught() {
 /// through either type would succeed and quietly return the other component's
 /// rows.
 ///
-/// The discriminator is the Rust type's own name: two copies of one type agree
-/// on it (`Spline` is `Spline` in whichever artifact compiled it), while two
-/// unrelated components do not.
+/// The check that tells them apart is the Rust type's own name: two copies of
+/// one type agree on it (`Spline` is `Spline` in whichever artifact compiled
+/// it), while two unrelated components do not.
 #[test]
 fn identical_layouts_under_one_qualified_name_are_rejected() {
     let mut world = World::new();
@@ -869,8 +876,9 @@ pub mod relaid_current {
     }
 }
 
-/// The layout the same shared component had before [`relaid_current::Relaid`]
-/// replaced it.
+/// The layout a stale binary still declares for the shared component that
+/// [`relaid_current::Relaid`] now describes: the same size, with the fields
+/// swapped.
 pub mod relaid_previous {
     /// The layout a stale binary declares, with the fields swapped.
     #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -888,12 +896,12 @@ pub mod relaid_previous {
 
 /// A two-field `u32` layout, with the field names in declaration order.
 const fn relaid_fields(
-    leading: &'static str,
-    trailing: &'static str,
+    leading_field_name: &'static str,
+    trailing_field_name: &'static str,
 ) -> [pill_engine::component_registry::ComponentFieldDescriptor; 2] {
     [
         pill_engine::component_registry::ComponentFieldDescriptor {
-            name: leading,
+            name: leading_field_name,
             type_tag: "u32",
             offset: 0,
             size: 4,
@@ -902,7 +910,7 @@ const fn relaid_fields(
             decorators: std::borrow::Cow::Borrowed(&[]),
         },
         pill_engine::component_registry::ComponentFieldDescriptor {
-            name: trailing,
+            name: trailing_field_name,
             type_tag: "u32",
             offset: 4,
             size: 4,
@@ -931,7 +939,7 @@ fn only_a_current_subject_may_re_lay_out_a_shared_component() {
         &RELAID_PREVIOUS_FIELDS,
     );
     assert!(world.take_registration_error().is_none());
-    let previous_hash = world
+    let previous_schema_hash = world
         .persist_schema_hash(RELAID_SHARED_NAME)
         .expect("registered");
 
@@ -946,10 +954,13 @@ fn only_a_current_subject_may_re_lay_out_a_shared_component() {
         world.take_registration_error().is_none(),
         "a superseding registration re-lays the component out"
     );
-    let current_hash = world
+    let current_schema_hash = world
         .persist_schema_hash(RELAID_SHARED_NAME)
         .expect("registered");
-    assert_ne!(current_hash, previous_hash, "the new layout is recorded");
+    assert_ne!(
+        current_schema_hash, previous_schema_hash,
+        "the new layout is recorded"
+    );
 
     // Step 3: the rollback of a subject stale for it: skipped, the layout is
     // kept.
@@ -965,7 +976,7 @@ fn only_a_current_subject_may_re_lay_out_a_shared_component() {
     );
     assert_eq!(
         world.persist_schema_hash(RELAID_SHARED_NAME),
-        Some(current_hash),
+        Some(current_schema_hash),
         "a stale subject cannot take the layout back"
     );
 

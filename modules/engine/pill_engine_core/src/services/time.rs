@@ -13,14 +13,14 @@
 //! through `Res<Time>`.
 //!
 //! [`Engine::process_frame`](crate::engine::Engine::process_frame) advances the
-//! clock itself instead of running a registered system. A "time system" would
-//! only run ahead of the systems that read the clock if every project
-//! registered it first. The scheduler fills its parallel batches in
-//! registration order (see [`ensure_execution_graph`](crate::scheduler::SystemScheduler::ensure_execution_graph)),
-//! so a project that registered a time system late would leave the systems
-//! before it reading the previous frame's values. Advancing the clock outside
-//! the system set makes every system in a frame see the same values, whatever
-//! order the systems were registered in.
+//! clock itself instead of running a registered system. The scheduler puts
+//! systems in registration order (see
+//! [`ensure_execution_graph`](crate::scheduler::SystemScheduler::ensure_execution_graph)),
+//! so a time system would run before the systems that read the clock only if
+//! every project registered it first. A project that registered one late would
+//! leave its earlier systems reading the previous frame's values. Advancing the
+//! clock before any system runs gives every system in a frame the same values,
+//! whatever order the systems were registered in.
 
 // Standard library
 use std::time::Duration;
@@ -40,7 +40,8 @@ use crate::resource::Resource;
 /// A breakpoint, a hot reload or a slow first frame can make one frame last far
 /// longer than normal. Without a limit, the next physics step would move
 /// objects far enough to pass through a wall, so the delta stops at this value.
-/// Measured time is not limited: [`Time::elapsed`] keeps counting real time.
+/// [`Time::elapsed`] is not limited. It keeps counting the real time since the
+/// clock started.
 const MAXIMUM_DELTA_SECONDS: f32 = 0.1;
 
 // =============================================================================
@@ -64,15 +65,16 @@ const MAXIMUM_DELTA_SECONDS: f32 = 0.1;
 /// Every value describes the frame being processed and does not change while
 /// that frame runs, so two systems in one frame always agree.
 pub struct Time {
-    /// The instant the clock started, which is when the engine was created.
+    /// The instant the clock started. The engine builds its own when it is
+    /// created.
     started_at: Instant,
     /// When the current frame began.
-    frame_start: Instant,
-    /// Wall-clock time from `started_at` to the current frame's start.
+    frame_started_at: Instant,
+    /// The real time from `started_at` to the start of the current frame.
     elapsed: Duration,
-    /// Unclamped duration of the frame before this one.
+    /// How long the frame before this one really took, with no limit applied.
     last_frame: Duration,
-    /// `last_frame` capped at [`MAXIMUM_DELTA_SECONDS`]; gameplay advances by
+    /// `last_frame` capped at [`MAXIMUM_DELTA_SECONDS`]. Gameplay advances by
     /// this value.
     delta: Duration,
     /// Frames started since the clock was created, counting the current one.
@@ -102,7 +104,7 @@ impl Time {
         let now = Instant::now();
         Self {
             started_at: now,
-            frame_start: now,
+            frame_started_at: now,
             elapsed: Duration::ZERO,
             last_frame: Duration::ZERO,
             delta: Duration::ZERO,
@@ -119,15 +121,15 @@ impl Time {
     /// at the top of each frame, before systems run.
     pub(crate) fn advance(&mut self) {
         let now = Instant::now();
-        self.last_frame = now.duration_since(self.frame_start);
+        self.last_frame = now.duration_since(self.frame_started_at);
         self.delta =
             Duration::from_secs_f32(self.last_frame.as_secs_f32().min(MAXIMUM_DELTA_SECONDS));
-        self.frame_start = now;
+        self.frame_started_at = now;
         self.elapsed = now.duration_since(self.started_at);
-        // A saturated add rather than a wrapping one: at 1000 frames per second
-        // the counter takes about 584 million years to reach this point, and a
-        // wrap would make every periodic task that counts frames fire at once,
-        // without any error.
+        // Add with saturation instead of wrapping. At 1000 frames per second
+        // the counter would need about 584 million years to reach this point,
+        // and a wrap would make every periodic task that counts frames fire at
+        // once, with no error to show it.
         self.frame_count = self.frame_count.saturating_add(1);
     }
 

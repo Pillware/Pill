@@ -7,7 +7,7 @@
 //!
 //! # Design
 //!
-//! The ring is bounded by line count: once it is full, the oldest lines are
+//! The ring is bounded by line count. Once it is full, the oldest lines are
 //! dropped first. Every line carries a sequence number that only goes up, so
 //! a reader asks for just the lines it has not seen yet
 //! ([`LogBuffer::since`]). An event is formatted before it reaches the ring,
@@ -44,11 +44,11 @@ pub const DEFAULT_CAPTURE_CAPACITY: usize = 4096;
 /// One captured log line, with its own copy of every string.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLine {
-    /// Sequence number that only goes up: it starts at 1 and no two lines
+    /// Sequence number that only goes up. It starts at 1, and no two lines
     /// share one.
     pub seq: u64,
-    /// How serious the line is, low to high: 1 trace, 2 debug, 3 info,
-    /// 4 warn, 5 error.
+    /// How serious the line is. The numbers run from 1 trace through 2 debug,
+    /// 3 info and 4 warn to 5 error.
     pub level: u8,
     /// The tracing target the line came from (the crate or module path).
     pub target: String,
@@ -77,7 +77,7 @@ impl Default for LogBuffer {
 }
 
 impl LogBuffer {
-    /// Creates a buffer that keeps at most `capacity` lines; a capacity of 0
+    /// Creates a buffer that keeps at most `capacity` lines. A capacity of 0
     /// is treated as 1.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -99,7 +99,7 @@ impl LogBuffer {
     fn lock_ring(&self) -> std::sync::MutexGuard<'_, Ring> {
         self.shared_ring
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poison_error| poison_error.into_inner())
     }
 
     /// Appends one line and drops the oldest line once the ring is full.
@@ -185,10 +185,10 @@ impl<S: Subscriber> Layer<S> for CaptureLayer {
         if level < self.minimum_level {
             return;
         }
-        let mut visitor = StyledFieldVisitor::plain(event.is_log());
-        event.record(&mut visitor);
+        let mut field_visitor = StyledFieldVisitor::plain(event.is_log());
+        event.record(&mut field_visitor);
         self.buffer
-            .push(level, metadata.target(), visitor.into_line());
+            .push(level, metadata.target(), field_visitor.into_line());
     }
 }
 
@@ -218,11 +218,11 @@ mod tests {
     use crate::telemetry::{log_block, telemetry_target};
 
     /// A captured line has the same shape as the line the terminal formatter
-    /// writes: the same fields, the same spelling for each value, and the
-    /// bridged `log.*` fields left out.
+    /// writes. It carries the same fields, spells each value the same way, and
+    /// leaves out the `log.*` fields that the log bridge adds.
     ///
     /// Both paths use the same visitor, so this test pins the shape they
-    /// share instead of one renderer's separate idea of it.
+    /// share rather than one renderer's own idea of it.
     #[test]
     fn a_captured_line_matches_the_formatter_line_shape() {
         use tracing_subscriber::layer::SubscriberExt;
@@ -281,10 +281,10 @@ mod tests {
         let buffer = LogBuffer::with_capacity(8);
         buffer.push(3, "test", "before the panic".to_string());
 
-        // Poison the ring: this thread panics while it holds the lock.
-        let poisoned = buffer.clone();
+        // Poison the ring: the spawned thread panics while it holds the lock.
+        let poisoning_buffer = buffer.clone();
         let _ = std::thread::spawn(move || {
-            let _guard = poisoned
+            let _guard = poisoning_buffer
                 .shared_ring
                 .lock()
                 .expect("the ring is unpoisoned here");

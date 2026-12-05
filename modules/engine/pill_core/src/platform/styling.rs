@@ -12,9 +12,9 @@
 //! # Design
 //!
 //! Only one of the two implementations is compiled, so they sit here beside
-//! the other modules that differ per target, not next to the trait. This layer
-//! holds the crate's only `cfg(target_arch)` and `cfg(target_os)` gates, so a
-//! reader looking for per-target behaviour finds all of it here.
+//! the other modules that differ per target, not next to the trait. The
+//! platform layer holds the crate's only `cfg(target_arch)` and `cfg(target_os)`
+//! gates, so a reader looking for per-target behaviour finds all of it there.
 
 // =============================================================================
 // Constants
@@ -22,8 +22,9 @@
 
 /// Whether the terminal layer styles its output with ANSI escapes.
 ///
-/// Text redirected to a file usually comes back plain anyway: the terminal
-/// layer decides per stream whether to write the escapes.
+/// The value is handed to the terminal layer only. The file layer is built
+/// without ANSI, and the formatter still checks whether standard output is a
+/// terminal before it writes an escape.
 #[cfg(not(target_os = "espidf"))]
 pub const TERMINAL_ANSI: bool = true;
 

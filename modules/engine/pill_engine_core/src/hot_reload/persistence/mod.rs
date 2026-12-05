@@ -333,14 +333,18 @@ mod tests {
             .iter()
             .all(|entry| entry.type_name != type_name));
 
-        // Re-registering the forgotten type works and fresh data can be seeded.
+        // Re-registering the forgotten type works, and new entities can hold
+        // it again.
         world.register_persistable_component::<DropTestForgottenComponent>();
-        let reseeded = world
+        let reseeded_entity = world
             .create_entity()
             .with(DropTestForgottenComponent { value: 9 })
             .build()
             .unwrap();
-        assert!(world.storage.entity_locations.contains_key(&reseeded));
+        assert!(world
+            .storage
+            .entity_locations
+            .contains_key(&reseeded_entity));
     }
 
     /// Every native id that shares the forgotten name loses its rows, not only
@@ -479,10 +483,10 @@ mod tests {
         assert!(world.persist_schema_hashes.contains_key(&type_name));
     }
 
-    /// The two registration logs differ: the component log lists every type
-    /// registered since a point, the persistable log only the persistable
-    /// ones. That difference is what tells a dropped type apart from one
-    /// downgraded to a plain component.
+    /// The two registration logs record different things: the component log
+    /// lists every type registered since a point, and the persistable log lists
+    /// only the persistable types. That difference is what tells a dropped type
+    /// apart from one that was downgraded to a plain component.
     #[test]
     fn registered_component_names_since_covers_plain_components() {
         let mut world = World::new();
@@ -511,8 +515,8 @@ mod tests {
     }
 
     /// Re-registering the same persistable type changes nothing in the persist
-    /// maps: there is still one serializer and one inserter for its
-    /// `ComponentId`, and one deserializer and one schema hash for its name.
+    /// maps. It still has one serializer and one inserter for its `ComponentId`,
+    /// and one deserializer and one schema hash for its name.
     #[test]
     fn persistable_registration_is_idempotent_across_repeated_calls() {
         let mut world = World::new();
@@ -606,7 +610,7 @@ mod tests {
             0
         );
 
-        let result = world.register_component_descriptor(
+        let registration_outcome = world.register_component_descriptor(
             0x5EED,
             type_name,
             4,
@@ -615,15 +619,15 @@ mod tests {
             Blittability::engine_verified(),
         );
         assert!(
-            result.is_ok(),
-            "an empty same-name column is a dead generation, not a peer: {result:?}"
+            registration_outcome.is_ok(),
+            "an empty same-name column is a dead generation, not a peer: {registration_outcome:?}"
         );
     }
 
-    /// The same collision shape as the peer test above (same name, different
-    /// id, live rows), but here the host announces the name as the retiring
+    /// The same collision as in the peer test above (same name, different id,
+    /// live rows), but here the host announces the name as the retiring
     /// generation's. That registration is the predecessor, and replacing its
-    /// entries is the path every project reload runs through.
+    /// entries is what every project reload does.
     #[cfg(feature = "development")]
     #[test]
     fn an_announced_name_replaces_its_live_predecessor() {
@@ -671,8 +675,9 @@ mod tests {
     // Retiring destructors across an in-place migration
     // =============================================================================
 
-    /// How many rows each stand-in's destructor has dropped. A migration test
-    /// reads these counters to tell which generation released the old values.
+    /// Counts the rows each test type's destructor has dropped. The migration
+    /// test below reads these counters to tell which generation released the
+    /// old values.
     #[cfg(feature = "development")]
     static RETIRING_GLUE_DROP_COUNT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
@@ -684,8 +689,9 @@ mod tests {
     #[cfg(feature = "development")]
     #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
     struct RetiringGlueComponent {
-        // The field gives the type the shape its serde row and the size check
-        // see. The drop counter never reads it.
+        // The field gives the type the layout and the JSON shape that
+        // registration and the size check look at. The drop counter never
+        // reads its value.
         #[allow(dead_code)]
         value: u32,
     }
@@ -724,11 +730,13 @@ mod tests {
         }
     }
 
-    /// The in-place migration drops old-layout rows through the destructor
-    /// that allocated them. The dangerous order is: the arriving generation's
-    /// registration replaces the factory, `rehome_native_columns` points the
-    /// still-old column at the arriving function table, and only then does the
-    /// migration consume that column.
+    /// The in-place migration drops old-layout rows through the destructor that
+    /// allocated them.
+    ///
+    /// The dangerous order is: the arriving generation's registration replaces
+    /// the factory, `rehome_native_columns` points the still-old column at the
+    /// arriving function table, and only then does the migration consume that
+    /// column. This test runs that order and checks which destructor ran.
     #[cfg(feature = "development")]
     #[test]
     fn in_place_migration_drops_old_rows_through_the_retiring_glue() {
@@ -750,21 +758,23 @@ mod tests {
         world.rehome_native_columns();
 
         // Capture the retiring generation's serializer while it is still the
-        // registered one, then stand in for the rebuilt image's registration.
+        // registered one, then register the arriving type the way a rebuilt
+        // image would.
         let serialize_retiring_component = world.persist_serializers[&component_id];
         world.register_persistable_component::<ArrivingGlueComponent>();
         let serialize_current_component = world.persist_serializers[&component_id];
         let deserialize_current_component = world.persist_deserializers[&type_name];
         let insert_current_component = world.persist_inserters[&component_id];
 
-        // The re-home the reload runs before migration points the old column
-        // at the arriving generation's function table. The migration must
-        // still release the old rows through the retiring destructor.
+        // The reload calls `rehome_native_columns` before migration, which
+        // points the old column at the arriving generation's function table.
+        // The migration must still release the old rows through the retiring
+        // destructor.
         world.rehome_native_columns();
 
         let retiring_glue_drop_count_before = RETIRING_GLUE_DROP_COUNT.load(Ordering::SeqCst);
         let arriving_glue_drop_count_before = ARRIVING_GLUE_DROP_COUNT.load(Ordering::SeqCst);
-        let migrated_row_count = world
+        let migrated_entity_count = world
             .migrate_component_column_in_place(
                 component_id,
                 serialize_retiring_component,
@@ -774,17 +784,17 @@ mod tests {
                 None,
             )
             .expect("the in-place migration runs on a native column");
-        assert_eq!(migrated_row_count, 1);
+        assert_eq!(migrated_entity_count, 1);
 
         assert_eq!(
             RETIRING_GLUE_DROP_COUNT.load(Ordering::SeqCst),
             retiring_glue_drop_count_before + 1,
             "the old row is released by the generation that allocated it"
         );
-        // `deserialize_component` builds a `T::default()` schema baseline per
-        // row, and that baseline is dropped by the arriving type's destructor.
-        // One row was migrated, so exactly one arriving drop is the baseline;
-        // the old row itself must not be among them.
+        // `deserialize_component` builds a `T::default()` instance for every
+        // row to fill in missing fields, and the arriving type's destructor
+        // drops that instance. One row was migrated, so exactly one arriving
+        // drop is the baseline; the old row itself must not be among them.
         assert_eq!(
             ARRIVING_GLUE_DROP_COUNT.load(Ordering::SeqCst),
             arriving_glue_drop_count_before + 1,
@@ -914,8 +924,8 @@ mod tests {
     }
     impl crate::resource::Resource for PersistProbeScore {}
 
-    /// A resource that is registered but not for persistence, so the opt-in
-    /// stays pinned.
+    /// A resource that is registered as a live value but not for persistence,
+    /// so the test can check that inserting it does not opt it in.
     #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
     struct PersistProbeOpaque {
         counter: u32,
@@ -926,13 +936,14 @@ mod tests {
     ///
     /// The test process cannot rebuild itself, so a reload is modelled the way
     /// the component tests model it: two distinct Rust types registered under
-    /// one persistence name. A real reload produces exactly this state - the
-    /// arriving build is a different type to this process, and the name is the
+    /// one persistence name. A real reload produces the same state, because the
+    /// arriving build is a different type to this process and the name is the
     /// only thing the two generations agree on.
     ///
-    /// These are deliberately not shared resources. A shared name is claimed
-    /// by one declaring type with one layout, so two types could never both
-    /// hold it, which is why the two builds use a separate persistence name.
+    /// The two builds are deliberately not shared resources. A shared name is
+    /// claimed by one declaring type with one layout, so two types could never
+    /// both hold it. That is why the two builds use a persistence name of
+    /// their own.
     #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
     struct PersistProbeVolumeSettings {
         volume: f32,
@@ -970,10 +981,10 @@ mod tests {
 
     /// The build of that resource from before the rename, with the same shape.
     #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-    struct PersistProbeTallyBefore {
+    struct PersistProbeTallyBeforeRename {
         count: u32,
     }
-    impl crate::resource::Resource for PersistProbeTallyBefore {}
+    impl crate::resource::Resource for PersistProbeTallyBeforeRename {}
 
     /// A registered resource's value survives a snapshot and a restore.
     /// Without the resource half of persistence, a loaded world comes back
@@ -1014,10 +1025,11 @@ mod tests {
     fn a_resource_renamed_since_the_snapshot_restores_through_its_former_name() {
         // The previous build's snapshot: the same shape, registered under the
         // name the type had before the rename.
-        let mut previous = World::new();
-        previous.register_persistable_resource_as::<PersistProbeTallyBefore>("probe::Tally");
-        previous.insert_resource(PersistProbeTallyBefore { count: 4 });
-        let snapshot = previous.snapshot_resources();
+        let mut previous_world = World::new();
+        previous_world
+            .register_persistable_resource_as::<PersistProbeTallyBeforeRename>("probe::Tally");
+        previous_world.insert_resource(PersistProbeTallyBeforeRename { count: 4 });
+        let snapshot = previous_world.snapshot_resources();
         assert!(snapshot.payload("probe::Tally").is_some());
 
         // The arriving build registers the renamed type under its own name and
@@ -1301,11 +1313,11 @@ mod tests {
 
     /// A refused serialization reports `None` instead of aborting the reload.
     ///
-    /// The migration reads every row through this function, and its inverse
-    /// already reports a type it cannot decode as a skipped type. A type it
-    /// cannot encode must reach the same report: a panic here would abort the
-    /// transaction after earlier archetypes of the type had already been
-    /// swapped.
+    /// The migration reads every row through this function. Its counterpart,
+    /// `deserialize_component`, already reports a type it cannot decode as a
+    /// skipped type, so a type that cannot be encoded must reach the same
+    /// report. A panic here would abort the transaction after earlier
+    /// archetypes of the type had already been swapped.
     #[test]
     fn a_refusing_serializer_reports_none_instead_of_panicking() {
         let mut world = World::new();

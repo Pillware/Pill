@@ -30,13 +30,14 @@ use crate::entity::Entity;
 // QueryTarget
 // =============================================================================
 
-/// Trait for fetching components from archetypes.
+/// Describes what a query yields per row, and how to fetch one row out of an
+/// archetype.
 ///
 /// Implemented for:
-/// - [`Entity`]: Access to entity IDs
-/// - `&T`: Immutable component reference
-/// - `&mut T`: Mutable component reference (yielded as [`Mut<T>`])
-/// - Tuples up to arity 5
+/// - [`Entity`]: access to the entity itself
+/// - `&T`: an immutable component reference
+/// - `&mut T`: a mutable component reference, yielded as [`Mut<T>`]
+/// - tuples up to arity 5
 ///
 /// A query keeps one [`State`](QueryTarget::State) per archetype it matches.
 /// [`init_state`] builds that state once for an archetype, usually by caching
@@ -63,8 +64,9 @@ pub trait QueryTarget {
     ///
     /// # Panics
     ///
-    /// Panics for a tuple target that reads and writes the same component,
-    /// because `report_component_access` refuses it there.
+    /// Panics for a tuple target that aliases one component, by writing it
+    /// twice or by reading and writing it, because `report_component_access`
+    /// refuses it there.
     fn component_ids() -> Vec<ComponentId> {
         let (read_component_ids, write_component_ids) = Self::report_component_access();
         read_component_ids
@@ -86,9 +88,9 @@ pub trait QueryTarget {
     /// builds.
     fn report_component_access() -> (Vec<ComponentId>, Vec<ComponentId>);
 
-    /// Reports the shared components this target reads or writes, each with
-    /// the schema hash (a hash of the field layout) that this binary's type
-    /// declares for it.
+    /// Reports the shared components this target reads or writes. Each one
+    /// comes with the schema hash (a hash of the field layout) that this
+    /// binary's type declares for it.
     ///
     /// [`crate::Query::new`] compares each hash with the one the component
     /// registry holds. A mismatch means this binary was built against a
@@ -97,9 +99,9 @@ pub trait QueryTarget {
     /// behavior, so the query matches nothing instead.
     ///
     /// Components that are not shared, and components whose type declares no
-    /// layout, are left out because there is no hash to compare. For those,
-    /// the component's identity or its size and alignment is the only check
-    /// there is. The default reports none.
+    /// layout, are left out because there is no hash to compare. For those, the
+    /// only check left is the component's identity, or its size and alignment.
+    /// The default reports none.
     fn declared_shared_schemas() -> Vec<(ComponentId, u64)> {
         Vec::new()
     }
@@ -110,6 +112,13 @@ pub trait QueryTarget {
     /// `this_run` is the tick of the current run. Mutable targets store it so
     /// a write through [`Mut<T>`] can record when it happened. Read-only
     /// targets ignore it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the archetype does not store a component the target names,
+    /// because finding that component's column then fails. A query passes only
+    /// archetypes that its mask matched, so a panic here means the mask and the
+    /// archetype disagreed.
     fn init_state(archetype: &mut Archetype, this_run: Tick) -> Self::State;
 
     /// Returns the row at `index`, read through the state [`init_state`] built.
@@ -144,12 +153,9 @@ impl QueryTarget for Entity {
     }
 
     fn fetch_with_state<'a>(state: &Self::State, index: usize) -> Self::Item<'a> {
-        // SAFETY: The query loop only calls this with `index` below
-        // `archetype.len()`, which is the length of its entity vector, so the
-        // unchecked index is in bounds. `init_state` captured the pointer from
-        // `&archetype.entities`, and the vector is not reallocated while a
-        // query iterates, so the reference is valid for `'a`. `Entity` is
-        // `Copy`, so returning a copy creates no second reference to the row.
+        // SAFETY: `index` is below `archetype.len()`, the length of the entity
+        // vector `init_state` captured, and that vector is not reallocated
+        // during a query. `Entity` is `Copy`, so no borrow of the row escapes.
         unsafe { *(&*state.as_ptr()).get_unchecked(index) }
     }
 }
@@ -164,9 +170,10 @@ impl QueryTarget for Entity {
 ///
 /// The `T: Sync` bound is what makes the shared reference sound. Two systems
 /// that only read a component do not conflict, so the scheduler may run them
-/// in the same parallel batch, and each thread then holds a `&T` into the same
-/// column. A type with interior mutability would then be read from two
-/// threads at once, which `Sync` rules out.
+/// in the same parallel batch. Each thread then holds a `&T` into the same
+/// column, which `Sync` allows: it says such a reference may be shared between
+/// threads, so a type that is not safe to share (`Cell`, a bare `*mut`) cannot
+/// reach the batch.
 impl<T: Component + Sync> QueryTarget for &T {
     type Item<'a> = &'a T;
     type State = SendPtr<crate::archetype::ComponentColumn>;
@@ -192,9 +199,9 @@ impl<T: Component + Sync> QueryTarget for &T {
     }
 
     fn fetch_with_state<'a>(state: &Self::State, index: usize) -> Self::Item<'a> {
-        // SAFETY: The query loop only calls this with `index` below
-        // `archetype.len()`. Every column in an archetype holds one value per
-        // entity, so the index is in bounds for this column too.
+        // SAFETY: the query holds the world exclusively, so the column outlives
+        // the iteration and `T` is the column's element type. `index` is below
+        // `archetype.len()`, and a column holds one row per entity.
         unsafe { (*state.as_ptr()).get_unchecked::<T>(index) }
     }
 }
@@ -237,7 +244,9 @@ impl_read_only_query_target_tuple!(A, B, C, D, E);
 
 // =============================================================================
 // MutFetchState
-// =============================================================================/// The state a mutable component query keeps for one archetype. It holds a
+// =============================================================================
+
+/// The state a mutable component query keeps for one archetype. It holds a
 /// pointer to the component column, so a row fetch does not look the column up
 /// again.
 pub struct MutFetchState<T: Component> {
@@ -306,20 +315,9 @@ impl<T: Component> QueryTarget for &mut T {
     }
 
     fn fetch_with_state<'a>(state: &Self::State, index: usize) -> Self::Item<'a> {
-        // SAFETY: The scheduler never runs two systems that write one
-        // component in the same batch, and inside a batch each row belongs to
-        // one thread. This is therefore the only borrow of the row.
-        //
-        // The cached pointer stays valid for the whole iteration. The query
-        // holds the world exclusively, and nothing reallocates the column while
-        // it runs.
-        //
-        // The query loop only calls this with `index` below
-        // `archetype.len()`, and a column holds one row per entity, so the
-        // unchecked index is in bounds. The row values and the ticks live in
-        // two allocations owned by the column, so the two mutable references
-        // do not overlap. A write through `Mut::deref_mut` updates only this
-        // row's `changed` tick, which is why it needs no atomics.
+        // SAFETY: the `Send` impl above explains why this thread is the only
+        // one borrowing this row. `index` is below the row count, the column
+        // outlives the run, and the value and its tick are separate allocations.
         unsafe {
             let column = state.component_column.as_ptr();
             let component_value: &'a mut T = (*column).get_mut_unchecked::<T>(index);
@@ -376,14 +374,9 @@ macro_rules! impl_query_target_tuple {
                     [("Entities in archetype: {}", archetype.entity_count())]
                 );
                 let archetype_ptr = archetype as *mut Archetype;
-                // SAFETY: Every element gets its own `&mut Archetype` derived
-                // from the same raw pointer, and uses it only inside its own
-                // `init_state` call, so the mutable borrows never overlap. The
-                // archetype came in as a `&mut` that outlives this call, so the
-                // pointer is valid for every element. `init_state` only reads
-                // storage pointers out of the archetype and never adds or
-                // reallocates a column, so the references it hands back stay
-                // valid.
+                // SAFETY: each element gets a `&mut Archetype` from the same raw
+                // pointer but uses it only inside its own call. The `&mut`
+                // argument keeps it valid, and no call adds or resizes a column.
                 unsafe { ($($T::init_state(&mut *archetype_ptr, this_run),)*) }
             }
 
@@ -427,9 +420,9 @@ pub(crate) fn find_aliasing_component(
     read_component_ids: &[ComponentId],
     write_component_ids: &[ComponentId],
 ) -> Option<ComponentId> {
-    // Small-N linear scan: a query tuple names a handful of components, so a
-    // quadratic scan over them is cheaper than building a HashSet on the
-    // construction path.
+    // A query tuple names only a handful of components, so comparing them in
+    // pairs is cheaper here than building a HashSet on the query construction
+    // path.
     for (index, component_id) in write_component_ids.iter().enumerate() {
         if write_component_ids[index + 1..].contains(component_id)
             || read_component_ids.contains(component_id)

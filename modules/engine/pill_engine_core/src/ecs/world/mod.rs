@@ -17,11 +17,12 @@
 //! an entity puts its id back on a free list with a new generation, so an old
 //! handle cannot reach the slot's next occupant.
 //!
-//! `World` is the API most of the engine talks to, and it has several jobs:
-//! script dispatch, resource claims and field reflection. Each job has a file
-//! of its own below, and each of those files adds its own `impl World`. That
-//! split exposes nothing new, because a child module's `impl World` is the same
-//! implementation and can reach the struct's private fields.
+//! `World` is the API most of the engine talks to, and it has more jobs than
+//! fit in one file; script dispatch, resource claims and field reflection are
+//! three of them. Each job has a file of its own below, and every one of those
+//! files adds its own `impl World`. That split exposes nothing new, because a
+//! child module's `impl World` is the same implementation and can reach the
+//! struct's private fields.
 
 // Standard library
 use std::collections::HashMap;
@@ -137,6 +138,10 @@ impl IteratorTimings {
     }
 }
 
+// =============================================================================
+// SharedResourceClaim
+// =============================================================================
+
 /// The declaration that claimed a shared resource name.
 ///
 /// The world records one of these for each shared [`ResourceId`], so it can
@@ -149,8 +154,8 @@ pub struct SharedResourceClaim {
     pub shared_name: String,
     /// The name of the type that recorded the declaration.
     ///
-    /// For a Rust type this is the last segment of its path; for another
-    /// language it is the full managed name.
+    /// For a Rust type this is the last segment of its path. For a type from
+    /// another language it is the full name that language knows it by.
     pub declaring_type: String,
     /// Whether the recorded declaration came from another language.
     ///
@@ -173,7 +178,7 @@ pub struct SharedResourceClaim {
 }
 
 // =============================================================================
-// World
+// EntityRow
 // =============================================================================
 
 /// One live entity and the type names of the components attached to it.
@@ -189,6 +194,10 @@ pub struct EntityRow {
     pub components: Vec<String>,
 }
 
+// =============================================================================
+// ComponentFieldLayout
+// =============================================================================
+
 /// One component's list of fields, held in the two forms the world needs.
 ///
 /// A native component hands over a `&'static` slice from the static data of the
@@ -200,14 +209,15 @@ pub struct EntityRow {
 /// **declared** fields are what a generated mirror such as the C# struct has to
 /// describe. The **editor** view flattens `struct:` fields into one dotted row
 /// per leaf field (`position.x`), so a nested colour can be edited field by
-/// field; that view describes no declaration a mirror could emit. When nothing
-/// needed flattening, the two views are the same slice.
+/// field. That view describes no declaration a mirror could emit. When nothing
+/// needed flattening, the two views hold the same slice.
 #[derive(Debug, Clone)]
 pub(crate) struct ComponentFieldLayout {
     /// The fields exactly as the declaring artifact registered them.
-    declared: std::borrow::Cow<'static, [crate::component_registry::ComponentFieldDescriptor]>,
+    declared_fields:
+        std::borrow::Cow<'static, [crate::component_registry::ComponentFieldDescriptor]>,
     /// The editor's view: `struct:` fields flattened into dotted leaf rows.
-    editor: std::borrow::Cow<'static, [crate::component_registry::ComponentFieldDescriptor]>,
+    editor_fields: std::borrow::Cow<'static, [crate::component_registry::ComponentFieldDescriptor]>,
 }
 
 impl ComponentFieldLayout {
@@ -217,8 +227,8 @@ impl ComponentFieldLayout {
         fields: &'static [crate::component_registry::ComponentFieldDescriptor],
     ) -> Self {
         Self {
-            declared: std::borrow::Cow::Borrowed(fields),
-            editor: std::borrow::Cow::Borrowed(fields),
+            declared_fields: std::borrow::Cow::Borrowed(fields),
+            editor_fields: std::borrow::Cow::Borrowed(fields),
         }
     }
 
@@ -228,8 +238,8 @@ impl ComponentFieldLayout {
         editor: Vec<crate::component_registry::ComponentFieldDescriptor>,
     ) -> Self {
         Self {
-            declared: std::borrow::Cow::Borrowed(declared),
-            editor: std::borrow::Cow::Owned(editor),
+            declared_fields: std::borrow::Cow::Borrowed(declared),
+            editor_fields: std::borrow::Cow::Owned(editor),
         }
     }
 
@@ -242,21 +252,25 @@ impl ComponentFieldLayout {
         fields: Vec<crate::component_registry::ComponentFieldDescriptor>,
     ) -> Self {
         Self {
-            declared: std::borrow::Cow::Owned(fields.clone()),
-            editor: std::borrow::Cow::Owned(fields),
+            declared_fields: std::borrow::Cow::Owned(fields.clone()),
+            editor_fields: std::borrow::Cow::Owned(fields),
         }
     }
 
     /// The editor's view: nested `struct:` fields flattened into leaf rows.
     pub(crate) fn fields(&self) -> &[crate::component_registry::ComponentFieldDescriptor] {
-        &self.editor
+        &self.editor_fields
     }
 
     /// The fields as declared, which a generated mirror has to describe.
     pub(crate) fn declared(&self) -> &[crate::component_registry::ComponentFieldDescriptor] {
-        &self.declared
+        &self.declared_fields
     }
 }
+
+// =============================================================================
+// World
+// =============================================================================
 
 /// Holds all entities, archetypes and resources of the ECS.
 ///
@@ -283,10 +297,10 @@ pub struct World {
     /// The `Restore` resource values a play session copied at Play, put back at
     /// Stop.
     ///
-    /// `None` between sessions. It lives beside the held storage rather than on
-    /// the engine so the reload passes reach both: a copy is a value of a
-    /// module's type and has to be re-homed, and dropped, together with the live
-    /// value it came from.
+    /// `None` between sessions. It is stored beside the held storage rather
+    /// than on the engine so the reload passes find both. A copied value
+    /// belongs to a type from a module, so it must be moved onto the reloaded
+    /// module's code and dropped together with the live value it came from.
     pub(crate) held_resource_copy: Option<ResourceCopy>,
     // --- Archetypes, columns and entity locations ---
     /// Storage factories for creating component storage by component id
@@ -304,12 +318,13 @@ pub struct World {
     /// Every registered script component type, keyed by the type name its
     /// declaration was registered under.
     script_registrations: HashMap<String, scripting::ScriptRegistration>,
-    /// The script types the update pass walks, in `(order, type name)` order.
+    /// The script types the update pass runs, in `(order, type name)` order.
     ///
     /// Cached because a frame does not change it: only a registration does,
     /// and that clears it. Rebuilding costs one sort of the registered types.
     script_update_order: Option<Vec<String>>,
-    /// The script components that started existing and have not been told yet.
+    /// Create events for script components that have appeared but whose create
+    /// pass has not run yet.
     pending_script_events: Vec<lifecycle::PendingScriptEvent>,
     /// Who is changing the world right now; see [`ChangeOrigin`].
     change_origin: ChangeOrigin,
@@ -430,7 +445,7 @@ pub struct World {
     /// How many deferred commands the most recent flush took off the queue.
     ///
     /// `CommandQueue::execute_queued_commands` sets it, and the Engine reads it
-    /// for its Tracy plots.
+    /// for its Tracy plots (Tracy is the frame profiler).
     pub(crate) commands_executed_this_frame: usize,
 
     /// How long each labelled parallel iterator took, keyed by the string its
@@ -671,9 +686,9 @@ impl World {
         Some((archetype.id, archetype.entities.as_slice()))
     }
 
-    /// Entity slots waiting to be handed out again.
+    /// Returns how many entity slots are waiting to be handed out again.
     ///
-    /// The engine keeps these slots so a later creation reuses an id instead of
+    /// The world keeps these slots so a later creation reuses an id instead of
     /// growing the id space. A slot whose entity was destroyed comes back with
     /// the next generation; a slot released before its entity was inserted
     /// keeps its own.
@@ -765,11 +780,9 @@ impl World {
                 )
             ]
         );
-        // Try to reuse an ID from the free list
         if let Some((id, generation)) = self.storage.free_entity_ids.pop() {
             Entity { id, generation }
         } else {
-            // Allocate a fresh ID
             let entity = Entity {
                 id: self.storage.next_fresh_entity_id,
                 generation: 0,
@@ -862,7 +875,7 @@ impl World {
     /// so the slot goes back with the next generation, the same rule
     /// [`Self::destroy_entity`] follows. A handle the caller kept then cannot
     /// point at whatever uses the slot next. A slot at `u32::MAX` is retired
-    /// instead of wrapping; see there for why.
+    /// instead of wrapping, for the reason [`Self::destroy_entity`] gives.
     pub(crate) fn recycle_refused_entity(&mut self, entity: Entity) {
         if entity.generation != u32::MAX {
             self.storage
@@ -928,7 +941,8 @@ impl World {
             self.storage.archetypes.len() + 1,
         );
 
-        // Create archetype with storage for all component types
+        // Create the archetype, with one storage column for every component
+        // type in the set.
         let new_archetype = Archetype::new(
             archetype_id,
             sorted_component_ids,
@@ -1078,11 +1092,11 @@ impl World {
         // with the entity, so the deferred add path is not the only one that
         // needs the event.
         if !self.script_registrations.is_empty() {
-            let mut script_component_ids: Vec<ComponentId> = Vec::new();
+            let mut archetype_component_ids: Vec<ComponentId> = Vec::new();
             if let Some(archetype) = self.storage.archetypes.get(&archetype_id) {
-                script_component_ids.extend(archetype.component_types.iter().copied());
+                archetype_component_ids.extend(archetype.component_types.iter().copied());
             }
-            for component_id in script_component_ids {
+            for component_id in archetype_component_ids {
                 self.record_script_attachment(entity, component_id);
             }
         }
@@ -1220,16 +1234,15 @@ impl World {
     where
         F: FnOnce(&mut ComponentColumns) -> Result<(), WorldError>,
     {
-        // Step 1: Check that the destination can take the row and reserve its
-        // space before anything moves. A component the destination has no column
-        // for is the manifest/storage desync that `DescriptorStorageMissing`
-        // reports, and two columns for one id at different widths is its reload
-        // equivalent. Finding both here keeps a failed migration atomic:
-        // otherwise the destination would already hold part of the row while the
-        // source still holds the entity. Reserving the space here has the same
-        // reason, because afterwards no carried row can fail to land. Nothing
-        // has moved when this refuses, so the archetype the caller puts back is
-        // the world exactly as it was handed over.
+        // Step 1: Check that the destination can take the row, and reserve the
+        // space it needs, before anything moves. The checks cover the two
+        // mismatches a hot reload can leave behind: a component the destination
+        // has no column for, which `DescriptorStorageMissing` reports, and two
+        // columns for one id with different row widths. Finding them here keeps
+        // a failed migration atomic. Reserving the space here keeps it atomic
+        // for the same reason, because no carried row can then fail to find
+        // room. Nothing has moved when this refuses, so the caller puts back
+        // the archetype exactly as it received it.
         Self::prepare_destination_columns(
             &mut self.storage.archetypes,
             old_archetype,
@@ -1399,13 +1412,12 @@ impl World {
         let component_type_ids: &[ComponentId] = &new_archetype.component_types;
         for &component_id in component_type_ids {
             let source = old_archetype.component_storages.get(component_id);
-            // A component both archetypes name, but the source has no column
-            // for, cannot be carried, and nothing else would write it, so the
-            // destination would end the migration one row short. That is the
-            // desync a partially applied reload leaves behind, and this
-            // migration cannot work around this shape of it. A component being
-            // dropped is different: its missing column simply has nothing left
-            // to release.
+            // Both archetypes name this component, but the source has no column
+            // for it, so nothing can carry the row over and nothing else would
+            // write it. The destination would end the migration one row short.
+            // A partially applied reload can leave this behind, and this
+            // migration cannot repair it. A component being dropped is
+            // different: its missing column simply has no row left to release.
             if source.is_none() && old_archetype.component_types.contains(&component_id) {
                 return Err(WorldError::DescriptorStorageMissing {
                     component_id,
@@ -1448,7 +1460,7 @@ impl World {
             None => return false, // Entity doesn't exist
         };
 
-        // Step 1b: forget its stable id. Both indexes go together so the id
+        // Step 2: forget its stable id. Both indexes go together so the id
         // never names a later occupant of the recycled slot.
         if let Some(stable_id) = self.storage.entity_ids.remove(&entity) {
             self.storage.entity_handles.remove(&stable_id);
@@ -1461,7 +1473,7 @@ impl World {
 
         let old_index = location.index_in_archetype;
 
-        // Step 2: swap_remove the entity and its component rows for O(1)
+        // Step 3: swap_remove the entity and its component rows for O(1)
         // removal, updating the location of the entity swapped into its place.
         if old_index < archetype.entities.len() {
             archetype.entities.swap_remove(old_index);
@@ -1502,7 +1514,7 @@ impl World {
             }
         }
 
-        // Step 3: If the archetype is now empty, remove it entirely to
+        // Step 4: If the archetype is now empty, remove it entirely to
         // prevent memory leaks.
         let archetype_id = location.archetype_id;
         if archetype.entities.is_empty() {
@@ -1510,12 +1522,13 @@ impl World {
             self.storage.archetype_generation = self.storage.archetype_generation.wrapping_add(1);
         }
 
-        // Step 4: Put the entity id back with the next generation, so the slot
+        // Step 5: Put the entity id back with the next generation, so the slot
         // can be used again while old handles to it stop working.
         //
         // A slot whose generation has reached `u32::MAX` is retired instead of
         // wrapping back to zero. Wrapping would make every handle from 2^32
-        // recycles ago valid again, which is the classic ABA problem. It is not
+        // recycles ago valid again, so a stale handle would match whatever now
+        // occupies the slot. That is the classic ABA problem. It is not
         // reachable in practice, but it is cheap to make the wrap impossible
         // instead of silent.
         if entity.generation != u32::MAX {
@@ -1801,15 +1814,15 @@ fn per_thread_this_run_tick() -> Option<Tick> {
 /// Stores this thread's last-run tick and returns the previous one, so the
 /// caller can put it back when the system finishes.
 #[inline]
-pub(crate) fn set_per_thread_last_run_tick(value: Option<Tick>) -> Option<Tick> {
-    pill_core::system_ticks::replace_last_run_tick(value.map(Tick::get)).map(Tick::new)
+pub(crate) fn set_per_thread_last_run_tick(tick: Option<Tick>) -> Option<Tick> {
+    pill_core::system_ticks::replace_last_run_tick(tick.map(Tick::get)).map(Tick::new)
 }
 
 /// Stores the tick reserved for the system about to run on this thread and
 /// returns the previous one, so the caller can put it back afterwards.
 #[inline]
-pub(crate) fn set_per_thread_this_run_tick(value: Option<Tick>) -> Option<Tick> {
-    pill_core::system_ticks::replace_this_run_tick(value.map(Tick::get)).map(Tick::new)
+pub(crate) fn set_per_thread_this_run_tick(tick: Option<Tick>) -> Option<Tick> {
+    pill_core::system_ticks::replace_this_run_tick(tick.map(Tick::get)).map(Tick::new)
 }
 
 /// Whether a size and alignment can describe a foreign resource's allocation.

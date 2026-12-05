@@ -2,7 +2,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Runs the selective pass: for each changed type name, it reads the old
+//! - Runs the selective pass. For each changed type name, it reads the old
 //!   value with the retiring generation's serializer and writes it back with
 //!   the arriving generation's deserializer and inserter.
 //! - Picks one of two strategies for each type: an in-place column swap when
@@ -13,13 +13,12 @@
 //! # Design
 //!
 //! Everything here must run while the retiring generation's image is still
-//! mapped: the serializer came from that image and is the only code that can
+//! mapped. The serializer came from that image and is the only code that can
 //! read the old bytes correctly.
 //!
 //! In the in-place path, entities the incoming generation spawned during
-//! `init` already hold values in the current layout, so those rows are read
-//! with the current serializer while every older row goes through the
-//! retiring one.
+//! `init` already hold values in the current layout. Those rows are read with
+//! the current serializer, while every older row goes through the retiring one.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -54,7 +53,7 @@ impl World {
         let mut migration_report = SelectiveMigrationReport::default();
 
         // Collect borrowed `&str` names instead of cloning every string into a
-        // `Vec<String>`: the sort only makes the report's order stable for the
+        // `Vec<String>`. The sort only makes the report's order stable for the
         // caller's logs, and the names are unique, so `sort_unstable` is fine.
         // The sort runs only when the hot-reload info log is enabled.
         let mut sorted_changed_type_names: Vec<&str> =
@@ -251,10 +250,10 @@ impl World {
     /// Rewrites one component column in place in every archetype that holds the
     /// old component id.
     ///
-    /// For each such archetype it serializes the old values, decodes them with
-    /// the new schema (an empty `{}` is tried when the bytes no longer parse),
-    /// removes the old storage column, builds a new one from the registered
-    /// storage factory, and inserts the migrated values.
+    /// For each such archetype it serializes the old values and decodes them
+    /// with the new schema. An empty `{}` is tried when the bytes no longer
+    /// parse. It then removes the old storage column, builds a new one from the
+    /// registered storage factory, and inserts the migrated values.
     ///
     /// `serialize_current_component` reads the rows the incoming generation
     /// spawned during `init`. Those rows already hold current-layout values,
@@ -352,10 +351,11 @@ impl World {
                 return Err(PersistenceError::NativeStorageExpected { component_id });
             }
             // Drop the old column through the code that wrote it. The re-home
-            // pass already pointed every column at the arriving generation's
-            // function table, and old-layout values must not be released by
-            // code that never allocated them. `register_component_inner` saved
-            // the retiring table when the incoming registration replaced it.
+            // pass (`rehome_native_columns`) already pointed every column at
+            // the arriving generation's function table, and old-layout values
+            // must not be released by code that never allocated them.
+            // `register_component_inner` saved the retiring table when the
+            // incoming registration replaced it.
             if let Some(retiring_ops) = self.retired_native_storage_ops.get(&component_id) {
                 if let Some(column) = archetype.component_storages.get_mut(component_id) {
                     column.refresh_ops(*retiring_ops);
@@ -408,8 +408,9 @@ impl World {
     /// Returns [`PersistenceError::DeserializationFailed`] when a migrated value
     /// cannot be decoded from either its stored bytes or `{}`,
     /// [`PersistenceError::DestinationArchetypeMissing`] when the destination
-    /// archetype cannot be created, and [`PersistenceError::ColumnMoveFailed`]
-    /// when an unchanged column cannot hand its row to the destination.
+    /// archetype is missing right after it was created, and
+    /// [`PersistenceError::ColumnMoveFailed`] when an unchanged column cannot
+    /// hand its row to the destination.
     pub(super) fn migrate_component_across_archetypes(
         &mut self,
         retiring_component_id: ComponentId,

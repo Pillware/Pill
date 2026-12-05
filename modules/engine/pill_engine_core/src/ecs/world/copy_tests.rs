@@ -1,11 +1,12 @@
-//! Tests for copying a world at Play: the entity storage and the game-state
-//! resources.
+//! Tests for copying a world at Play, covering the entity storage and the
+//! game-state resources.
 //!
 //! # Responsibilities
 //!
-//! - Show that a copy carries every column its own way - a `Clone` type row by
-//!   row, a heap-free layout and a foreign (descriptor) column byte for byte -
-//!   and that the copy is independent of the original.
+//! - Show that each column of the copy follows the rule that fits it: a
+//!   `Clone` type is cloned row by row, and a layout that holds no heap data
+//!   and a foreign column the engine knows only from a descriptor are copied
+//!   byte for byte. Changing the original afterwards must not reach the copy.
 //! - Show that a type the copy cannot include refuses the whole copy and is
 //!   named, with every such type listed.
 //! - Show that entity handles, the allocator's counters and the stable ids are
@@ -13,14 +14,17 @@
 //! - Show the resource copy: a `Clone` resource and a foreign payload are
 //!   copied independently, a `Keep` or `Rebuild` resource is left out, and an
 //!   unmarked resource the engine cannot copy is refused by name.
+//! - Show that a resource which is not `Clone` is copied as its saved bytes and
+//!   read back through its deserializer, and that a copy a reload dropped
+//!   leaves the live value in place.
 //!
 //! # Design
 //!
-//! The tests live beside the world rather than in the facade because
-//! `copy_entity_storage` and the `EntityStorage` it answers with are crate
-//! private: a copy is a value the engine holds for a session, not something
-//! game code builds. The session itself is covered from the outside, through
-//! `Engine::enter_play` and `Engine::exit_play`.
+//! The tests live beside the world instead of next to `Engine` because
+//! `copy_entity_storage`, and the `EntityStorage` it returns, are visible only
+//! inside this crate. A copy is a value the engine keeps for one play session,
+//! and game code never builds one. Play and Stop themselves are covered from
+//! the outside, through `Engine::enter_play` and `Engine::exit_play`.
 
 // Standard library
 use std::collections::HashMap;
@@ -36,39 +40,8 @@ use crate::test_fixtures::Position;
 // Fixtures
 // =============================================================================
 
-/// A component that owns heap data and implements `Clone`, so a copy has to
-/// clone its rows rather than copy their bytes.
-#[derive(Debug, Clone, PartialEq)]
-struct Inventory {
-    /// The item ids the entity carries.
-    items: Vec<u32>,
-}
-
-impl Component for Inventory {}
-
-/// A component that owns heap data and is not `Clone`, so no copy rule fits it.
-///
-/// The field exists to make the type own heap data; the tests never read it.
-#[derive(Debug)]
-#[allow(dead_code)]
-struct Ledger {
-    /// The ledger's entries.
-    entries: Vec<u32>,
-}
-
-impl Component for Ledger {}
-
-/// A second uncopyable component, so one refusal has to name two types.
-#[derive(Debug)]
-#[allow(dead_code)]
-struct Journal {
-    /// The journal's entries.
-    lines: String,
-}
-
-impl Component for Journal {}
-
-/// The declared layout of [`Position`]: two `f32` fields and no container.
+/// The layout recorded for [`Position`], which is two `f32` fields and no
+/// container.
 const POSITION_FIELDS: &[ComponentFieldDescriptor] = &[
     ComponentFieldDescriptor {
         name: "x",
@@ -90,6 +63,39 @@ const POSITION_FIELDS: &[ComponentFieldDescriptor] = &[
     },
 ];
 
+/// A component that owns heap data and implements `Clone`, so a copy has to
+/// clone its rows rather than copy their bytes.
+#[derive(Debug, Clone, PartialEq)]
+struct Inventory {
+    /// The item ids the entity carries.
+    item_ids: Vec<u32>,
+}
+
+impl Component for Inventory {}
+
+/// A component that owns heap data and is not `Clone`, so no copy rule fits it.
+///
+/// The field exists to make the type own heap data; the tests never read it.
+#[derive(Debug)]
+#[allow(dead_code)]
+struct Ledger {
+    /// The ledger's entry ids.
+    entry_ids: Vec<u32>,
+}
+
+impl Component for Ledger {}
+
+/// A second component the copy cannot include, so the refusal has to name two
+/// types.
+#[derive(Debug)]
+#[allow(dead_code)]
+struct Journal {
+    /// The journal's entry text.
+    entry_text: String,
+}
+
+impl Component for Journal {}
+
 /// A game-state resource the copy clones.
 #[derive(Debug, Clone, PartialEq)]
 struct SessionScore {
@@ -98,25 +104,25 @@ struct SessionScore {
 }
 
 impl crate::resource::Resource for SessionScore {
-    // A hand-written resource answers the copy hook itself; the derive writes
-    // this for a type it generates.
+    // A hand-written resource has to answer the copy hook itself. The
+    // `PillResource` derive writes this for the type it is applied to.
     fn clone_erased(
-        value: &crate::resource::ErasedResource,
+        erased_resource: &crate::resource::ErasedResource,
     ) -> Option<crate::resource::ErasedResource> {
         Some(crate::resource::ErasedResource::new(
-            value.get::<Self>()?.clone(),
+            erased_resource.get::<Self>()?.clone(),
         ))
     }
 }
 
-/// An infrastructure resource, which a session leaves live.
+/// An infrastructure resource, which a session leaves live, so Stop keeps
+/// whatever the game did to it.
 ///
-/// The field exists so the value is a plain `Restore` candidate; the tests
-/// never read it.
+/// The field only gives the value some state; the tests never read it.
 #[allow(dead_code)]
 struct KeptRegistry {
     /// How many entries the registry holds.
-    entries: u32,
+    entry_count: u32,
 }
 
 impl crate::resource::Resource for KeptRegistry {
@@ -125,12 +131,12 @@ impl crate::resource::Resource for KeptRegistry {
     }
 }
 
-/// A manager that mirrors the world elsewhere, which a session leaves live and
-/// rebuilds afterwards.
+/// A manager that mirrors the world somewhere else, such as the physics world.
+/// A session leaves it live and rebuilds it from the world after Stop.
 #[allow(dead_code)]
 struct RebuiltMirror {
     /// How many bodies the mirror holds.
-    bodies: u32,
+    body_count: u32,
 }
 
 impl crate::resource::Resource for RebuiltMirror {
@@ -142,7 +148,7 @@ impl crate::resource::Resource for RebuiltMirror {
 /// A resource that owns heap data, is not `Clone` and carries no play-state
 /// marker.
 struct UncopyableResource {
-    /// The reason it cannot be copied: its own heap buffer.
+    /// Its own heap buffer, which a byte copy would duplicate.
     #[allow(dead_code)]
     buffer: Vec<u8>,
 }
@@ -161,7 +167,8 @@ struct PersistedLedger {
 
 impl crate::resource::Resource for PersistedLedger {}
 
-/// The rows a storage holds for one component, read as `T`.
+/// Collects the rows a storage holds for one component and reads each one as
+/// `T`.
 fn rows_of<T: Component + Clone>(storage: &EntityStorage, component_id: ComponentId) -> Vec<T> {
     let mut rows = Vec::new();
     for archetype in storage.archetypes.values() {
@@ -177,8 +184,8 @@ fn rows_of<T: Component + Clone>(storage: &EntityStorage, component_id: Componen
 // The entity storage
 // =============================================================================
 
-/// A copy carries a `Clone` component, a heap-free layout component and a
-/// descriptor row, and changing either side leaves the other alone.
+/// A copy carries a `Clone` component, a layout with no heap data and a
+/// descriptor row, and changing the original does not reach the copy.
 #[test]
 fn a_copy_duplicates_every_column_by_the_rule_that_fits_it() {
     let mut world = World::new();
@@ -203,7 +210,7 @@ fn a_copy_duplicates_every_column_by_the_rule_that_fits_it() {
     let entity = world
         .create_entity()
         .with(Inventory {
-            items: vec![1, 2, 3],
+            item_ids: vec![1, 2, 3],
         })
         .with(Position { x: 1.5, y: -2.5 })
         .build()
@@ -226,11 +233,11 @@ fn a_copy_duplicates_every_column_by_the_rule_that_fits_it() {
     assert_eq!(
         rows_of::<Inventory>(&copy, inventory_id),
         vec![Inventory {
-            items: vec![1, 2, 3]
+            item_ids: vec![1, 2, 3]
         }]
     );
-    // The heap-free layout column and the descriptor column are copied as
-    // bytes, and both still read back as the values they held.
+    // A layout with no heap data and the descriptor column are copied byte for
+    // byte, and both still read back as the values they held.
     assert_eq!(
         rows_of::<Position>(&copy, position_id),
         vec![Position { x: 1.5, y: -2.5 }]
@@ -250,16 +257,17 @@ fn a_copy_duplicates_every_column_by_the_rule_that_fits_it() {
     world
         .get_component_mut::<Inventory>(entity)
         .expect("the row exists")
-        .items
+        .item_ids
         .push(4);
     assert_eq!(
         rows_of::<Inventory>(&copy, inventory_id),
         vec![Inventory {
-            items: vec![1, 2, 3]
+            item_ids: vec![1, 2, 3]
         }]
     );
-    // Both values are dropped at the end of the test; a byte copy of a type
-    // that owned heap data would free the same buffer twice here.
+    // Both values are dropped at the end of the test. If the copy had been a
+    // byte copy of a type that owns heap data, the two drops would free the same
+    // buffer twice.
 }
 
 /// Every type the copy cannot include is named, not just the first.
@@ -271,10 +279,10 @@ fn uncopyable_components_are_all_named_in_one_refusal() {
     world
         .create_entity()
         .with(Ledger {
-            entries: vec![1, 2],
+            entry_ids: vec![1, 2],
         })
         .with(Journal {
-            lines: String::from("first"),
+            entry_text: String::from("first"),
         })
         .build()
         .expect("the entity builds");
@@ -283,36 +291,39 @@ fn uncopyable_components_are_all_named_in_one_refusal() {
         .copy_entity_storage()
         .err()
         .expect("neither type can be copied");
-    let mut names = refusal.type_names;
-    names.sort();
+    let mut refused_type_names = refusal.type_names;
+    refused_type_names.sort();
     let mut expected = vec![
         crate::type_names::stable_type_name::<Ledger>().to_string(),
         crate::type_names::stable_type_name::<Journal>().to_string(),
     ];
     expected.sort();
-    assert_eq!(names, expected);
+    assert_eq!(refused_type_names, expected);
 }
 
 /// Handles, the allocator's counters and the stable ids are identical in the
-/// copy, so the two worlds describe the same entities.
+/// copy, so the copy and the original describe the same entities.
 #[test]
 fn a_copy_keeps_the_handles_the_allocator_and_the_stable_ids() {
     let mut world = World::new();
     world.register_component::<Position>();
     world.record_component_clone::<Position>();
-    let first = world
+    let destroyed_entity = world
         .create_entity()
         .with(Position { x: 1.0, y: 1.0 })
         .build()
         .expect("the first entity builds");
-    let second = world
+    let surviving_entity = world
         .create_entity()
         .with(Position { x: 2.0, y: 2.0 })
         .build()
         .expect("the second entity builds");
-    // A destroyed entity leaves a free id behind, which the copy has to carry
-    // as well.
-    assert!(world.destroy_entity(first), "the first entity dies");
+    // A destroyed entity leaves a free id behind, and the copy has to carry
+    // that too.
+    assert!(
+        world.destroy_entity(destroyed_entity),
+        "the first entity dies"
+    );
     let stable_ids_before: HashMap<Entity, EntityId> = world
         .storage
         .entity_ids
@@ -330,7 +341,7 @@ fn a_copy_keeps_the_handles_the_allocator_and_the_stable_ids() {
         .map(|(entity, stable_id)| (*entity, *stable_id))
         .collect();
     assert_eq!(stable_ids_after, stable_ids_before);
-    assert!(stable_ids_after.contains_key(&second));
+    assert!(stable_ids_after.contains_key(&surviving_entity));
     assert_eq!(
         copy.next_fresh_entity_id,
         world.storage.next_fresh_entity_id
@@ -342,7 +353,7 @@ fn a_copy_keeps_the_handles_the_allocator_and_the_stable_ids() {
         "the copy locates every entity the original does"
     );
     assert!(
-        copy.entity_locations.contains_key(&second),
+        copy.entity_locations.contains_key(&surviving_entity),
         "the surviving entity keeps its row in the copy"
     );
     assert_eq!(
@@ -358,7 +369,7 @@ fn a_copy_keeps_the_handles_the_allocator_and_the_stable_ids() {
 /// A `Clone` resource and a foreign payload are copied, and changing the live
 /// value leaves the copy alone.
 #[test]
-fn the_resource_copy_clones_a_value_and_copies_a_foreign_payload() {
+fn the_resource_copy_clones_a_cloneable_resource_and_copies_a_foreign_payload() {
     let mut world = World::new();
     world.insert_resource(SessionScore { points: 3 });
     let foreign_id = world
@@ -370,33 +381,33 @@ fn the_resource_copy_clones_a_value_and_copies_a_foreign_payload() {
             91,
         )
         .expect("the foreign resource registers");
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&11u32.to_ne_bytes());
-    payload.extend_from_slice(&13u32.to_ne_bytes());
+    let mut foreign_payload_bytes = Vec::new();
+    foreign_payload_bytes.extend_from_slice(&11u32.to_ne_bytes());
+    foreign_payload_bytes.extend_from_slice(&13u32.to_ne_bytes());
     world
-        .insert_foreign_resource_bytes(foreign_id, &payload)
+        .insert_foreign_resource_bytes(foreign_id, &foreign_payload_bytes)
         .expect("the payload is stored");
 
     let copy = world
         .copy_game_state_resources()
         .expect("both values can be copied");
 
-    // Both are in the copy, and the cloned value is its own value.
+    // The copy holds both values, and the score in it is the cloned one.
     let score_id = crate::resource::ResourceId::of::<SessionScore>();
     let copied_score = copy
         .values
         .get(&score_id)
-        .and_then(|value| value.get::<SessionScore>())
+        .and_then(|erased_score| erased_score.get::<SessionScore>())
         .expect("the score is copied");
     assert_eq!(copied_score.points, 3);
     assert_eq!(
         copy.values
             .get(&foreign_id)
-            .map(|value| value.bytes().to_vec()),
-        Some(payload.clone())
+            .map(|erased_payload| erased_payload.bytes().to_vec()),
+        Some(foreign_payload_bytes.clone())
     );
 
-    // A change game code makes while the session runs stays live only.
+    // A change the game makes during the session stays in the live world only.
     world
         .get_resource_mut::<SessionScore>()
         .expect("the score is live")
@@ -404,20 +415,20 @@ fn the_resource_copy_clones_a_value_and_copies_a_foreign_payload() {
     assert_eq!(
         copy.values
             .get(&score_id)
-            .and_then(|value| value.get::<SessionScore>())
+            .and_then(|erased_score| erased_score.get::<SessionScore>())
             .expect("the score is copied")
             .points,
         3
     );
 }
 
-/// A `Keep` and a `Rebuild` resource are left out of the copy, so Stop cannot
-/// put a stale value back over them.
+/// A `Keep` and a `Rebuild` resource are left out of the copy, so Stop never
+/// puts the edit-world value back over the game's changes.
 #[test]
 fn kept_and_rebuilt_resources_are_left_out_of_the_copy() {
     let mut world = World::new();
-    world.insert_resource(KeptRegistry { entries: 5 });
-    world.insert_resource(RebuiltMirror { bodies: 7 });
+    world.insert_resource(KeptRegistry { entry_count: 5 });
+    world.insert_resource(RebuiltMirror { body_count: 7 });
 
     let copy = world
         .copy_game_state_resources()
@@ -426,8 +437,8 @@ fn kept_and_rebuilt_resources_are_left_out_of_the_copy() {
     assert!(copy.values.is_empty());
 }
 
-/// A resource that is neither `Clone` nor foreign and carries no marker refuses
-/// the copy by name.
+/// A resource that is not `Clone`, is not foreign and carries no play-state
+/// marker refuses the copy, and the refusal names its type.
 #[test]
 fn an_unmarked_uncopyable_resource_is_refused_by_name() {
     let mut world = World::new();
@@ -448,8 +459,8 @@ fn an_unmarked_uncopyable_resource_is_refused_by_name() {
     );
 }
 
-/// A reload that drops a `Restore` resource's live value drops its held copy
-/// too, and Stop then keeps the value the game holds rather than removing it.
+/// A reload that drops a `Restore` resource also releases the copy held for
+/// Play. Stop then keeps the live value instead of removing it.
 #[test]
 fn a_reload_that_drops_a_copy_leaves_the_live_value_alone() {
     let mut world = World::new();
@@ -459,17 +470,18 @@ fn a_reload_that_drops_a_copy_leaves_the_live_value_alone() {
         .expect("the score can be copied");
     world.hold_resource_copy(copy);
 
-    // The reload retires the type: the live value and its copy are released
-    // while the image that owns them is still mapped.
-    let dropped = world.drop_resources(&[crate::resource::ResourceId::of::<SessionScore>()]);
+    // The reload retires the type, so the live value and its copy are released
+    // here, while the image that owns them is still mapped.
+    let dropped_resource_count =
+        world.drop_resources(&[crate::resource::ResourceId::of::<SessionScore>()]);
     assert_eq!(
-        dropped, 2,
+        dropped_resource_count, 2,
         "the live value and its held copy are both released"
     );
 
-    // The game stores a value of the type again while the session runs. Stop has
-    // no copy for it, and the type is one a reload dropped, so the value stays
-    // rather than being removed as a play-only insertion.
+    // The game stores a value of the type again during the session. Stop has no
+    // copy for it, and this type lost its copy to a reload, so the value stays
+    // instead of being removed as a play-only insertion.
     world.insert_resource(SessionScore { points: 42 });
     assert!(world.restore_held_resources());
 
@@ -507,8 +519,8 @@ fn a_persistable_resource_is_copied_as_its_bytes() {
         "the copy holds the resource's persisted bytes"
     );
 
-    // The game changes it while the session runs; Stop puts the edit value back
-    // through the same deserializer a snapshot load uses.
+    // The game changes it during the session. Stop reads the copied bytes back
+    // through the type's deserializer, the same path a snapshot load uses.
     world
         .get_resource_mut::<PersistedLedger>()
         .expect("the value is live")
@@ -543,8 +555,12 @@ fn putting_a_resource_copy_back_replaces_the_live_value() {
     let restored: ErasedResource = copy
         .values
         .get(&score_id)
-        .map(|value| value.get::<SessionScore>().expect("the copy is a score"))
-        .map(|value| ErasedResource::new(value.clone()))
+        .map(|erased_score| {
+            erased_score
+                .get::<SessionScore>()
+                .expect("the copy is a score")
+        })
+        .map(|copied_score| ErasedResource::new(copied_score.clone()))
         .expect("the score is in the copy");
     world.put_back_resource(score_id, restored);
 

@@ -1,5 +1,5 @@
-//! A resource declared with `#[resource]` is declared by the
-//! artifact entry point, with no call from the artifact.
+//! The artifact entry point declares every resource written with
+//! `#[resource]`, so the artifact itself makes no call.
 //!
 //! # Responsibilities
 //!
@@ -10,9 +10,9 @@
 //!
 //! # Design
 //!
-//! The world stamps every resource registration with a sequence number, so the
+//! The world records a sequence number for every resource registration, so the
 //! test captures the sequence before the entry point runs and asks which ids
-//! were declared since. That observes the declaration itself rather than the
+//! were registered since. That observes the declaration itself rather than the
 //! value, which `insert_resource` would store either way.
 
 // External crates
@@ -33,15 +33,15 @@ struct Countdown {
 }
 
 /// A manager resource: the derive declares the value, and the registration
-/// function below declares the settings asset it reads.
+/// function below declares the settings surface it reads.
 #[resource]
 struct DeclaredManager {
     /// How many documents were applied to this value.
     applied_count: u32,
 }
 
-/// A game-state resource the derive makes copyable, so a play session can put
-/// its edit-world value back at Stop.
+/// A game-state resource the `Clone` derive makes copyable, so a play session
+/// can put its edit-world value back at Stop.
 #[resource(shared = "automatic_resources::SessionPoints")]
 #[derive(Clone)]
 struct SessionPoints {
@@ -68,8 +68,8 @@ impl Default for DeclaredManagerSettings {
 impl ModuleSettings for DeclaredManager {
     type Values = DeclaredManagerSettings;
 
-    fn apply_settings(&mut self, settings: &DeclaredManagerSettings) -> SettingsOutcome {
-        self.applied_count = settings.applied_count;
+    fn apply_settings(&mut self, values: &DeclaredManagerSettings) -> SettingsOutcome {
+        self.applied_count = values.applied_count;
         SettingsOutcome::Applied
     }
 }
@@ -78,8 +78,8 @@ impl ModuleSettings for DeclaredManager {
 // Tests
 // =============================================================================
 
-/// The registration half of the test artifact: it stores the value and checks
-/// that the declaration arrived first.
+/// The registration half of the test artifact. It stores a value for the
+/// resource the entry point declared.
 fn store_countdown(engine: &mut Engine) -> u32 {
     engine
         .world_mut()
@@ -101,18 +101,21 @@ fn a_derived_resource_is_declared_by_the_entry_point() {
     let mut engine = Engine::new();
     let registration_sequence = engine.world().resource_registration_sequence();
 
-    let status = run_artifact_registration(&mut engine, store_countdown);
+    let registration_status = run_artifact_registration(&mut engine, store_countdown);
 
-    assert_eq!(status, 0);
-    let declared = engine
+    assert_eq!(registration_status, 0);
+    let declared_resource_ids = engine
         .world()
         .resource_ids_registered_since(registration_sequence);
     assert!(
-        declared.contains(&ResourceId::of::<Countdown>()),
-        "the entry point must declare the derived resource; declared: {declared:?}"
+        declared_resource_ids.contains(&ResourceId::of::<Countdown>()),
+        "the entry point must declare the derived resource; declared: {declared_resource_ids:?}"
     );
-    let stored = engine.world().get_resource::<Countdown>();
-    assert_eq!(stored.map(|countdown| countdown.frames_left), Some(3));
+    let stored_countdown = engine.world().get_resource::<Countdown>();
+    assert_eq!(
+        stored_countdown.map(|countdown| countdown.frames_left),
+        Some(3)
+    );
 }
 
 /// A manager resource declares its settings surface from its own `register`,
@@ -121,9 +124,9 @@ fn a_derived_resource_is_declared_by_the_entry_point() {
 fn a_manager_declares_its_settings_surface_from_register() {
     let mut engine = Engine::new();
 
-    let status = run_artifact_registration(&mut engine, declare_manager);
+    let registration_status = run_artifact_registration(&mut engine, declare_manager);
 
-    assert_eq!(status, 0);
+    assert_eq!(registration_status, 0);
     let schemas = engine.module_settings_schemas();
     let schema = schemas
         .iter()
@@ -131,13 +134,13 @@ fn a_manager_declares_its_settings_surface_from_register() {
         .expect("a manager that declared its surface reports it");
     assert_eq!(schema.settings.len(), 2, "`enabled` plus the declared row");
     assert_eq!(DeclaredManagerSettings::MODULE, "declared_manager");
-    // The surface is declared without a value: a manager is only listed once
-    // it is stored, which no declaration does on its own.
+    // Registering a settings surface does not store a manager, and nothing else
+    // inserted one, so the surface exists with no value behind it.
     assert!(engine.world().get_resource::<DeclaredManager>().is_none());
 }
 
-/// A derived resource that derives `Clone` records its copy hook at the type's
-/// own site, so a play session copies it and Stop puts the edit-world value
+/// A derived resource that also derives `Clone` records at its own type that it
+/// can be copied, so a play session copies it and Stop puts the edit-world value
 /// back.
 #[test]
 fn a_derived_clone_resource_survives_a_play_round_trip() {

@@ -31,8 +31,9 @@ use crate::world::World;
 // The typed accessors
 // =============================================================================
 
-/// Each accessor answers its own variant and `None` for another, which is what
-/// lets a callback read a value without matching the variant itself.
+/// Each accessor returns a value only for its own variant and `None` for every
+/// other one, so a callback can read a value without matching the variant
+/// itself.
 #[test]
 fn the_field_value_accessors_answer_their_own_variant_only() {
     let float = FieldValue::F32(1.5);
@@ -45,9 +46,9 @@ fn the_field_value_accessors_answer_their_own_variant_only() {
     assert_eq!(integer.as_u32(), Some(7));
     assert_eq!(integer.as_f32(), None);
 
-    let flag = FieldValue::Bool(true);
-    assert_eq!(flag.as_bool(), Some(true));
-    assert_eq!(flag.as_u32(), None);
+    let boolean_field = FieldValue::Bool(true);
+    assert_eq!(boolean_field.as_bool(), Some(true));
+    assert_eq!(boolean_field.as_u32(), None);
 
     let array = FieldValue::Array(vec![FieldValue::U32(2), FieldValue::U32(3)]);
     let elements = array.as_array().expect("an array field reads back");
@@ -328,7 +329,11 @@ fn struct_arrays_expand_into_editable_element_rows() {
         .expect("entity builds");
     let component_name = world
         .entity_component_names(entity)
-        .and_then(|names| names.into_iter().find(|name| name.ends_with("PointArray")))
+        .and_then(|found_names| {
+            found_names
+                .into_iter()
+                .find(|name| name.ends_with("PointArray"))
+        })
         .expect("the entity carries PointArray");
     let read_value = world
         .read_component_field(entity, &component_name, "points[1].y")
@@ -337,10 +342,10 @@ fn struct_arrays_expand_into_editable_element_rows() {
     world
         .write_component_field(entity, &component_name, "points[0].x", FieldValue::F32(9.5))
         .expect("the element's leaf writes");
-    let read_value = world
+    let read_back_value = world
         .read_component_field(entity, &component_name, "points[0].x")
         .expect("the element's leaf reads back");
-    assert!(matches!(read_value, FieldValue::F32(value) if value == 9.5));
+    assert!(matches!(read_back_value, FieldValue::F32(value) if value == 9.5));
 }
 
 /// A world with [`NestedInner`] and [`NestedOuter`] registered.
@@ -411,8 +416,8 @@ fn nested_fields_expand_into_editable_rows() {
 
 /// The declared layout keeps nested fields whole, unlike the flattened layout
 /// [`World::component_field_layout`] returns. The C# mirror is generated from
-/// the declared form, because the editor's leaf rows name fields no struct
-/// declares.
+/// the declared form, because the editor's leaf rows name fields such as
+/// `inner.a`, which no struct declares.
 #[test]
 fn the_declared_layout_keeps_nested_fields_whole() {
     let mut world = nested_world();
@@ -434,13 +439,19 @@ fn the_declared_layout_keeps_nested_fields_whole() {
 
     // An array of structs stays one field in the declared layout, so the mirror
     // declares the array it holds instead of one field per leaf.
-    let declared_layout = world
+    let point_array_declared_layout = world
         .component_declared_field_layout(ComponentId::of::<PointArray>())
         .expect("PointArray registered with a layout");
-    let field_names: Vec<&str> = declared_layout.iter().map(|field| field.name).collect();
-    assert_eq!(field_names, ["lead", "points"]);
-    assert_eq!(declared_layout[1].type_tag, "array:struct:ProbeVector");
-    assert_eq!(declared_layout[1].element_count, 2);
+    let point_array_field_names: Vec<&str> = point_array_declared_layout
+        .iter()
+        .map(|field| field.name)
+        .collect();
+    assert_eq!(point_array_field_names, ["lead", "points"]);
+    assert_eq!(
+        point_array_declared_layout[1].type_tag,
+        "array:struct:ProbeVector"
+    );
+    assert_eq!(point_array_declared_layout[1].element_count, 2);
 }
 
 /// A `struct:` field whose type has no known layout stays one opaque row
@@ -699,9 +710,9 @@ fn heap_container_fields_read_through_their_real_header() {
 
 /// Every scalar value agrees with the tags and codecs that describe it.
 ///
-/// A tag counts as part of the scalar vocabulary only when the tag test, the
-/// size lookup and both codecs all accept it. Otherwise a scalar could be
-/// sized but not decoded, or decoded but reported by no name.
+/// A tag belongs to the scalar vocabulary only when the tag test, the size
+/// lookup and both codecs all accept it. Otherwise a scalar could be sized but
+/// not decoded, or decoded but named by no tag.
 #[test]
 fn every_scalar_tag_sizes_encodes_decodes_and_names_itself() {
     let field_values = [
@@ -863,19 +874,19 @@ fn dead_entity_and_unknown_component_and_field() {
         Err(ComponentFieldError::EntityNotFound)
     );
 
-    let entity = world
+    let live_entity = world
         .create_entity()
         .with(sample_component())
         .build()
         .expect("entity builds");
     assert_eq!(
-        world.read_component_field(entity, "missing::Type", "a_float"),
+        world.read_component_field(live_entity, "missing::Type", "a_float"),
         Err(ComponentFieldError::ComponentNotFound {
             component: "missing::Type".to_string(),
         })
     );
     assert_eq!(
-        world.read_component_field(entity, component_name, "missing_field"),
+        world.read_component_field(live_entity, component_name, "missing_field"),
         Err(ComponentFieldError::FieldNotFound {
             component: component_name.to_string(),
             field: "missing_field".to_string(),
@@ -904,15 +915,18 @@ fn every_entry_point_reports_the_same_misses() {
         ("missing::Type", "a_float"),
         (component_name, "missing_field"),
     ] {
-        let read = world.read_component_field(entity, component, field).err();
-        let write = world
+        let read_error = world.read_component_field(entity, component, field).err();
+        let write_error = world
             .write_component_field(entity, component, field, FieldValue::F32(0.0))
             .err();
-        let element = world
+        let element_write_error = world
             .write_component_array_element(entity, component, field, 0, FieldValue::I16(0))
             .err();
-        assert_eq!(read, write, "read and write agree on `{field}`");
-        assert_eq!(write, element, "the array write agrees on `{field}`");
+        assert_eq!(read_error, write_error, "read and write agree on `{field}`");
+        assert_eq!(
+            write_error, element_write_error,
+            "the array write agrees on `{field}`"
+        );
     }
     assert_eq!(
         world.read_component_field(entity, "missing::Type", "a_float"),
@@ -1030,8 +1044,8 @@ fn reads_do_not_stamp_but_writes_do() {
     world
         .write_component_field(entity, component_name, "a_float", FieldValue::F32(2.0))
         .expect("write succeeds");
-    let row_ticks = row_ticks_of(&world);
-    assert!(row_ticks
+    let row_ticks_after_write = row_ticks_of(&world);
+    assert!(row_ticks_after_write
         .changed
         .is_newer_than(baseline_tick, world.change_tick()));
 }
@@ -1406,8 +1420,8 @@ static SHAPED_PROBE_FIELDS: &[ComponentFieldDescriptor] = &[
 ];
 
 /// The enum declarations the probe DLL would offer: only `ProbeShape`.
-fn probe_enums(path: &str) -> Option<crate::component_registry::EnumLayout> {
-    (path == "ProbeShape").then(|| crate::component_registry::EnumLayout {
+fn probe_enums(type_path: &str) -> Option<crate::component_registry::EnumLayout> {
+    (type_path == "ProbeShape").then(|| crate::component_registry::EnumLayout {
         representation: "u8",
         variants: vec![("Ball", 0), ("Cuboid", 1), ("Capsule", 5)],
     })
@@ -1430,7 +1444,11 @@ fn shaped_world() -> (World, Entity, String) {
         .expect("entity builds");
     let component_name = world
         .entity_component_names(entity)
-        .and_then(|names| names.into_iter().find(|name| name.ends_with("ShapedProbe")))
+        .and_then(|found_names| {
+            found_names
+                .into_iter()
+                .find(|name| name.ends_with("ShapedProbe"))
+        })
         .expect("the entity carries ShapedProbe");
     (world, entity, component_name)
 }
@@ -1442,17 +1460,17 @@ fn an_enum_tag_round_trips_its_variants() {
     let layout = probe_enums("ProbeShape").expect("declared");
     let tag: &'static str = Box::leak(format_enum_tag("ProbeShape", &layout).into_boxed_str());
     assert_eq!(tag, "enum:u8:ProbeShape{Ball=0,Cuboid=1,Capsule=5}");
-    let parsed = parse_enum_tag(tag).expect("the tag reads back");
-    assert_eq!(parsed.representation, "u8");
-    assert_eq!(parsed.type_name, "ProbeShape");
-    assert_eq!(parsed.variant_name(5), Some("Capsule"));
-    assert_eq!(parsed.discriminant_of("Ball"), Some(0));
-    assert_eq!(parsed.variant_name(2), None);
+    let parsed_tag = parse_enum_tag(tag).expect("the tag reads back");
+    assert_eq!(parsed_tag.representation, "u8");
+    assert_eq!(parsed_tag.type_name, "ProbeShape");
+    assert_eq!(parsed_tag.variant_name(5), Some("Capsule"));
+    assert_eq!(parsed_tag.discriminant_of("Ball"), Some(0));
+    assert_eq!(parsed_tag.variant_name(2), None);
     assert!(parse_enum_tag("struct:ProbeShape").is_none());
 }
 
 /// A field of a declared enum reads as an enum value naming its variant, and
-/// a write of another variant lands in the row.
+/// a write of another variant stores that variant in the row.
 #[test]
 fn a_declared_enum_field_reads_and_writes_as_an_enum() {
     let (mut world, entity, component_name) = shaped_world();
@@ -1488,8 +1506,8 @@ fn a_declared_enum_field_reads_and_writes_as_an_enum() {
 }
 
 /// A discriminant no variant declares, or a value of another kind, is refused
-/// before anything is written: the row would otherwise hold bytes the enum
-/// cannot be.
+/// before anything is written. The row would otherwise hold bytes that are not
+/// a valid value of the enum.
 #[test]
 fn an_enum_field_refuses_undeclared_discriminants_and_other_kinds() {
     let (mut world, entity, component_name) = shaped_world();
@@ -1525,8 +1543,7 @@ fn an_enum_field_refuses_undeclared_discriminants_and_other_kinds() {
     assert_eq!(stored, ProbeShape::Cuboid, "nothing was written");
 }
 
-/// Without a declaration in reach the field stays opaque, exactly as before
-/// enums were understood.
+/// Without a declaration in reach, the field stays opaque.
 #[test]
 fn an_undeclared_enum_field_stays_opaque() {
     let mut world = World::new();

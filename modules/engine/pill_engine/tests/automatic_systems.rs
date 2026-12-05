@@ -4,7 +4,8 @@
 //!
 //! - Prove a declared system reaches the engine from the artifact entry point,
 //!   with the display name and order its declaration asks for.
-//! - Prove the post-update flag puts a system in the later stage.
+//! - Prove the `run_phase = "post_project"` argument puts a system in the
+//!   later phase of the frame.
 //!
 //! # Design
 //!
@@ -13,16 +14,16 @@
 //! `run_artifact_registration` here exercises the real path. One frame is run
 //! to observe the order the systems execute in. Every declared system writes
 //! to one resource, so they conflict and the scheduler must run them one after
-//! another in registration order; independent systems would run as one
-//! parallel batch and the observation would say nothing about order.
+//! another, in the order the schedule gives them. Independent systems would run
+//! as one parallel batch, and the observation would say nothing about order.
 //!
 //! A loaded artifact shares its declaration collection with the images already
 //! mapped in the process, so the host takes a baseline before mapping it. The
-//! last test walks from such a baseline and proves the declarations in front of
-//! it stay unregistered, which is what keeps a reloaded generation from
+//! last test takes such a baseline and proves the declarations that came before
+//! it stay unregistered. That is what keeps a reloaded generation from
 //! registering the retired generation's systems a second time.
 
-// Current crate
+// External crates
 use pill_engine::component_registry;
 use pill_engine::system;
 use pill_engine::Engine;
@@ -33,60 +34,60 @@ use pill_engine::Resource;
 /// scheduler cannot run them concurrently.
 #[derive(Default)]
 struct RunLog {
-    /// One entry per system run, in the order the systems ran.
-    entries: Vec<&'static str>,
+    /// The name of each system that ran, in the order they ran.
+    ran_system_names: Vec<&'static str>,
 }
 
 impl Resource for RunLog {}
 
-/// Appends a name to the run log.
-fn record(run_log: &mut ResMut<RunLog>, name: &'static str) {
+/// Appends a system's name to the run log.
+fn record_system_run(run_log: &mut ResMut<RunLog>, system_name: &'static str) {
     if let Some(mut run_log) = run_log.get_mut() {
-        run_log.entries.push(name);
+        run_log.ran_system_names.push(system_name);
     }
 }
 
 /// Declares a system with no arguments, so its name comes from the default.
 #[system]
 fn unnamed_system(mut run_log: ResMut<RunLog>) {
-    record(&mut run_log, "unnamed");
+    record_system_run(&mut run_log, "unnamed");
 }
 
 /// Declares the system that must run after [`unnamed_system`].
 #[system(name = "second", order = 20)]
 fn second_system(mut run_log: ResMut<RunLog>) {
-    record(&mut run_log, "second");
+    record_system_run(&mut run_log, "second");
 }
 
 /// Declares the system that must run before [`second_system`].
 #[system(name = "first", order = 10)]
 fn first_system(mut run_log: ResMut<RunLog>) {
-    record(&mut run_log, "first");
+    record_system_run(&mut run_log, "first");
 }
 
-/// Declares a post-project system whose order value is lower than every
-/// project system's, so the phase is the only thing that can put it last.
+/// Declares a post-project system whose order value, 5, sits between two
+/// project systems' values, so the phase is the only thing that can put it last.
 #[system(name = "after_flush", order = 5, run_phase = "post_project")]
 fn after_flush_system(mut run_log: ResMut<RunLog>) {
-    record(&mut run_log, "after_flush");
+    record_system_run(&mut run_log, "after_flush");
 }
 
-/// Declares a system that opts in to edit mode, so it runs while the editor
-/// edits and pauses with the rest of the game's work.
+/// Declares a system that opts in to edit mode, so it keeps running while the
+/// editor edits and the game's own systems are paused.
 #[system(name = "editing_only", order = 30, run_in_edit_mode = true)]
 fn editing_only_system(mut run_log: ResMut<RunLog>) {
-    record(&mut run_log, "editing_only");
+    record_system_run(&mut run_log, "editing_only");
 }
 
 /// Declares a pre-project system, so the phase a declaration names decides
 /// where it runs, not only its order number.
 #[system(name = "pre_flush", order = 40, run_phase = "pre_project")]
 fn pre_flush_system(mut run_log: ResMut<RunLog>) {
-    record(&mut run_log, "pre_flush");
+    record_system_run(&mut run_log, "pre_flush");
 }
 
-/// The attribute marks the declaration, and the engine runs that system while
-/// the editor is editing and the game's systems are not running.
+/// The test proves what the attribute's edit-mode opt-in does: while the editor
+/// is editing and the game's systems are paused, this one system still runs.
 #[test]
 fn an_edit_mode_declaration_runs_while_the_editor_edits() {
     let mut engine = Engine::new();
@@ -95,14 +96,14 @@ fn an_edit_mode_declaration_runs_while_the_editor_edits() {
 
     engine.set_run_mode(pill_engine::RunMode::Editing);
     engine.process_frame().expect("the frame reports no errors");
-    let entries = engine
+    let ran_system_names = engine
         .world()
         .get_resource::<RunLog>()
         .expect("the systems ran against the log")
-        .entries
+        .ran_system_names
         .clone();
     assert_eq!(
-        entries,
+        ran_system_names,
         ["editing_only"],
         "only the opted-in system runs while the editor edits"
     );
@@ -114,22 +115,22 @@ fn an_edit_mode_declaration_runs_while_the_editor_edits() {
 fn declared_systems_are_registered_by_the_entry_point() {
     let mut engine = Engine::new();
 
-    let status = component_registry::run_artifact_registration(
+    let registration_status = component_registry::run_artifact_registration(
         &mut engine,
         component_registry::no_registration,
     );
 
-    assert_eq!(status, 0, "registration reported a failure");
-    let names: Vec<String> = engine
+    assert_eq!(registration_status, 0, "registration reported a failure");
+    let system_names: Vec<String> = engine
         .system_snapshots()
         .into_iter()
         .map(|snapshot| snapshot.name)
         .collect();
-    // The list spans the phases: the pre-project declaration first, then the
-    // project systems in (order, name) order, then the post-project one
+    // The list spans the phases. The pre-project declaration comes first, then
+    // the project systems in (order, name) order, then the post-project one
     // whatever its order number is.
     assert_eq!(
-        names,
+        system_names,
         [
             String::from("pre_flush"),
             String::from(concat!(module_path!(), "::unnamed_system")),
@@ -143,7 +144,8 @@ fn declared_systems_are_registered_by_the_entry_point() {
 }
 
 /// A frame runs the declared systems in their order values, and the
-/// post-update declaration last even though its order value is the smallest.
+/// post-project declaration last even though its order value would place it
+/// among the project systems.
 #[test]
 fn declared_systems_run_in_their_declared_order() {
     let mut engine = Engine::new();
@@ -152,14 +154,14 @@ fn declared_systems_run_in_their_declared_order() {
 
     engine.process_frame().expect("the frame reports no errors");
 
-    let entries = engine
+    let ran_system_names = engine
         .world()
         .get_resource::<RunLog>()
         .expect("the systems ran against the log")
-        .entries
+        .ran_system_names
         .clone();
     assert_eq!(
-        entries,
+        ran_system_names,
         [
             "pre_flush",
             "unnamed",
@@ -171,15 +173,15 @@ fn declared_systems_run_in_their_declared_order() {
     );
 }
 
-/// A registration walks from the baseline the host took before mapping the
+/// A registration starts from the baseline the host took before mapping the
 /// image, so the declarations already in the process stay unregistered. Without
 /// a baseline - a static build, a test, the first artifact of a process - the
 /// same declarations register.
 #[test]
 fn a_load_baseline_leaves_the_declarations_taken_before_it_alone() {
-    let baseline = pill_engine::declarations::DeclarationBaseline::current();
+    let declaration_baseline = pill_engine::declarations::DeclarationBaseline::current();
     let mut engine = Engine::new();
-    pill_engine::declarations::with_declaration_baseline(baseline, || {
+    pill_engine::declarations::with_declaration_baseline(declaration_baseline, || {
         component_registry::run_artifact_registration(
             &mut engine,
             component_registry::no_registration,
@@ -190,10 +192,13 @@ fn a_load_baseline_leaves_the_declarations_taken_before_it_alone() {
         "declarations present before the load belong to an earlier image"
     );
 
-    let mut engine = Engine::new();
-    component_registry::run_artifact_registration(&mut engine, component_registry::no_registration);
+    let mut engine_without_baseline = Engine::new();
+    component_registry::run_artifact_registration(
+        &mut engine_without_baseline,
+        component_registry::no_registration,
+    );
     assert_eq!(
-        engine.system_snapshots().len(),
+        engine_without_baseline.system_snapshots().len(),
         6,
         "without a baseline the declarations register"
     );

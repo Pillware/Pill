@@ -4,11 +4,11 @@
 //!
 //! - Show that a component registered through `register_all_components`
 //!   expands a mirrored value type's field into rows named by path, such as
-//!   `offset.x`. While that registration loop runs, the facade lends the
-//!   engine core the value types this test binary declares.
-//! - Show that the value types are lent only for that loop. When the loop
-//!   ends, the world gets back the value-type resolver it had before, so a
-//!   component registered outside the loop sees no value types.
+//!   `offset.x`.
+//! - Show that the value types this test binary declares become the world's
+//!   resolver only while that registration loop runs. When the loop ends, the
+//!   world gets back the resolver it had before, so a component registered
+//!   outside the loop sees no value types.
 
 // External crates
 use pill_engine::component_registry::{register_all_components, ComponentFieldDescriptor};
@@ -33,9 +33,9 @@ struct NestedFieldCarrier {
     offset: NestedVector,
 }
 
-/// The derive's registration, run by `register_all_components`, expands the
-/// value-type field into one row per leaf, at the offsets the leaves have
-/// inside the value type.
+/// The registration the derive provides, run through `register_all_components`,
+/// expands the value-type field into one row per leaf. Each row carries the
+/// offset of that leaf inside the value type.
 #[test]
 fn a_value_type_field_expands_when_registered_through_the_loop() {
     // Step 1: Register every component this test binary declares.
@@ -60,7 +60,7 @@ fn a_value_type_field_expands_when_registered_through_the_loop() {
 /// The loop puts back the resolver the world had before it, and this world had
 /// none.
 #[test]
-fn the_value_types_are_handed_over_only_for_the_loop() {
+fn the_value_types_are_installed_only_for_the_loop() {
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     struct HandRegisteredComponent {

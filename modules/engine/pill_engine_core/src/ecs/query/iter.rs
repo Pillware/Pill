@@ -10,10 +10,10 @@
 //! # Design
 //!
 //! Both iterators work from the query's cached list of matching archetypes. The
-//! sequential iterator visits the archetypes in order; the parallel one cuts the
-//! rows into slices and gives groups of them to Rayon. The component pointers of
-//! the current archetype are cached as raw pointers, so the inner loop does not
-//! look them up in a `HashMap` again.
+//! sequential iterator visits the archetypes in order. The parallel one cuts the
+//! rows into slices and gives groups of slices to Rayon. Each archetype's
+//! component pointers are cached as raw pointers, so neither inner loop looks
+//! them up in a `HashMap` again.
 
 // Standard library
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -77,8 +77,8 @@ impl std::fmt::Display for BatchStats {
 
 /// Sequential iterator for mutable queries.
 ///
-/// It walks the query's cached list of matching archetypes in order and visits
-/// every row the filter accepts. For each archetype it keeps the component
+/// It visits the query's cached list of matching archetypes in order and hands
+/// out every row the filter accepts. For each archetype it keeps the component
 /// pointers and the filter state, so the hot loop below runs no further lookups.
 pub struct QueryIterMut<'w, Q: QueryTarget, F: QueryFilter = ()> {
     world_ptr: *mut World,
@@ -88,22 +88,24 @@ pub struct QueryIterMut<'w, Q: QueryTarget, F: QueryFilter = ()> {
     // Row count of the current archetype, cached so the loop does not look it up
     // on every row.
     current_archetype_len: usize,
-    // Component storage pointers of the current archetype; `Some` whenever the
-    // loop is inside an archetype.
-    current_state: Option<Q::State>,
+    // Target state of the current archetype, which holds its component storage
+    // pointers; `Some` whenever the loop is inside an archetype.
+    current_target_state: Option<Q::State>,
     // Filter state for the current archetype.
     current_filter_state: Option<F::State>,
-    /// World tick captured at iterator construction; passed into each
-    /// `Mut<T>` produced during iteration so mutations can be detected.
+    /// The tick of this run. It is stored in the state built for each archetype,
+    /// and every `Mut<T>` built from that state records it, so a later query can
+    /// tell that the row was written.
     this_run: Tick,
-    /// Baseline tick used by the filter to detect changes since the
-    /// owning system last ran.
+    /// The tick of the calling system's previous run. Change filters compare
+    /// against it to find the rows changed since then.
     last_run: Tick,
     _phantom: std::marker::PhantomData<&'w mut (Q, F)>,
 }
 
 impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
-    /// Constructs a new sequential iterator for [`Query::iter_mut`].
+    /// Constructs a new sequential iterator for
+    /// [`Query::iter_mut`](super::Query::iter_mut).
     ///
     /// # Safety
     ///
@@ -129,7 +131,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
             current_archetype_index: 0,
             current_entity_index: 0,
             current_archetype_len: 0,
-            current_state: None,
+            current_target_state: None,
             current_filter_state: None,
             this_run,
             last_run,
@@ -141,9 +143,8 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
     /// and filter state.
     ///
     /// Returns `None` once the list is used up, and also when the world does not
-    /// hold the next id. The call is kept out of line (`#[inline(never)]`) so
-    /// the hot loop in [`Iterator::next`] stays small and predicts its branches
-    /// well.
+    /// hold the next id. It is marked `#[inline(never)]` so the hot loop in
+    /// [`Iterator::next`] stays small and its branches stay easy to predict.
     #[inline(never)]
     fn advance_archetype(&mut self) -> Option<()> {
         if self.current_archetype_index >= self.matching_archetypes.len() {
@@ -159,17 +160,21 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
             )]
         );
 
-        // SAFETY: `world_ptr` came from a valid `&mut World` in
-        // [`Query::iter_mut`], and this iterator borrows that world exclusively
-        // for its lifetime `'w`, so the reference built here is valid and
-        // nothing else can alias it. The bounds check above returns before the
-        // index is used when the list is exhausted, so the indexing below is in
-        // bounds; the `HashMap` lookup may still fail, and `?` then ends the
-        // iteration. `init_state` caches raw pointers into component storage,
-        // and those stay valid because the world is borrowed exclusively and
-        // neither the archetypes nor their storage vectors move or reallocate
-        // while the iterator lives. References handed out from those cached
-        // pointers never outlive the iterator.
+        // The reference built here is valid and unaliased: `world_ptr` came from
+        // a valid `&mut World` in `Query::iter_mut`, and this iterator borrows
+        // that world exclusively for `'w`.
+        //
+        // The index is bounds-checked above, so the read below is in bounds. The
+        // `HashMap` lookup may still fail, and `?` then ends the iteration.
+        //
+        // `init_state` caches raw pointers into component storage. They stay
+        // valid because the world is borrowed exclusively and neither the
+        // archetypes nor their storage vectors move or reallocate while the
+        // iterator lives. References handed out from them never outlive it.
+        //
+        // SAFETY: at this point the world is still exclusively borrowed for
+        // `'w`, the index passed the bounds check, and nothing has moved the
+        // storage the cached pointers refer to.
         unsafe {
             let _zone_pointers = crate::profile_scope!(
                 "get world and archetype id",
@@ -194,11 +199,11 @@ impl<'w, Q: QueryTarget, F: QueryFilter> QueryIterMut<'w, Q, F> {
             );
 
             // Cache the row count and both states. The target takes the
-            // archetype mutably, because it may look up a mutable column, and the
+            // archetype mutably, because it may look up a mutable column. The
             // filter takes it shared. The two calls run one after the other, so
-            // one reborrow of `archetype` covers both.
+            // the borrows do not overlap.
             self.current_archetype_len = archetype.len();
-            self.current_state = Some(Q::init_state(archetype, self.this_run));
+            self.current_target_state = Some(Q::init_state(archetype, self.this_run));
             self.current_filter_state =
                 Some(F::init_state(archetype, self.last_run, self.this_run));
             self.current_entity_index = 0;
@@ -214,34 +219,31 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Iterator for QueryIterMut<'w, Q, F> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            // Step 1: the hot path - walk the rows of the archetype already
-            // loaded.
+            // Step 1: the hot path. Visit the rows of the archetype that is
+            // already loaded.
             while self.current_entity_index < self.current_archetype_len {
-                let index = self.current_entity_index;
+                let entity_index = self.current_entity_index;
                 self.current_entity_index += 1;
 
-                // SAFETY: `current_state` is `Some` whenever this loop runs.
-                // The constructor leaves it `None` and the row count at zero, so
-                // the first pass skips the loop, and `advance_archetype` sets
-                // both before it returns.
-                let target_state = unsafe { self.current_state.as_ref().unwrap_unchecked() };
+                // SAFETY: `current_target_state` is `Some` whenever this loop
+                // runs, because `current_archetype_len` is set in the same block.
+                let target_state = unsafe { self.current_target_state.as_ref().unwrap_unchecked() };
 
                 if !F::ACCEPTS_ALL {
-                    // SAFETY: `current_filter_state` is `Some` whenever
-                    // `current_state` is, because `advance_archetype` sets both
-                    // together and nothing sets either one back to `None`.
+                    // SAFETY: `advance_archetype` sets this state together with
+                    // the target state, which is `Some` here, so it is `Some` too.
                     let filter_state =
                         unsafe { self.current_filter_state.as_ref().unwrap_unchecked() };
-                    if !F::matches(filter_state, index) {
+                    if !F::matches(filter_state, entity_index) {
                         continue;
                     }
                 }
 
-                return Some(Q::fetch_with_state(target_state, index));
+                return Some(Q::fetch_with_state(target_state, entity_index));
             }
 
-            // Step 2: the archetype is done - move to the next one. This is the
-            // cold path, which also refills both cached states.
+            // Step 2: the archetype is done. Move to the next one; this is the
+            // cold path, and it also refills both cached states.
             self.advance_archetype()?;
         }
     }
@@ -261,12 +263,14 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Iterator for QueryIterMut<'w, Q, F> {
 /// `.for_each` then runs the closure once for every matching row.
 pub struct ParQueryIter<'w, Q: QueryTarget, F: QueryFilter = ()> {
     archetype_ranges: Vec<FilteredArchetypeRange<Q::State, F::State>>,
-    min_batch_size: Option<usize>,
+    // Most rows one work slice may hold; `None` means the default slice size.
+    requested_slice_entity_count: Option<usize>,
     tracked: bool,
-    /// Sum of all queried component sizes - the per-entity byte cost the
-    /// default slice size is derived from.
-    total_components_size: usize,
-    /// Optional label for Tracy zones - set via `.label("system_name")`.
+    /// Total size of the queried components in bytes. The default slice size is
+    /// scaled down from it, so a query with large components gets smaller
+    /// slices.
+    total_components_size_bytes: usize,
+    /// Optional label for the Tracy zones, set by `.label("system_name")`.
     label: Option<&'static str>,
     /// How long past runs of each label took. Shared through an `Arc<Mutex<_>>`
     /// with the world, so the scheduler and every iterator read one map.
@@ -282,8 +286,9 @@ pub struct ParQueryIter<'w, Q: QueryTarget, F: QueryFilter = ()> {
 // threads never touch the same row.
 //
 // That the *systems* sharing a batch are themselves disjoint is established by
-// `SystemAccess::conflicts_with`, not here; see its contract for the
-// mask-completeness rule that makes it trustworthy.
+// `SystemAccess::conflicts_with`, not here: it compares the component and
+// resource sets the two systems declare, and the scheduler never puts two
+// systems that conflict in one batch.
 unsafe impl<'w, Q: QueryTarget, F: QueryFilter> Send for ParQueryIter<'w, Q, F>
 where
     Q::State: Send,
@@ -304,11 +309,12 @@ where
 
 impl<'w, Q: QueryTarget, F: QueryFilter> ParQueryIter<'w, Q, F> {
     /// Constructs a new parallel iterator with default settings: no label, no
-    /// tracking, and the default slice size. Used by [`Query::par_iter_mut`].
+    /// tracking, and the default slice size. Used by
+    /// [`Query::par_iter_mut`](super::Query::par_iter_mut).
     pub(crate) fn new(
         archetype_ranges: Vec<FilteredArchetypeRange<Q::State, F::State>>,
         iterator_timings: std::sync::Arc<std::sync::Mutex<crate::world::IteratorTimings>>,
-        total_components_size: usize,
+        total_components_size_bytes: usize,
     ) -> Self {
         let _zone = crate::profile_scope!(
             "create parallel query iterator",
@@ -319,9 +325,9 @@ impl<'w, Q: QueryTarget, F: QueryFilter> ParQueryIter<'w, Q, F> {
         );
         Self {
             archetype_ranges,
-            min_batch_size: None,
+            requested_slice_entity_count: None,
             tracked: false,
-            total_components_size,
+            total_components_size_bytes,
             label: None,
             iterator_timings,
             _phantom: std::marker::PhantomData,
@@ -330,8 +336,8 @@ impl<'w, Q: QueryTarget, F: QueryFilter> ParQueryIter<'w, Q, F> {
 
     /// Attaches a label, usually the system name, used to name this iterator's
     /// Tracy zones.
-    pub fn label(mut self, name: &'static str) -> Self {
-        self.label = Some(name);
+    pub fn label(mut self, system_name: &'static str) -> Self {
+        self.label = Some(system_name);
         self
     }
 }
@@ -364,11 +370,11 @@ where
     /// work more evenly. Light work per row (simple arithmetic) suits slices of
     /// 1,000 to 10,000 rows, heavy work suits 10 to 100.
     ///
-    /// The value divides each archetype into slices, so a zero is raised to one:
-    /// a size computed from a frame's entity count may come out as zero, and a
-    /// division by zero would panic in the middle of that frame.
-    pub fn with_batch_size(mut self, size: usize) -> Self {
-        self.min_batch_size = Some(size.max(1));
+    /// Each archetype is cut into slices of this many rows, so a zero is raised
+    /// to one. A size computed from a frame's entity count can come out as zero,
+    /// and the division would then panic in the middle of that frame.
+    pub fn with_batch_size(mut self, max_rows_per_slice: usize) -> Self {
+        self.requested_slice_entity_count = Some(max_rows_per_slice.max(1));
         self
     }
 
@@ -379,16 +385,17 @@ where
         self
     }
 
-    /// Runs the closure once for every matching row, in parallel.
+    /// Runs the closure once for every matching row. Small workloads run on the
+    /// calling thread; larger ones are split across Rayon's pool.
     ///
     /// Returns [`BatchStats`] when `.tracked()` was called, and `None`
     /// otherwise.
-    pub fn for_each<Func>(self, f: Func) -> Option<BatchStats>
+    pub fn for_each<Func>(self, visit_row: Func) -> Option<BatchStats>
     where
         Func: Fn(Q::Item<'_>) + Send + Sync,
     {
-        // Step 1: look up the splitting hint that earlier runs recorded for this
-        // label, if there is one.
+        // Step 1: read the duration earlier runs with this label recorded. It
+        // decides how many tasks the work is split into.
         let hint_nanoseconds = self
             .label
             .and_then(|label| {
@@ -401,8 +408,8 @@ where
             })
             .unwrap_or(0);
 
-        // Step 2: copy out what is still needed after `self` is consumed by the
-        // execute methods.
+        // Step 2: keep the label and a handle to the shared timings, which are
+        // needed again after the rows have run.
         let label = self.label;
         let iterator_timings = std::sync::Arc::clone(&self.iterator_timings);
 
@@ -414,21 +421,21 @@ where
                 total_entities,
                 threshold,
             } => {
-                let processed_row_count = self.run_sequential(&f, total_entities, threshold);
+                let visited_row_count = self.run_sequential(&visit_row, total_entities, threshold);
                 self.tracked.then(|| BatchStats {
                     num_threads: rayon::current_num_threads(),
                     batch_count: 1,
                     total_entities,
-                    min_batch_size: processed_row_count,
-                    max_batch_size: processed_row_count,
-                    avg_batch_size: processed_row_count as f64,
+                    min_batch_size: visited_row_count,
+                    max_batch_size: visited_row_count,
+                    avg_batch_size: visited_row_count as f64,
                 })
             }
             WorkPlan::Parallel(plan) => {
                 if self.tracked {
-                    Some(self.execute_tracked(&f, plan))
+                    Some(self.execute_tracked(&visit_row, plan))
                 } else {
-                    self.execute_untracked(&f, plan);
+                    self.execute_untracked(&visit_row, plan);
                     None
                 }
             }
@@ -440,18 +447,18 @@ where
         if let Some(label) = label {
             if let Ok(mut timings) = iterator_timings.lock() {
                 // The label is looked up by its borrowed text and stored as an
-                // owned copy: the label lives in the calling module's DLL, while
+                // owned copy. The label lives in the calling module's DLL, while
                 // the timings live in the world, which outlives that DLL (see
                 // `IteratorTimings`).
                 let durations = &mut timings.per_iterator_label_average_duration;
-                let entry = match durations.get_mut(label) {
-                    Some(entry) => entry,
+                let average_duration = match durations.get_mut(label) {
+                    Some(average_duration) => average_duration,
                     None => durations
                         .entry(label.to_owned())
                         .or_insert(elapsed_nanoseconds),
                 };
-                let delta = elapsed_nanoseconds as i64 - *entry as i64;
-                *entry = (*entry as i64
+                let delta = elapsed_nanoseconds as i64 - *average_duration as i64;
+                *average_duration = (*average_duration as i64
                     + delta / config::ParallelProcessingConfig::SPLITTING_HINT_WINDOW)
                     as u64;
                 if timings
@@ -476,8 +483,8 @@ where
     /// The parallel threshold, the slice size and the work-group count are all
     /// decided here and nowhere else. Below `pool threads × MINIMUM_SLICE_SIZE`
     /// rows the work runs on the calling thread. Above it, the rows become flat
-    /// slices that are grouped into contiguous ranges, and [`rayon::scope`]
-    /// starts every group at once. Both executors run the plan this returns, so
+    /// slices, the slices are grouped into contiguous ranges, and each group is
+    /// handed to [`rayon::scope`]. Both executors run the plan this returns, so
     /// they cannot disagree about the split.
     fn plan(&self, hint_nanoseconds: u64) -> WorkPlan {
         let pool_threads = rayon::current_num_threads();
@@ -488,9 +495,9 @@ where
             .sum();
         let threshold = pool_threads * config::ParallelProcessingConfig::MINIMUM_SLICE_SIZE;
 
-        // Adaptive fallback: run tiny workloads on the calling thread, where
-        // starting Rayon tasks costs more than the work itself. This matters
-        // most when there are many small archetypes.
+        // Small workloads stay on the calling thread, because starting Rayon
+        // tasks would cost more than the work itself. Many small archetypes add
+        // up to one of those.
         if total_entities < threshold {
             return WorkPlan::Sequential {
                 total_entities,
@@ -507,16 +514,13 @@ where
         );
 
         // Step 1: cut every archetype's rows into flat slices of a fixed size.
-        //
         // The slices are built first so the next step can group them into
-        // contiguous ranges. Because the scope starts every group at once, all
-        // threads pull work from the shared queue at the same moment instead of
-        // picking up the leftovers later.
-        let entities_per_slice = self
-            .min_batch_size
-            .unwrap_or(config::default_entities_per_slice(
-                self.total_components_size,
-            ));
+        // contiguous ranges.
+        let entities_per_slice =
+            self.requested_slice_entity_count
+                .unwrap_or(config::default_entities_per_slice(
+                    self.total_components_size_bytes,
+                ));
 
         // Each slice is an `(archetype index, start row, end row)` range. The
         // capacity is exact, so pushing never reallocates the vector.
@@ -545,16 +549,16 @@ where
         let mut groups: Vec<(usize, usize)> = Vec::with_capacity(group_count);
         let mut offset = 0;
         for group_index in 0..group_count {
-            let count = if group_index < extra_slice_count {
+            let group_slice_count = if group_index < extra_slice_count {
                 slices_per_group + 1
             } else {
                 slices_per_group
             };
-            if count == 0 {
+            if group_slice_count == 0 {
                 break;
             }
-            groups.push((offset, count));
-            offset += count;
+            groups.push((offset, group_slice_count));
+            offset += group_slice_count;
         }
 
         crate::profile_message!(
@@ -578,10 +582,15 @@ where
     /// Runs the rows on the calling thread and returns how many rows it visited.
     ///
     /// This is the fallback below the parallel threshold. Tracked and untracked
-    /// calls both land here, so the rows run the same way whichever result the
-    /// caller asked for.
+    /// calls both run this path, so the rows run the same way whichever result
+    /// the caller asked for.
     #[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
-    fn run_sequential<Func>(&self, f: &Func, total_entities: usize, threshold: usize) -> usize
+    fn run_sequential<Func>(
+        &self,
+        visit_row: &Func,
+        total_entities: usize,
+        threshold: usize,
+    ) -> usize
     where
         Func: Fn(Q::Item<'_>),
     {
@@ -594,14 +603,14 @@ where
             crate::config::ParallelProcessingConfig::MINIMUM_SLICE_SIZE,
         );
 
-        // The same row walk the parallel groups use, one whole-archetype slice
-        // at a time, so the two paths cannot diverge on filtering or fetching.
+        // The same loop the parallel groups use, one whole-archetype slice at a
+        // time, so the two paths cannot differ in filtering or fetching.
         let mut visited_row_count = 0;
         for (archetype_index, range) in self.archetype_ranges.iter().enumerate() {
             visited_row_count += run_group::<Q, F, _>(
                 &self.archetype_ranges,
                 &[(archetype_index, 0, range.entity_count)],
-                f,
+                visit_row,
             );
         }
         visited_row_count
@@ -612,17 +621,17 @@ where
     ///
     /// Each slice holds at most `with_batch_size` rows, or else the count
     /// `default_entities_per_slice` returns: `ECS_SLICE_SIZE` overrides it, and
-    /// otherwise it stays within 256 to 4096 rows. The slices are grouped into
-    /// chunks that [`rayon::scope`] starts all at once, so every thread pulls
-    /// work from the shared queue.
-    fn execute_untracked<Func>(&self, f: &Func, plan: ParallelPlan)
+    /// otherwise it stays within 256 to 4096 rows. The groups are handed to
+    /// [`rayon::scope`] once, and the pool's threads take them as they become
+    /// free.
+    fn execute_untracked<Func>(&self, visit_row: &Func, plan: ParallelPlan)
     where
         Func: Fn(Q::Item<'_>) + Send + Sync,
     {
-        let ranges_ref = &self.archetype_ranges;
-        let func_ref = f;
+        let archetype_ranges = &self.archetype_ranges;
+        let spawned_row_visitor = visit_row;
         let system_label = self.label;
-        let iterator_slices_ref = &plan.slices;
+        let plan_slices = &plan.slices;
 
         // Wrap the whole scope in one zone, so the entire parallel section shows
         // up as a single named block in Tracy.
@@ -648,7 +657,7 @@ where
             {
                 scope.spawn(move |_| {
                     let iterator_work_group_slice =
-                        &iterator_slices_ref[start_index..start_index + count];
+                        &plan_slices[start_index..start_index + count];
                     // One zone per work group, on the thread that runs it, so the
                     // work shows up on the Rayon workers in Tracy instead of only
                     // as the caller waiting inside the parallel scope. The name is
@@ -669,7 +678,11 @@ where
                             [("{} entities in this group", iterator_work_group_slice.iter().map(|(_, start, end)| end - start).sum::<usize>())]
                         )
                     };
-                    run_group::<Q, F, _>(ranges_ref, iterator_work_group_slice, func_ref);
+                    run_group::<Q, F, _>(
+                        archetype_ranges,
+                        iterator_work_group_slice,
+                        spawned_row_visitor,
+                    );
                 });
             }
         });
@@ -687,7 +700,7 @@ where
     /// Tracking adds three counters that every work group updates: how many
     /// groups ran, and the smallest and largest group. The caller can use them to
     /// judge how evenly the rows were shared out.
-    fn execute_tracked<Func>(&self, f: &Func, plan: ParallelPlan) -> BatchStats
+    fn execute_tracked<Func>(&self, visit_row: &Func, plan: ParallelPlan) -> BatchStats
     where
         Func: Fn(Q::Item<'_>) + Send + Sync,
     {
@@ -702,10 +715,10 @@ where
             ]
         );
 
-        let ranges_ref = &self.archetype_ranges;
-        let func_ref = f;
+        let archetype_ranges = &self.archetype_ranges;
+        let spawned_row_visitor = visit_row;
         let system_label = self.label;
-        let iterator_slices_ref = &plan.slices;
+        let plan_slices = &plan.slices;
 
         // Wrap the whole scope in one zone, so the entire parallel section shows
         // up as a single named block in Tracy.
@@ -732,8 +745,7 @@ where
                 let batch_count = &batch_count;
                 let smallest_batch_size = &smallest_batch_size;
                 let largest_batch_size = &largest_batch_size;
-                let iterator_work_group_slice =
-                    &iterator_slices_ref[start_index..start_index + count];
+                let iterator_work_group_slice = &plan_slices[start_index..start_index + count];
                 scope.spawn(move |_| {
                     // One zone per thread group - all its slices run contiguously,
                     // with no gap for another task on the same thread.
@@ -755,14 +767,17 @@ where
                     };
                     zone.text(format_args!("thread {:?}", std::thread::current().id()));
 
-                    let processed_row_count =
-                        run_group::<Q, F, _>(ranges_ref, iterator_work_group_slice, func_ref);
+                    let visited_row_count = run_group::<Q, F, _>(
+                        archetype_ranges,
+                        iterator_work_group_slice,
+                        spawned_row_visitor,
+                    );
 
-                    zone.text(format_args!("{} processed", processed_row_count));
+                    zone.text(format_args!("{} processed", visited_row_count));
 
                     batch_count.fetch_add(1, Ordering::Relaxed);
-                    smallest_batch_size.fetch_min(processed_row_count, Ordering::Relaxed);
-                    largest_batch_size.fetch_max(processed_row_count, Ordering::Relaxed);
+                    smallest_batch_size.fetch_min(visited_row_count, Ordering::Relaxed);
+                    largest_batch_size.fetch_max(visited_row_count, Ordering::Relaxed);
                 });
             }
         });
@@ -806,7 +821,7 @@ where
 
 /// How one parallel dispatch runs, decided once per `for_each`.
 enum WorkPlan {
-    /// Below the parallel threshold: walk the rows on the calling thread.
+    /// Below the parallel threshold: run the rows on the calling thread.
     Sequential {
         /// Every row in every matching archetype.
         total_entities: usize,
@@ -830,14 +845,14 @@ struct ParallelPlan {
     pool_threads: usize,
 }
 
-/// Walks one work group's slices and returns how many rows it visited.
+/// Runs one work group's slices and returns how many rows it examined.
 ///
 /// Every dispatch path runs rows through this loop: it takes the archetype's
 /// cached states by index, then fetches each row the filter accepts.
 fn run_group<Q, F, Func>(
     archetype_ranges: &[FilteredArchetypeRange<Q::State, F::State>],
     slices: &[(usize, usize, usize)],
-    f: &Func,
+    visit_row: &Func,
 ) -> usize
 where
     Q: QueryTarget,
@@ -849,7 +864,7 @@ where
         let archetype_range = &archetype_ranges[archetype_index];
         for index in start..end {
             if F::matches(&archetype_range.filter_state, index) {
-                f(Q::fetch_with_state(&archetype_range.target_state, index));
+                visit_row(Q::fetch_with_state(&archetype_range.target_state, index));
             }
             visited_row_count += 1;
         }
@@ -859,16 +874,17 @@ where
 
 /// Returns how many Rayon tasks one parallel iteration is split into.
 ///
-/// The count comes from the measured time of earlier runs: one task per
+/// The count comes from the time earlier runs took: one task per
 /// `TARGET_ITERATOR_WORK_GROUP_DURATION` of that time, so a short loop is not
 /// cut into tasks that cost more to schedule than they save. The count never
-/// passes `WORK_GROUPS_PER_THREAD` per pool thread, and never passes the number
-/// of slices. With no measurement yet, it is one task per thread.
+/// passes `WORK_GROUPS_PER_THREAD` per pool thread and never passes the number
+/// of slices, except that a run with no slices still gets one task. With no
+/// measurement yet, it is one task per thread.
 ///
-/// More tasks than threads keeps a long loop balanced on a CPU whose threads do
+/// More tasks than threads keep a long loop balanced on a CPU whose threads do
 /// not all run equally fast, such as a hybrid CPU with efficiency cores or two
 /// hyperthreads sharing one core. With exactly one task per thread, the loop
-/// waits for whichever task landed on the slowest thread. With several tasks per
+/// waits for whichever task runs on the slowest thread. With several tasks per
 /// thread, the faster threads take the tasks the slower ones have not reached.
 fn iterator_work_group_count(
     hint_nanoseconds: u64,
@@ -899,8 +915,8 @@ mod work_group_count_tests {
 
     #[test]
     fn a_long_loop_splits_into_several_tasks_per_thread() {
-        // 30 ms of work on 20 threads: as many tasks as allowed, so the fast
-        // threads can take over the slow ones' share.
+        // 30 ms of work on 20 threads reaches the cap of tasks per thread, so
+        // the fast threads can take over the slow ones' share.
         let most_work_group_count = 20 * config::ParallelProcessingConfig::WORK_GROUPS_PER_THREAD;
         assert_eq!(
             iterator_work_group_count(30_000_000, 20, 1_000),

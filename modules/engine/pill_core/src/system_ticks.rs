@@ -11,10 +11,11 @@
 //!
 //! The engine writes these values and the system's own code reads them.
 //! `Query` is generic, so a tick read compiles into the project or extension
-//! DLL. A thread-local defined in an rlib would then exist once per DLL, and
-//! a module's system would never see the value the engine installed. These
-//! values live in `pill_core`, which is loaded once per process, so every
-//! DLL shares them, as they share the Rayon pool.
+//! DLL. A thread-local defined in an rlib (a Rust static library linked into
+//! each DLL) would then exist once per DLL, and a module's system would never
+//! see the value the engine installed. These values live in `pill_core`,
+//! which is loaded once per process, so every DLL shares them. The Rayon
+//! thread pool is shared the same way.
 //!
 //! The values are raw `u32` ticks. The world wraps them in its `Tick` when it
 //! reads them. Every accessor is `#[inline(never)]`, so the thread-local it
@@ -51,12 +52,13 @@ pub fn last_run_tick() -> Option<u32> {
     LAST_RUN_TICK.with(Cell::get)
 }
 
-/// Replaces this thread's last-run tick and returns the previous value.
+/// Stores `tick` as this thread's last-run tick and returns the value it
+/// replaced.
 ///
-/// The caller restores that value when the system finishes.
+/// The caller puts that value back when the system finishes.
 #[inline(never)]
-pub fn replace_last_run_tick(value: Option<u32>) -> Option<u32> {
-    LAST_RUN_TICK.with(|tick_cell| tick_cell.replace(value))
+pub fn replace_last_run_tick(tick: Option<u32>) -> Option<u32> {
+    LAST_RUN_TICK.with(|tick_cell| tick_cell.replace(tick))
 }
 
 /// Returns the tick reserved for the system on this thread.
@@ -68,12 +70,13 @@ pub fn this_run_tick() -> Option<u32> {
     THIS_RUN_TICK.with(Cell::get)
 }
 
-/// Replaces this thread's reserved tick and returns the previous value.
+/// Stores `tick` as this thread's reserved tick and returns the value it
+/// replaced.
 ///
-/// The caller restores that value when the system finishes.
+/// The caller puts that value back when the system finishes.
 #[inline(never)]
-pub fn replace_this_run_tick(value: Option<u32>) -> Option<u32> {
-    THIS_RUN_TICK.with(|tick_cell| tick_cell.replace(value))
+pub fn replace_this_run_tick(tick: Option<u32>) -> Option<u32> {
+    THIS_RUN_TICK.with(|tick_cell| tick_cell.replace(tick))
 }
 
 // =============================================================================
@@ -84,9 +87,10 @@ pub fn replace_this_run_tick(value: Option<u32>) -> Option<u32> {
 mod tests {
     use super::*;
 
-    // Replacing returns the earlier value, and each thread starts empty.
+    // Replacing a tick returns the previous one, and each thread starts with
+    // none. The test also puts the stored ticks back at the end.
     #[test]
-    fn values_are_per_thread_and_restorable() {
+    fn ticks_are_per_thread_and_restorable() {
         assert_eq!(replace_this_run_tick(Some(7)), None);
         assert_eq!(replace_last_run_tick(Some(3)), None);
         assert_eq!(this_run_tick(), Some(7));

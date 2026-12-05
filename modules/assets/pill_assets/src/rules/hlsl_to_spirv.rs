@@ -11,16 +11,17 @@
 //!
 //! # Design
 //!
-//! This rule and [`super::HlslToWgsl`] split one shader tree between them: each
+//! This rule and [`super::HlslToWgsl`] split one shader tree between them. Each
 //! names the files it claims, and the pipeline refuses a source no rule claims.
 //! A ray tracing source therefore sits in the same tree as the raster ones and
-//! is cooked by the same walk - the module's `build.rs` and the development
-//! host's shader watcher both run it.
+//! is cooked by the same walk. A module's `build.rs` and the development host's
+//! shader watcher both run it.
 //!
-//! The target is `spirv_1_5`: ray tracing needs SPIR-V 1.4 or newer, and the
-//! ray tracing extensions build on Vulkan 1.2, so 1.5 is the version every
-//! device that can trace rays accepts. `-O0 -g` keep the debug names, as the
-//! WGSL rule does.
+//! The target is `spirv_1_5`. Ray tracing needs SPIR-V 1.4 or newer, and the
+//! ray tracing extensions build on Vulkan 1.2. So 1.5 is the version every
+//! device that can trace rays accepts. The compile passes `-O0 -g` as the WGSL
+//! rule does. Those flags turn optimization off and add debug information, so
+//! the names stay readable.
 
 // Standard library
 use std::path::{Path, PathBuf};
@@ -69,7 +70,8 @@ const STAGE_SUFFIXES: &str = "*_raygen.hlsl, *_miss.hlsl, *_closesthit.hlsl, *_a
 /// Sources `#include` headers from an `include/` directory beside them, and
 /// [`HlslToSpirv::with_include_directory`] adds directories a header is shared
 /// from, exactly as the WGSL rule does. The compiler comes from `PILL_SLANGC`
-/// or the first `slangc` on `PATH`.
+/// or the first `slangc` on `PATH`, and one that resolves inside the working
+/// directory is refused.
 pub struct HlslToSpirv {
     /// Glob that selects the sources, relative to the root.
     source_glob: &'static str,
@@ -98,7 +100,7 @@ impl HlslToSpirv {
         }
     }
 
-    /// Searches `directory` for the headers sources `#include`.
+    /// Searches `directory` for the headers the sources `#include`.
     pub fn with_include_directory(mut self, directory: impl Into<PathBuf>) -> Self {
         self.include_directories.push(directory.into());
         self
@@ -129,14 +131,15 @@ impl Rule for HlslToSpirv {
     }
 
     fn extra_inputs(&self, input: &Path) -> Result<Vec<PathBuf>, CookError> {
-        // Every header the sources may `#include`, for the same reason the WGSL
-        // rule lists them: a header edit has to make its sources stale.
+        // Every file in an `include` directory, for the same reason the WGSL
+        // rule lists them: a header edit has to make the sources that may
+        // include it stale.
         let mut headers = Vec::new();
         if let Some(parent) = input.parent() {
             headers.extend(walk_files(&parent.join("include"))?);
         }
-        for directory in &self.include_directories {
-            headers.extend(walk_files(directory)?);
+        for include_directory in &self.include_directories {
+            headers.extend(walk_files(include_directory)?);
         }
         Ok(headers)
     }
@@ -174,8 +177,8 @@ impl Rule for HlslToSpirv {
             "-stage",
             stage,
         ]);
-        for directory in &self.include_directories {
-            slangc_command.arg("-I").arg(directory);
+        for include_directory in &self.include_directories {
+            slangc_command.arg("-I").arg(include_directory);
         }
         slangc_command.args(["-O0", "-g", "-o"]).arg(output);
         let cook_output = run_bounded_command(slangc_command, &compiler_path, SLANGC_TIMEOUT)
@@ -206,8 +209,8 @@ impl Rule for HlslToSpirv {
 // Free Functions
 // =============================================================================
 
-/// The entry point and `slangc` stage a file name declares, when it declares
-/// one this rule compiles.
+/// Returns the entry point and `slangc` stage a file name declares, when it
+/// declares one this rule compiles.
 fn stage_for(file: &Path) -> Option<(&'static str, &'static str)> {
     let name = file.file_name()?.to_str()?;
     STAGES

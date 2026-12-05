@@ -2,11 +2,12 @@
 //!
 //! # Responsibilities
 //!
-//! - Compile every HLSL stage source the root holds, under `shaders/` or flat.
+//! - Compile every raster stage source in the root, either from its `shaders/`
+//!   directory or from the root itself.
 //! - Infer the stage and entry point from the file name, refusing any name that
 //!   does not declare one.
-//! - Resolve the compiler to an explicit path, from `PILL_SLANGC` or `PATH`,
-//!   and refuse one that resolves inside the working directory.
+//! - Find the compiler at an explicit path, from `PILL_SLANGC` or `PATH`,
+//!   and refuse one inside the working directory.
 //! - Kill a compiler that outlives the cook's bound, so one hung `slangc`
 //!   cannot block every crate built after it.
 //! - Report `slangc`'s own diagnostics when a compile fails.
@@ -53,15 +54,15 @@ const SLANGC_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// The stage and entry point come from the file name. A name ending in
 /// `_vertex.hlsl` is a vertex stage entered at `vs_main`, and a name ending in
 /// `_fragment.hlsl` is a fragment stage entered at `fs_main`. Any other name
-/// fails instead of guessing, so adding a stage is a decision made here rather
-/// than something a typo can introduce.
+/// fails instead of guessing, so a typo cannot add a stage by accident. A new
+/// stage is a deliberate change here.
 ///
 /// Sources `#include` headers from an `include/` directory beside them, and
 /// [`HlslToWgsl::with_include_directory`] adds directories a header is shared
 /// from. [`HlslToWgsl::new`] reads a `shaders/` level below the root.
 /// [`HlslToWgsl::flat_tree`] reads the root itself. The compiler comes from
-/// `PILL_SLANGC` or the first `slangc` on `PATH`, and one that resolves inside
-/// the working directory is refused.
+/// `PILL_SLANGC` or the first `slangc` on `PATH`. A candidate inside the
+/// working directory is refused.
 pub struct HlslToWgsl {
     /// Glob that selects the sources, relative to the root.
     source_glob: &'static str,
@@ -73,7 +74,7 @@ pub struct HlslToWgsl {
 }
 
 impl HlslToWgsl {
-    /// The rule for a root with a `shaders/` directory.
+    /// Creates the rule for a root with a `shaders/` directory.
     ///
     /// No include path is added, so sources resolve against their own tree.
     pub fn new() -> Self {
@@ -84,10 +85,10 @@ impl HlslToWgsl {
         }
     }
 
-    /// The rule for a root that is itself the shaders directory.
+    /// Creates the rule for a root that is itself the shaders directory.
     ///
     /// For a tree whose sources have no `shaders/` level to sit in, such as a
-    /// shared one holding a few stages, where the extra directory adds nothing.
+    /// tree shared by several crates that holds a few stages.
     pub fn flat_tree() -> Self {
         Self {
             source_glob: "*.hlsl",
@@ -96,7 +97,7 @@ impl HlslToWgsl {
         }
     }
 
-    /// Also search `directory` for the headers the sources `#include`.
+    /// Also searches `directory` for the headers the sources `#include`.
     ///
     /// The method can be called more than once, and directories are searched in
     /// the order they were added.
@@ -126,7 +127,7 @@ impl Rule for HlslToWgsl {
     }
 
     fn claims(&self, input: &Path) -> bool {
-        // The raster stages, and nothing else: the ray tracing and compute
+        // The raster stages, and nothing else. The ray tracing and compute
         // stages are SPIR-V, so `hlsl_to_spirv` claims them.
         file_name_ends_with(input, "_vertex.hlsl") || file_name_ends_with(input, "_fragment.hlsl")
     }
@@ -136,10 +137,11 @@ impl Rule for HlslToWgsl {
     }
 
     fn extra_inputs(&self, input: &Path) -> Result<Vec<PathBuf>, CookError> {
-        // Every file the sources `#include` is an input. That covers the tree's
-        // own `include/` and any directory shared with other trees. None of
-        // those files matches the rule's glob, so without this a header edit
-        // would leave every output looking fresh.
+        // Every file in an `include` directory is an input, whether or not a
+        // source includes it. That covers the tree's own `include/` and any
+        // directory shared with other trees. None of those files matches the
+        // rule's glob, so without this a header edit would leave every output
+        // looking fresh.
         let mut headers = Vec::new();
         if let Some(parent) = input.parent() {
             headers.extend(walk_files(&parent.join("include"))?);
@@ -170,8 +172,8 @@ impl Rule for HlslToWgsl {
         for directory in &self.include_directories {
             slangc_command.arg("-I").arg(directory);
         }
-        // `-O0 -g` keep the intermediate variable names, so the emitted WGSL
-        // still reads like the HLSL it came from.
+        // `-O0` turns off optimization and `-g` keeps debug info, so the
+        // emitted WGSL still shows the variable names from the HLSL.
         slangc_command.args(["-O0", "-g", "-o"]).arg(output);
         let cook_output = run_bounded_command(slangc_command, &compiler_path, SLANGC_TIMEOUT)
             .map_err(|detail| CookError::Rule {
@@ -205,8 +207,8 @@ impl Rule for HlslToWgsl {
 ///
 /// Both output streams are captured, as [`Command::output`] would capture them,
 /// so a failed compile still reports the compiler's own diagnostics. A run that
-/// outlives the bound is killed and reported. Even a compiler that ignores the
-/// kill is still waited for, so no child outlives the cook.
+/// outlives the bound is killed and reported. The kill is always followed by a
+/// wait, so no child process outlives the cook.
 ///
 /// # Errors
 ///
@@ -249,14 +251,16 @@ pub(crate) fn run_bounded_command(
         .map_err(|error| format!("{}: {error}", compiler_path.display()))
 }
 
-/// The `slangc` a cook may run.
+/// Returns the `slangc` a cook may run.
 ///
-/// A bare name is never handed to the OS. On Windows, `CreateProcess` looks in
-/// the working directory before it searches `PATH`, and on any platform a
-/// `PATH` entry can point at that directory. A project could therefore have its
-/// own `slangc.exe` run by a cook that was only asked to compile a shader.
-/// `PILL_SLANGC` names the compiler outright. Without it, the search walks
-/// `PATH` in order and refuses any candidate that resolves inside the working
+/// A bare name is never passed to the operating system for it to look up. On
+/// Windows, `CreateProcess` searches the working directory before it searches
+/// `PATH`, and on any platform a `PATH` entry can point at that directory. A
+/// project could therefore have its own `slangc.exe` run by a cook that was
+/// only asked to compile a shader.
+///
+/// `PILL_SLANGC` names the compiler outright. Without it, the search goes
+/// through `PATH` in order and refuses any candidate inside the working
 /// directory.
 ///
 /// # Errors
@@ -274,16 +278,16 @@ pub(crate) fn slangc_path(pinned_compiler: Option<&Path>) -> Result<PathBuf, Str
     )
 }
 
-/// The same resolution as [`slangc_path`], over values the caller supplies.
+/// Does the same lookup as [`slangc_path`], but over values the caller supplies.
 ///
-/// A test can pin the `PATH` and working directory it resolves against instead
-/// of using the process's.
+/// A test can pass the `PATH` value and the working directory to check
+/// against, instead of using the process's own.
 ///
 /// # Errors
 ///
-/// Returns a message when the working directory cannot be resolved, when the
-/// pinned compiler fails the candidate check, or when no acceptable compiler is
-/// found on `PATH`.
+/// Returns a message when the working directory cannot be turned into a full
+/// path, when the pinned compiler fails the candidate check, or when no
+/// acceptable compiler is found on `PATH`.
 fn resolve_slangc(
     pinned_compiler: Option<OsString>,
     path_variable: Option<OsString>,
@@ -313,8 +317,9 @@ fn resolve_slangc(
         .iter()
         .flat_map(|paths| std::env::split_paths(paths))
     {
-        // An empty entry means the working directory, which is the one place a
-        // cook must not take a compiler from.
+        // An empty entry means the working directory, and a relative one is
+        // read from there too. That is the one place a cook must not take a
+        // compiler from.
         if directory.as_os_str().is_empty() || !directory.is_absolute() {
             continue;
         }
@@ -337,8 +342,9 @@ fn resolve_slangc(
 ///
 /// # Errors
 ///
-/// Returns the reason `candidate` is unusable: it is not an absolute path, it
-/// is not a file, or it resolves inside `working_directory`.
+/// Returns the reason `candidate` is unusable. It is not an absolute path, it
+/// is not a file, its real path cannot be read, or it resolves inside
+/// `working_directory`.
 fn check_compiler_candidate(candidate: &Path, working_directory: &Path) -> Result<(), String> {
     if !candidate.is_absolute() {
         return Err(
@@ -360,7 +366,7 @@ fn check_compiler_candidate(candidate: &Path, working_directory: &Path) -> Resul
     Ok(())
 }
 
-/// The entry point and stage `file` declares through its name.
+/// Returns the entry point and stage that `file` declares through its name.
 ///
 /// # Errors
 ///
@@ -389,7 +395,7 @@ fn entry_and_stage_for(file: &Path) -> Result<(&'static str, &'static str), Cook
     })
 }
 
-/// Whether `file`'s name ends with `suffix`.
+/// Returns true when `file`'s name ends with `suffix`.
 fn file_name_ends_with(file: &Path, suffix: &str) -> bool {
     file.file_name()
         .and_then(|name| name.to_str())
@@ -423,10 +429,13 @@ mod tests {
 
     #[test]
     fn an_include_path_is_searched_after_the_trees_own() {
-        let shared = Path::new("../common_shaders");
-        let configured = HlslToWgsl::new().with_include_directory(shared);
+        let shared_include_directory = Path::new("../common_shaders");
+        let configured_rule = HlslToWgsl::new().with_include_directory(shared_include_directory);
 
-        assert_eq!(configured.include_directories, vec![PathBuf::from(shared)]);
+        assert_eq!(
+            configured_rule.include_directories,
+            vec![PathBuf::from(shared_include_directory)]
+        );
         assert!(HlslToWgsl::new().include_directories.is_empty());
     }
 
@@ -486,7 +495,7 @@ mod tests {
         directory
     }
 
-    fn path_of(directory: &Path) -> OsString {
+    fn path_variable_for(directory: &Path) -> OsString {
         std::env::join_paths([directory]).expect("one entry")
     }
 
@@ -497,7 +506,7 @@ mod tests {
     fn a_compiler_inside_the_working_directory_is_refused() {
         let project = with_compiler("planted");
 
-        let refused = resolve_slangc(None, Some(path_of(&project)), &project);
+        let refused = resolve_slangc(None, Some(path_variable_for(&project)), &project);
 
         let detail = refused.expect_err("a project-local compiler must be refused");
         assert!(detail.contains("working directory"), "{detail}");

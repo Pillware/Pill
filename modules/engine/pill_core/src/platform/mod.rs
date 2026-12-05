@@ -4,27 +4,29 @@
 //! # Responsibilities
 //!
 //! - Provide the monotonic clock ([`Instant`]) and the wall-clock time.
-//! - Provide the log writers: terminal and file on native, the browser
-//!   console on the web, the UART alone on the embedded target.
-//! - Provide the calls that run a future: block on native, spawn on the web.
-//! - Provide the terminal styling implementation for `&str`: colored on
-//!   native, plain on the web, and the ANSI styling every log line uses
-//!   ([`ansi`]).
+//! - Provide the log writers. Native writes to the terminal and to a file, the
+//!   web writes to the browser console, and the embedded target has only the
+//!   serial port (UART).
+//! - Provide the functions that start a future. Native blocks on it and the
+//!   web spawns it.
+//! - Provide the terminal styling used on the target. The `&str`
+//!   implementation is colored on native and plain on the web. The same layer
+//!   holds the ANSI styling that every log line uses ([`ansi`]).
 //!
 //! # Design
 //!
 //! This layer uses plain functions and types, not trait objects. The target is
-//! fixed when the code is compiled, so there is nothing to pick at run time:
-//! the compiler chooses the platform-specific parts.
+//! fixed when the code is compiled, so nothing has to be chosen at run time.
+//! The compiler picks the platform-specific parts.
 //!
 //! All `cfg(target_arch = "wasm32")` and `cfg(target_os = "espidf")` checks
-//! are inside these submodules. Code above this layer therefore reads the
+//! live inside these submodules. Code above this layer therefore reads the
 //! same on every target.
 //!
-//! The workspace `clippy.toml` bans `std::time::Instant` (`disallowed-types`)
-//! outside [`clock`]. `Instant::now()` panics on `wasm32-unknown-unknown`, so
-//! code that compiles on native would fail only once the game runs in a
-//! browser.
+//! The workspace `clippy.toml` bans `std::time::Instant` through the
+//! `disallowed-types` lint, except inside [`clock`]. `Instant::now()` panics
+//! on `wasm32-unknown-unknown`, so code that compiles on native would fail
+//! only once the game runs in a browser.
 
 /// ANSI styling of log lines and terminal messages.
 pub mod ansi;

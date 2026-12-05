@@ -11,17 +11,21 @@
 //!
 //! # Design
 //!
-//! Deserializers and schema hashes are keyed by type name, not by `TypeId`: a
-//! rebuilt image gives every type a fresh `TypeId` for the same name, and the
+//! Deserializers and schema hashes are keyed by type name, not by `TypeId`. A
+//! rebuilt image gives every type a fresh `TypeId` for the same name, so the
 //! name is the only thing two generations agree on. Serializers and inserters
 //! are keyed by `ComponentId`, which the migration resolves from the name
-//! first. Registration removes a superseded generation's entries, so a name
-//! always resolves to one live registration.
+//! first. Registration removes the entries a superseded generation left, so a
+//! name does not keep two generations' functions.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
 
 use super::*;
+
+// =============================================================================
+// Persist Metadata and Reports
+// =============================================================================
 
 /// One persistable component type's registration, as the reload sees it.
 ///
@@ -31,24 +35,26 @@ use super::*;
 pub struct PersistTypeMetadata {
     /// Runtime component identifier used by archetype columns.
     pub component_id: ComponentId,
-    /// Schema hash of the type: its name, its size, the field kinds of a
-    /// default instance and, when the type declared one, its field layout.
+    /// Schema hash of the type. It covers the type's name and size, the kind
+    /// of every field in a default instance, and the declared field layout
+    /// when the type has one.
     pub schema_hash: u64,
     /// Serializer of the retiring generation, the only code that can read
     /// rows still stored in the old layout.
     pub serializer: SerializeComponentFn,
 }
 
-/// Lightweight manifest entry for the persistable component types registered
-/// right now.
+/// What the host records about one persistable component type: its name, its
+/// component id and its schema hash.
 ///
-/// [`World::persist_type_manifest`] builds one entry per registered type, so
-/// the host can compare the registrations before and after a reload and decide
-/// which types need migration.
+/// [`World::persist_type_manifest`] builds one entry for each registered type
+/// name that resolves to a single component id. The host compares the entries
+/// before and after a reload, and decides from them which types need
+/// migrating.
 #[derive(Clone)]
 pub struct PersistTypeManifestEntry {
-    /// Name the type is registered under: a shared component's declared name,
-    /// otherwise the path of the Rust type.
+    /// Name the type is registered under. A shared component uses its declared
+    /// name; any other component uses its crate-qualified Rust type name.
     pub type_name: String,
     /// Runtime component identifier used by archetype columns.
     pub component_id: ComponentId,
@@ -61,17 +67,17 @@ pub struct PersistTypeManifestEntry {
 pub struct SkippedType {
     /// Registered type name the pass skipped.
     pub type_name: String,
-    /// Why the pass skipped it, as the migration error text says. The
+    /// Why the type was skipped, copied from the migration error text. The
     /// development host logs the whole list once at warning level, so the
-    /// normal log answers "why" without a re-run at a lower level.
+    /// normal log says why without a rerun at a lower log level.
     pub reason: String,
 }
 
-/// What selective migration did.
+/// The result of one selective migration pass.
 ///
-/// [`World::migrate_changed_persistable_components`] returns one of these: the
-/// number of component types it migrated, the number of rows, and the types it
-/// had to skip.
+/// [`World::migrate_changed_persistable_components`] returns one of these. It
+/// counts the component types and the rows that were migrated, and lists the
+/// types that had to be skipped.
 #[derive(Debug, Default)]
 pub struct SelectiveMigrationReport {
     /// Number of component types that were migrated.
@@ -88,24 +94,22 @@ pub struct SelectiveMigrationReport {
 // =============================================================================
 
 impl World {
-    /// Register a component type that supports persistence and schema migration.
+    /// Registers a component type whose rows survive a hot reload, storing the
+    /// serialize, deserialize and insert functions the migration calls.
     ///
-    /// Besides the normal component registration (bit index, storage factory),
-    /// this stores the type's serialize, deserialize and insert functions, so
-    /// the engine can migrate the type's rows during a hot reload.
+    /// The type also goes through the normal component registration, which
+    /// gives it a bit index and a storage factory. `T` must implement
+    /// `serde::Serialize + serde::DeserializeOwned` so its data can go through
+    /// JSON. serde matches fields by name, so a field added between reloads
+    /// takes its value from `Default::default()`, and a field that was removed
+    /// is quietly ignored.
     ///
-    /// `T` must implement `serde::Serialize + serde::DeserializeOwned` so JSON
-    /// can round-trip its data. When the struct shape changes between reloads,
-    /// serde matches fields by **name**: a new field gets the value from
-    /// `Default::default()`, and a removed field is silently ignored.
-    ///
-    /// This registration's schema hash covers the type name, the type's size
-    /// and the kind of every field in a default instance. A type registered
-    /// through the derive uses
-    /// [`Self::register_persistable_component_with_layout`] instead, whose hash
-    /// also covers the declared field layout. Two shapes that serialize
-    /// identical defaults but hold different containers (`Vec<f32>` against
-    /// `Vec<String>`) can therefore never compare equal.
+    /// The schema hash covers the type's name and size and the kind of every
+    /// field in a default instance. A type registered through the derive uses
+    /// [`Self::register_persistable_component_with_layout`], whose hash also
+    /// covers the declared field layout. With it, a field that changes from
+    /// `Vec<f32>` to `Vec<String>` never keeps the old hash, even though both
+    /// defaults serialize as `[]`.
     pub fn register_persistable_component<T>(&mut self)
     where
         T: Component + Serialize + DeserializeOwned + Default + 'static,
@@ -113,13 +117,13 @@ impl World {
         self.register_persistable_component_inner::<T>(&[]);
     }
 
-    /// Shared body of the two registration entry points.
+    /// The shared body of the two registration entry points.
     ///
     /// `fields` is the compile-time field layout when the caller has one, and
-    /// the schema hash includes it, so a changed container kind or element
-    /// type forces a migration instead of taking the unchanged-schema fast
-    /// path. This does not record the layout for the editor; the
-    /// layout-carrying entry point does that after the call.
+    /// the schema hash includes it. A change of container kind or element type
+    /// then forces a migration instead of leaving the column alone. This does
+    /// not record the layout for the editor; the layout-carrying entry point
+    /// does that after the call.
     pub(super) fn register_persistable_component_inner<T>(
         &mut self,
         fields: &'static [crate::component_registry::ComponentFieldDescriptor],
@@ -129,21 +133,21 @@ impl World {
         let component_id = ComponentId::of::<T>();
         // The name-keyed persist maps resolve against the name the registry
         // recorded, so both sides must use the same one: a shared component's
-        // declared name, an ordinary component's Rust path. The id and the name
-        // are both known before anything is registered, which is what lets the
-        // collision guard run first.
+        // declared name, an ordinary component's Rust path. Both the id and the
+        // name are known before anything registers, so the collision guard
+        // below can run first.
         let type_name = crate::component::ComponentRegistry::registered_name::<T>();
-        // The collision guard below uses up a superseded announcement, so the
-        // layout guard remembers it first.
+        // Step 3 below needs to know whether this name was announced, and step
+        // 1 or step 2 may use the mark up first, so the flag is read here.
         let superseding = self.superseded_persist_names.contains(&type_name);
 
-        // Step 1: Refuse to re-lay out a component this binary is already
-        // stale for. Such a binary is a rollback build, made against a layout
-        // another reload has since replaced. When its hash differs from the
-        // registered one, the whole registration is skipped: the layout, the
-        // persist entries and the column stay with the current subjects. The
-        // binary stays stale until it is rebuilt, with its queries refused and
-        // its systems suspended by the host.
+        // Step 1: Refuse to lay this component out again if this binary is
+        // already stale for it. A stale binary is a rollback build, made
+        // against a layout that another reload has replaced since. When its
+        // hash differs from the registered one, nothing is registered: the
+        // layout, the persist entries and the column keep the current
+        // subject's version. The binary stays stale until it is rebuilt, with
+        // its queries refused and its systems suspended by the host.
         if self.stale_superseded_persist_names.contains(&type_name) {
             let incoming_hash = calculate_schema_hash::<T>(fields);
             if let Some(registered_hash) = self.persist_schema_hashes.get(&type_name).copied() {
@@ -170,9 +174,9 @@ impl World {
         {
             // An announced name is the predecessor, not a peer: the reload is
             // replacing that generation and moves its rows afterwards. Live
-            // rows alone cannot tell the two apart, because a generation being
-            // retired still holds them - which is why the host announces the
-            // names, and why the announcement is used up here.
+            // rows alone cannot tell the two apart, because the generation
+            // being retired still holds them. That is why the host announces
+            // the names, and why the mark is used up here.
             if !self.superseded_persist_names.remove(&type_name) {
                 self.record_registration_error(WorldError::ComponentNameCollision {
                     type_name: type_name.clone(),
@@ -193,19 +197,20 @@ impl World {
 
         // Step 3: Refuse a layout the predecessor's columns cannot hold.
         //
-        // The migration reads rows out of the old column with the incoming
-        // type. Those rows sit `existing_layout.size` bytes apart in a buffer
-        // that was sized and aligned for the old layout, so each address must
-        // be aligned for the incoming type: the incoming alignment may not
-        // exceed the buffer's, and the old stride must be a multiple of it.
-        // Adding an `f32` field keeps the alignment and still migrates;
-        // widening a field to `f64` does not, and letting it through makes the
+        // The migration reads the old rows as the incoming type. Those rows
+        // sit `existing_layout.size` bytes apart in a buffer that was sized
+        // and aligned for the old layout. Every address they start at must
+        // therefore be aligned for the incoming type. Two checks cover that.
+        // The incoming alignment may not exceed the buffer's, and the old
+        // stride must be a multiple of the incoming alignment. Adding an `f32`
+        // field keeps the alignment and still migrates. Widening a field to
+        // `f64` raises the alignment; letting that through makes the
         // migration's typed read of the old column panic on the layout
         // mismatch.
         //
-        // Every same-name registration is checked, not just one: older
-        // generations can still be listed under the name and the migration
-        // picks the predecessor by name, so any column that cannot hold the
+        // Every registration under the name is checked, not just one. Older
+        // generations can still be listed under the name, and the migration
+        // picks the predecessor by name. Any column that cannot hold the
         // incoming rows is a reason to refuse.
         if superseding {
             let incoming_size = std::mem::size_of::<T>();
@@ -243,19 +248,19 @@ impl World {
         // Step 4: Do the normal component registration (bit index, storage
         // factory), passing the field layout so the registry can check a
         // repeat registration against the first one. A superseding
-        // registration is allowed to re-lay out a shared component; the reload
-        // migrates its rows once `init` returns.
+        // registration is allowed to change the layout of a shared component;
+        // the reload migrates its rows once `init` returns.
         self.register_component_inner_superseding::<T>(fields, superseding);
 
-        // Step 5: Remove persist entries left by earlier registrations of the
-        // same name, so a name never resolves to two columns. A type that
-        // changed and then changed back can reuse its `TypeId`, and the entries
-        // recorded for the shapes in between must go with the generation that
-        // recorded them.
+        // Step 5: Remove the persist entries that earlier registrations of the
+        // same name left behind, so one name does not resolve to two columns.
+        // A type that changed and then changed back can reuse its `TypeId`,
+        // and the entries recorded for the shapes in between must go with the
+        // generation that recorded them.
         //
         // This is also what keeps name resolution unambiguous later, so it may
         // only remove a *superseded* generation. A same-name entry whose column
-        // still holds rows is not superseded: it is a concurrent peer,
+        // still holds rows is not superseded. It is a concurrent peer,
         // registered by another binary that linked the same type and so got a
         // `TypeId` of its own. Removing that entry would drop its inserter, and
         // every row it owns would be silently thrown away at the next reload.
@@ -303,20 +308,20 @@ impl World {
         self.persist_registration_sequence += 1;
     }
 
-    /// Announce the persistable type names a retiring generation registered, so
-    /// the init pass that follows may replace their persist entries instead of
-    /// being refused as a concurrent peer.
+    /// Announces the persistable type names the retiring generation registered,
+    /// so the init pass that follows may replace their persist entries instead
+    /// of being refused as a concurrent peer.
     ///
     /// A reloaded project registers every type its previous `init` registered
     /// again, and the rebuilt image gives each of them a fresh `TypeId` under
     /// the same name. At the registration site that looks exactly like another
     /// binary that linked the same type. Only the host can tell the two apart,
-    /// because it captured these names from the generation it is retiring, so
-    /// it announces them here, just before init.
+    /// because it captured these names from the generation it is retiring. It
+    /// announces them here, just before init.
     ///
     /// An announcement covers one init pass. Each mark is used up by the
-    /// registration it applies to, and
-    /// [`Self::clear_superseded_persist_registrations`] drops the rest: a name
+    /// registration it applies to;
+    /// [`Self::clear_superseded_persist_registrations`] drops the rest. A name
     /// the new generation no longer declares was forgotten, not superseded, and
     /// must not let a later peer through.
     #[cfg(feature = "development")]
@@ -325,34 +330,34 @@ impl World {
             .extend(type_names.iter().cloned());
     }
 
-    /// Announce which superseded names the retiring generation was already
+    /// Announces which superseded names the retiring generation was already
     /// stale for, because it was built against a layout of a shared component
     /// that another subject's reload has replaced since.
     ///
-    /// Only a subject that was current for a component may re-lay it out. A
-    /// stale one registering the old layout again - the rollback of a module
-    /// whose rebuild failed - would otherwise take the component back to a
-    /// layout every current subject has left. That registration is skipped, and
-    /// the registered layout is kept.
+    /// Only a subject that was current for a component may change its layout.
+    /// A stale subject can register the old layout again, for example when a
+    /// module's rebuild failed and it rolls back. Left alone, that registration
+    /// would take the component back to a layout every current subject has
+    /// left. It is skipped instead, and the registered layout is kept.
     #[cfg(feature = "development")]
     pub fn mark_stale_superseded_persist_registrations(&mut self, type_names: &[String]) {
         self.stale_superseded_persist_names
             .extend(type_names.iter().cloned());
     }
 
-    /// Drop the marks left by [`Self::supersede_persist_registrations`] and
+    /// Drops the marks left by [`Self::supersede_persist_registrations`] and
     /// [`Self::mark_stale_superseded_persist_registrations`].
     pub fn clear_superseded_persist_registrations(&mut self) {
         self.superseded_persist_names.clear();
         self.stale_superseded_persist_names.clear();
     }
 
-    /// Register a persistable component together with its compile-time field
+    /// Registers a persistable component together with its compile-time field
     /// layout, so the C# mirror codegen can emit a typed struct and the schema
     /// hash can account for container fields. See
     /// [`Self::register_component_with_layout`].
     ///
-    /// The layout separates two shapes whose defaults look identical to serde:
+    /// The layout separates two shapes whose defaults look identical to serde.
     /// `Vec<f32>` and `Vec<String>` both serialize a default instance as `[]`,
     /// but their type tags differ, so changing the element type changes the
     /// hash. The reload then migrates the stored values instead of reading the
@@ -372,31 +377,30 @@ impl World {
 // Per-Type Monomorphized Functions
 // =============================================================================
 
-/// Serialize the component at `index` from storage into JSON bytes.
+/// Serializes the component at `index` from storage into JSON bytes.
 ///
 /// Returns `None` when the type's own `Serialize` implementation refuses the
-/// value. The caller then reports the type as skipped and migrates the others:
-/// a reload must not stop because one type cannot be written, and the signature
-/// should not hide that choice.
+/// value. The caller then reports the type as skipped and migrates the others,
+/// because a reload must not stop when one type cannot be written.
 pub(super) fn serialize_component<T>(storage: &ComponentColumns, index: usize) -> Option<Vec<u8>>
 where
     T: Component + Serialize,
 {
-    let typed_storage = storage.column_of::<T>();
-    let component: &T = typed_storage.get::<T>(index);
+    let typed_column = storage.column_of::<T>();
+    let component: &T = typed_column.get::<T>(index);
     serde_json::to_vec(component).ok()
 }
 
-/// Deserialize JSON bytes into a heap-allocated component.
+/// Deserializes JSON bytes into a heap-allocated component.
 ///
 /// If the schema changed, for example when a field was added, missing fields
-/// take their value from `T::default()`: the default JSON is merged with the
+/// take their value from `T::default()`. The default JSON is merged with the
 /// snapshot JSON before deserializing. A field that no longer exists in the
 /// struct is ignored.
 ///
 /// Returns `None` when the bytes or the default instance cannot be turned into
-/// JSON, or when the merged value does not deserialize into `T` - for example
-/// when a field's type changed.
+/// JSON. It also returns `None` when the merged value does not deserialize into
+/// `T`, for example because a field's type changed.
 pub(super) fn deserialize_component<T>(bytes: &[u8]) -> Option<Box<dyn Component>>
 where
     T: Component + Serialize + DeserializeOwned + Default + 'static,
@@ -445,7 +449,7 @@ where
     }
 }
 
-/// Downcast and push a boxed component into the concrete column.
+/// Downcasts and pushes a boxed component into the concrete column.
 pub(super) fn insert_boxed_component<T>(
     storage: &mut ComponentColumns,
     component: Box<dyn Component>,
@@ -453,14 +457,9 @@ pub(super) fn insert_boxed_component<T>(
     T: Component + 'static,
 {
     let component_pointer = Box::into_raw(component);
-    // SAFETY: `component_pointer` comes from `Box::into_raw` just above, so it
-    // is valid, aligned and uniquely owned, and `Box::from_raw` takes that
-    // ownership back exactly once. The cast to `*mut T` is sound because the
-    // boxed value really is a `T`: `migrate_single_component_type` looks this
-    // inserter up through the id it resolved from the type name, and the
-    // deserializer that built the box was registered for the same name.
-    // Moving `*typed_component` out ends the box's ownership without a double
-    // free.
+    // SAFETY: `component_pointer` comes from `Box::into_raw`, so it is valid and
+    // uniquely owned; `Box::from_raw` takes it back once. The cast holds because
+    // this inserter and the deserializer were registered under one name.
     let typed_component: Box<T> = unsafe { Box::from_raw(component_pointer as *mut T) };
     storage.column_of_mut::<T>().push::<T>(*typed_component);
 }

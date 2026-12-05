@@ -8,10 +8,10 @@
 //! # Design
 //!
 //! The implementation, the feature gating and every `#[macro_export]`
-//! profiling macro are defined in `pill_core::profiling`. This module only
-//! re-exports them. The crate root also re-exports those macros, so the many
-//! internal call sites can write `crate::profile_scope!` and the other
-//! `crate::profile_*` macros.
+//! profiling macro are defined in `pill_core::profiling`; this module adds
+//! nothing to them. It re-exports that module's public items at
+//! `crate::profiling`. The crate root re-exports the macros separately, so call
+//! sites write `crate::profile_scope!` and the other `crate::profile_*` macros.
 
 // External crates
 

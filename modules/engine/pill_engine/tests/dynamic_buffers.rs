@@ -1,17 +1,13 @@
 //! Integration tests for engine-owned native dynamic buffers.
 //!
-//! Pins the address-stability contract at three points: the tag the derive
-//! registers for a buffer field, the trampolines it generates, and what happens
-//! to an engine-owned block when its entity moves to another archetype (the
-//! handle is copied, the block is not). It also covers migration through serde,
-//! the unchanged-schema pass, and balanced ownership of the engine's native
-//! memory.
-//!
 //! # Responsibilities
 //!
 //! - Exercise the derive's `dynbuf:` tag and the `DynamicBuffer` API.
-//! - Pin the address-stability contract across an archetype move and the
-//!   unchanged-schema migration pass.
+//! - Pin the address-stability contract at three points: the tag the derive
+//!   registers for a buffer field, the trampolines it generates, and what
+//!   happens to an engine-owned block when its entity moves to another
+//!   archetype (the handle is copied, the block is not).
+//! - Pin migration through serde and the unchanged-schema pass.
 //! - Pin balanced ownership of the shared native allocation service.
 
 // Reload migration is a development-only engine API.
@@ -31,7 +27,7 @@ use pill_engine::{component, ComponentId, DynamicBuffer, World};
 // =============================================================================
 
 /// The layout the derive registers for [`Trail`], written out by hand so a test
-/// can register the same Rust type with a different one.
+/// can register the same Rust type with a different layout.
 static TRAIL_DERIVE_LAYOUT: &[ComponentFieldDescriptor] = &[
     ComponentFieldDescriptor {
         name: "points",
@@ -53,9 +49,9 @@ static TRAIL_DERIVE_LAYOUT: &[ComponentFieldDescriptor] = &[
     },
 ];
 
-/// The same Rust type with a moved declared shape: `points` claims `f64`
+/// The same Rust type with a changed declared shape: `points` claims `f64`
 /// elements instead of `f32`, which changes the schema hash. It stands in for a
-/// build whose declared shape moved.
+/// build whose declared shape changed.
 static TRAIL_F64_ELEMENT_LAYOUT: &[ComponentFieldDescriptor] = &[
     ComponentFieldDescriptor {
         name: "points",
@@ -157,10 +153,9 @@ fn accessor_trampolines_resize_the_engine_owned_buffer() {
     // the trampolines mutate it.
     let row = std::ptr::addr_of_mut!(trail).cast::<u8>();
 
-    // SAFETY: `row` addresses the live `Trail` above for the whole test, and
-    // every out pointer is a valid local the trampoline may write. The slices
-    // built from `view_data` and `view_length` read elements the view reported
-    // from that live block, so they stay inside it.
+    // SAFETY: `row` points at the live `Trail` above for the whole test, and
+    // every out pointer is a valid local the trampoline writes. The slices
+    // built from `view_data` and `view_length` stay inside that live block.
     unsafe {
         let mut view_data: *const u8 = std::ptr::null();
         let mut view_length = 0usize;
@@ -265,8 +260,8 @@ fn buffer_contents_survive_migration_and_the_fast_path() {
         .find(|name| name.ends_with("Trail"))
         .expect("the component is persistable");
 
-    // Simulate a reload whose declared shape moved: capture the metadata of the
-    // shape being replaced, register the new shape, then migrate the values.
+    // Simulate a reload with a changed declared shape: capture the metadata of
+    // the shape being replaced, register the new shape, then migrate the values.
     let previous_metadata_by_name = world.capture_persist_type_metadata();
     world.register_persistable_component_with_layout::<Trail>(TRAIL_F64_ELEMENT_LAYOUT);
     let changed_type_names: HashSet<String> = HashSet::from([type_name]);
@@ -285,20 +280,20 @@ fn buffer_contents_survive_migration_and_the_fast_path() {
     assert_eq!(trail.weight, 9);
     let block_address = trail.points.as_ptr();
 
-    // The unchanged-schema pass has no changed type names, so it visits no
-    // value at all: the block stays where it is and `block_address` still holds.
-    let previous_metadata_by_name = world.capture_persist_type_metadata();
-    let migration_report = world.migrate_changed_persistable_components(
-        &previous_metadata_by_name,
+    // The unchanged-schema pass has no changed type names, so it visits no value
+    // at all. The block stays where it is and `block_address` still matches.
+    let unchanged_metadata_by_name = world.capture_persist_type_metadata();
+    let fast_path_report = world.migrate_changed_persistable_components(
+        &unchanged_metadata_by_name,
         &HashSet::new(),
         None,
     );
-    assert_eq!(migration_report.migrated_type_count, 0);
-    let trail = world
+    assert_eq!(fast_path_report.migrated_type_count, 0);
+    let trail_after_fast_path = world
         .get_component::<Trail>(entity)
         .expect("data survived the fast path");
-    assert_eq!(trail.points.as_ptr(), block_address);
-    assert_eq!(trail.points.as_slice(), &[3.5, 4.5]);
+    assert_eq!(trail_after_fast_path.points.as_ptr(), block_address);
+    assert_eq!(trail_after_fast_path.points.as_slice(), &[3.5, 4.5]);
 
     drop(world);
     assert_eq!(native_buffer::live_bytes(), 0);

@@ -2,19 +2,21 @@
 //!
 //! # Responsibilities
 //!
-//! - Keep one component, one resource and one asset on
-//!   `#[derive(PillComponent)]` / `#[derive(PillResource)]` / `#[derive(PillAsset)]`,
-//!   so the form the declaration attributes expand to stays a working choice.
-//! - Prove that each one still registers through the artifact entry point,
-//!   exactly as its attribute form does.
+//! - Prove that one component, one resource and one asset declared with
+//!   `#[derive(PillComponent)]` / `#[derive(PillResource)]` /
+//!   `#[derive(PillAsset)]` still reach the world, so the form the declaration
+//!   attributes expand to keeps working.
+//! - Prove that each one is declared the same way its attribute form declares
+//!   it: the component through `register_all_components`, the resource and the
+//!   asset through `run_artifact_registration`.
 //!
 //! # Design
 //!
-//! The derive form is the documented expansion of `#[component]`,
-//! `#[resource]` and `#[asset]`, so it is also what a generated file - a patch
-//! stub, a migration edit written by a suite - can rely on. Every other test
-//! declares with the attribute; this file is the one that keeps the derive
-//! covered.
+//! `#[component]`, `#[resource]` and `#[asset]` each expand to the matching
+//! derive. The derive form is therefore the documented expansion, and the macro
+//! crate keeps it available for a generated file. Every other test in this
+//! crate declares a component, a resource or an asset with the attribute; this
+//! file is the one that keeps the derive covered.
 
 // External crates
 use pill_engine::component_registry::{no_registration, register_all_components};
@@ -27,23 +29,23 @@ use pill_engine::{
 // Declarations
 // =============================================================================
 
-/// A component on the derive form.
+/// A component declared with the derive.
 #[derive(Debug, Clone, Copy, Default, PillComponent)]
 #[pill(shared = "derive_forms::DerivedProbe")]
 struct DerivedProbe {
-    /// A plain value.
+    /// One number, so the component has a plain field to register.
     value: f32,
 }
 
-/// A resource on the derive form.
+/// A resource declared with the derive.
 #[derive(Clone, PillResource)]
 #[pill(shared = "derive_forms::DerivedSession")]
 struct DerivedSession {
-    /// Frames the session has run.
-    frames: u64,
+    /// The number of frames the session has run.
+    frame_count: u64,
 }
 
-/// An imported asset on the derive form.
+/// An imported asset declared with the derive.
 #[derive(Debug, Default, PillAsset)]
 #[pill(imported)]
 struct DerivedNote {
@@ -51,8 +53,9 @@ struct DerivedNote {
     name: String,
 }
 
-// Registers the derived asset type with the type-erased columns. The derive
-// form writes this line itself; the `#[asset]` form emits it.
+// Registers the derived asset type with the store's `dyn Asset` columns. The
+// `#[asset]` form emits this line; the derive form leaves it to the author, so
+// it is written here by hand.
 trait_type_map::impl_trait_accessible!(dyn Asset; DerivedNote);
 
 impl Asset for DerivedNote {
@@ -76,7 +79,8 @@ impl ImportedAsset for DerivedNote {
     }
 }
 
-/// Everything a note's source bytes do not say for themselves.
+/// What an importer stores beside a note's source bytes in its `.meta` file. A
+/// note's file says everything, so there is nothing to store.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct DerivedNoteSettings {}
 
@@ -95,26 +99,28 @@ fn a_derived_component_is_registered() {
         .with(DerivedProbe { value: 1.5 })
         .build()
         .expect("entity builds");
-    let names = world
+    let component_names = world
         .entity_component_names(entity)
         .expect("the entity reports the components it carries");
-    assert!(names.iter().any(|name| name.ends_with("DerivedProbe")));
+    assert!(component_names
+        .iter()
+        .any(|name| name.ends_with("DerivedProbe")));
     assert_eq!(
         DerivedProbe::shared_name(),
         Some("derive_forms::DerivedProbe")
     );
 }
 
-/// The derived resource is still declared by the artifact entry point.
+/// The derived resource is still declared by `run_artifact_registration`.
 #[test]
 fn a_derived_resource_is_declared_by_the_entry_point() {
     let mut engine = Engine::new();
     let registration_sequence = engine.world().resource_registration_sequence();
 
-    let status =
+    let registration_status =
         pill_engine::component_registry::run_artifact_registration(&mut engine, no_registration);
 
-    assert_eq!(status, 0);
+    assert_eq!(registration_status, 0);
     let declared = engine
         .world()
         .resource_ids_registered_since(registration_sequence);
@@ -129,12 +135,12 @@ fn a_derived_resource_is_declared_by_the_entry_point() {
 
     engine
         .world_mut()
-        .insert_resource(DerivedSession { frames: 4 });
+        .insert_resource(DerivedSession { frame_count: 4 });
     assert_eq!(
         engine
             .world()
             .get_resource::<DerivedSession>()
-            .map(|session| session.frames),
+            .map(|session| session.frame_count),
         Some(4)
     );
 }
@@ -143,20 +149,20 @@ fn a_derived_resource_is_declared_by_the_entry_point() {
 #[test]
 fn a_derived_asset_is_declared_and_stored() {
     let mut engine = Engine::new();
-    let status =
+    let registration_status =
         pill_engine::component_registry::run_artifact_registration(&mut engine, no_registration);
-    assert_eq!(status, 0);
-    let registry = engine
+    assert_eq!(registration_status, 0);
+    let import_registry = engine
         .world()
         .get_resource::<ImportRegistry>()
         .expect("declaring an imported asset stores the import registry");
     assert_eq!(
-        registry.type_for_extension("derived_note"),
+        import_registry.type_for_extension("derived_note"),
         Some(<DerivedNote as ImportedAsset>::metadata_type_name())
     );
 
     let mut assets = AssetManager::new();
-    let handle = assets
+    let asset_handle = assets
         .add_named(
             "res/note.derived_note",
             DerivedNote {
@@ -164,8 +170,8 @@ fn a_derived_asset_is_declared_and_stored() {
             },
         )
         .expect("the name is free");
-    let stored = assets
-        .get(handle)
+    let stored_asset = assets
+        .get(asset_handle)
         .expect("the asset sits in the column its type registered");
-    assert_eq!(stored.name, "res/note.derived_note");
+    assert_eq!(stored_asset.name, "res/note.derived_note");
 }

@@ -8,9 +8,9 @@
 //! - Show that a section recorded twice under one name becomes one row.
 //! - Show that the engine's own frames fill the system rows, and that a system
 //!   that did not run is counted rather than listed.
-//! - Show the block's exact text for a fixed window: every row, slowest first,
-//!   the `other` row, the parallel-batch note and the note a window whose
-//!   named work cannot fit the frame gets.
+//! - Show the block's exact text for a fixed window: every row, slowest
+//!   first, the `other` row, the parallel-batch note, and the note printed
+//!   when the named work cannot fit the frame.
 //!
 //! # Design
 //!
@@ -36,22 +36,23 @@ use crate::scheduler::RunPhase;
 
 /// A window of two frames, filled through the public API.
 ///
-/// Two frames totalling 80 ms of engine frame per frame, two frontend
-/// sections, two systems that ran and one registered system that did not. The
-/// parallel note sits on the post-project step, which took the most time.
+/// The two frames hold 160 ms of engine frame, so the block reports 80 ms per
+/// frame. There are two frontend sections, two systems that ran and one
+/// registered system that did not. The parallel note sits on the post-project
+/// step, which took the most time.
 fn sample_window() -> FrameBreakdown {
-    let mut state = FrameBreakdownState::new();
-    state.set_enabled(true);
-    state.record_step(FrameStep::PreProject, 20_000_000);
-    state.record_step(FrameStep::Project, 40_000_000);
-    state.record_step(FrameStep::Scripts, 4_000_000);
-    state.record_step(FrameStep::PostProject, 96_000_000);
-    state.record_frame(100_000_000);
-    state.record_frame(60_000_000);
-    state.record_section("panel draw", 100_000_000);
-    state.record_section("panel hand-over", 20_000_000);
+    let mut breakdown_state = FrameBreakdownState::new();
+    breakdown_state.set_enabled(true);
+    breakdown_state.record_step(FrameStep::PreProject, 20_000_000);
+    breakdown_state.record_step(FrameStep::Project, 40_000_000);
+    breakdown_state.record_step(FrameStep::Scripts, 4_000_000);
+    breakdown_state.record_step(FrameStep::PostProject, 96_000_000);
+    breakdown_state.record_frame(100_000_000);
+    breakdown_state.record_frame(60_000_000);
+    breakdown_state.record_section("panel draw", 100_000_000);
+    breakdown_state.record_section("panel hand-over", 20_000_000);
 
-    let mut breakdown = state.take();
+    let mut breakdown = breakdown_state.take();
     breakdown.mark_phase_batches_overlapping(RunPhase::PostProject);
     breakdown.push_system(SystemTiming {
         name: "render_scene".to_string(),
@@ -77,27 +78,27 @@ fn sample_window() -> FrameBreakdown {
 
 #[test]
 fn a_window_accumulates_frames_steps_and_sections_and_starts_again_when_taken() {
-    let mut state = FrameBreakdownState::new();
-    assert!(!state.is_enabled());
+    let mut breakdown_state = FrameBreakdownState::new();
+    assert!(!breakdown_state.is_enabled());
     assert!(
-        state.step_started_at().is_none(),
+        breakdown_state.step_started_at().is_none(),
         "a step reads no clock while the breakdown is off"
     );
 
     // Nothing is recorded while the breakdown is off.
-    state.record_step(FrameStep::Project, 5);
-    state.record_frame(10);
-    state.record_section("panel draw", 20);
-    assert!(state.take().is_empty());
+    breakdown_state.record_step(FrameStep::Project, 5);
+    breakdown_state.record_frame(10);
+    breakdown_state.record_section("panel draw", 20);
+    assert!(breakdown_state.take().is_empty());
 
-    state.set_enabled(true);
-    state.record_step(FrameStep::PreProject, 2_000_000);
-    state.record_step(FrameStep::PreProject, 4_000_000);
-    state.record_frame(10_000_000);
-    state.record_frame(20_000_000);
-    state.record_section("panel draw", 3_000_000);
+    breakdown_state.set_enabled(true);
+    breakdown_state.record_step(FrameStep::PreProject, 2_000_000);
+    breakdown_state.record_step(FrameStep::PreProject, 4_000_000);
+    breakdown_state.record_frame(10_000_000);
+    breakdown_state.record_frame(20_000_000);
+    breakdown_state.record_section("panel draw", 3_000_000);
 
-    let window = state.take();
+    let window = breakdown_state.take();
     assert_eq!(window.frame_count(), 2);
     assert_eq!(window.engine_total_nanos(), 30_000_000);
     assert_eq!(
@@ -107,21 +108,21 @@ fn a_window_accumulates_frames_steps_and_sections_and_starts_again_when_taken() 
     assert_eq!(window.sections().len(), 1);
 
     assert!(
-        state.take().is_empty(),
+        breakdown_state.take().is_empty(),
         "a taken window leaves an empty one behind"
     );
 }
 
 #[test]
 fn a_section_recorded_twice_under_one_name_becomes_one_row() {
-    let mut state = FrameBreakdownState::new();
-    state.set_enabled(true);
-    state.record_section("panel draw", 1_000_000);
-    state.record_section("panel hand-over", 500_000);
-    state.record_section("panel draw", 2_000_000);
-    state.record_frame(10_000_000);
+    let mut breakdown_state = FrameBreakdownState::new();
+    breakdown_state.set_enabled(true);
+    breakdown_state.record_section("panel draw", 1_000_000);
+    breakdown_state.record_section("panel hand-over", 500_000);
+    breakdown_state.record_section("panel draw", 2_000_000);
+    breakdown_state.record_frame(10_000_000);
 
-    let window = state.take();
+    let window = breakdown_state.take();
     assert_eq!(
         window.sections(),
         [
@@ -141,16 +142,16 @@ fn a_section_recorded_twice_under_one_name_becomes_one_row() {
 
 #[test]
 fn turning_the_breakdown_off_discards_the_window_in_progress() {
-    let mut state = FrameBreakdownState::new();
-    state.set_enabled(true);
-    state.record_frame(10_000_000);
-    state.record_section("panel draw", 1_000_000);
+    let mut breakdown_state = FrameBreakdownState::new();
+    breakdown_state.set_enabled(true);
+    breakdown_state.record_frame(10_000_000);
+    breakdown_state.record_section("panel draw", 1_000_000);
 
-    state.set_enabled(false);
-    state.set_enabled(true);
+    breakdown_state.set_enabled(false);
+    breakdown_state.set_enabled(true);
 
     assert!(
-        state.take().is_empty(),
+        breakdown_state.take().is_empty(),
         "a window that straddles the switch never reports half of itself"
     );
 }
@@ -213,7 +214,7 @@ fn the_block_lists_every_row_slowest_first_with_the_time_nothing_named() {
     let window = sample_window();
     let frame_period_nanos = 200_000_000;
 
-    let expected = concat!(
+    let expected_block = concat!(
         "├─ engine frame            80.0 ms  40.0%\n",
         "│  ├─ pre-project phase       10.0 ms   5.0%\n",
         "│  ├─ first command flush      0.0 ms   0.0%\n",
@@ -229,7 +230,7 @@ fn the_block_lists_every_row_slowest_first_with_the_time_nothing_named() {
         "   └─ move_entities              20.0 ms  10.0%  2 runs  project, project",
     );
 
-    assert_eq!(window.lines(frame_period_nanos).join("\n"), expected);
+    assert_eq!(window.lines(frame_period_nanos).join("\n"), expected_block);
 }
 
 #[test]
@@ -255,14 +256,14 @@ fn the_block_says_when_the_named_work_cannot_fit_the_frame() {
 
 #[test]
 fn a_section_split_into_parts_prints_them_under_it_and_counts_them_once() {
-    let mut state = FrameBreakdownState::new();
-    state.set_enabled(true);
-    state.record_frame(20_000_000);
-    state.record_section("panel draw", 60_000_000);
-    state.record_subsection("panel draw", "panel scene", 50_000_000);
-    state.record_subsection("panel draw", "panel clear", 10_000_000);
+    let mut breakdown_state = FrameBreakdownState::new();
+    breakdown_state.set_enabled(true);
+    breakdown_state.record_frame(20_000_000);
+    breakdown_state.record_section("panel draw", 60_000_000);
+    breakdown_state.record_subsection("panel draw", "panel scene", 50_000_000);
+    breakdown_state.record_subsection("panel draw", "panel clear", 10_000_000);
 
-    let lines = state.take().lines(100_000_000);
+    let lines = breakdown_state.take().lines(100_000_000);
     let parent = lines
         .iter()
         .position(|line| line.contains("panel draw"))
@@ -295,12 +296,12 @@ fn a_section_split_into_parts_prints_them_under_it_and_counts_them_once() {
 
 #[test]
 fn a_part_whose_section_was_never_recorded_is_a_row_of_its_own() {
-    let mut state = FrameBreakdownState::new();
-    state.set_enabled(true);
-    state.record_frame(20_000_000);
-    state.record_subsection("panel draw", "panel scene", 5_000_000);
+    let mut breakdown_state = FrameBreakdownState::new();
+    breakdown_state.set_enabled(true);
+    breakdown_state.record_frame(20_000_000);
+    breakdown_state.record_subsection("panel draw", "panel scene", 5_000_000);
 
-    let lines = state.take().lines(100_000_000);
+    let lines = breakdown_state.take().lines(100_000_000);
     assert!(
         lines.iter().any(|line| line.starts_with("├─ panel scene")),
         "a part with no parent row is shown, not hidden: {lines:?}"
@@ -320,22 +321,22 @@ fn rows_overlap_only_with_a_multi_system_batch_and_a_second_thread() {
 
 #[test]
 fn a_window_without_frames_has_no_lines() {
-    let mut state = FrameBreakdownState::new();
-    state.set_enabled(true);
-    state.record_section("panel draw", 1_000_000);
+    let mut breakdown_state = FrameBreakdownState::new();
+    breakdown_state.set_enabled(true);
+    breakdown_state.record_section("panel draw", 1_000_000);
 
-    assert!(state.take().lines(0).is_empty());
+    assert!(breakdown_state.take().lines(0).is_empty());
 }
 
 #[test]
 fn a_block_under_a_millisecond_per_frame_reports_microseconds() {
-    let mut state = FrameBreakdownState::new();
-    state.set_enabled(true);
-    state.record_step(FrameStep::Project, 8_000);
-    state.record_frame(20_000);
-    state.record_frame(20_000);
+    let mut breakdown_state = FrameBreakdownState::new();
+    breakdown_state.set_enabled(true);
+    breakdown_state.record_step(FrameStep::Project, 8_000);
+    breakdown_state.record_frame(20_000);
+    breakdown_state.record_frame(20_000);
 
-    let lines = state.take().lines(40_000);
+    let lines = breakdown_state.take().lines(40_000);
     assert_eq!(
         lines[0], "├─ engine frame            20.0 µs  50.0%",
         "a loop faster than a millisecond still reads as more than zeros"

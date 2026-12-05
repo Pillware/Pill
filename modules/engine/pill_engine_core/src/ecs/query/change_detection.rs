@@ -1,21 +1,22 @@
-//! The [`Mut<T>`] handle a query yields for a component or resource it may
-//! change.
+//! The [`Mut<T>`] handle that a query yields for a component or resource it
+//! may change.
 //!
 //! # Responsibilities
 //!
 //! - Gives mutable access to a component through `DerefMut`, while keeping a
 //!   borrow of the component's [`ComponentTicks`].
 //! - Records the component as changed on every mutable dereference, so a
-//!   [`Changed`](crate::query::Changed) filter run later sees the row.
+//!   [`Changed`](crate::query::Changed) filter sees the row.
 //!
 //! # Design
 //!
 //! A query that asks for `&mut T` yields the row as `Mut<'a, T>` instead of a
-//! plain `&'a mut T`. Reading through `Deref` leaves the row's ticks alone,
-//! so a row only counts as changed once something is written. Writing through
-//! `DerefMut` sets [`ComponentTicks::changed`] to the tick of the current run.
-//! That store is per row and needs no locking: the scheduler never runs two
-//! systems that write the same component at the same time.
+//! plain `&'a mut T`. Reading through `Deref` leaves the row's ticks alone, so
+//! a read never marks the row as changed. A write through `DerefMut` sets
+//! [`ComponentTicks::changed`] to the tick of the current run, and calling
+//! [`Mut::set_changed`] does the same without a write. The write touches only
+//! this row, so it needs no locking: the scheduler never runs two systems that
+//! write the same component at the same time.
 
 // Standard library
 use std::ops::{Deref, DerefMut};
@@ -27,14 +28,13 @@ use crate::component::{ComponentTicks, Tick};
 // Mut
 // =============================================================================
 
-/// Mutable, change-tracking access to one component (or resource) row.
+/// Mutable access to one component or resource value, with change tracking.
 ///
-/// The handle holds a borrow of the component's value, a borrow of its
-/// [`ComponentTicks`], and the tick of the current run (`this_run`). Writing
-/// through `DerefMut` sets `ticks.changed` to that tick, so the next
-/// [`Changed`](crate::query::Changed) check sees the write. The store needs no
-/// synchronization because the scheduler never lets two threads write the same
-/// row.
+/// The handle holds a borrow of the value, a borrow of its
+/// [`ComponentTicks`], and the tick of the current run (`this_run`). A write
+/// through `DerefMut` sets `ticks.changed` to that tick, so a
+/// [`Changed`](crate::query::Changed) filter sees the write. The write needs no
+/// locking, because the scheduler never lets two threads write the same row.
 ///
 /// # Examples
 ///
@@ -51,17 +51,17 @@ use crate::component::{ComponentTicks, Tick};
 /// }
 /// ```
 pub struct Mut<'a, T: ?Sized> {
-    /// The component value this handle gives access to.
+    /// The component or resource value this handle gives access to.
     pub(crate) value: &'a mut T,
-    /// The change-detection ticks of this row.
+    /// The change-detection ticks of this component or resource.
     pub(crate) ticks: &'a mut ComponentTicks,
     /// The tick a write through this handle records as the change.
     pub(crate) this_run: Tick,
 }
 
 impl<'a, T: ?Sized> Mut<'a, T> {
-    /// Builds a [`Mut`] from the component value, its row's ticks and the
-    /// run's tick.
+    /// Builds a [`Mut`] from the value, its change-detection ticks and the tick
+    /// of the current run.
     #[inline]
     pub fn new(value: &'a mut T, ticks: &'a mut ComponentTicks, this_run: Tick) -> Self {
         Self {
@@ -71,7 +71,7 @@ impl<'a, T: ?Sized> Mut<'a, T> {
         }
     }
 
-    /// Returns the change-detection ticks of this row.
+    /// Returns the change-detection ticks of this component or resource.
     #[inline]
     pub fn ticks(&self) -> &ComponentTicks {
         self.ticks
@@ -98,8 +98,8 @@ impl<'a, T: ?Sized> Mut<'a, T> {
 
     /// Returns mutable access to the component without recording a change.
     ///
-    /// Use it for bookkeeping writes that should not count as a change: the
-    /// next [`Changed`](crate::query::Changed) run would otherwise see the row.
+    /// Use it for bookkeeping writes that should not count as a change: a
+    /// [`Changed`](crate::query::Changed) filter would otherwise see the row.
     #[inline]
     pub fn bypass_change_detection(&mut self) -> &mut T {
         self.value
@@ -125,9 +125,10 @@ impl<T: ?Sized> Deref for Mut<'_, T> {
 impl<T: ?Sized> DerefMut for Mut<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        // This store marks the row as changed. It touches only this row, so no
-        // atomics are needed: the query and the scheduler guarantee that no
-        // two threads hold the same row.
+        // Writing here marks the row as changed. Only this row is touched, so
+        // the store needs no atomics: the query hands different rows to
+        // different threads, and the scheduler never runs two systems that
+        // write the same component at the same time.
         self.ticks.changed = self.this_run;
         self.value
     }
@@ -153,7 +154,7 @@ mod tests {
 
     /// Checks that reading through `Deref` leaves the `changed` tick alone.
     #[test]
-    fn deref_does_not_bump_changed() {
+    fn deref_leaves_changed_tick_alone() {
         let mut component_value = 42_i32;
         let mut ticks = ComponentTicks::new(Tick::new(1));
         let component_access = Mut::new(&mut component_value, &mut ticks, Tick::new(5));
@@ -164,7 +165,7 @@ mod tests {
     /// Checks that `DerefMut` moves the `changed` tick to the handle's run
     /// tick.
     #[test]
-    fn deref_mut_bumps_changed() {
+    fn deref_mut_sets_changed_tick_to_run_tick() {
         let mut component_value = 42_i32;
         let mut ticks = ComponentTicks::new(Tick::new(1));
         let mut component_access = Mut::new(&mut component_value, &mut ticks, Tick::new(5));
@@ -176,7 +177,7 @@ mod tests {
     /// Checks that `bypass_change_detection` writes the value without moving
     /// the `changed` tick.
     #[test]
-    fn bypass_skips_tick_bump() {
+    fn bypass_change_detection_leaves_changed_tick_alone() {
         let mut component_value = 0_i32;
         let mut ticks = ComponentTicks::new(Tick::new(1));
         let mut component_access = Mut::new(&mut component_value, &mut ticks, Tick::new(7));
@@ -187,7 +188,7 @@ mod tests {
 
     /// Checks that `set_changed` marks the row at the handle's run tick.
     #[test]
-    fn set_changed_marks_row() {
+    fn set_changed_records_run_tick() {
         let mut component_value = 0_i32;
         let mut ticks = ComponentTicks::new(Tick::new(1));
         let mut component_access = Mut::new(&mut component_value, &mut ticks, Tick::new(9));

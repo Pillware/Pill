@@ -1,14 +1,14 @@
-//! Component registration, storage access, and per-entity attachment.
+//! Component registration, storage access, and adding or removing one
+//! component on one entity.
 //!
 //! # Responsibilities
 //!
 //! - Registers the three kinds of component type - a Rust type, a type shared
 //!   between DLLs, and a layout described at runtime by a managed manifest -
-//!   and keeps the storage description a reload replaces.
-//! - Reshapes and re-homes live columns across a reload: a relayout rewrites a
-//!   column's rows in a new shape, a remap moves them to a successor
-//!   registration, and the re-homing pass points every column's function table
-//!   at code that is still mapped.
+//!   and keeps the storage description that a reload replaces.
+//! - Moves live columns across a reload. A relayout rewrites a column's rows in
+//!   a new shape, a remap moves them to a successor registration, and one pass
+//!   points every column's function table at code that is still loaded.
 //! - Reads and writes one entity's component, and adds or removes one, which
 //!   moves the entity to a different archetype.
 //!
@@ -55,14 +55,14 @@ pub struct ColumnChunk<'a> {
 
 impl World {
     /// Finds the first shared component whose registered layout does not match
-    /// the one the calling binary's type declares.
+    /// the layout the query's own binary declares.
     ///
-    /// `declared` holds the shared components a query targets, each with the
+    /// `declared` lists the shared components a query targets, each with the
     /// schema hash its type declares
-    /// ([`crate::QueryTarget::declared_shared_schemas`]). A registration that
-    /// carries no hash is skipped, because there is nothing to compare it with;
-    /// the column's own type check still compares size and alignment. Each
-    /// mismatch is logged once per component and declared hash, because a system
+    /// ([`crate::QueryTarget::declared_shared_schemas`]). A registration with no
+    /// hash is skipped, because there is nothing to compare it with. The
+    /// column's own type check still compares size and alignment. A mismatch is
+    /// logged only once for each component and declared hash, because a system
     /// builds its query again on every run.
     pub(crate) fn find_stale_shared_reader(
         &mut self,
@@ -203,18 +203,19 @@ impl World {
     ///
     /// `fields` is the compile-time field layout, when the caller has one. The
     /// registry keeps it, so a second registration of the same component can be
-    /// compared with the first. For an ordinary component that comparison is a
-    /// diagnostic; for a shared one it is what makes the shared column sound.
+    /// compared with the first. For an ordinary component that comparison only
+    /// reports a problem. For a shared component it is what makes the shared
+    /// column trustworthy.
     ///
     /// # Shared components
     ///
     /// A component that declares [`Component::shared_name`] gets the same
-    /// [`ComponentId`] in every DLL that links it. A second DLL's registration
-    /// therefore finds the bit already taken and binds to the existing column
-    /// instead of allocating a new one. The registry returns
-    /// `Registration::AlreadyPresent`, no new bit is used, and entities spawned
-    /// from either DLL belong to the same archetype. All of that follows from
-    /// the ids being equal, so two DLLs never share a column without also
+    /// [`ComponentId`] in every DLL that links it. When a second DLL registers
+    /// it, the bit is already taken, so the registration binds to the existing
+    /// column instead of allocating a new one. The registry returns
+    /// `Registration::AlreadyPresent` and no new bit is used, so entities
+    /// spawned from either DLL belong to the same archetype. All of that follows
+    /// from the ids being equal: two DLLs cannot share a column without also
     /// sharing its mask bit.
     pub(crate) fn register_component_inner<T>(
         &mut self,
@@ -307,12 +308,11 @@ impl World {
         // that filled it.
         //
         // A shared component's column takes its type from
-        // `NativeColumnInfo::of::<T>(true)`, which marks it shared, so its
-        // element-type check compares the layout instead of the `TypeId`. That
-        // is where the compiler stops checking and the registry's layout check
-        // takes over: the second DLL's `T` has a different `TypeId` for the
-        // same type, and only the recorded size, alignment and schema hash show
-        // that it really is the same type.
+        // `NativeColumnInfo::of::<T>(true)`, which marks it shared. Its
+        // element-type check then compares the layout instead of the `TypeId`,
+        // because the compiler cannot check this case: the second DLL's `T` has
+        // a different `TypeId` for the same type. Only the recorded size,
+        // alignment and schema hash show that it really is the same type.
         //
         // Registering again replaces the factory, so the function table points
         // at the newest loaded DLL. The reload path relies on that same
@@ -442,9 +442,10 @@ impl World {
     ///
     /// The host calls this after each generation's `init` and before migration.
     /// A column stores function pointers into the DLL that created it, so those
-    /// pointers dangle once that DLL is evicted from the reload graveyard. The
-    /// pass takes each column's table from the newest factory registered for its
-    /// component id, which means:
+    /// pointers dangle once that DLL is released from the reload graveyard (the
+    /// set of retired DLL images the host keeps mapped, so pointers into them
+    /// stay valid). The pass takes each column's table from the newest factory
+    /// registered for its component id, which means:
     ///
     /// - a column whose id still has a factory takes the arriving generation's
     ///   table;
@@ -497,9 +498,10 @@ impl World {
     /// A column can outlive its registration. When a type is registered again
     /// under a fresh id - a rebuilt DLL's same-name, fresh-`TypeId` case - the
     /// old column keeps the id the previous generation created, and no factory
-    /// describes that id any more. The host's reload path reads this count
-    /// before it unmaps a retired image, because a column's drop table lives in
-    /// the image that produced it.
+    /// describes that id any more. The reload path applies this same rule
+    /// through [`Self::drop_columns_without_factory`] before a retired image is
+    /// unmapped, because a column's drop table lives in the image that produced
+    /// it.
     pub fn columns_without_factory(&self) -> usize {
         self.storage
             .archetypes
@@ -524,20 +526,20 @@ impl World {
     /// ids dropped.
     #[cfg(feature = "development")]
     pub fn drop_columns_without_factory(&mut self) -> usize {
-        let mut dropped_count = 0;
+        let mut dropped_component_id_count = 0;
         self.run_on_every_entity_storage(|world| {
-            dropped_count += world.drop_columns_without_factory_in_storage();
+            dropped_component_id_count += world.drop_columns_without_factory_in_storage();
         });
-        dropped_count
+        dropped_component_id_count
     }
 
     /// Drops one storage's factory-less native columns; see
     /// [`Self::drop_columns_without_factory`].
     #[cfg(feature = "development")]
     fn drop_columns_without_factory_in_storage(&mut self) -> usize {
-        // Step 1: Collect the orphaned ids across every archetype. Deduplicated
-        // by hand: the list is a handful of entries at most, and a `HashSet`
-        // would hide the order.
+        // Step 1: Collect the orphaned ids across every archetype. The list
+        // stays short, a few entries at most, so it is deduplicated by scanning
+        // it. A `HashSet` would hide the order.
         let mut orphaned_ids: Vec<ComponentId> = Vec::new();
         for archetype in self.storage.archetypes.values() {
             for &component_id in &archetype.component_types {
@@ -583,9 +585,9 @@ impl World {
     /// `blittability` is the caller's word that every field of the component is
     /// a blittable value type, and it is a required argument. The storage built
     /// from this layout copies rows with `ptr::copy`, frees them without running
-    /// element destructors, and is shared across threads, so no check this
-    /// function could run would make an owning layout safe. [`Blittability`]
-    /// documents what each constructor proves.
+    /// element destructors, and is shared across threads. No check this function
+    /// could run would make a layout that owns resources safe that way.
+    /// [`Blittability`] documents what each constructor proves.
     ///
     /// # Errors
     ///
@@ -896,11 +898,11 @@ impl World {
         let archetype_id = archetype.id;
         let column = archetype.component_storages.get_mut(component_id)?;
         let element_size = column.element_size();
-        let (row_buffer, len, ticks) = column.raw_rows_and_ticks_mut();
+        let (row_buffer, row_count, ticks) = column.raw_rows_and_ticks_mut();
         Some(ColumnChunk {
             archetype: archetype_id,
             data: row_buffer,
-            len,
+            len: row_count,
             element_size,
             ticks,
         })
@@ -932,11 +934,11 @@ impl World {
         let archetype_id = archetype.id;
         let column = archetype.component_storages.get_mut(component_id)?;
         let element_size = column.element_size();
-        let (row_buffer, len, ticks) = column.raw_rows_and_ticks_mut();
+        let (row_buffer, row_count, ticks) = column.raw_rows_and_ticks_mut();
         Some(ColumnChunk {
             archetype: archetype_id,
             data: row_buffer,
-            len,
+            len: row_count,
             element_size,
             ticks,
         })
@@ -954,11 +956,11 @@ impl World {
         let archetype = self.storage.archetypes.get_mut(&archetype_id)?;
         let column = archetype.component_storages.get_mut(component_id)?;
         let element_size = column.element_size();
-        let (row_buffer, len, ticks) = column.raw_rows_and_ticks_mut();
+        let (row_buffer, row_count, ticks) = column.raw_rows_and_ticks_mut();
         Some(ColumnChunk {
             archetype: archetype_id,
             data: row_buffer,
-            len,
+            len: row_count,
             element_size,
             ticks,
         })
@@ -982,11 +984,11 @@ impl World {
         }
         let column = archetype.component_storages.get_mut(component_id)?;
         let element_size = column.element_size();
-        let (row_buffer, len, ticks) = column.raw_rows_and_ticks_mut();
+        let (row_buffer, row_count, ticks) = column.raw_rows_and_ticks_mut();
         Some(ColumnChunk {
             archetype: archetype_id,
             data: row_buffer,
-            len,
+            len: row_count,
             element_size,
             ticks,
         })
@@ -1070,9 +1072,10 @@ impl World {
     /// The persistable resolver drops every candidate that is not in
     /// `persist_inserters`. This one does not, so a name claimed by two
     /// registrations arrives here with both candidates still visible. A bit
-    /// index says nothing about age: `allocate_bit` hands out bits freed by
-    /// `remove` before it advances `next_bit`, so the highest bit can belong to
-    /// the older registration. An ambiguous name is therefore reported as
+    /// index says nothing about how recently the type was registered:
+    /// `allocate_bit` hands out bits freed by `remove` before it advances
+    /// `next_bit_index`, so the highest bit can belong to the older
+    /// registration. An ambiguous name is therefore reported as
     /// [`WorldError::ComponentNameAmbiguous`] rather than binding managed code
     /// silently to one of the two columns.
     ///
@@ -1286,7 +1289,7 @@ impl World {
             .entity_locations
             .get(&entity)
             .ok_or(WorldError::EntityNotFound)?;
-        let Some(old_archetype) = self.storage.archetypes.get(&location.archetype_id) else {
+        let Some(source_archetype) = self.storage.archetypes.get(&location.archetype_id) else {
             return Err(WorldError::ArchetypeMissing {
                 entity,
                 archetype_id: location.archetype_id,
@@ -1294,7 +1297,7 @@ impl World {
         };
 
         // Step 2: Refuse one the entity already carries.
-        if old_archetype.component_types.contains(&component_id) {
+        if source_archetype.component_types.contains(&component_id) {
             return Err(WorldError::DescriptorComponentAlreadyPresent);
         }
 
@@ -1307,18 +1310,18 @@ impl World {
         }
 
         // Step 4: Build the destination component set with the id appended.
-        let mut new_component_ids = Vec::with_capacity(old_archetype.component_types.len() + 1);
-        new_component_ids.extend_from_slice(&old_archetype.component_types);
-        new_component_ids.push(component_id);
-        new_component_ids.sort();
+        let mut destination_component_ids =
+            Vec::with_capacity(source_archetype.component_types.len() + 1);
+        destination_component_ids.extend_from_slice(&source_archetype.component_types);
+        destination_component_ids.push(component_id);
+        destination_component_ids.sort();
 
         // Step 5: Migrate the entity. Existing components are carried by the
         // move; the only thing left to write is the component being added.
-        self.move_entity_to_archetype(entity, new_component_ids, attach)?;
+        self.move_entity_to_archetype(entity, destination_component_ids, attach)?;
 
-        // Step 6: A script type hears that it started existing at the next
-        // lifecycle dispatch point, once every other script in this frame has
-        // run.
+        // Step 6: Record that a script type started existing, so its
+        // `on_create` runs at the next lifecycle pass.
         self.record_script_attachment(entity, component_id);
         Ok(())
     }
@@ -1346,7 +1349,7 @@ impl World {
             .entity_locations
             .get(&entity)
             .ok_or(WorldError::EntityNotFound)?;
-        let Some(old_archetype) = self.storage.archetypes.get(&location.archetype_id) else {
+        let Some(source_archetype) = self.storage.archetypes.get(&location.archetype_id) else {
             return Err(WorldError::ArchetypeMissing {
                 entity,
                 archetype_id: location.archetype_id,
@@ -1355,10 +1358,10 @@ impl World {
 
         // Step 2: Refuse a component the entity does not carry, and build the
         // surviving set.
-        if !old_archetype.component_types.contains(&component_id) {
+        if !source_archetype.component_types.contains(&component_id) {
             return Err(WorldError::DescriptorComponentMissing);
         }
-        let new_component_ids: Vec<ComponentId> = old_archetype
+        let destination_component_ids: Vec<ComponentId> = source_archetype
             .component_types
             .iter()
             .filter(|&id| *id != component_id)
@@ -1368,7 +1371,7 @@ impl World {
         // Step 3: An entity with no remaining components is destroyed instead
         // of migrated to an empty archetype. It may already be gone, which is
         // not an error here.
-        if new_component_ids.is_empty() {
+        if destination_component_ids.is_empty() {
             let _ = self.destroy_entity(entity);
             return Ok(());
         }
@@ -1376,7 +1379,7 @@ impl World {
         // Step 4: Migrate the surviving components. The move carries them; the
         // removed one is left behind in the source archetype and released
         // there.
-        self.move_entity_to_archetype(entity, new_component_ids, |_| Ok(()))
+        self.move_entity_to_archetype(entity, destination_component_ids, |_| Ok(()))
     }
 
     /// Removes a component identified by [`ComponentId`] from one entity.

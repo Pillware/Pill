@@ -14,12 +14,14 @@
 //! while the game runs, but it means nothing in the next run, where the same
 //! asset may sit in a different slot. Hot-reload persistence keeps a handle
 //! as its `(index, generation)` pair, so that in-run form has to stay as it
-//! is. Anything written for a later run - a scene, a material file - stores
-//! an `AssetReference` instead and turns it back into a handle once loaded.
+//! is. A file meant for a later run - a material file, a scene - stores the
+//! asset's guid instead. A material file declares this type for it; a scene
+//! document stores the same guid object and reads it back through
+//! [`SavedAssetReference`](crate::SavedAssetReference).
 //!
 //! An unresolved reference means a missing asset, not a broken program. It
-//! resolves to [`Handle::INVALID`], and the renderer's caches answer that
-//! with the default material, shader or texture; an instance whose mesh
+//! resolves to [`Handle::INVALID`]. The renderer's caches answer that handle
+//! with the default material, shader or texture, and an instance whose mesh
 //! never uploaded is not drawn at all. Each guid is reported once, not once
 //! per frame.
 
@@ -59,7 +61,7 @@ impl<T: Asset> AssetReference<T> {
 
     /// Creates a reference to no asset.
     ///
-    /// It resolves to [`Handle::INVALID`] and reports nothing: an empty slot
+    /// It resolves to [`Handle::INVALID`] and reports nothing. An empty slot
     /// is a choice, not a missing asset.
     pub const fn unset() -> Self {
         Self {
@@ -125,8 +127,8 @@ impl<T: Asset> AssetReference<T> {
     }
 }
 
-// These impls are written by hand: a derive would require `T` to implement
-// each trait too, even though a reference stores no `T`.
+// These impls are written by hand. A derive would also require `T` to
+// implement each trait, even though a reference stores no `T`.
 
 impl<T: Asset> Clone for AssetReference<T> {
     fn clone(&self) -> Self {
@@ -222,9 +224,12 @@ mod tests {
         let read: AssetReference<Picture> = serde_json::from_str(&format!("\"{GUID}\"")).unwrap();
         assert_eq!(read, AssetReference::new(AssetGuid::parse(GUID).unwrap()));
 
-        let object: AssetReference<Picture> =
+        let object_form_reference: AssetReference<Picture> =
             serde_json::from_str(&format!(r#"{{"guid":"{GUID}","path":"a.png"}}"#)).unwrap();
-        assert_eq!(object, read, "the path hint does not change the identity");
+        assert_eq!(
+            object_form_reference, read,
+            "the path hint does not change the identity"
+        );
     }
 
     #[test]

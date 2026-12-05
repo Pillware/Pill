@@ -1,11 +1,11 @@
-//! Generic, type-erased component field access for editor-style tools.
+//! Type-erased access to a component's fields, for editor-style tools.
 //!
 //! # Responsibilities
 //!
-//! - Own the field vocabulary an inspector speaks: [`FieldValue`], the
+//! - Own the vocabulary an inspector uses: [`FieldValue`], the
 //!   [`ComponentFieldError`] returned by every refused edit, and the helpers
 //!   that name a field's kind (`is_handle_tag`, `is_entity_tag`,
-//!   `is_container_tag`).
+//!   `is_container_tag`, `is_enum_tag`).
 //! - Keep the module's public paths stable. [`FieldValue`] and
 //!   [`ComponentFieldError`] are the names the rest of the engine uses, and
 //!   [`MAX_EXPANDED_ELEMENTS`] and [`format_component_debug`] are re-exported
@@ -13,37 +13,40 @@
 //!
 //! # Design
 //!
-//! Components live in erased columns, and nothing downcasts through `dyn Any`.
-//! So the field layout that `#[derive(PillComponent)]` and
-//! `#[derive(PillMirror)]` register (`name`, `type_tag`, `offset`, `size`,
-//! `align`, `element_count`) is the only generic way to reach a component's
-//! value. This module is the safe wrapper over that layout, split by concern:
+//! A component's rows are stored as raw bytes, and the column that holds them
+//! carries no Rust type. Nothing downcasts through `dyn Any`, so the field
+//! layout is the only generic way to reach a component's value. The
+//! `#[derive(PillComponent)]` and `#[derive(PillMirror)]` macros register that
+//! layout, one entry per field, with `name`, `type_tag`, `offset`, `size`,
+//! `align` and `element_count`. This module is the safe wrapper over the
+//! layout, and the work is split by concern:
 //!
 //! - `mod.rs` (here): the vocabulary, the errors and the tag helpers.
 //! - `row.rs`: finds a component's field in a live row, then reads or writes
-//!   it. Every entry point that resolves a live row looks the component up
-//!   through **the entity's own archetype**. That archetype is the one place
-//!   that records which generation created the data; a lookup by name across
-//!   the whole registry can find several registrations under one name. No
-//!   pointer into the row is handed to the caller.
+//!   it. Every entry point that works on a live row looks the component up
+//!   through **the entity's own archetype**. The archetype is the one place
+//!   that records which generation of the code created the data, while a
+//!   lookup by name across the whole registry can find several registrations
+//!   under one name. No pointer into the row is handed to the caller.
 //! - `codec.rs`: turns a row's bytes into a [`FieldValue`] and back.
 //! - `expand.rs`: flattens a nested `struct:` field into leaf rows while a
 //!   component registers.
 //!
 //! [`FieldValue`] covers the closed `type_tag` vocabulary of the derive. A
-//! `struct:` field, or any other tag the engine cannot interpret, is read as
-//! [`FieldValue::Opaque`] and is never edited by value, so an inspector can
-//! show such a field instead of hiding it. A restore writes the captured
-//! bytes back exactly as they were read. A nested `struct:` field whose type
-//! has a known layout never appears as `Opaque`: the world flattens it into
-//! dotted leaf rows at registration
-//! ([`World::register_component_with_layout`]), so `Opaque` appears only when
-//! no layout could be found.
+//! field whose tag the engine cannot interpret is read as
+//! [`FieldValue::Opaque`] and never edited by value, so an inspector can show
+//! it instead of hiding it. A restore writes the captured bytes back exactly
+//! as they were read. A nested `struct:` field whose type already has a
+//! registered layout never appears as `Opaque`: the world flattens it into
+//! dotted leaf rows when the component registers
+//! ([`World::register_component_with_layout`]).
 //!
 //! A tag is the derive's name for a field's type, not a type itself. `f32`,
 //! `u64` and `bool` are scalars, `struct:Handle<Mesh>` is an asset reference,
-//! `entity` is an entity reference, `array:<tag>` is a fixed array, and
-//! `struct:<path>` is anything the engine cannot interpret. Reading a tag is
+//! `entity` is an entity reference, `array:<tag>` is a fixed array,
+//! `vec:<tag>`, `dynbuf:<tag>` and `string` are heap-backed containers, and
+//! `enum:<representation>:<type>{...}` is a declared enum. A `struct:<path>`
+//! field that was not expanded this way is read as `Opaque`. Reading a tag is
 //! always a string comparison against this closed set, never a type lookup.
 //!
 //! # Row byte convention
@@ -67,24 +70,30 @@ use codec::ScalarKind;
 pub use expand::MAX_EXPANDED_ELEMENTS;
 pub use row::format_component_debug;
 
-/// One read or edited value in the engine's reflected vocabulary.
+// =============================================================================
+// FieldValue
+// =============================================================================
+
+/// One field value: read from a component row, or handed back to write one.
 ///
-/// Covers the `type_tag` vocabulary of the derive:
+/// It covers the `type_tag` vocabulary of the derive:
 ///
 /// - the scalar primitives the engine can describe;
 /// - whole fixed-size arrays;
 /// - heap-backed containers: `List` reports a sequence's element count
 ///   instead of copying it, and `Text` decodes a string;
 /// - handle and entity references;
+/// - declared enums, read as their discriminant;
 /// - `Opaque`, for a field the engine can find but not interpret (a `struct:`
 ///   tag whose type is not resolvable, or any tag outside the vocabulary).
 ///
 /// `Opaque` carries the field's raw bytes so a UI can show them. The UI never
 /// builds one; it only hands back bytes it captured earlier. Those write back
-/// verbatim when their tag and size match the field's own descriptor, which is
-/// how a restore re-creates a destroyed row. `List` and `Text` are read-only
-/// through this path; writes go through the container field's generated
-/// accessors, which reach the live buffer instead of rebuilding the row.
+/// unchanged when their tag and size match the field's own descriptor, which
+/// is how a restore re-creates a destroyed row. `List` and `Text` are
+/// read-only here; writes go through the accessors the derive generates for
+/// the container field, which edit the live buffer instead of rebuilding the
+/// row.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldValue {
     /// A 32-bit IEEE-754 floating point value.
@@ -107,7 +116,7 @@ pub enum FieldValue {
     U32(u32),
     /// An unsigned 64-bit integer.
     U64(u64),
-    /// A boolean, stored as a single Rust byte in the component image.
+    /// A boolean, stored as a single byte in the row.
     Bool(bool),
     /// A pointer-width unsigned integer.
     Usize(usize),
@@ -116,10 +125,10 @@ pub enum FieldValue {
     /// A whole fixed-size array field, one entry per element in layout order.
     Array(Vec<FieldValue>),
     /// A heap-backed sequence field (`vec:<element_tag>` or
-    /// `dynbuf:<element_tag>`), reported as its element count instead of being
-    /// copied: a component `Vec` may hold millions of elements, and the length
-    /// is what an inspector needs. Read-only here; use the field's accessors to
-    /// edit elements.
+    /// `dynbuf:<element_tag>`), reported as its element count rather than
+    /// copied. A component `Vec` can hold millions of elements, and an
+    /// inspector only needs the length. Read-only here; use the field's
+    /// accessors to edit elements.
     List {
         /// Element type tag from the closed vocabulary (`f32`, `struct:path`).
         element_tag: &'static str,
@@ -130,15 +139,16 @@ pub enum FieldValue {
     /// Read-only here; use the field's accessors to replace its contents.
     Text(String),
     /// A reference to an asset: a `Handle<T>` field's slot index and
-    /// generation, with the asset type the field was registered with.
+    /// generation, together with the asset type the field was registered with.
     ///
-    /// Writable like a scalar, but a write that names another asset type than
-    /// the field's is refused. `asset_type` is the type's registered name, the
-    /// one `.meta` files and the import registry use; it is `None` when the
-    /// field carries no record of it. A cleared reference holds
+    /// Writable like a scalar, but a write that names a different asset type
+    /// than the field's is refused. `asset_type` is the type's shared name, the
+    /// same name a `.meta` file stores, or the asset's Rust type name when it
+    /// has no shared name. It is `None` when the field carries no record of
+    /// its type. A cleared reference holds
     /// [`Handle::INVALID`](crate::Handle::INVALID)'s pair, `u32::MAX` twice.
     Asset {
-        /// The registered name of the referenced asset's type.
+        /// The name of the referenced asset's type.
         asset_type: Option<String>,
         /// The handle's slot index.
         index: u32,
@@ -155,8 +165,8 @@ pub enum FieldValue {
     Entity {
         /// The referenced entity's slot id.
         id: u64,
-        /// The slot's generation, which tells a live entity from a recycled
-        /// slot's previous occupant.
+        /// The slot's generation, which separates a live entity from the
+        /// occupant the slot held before.
         generation: u32,
     },
     /// A field of a declared fieldless enum: its discriminant, read as the
@@ -174,8 +184,8 @@ pub enum FieldValue {
     },
     /// A field the engine can locate but not interpret.
     ///
-    /// It is never edited by value. The only write it accepts is its own
-    /// captured bytes, when their tag and size still match the field's
+    /// It is never set from a typed value. The only write it accepts is its
+    /// own captured bytes, when their tag and size still match the field's
     /// descriptor.
     Opaque {
         /// The registered `type_tag` of the field (for example `struct:path`).
@@ -186,11 +196,12 @@ pub enum FieldValue {
 }
 
 impl FieldValue {
-    /// The cleared-reference value: [`Handle::INVALID`](crate::Handle::INVALID)'s
+    /// A cleared asset reference: [`Handle::INVALID`](crate::Handle::INVALID)'s
     /// pair, with no recorded asset type.
     ///
-    /// The field layer's one spelling of "this reference points at nothing",
-    /// so a saver, a restorer and a clearer agree without re-deriving it.
+    /// This is the field layer's one spelling of "this asset reference points
+    /// at nothing", so a saver, a restorer and a clearer agree on it instead of
+    /// each building the pair.
     #[must_use]
     pub fn unset_asset() -> Self {
         Self::Asset {
@@ -202,8 +213,8 @@ impl FieldValue {
 
     /// Whether this value is a reference that points at nothing.
     ///
-    /// True for a cleared asset reference ([`Self::unset_asset`]) whatever
-    /// wrote it, and for the null entity handle.
+    /// True for a cleared asset reference ([`Self::unset_asset`]) however it
+    /// was built, and for the null entity handle.
     #[must_use]
     pub fn references_nothing(&self) -> bool {
         match self {
@@ -223,9 +234,10 @@ impl FieldValue {
 
     /// The value as an `f32`, when it is one.
     ///
-    /// The typed accessors exist so a callback reads a value without matching
-    /// the variant itself; each answers `None` for every other variant, which
-    /// is what makes a mismatched payload a quiet skip rather than a panic.
+    /// The typed accessors exist so a callback can read a value without
+    /// matching the variant itself. Each one answers `None` for every other
+    /// variant, so a value of the wrong kind is skipped quietly instead of
+    /// panicking.
     #[must_use]
     pub fn as_f32(&self) -> Option<f32> {
         match self {
@@ -261,11 +273,12 @@ impl FieldValue {
         }
     }
 
-    /// The closed-vocabulary tag a value's variant corresponds to.
+    /// The tag a value's variant is reported as when a write is refused.
     ///
-    /// Mirrors the `type_tag` strings the derive emits, so a mismatch can name
-    /// both sides. `Array` and `Opaque` are not derive tags; they use the
-    /// labels below for diagnostics.
+    /// The scalar variants answer with the exact `type_tag` the derive emits,
+    /// so the error names both sides in the same words. The other variants
+    /// answer with a short label: `asset`, `entity`, `enum`, `array`, `list`,
+    /// `text` or `opaque`. Only `entity` is also a real `type_tag`.
     pub(crate) fn variant_tag(&self) -> &'static str {
         match self {
             Self::F32(_) => ScalarKind::F32.tag(),
@@ -313,8 +326,8 @@ impl FieldValue {
 /// The parsed form of an `enum:` field tag.
 ///
 /// The tag is `enum:<representation>:<type>{<Variant>=<discriminant>,...}`.
-/// The world builds it once, when a component registers, from the enum's
-/// declaration in the registering DLL; carrying the variants in the tag keeps
+/// The world builds the tag once, when a component registers, from the enum's
+/// declaration in the registering DLL. Keeping the variants in the tag makes
 /// them readable after that DLL unloads, and lets a reader that holds only a
 /// value or a descriptor list the choices without asking the world.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,56 +360,15 @@ impl EnumFieldTag {
     }
 }
 
-/// Reads an `enum:` field tag back into its representation, type name and
-/// variants. Returns `None` for any other tag, or one that is malformed.
-#[must_use]
-pub fn parse_enum_tag(type_tag: &'static str) -> Option<EnumFieldTag> {
-    let body = type_tag.strip_prefix("enum:")?;
-    let (representation, rest) = body.split_once(':')?;
-    let (type_name, variant_list) = rest.split_once('{')?;
-    let variant_list = variant_list.strip_suffix('}')?;
-    let mut variants = Vec::new();
-    // An enum with no variants has an empty list; every other entry is
-    // `Name=discriminant`.
-    for entry in variant_list.split(',').filter(|entry| !entry.is_empty()) {
-        let (name, value) = entry.split_once('=')?;
-        variants.push((name, value.parse::<i64>().ok()?));
-    }
-    Some(EnumFieldTag {
-        representation,
-        type_name,
-        variants,
-    })
-}
-
-/// Builds the `enum:` tag for a field of the enum `type_name` laid out as
-/// `layout`, in the form [`parse_enum_tag`] reads.
-pub(crate) fn format_enum_tag(
-    type_name: &str,
-    layout: &crate::component_registry::EnumLayout,
-) -> String {
-    let variant_list = layout
-        .variants
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "enum:{}:{type_name}{{{variant_list}}}",
-        layout.representation
-    )
-}
-
-/// Whether a type tag is a declared enum field's.
-pub(crate) fn is_enum_tag(type_tag: &str) -> bool {
-    type_tag.starts_with("enum:")
-}
+// =============================================================================
+// ComponentFieldError
+// =============================================================================
 
 /// Why a generic field read or write was refused.
 ///
-/// Every failure is all-or-nothing: nothing is written when any validation
-/// fails. Each variant names the component or field it is about, so the editor
-/// can show it in a console instead of guessing.
+/// Every refusal is all-or-nothing: when any check fails, nothing is written.
+/// Every variant except `EntityNotFound` names the component or the field it is
+/// about, so the editor can show the reason in a console instead of guessing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComponentFieldError {
     /// The entity handle is not alive.
@@ -409,9 +381,9 @@ pub enum ComponentFieldError {
     /// The component was resolved through a live entity, but its column or row
     /// is missing from the archetype.
     ///
-    /// This is a registration/storage desync, not a dead handle: the entity
-    /// exists and it carries the component's id, so the storage the id names
-    /// should be there.
+    /// The registration and the storage disagree, which is not a dead handle:
+    /// the entity exists and it carries the component's id, so the storage that
+    /// id names should be there.
     ComponentStorageMissing {
         /// The component type name.
         component: String,
@@ -465,8 +437,12 @@ pub enum ComponentFieldError {
         /// The asset type the caller supplied.
         found: String,
     },
-    /// The field's tag is outside the editable vocabulary (`struct:` and
-    /// anything the derive does not emit a scalar tag for).
+    /// The field cannot be written through this path.
+    ///
+    /// The tag may be outside the editable vocabulary, the field may be a
+    /// heap-backed container, its array elements may not be scalars, its enum
+    /// tag may not be readable or its value may not be a variant, or its range
+    /// may run past the end of its type. `reason` says which.
     UnsupportedField {
         /// The field being edited.
         field: String,
@@ -476,7 +452,7 @@ pub enum ComponentFieldError {
 }
 
 impl ComponentFieldError {
-    /// A short, stable message for the editor's console.
+    /// A short, one-line message for a caller that prints the error.
     pub(crate) fn summary(&self) -> String {
         match self {
             Self::EntityNotFound => "entity is not alive".to_string(),
@@ -531,14 +507,54 @@ impl std::error::Error for ComponentFieldError {}
 // Free Functions
 // =============================================================================
 
+/// Reads an `enum:` field tag back into its representation, type name and
+/// variants. Returns `None` for any other tag, or one that is malformed.
+#[must_use]
+pub fn parse_enum_tag(type_tag: &'static str) -> Option<EnumFieldTag> {
+    let tag_body = type_tag.strip_prefix("enum:")?;
+    let (representation, type_and_variants) = tag_body.split_once(':')?;
+    let (type_name, variant_list) = type_and_variants.split_once('{')?;
+    let variant_list = variant_list.strip_suffix('}')?;
+    let mut variants = Vec::new();
+    // An enum with no variants has an empty list; every other entry is
+    // `Name=discriminant`.
+    for entry in variant_list.split(',').filter(|entry| !entry.is_empty()) {
+        let (name, value) = entry.split_once('=')?;
+        variants.push((name, value.parse::<i64>().ok()?));
+    }
+    Some(EnumFieldTag {
+        representation,
+        type_name,
+        variants,
+    })
+}
+
+/// Builds the `enum:` tag for a field of the enum `type_name` laid out as
+/// `layout`, in the form [`parse_enum_tag`] reads.
+pub(crate) fn format_enum_tag(
+    type_name: &str,
+    layout: &crate::component_registry::EnumLayout,
+) -> String {
+    let variant_list = layout
+        .variants
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "enum:{}:{type_name}{{{variant_list}}}",
+        layout.representation
+    )
+}
+
 /// Whether a field's type tag names a heap-backed container.
 ///
-/// `vec:<tag>` and `dynbuf:<tag>` fields hold a `(pointer, length, capacity)`
-/// header, and `string` holds the same three words with UTF-8 text behind
-/// them. All three are read by following a pointer that the value in the row
-/// owns. A descriptor row is raw bytes with no Rust value in it, so a layout
-/// that claims one of these tags on such a row promises a header the bytes
-/// never held.
+/// A `vec:<tag>`, `dynbuf:<tag>` or `string` field holds a pointer, a length
+/// and a capacity, and reading it follows the pointer to a buffer that the
+/// value in the row owns. A descriptor row is raw bytes with no Rust value in
+/// it, so a layout that puts one of these tags on such a row claims a header
+/// the bytes never held. Storage refuses such a layout, and the generic write
+/// path refuses these tags on every row.
 pub(crate) fn is_container_tag(type_tag: &str) -> bool {
     type_tag == "string" || type_tag.starts_with("vec:") || type_tag.starts_with("dynbuf:")
 }
@@ -552,6 +568,11 @@ pub(crate) fn is_handle_tag(type_tag: &str) -> bool {
 /// Whether a type tag is an `Entity` field's.
 pub(crate) fn is_entity_tag(type_tag: &str) -> bool {
     type_tag == "entity"
+}
+
+/// Whether a type tag is a declared enum field's.
+pub(crate) fn is_enum_tag(type_tag: &str) -> bool {
+    type_tag.starts_with("enum:")
 }
 
 // =============================================================================

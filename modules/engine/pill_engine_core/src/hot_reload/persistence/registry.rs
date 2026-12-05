@@ -41,10 +41,10 @@ impl World {
     ///
     /// The bit index is deliberately not used to break a tie, because it does
     /// not order registrations in time: `ComponentRegistry::allocate_bit`
-    /// hands out bits reclaimed by `remove` before it advances `next_bit`, so
-    /// a later registration can receive a lower bit than an earlier one. More
-    /// than one surviving candidate therefore means eviction did not do its
-    /// job, which is a bug rather than something to break a tie on.
+    /// hands out bits reclaimed by `remove` before it advances `next_bit_index`,
+    /// so a later registration can receive a lower bit than an earlier one. More
+    /// than one surviving candidate therefore means the older entry was not
+    /// removed, which is a bug rather than something to break a tie on.
     ///
     /// [`persist_registration_sequence`](Self::persist_registration_sequence)
     /// is the real chronological ordering, should one ever be needed.
@@ -64,15 +64,15 @@ impl World {
                 self.component_registry
                     .name_matches(component_id, type_name)
             })
-            .filter(|(id, _, _)| self.persist_inserters.contains_key(id))
-            .map(|(id, _, _)| id);
+            .filter(|(component_id, _, _)| self.persist_inserters.contains_key(component_id))
+            .map(|(component_id, _, _)| component_id);
 
         let Some(first) = candidates.next() else {
             return Ok(None);
         };
-        // A second candidate means eviction did not collapse the set. Picking
-        // either one would bind half the rows to the wrong column without any
-        // error.
+        // A second candidate means the older same-name entry was not removed.
+        // Picking either one would bind half the rows to the wrong column
+        // without any error.
         let extra_candidate_count = candidates.count();
         if extra_candidate_count > 0 {
             return Err(WorldError::ComponentNameAmbiguous {
@@ -125,7 +125,7 @@ impl World {
     /// A type whose name resolves to no id, or to more than one, is left out
     /// of the manifest.
     pub fn persist_type_manifest(&self) -> Vec<PersistTypeManifestEntry> {
-        let mut entries: Vec<PersistTypeManifestEntry> = self
+        let mut manifest_entries: Vec<PersistTypeManifestEntry> = self
             .persist_schema_hashes
             .iter()
             .filter_map(|(type_name, schema_hash)| {
@@ -138,8 +138,8 @@ impl World {
             })
             .collect();
 
-        entries.sort_by(|left, right| left.type_name.cmp(&right.type_name));
-        entries
+        manifest_entries.sort_by(|left, right| left.type_name.cmp(&right.type_name));
+        manifest_entries
     }
 
     /// Returns the counter that a module's persistable registrations are
@@ -219,16 +219,16 @@ impl World {
     /// means the drop never calls into an unloaded DLL.
     ///
     /// Every native id sharing the name loses its rows, not only the one a
-    /// name resolver would return. An ambiguous name resolves to nothing, and
-    /// a superseded generation's rows would otherwise survive the registration
-    /// purge that `forget_component_type` runs for all of them.
+    /// name resolver would return. An ambiguous name resolves to nothing. Rows
+    /// left behind by another id would also keep its registration alive, and
+    /// `forget_component_type` retires every registration under the name.
     pub fn drop_forgotten_components(&mut self, type_names: &[String]) -> usize {
         // Step 1: Keep the native registrations of each name. A managed
         // (foreign-language) component has a type-erased column, which this
         // path does not cover, while a shared component is native and is
-        // covered. If no id is native, the name belongs to a live peer rather
-        // than to a forgotten type, and the whole name is skipped, name-keyed
-        // entries included.
+        // covered. When no id is native, the name belongs to another loaded
+        // artifact, a peer, and not to a forgotten type: the whole name is
+        // skipped, name-keyed entries included.
         let native_ids_by_name: Vec<(&String, Vec<ComponentId>)> = type_names
             .iter()
             .map(|type_name| {
@@ -246,11 +246,11 @@ impl World {
 
         // Step 2: Remove each forgotten component from every entity that
         // carries it, in the live storage and in the held one.
-        let mut dropped_entities = 0;
+        let mut dropped_entity_count = 0;
         self.run_on_every_entity_storage(|world| {
             for (_, native_ids) in &native_ids_by_name {
                 for component_id in native_ids {
-                    dropped_entities += world.remove_component_from_every_entity(*component_id);
+                    dropped_entity_count += world.remove_component_from_every_entity(*component_id);
                 }
             }
         });
@@ -260,7 +260,7 @@ impl World {
         for (type_name, _) in &native_ids_by_name {
             self.forget_component_type(type_name);
         }
-        dropped_entities
+        dropped_entity_count
     }
 
     /// Removes `component_id` from every entity carrying it, returning how
@@ -281,13 +281,13 @@ impl World {
             })
             .map(|(entity, _)| *entity)
             .collect();
-        let mut removed = 0;
+        let mut removed_entity_count = 0;
         for entity in entities {
             if self.remove_component_by_id(entity, component_id).is_ok() {
-                removed += 1;
+                removed_entity_count += 1;
             }
         }
-        removed
+        removed_entity_count
     }
 
     /// Removes the given components from every entity that carries them and
@@ -308,7 +308,7 @@ impl World {
     /// reaches it through the id its binding held. The host also uses this
     /// when a reloaded manifest stops naming a managed component.
     pub fn retire_component_storage(&mut self, component_ids: &[ComponentId]) -> usize {
-        let mut dropped_entities = 0;
+        let mut dropped_entity_count = 0;
         for &component_id in component_ids {
             // Step 1: Find the name the id was registered under, if it is
             // still registered.
@@ -336,7 +336,7 @@ impl World {
 
             for entity in entities {
                 if self.remove_component_by_id(entity, component_id).is_ok() {
-                    dropped_entities += 1;
+                    dropped_entity_count += 1;
                 }
             }
 
@@ -354,7 +354,7 @@ impl World {
                 }
             }
         }
-        dropped_entities
+        dropped_entity_count
     }
 
     /// Retires one registration, releasing its bit only when no archetype that
@@ -366,21 +366,22 @@ impl World {
     /// reach the stale archetype through `get_or_create_archetype` and be served
     /// its columns. Every caller removes the entities holding the type first,
     /// so the archetypes carrying the bit are empty and are dropped here. If
-    /// one still holds rows, the registration is removed without releasing the
-    /// bit, because a leaked bit is recoverable while a shared archetype is
-    /// not.
+    /// one still holds rows, only the id-keyed function tables below are
+    /// cleared: the registry keeps the registration and the bit stays
+    /// allocated, because a leaked bit is recoverable while a shared archetype
+    /// is not.
     pub(crate) fn retire_registration(&mut self, component_id: ComponentId) {
         let bit = self.component_registry.get_bit(&component_id);
-        let rows_still_reference_bit = bit.is_some_and(|bit| {
+        let has_rows_referencing_bit = bit.is_some_and(|bit| {
             self.storage.archetypes.values().any(|archetype| {
                 archetype.component_mask.has_bit(bit) && !archetype.entities.is_empty()
             })
         });
         debug_assert!(
-            !rows_still_reference_bit,
+            !has_rows_referencing_bit,
             "an archetype with live rows references the component bit being released"
         );
-        if !rows_still_reference_bit {
+        if !has_rows_referencing_bit {
             if let Some(bit) = bit {
                 self.storage
                     .archetypes
@@ -463,7 +464,7 @@ impl World {
 /// Serializes the component at `index` in the given storage map into JSON
 /// bytes, or `None` when the value cannot be serialized.
 ///
-/// The signature could not be infallible: `serde_json::to_vec` can fail for a
+/// The signature cannot be infallible: `serde_json::to_vec` can fail for a
 /// user type. Migration reports such a failure as a skipped type instead of
 /// aborting the reload.
 pub(crate) type SerializeComponentFn =
@@ -515,14 +516,13 @@ pub(super) fn merge_json(
             for (key, value) in override_map {
                 match base_map.get_mut(&key) {
                     Some(base_value) => {
-                        // Recursively merge nested objects.
                         let merged = merge_json(base_value.clone(), value);
                         *base_value = merged;
                     }
                     None => {
-                        // The snapshot has a field the default does not: the
-                        // struct no longer declares it. Keep it; serde ignores
-                        // unknown fields while deserializing.
+                        // The snapshot has a field the current struct does not
+                        // declare. Keep it; serde ignores unknown fields while
+                        // deserializing.
                         base_map.insert(key, value);
                     }
                 }

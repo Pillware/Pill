@@ -11,25 +11,25 @@
 //! A component instance carries two ticks of its own, `added` and `changed`.
 //! They are kept in a separate list beside the component's data, at the same
 //! index as the entity's row. A write through a mutable query sets `changed`
-//! to the tick of the current run. Nothing in this file keeps per-row
-//! bookkeeping.
+//! to the tick of the current run. This file keeps no per-row data of its own.
 //!
 //! A filter therefore needs only two numbers: the tick of the current run,
 //! and the tick at which the calling system last ran. The second one is the
 //! baseline that `Changed<T>` and `Added<T>` compare against.
 //!
 //! The baseline comes from one of two places. In sequential execution it is
-//! the `system_last_run` field on `World`, which is set before each system
-//! runs. Two systems running at the same time in a parallel batch need
-//! different baselines, and one shared field would race, so the engine
-//! installs the value in a thread-local before each system runs. Every
-//! thread then reads the value installed for its own system, and no two
-//! threads share a cell.
+//! the `system_last_run` field on `World`, which the engine sets before each
+//! system runs. Systems that run at the same time in a parallel batch need
+//! different baselines, and one shared field would race, so the engine puts
+//! each system's baseline in a thread-local value before that system runs.
+//! Each thread then reads the value installed for its own system, so no two
+//! threads share one.
 //!
 //! The tick is a `u32` that wraps: after `u32::MAX` the next one is 0.
 //! Comparisons such as `Tick::is_newer_than` therefore measure the distance
 //! between two ticks instead of their order, so a wrap changes nothing.
 
+// Current crate
 use super::*;
 
 // =============================================================================
@@ -46,17 +46,18 @@ impl World {
     /// Increases the world tick by one and returns the new value.
     ///
     /// The [`Engine`](crate::engine::Engine) calls this once per frame, and a
-    /// mutable query calls it when its iteration begins, so mutations made at
-    /// different points of a frame can still be told apart by their tick. A
-    /// write applied between frames (a field edit, for example) calls it too,
-    /// so the value it stamps is newer than every system's baseline.
+    /// mutable query calls it when its iteration begins. That way mutations
+    /// made at different points of a frame still get different ticks. A write
+    /// applied between frames (a field edit, for example) calls it too, so the
+    /// value it stamps is newer than every system's baseline.
     ///
     /// Inside a parallel batch every system runs against the same world, so
-    /// increasing the shared counter from a worker would be an unsynchronized
-    /// read-modify-write. The engine therefore allocates one tick per batch
-    /// member on the dispatch thread and installs it for the thread that runs
-    /// that system. Inside a system the reserved tick is returned every time,
-    /// however often it is asked for, and the shared counter is left alone.
+    /// changing the shared counter from a worker thread is not safe: two
+    /// workers could read the same value, and one of the two increments would
+    /// be lost. The engine therefore reserves one tick per batch member on the
+    /// dispatch thread and installs it for the thread that runs that system.
+    /// Inside a system the reserved tick is returned every time, however often
+    /// it is asked for, and the shared counter is left alone.
     #[inline]
     pub fn increment_change_tick(&mut self) -> Tick {
         if let Some(reserved_this_run_tick) = per_thread_this_run_tick() {

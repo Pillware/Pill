@@ -1,31 +1,30 @@
-//! One `tracing` system for the engine: three lanes of log targets feeding
-//! configurable output layers.
+//! One `tracing` setup for the engine: three lanes of log targets, each fed
+//! through output layers that can be reconfigured while the host runs.
 //!
 //! # Responsibilities
 //!
-//! - Define the static tracing targets: developer logs (`engine::dev`), engine
-//!   logs (`engine::*`) and the profiling lanes (`profile::*`).
-//! - Turn a [`LoggingConfig`] into a `Targets` filter, and hand out reload
-//!   handles so a filter can be replaced while the host runs.
+//! - Define the fixed log targets: developer logs (`engine::dev`), engine logs
+//!   (`engine::*`) and the profiling lanes (`profile::*`).
+//! - Turn a [`LoggingConfig`] into a `Targets` filter and hand out reload
+//!   handles, so a running host can replace a filter without a restart.
 //! - Own the [`EngineTerminalFormatter`], which decides how a line looks:
 //!   level, target, message, fields, timestamp and source location.
 //! - Hold the process-wide [`TimestampFormat`] and the source-location switch
 //!   ([`set_show_source_location`]), so every DLL writes lines the same way.
-//! - Assemble the subscriber stack (terminal, optional file, optional capture
-//!   ring, optional Tracy) through [`TelemetryBuilder`], each layer filtered on
-//!   its own.
+//! - Build the subscriber stack (terminal, optional file, optional capture
+//!   ring, optional Tracy) through [`TelemetryBuilder`], with a filter on each
+//!   layer.
 //!
 //! # Design
 //!
-//! The engine logs through `tracing`; each output layer decides where a line
-//! goes and how it looks. A lane is a group of targets, and the three lanes
-//! stay apart:
+//! The engine logs through `tracing`. A lane is a group of targets that the
+//! engine treats the same way, and the three lanes stay apart:
 //!
-//! - `engine::dev` - scratch developer logs from `log!`/`dev_warn!`/`dev_error!`,
-//!   feature-gated behind `dev-logs`.
-//! - `engine::*` - permanent structured engine logs.
+//! - `engine::dev` - development messages from `log!`/`dev_warn!`/`dev_error!`,
+//!   compiled in only with the `dev-logs` feature.
+//! - `engine::*` - the engine's permanent structured logs.
 //! - `profile::*` - profiling spans. A `TracyZone` asks the Tracy layer's
-//!   filter whether its target is enabled, independently of terminal verbosity.
+//!   filter whether its target is on, whatever the terminal verbosity is.
 
 /// Bounded in-process log capture for the editor console.
 pub mod capture;
@@ -37,9 +36,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 // External crates
-/// Text styling (`.cyan()`, `.bold()`, ...) for [`log_block_colored`] lines,
-/// re-exported so a caller needs no styling dependency of its own.
-pub use crate::platform::ansi::Colorize;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_log::NormalizeEvent;
@@ -54,6 +50,9 @@ use tracing_subscriber::Layer as _;
 use tracing_subscriber::Registry;
 
 // Current crate
+/// Text styling (`.cyan()`, `.bold()`, ...) for [`log_block_colored`] lines,
+/// re-exported so a caller needs no styling dependency of its own.
+pub use crate::platform::ansi::Colorize;
 use crate::platform::ansi::{should_colour, StyledText};
 use crate::platform::clock;
 use crate::platform::log_output::{self, FileGuard, FileWriter, TerminalWriter};
@@ -66,10 +65,10 @@ use crate::platform::styling::TERMINAL_ANSI;
 /// Target of the simple developer logging macros (`log!`, `dev_warn!`, `dev_error!`).
 pub const DEV_LOG_TARGET: &str = "engine::dev";
 
-/// Static `tracing` targets used by instrumentation callsites.
+/// The fixed `tracing` targets that logging calls name.
 ///
-/// A callsite names one of these constants. The strings never change, so a log
-/// filter can select a target by its name.
+/// A logging call names one of these constants. The strings never change, so a
+/// log filter can pick a target out by name.
 pub mod telemetry_target {
     /// The main engine lifecycle.
     pub const ENGINE: &str = "engine::engine";
@@ -109,21 +108,51 @@ pub const PROFILE_FINE_TARGET: &str = telemetry_target::PROFILE_FINE;
 
 /// The text between a line's message and its fields.
 ///
-/// A line with no fields has no separator. A block carries it on the prefix
-/// line between its heading and its fields. The source location is not a
-/// field and keeps its own gap.
+/// A line with no fields gets no separator. A block (a message with several
+/// lines) carries it on its first line, between the heading and the fields.
+/// The source location is not a field, so it keeps its own gap.
 pub const FIELD_SEPARATOR: &str = " | ";
+
+// =============================================================================
+// Private Constants
+// =============================================================================
+
+/// The [`TimestampFormat`] currently in use, stored as the discriminant (the
+/// number) `#[repr(u8)]` gives each variant.
+static TIMESTAMP_FORMAT: AtomicU8 = AtomicU8::new(TimestampFormat::Time as u8);
+
+/// Whether log lines end with the `file:line` that emitted them. Off by
+/// default; the project's `logging: source_location:` setting turns it on.
+static SHOW_SOURCE_LOCATION: AtomicBool = AtomicBool::new(false);
+
+/// The prefix every body line of a block carries, drawn in the timestamp's color.
+const BLOCK_GUTTER: &str = "│ ";
+
+/// The column width of the level, padded to the widest name (`ERROR`, `DEBUG`).
+const LEVEL_WIDTH: usize = 5;
+
+/// Field names whose value names a module. Such a value is highlighted so the
+/// module a lifecycle line is about stands out.
+const MODULE_FIELD_NAMES: &[&str] = &["module", "extension"];
+
+/// `log` targets the bridge drops, each with the reason it is noise.
+///
+/// - `wgpu_hal::vulkan::conv`: on every surface query where the driver offers
+///   `VK_PRESENT_MODE_FIFO_LATEST_READY_EXT`, wgpu warns `Unrecognized present
+///   mode 1000361000`, because it does not know that mode yet and skips it.
+///   That is the only kind of message the module logs.
+const IGNORED_LOG_TARGETS: &[&str] = &["wgpu_hal::vulkan::conv"];
 
 // =============================================================================
 // Logging Configuration
 // =============================================================================
 
-/// Per-target logging levels expressed as a `Targets` filter.
+/// Logging levels for one output layer: one baseline, plus overrides per
+/// target.
 ///
-/// A configuration holds one baseline level and a list of per-target
-/// overrides. [`LoggingConfig::build_targets`] turns both into the filter
-/// directly: the levels are already typed, so nothing is parsed and no
-/// directive can be rejected.
+/// [`LoggingConfig::build_targets`] turns both into the filter directly: the
+/// levels are already typed, so nothing is parsed and no directive can be
+/// rejected.
 #[derive(Debug, Clone)]
 pub struct LoggingConfig {
     /// Baseline level applied before any target-specific directive.
@@ -162,9 +191,9 @@ impl LoggingConfig {
     /// The default configuration for a game host.
     ///
     /// Engine logs are `INFO`, except resource loading, which is off. The
-    /// renderer's per-shader and per-material detail stays at `DEBUG`.
-    /// Developer scratch logs are enabled when the `dev-logs` feature is on,
-    /// and `wgpu` and `naga` are reduced to warnings.
+    /// developer lane is `DEBUG`; the macros that write to it only emit when
+    /// the `dev-logs` feature is on. `wgpu` and `naga` are reduced to
+    /// warnings.
     pub fn default_engine() -> Self {
         use tracing::level_filters::LevelFilter;
         Self::new()
@@ -260,7 +289,7 @@ impl TimestampFormat {
     }
 
     /// The `chrono` pattern that writes this format (`%3f` is milliseconds).
-    fn pattern(self) -> &'static str {
+    fn chrono_pattern(self) -> &'static str {
         match self {
             Self::DateTime => "%d.%m.%Y %H:%M:%S:%3f",
             Self::Time => "%H:%M:%S:%3f",
@@ -268,57 +297,17 @@ impl TimestampFormat {
     }
 }
 
-/// The active [`TimestampFormat`], as the discriminant it declares.
-static TIMESTAMP_FORMAT: AtomicU8 = AtomicU8::new(TimestampFormat::Time as u8);
-
-/// Decodes a stored discriminant; `None` for a byte no variant wrote.
-///
-/// The match is exhaustive on purpose: adding a format adds a stored value, and
-/// this is the only place that must learn to read it. A `!= DateTime` test
-/// would quietly report the default instead.
-const fn timestamp_format_from_discriminant(discriminant: u8) -> Option<TimestampFormat> {
-    match discriminant {
-        0 => Some(TimestampFormat::Time),
-        1 => Some(TimestampFormat::DateTime),
-        _ => None,
-    }
-}
-
-/// Set how every later log line writes its time.
-pub fn set_timestamp_format(format: TimestampFormat) {
-    TIMESTAMP_FORMAT.store(format as u8, Ordering::Relaxed);
-}
-
-/// How log lines currently write their time.
-pub fn timestamp_format() -> TimestampFormat {
-    timestamp_format_from_discriminant(TIMESTAMP_FORMAT.load(Ordering::Relaxed)).unwrap_or_default()
-}
-
-/// Whether log lines end with the `file:line` that emitted them. Off by
-/// default; the project's `logging: source_location:` setting turns it on.
-static SHOW_SOURCE_LOCATION: AtomicBool = AtomicBool::new(false);
-
-/// Set whether every later log line ends with its source location.
-pub fn set_show_source_location(show: bool) {
-    SHOW_SOURCE_LOCATION.store(show, Ordering::Relaxed);
-}
-
-/// Whether log lines currently end with their source location.
-pub fn show_source_location() -> bool {
-    SHOW_SOURCE_LOCATION.load(Ordering::Relaxed)
-}
-
 // =============================================================================
 // Terminal Formatter
 // =============================================================================
 
-/// Line formatting layer for `tracing` events, used by the terminal and file
-/// layers.
+/// Formats `tracing` events into lines for the terminal and file layers.
 ///
-/// Owns the line's appearance: severity colors, target styling, timestamps,
-/// file/line, and the message plus its structured fields. It adds that styling
-/// itself, so callsites write plain text. A message that carries its own colors
-/// (see [`log_block_colored`]) keeps them only on a color-capable layer.
+/// It decides how a line looks: the level's color, the target's styling, the
+/// timestamp, the file and line, and the message followed by its fields. It
+/// adds that styling itself, so the code that logs writes plain text. Colors a
+/// message carries (see [`log_block_colored`]) survive only on a layer that
+/// shows colors.
 #[derive(Debug, Clone, Copy)]
 pub struct EngineTerminalFormatter {
     timestamps_enabled: bool,
@@ -372,17 +361,17 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        // A record bridged from the `log` crate arrives with the target `log`,
-        // and its real target, file and line sit in `log.*` fields. Normalizing
-        // it shows the record like any other event.
+        // A record forwarded from the `log` crate arrives with the target
+        // `log`, and its real target, file and line sit in `log.*` fields.
+        // Normalizing it shows the record like any other event.
         let normalized = event.normalized_metadata();
         let metadata = normalized.as_ref().unwrap_or_else(|| event.metadata());
         // The file layer is built without ANSI, so styling follows the writer
         // rather than whether a terminal happens to be attached.
         let accepts_ansi = writer.has_ansi_escapes();
         if self.timestamps_enabled {
-            let pattern = timestamp_format().pattern();
-            let timestamp = format!("[{}]", clock::wall_clock().format(pattern));
+            let chrono_pattern = timestamp_format().chrono_pattern();
+            let timestamp = format!("[{}]", clock::wall_clock().format(chrono_pattern));
             write!(
                 writer,
                 "{} ",
@@ -405,15 +394,15 @@ where
         event.record(&mut visitor);
         // A message may carry color codes (see `log_block_colored`). They reach
         // only a layer that shows colors - an interactive terminal - and are
-        // stripped for the file layer and for piped output, which the suites read.
+        // stripped for the file layer and for piped output, which the tests read.
         if !accepts_ansi {
             visitor.message = strip_color_codes(&visitor.message);
         }
         // A message with a line break is a block (see `log_block`): its first
-        // line is the heading, which stays on the prefix line as the message,
-        // and the body starts on the next line behind the `│ ` gutter. Wide
-        // tables and trees then keep their full width. The block's closing line
-        // breaks are dropped, so no empty line follows it.
+        // line is the heading, which stays on the line with the time and level
+        // as the message, and the body starts on the next line behind the `│ `
+        // gutter. Wide tables and trees then keep their full width. The block's
+        // closing line breaks are dropped, so no empty line follows it.
         let (heading, body) = match visitor.message.split_once('\n') {
             Some((heading, body)) => (heading, Some(body.trim_end_matches(['\n', '\r']))),
             None => (visitor.message.as_str(), None),
@@ -453,7 +442,7 @@ where
 
 /// `tracing` visitor that collects the message and the structured fields
 /// separately, so every layer can put the message first and the fields after
-/// it, whatever order the callsite declared them in.
+/// it, whatever order the logging call declared them in.
 ///
 /// The terminal and file layers write the two parts into their line, and the
 /// capture layer joins them for the editor console. Sharing the visitor is what
@@ -461,16 +450,16 @@ where
 /// same event: the same fields appear, and a value reads the same way.
 pub(crate) struct StyledFieldVisitor {
     accepts_ansi: bool,
-    /// Drop the `log.*` fields of a bridged `log` record; the normalized
-    /// metadata already carries what they hold.
+    /// Drop the `log.*` fields of a record from the `log` crate; the
+    /// normalized metadata already carries what they hold.
     skip_log_fields: bool,
     message: String,
     fields: String,
 }
 
 impl StyledFieldVisitor {
-    /// A visitor for one event that styles nothing and drops the bridged
-    /// `log.*` fields when the record came through `log`.
+    /// A visitor for one event that styles nothing and drops the `log.*`
+    /// fields of a record from the `log` crate.
     pub(crate) fn plain(skip_log_fields: bool) -> Self {
         Self {
             accepts_ansi: false,
@@ -480,8 +469,8 @@ impl StyledFieldVisitor {
         }
     }
 
-    /// The line a reader sees: the message, then its fields after
-    /// [`FIELD_SEPARATOR`], with a block's fields on its heading line the way
+    /// Returns the line a reader sees: the message, then its fields after
+    /// [`FIELD_SEPARATOR`], with a block's fields on its heading line, the way
     /// the terminal formatter puts them.
     pub(crate) fn into_line(self) -> String {
         if self.fields.is_empty() {
@@ -526,15 +515,15 @@ impl Visit for StyledFieldVisitor {
             self.fields.push(' ');
         }
         // Values keep their `Debug` form, with strings quoted and options shown
-        // as `Some(..)`. The end-to-end suites match on that exact text.
+        // as `Some(..)`. The end-to-end tests match on that exact text.
         let field_name = paint(self.accepts_ansi, field.name(), |text| text.dimmed());
-        let value = format!("{value:?}");
-        let value = if MODULE_FIELD_NAMES.contains(&field.name()) {
-            paint(self.accepts_ansi, &value, |text| text.cyan().bold())
+        let debug_text = format!("{value:?}");
+        let rendered_value = if MODULE_FIELD_NAMES.contains(&field.name()) {
+            paint(self.accepts_ansi, &debug_text, |text| text.cyan().bold())
         } else {
-            value
+            debug_text
         };
-        let _ = write!(self.fields, "{field_name}={value}");
+        let _ = write!(self.fields, "{field_name}={rendered_value}");
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
@@ -558,7 +547,8 @@ impl Visit for StyledFieldVisitor {
 // Subscriber Builder
 // =============================================================================
 
-/// Concrete terminal layer type: the custom formatter over `Stdout`.
+/// Concrete terminal layer type: the custom formatter over the platform's
+/// terminal writer.
 type TerminalLayer = tracing_subscriber::filter::Filtered<
     tracing_subscriber::fmt::Layer<
         Registry,
@@ -603,7 +593,7 @@ type FileLayerArtifacts = (
 /// `profile::*` targets.
 #[derive(Debug, Clone, Default)]
 pub struct TelemetryBuilder {
-    logging: LoggingConfig,
+    terminal_logging: LoggingConfig,
     file_logging: Option<(LoggingConfig, PathBuf)>,
     capture: Option<capture::LogBuffer>,
     tracy_enabled: bool,
@@ -622,7 +612,7 @@ impl TelemetryBuilder {
     /// ```
     pub fn new() -> Self {
         Self {
-            logging: LoggingConfig::default_engine(),
+            terminal_logging: LoggingConfig::default_engine(),
             file_logging: None,
             capture: None,
             tracy_enabled: false,
@@ -642,7 +632,7 @@ impl TelemetryBuilder {
 
     /// Replace the terminal logging configuration.
     pub fn with_logging_config(mut self, logging_config: LoggingConfig) -> Self {
-        self.logging = logging_config;
+        self.terminal_logging = logging_config;
         self
     }
 
@@ -690,11 +680,10 @@ impl TelemetryBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`TelemetryError::InvalidFilter`] or
-    /// [`TelemetryError::InvalidDirective`] when a configured filter cannot be
-    /// parsed, and [`TelemetryError::FileOutput`] when the log file cannot be
-    /// opened. A call made after a failed install returns
-    /// [`TelemetryError::InstallFailed`], which repeats the first failure.
+    /// Returns [`TelemetryError::InstallFailed`] when the install fails, which
+    /// is the case when the log file cannot be opened. The first failure is
+    /// rendered into a message and cached, so this and every later call repeat
+    /// that message.
     ///
     /// # Examples
     ///
@@ -732,7 +721,7 @@ impl TelemetryBuilder {
     /// opened.
     fn install(self) -> Result<TelemetryHandles, TelemetryError> {
         // Step 1: Build the terminal layer with its own reloadable filter.
-        let terminal_filter = self.logging.build_targets();
+        let terminal_filter = self.terminal_logging.build_targets();
         let (terminal_reload, terminal_handle) = reload::Layer::new(terminal_filter);
         let terminal_layer: TerminalLayer = tracing_subscriber::fmt::layer()
             .with_writer(log_output::terminal_writer())
@@ -748,11 +737,11 @@ impl TelemetryBuilder {
                 let file_filter = file_logging_config.build_targets();
                 let (file_reload, file_handle) =
                     reload::Layer::<Targets, TerminalStack>::new(file_filter);
-                let (writer, file_guard) =
+                let (file_writer, file_guard) =
                     log_output::open_file_output(&directory, "engine.log")
                         .map_err(|message| TelemetryError::FileOutput { message })?;
                 let layer: FileLayer = tracing_subscriber::fmt::layer::<TerminalStack>()
-                    .with_writer(writer)
+                    .with_writer(file_writer)
                     .with_ansi(false)
                     .event_format(EngineTerminalFormatter::new())
                     .with_filter(file_reload);
@@ -792,23 +781,23 @@ impl TelemetryBuilder {
             .with(tracy_layer);
         registry.init();
 
-        // Step 6: Bridge the `log` crate into tracing, so a dependency that
+        // Step 6: Send `log` records into tracing too, so a dependency that
         // still logs through `log` (winit, wgpu, notify, ...) reaches the same
-        // layers. A bridged record has the target `log`, so the filters above
-        // cannot select it by crate name. The bridge filters instead: only
-        // warnings and errors pass, because a dependency's info and debug
+        // layers. A bridged record carries the target `log`, so the filters
+        // above cannot pick it out by crate name. The bridge filters instead:
+        // only warnings and errors pass, because a dependency's info and debug
         // chatter (such as symphonia's format probing) is not output the engine
-        // wants, and the targets listed in IGNORED_LOG_TARGETS are dropped. The
-        // bridge is process-wide and installs once; a second attempt only
-        // reports that it is already active.
+        // wants. Targets listed in IGNORED_LOG_TARGETS are dropped as well. The
+        // bridge covers the whole process and installs once; a second attempt
+        // only reports that it is already active.
         let _ = tracing_log::LogTracer::builder()
             .with_max_level(tracing_log::log::LevelFilter::Warn)
             .ignore_all(IGNORED_LOG_TARGETS.iter().copied())
             .init();
 
         Ok(TelemetryHandles {
-            logging_filter: terminal_handle,
-            file_filter: file_handle,
+            terminal_filter_handle: terminal_handle,
+            file_filter_handle: file_handle,
             _file_guard: file_guard,
         })
     }
@@ -821,9 +810,9 @@ impl TelemetryBuilder {
 #[derive(Debug, Clone)]
 pub struct TelemetryHandles {
     /// Reload handle for the terminal logging filter.
-    logging_filter: reload::Handle<Targets, Registry>,
+    terminal_filter_handle: reload::Handle<Targets, Registry>,
     /// Reload handle for the file logging filter, when a file layer exists.
-    file_filter: Option<reload::Handle<Targets, TerminalStack>>,
+    file_filter_handle: Option<reload::Handle<Targets, TerminalStack>>,
     /// Keeps the file writer alive for the app lifetime.
     _file_guard: Option<Arc<FileGuard>>,
 }
@@ -839,7 +828,7 @@ impl TelemetryHandles {
         &self,
         logging_config: &LoggingConfig,
     ) -> Result<(), TelemetryError> {
-        reload_filter(&self.logging_filter, logging_config.build_targets())
+        reload_filter(&self.terminal_filter_handle, logging_config.build_targets())
     }
 
     /// Reload the file logging filter from a [`LoggingConfig`]. Does nothing
@@ -852,10 +841,10 @@ impl TelemetryHandles {
         &self,
         file_logging_config: &LoggingConfig,
     ) -> Result<(), TelemetryError> {
-        let Some(handle) = &self.file_filter else {
+        let Some(file_filter_handle) = &self.file_filter_handle else {
             return Ok(());
         };
-        reload_filter(handle, file_logging_config.build_targets())
+        reload_filter(file_filter_handle, file_logging_config.build_targets())
     }
 }
 
@@ -865,8 +854,8 @@ impl TelemetryHandles {
 
 /// Configuration or installation failures of the telemetry stack.
 ///
-/// Each variant carries the input that failed, or a rendered description of
-/// the failure, so a caller can show a precise message.
+/// Each variant carries a message describing what failed, so a caller can show
+/// it to the user.
 #[derive(Debug, thiserror::Error)]
 pub enum TelemetryError {
     /// A live filter reload failed.
@@ -899,14 +888,46 @@ pub enum TelemetryError {
 // Free Functions
 // =============================================================================
 
+/// Set how every later log line writes its time.
+pub fn set_timestamp_format(format: TimestampFormat) {
+    TIMESTAMP_FORMAT.store(format as u8, Ordering::Relaxed);
+}
+
+/// How log lines currently write their time.
+pub fn timestamp_format() -> TimestampFormat {
+    timestamp_format_from_discriminant(TIMESTAMP_FORMAT.load(Ordering::Relaxed)).unwrap_or_default()
+}
+
+/// Decodes a stored discriminant; `None` for a byte no variant wrote.
+///
+/// The match is exhaustive on purpose: adding a format adds a stored value, and
+/// this is the only place that must learn to read it. A `!= DateTime` test
+/// would quietly report the default instead.
+const fn timestamp_format_from_discriminant(discriminant: u8) -> Option<TimestampFormat> {
+    match discriminant {
+        0 => Some(TimestampFormat::Time),
+        1 => Some(TimestampFormat::DateTime),
+        _ => None,
+    }
+}
+
+/// Set whether every later log line ends with its source location.
+pub fn set_show_source_location(show: bool) {
+    SHOW_SOURCE_LOCATION.store(show, Ordering::Relaxed);
+}
+
+/// Whether log lines currently end with their source location.
+pub fn show_source_location() -> bool {
+    SHOW_SOURCE_LOCATION.load(Ordering::Relaxed)
+}
+
 /// Join a heading and its lines into one multi-line log message.
 ///
-/// The formatter prints a message that contains a line break as a block: the
+/// The formatter prints a message that contains a line break as a block. The
 /// heading stays on the first line as the message, after the time, level and
-/// target and before the fields, and the remaining lines follow at the left
-/// edge, each behind a `│ ` gutter in the timestamp's color. The string ends
-/// with a line break, which the formatter drops, so the next entry follows
-/// directly:
+/// target and before the fields. The remaining lines follow at the left edge,
+/// each behind a `│ ` gutter in the timestamp's color. The string ends with a
+/// line break that the formatter drops, so the next entry follows directly:
 ///
 /// ```text
 /// [21:51:45:003] INFO  engine::hot_reload  Modules to build: | total=1
@@ -985,7 +1006,7 @@ pub fn strip_color_codes(text: &str) -> String {
     if !text.contains('\u{1b}') {
         return text.to_string();
     }
-    let mut plain = String::with_capacity(text.len());
+    let mut plain_text = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         if character == '\u{1b}' && characters.peek() == Some(&'[') {
@@ -997,19 +1018,13 @@ pub fn strip_color_codes(text: &str) -> String {
                 }
             }
         } else {
-            plain.push(character);
+            plain_text.push(character);
         }
     }
-    plain
+    plain_text
 }
 
-/// The prefix every body line of a block carries, drawn in the timestamp's color.
-const BLOCK_GUTTER: &str = "│ ";
-
-/// The column width of the level, padded to the widest name (`ERROR`, `DEBUG`).
-const LEVEL_WIDTH: usize = 5;
-
-/// Severity color mapping owned by the terminal formatter.
+/// Colors one level name for the terminal formatter.
 fn styled_level(level: &Level, accepts_ansi: bool) -> String {
     // Padded to the widest level so the targets line up in a column.
     let padded_level = format!("{:<LEVEL_WIDTH$}", level.as_str());
@@ -1022,22 +1037,10 @@ fn styled_level(level: &Level, accepts_ansi: bool) -> String {
     }
 }
 
-/// Target styling owned by the terminal formatter.
+/// Colors the target for the terminal formatter.
 fn styled_target(target: &str, accepts_ansi: bool) -> String {
     paint(accepts_ansi, target, |text| text.cyan())
 }
-
-/// Field names whose value names a module. Such a value is highlighted so the
-/// module a lifecycle line is about stands out.
-const MODULE_FIELD_NAMES: &[&str] = &["module", "extension"];
-
-/// `log` targets the bridge drops, each with the reason it is noise.
-///
-/// - `wgpu_hal::vulkan::conv`: wgpu warns `Unrecognized present mode
-///   1000361000` on every surface query when the driver offers
-///   `VK_PRESENT_MODE_FIFO_LATEST_READY_EXT`, which it does not know yet and
-///   skips. The module only logs such unknown-value notices.
-const IGNORED_LOG_TARGETS: &[&str] = &["wgpu_hal::vulkan::conv"];
 
 /// Applies `style` to `text` when the writer accepts ANSI escapes and the
 /// process writes to a terminal, and returns the text unchanged otherwise.
@@ -1045,7 +1048,7 @@ const IGNORED_LOG_TARGETS: &[&str] = &["wgpu_hal::vulkan::conv"];
 /// Both halves are needed. The layer knows whether it was built for escapes,
 /// and the terminal layer is always built for them, so on its own it would put
 /// escape codes into a log that was redirected to a file - which is what the
-/// suites read and match on.
+/// tests read and match on.
 fn paint(accepts_ansi: bool, text: &str, style: impl FnOnce(&str) -> StyledText) -> String {
     if accepts_ansi && should_colour() {
         style(text).to_ansi_string()
@@ -1064,10 +1067,10 @@ fn paint(accepts_ansi: bool, text: &str, style: impl FnOnce(&str) -> StyledText)
 /// Returns [`TelemetryError::Reload`] when the subscriber refuses the new
 /// filter; the old filter stays active.
 fn reload_filter<S>(
-    handle: &reload::Handle<Targets, S>,
+    reload_handle: &reload::Handle<Targets, S>,
     filter: Targets,
 ) -> Result<(), TelemetryError> {
-    handle
+    reload_handle
         .reload(filter)
         .map_err(|error| TelemetryError::Reload {
             error: error.to_string(),
@@ -1149,7 +1152,7 @@ mod tests {
         let moment = chrono::NaiveDate::from_ymd_opt(2026, 10, 3)
             .and_then(|date| date.and_hms_milli_opt(9, 5, 7, 42))
             .expect("valid date");
-        let render = |format: TimestampFormat| moment.format(format.pattern()).to_string();
+        let render = |format: TimestampFormat| moment.format(format.chrono_pattern()).to_string();
         assert_eq!(render(TimestampFormat::DateTime), "03.10.2026 09:05:07:042");
         assert_eq!(render(TimestampFormat::Time), "09:05:07:042");
 
@@ -1204,7 +1207,7 @@ mod tests {
         );
     }
 
-    /// A multi-line message logs as a block: the heading on the prefix line
+    /// A multi-line message logs as a block: the heading on the first line
     /// before the fields, then the body behind its gutter, with no empty line
     /// after it.
     #[test]
@@ -1229,7 +1232,7 @@ mod tests {
         });
         let output = captured.lock().unwrap().clone();
         let lines: Vec<&str> = output.lines().collect();
-        // Only the start of the prefix line: another test may switch the
+        // Check only the start of the line: another test may switch the
         // process-wide source location on while this one runs.
         assert!(
             lines[0].starts_with("INFO  engine::hot_reload  Modules to build: | total=2"),
@@ -1259,7 +1262,7 @@ mod tests {
 
     /// A layer built for escapes still writes plain text when the process
     /// output is not a terminal, so a redirected log stays matchable by the
-    /// suites.
+    /// tests.
     #[test]
     fn an_ansi_layer_writes_plain_text_without_a_terminal() {
         if should_colour() {
@@ -1291,7 +1294,7 @@ mod tests {
 
     /// A plain block renders exactly: heading inline, body below, nothing
     /// after. Source locations are opt-in and another test may switch them on,
-    /// so the check reads only the start of the prefix line.
+    /// so the check reads only the start of the first line.
     #[test]
     fn terminal_formatter_renders_a_plain_block_exactly() {
         let output = render_plain(|| {
@@ -1309,7 +1312,7 @@ mod tests {
         assert_eq!(lines[1..], ["│ CPU: test", "│ Cores: 4"], "{output}");
     }
 
-    /// A coloured heading reaches a plain layer as plain text on the prefix
+    /// A coloured heading reaches a plain layer as plain text on the first
     /// line.
     #[test]
     fn terminal_formatter_renders_a_colored_block_heading_inline() {
@@ -1329,8 +1332,8 @@ mod tests {
         assert_eq!(lines[1..], ["│ build=1ms"], "{output}");
     }
 
-    /// A message that starts with a line break has no heading: the prefix
-    /// line keeps the fields and the body follows.
+    /// A message that starts with a line break has no heading: the first line
+    /// keeps the fields and the body follows.
     #[test]
     fn terminal_formatter_renders_a_headless_block() {
         let output = render_plain(|| {
@@ -1538,7 +1541,7 @@ mod tests {
             .with_file_output(LoggingConfig::new(), &directory)
             .init()
             .expect("telemetry install should succeed");
-        assert!(handles.file_filter.is_some());
+        assert!(handles.file_filter_handle.is_some());
 
         // A second configuration reloads both layers.
         let narrower =

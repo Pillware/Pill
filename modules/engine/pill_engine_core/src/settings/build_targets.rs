@@ -1,31 +1,33 @@
-//! Build targets: the per-build overrides a project writes, and the layers one
-//! build resolves.
+//! Build targets: the per-build overrides a project writes, and the layers that
+//! one build resolves.
 //!
 //! # Responsibilities
 //!
 //! - Reads `build_target_overrides:` ([`BuildTargetOverrides`]): the three
-//!   frontends, each with the settings every build of it shares (`general:`)
-//!   and one document per named target (`targets:`).
-//! - Holds one project file as a base document plus its overrides
+//!   frontends, each holding the settings every build of it shares
+//!   (`general:`) and one document per named target (`targets:`).
+//! - Holds one project file as a base document plus the overrides beside it
 //!   ([`ProjectSettingsDocument`]).
-//! - Names a build ([`BuildTargetId`]): a frontend, and the target's name when
-//!   one is selected, spelled `<frontend>` or `<frontend>.<name>`.
-//! - Reads the `device:` entry ([`DeviceSettings`]) that a device build writes,
-//!   which picks the board folder the build resolves against.
+//! - Names a build ([`BuildTargetId`]): a frontend, plus the target's name when
+//!   one is selected. The spelling is `<frontend>` or `<frontend>.<name>`.
+//! - Reads the `device:` entry ([`DeviceSettings`]) that a device build writes.
+//!   That entry picks the board folder the build resolves against.
 //!
 //! # Design
 //!
-//! An overlay is a sparse settings tree, so it is a [`SettingsDocument`] like
-//! any other file: `host:`, `engine:`, `editor:` and `modules:` mean there what
-//! they mean in the base file, and the resolution merges them key by key.
-//! What this module adds is the structure around them - which frontend a
-//! document belongs to, which target, and the `device:` entry only a device
-//! build may write - and the refusals for the shape that came before
-//! `build_target_overrides:`.
+//! An overlay is a settings document that sets only some of its keys, so it is
+//! a [`SettingsDocument`] like any other file. `host:`, `engine:`, `editor:`
+//! and `modules:` mean under an overlay what they mean in the base file, and
+//! the resolution merges the two key by key.
 //!
-//! Nothing here reads a file: a caller hands in the parsed YAML, and the board
-//! lookup that turns `device.board` into a document sits with the host, which
-//! knows where the engine's board folders are.
+//! What this module adds is the structure around those documents: which
+//! frontend a document belongs to, which target, and the `device:` entry that
+//! only a device build may write. It also refuses the file shapes that would
+//! give one thing two spellings, such as a top-level `targets:`.
+//!
+//! Nothing here reads a file: a caller hands in the parsed YAML. The lookup
+//! that turns `device.board` into a document lives in the host, because the
+//! host knows where the engine's board folders are.
 
 // Standard library
 use std::fmt;
@@ -40,7 +42,8 @@ use super::project::{SettingsDocument, SettingsDocumentError};
 /// The key that holds a project's per-build overrides.
 pub const BUILD_TARGET_OVERRIDES_KEY: &str = "build_target_overrides";
 
-/// The key the old shape wrote its targets under. Refused, never read.
+/// The `targets:` key: one frontend's named targets live under it, and a
+/// top-level `targets:` is refused.
 pub const LEGACY_TARGETS_KEY: &str = "targets";
 
 /// The entry a device build writes to name its board.
@@ -49,15 +52,15 @@ pub const DEVICE_ENTRY: &str = "device";
 /// The two keys a frontend section holds.
 pub const FRONTEND_SECTION_KEYS: [&str; 2] = ["general", "targets"];
 
-/// The name a target may not take: it already means the frontend's shared
-/// settings.
+/// The name a target may not take, because it already means the frontend's
+/// shared settings.
 pub const GENERAL_SECTION: &str = "general";
 
 // =============================================================================
 // Frontend
 // =============================================================================
 
-/// The frontend a build runs on: the three kinds of artifact a project makes.
+/// The frontend a build runs on, one for each kind of artifact a project makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Frontend {
     /// A native program and the development host: the default build.
@@ -69,7 +72,7 @@ pub enum Frontend {
 }
 
 impl Frontend {
-    /// Every frontend, in the order the documentation names them.
+    /// Every frontend, in the order a generated settings file lists them.
     pub const ALL: [Frontend; 3] = [Frontend::Standalone, Frontend::Web, Frontend::Embedded];
 
     /// The frontend's name, which is also its key under
@@ -100,12 +103,12 @@ impl fmt::Display for Frontend {
 // BuildTargetId
 // =============================================================================
 
-/// One build a project can resolve for: a frontend, and a named target under
-/// it when one is selected.
+/// One build a project can make: a frontend, and a named target under it when
+/// one is selected.
 ///
-/// A build is spelled `<frontend>` for the frontend's shared settings or
-/// `<frontend>.<name>` for one named target, which is the spelling a `--build-target`
-/// argument takes.
+/// A build is written `<frontend>` for the frontend's shared settings, or
+/// `<frontend>.<name>` for one named target. That is the spelling a
+/// `--build-target` argument takes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BuildTargetId {
     /// The frontend this build runs on.
@@ -124,31 +127,31 @@ impl BuildTargetId {
     ///
     /// # Errors
     ///
-    /// Returns a message naming the spelling, the frontend it should start
-    /// with, or the empty target name after the dot.
+    /// Returns a message when the spelling does not start with a frontend, when
+    /// nothing follows the dot, or when the target is named `general`.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let text = text.trim();
-        let (frontend, name) = match text.split_once('.') {
-            Some((frontend, name)) => (frontend, Some(name)),
-            None => (text, None),
+        let spelling = text.trim();
+        let (frontend_name, target_name) = match spelling.split_once('.') {
+            Some((frontend_name, target_name)) => (frontend_name, Some(target_name)),
+            None => (spelling, None),
         };
-        let Some(frontend) = Frontend::parse(frontend) else {
+        let Some(frontend) = Frontend::parse(frontend_name) else {
             return Err(format!(
-                "`{text}` does not name a frontend; a build target is `{}`, `{}`, `{}`, or one \
-                 of them followed by `.<target>`",
+                "`{spelling}` does not name a frontend; a build target is `{}`, `{}`, `{}`, or \
+                 one of them followed by `.<target>`",
                 Frontend::Standalone.as_str(),
                 Frontend::Web.as_str(),
                 Frontend::Embedded.as_str()
             ));
         };
-        let name = match name {
+        let name = match target_name {
             Some(name) if name.trim().is_empty() => {
-                return Err(format!("`{text}` names no target after the dot"));
+                return Err(format!("`{spelling}` names no target after the dot"));
             }
             Some(name) => {
                 if name == GENERAL_SECTION {
                     return Err(format!(
-                        "`{text}` names `{GENERAL_SECTION}`, which is the frontend's shared \
+                        "`{spelling}` names `{GENERAL_SECTION}`, which is the frontend's shared \
                          settings; write `{frontend}` for those"
                     ));
                 }
@@ -209,8 +212,8 @@ pub struct DeviceSettings {
 }
 
 impl DeviceSettings {
-    /// The limit a build applies when the project names none, matching the
-    /// gate the shipping build has always enforced.
+    /// The limit a build applies when the project names none: the same 90% the
+    /// shipping build enforces.
     pub const DEFAULT_FLASH_USE_LIMIT_PERCENT: u8 = 90;
 
     /// The board this build is for, when it names one.
@@ -291,8 +294,10 @@ impl DeviceSettings {
 // Overlay
 // =============================================================================
 
-/// One layer a project writes for a frontend or a target: its settings, and
-/// for a device build the `device:` entry that picks its board.
+/// One layer a project writes for a frontend or a target.
+///
+/// It holds the layer's settings, plus the `device:` entry a device build
+/// writes, which picks that build's board.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Overlay {
     /// The settings this layer sets.
@@ -322,7 +327,8 @@ impl Overlay {
         self.settings.is_empty() && self.device.is_empty()
     }
 
-    /// Reads one layer, which must be a mapping of settings.
+    /// Reads one layer: a mapping of settings, or null for a layer that sets
+    /// nothing.
     fn from_yaml_value(
         path: &str,
         frontend: Frontend,
@@ -346,10 +352,10 @@ impl Overlay {
         }
         // Step 2: keys that would restructure the file instead of setting
         // values.
-        for key in [BUILD_TARGET_OVERRIDES_KEY, LEGACY_TARGETS_KEY] {
-            if mapping.contains_key(serde_norway::Value::String(key.to_string())) {
+        for restructuring_key in [BUILD_TARGET_OVERRIDES_KEY, LEGACY_TARGETS_KEY] {
+            if mapping.contains_key(serde_norway::Value::String(restructuring_key.to_string())) {
                 return Err(SettingsDocumentError::new(format!(
-                    "{path}.{key}: overrides do not nest; write the build under \
+                    "{path}.{restructuring_key}: overrides do not nest; write the build under \
                      `{BUILD_TARGET_OVERRIDES_KEY}:` at the top of the file"
                 )));
             }
@@ -543,19 +549,20 @@ impl BuildTargetOverrides {
         self.frontends.is_empty()
     }
 
-    /// The board the selected build resolves with, taken from the
-    /// `device:` entry of the target's overlay, or of its frontend's shared
-    /// overlay when the target names none.
+    /// The board the selected build uses.
+    ///
+    /// It comes from the target's own `device:` entry, or from the frontend's
+    /// shared `device:` entry when the target names no board.
     pub fn board(&self, target: &BuildTargetId) -> Option<&str> {
         if target.frontend() != Frontend::Embedded {
             return None;
         }
         let overrides = self.frontend(Frontend::Embedded)?;
-        let named = target
+        let target_board = target
             .name()
             .and_then(|name| overrides.target(name))
             .and_then(|overlay| overlay.device().board());
-        named.or_else(|| overrides.general().device().board())
+        target_board.or_else(|| overrides.general().device().board())
     }
 
     /// The flash limit the selected build applies.
@@ -563,13 +570,13 @@ impl BuildTargetOverrides {
         if target.frontend() != Frontend::Embedded {
             return DeviceSettings::DEFAULT_FLASH_USE_LIMIT_PERCENT;
         }
-        let named = self.frontend(Frontend::Embedded).and_then(|overrides| {
+        let target_flash_limit = self.frontend(Frontend::Embedded).and_then(|overrides| {
             target
                 .name()
                 .and_then(|name| overrides.target(name))
                 .and_then(|overlay| overlay.device().flash_use_limit_percent)
         });
-        named
+        target_flash_limit
             .or_else(|| {
                 self.frontend(Frontend::Embedded)
                     .and_then(|overrides| overrides.general().device().flash_use_limit_percent)
@@ -608,12 +615,12 @@ impl BuildTargetOverrides {
                     "{BUILD_TARGET_OVERRIDES_KEY}.{name}: the frontend is declared twice"
                 )));
             }
-            let section = FrontendOverrides::from_yaml_value(
+            let frontend_overrides = FrontendOverrides::from_yaml_value(
                 &format!("{BUILD_TARGET_OVERRIDES_KEY}.{name}"),
                 frontend,
                 item,
             )?;
-            overrides.frontends.push((frontend, section));
+            overrides.frontends.push((frontend, frontend_overrides));
         }
         Ok(overrides)
     }
@@ -643,9 +650,9 @@ impl ProjectSettingsDocument {
     ///
     /// # Errors
     ///
-    /// Returns a message when the text is not valid YAML, when the top level
-    /// is not a mapping, when an overlay is malformed, or when the file still
-    /// uses the `targets:` shape.
+    /// Returns a message when the text is not valid YAML, when the top level is
+    /// not a mapping, when the file writes a top-level `targets:` or `device:`,
+    /// or when an overlay is malformed.
     pub fn from_yaml_text(text: &str) -> Result<Self, SettingsDocumentError> {
         let value: serde_norway::Value = serde_norway::from_str(text)
             .map_err(|error| SettingsDocumentError::new(format!("not valid YAML: {error}")))?;
@@ -656,8 +663,8 @@ impl ProjectSettingsDocument {
     ///
     /// # Errors
     ///
-    /// Returns a message when the value is not a mapping, when an overlay is
-    /// malformed, or when the file still uses the `targets:` shape.
+    /// Returns a message when the value is not a mapping, when the file writes
+    /// a top-level `targets:` or `device:`, or when an overlay is malformed.
     pub fn from_yaml_value(value: serde_norway::Value) -> Result<Self, SettingsDocumentError> {
         if value.is_null() {
             return Ok(Self::empty());
@@ -667,8 +674,9 @@ impl ProjectSettingsDocument {
                 "the top level is not a mapping of settings",
             ));
         };
-        // Step 1: the shape the file has to use now. `targets:` was replaced,
-        // and a shim would let a project keep two spellings of one thing.
+        // Step 1: the shape the file has to use. A top-level `targets:` is
+        // refused, because accepting it would let a project keep two spellings
+        // of one thing.
         if mapping.contains_key(serde_norway::Value::String(LEGACY_TARGETS_KEY.to_string())) {
             return Err(SettingsDocumentError::new(format!(
                 "`{LEGACY_TARGETS_KEY}:` was replaced by `{BUILD_TARGET_OVERRIDES_KEY}:`, which \
@@ -843,12 +851,12 @@ build_target_overrides:
 "#,
         )
         .expect("a valid file");
-        let embedded = file
+        let embedded_overrides = file
             .overrides()
             .frontend(Frontend::Embedded)
             .expect("the embedded section");
-        assert!(!embedded.general().is_empty());
-        assert!(embedded.target("c6").is_some());
+        assert!(!embedded_overrides.general().is_empty());
+        assert!(embedded_overrides.target("c6").is_some());
 
         let error = project("build_target_overrides:\n  web:\n    settings: {}\n")
             .expect_err("an unknown section");
@@ -874,14 +882,16 @@ build_target_overrides:
         assert!(error.message.contains("device"), "{}", error.message);
         assert!(error.message.contains("embedded"), "{}", error.message);
 
-        let error = project(
+        let standalone_error = project(
             "build_target_overrides:\n  standalone:\n    general:\n      device: { board: xiao_esp32c6 }\n",
         )
         .expect_err("a host build with a board");
         assert!(
-            error.message.contains("standalone.general.device"),
+            standalone_error
+                .message
+                .contains("standalone.general.device"),
             "{}",
-            error.message
+            standalone_error.message
         );
 
         let file = project(
@@ -927,9 +937,12 @@ build_target_overrides:
         )
         .expect("a valid file");
         let c6 = BuildTargetId::parse("embedded.c6").expect("a spelling");
-        let other = BuildTargetId::parse("embedded.other").expect("a spelling");
+        let unknown_target = BuildTargetId::parse("embedded.other").expect("a spelling");
         assert_eq!(file.overrides().flash_use_limit_percent(&c6), 75);
-        assert_eq!(file.overrides().flash_use_limit_percent(&other), 90);
+        assert_eq!(
+            file.overrides().flash_use_limit_percent(&unknown_target),
+            90
+        );
 
         let error = project(
             "build_target_overrides:\n  embedded:\n    general:\n      device: { flash_use_limit_percent: 120 }\n",

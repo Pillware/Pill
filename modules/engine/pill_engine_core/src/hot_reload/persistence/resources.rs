@@ -2,22 +2,23 @@
 //!
 //! # Responsibilities
 //!
-//! - Defines [`ResourceSnapshot`], the flat `(name, payload)` capture of
-//!   resource values, and [`PersistResourceManifestEntry`], the registration
-//!   view the reload transaction compares across the swap.
-//! - Owns the resource restore path: a Rust resource's payload goes back
-//!   through the restore function registered for its name, and a foreign
-//!   resource's bytes are stored as they are.
-//! - Runs the resource half of the reload migration: reads a reshaped value
-//!   through the retiring generation's serializer and writes it back through
-//!   the arriving one.
+//! - Defines [`ResourceSnapshot`], the flat `(name, payload)` list of resource
+//!   values captured at one moment, and [`PersistResourceManifestEntry`], the
+//!   registration details the reload compares across the swap.
+//! - Owns the resource restore path. A Rust resource's payload goes back
+//!   through the restore function registered for its name, and a resource
+//!   declared by another language has its bytes copied back unchanged.
+//! - Runs the resource side of the reload migration. A reshaped value is read
+//!   with the retiring generation's serializer and written back with the
+//!   arriving one.
 //!
 //! # Design
 //!
-//! A resource is a singleton, so unlike components there is no entity to group
-//! by, and the snapshot is a flat list sorted by name. Sorting makes a snapshot
-//! reproducible: hash-map order is not, and a snapshot that differs between two
-//! identical runs cannot be diffed, compared or used as a test fixture.
+//! A resource is a singleton, so unlike a component there is no entity to
+//! group by, and the snapshot is a flat list sorted by name. Sorting makes two
+//! runs produce the same snapshot. The order of a hash map changes from run to
+//! run, and a snapshot that differs between two identical runs cannot be
+//! diffed, compared or used as a test fixture.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -31,9 +32,9 @@ use super::*;
 /// Resource values captured at one point in time.
 ///
 /// Each value is keyed by name, like every other persistence payload. A
-/// [`ResourceId::Native`] is a `TypeId`, and no other process, and no later
-/// build of this one, produces the same `TypeId`; the name is the part that can
-/// outlive the process.
+/// [`ResourceId::Native`] is a `TypeId`, and the next build of the same type
+/// gets a different one, so the name is the only part that can outlive the
+/// process.
 ///
 /// The list is flat rather than nested: a resource is a singleton, so there is
 /// no entity to group by.
@@ -72,6 +73,10 @@ impl ResourceSnapshot {
     }
 }
 
+// =============================================================================
+// PersistResourceManifestEntry
+// =============================================================================
+
 /// One persistable resource registration, as the reload transaction sees it.
 ///
 /// Captured before the swap by [`World::persist_resource_manifest`] so the pass
@@ -83,8 +88,8 @@ impl ResourceSnapshot {
 pub struct PersistResourceManifestEntry {
     /// The id this resource was registered under when the entry was captured.
     pub resource_id: ResourceId,
-    /// The name the resource is recorded under; a snapshot and a reload match
-    /// on it.
+    /// The name the resource is recorded under. A snapshot and a reload match
+    /// values by this name.
     pub type_name: String,
     /// Structural hash of the shape this generation declared.
     pub schema_hash: u64,
@@ -98,33 +103,32 @@ pub struct PersistResourceManifestEntry {
 // =============================================================================
 //
 // A resource is a singleton, so there is no archetype to walk and no row to
-// update for each entity. A snapshot is one payload per registered resource,
+// update for each entity. A snapshot holds one payload per registered resource,
 // keyed by the name both generations agree on.
 //
-// Migration is what makes this safe and not merely convenient.
-// `rehome_resources` gives a live resource a fresh function table across a
-// reload but leaves its bytes alone, so a resource whose shape changed would be
-// read as the new type unless something migrates it.
-// `migrate_changed_persistable_resources` is that step, the resource twin of the
-// component migration the reload transaction runs.
+// Migration is what makes this safe. `rehome_resources` gives a live resource a
+// fresh function table across a reload but leaves its bytes alone, so a
+// resource whose shape changed would be read as the new type unless something
+// migrates it. `migrate_changed_persistable_resources` is that step, the
+// resource version of the component migration the reload transaction runs.
 
 impl World {
     /// Register a resource that survives snapshot, restore and reload.
     ///
     /// This is the resource counterpart of
-    /// [`Self::register_persistable_component`]. It is a registration call
-    /// rather than a derive attribute because resources have no derive: a
-    /// resource is declared with `impl Resource` and registered by hand, so
-    /// turning persistence on is one more call at the same place.
+    /// [`Self::register_persistable_component`]. Persistence is turned on by
+    /// this call rather than by a derive attribute, because resources have no
+    /// derive: a resource is declared with `impl Resource` and registered by
+    /// hand, so this is one more call at the same place.
     ///
     /// Registering is what opts a resource in. A resource registered with
     /// [`Self::register_resource`] alone never appears in a snapshot, just as a
     /// component registered with [`Self::register_component`] alone never does.
     ///
     /// `T` must implement `Serialize + DeserializeOwned + Default`, for the same
-    /// reason a persistable component must: the value crosses between two shapes
-    /// of the type as JSON, and `Default` supplies the fields a snapshot written
-    /// before those fields existed cannot carry.
+    /// reason a persistable component must. The value crosses between two
+    /// shapes of the type as JSON, and `Default` supplies the fields a snapshot
+    /// written before those fields existed cannot carry.
     pub fn register_persistable_resource<T>(&mut self)
     where
         T: Resource + Serialize + DeserializeOwned + Default,
@@ -142,8 +146,8 @@ impl World {
     /// Register a persistable resource under a persistence name you choose.
     ///
     /// The name is the only thing a snapshot and a reload match on, so pinning
-    /// it separates save compatibility from the Rust type: renaming the type,
-    /// or the crate it lives in, then costs nothing. The foreign registration
+    /// it makes saved data independent of the Rust type. Renaming the type, or
+    /// the crate it lives in, then costs nothing. The foreign registration
     /// takes a name for the same reason: a resource declared by another
     /// language has no Rust type to derive one from.
     ///
@@ -157,10 +161,10 @@ impl World {
         T: Resource + Serialize + DeserializeOwned + Default,
     {
         // Step 1: Register the type itself first, because that call decides
-        // whether the claim is accepted. When another type already owns the
-        // name, the entries below must not be written: a refused generation
-        // that kept a serializer and a restorer could still read and overwrite
-        // the live value through its own code.
+        // whether the name is granted to this type. When another type already
+        // owns the name, the entries below must not be written: a refused
+        // generation that kept a serializer and a restorer could still read and
+        // overwrite the live value through its own code.
         let id = ResourceId::of::<T>();
         if !self.register_resource_claiming::<T>() {
             return;
@@ -185,8 +189,9 @@ impl World {
             self.persist_resource_serializers.remove(&stale_id);
         }
 
-        // Step 3: Record the serializer, the restorer and the schema hash for
-        // this name.
+        // Step 3: Record what saving and loading this registration needs. The
+        // serializer is stored under the id, and the restorer and the schema
+        // hash are stored under the name.
         self.persist_resource_serializers
             .insert(id, serialize_resource::<T> as SerializeResourceFn);
         self.persist_resource_restorers.insert(
@@ -246,50 +251,51 @@ impl World {
 
     /// Capture the value of every persistable resource.
     ///
-    /// A resource with no value stored yet is absent rather than written as
-    /// null: a snapshot records what the world held, and "never inserted" is
+    /// A resource with no value stored yet is left out rather than written as
+    /// null. A snapshot records what the world held, and "never inserted" is
     /// not a value. Restoring such a snapshot leaves the resource as whatever
     /// the loading generation inserts for it.
     #[must_use]
     pub fn snapshot_resources(&self) -> ResourceSnapshot {
-        let mut entries = Vec::new();
+        let mut snapshot_entries = Vec::new();
         for (id, resource) in &self.resources {
             let Some(type_name) = self.persist_resource_names.get(id) else {
                 continue;
             };
             // A foreign payload is captured byte for byte. There is no Rust
             // type to ask and nothing to interpret, so the bytes go in as a
-            // JSON array of numbers. That is the same rule the descriptor
-            // component codec applies to an opaque field: keep what you cannot
-            // read.
+            // JSON array of numbers. The component field codec keeps a field it
+            // cannot read the same way: the bytes go back as they came.
             if resource.is_foreign() {
-                entries.push((type_name.clone(), serialize_foreign_resource(resource)));
+                snapshot_entries.push((type_name.clone(), serialize_foreign_resource(resource)));
                 continue;
             }
             let Some(serialize) = self.persist_resource_serializers.get(id) else {
                 continue;
             };
             if let Some(bytes) = serialize(self) {
-                entries.push((type_name.clone(), bytes));
+                snapshot_entries.push((type_name.clone(), bytes));
             }
         }
-        // Sort the entries so a snapshot is reproducible: hash-map order is
-        // not, and a snapshot that differs between two identical runs cannot be
-        // diffed, compared or used as a test fixture.
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        // Sort the entries so a snapshot is reproducible. The iteration order
+        // of a hash map is not, and a snapshot that differs between two
+        // identical runs cannot be diffed, compared or used as a test fixture.
+        snapshot_entries.sort_by(|left, right| left.0.cmp(&right.0));
         info!(
             target: telemetry_target::HOT_RELOAD,
             "[persistence] Snapshotting {} resource(s)",
-            entries.len(),
+            snapshot_entries.len(),
         );
-        ResourceSnapshot { entries }
+        ResourceSnapshot {
+            entries: snapshot_entries,
+        }
     }
 
     /// Restore resource values captured by [`Self::snapshot_resources`].
     ///
     /// A resource the loading generation does not declare is skipped, just as a
-    /// component type the project stopped declaring is skipped: a snapshot
-    /// records what was there, it does not ask for it to be recreated.
+    /// component type the project stopped declaring is skipped. A snapshot
+    /// records what was there and does not ask for it to be recreated.
     pub fn restore_resources(&mut self, snapshot: &ResourceSnapshot) {
         let mut restored_count = 0usize;
         let mut skipped_count = 0usize;
@@ -318,7 +324,7 @@ impl World {
     /// Write a foreign resource's bytes back, when this generation declares it.
     ///
     /// Returns whether the payload was accepted. A payload whose size disagrees
-    /// with the current declaration is refused, not padded: foreign bytes carry
+    /// with the current declaration is refused, not padded. Foreign bytes carry
     /// no field names, so a shorter or longer payload cannot be fitted to the
     /// live layout without a migration, and only the declaring language can
     /// describe one.
@@ -352,7 +358,7 @@ impl World {
     /// [`Self::persist_type_manifest`].
     #[must_use]
     pub fn persist_resource_manifest(&self) -> Vec<PersistResourceManifestEntry> {
-        let mut entries: Vec<PersistResourceManifestEntry> = self
+        let mut manifest_entries: Vec<PersistResourceManifestEntry> = self
             .persist_resource_names
             .iter()
             .filter_map(|(id, type_name)| {
@@ -364,8 +370,8 @@ impl World {
                 })
             })
             .collect();
-        entries.sort_by(|left, right| left.type_name.cmp(&right.type_name));
-        entries
+        manifest_entries.sort_by(|left, right| left.type_name.cmp(&right.type_name));
+        manifest_entries
     }
 
     /// Migrate every persistable resource whose schema changed across a reload.
@@ -397,7 +403,7 @@ impl World {
         for entry in previous_manifest {
             let current_hash = self.persist_resource_schema_hashes.get(&entry.type_name);
             // A name this generation does not know means the resource was
-            // dropped, not reshaped; `drop_resources` handles that case. An
+            // dropped, not reshaped, and `drop_resources` handles that case. An
             // equal hash means the stored bytes are still valid under the new
             // type, so the resource is left alone.
             let Some(&current_hash) = current_hash else {
@@ -445,14 +451,15 @@ impl World {
 
 /// Compute the schema hash for one persistable resource type.
 ///
-/// It works like [`calculate_schema_hash`] but leaves out the field-layout
-/// fold, which has no resource counterpart: a Rust resource is not stored in a
-/// typed column and declares no field table. A shared resource that does
-/// declare a field layout publishes it as [`Resource::shared_schema_hash`], and
-/// the claim check compares that hash separately. The two hashes are
-/// deliberately different numbers: one checks that two artifacts agree about a
-/// layout, the other decides whether a value has to be migrated after a
-/// rebuild.
+/// It works like [`calculate_schema_hash`] but leaves out the declared field
+/// layout, because a resource has no such layout to hash. A resource is not
+/// stored in a typed column and declares no field table. A shared resource that
+/// does declare one publishes it as [`Resource::shared_schema_hash`], and the
+/// registration check compares that hash separately.
+///
+/// The two hashes are different numbers on purpose. One shows that two
+/// artifacts agree about a layout, and the other decides whether a value has to
+/// be migrated after a rebuild.
 pub(super) fn calculate_resource_schema_hash<T>() -> u64
 where
     T: Resource + Serialize + Default,
@@ -496,9 +503,9 @@ where
 ///
 /// The snapshot payload is merged over a default instance, so a field added
 /// since the snapshot arrives with its default value and a field removed since
-/// is ignored. That is the same name-matched reconciliation
-/// [`deserialize_component`] performs, and it is why a reshaped resource keeps
-/// the parts of its value that still mean something.
+/// is ignored. That is the same merge-by-name that [`deserialize_component`]
+/// performs for a component, and it is why a reshaped resource keeps the parts
+/// of its value that still mean something.
 ///
 /// Returns `false` when the payload is not JSON, when `T::default()` cannot be
 /// turned into JSON, or when the merged value does not deserialize into `T`. A
@@ -542,17 +549,17 @@ where
 
 /// Encode a foreign resource's payload as a JSON array of byte values.
 ///
-/// Nothing interprets the bytes here, and nothing needs to: the payload is
-/// plain memory and its layout is all there is to know about it. Writing it as
-/// JSON rather than raw bytes keeps a snapshot in one format, so a reader never
-/// has to know whether a resource is declared in Rust or in another language.
+/// Nothing interprets the bytes here, and nothing needs to. The payload is plain
+/// memory, and its layout is all there is to know about it. Writing it as JSON
+/// rather than raw bytes keeps a snapshot in one format, so a reader never has
+/// to know whether a resource is declared in Rust or in another language.
 pub(super) fn serialize_foreign_resource(resource: &ErasedResource) -> Vec<u8> {
-    let bytes: Vec<serde_json::Value> = resource
+    let byte_values: Vec<serde_json::Value> = resource
         .bytes()
         .iter()
         .map(|byte| serde_json::Value::from(*byte))
         .collect();
-    serde_json::to_vec(&serde_json::Value::Array(bytes)).unwrap_or_else(|_| b"[]".to_vec())
+    serde_json::to_vec(&serde_json::Value::Array(byte_values)).unwrap_or_else(|_| b"[]".to_vec())
 }
 
 /// Decode the byte array [`serialize_foreign_resource`] wrote.

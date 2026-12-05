@@ -2,19 +2,21 @@
 //!
 //! # Responsibilities
 //!
-//! - Prove the whole scene path through the API a project uses: the derive's
-//!   field layouts, [`save_scene`], the `.scene` file and [`load_scene`]. An
-//!   entity reference and a `Handle<Scene>` reference both survive the trip.
+//! - Prove the whole scene round trip through the API a project uses: the
+//!   field layout `#[component]` generates, [`save_scene`], the `.scene` file
+//!   and [`load_scene`]. An entity reference and a `Handle<Scene>` reference
+//!   both survive the trip.
 //! - Check that the import registry maps the `.scene` extension, so a scan of
 //!   a project finds scene files without being given a list of types.
 //!
 //! # Design
 //!
-//! The component comes from `#[component]` and is registered by
-//! [`register_all_components`], the same loop a module's registration uses, so
-//! the scene reads and writes the generated field layout rather than a
-//! hand-written copy. The asset the rider references is itself a scene file,
-//! so the file proves that one scene can name another.
+//! The test declares its component with `#[component]` and registers it
+//! through [`register_all_components`], the same call a module's registration
+//! makes. So the scene reads and writes the field layout the attribute
+//! generated, not a hand-written copy. The asset the rider references is
+//! itself a scene file, so the file also proves that one scene can name
+//! another.
 
 // Standard library
 use std::path::{Path, PathBuf};
@@ -31,10 +33,9 @@ use pill_engine::{
 // Test Types
 // =============================================================================
 
-/// A rider, the component the test saves: it names the entity it rides, the
-/// prop scene that goes with it, and its weight.
+/// A rider, the component the test saves.
 ///
-/// The three fields are one of each kind a scene has to save: an entity
+/// The three fields cover the kinds of value a scene has to carry: an entity
 /// reference, an asset reference and a plain number.
 #[component]
 #[repr(C)]
@@ -50,8 +51,8 @@ pub struct Rider {
 
 /// A temporary directory that stands in for the project's asset folder.
 ///
-/// Creating it mounts it as the asset directory; dropping it deletes it, so a
-/// run leaves no files behind.
+/// Creating the directory mounts it as the project's asset directory.
+/// Dropping it deletes the directory, so a test run leaves no files behind.
 struct ScratchDirectory {
     root_path: PathBuf,
 }
@@ -112,20 +113,20 @@ fn a_project_scene_saves_and_loads_back_with_its_references() {
 
     // The prop scene the rider references. An empty document is a valid
     // scene, so the file only needs a fresh guid.
-    let prop_guid = AssetGuid::random().expect("a fresh guid");
-    let prop = render_standalone::<Scene>(prop_guid, &SceneDocument::default())
+    let prop_scene_guid = AssetGuid::random().expect("a fresh guid");
+    let prop_scene_bytes = render_standalone::<Scene>(prop_scene_guid, &SceneDocument::default())
         .expect("an empty scene renders");
-    scratch_directory.write("props/scenery.scene", &prop);
+    scratch_directory.write("props/scenery.scene", &prop_scene_bytes);
 
     // Step 1: build the world that holds the rider, and save it to a file.
-    let scene_guid = {
+    let saved_scene_guid = {
         let mut engine = engine_with_project();
-        let prop = {
-            let assets = engine
+        let prop_scene_asset = {
+            let asset_manager = engine
                 .world_mut()
                 .get_resource_mut::<AssetManager>()
                 .expect("an engine owns an asset manager");
-            assets
+            asset_manager
                 .import_standalone::<Scene>(Path::new("props/scenery.scene"))
                 .expect("the prop scene loads")
         };
@@ -141,7 +142,7 @@ fn a_project_scene_saves_and_loads_back_with_its_references() {
             .with_id(hero_id)
             .with(Rider {
                 mount,
-                prop: prop.handle,
+                prop: prop_scene_asset.handle,
                 weight: 0.75,
             })
             .build()
@@ -153,27 +154,28 @@ fn a_project_scene_saves_and_loads_back_with_its_references() {
             .expect("an engine owns an import registry")
             .clone();
         let world = engine.world();
-        let assets = world
+        let asset_manager = world
             .get_resource::<AssetManager>()
             .expect("an engine owns an asset manager");
-        let (document, report) = save_scene(world, assets, &registry, None);
+        let (scene_document, save_report) = save_scene(world, asset_manager, &registry, None);
         assert!(
-            report.skipped_fields.is_empty(),
+            save_report.skipped_fields.is_empty(),
             "every field of the rider is representable: {:?}",
-            report.skipped_fields
+            save_report.skipped_fields
         );
-        assert_eq!(report.components, 1, "only the rider's component");
-        assert_eq!(document.entities.len(), 2);
+        assert_eq!(save_report.components, 1, "only the rider's component");
+        assert_eq!(scene_document.entities.len(), 2);
 
-        let scene_guid = AssetGuid::random().expect("a fresh guid");
-        let bytes = render_standalone::<Scene>(scene_guid, &document).expect("the scene renders");
-        scratch_directory.write("scenes/main.scene", &bytes);
-        scene_guid
+        let saved_scene_guid = AssetGuid::random().expect("a fresh guid");
+        let scene_bytes = render_standalone::<Scene>(saved_scene_guid, &scene_document)
+            .expect("the scene renders");
+        scratch_directory.write("scenes/main.scene", &scene_bytes);
+        saved_scene_guid
     };
 
     // Step 2: a fresh engine of the same project reads the file back.
     let mut engine = engine_with_project();
-    let database = {
+    let asset_database = {
         let registry = engine
             .world()
             .get_resource::<ImportRegistry>()
@@ -181,43 +183,43 @@ fn a_project_scene_saves_and_loads_back_with_its_references() {
         AssetDatabase::from_directory(&scratch_directory.root_path, registry)
     };
     let scene = {
-        let assets = engine
+        let asset_manager = engine
             .world_mut()
             .get_resource_mut::<AssetManager>()
             .expect("an engine owns an asset manager");
-        let imported_scene = assets
+        let imported_scene = asset_manager
             .import_standalone::<Scene>(Path::new("scenes/main.scene"))
             .expect("the scene file loads");
         assert_eq!(
             imported_scene.guid,
-            Some(scene_guid),
+            Some(saved_scene_guid),
             "the file keeps the guid it was saved with"
         );
-        assets
+        asset_manager
             .get(imported_scene.handle)
             .expect("the scene asset is live")
             .clone()
     };
-    let report = load_scene(&mut engine, &database, scene.document());
-    assert_eq!(report.entities, 2);
-    assert_eq!(report.components, 1);
+    let load_report = load_scene(&mut engine, &asset_database, scene.document());
+    assert_eq!(load_report.entities, 2);
+    assert_eq!(load_report.components, 1);
     assert!(
-        report.unknown_components.is_empty(),
+        load_report.unknown_components.is_empty(),
         "{:?}",
-        report.unknown_components
+        load_report.unknown_components
     );
     assert!(
-        report.skipped_fields.is_empty(),
+        load_report.skipped_fields.is_empty(),
         "{:?}",
-        report.skipped_fields
+        load_report.skipped_fields
     );
-    assert_eq!(report.unresolved_references, 0);
+    assert_eq!(load_report.unresolved_references, 0);
 
     // Step 3: read the saved values back through the components.
     let world = engine.world_mut();
-    let hero = world.entity_by_id(hero_id).expect("the hero came back");
+    let hero_entity = world.entity_by_id(hero_id).expect("the hero came back");
     let rider = *world
-        .get_component::<Rider>(hero)
+        .get_component::<Rider>(hero_entity)
         .expect("the rider component came back");
     assert_eq!(rider.weight, 0.75, "the scalar came back");
     assert_eq!(
@@ -226,17 +228,17 @@ fn a_project_scene_saves_and_loads_back_with_its_references() {
         "the entity reference found the entity the document created"
     );
     assert_ne!(rider.mount, Entity::NULL);
-    let assets = world
+    let asset_manager = world
         .get_resource::<AssetManager>()
         .expect("an engine owns an asset manager");
     assert_eq!(
-        assets.guid_of(rider.prop),
-        Some(prop_guid),
+        asset_manager.guid_of(rider.prop),
+        Some(prop_scene_guid),
         "the scene reference resolved to the prop scene file"
     );
 }
 
-/// The import registry maps the `.scene` extension to the scene type, so a
+/// The import registry maps the `.scene` extension to the scene type. So a
 /// scan of a project's asset directory finds scene files without being given a
 /// list of types to look for.
 #[test]
