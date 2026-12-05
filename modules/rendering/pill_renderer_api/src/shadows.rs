@@ -1,4 +1,5 @@
-//! Whether the frame's shadows are traced with hardware ray tracing.
+//! Whether the game asks for the frame's shadows to be traced with hardware
+//! ray tracing.
 //!
 //! # Responsibilities
 //!
@@ -7,15 +8,16 @@
 //! # Design
 //!
 //! The switch is renderer-neutral: it says what the game wants, not how it is
-//! done. A renderer that cannot trace rays reads the flag and ignores it, which
-//! is the same posture [`crate::editor::SceneGrid`] takes for the editor's grid. The
-//! flag travels in the frame as [`crate::RenderFrame::ray_traced_shadows`], so a
-//! renderer never reaches back into the world for it.
+//! done. A renderer that cannot trace rays reads the flag and ignores it. The
+//! editor's grid works the same way: [`crate::editor::SceneGrid`] carries a
+//! request, and a renderer honours it as far as it can. The flag travels in the
+//! frame as [`crate::RenderFrame::ray_traced_shadows`], so a renderer never
+//! reaches back into the world for it.
 //!
-//! Whether a build can trace at all is the build's own answer: a renderer
-//! compiled with its ray tracing option opens a device that can trace whenever
-//! the adapter supports it, and the game decides per frame with this flag. No
-//! environment variable takes part in the decision.
+//! A build traces only if it was compiled with the renderer's ray tracing
+//! option, and then only on a Vulkan adapter that supports it. Such a build
+//! opens a device that can trace, and the game then chooses per frame with
+//! this flag. No environment variable takes part in the decision.
 
 // =============================================================================
 // RayTracedShadows
@@ -38,7 +40,8 @@ impl Default for RayTracedShadows {
 
 impl pill_engine::Resource for RayTracedShadows {
     /// Infrastructure, not game state: Play leaves this value alone and Stop
-    /// does not restore it, so a switch flipped mid-run survives a replay.
+    /// does not restore it, so a switch flipped mid-run keeps its value on the
+    /// next Play.
     fn play_state() -> pill_engine::resource::PlayState {
         pill_engine::resource::PlayState::Keep
     }
@@ -57,13 +60,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shadows_start_traced() {
+    fn default_shadows_are_ray_traced() {
         assert!(RayTracedShadows::default().enabled);
     }
 
     #[test]
     fn the_switch_can_be_set_by_the_game() {
-        let switch = RayTracedShadows { enabled: false };
-        assert!(!switch.enabled);
+        let ray_traced_shadows = RayTracedShadows { enabled: false };
+        assert!(!ray_traced_shadows.enabled);
     }
 }

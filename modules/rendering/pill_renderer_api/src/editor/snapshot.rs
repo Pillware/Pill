@@ -4,8 +4,8 @@
 //! # Responsibilities
 //!
 //! - Name what to draw ([`SnapshotContent`]), where the camera stands
-//!   ([`SnapshotCamera`]), how large the answer is and what colour it opens with
-//!   ([`SnapshotRequest`]).
+//!   ([`SnapshotCamera`]), how large the target is and what colour shows behind
+//!   the drawing ([`SnapshotRequest`]).
 //! - Say which value comes back: colours ([`SnapshotAnswer::Colour`]) or the
 //!   instance id under the pixel ([`SnapshotAnswer::InstanceIds`]).
 //! - Carry the requests to a renderer ([`SnapshotRequests`]) and the answers
@@ -15,15 +15,15 @@
 //!
 //! A renderer keeps only the drawing it alone can do: draw these instances
 //! through this camera into a small target and read the result back. The
-//! editor owns every decision around it - which instances a preview shows,
-//! which camera frames them, which instances a pick may hit and what an id
-//! means - so no editor colour or asset kind is in this contract.
+//! editor decides everything around that: which instances a preview shows,
+//! which camera frames them, which instances a pick may hit, and what an id
+//! means. So no editor colour or asset kind is in this contract.
 //!
 //! The camera arrives as matrices rather than as a component, because a pick
-//! needs a projection cropped to the neighbourhood of one pixel and no camera
-//! component can express that. An instance-id answer is `0` for nothing and
-//! `1 + index` into the request's own instance list, so the editor maps the
-//! answer to an entity without the renderer knowing entities exist.
+//! needs a projection cropped to the area around one pixel, and no camera
+//! component can express that. An instance-id answer is `0` for nothing, or
+//! `1 + index` into the request's own instance list. The editor uses that to
+//! map the answer to an entity, without the renderer knowing entities exist.
 
 // External crates
 use pill_engine::Resource;
@@ -40,8 +40,8 @@ use super::PreviewImage;
 /// The camera one scene snapshot draws through.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SnapshotCamera {
-    /// Where the camera stands, in world space, which shaders read for
-    /// view-dependent lighting.
+    /// Where the camera stands in world space. Lighting shaders read it to
+    /// find the view direction.
     pub position: [f32; 3],
     /// The combined view and projection matrix, applied to world positions.
     ///
@@ -59,17 +59,18 @@ pub struct SnapshotCamera {
 pub enum SnapshotContent {
     /// Instances drawn through the renderer's own chain, one frame's worth.
     Scene {
-        /// The instances to draw, in the order the request's ids answer in.
+        /// The instances to draw. An instance-id answer counts a position in
+        /// this list, so the order matters.
         instances: Vec<RenderInstance>,
         /// The camera to draw them through.
         camera: SnapshotCamera,
     },
     /// One texture file, drawn as a quad that keeps its aspect.
     ///
-    /// The file is named instead of looked up as an asset: a project imports
-    /// its textures under names of its own and may not have loaded one at all,
-    /// so a guid cannot lead to the pixels of a tile. The renderer decodes and
-    /// caches the file.
+    /// The request names the file instead of an asset, because a project
+    /// imports its textures under names of its own and may not have loaded
+    /// one at all, so an asset guid cannot lead to the pixels. The renderer
+    /// decodes the file and caches it.
     TextureFile {
         /// The file to decode, as the frontend resolves it (absolute).
         path: String,
@@ -103,7 +104,8 @@ pub struct SnapshotRequest {
     pub id: u64,
     /// The edge length of the square target, in texels.
     pub size: u32,
-    /// The colour the target opens with, as RGBA.
+    /// The colour behind the drawing, as RGBA. A scene is cleared to it, and a
+    /// texture file sits on it.
     pub background: [f32; 4],
     /// What to draw.
     pub content: SnapshotContent,
@@ -132,7 +134,7 @@ pub enum SnapshotAnswer {
 /// The answer to one [`SnapshotRequest`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotResult {
-    /// The request this answers.
+    /// The id of the request this answers.
     pub id: u64,
     /// What it answered.
     pub answer: SnapshotAnswer,
@@ -229,8 +231,8 @@ mod tests {
         assert!(image.is_empty());
     }
 
-    /// An id answer of zero is "nothing", and one is the first instance, which
-    /// is the encoding the editor crate maps back.
+    /// An id answer of zero means nothing and one means the first instance, so
+    /// the two never compare equal.
     #[test]
     fn ids_start_at_one_for_the_first_instance() {
         assert_ne!(
@@ -243,13 +245,13 @@ mod tests {
     /// once.
     #[test]
     fn taking_the_results_empties_the_list() {
-        let mut results = SnapshotResults {
+        let mut snapshot_results = SnapshotResults {
             results: vec![SnapshotResult {
                 id: 1,
                 answer: SnapshotAnswer::InstanceIds(0),
             }],
         };
-        assert_eq!(results.take().len(), 1);
-        assert!(results.take().is_empty());
+        assert_eq!(snapshot_results.take().len(), 1);
+        assert!(snapshot_results.take().is_empty());
     }
 }

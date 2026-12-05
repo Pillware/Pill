@@ -1,43 +1,47 @@
-//! Component gizmos: a component type's own read-only draw function, run by one
-//! engine pass for every entity that carries the component.
+//! Component gizmos: a draw function a component type declares for itself,
+//! run by one engine pass for every entity that carries that component, or
+//! only for the selected entities when the declaration asks for that.
 //!
 //! # Responsibilities
 //!
-//! - Hold what a component declares about its gizmo: the draw function, and
+//! - Hold what a component declares about its gizmo: the draw function and
 //!   whether it draws for every entity or only for the selected ones
 //!   ([`GizmoDeclaration`]).
-//! - Keep the gizmos registered in this world, which types an editor has hidden,
-//!   and how many entities each one drew last frame ([`GizmoRegistry`]).
+//! - Keep the gizmos registered in this world, the types an editor has
+//!   hidden, and how many entities each gizmo drew last frame
+//!   ([`GizmoRegistry`]).
 //! - Publish an artifact's declarations into the world ([`publish_owner`]),
-//!   replacing what that owner published before - including with an empty
-//!   list, so an artifact that stops declaring a gizmo loses its entry.
-//! - Hold what an editor has selected and what sits under its pointer
-//!   ([`GizmoSelection`]), so a gizmo knows whose it is without the engine
-//!   naming any editor type.
-//! - Give each draw call its entity's context ([`GizmoContext`]) and a buffer to
-//!   draw lines, shapes and labels into ([`GizmoDraw`]).
-//! - Install the single post-project pass that walks every registered gizmo
+//!   replacing what that owner published before. An artifact is one compiled
+//!   piece of the game: the project or a module. An empty list removes the
+//!   owner's entries, so an artifact that stops declaring a gizmo loses it.
+//! - Hold what an editor has selected and what is under its pointer
+//!   ([`GizmoSelection`]), so a gizmo can tell whether its entity is selected
+//!   without the engine naming any editor type.
+//! - Give each draw call its entity's context ([`GizmoContext`]) and a buffer
+//!   for lines, shapes and labels ([`GizmoDraw`]).
+//! - Install the single post-project pass that runs every registered gizmo
 //!   ([`install`]).
 //!
 //! # Design
 //!
-//! A gizmo is read-only: its wrapper borrows the world, reads the component and
-//! draws into a buffer, so no gizmo can change the world it describes. The
-//! buffer is handed to [`DebugDraw`] after every gizmo ran, which is why the
-//! pass is one system rather than one per component.
+//! A gizmo only reads: its wrapper borrows the world, reads the component and
+//! draws into a buffer, so it cannot change the world it describes. The buffer
+//! is handed to [`DebugDraw`] after every gizmo has run, which is why there is
+//! one system for all gizmos instead of one system per component type.
 //!
-//! The pass is installed by a host, never by a game: a shipping build registers
-//! the same declarations and pays nothing for them. Its lines are
-//! [editor-only](DebugStyle::editor_only) in an editor, so a game's own surface
-//! never draws them, and plain debug lines in a development host, whose single
-//! surface is a game's.
+//! Only a host installs the pass, never a game. A shipping build never
+//! installs it, so the declarations cost it nothing while the game runs. In an
+//! editor the lines are [editor-only](DebugStyle::editor_only), so a game's own
+//! surface never draws them; in a development host they are plain debug lines,
+//! because that host's only surface is the game's.
 //!
 //! The registry holds owned strings and function pointers. The strings are
-//! copies because a module's `&'static str` would outlive nothing once its image
-//! is unmapped, and the pointers are replaced by the publishing image on every
-//! reload before the old image goes away. Declarations are collected by
-//! `inventory`, which scopes them to the artifact that links them, so an
-//! artifact publishes exactly its own.
+//! copies because a module's `&'static str` belongs to the image that declared
+//! it, and a reload retires that image. The pointers are replaced by the
+//! publishing image on every reload, so the pass never calls into a generation
+//! that no longer runs. Declarations are collected by `inventory`, which scopes
+//! them to the artifact that links them, so an artifact publishes exactly its
+//! own.
 
 // Standard library
 use std::collections::BTreeSet;
@@ -65,6 +69,25 @@ pub const SYSTEM_NAME: &str = "component_gizmos";
 /// It must run before the renderer turns [`DebugDraw`] into a frame, and that
 /// system sits at the default order of zero, so the pass takes a negative one.
 const PASS_ORDER: i32 = -1;
+
+/// How many segments one circle is drawn with.
+const CIRCLE_SEGMENTS: usize = 32;
+
+/// The twelve edges of a box, as index pairs into its eight corners.
+const BOX_EDGES: [(usize, usize); 12] = [
+    (0, 1),
+    (1, 3),
+    (3, 2),
+    (2, 0),
+    (4, 5),
+    (5, 7),
+    (7, 6),
+    (6, 4),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+];
 
 // =============================================================================
 // GizmoWhen
@@ -94,8 +117,8 @@ impl GizmoWhen {
 // GizmoFrame / GizmoContext
 // =============================================================================
 
-/// What the pass gives every gizmo once per frame: whose gizmos draw and what
-/// is under the pointer.
+/// The entities an editor has selected and the entity under its pointer, handed
+/// to every gizmo once per frame.
 #[derive(Debug, Clone, Default)]
 pub struct GizmoFrame {
     /// The entities an editor has selected.
@@ -105,7 +128,7 @@ pub struct GizmoFrame {
 }
 
 impl GizmoFrame {
-    /// Builds one frame's context.
+    /// Builds one frame from the editor's selection and its hovered entity.
     pub fn new(selected: Vec<Entity>, hovered: Option<Entity>) -> Self {
         Self { selected, hovered }
     }
@@ -120,7 +143,8 @@ impl GizmoFrame {
         self.hovered
     }
 
-    /// Builds one entity's context by looking up its transform in `world`.
+    /// Builds one entity's context from this frame's selection, keeping
+    /// `world` so the context can read the entity's components.
     pub fn context<'a>(&self, world: &'a World, entity: Entity) -> GizmoContext<'a> {
         GizmoContext {
             world,
@@ -133,9 +157,9 @@ impl GizmoFrame {
 
 /// What one component's draw call knows about its entity.
 ///
-/// It is the read-only half of a system's access: the entity, its place in an
-/// editor's selection, and the world it belongs to, so a gizmo reads any
-/// component or resource it needs for its drawing.
+/// It carries the entity, whether an editor has selected or hovered it, and the
+/// world it belongs to. Every read goes through that world, so a gizmo can read
+/// any component or resource it needs, and no read can change anything.
 pub struct GizmoContext<'a> {
     /// The world the entity lives in, which every read goes through.
     world: &'a World,
@@ -175,26 +199,26 @@ impl<'a> GizmoContext<'a> {
     /// The entity's transform as a row-major matrix, which turns a point in the
     /// entity's own space into world space.
     pub fn to_world(&self) -> [[f32; 4]; 4] {
-        let rotation = rotation_matrix(self.rotation());
+        let rotation_axes = rotation_matrix(self.rotation());
         let scale = self.scale();
         let translation = self.translation();
         [
             [
-                rotation[0][0] * scale[0],
-                rotation[0][1] * scale[1],
-                rotation[0][2] * scale[2],
+                rotation_axes[0][0] * scale[0],
+                rotation_axes[0][1] * scale[1],
+                rotation_axes[0][2] * scale[2],
                 translation[0],
             ],
             [
-                rotation[1][0] * scale[0],
-                rotation[1][1] * scale[1],
-                rotation[1][2] * scale[2],
+                rotation_axes[1][0] * scale[0],
+                rotation_axes[1][1] * scale[1],
+                rotation_axes[1][2] * scale[2],
                 translation[1],
             ],
             [
-                rotation[2][0] * scale[0],
-                rotation[2][1] * scale[1],
-                rotation[2][2] * scale[2],
+                rotation_axes[2][0] * scale[0],
+                rotation_axes[2][1] * scale[1],
+                rotation_axes[2][2] * scale[2],
                 translation[2],
             ],
             [0.0, 0.0, 0.0, 1.0],
@@ -220,62 +244,6 @@ impl<'a> GizmoContext<'a> {
     }
 }
 
-/// Turns a point in an entity's own space into world space through
-/// [`GizmoContext::to_world`].
-pub fn transform_point(to_world: &[[f32; 4]; 4], point: [f32; 3]) -> [f32; 3] {
-    let mut world_point = [0.0_f32; 3];
-    for (axis, row) in to_world.iter().take(3).enumerate() {
-        world_point[axis] = row[0] * point[0] + row[1] * point[1] + row[2] * point[2] + row[3];
-    }
-    world_point
-}
-
-/// The row-major rotation matrix of a `(x, y, z, w)` quaternion.
-fn rotation_matrix(rotation: [f32; 4]) -> [[f32; 3]; 3] {
-    let length = (rotation[0] * rotation[0]
-        + rotation[1] * rotation[1]
-        + rotation[2] * rotation[2]
-        + rotation[3] * rotation[3])
-        .sqrt();
-    let [x, y, z, w] = if length > f32::EPSILON {
-        [
-            rotation[0] / length,
-            rotation[1] / length,
-            rotation[2] / length,
-            rotation[3] / length,
-        ]
-    } else {
-        [0.0, 0.0, 0.0, 1.0]
-    };
-    [
-        [
-            1.0 - 2.0 * (y * y + z * z),
-            2.0 * (x * y - z * w),
-            2.0 * (x * z + y * w),
-        ],
-        [
-            2.0 * (x * y + z * w),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z - x * w),
-        ],
-        [
-            2.0 * (x * z - y * w),
-            2.0 * (y * z + x * w),
-            1.0 - 2.0 * (x * x + y * y),
-        ],
-    ]
-}
-
-/// Turns `vector` by a `(x, y, z, w)` quaternion.
-fn rotate_vector(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
-    let matrix = rotation_matrix(rotation);
-    [
-        matrix[0][0] * vector[0] + matrix[0][1] * vector[1] + matrix[0][2] * vector[2],
-        matrix[1][0] * vector[0] + matrix[1][1] * vector[1] + matrix[1][2] * vector[2],
-        matrix[2][0] * vector[0] + matrix[2][1] * vector[1] + matrix[2][2] * vector[2],
-    ]
-}
-
 // =============================================================================
 // GizmoDraw
 // =============================================================================
@@ -283,17 +251,17 @@ fn rotate_vector(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
 /// The shapes one gizmo draws for one frame: lines, circles, boxes, point
 /// marks and labels.
 ///
-/// The segments are world-space geometry; a point mark keeps its size on
-/// screen instead, which is what a handle wants. The pass hands the buffer to
-/// [`DebugDraw`] once every gizmo ran, so a draw call never needs the world's
-/// resource and a gizmo cannot interleave with another one's drawing.
+/// Segments are world-space geometry. A point mark instead keeps its size on
+/// screen, which is what a grabbable handle needs. The pass hands the buffer to
+/// [`DebugDraw`] after every gizmo has run, so a draw call never needs the
+/// world's resource and two gizmos cannot interleave their drawing.
 #[derive(Debug, Clone, Default)]
 pub struct GizmoDraw {
     /// The segments, in the order they were drawn.
     segments: Vec<([[f32; 3]; 2], DebugColor)>,
     /// The point marks: where, how wide in pixels, which silhouette, what
     /// colour.
-    points: Vec<PointMark>,
+    point_marks: Vec<PointMark>,
     /// The labels, in the order they were drawn.
     labels: Vec<([f32; 3], String, DebugColor)>,
 }
@@ -319,7 +287,7 @@ impl GizmoDraw {
 
     /// Whether nothing was drawn yet.
     pub fn is_empty(&self) -> bool {
-        self.segments.is_empty() && self.points.is_empty() && self.labels.is_empty()
+        self.segments.is_empty() && self.point_marks.is_empty() && self.labels.is_empty()
     }
 
     /// How many segments the buffer holds.
@@ -353,7 +321,7 @@ impl GizmoDraw {
     /// Draws a circle around `center` in the plane whose normal is `normal`.
     pub fn circle(&mut self, center: [f32; 3], normal: [f32; 3], radius: f32, color: DebugColor) {
         let (axis_u, axis_v) = plane_axes(normal);
-        let point = |index: usize| {
+        let point_on_circle = |index: usize| {
             let angle = index as f32 / CIRCLE_SEGMENTS as f32 * std::f32::consts::TAU;
             let (sin, cos) = angle.sin_cos();
             [
@@ -363,7 +331,7 @@ impl GizmoDraw {
             ]
         };
         for index in 0..CIRCLE_SEGMENTS {
-            self.line(point(index), point(index + 1), color);
+            self.line(point_on_circle(index), point_on_circle(index + 1), color);
         }
     }
 
@@ -385,25 +353,25 @@ impl GizmoDraw {
     ) {
         let mut corners = [[0.0_f32; 3]; 8];
         for (index, corner) in corners.iter_mut().enumerate() {
-            let sign = |axis: usize| {
+            let axis_sign = |axis: usize| {
                 if index & (1 << axis) == 0 {
                     -1.0
                 } else {
                     1.0
                 }
             };
-            let offset = rotate_vector(
+            let corner_offset = rotate_vector(
                 rotation,
                 [
-                    sign(0) * half_extents[0],
-                    sign(1) * half_extents[1],
-                    sign(2) * half_extents[2],
+                    axis_sign(0) * half_extents[0],
+                    axis_sign(1) * half_extents[1],
+                    axis_sign(2) * half_extents[2],
                 ],
             );
             *corner = [
-                center[0] + offset[0],
-                center[1] + offset[1],
-                center[2] + offset[2],
+                center[0] + corner_offset[0],
+                center[1] + corner_offset[1],
+                center[2] + corner_offset[2],
             ];
         }
         for (from, to) in BOX_EDGES {
@@ -414,10 +382,10 @@ impl GizmoDraw {
     /// Draws a mark at `position`: a filled `shape`, `size_pixels` wide on
     /// screen in every view, drawn over the scene.
     ///
-    /// The size is pixels rather than world units, so a mark on a far path
-    /// reads the same as one under the camera. The mark is not pickable: a
-    /// click passes through it to whatever is behind, because the handles a
-    /// reader grabs are the ones the editor's tools report themselves.
+    /// The size is in pixels rather than world units, so a mark far from the
+    /// camera looks the same size as one up close. The mark cannot be picked: a
+    /// click passes through it to whatever is behind. The editor's own tools
+    /// report the handles a person can drag, so this module does not.
     pub fn point(
         &mut self,
         position: [f32; 3],
@@ -425,7 +393,7 @@ impl GizmoDraw {
         shape: GizmoPointShape,
         color: DebugColor,
     ) {
-        self.points.push(PointMark {
+        self.point_marks.push(PointMark {
             position,
             size_pixels,
             shape,
@@ -443,7 +411,7 @@ impl GizmoDraw {
     ///
     /// The segments are dimmed where geometry hides them, so a gizmo behind an
     /// object still reads without being mistaken for one in front.
-    fn flush_into(&self, debug_draw: &mut DebugDraw, editor_only: bool) {
+    fn push_into_debug_draw(&self, debug_draw: &mut DebugDraw, editor_only: bool) {
         for (segment, color) in &self.segments {
             debug_draw.line(
                 segment[0],
@@ -472,65 +440,10 @@ impl GizmoDraw {
                 },
             );
         }
-        for mark in &self.points {
+        for mark in &self.point_marks {
             debug_draw.gizmo_mark(mark.position, mark.size_pixels, mark.shape, mark.color);
         }
     }
-}
-
-/// Segments a circle is drawn with.
-const CIRCLE_SEGMENTS: usize = 32;
-
-/// The twelve edges of a box, as index pairs into its eight corners.
-const BOX_EDGES: [(usize, usize); 12] = [
-    (0, 1),
-    (1, 3),
-    (3, 2),
-    (2, 0),
-    (4, 5),
-    (5, 7),
-    (7, 6),
-    (6, 4),
-    (0, 4),
-    (1, 5),
-    (2, 6),
-    (3, 7),
-];
-
-/// Two unit vectors spanning the plane whose normal is `normal`.
-fn plane_axes(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let length = vector_length(normal);
-    let normal = if length > f32::EPSILON {
-        scale_vector(normal, 1.0 / length)
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    // The axis the normal is least aligned with gives the steadiest first side.
-    let helper = if normal[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let axis_u = cross_product(normal, helper);
-    let axis_u = scale_vector(axis_u, 1.0 / vector_length(axis_u));
-    let axis_v = cross_product(normal, axis_u);
-    (axis_u, axis_v)
-}
-
-fn vector_length(vector: [f32; 3]) -> f32 {
-    (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt()
-}
-
-fn scale_vector(vector: [f32; 3], factor: f32) -> [f32; 3] {
-    [vector[0] * factor, vector[1] * factor, vector[2] * factor]
-}
-
-fn cross_product(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
-    [
-        left[1] * right[2] - left[2] * right[1],
-        left[2] * right[0] - left[0] * right[2],
-        left[0] * right[1] - left[1] * right[0],
-    ]
 }
 
 // =============================================================================
@@ -557,58 +470,23 @@ pub struct GizmoDeclaration {
     /// The package that declared the component, from `env!("CARGO_PKG_NAME")`
     /// at the declaration site.
     ///
-    /// Publishing replaces an owner's entries, so this is what keeps a reload
-    /// from stacking a second copy of the same gizmo.
+    /// Publishing replaces only the entries of one owner, so this is what keeps
+    /// a reload from adding a second copy of the same gizmo.
     pub owner: &'static str,
     /// Which entities it draws for.
     pub when: GizmoWhen,
-    /// The generated wrapper that walks the component's entities.
+    /// The generated wrapper that draws the entities carrying the component.
     pub draw: GizmoDrawEntry,
 }
 
 inventory::collect!(GizmoDeclaration);
 
-/// Replaces the overrides `owner` registered, which may be none.
-///
-/// An editor crate calls this from its `register` on every generation, so a
-/// reload replaces its draw pointers and a crate that stops overriding gives the
-/// declared gizmos back.
-pub fn override_gizmos(world: &mut World, owner: &str, declarations: &[GizmoOverrideDeclaration]) {
-    if !world.has_resource::<GizmoRegistry>() {
-        world.insert_resource(GizmoRegistry::default());
-    }
-    if let Some(registry) = world.get_resource_mut::<GizmoRegistry>() {
-        registry.publish_overrides(owner, declarations);
-    }
-}
-
-/// Replaces what `owner` publishes with the declarations this artifact carries
-/// for it, which may be none.
-///
-/// Called by each artifact's registration path, once per owner it declares: a
-/// reload therefore replaces the owner's function pointers in one step, and an
-/// owner that stopped declaring a gizmo loses its entry instead of keeping a
-/// pointer into the retired image.
-pub fn publish_owner(world: &mut World, owner: &str) {
-    let declarations: Vec<GizmoDeclaration> = inventory::iter::<GizmoDeclaration>
-        .into_iter()
-        .filter(|declaration| declaration.owner == owner)
-        .copied()
-        .collect();
-    if !world.has_resource::<GizmoRegistry>() {
-        world.insert_resource(GizmoRegistry::default());
-    }
-    if let Some(registry) = world.get_resource_mut::<GizmoRegistry>() {
-        registry.publish_owner(owner, &declarations);
-    }
-}
-
 /// One registered gizmo, owned by the world rather than by an image.
 ///
-/// Every name here is an owned copy. A declaration's strings live in the
-/// static of the image that declared them, and the reload unmaps a retired
-/// image once two younger generations exist, so keeping the borrowed text
-/// would leave the editor reading freed memory through it.
+/// Every name here is an owned copy. A declaration's strings live in the static
+/// of the image that declared them, and a reload retires that image, so the
+/// registry keeps its own copy instead of reading text from a generation that
+/// no longer runs.
 #[derive(Clone, Debug)]
 pub struct GizmoEntry {
     /// Fully-qualified component type name, copied out of the declaring image.
@@ -620,14 +498,15 @@ pub struct GizmoEntry {
     /// The generated wrapper.
     pub draw: GizmoDrawEntry,
     /// How many entities it drew for in the last frame.
-    drew_last_frame: usize,
+    last_frame_drawn_entity_count: usize,
 }
 
 impl GizmoEntry {
-    /// How many entities this gizmo drew for in the last frame; zero while its
-    /// type is hidden, nothing is selected, or the pass never ran.
+    /// How many entities this gizmo drew for in the last frame. It is zero while
+    /// its type is hidden, while nothing is selected, or when the pass never
+    /// ran.
     pub fn drew_last_frame(&self) -> usize {
-        self.drew_last_frame
+        self.last_frame_drawn_entity_count
     }
 }
 
@@ -646,8 +525,8 @@ pub enum GizmoOverrideMode {
 
 /// What an editor crate declares about the gizmo of one component type.
 ///
-/// The attribute macro emits one of these per annotated draw function, with the
-/// walking wrapper the registry calls.
+/// The attribute macro emits one of these per annotated draw function and
+/// points it at a generated wrapper, which the registry calls.
 #[derive(Clone, Copy, Debug)]
 pub struct GizmoOverrideDeclaration {
     /// The component type whose gizmo this overrides, as its stored name.
@@ -661,7 +540,7 @@ pub struct GizmoOverrideDeclaration {
     /// Which override wins when two name one type: the highest number, then
     /// the last owner by name.
     pub order: i32,
-    /// The generated wrapper that walks the type's entities.
+    /// The generated wrapper that draws the entities of the overridden type.
     pub draw: GizmoDrawEntry,
 }
 
@@ -683,21 +562,25 @@ pub struct GizmoOverrideEntry {
     /// The generated wrapper.
     pub draw: GizmoDrawEntry,
     /// How many entities it drew for in the last frame.
-    drew_last_frame: usize,
+    last_frame_drawn_entity_count: usize,
 }
 
 impl GizmoOverrideEntry {
     /// How many entities this override drew for in the last frame.
     pub fn drew_last_frame(&self) -> usize {
-        self.drew_last_frame
+        self.last_frame_drawn_entity_count
     }
 }
 
-/// What draws for one type, once the person's switches and the overrides are
-/// resolved.
+// =============================================================================
+// GizmoDrawing
+// =============================================================================
+
+/// What draws for one type once the type's visibility and the overrides have
+/// been applied.
 ///
-/// The pass draws what this says and `dump gizmos` reports it, so the two
-/// cannot disagree about which gizmo is the one on screen.
+/// The pass draws what this says, and `dump gizmos` reports what this says, so
+/// the two cannot disagree about which gizmo is on screen.
 #[derive(Debug, Clone, Copy)]
 pub enum GizmoDrawing<'a> {
     /// The type's own declaration.
@@ -734,15 +617,15 @@ impl<'a> GizmoDrawing<'a> {
 /// Every gizmo registered in this world, the types an editor has hidden, and
 /// what each gizmo drew last frame.
 ///
-/// It is kept across a reload (`PlayState::Keep`) and refilled by the image that
-/// is loading, so a reload replaces the declared function pointers instead of
-/// reading through one that was unloaded.
+/// It is kept through a play session (`PlayState::Keep`), and each new image
+/// refills it when it registers. A reload therefore replaces the declared
+/// function pointers instead of reading through one that was retired.
 #[derive(Debug, Clone)]
 pub struct GizmoRegistry {
     /// Every registered gizmo, sorted by type name.
-    entries: Vec<GizmoEntry>,
-    /// The overrides an editor crate registered, sorted by type name and then
-    /// by their order number.
+    gizmo_entries: Vec<GizmoEntry>,
+    /// The overrides an editor crate registered, sorted by type name, then by
+    /// their order number, then by owner.
     overrides: Vec<GizmoOverrideEntry>,
     /// The component type names an editor has hidden.
     hidden_types: BTreeSet<String>,
@@ -751,11 +634,11 @@ pub struct GizmoRegistry {
 }
 
 impl Default for GizmoRegistry {
-    /// A registry that draws: the switch is what an editor turns off, so its
-    /// absence means on.
+    /// A registry that draws. An editor turns the switch off, so a registry
+    /// that was just created has it on.
     fn default() -> Self {
         Self {
-            entries: Vec::new(),
+            gizmo_entries: Vec::new(),
             overrides: Vec::new(),
             hidden_types: BTreeSet::new(),
             enabled: true,
@@ -764,15 +647,15 @@ impl Default for GizmoRegistry {
 }
 
 impl Resource for GizmoRegistry {
-    /// Infrastructure, not game state: Play leaves it alone, so a play session
-    /// cannot lose the registered pointers.
+    /// Engine infrastructure, not game state. `PlayState::Keep` leaves it in
+    /// place, so a play session cannot lose the registered pointers.
     fn play_state() -> PlayState {
         PlayState::Keep
     }
 
-    /// Pinned, because this crate is compiled into every artifact: an unnamed
-    /// resource would be identified by a per-DLL type id and the editor would
-    /// read a registry the gizmo pass never filled.
+    /// Pinned because this crate is compiled into every artifact. Without a
+    /// name, each DLL would identify the resource by its own type id, and the
+    /// editor would read a registry that the gizmo pass never filled.
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::GizmoRegistry")
     }
@@ -788,12 +671,13 @@ impl GizmoRegistry {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
+
     /// Registers `declarations`, replacing every entry the same packages
     /// published before.
     ///
-    /// The replacement is per owner because one artifact publishes the
-    /// declarations of every crate it links: a reload must drop the old image's
-    /// pointers and take the new image's in one step.
+    /// One artifact publishes the declarations of every crate it links, so the
+    /// replacement happens per owner. That way a reload drops the old image's
+    /// pointers and takes the new image's in one step.
     pub fn publish(&mut self, declarations: &[GizmoDeclaration]) {
         let owners: BTreeSet<&str> = declarations
             .iter()
@@ -806,38 +690,39 @@ impl GizmoRegistry {
 
     /// Replaces what `owner` published with `declarations`, which may be empty.
     ///
-    /// An empty list is how an artifact says "this package declares no gizmo
-    /// any more", so its old entries - whose draw pointers live in the image
-    /// being retired - are dropped rather than left to draw from dead code.
+    /// An empty list means "this package declares no gizmo any more". The
+    /// owner's old entries point into the image that is being retired, so they
+    /// are dropped instead of being left to draw from dead code.
     pub fn publish_owner(&mut self, owner: &str, declarations: &[GizmoDeclaration]) {
         // Step 1: drop every entry this owner published before.
-        self.entries.retain(|entry| entry.owner != owner);
-        // Step 2: add the ones that are not there yet, keeping what a frame
-        // already counted. A declaration and an entry of the same type name
-        // can only belong to one owner, which step 1 has just cleared.
+        self.gizmo_entries
+            .retain(|gizmo_entry| gizmo_entry.owner != owner);
+        // Step 2: add the entries that are missing. An entry that is already
+        // there keeps the count of what it drew, and a type name can belong to
+        // only one owner, whose entries step 1 has just cleared.
         for declaration in declarations {
             if declaration.owner != owner {
                 continue;
             }
             if let Some(existing) = self
-                .entries
+                .gizmo_entries
                 .iter_mut()
-                .find(|entry| entry.type_name == declaration.type_name)
+                .find(|gizmo_entry| gizmo_entry.type_name == declaration.type_name)
             {
                 existing.owner = declaration.owner.to_owned();
                 existing.draw = declaration.draw;
                 existing.when = declaration.when;
                 continue;
             }
-            self.entries.push(GizmoEntry {
+            self.gizmo_entries.push(GizmoEntry {
                 type_name: declaration.type_name.to_owned(),
                 owner: declaration.owner.to_owned(),
                 when: declaration.when,
                 draw: declaration.draw,
-                drew_last_frame: 0,
+                last_frame_drawn_entity_count: 0,
             });
         }
-        self.entries
+        self.gizmo_entries
             .sort_by(|left, right| left.type_name.cmp(&right.type_name));
     }
 
@@ -847,7 +732,8 @@ impl GizmoRegistry {
     /// crate that stops overriding gives the declared gizmo back, and a reload
     /// never leaves a pointer into the retired image.
     pub fn publish_overrides(&mut self, owner: &str, declarations: &[GizmoOverrideDeclaration]) {
-        self.overrides.retain(|entry| entry.owner != owner);
+        self.overrides
+            .retain(|override_entry| override_entry.owner != owner);
         for declaration in declarations {
             if declaration.owner != owner {
                 continue;
@@ -859,11 +745,12 @@ impl GizmoRegistry {
                 when: declaration.when,
                 order: declaration.order,
                 draw: declaration.draw,
-                drew_last_frame: 0,
+                last_frame_drawn_entity_count: 0,
             });
         }
-        // Sorted so the winning override is the last one of its type: the
-        // highest order number, then the last owner by name.
+        // Sorted so the override that wins is the last one for its type. The
+        // key is the order number, then the owner name; `override_for` takes
+        // the last match.
         self.overrides.sort_by(|left, right| {
             left.type_name
                 .cmp(&right.type_name)
@@ -877,62 +764,72 @@ impl GizmoRegistry {
     pub fn override_for(&self, type_name: &str) -> Option<&GizmoOverrideEntry> {
         self.overrides
             .iter()
-            .rfind(|entry| entry.type_name == type_name)
+            .rfind(|override_entry| override_entry.type_name == type_name)
     }
 
-    /// Every override an editor crate registered, in the order they resolve.
+    /// Every override an editor crate registered, in the order that decides the
+    /// winner.
     pub fn overrides(&self) -> &[GizmoOverrideEntry] {
         &self.overrides
     }
 
     /// What draws for one type: its declared gizmo, the override that wins, or
-    /// both, and `None` when the type is hidden or declares nothing.
+    /// both. Returns `None` when the type is hidden or declares nothing.
     ///
-    /// The person's switches win over everything: a hidden type draws nothing
-    /// at all, override included.
+    /// Hiding a type wins over everything: a hidden type draws nothing, not
+    /// even its override.
     pub fn drawing(&self, type_name: &str) -> Option<GizmoDrawing<'_>> {
         if !self.is_type_visible(type_name) {
             return None;
         }
-        let declared = self
-            .entries
+        let declared_entry = self
+            .gizmo_entries
             .iter()
-            .find(|entry| entry.type_name == type_name);
-        let overridden = self.override_for(type_name);
-        match (declared, overridden) {
-            (Some(entry), None) => Some(GizmoDrawing::Declared(entry)),
-            (Some(entry), Some(over)) if over.mode == GizmoOverrideMode::Add => {
-                Some(GizmoDrawing::DeclaredThenOverride(entry, over))
+            .find(|gizmo_entry| gizmo_entry.type_name == type_name);
+        let override_entry = self.override_for(type_name);
+        match (declared_entry, override_entry) {
+            (Some(declared_gizmo), None) => Some(GizmoDrawing::Declared(declared_gizmo)),
+            (Some(declared_gizmo), Some(override_gizmo))
+                if override_gizmo.mode == GizmoOverrideMode::Add =>
+            {
+                Some(GizmoDrawing::DeclaredThenOverride(
+                    declared_gizmo,
+                    override_gizmo,
+                ))
             }
-            (_, Some(over)) => Some(GizmoDrawing::Override(over)),
+            (_, Some(override_gizmo)) => Some(GizmoDrawing::Override(override_gizmo)),
             (None, None) => None,
         }
     }
 
     /// Records what each declared gizmo and each override drew in the frame
     /// that just ran.
-    fn set_draw_counts(&mut self, declared: &[usize], overridden: &[usize]) {
-        for (entry, count) in self.entries.iter_mut().zip(declared) {
-            entry.drew_last_frame = *count;
+    fn record_draw_counts(
+        &mut self,
+        declared_draw_counts: &[usize],
+        override_draw_counts: &[usize],
+    ) {
+        for (gizmo_entry, draw_count) in self.gizmo_entries.iter_mut().zip(declared_draw_counts) {
+            gizmo_entry.last_frame_drawn_entity_count = *draw_count;
         }
-        for (entry, count) in self.overrides.iter_mut().zip(overridden) {
-            entry.drew_last_frame = *count;
+        for (override_entry, draw_count) in self.overrides.iter_mut().zip(override_draw_counts) {
+            override_entry.last_frame_drawn_entity_count = *draw_count;
         }
     }
 
     /// Every registered gizmo, sorted by type name.
     pub fn entries(&self) -> &[GizmoEntry] {
-        &self.entries
+        &self.gizmo_entries
     }
 
     /// Whether any gizmo is registered.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.gizmo_entries.is_empty()
     }
 
     /// How many gizmos are registered.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.gizmo_entries.len()
     }
 
     /// Shows or hides a component type's gizmo.
@@ -973,8 +870,8 @@ pub struct GizmoSelection {
 }
 
 impl Resource for GizmoSelection {
-    /// Editor state, not game state: a play session neither copies nor restores
-    /// it.
+    /// Editor state, not game state, so a play session neither copies nor
+    /// restores it.
     fn play_state() -> PlayState {
         PlayState::Keep
     }
@@ -987,8 +884,8 @@ impl Resource for GizmoSelection {
 }
 
 impl GizmoSelection {
-    /// Replaces what is selected and hovered, answering whether anything
-    /// changed - which is what an editor publishes on.
+    /// Replaces the selected entities and the hovered entity. Returns `true`
+    /// when either changed, which is when an editor publishes.
     pub fn replace(&mut self, selected: Vec<Entity>, hovered: Option<Entity>) -> bool {
         if self.selected == selected && self.hovered == hovered {
             return false;
@@ -1003,7 +900,7 @@ impl GizmoSelection {
 // GizmoVisibility
 // =============================================================================
 
-/// What the pass's drawing is, which decides the surfaces that show it.
+/// How the pass's lines are drawn, which decides the surfaces that show them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GizmoVisibility {
     /// Editor-only: drawn in the editor's own views and never in a game's.
@@ -1014,19 +911,78 @@ pub enum GizmoVisibility {
 }
 
 // =============================================================================
-// The pass
+// DrawableGizmo
 // =============================================================================
+
+/// One type's drawings for this frame: which declared entry draws for it, and
+/// which override draws for it.
+struct DrawableGizmo {
+    /// Index into the registry's entries, when the declaration itself draws.
+    declared_entry_index: Option<usize>,
+    /// Index into the registry's overrides, when an override draws.
+    override_entry_index: Option<usize>,
+}
+
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Turns a point in an entity's own space into world space through
+/// [`GizmoContext::to_world`].
+pub fn transform_point(to_world: &[[f32; 4]; 4], point: [f32; 3]) -> [f32; 3] {
+    let mut world_point = [0.0_f32; 3];
+    for (axis, row) in to_world.iter().take(3).enumerate() {
+        world_point[axis] = row[0] * point[0] + row[1] * point[1] + row[2] * point[2] + row[3];
+    }
+    world_point
+}
+
+/// Replaces the overrides `owner` registered, which may be none.
+///
+/// An editor crate calls this from its `register` on every generation, so a
+/// reload replaces its draw pointers and a crate that stops overriding gives the
+/// declared gizmos back.
+pub fn override_gizmos(world: &mut World, owner: &str, declarations: &[GizmoOverrideDeclaration]) {
+    if !world.has_resource::<GizmoRegistry>() {
+        world.insert_resource(GizmoRegistry::default());
+    }
+    if let Some(registry) = world.get_resource_mut::<GizmoRegistry>() {
+        registry.publish_overrides(owner, declarations);
+    }
+}
+
+/// Replaces what `owner` publishes with the declarations this artifact carries
+/// for it, which may be none.
+///
+/// An artifact's registration path calls this once for every component it
+/// declares with a gizmo. Calling it again for the same owner is harmless. One
+/// call therefore replaces all of that owner's function pointers at once, and an
+/// owner that stops declaring a gizmo loses its entry instead of keeping a
+/// pointer into the retired image.
+pub fn publish_owner(world: &mut World, owner: &str) {
+    let declarations: Vec<GizmoDeclaration> = inventory::iter::<GizmoDeclaration>
+        .into_iter()
+        .filter(|declaration| declaration.owner == owner)
+        .copied()
+        .collect();
+    if !world.has_resource::<GizmoRegistry>() {
+        world.insert_resource(GizmoRegistry::default());
+    }
+    if let Some(registry) = world.get_resource_mut::<GizmoRegistry>() {
+        registry.publish_owner(owner, &declarations);
+    }
+}
 
 /// Installs the one pass that draws every registered gizmo.
 ///
-/// Called by a host, never by a game: an editor passes
+/// Only a host calls this, never a game. An editor passes
 /// [`GizmoVisibility::EditorOnly`], a development host
 /// [`GizmoVisibility::Everywhere`], and a shipping or web build installs
-/// nothing. The pass runs in the post-project phase, also while editing, and
-/// belongs to the engine so no reload retires it.
+/// nothing. The pass runs in the post-project phase and also runs while
+/// editing. The engine owns the system, so a reload does not retire it.
 ///
-/// Installing twice changes nothing: the second call finds the system already
-/// registered.
+/// Calling it twice changes nothing, because the second call finds the system
+/// already registered.
 pub fn install(engine: &mut Engine, visibility: GizmoVisibility) {
     if engine.is_registered(SYSTEM_NAME) {
         return;
@@ -1040,124 +996,231 @@ pub fn install(engine: &mut Engine, visibility: GizmoVisibility) {
     engine.register_engine_owned_system(
         SYSTEM_NAME,
         SystemOptions::new(RunPhase::PostProject, PASS_ORDER).with_run_in_edit_mode(true),
-        move |world: &mut World, _queue| run_pass(world, visibility),
+        move |world: &mut World, _queue| run_gizmo_pass(world, visibility),
     );
 }
 
-/// One type's drawings for this frame: the entry whose declared gizmo draws, and
-/// the override index that draws for it.
-struct DrawableGizmo {
-    /// Index into the registry's entries, when the declaration itself draws.
-    entry: Option<usize>,
-    /// Index into the registry's overrides, when an override draws.
-    overridden: Option<usize>,
+/// The index of `override_entry` in `overrides`, which is what the draw counts
+/// are keyed by.
+fn find_override_index(
+    overrides: &[GizmoOverrideEntry],
+    override_entry: &GizmoOverrideEntry,
+) -> Option<usize> {
+    overrides.iter().position(|candidate| {
+        candidate.owner == override_entry.owner && candidate.type_name == override_entry.type_name
+    })
 }
 
-/// The index of `over` in `overrides`, which is what the draw counts are keyed
-/// by.
-fn override_index(overrides: &[GizmoOverrideEntry], over: &GizmoOverrideEntry) -> Option<usize> {
-    overrides
-        .iter()
-        .position(|entry| entry.owner == over.owner && entry.type_name == over.type_name)
+/// The row-major rotation matrix of a `(x, y, z, w)` quaternion.
+fn rotation_matrix(rotation: [f32; 4]) -> [[f32; 3]; 3] {
+    let length = (rotation[0] * rotation[0]
+        + rotation[1] * rotation[1]
+        + rotation[2] * rotation[2]
+        + rotation[3] * rotation[3])
+        .sqrt();
+    let [x, y, z, w] = if length > f32::EPSILON {
+        [
+            rotation[0] / length,
+            rotation[1] / length,
+            rotation[2] / length,
+            rotation[3] / length,
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - z * w),
+            2.0 * (x * z + y * w),
+        ],
+        [
+            2.0 * (x * y + z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - x * w),
+        ],
+        [
+            2.0 * (x * z - y * w),
+            2.0 * (y * z + x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+/// Turns `vector` by a `(x, y, z, w)` quaternion.
+fn rotate_vector(rotation: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
+    let rotation_axes = rotation_matrix(rotation);
+    [
+        rotation_axes[0][0] * vector[0]
+            + rotation_axes[0][1] * vector[1]
+            + rotation_axes[0][2] * vector[2],
+        rotation_axes[1][0] * vector[0]
+            + rotation_axes[1][1] * vector[1]
+            + rotation_axes[1][2] * vector[2],
+        rotation_axes[2][0] * vector[0]
+            + rotation_axes[2][1] * vector[1]
+            + rotation_axes[2][2] * vector[2],
+    ]
+}
+
+/// Two unit vectors spanning the plane whose normal is `normal`.
+fn plane_axes(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let length = vector_length(normal);
+    let normal = if length > f32::EPSILON {
+        scale_vector(normal, 1.0 / length)
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    // Build the first side from `x`, or from `y` when the normal is close to
+    // `x`. The axis the normal is least aligned with gives the most stable
+    // cross product.
+    let reference_axis = if normal[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let axis_u = cross_product(normal, reference_axis);
+    let axis_u = scale_vector(axis_u, 1.0 / vector_length(axis_u));
+    let axis_v = cross_product(normal, axis_u);
+    (axis_u, axis_v)
+}
+
+fn vector_length(vector: [f32; 3]) -> f32 {
+    (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt()
+}
+
+fn scale_vector(vector: [f32; 3], factor: f32) -> [f32; 3] {
+    [vector[0] * factor, vector[1] * factor, vector[2] * factor]
+}
+
+fn cross_product(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
 }
 
 /// One pass: every visible gizmo draws into one buffer, which then reaches the
 /// world's [`DebugDraw`].
-fn run_pass(world: &mut World, visibility: GizmoVisibility) -> Result<(), SystemError> {
+fn run_gizmo_pass(world: &mut World, visibility: GizmoVisibility) -> Result<(), SystemError> {
     // Step 1: read what this frame draws for, and which entries may draw at
-    // all. The registry borrow ends here, before a gizmo reads the world.
+    // all. Only the registry is read here, so a gizmo below can read the world
+    // as well.
     let Some(gizmo_registry) = world.get_resource::<GizmoRegistry>() else {
         return Ok(());
     };
     if gizmo_registry.is_empty() && gizmo_registry.overrides().is_empty() {
         return Ok(());
     }
-    let entry_count = gizmo_registry.len();
-    let override_count = gizmo_registry.overrides().len();
+    let gizmo_entry_count = gizmo_registry.len();
+    let override_entry_count = gizmo_registry.overrides().len();
     // A switched-off pass draws nothing and says so: the counts are what
     // `dump gizmos` reads, so they must not stay at the last frame's numbers.
     if !gizmo_registry.is_enabled() {
         if let Some(gizmo_registry) = world.get_resource_mut::<GizmoRegistry>() {
-            gizmo_registry.set_draw_counts(&vec![0; entry_count], &vec![0; override_count]);
+            gizmo_registry
+                .record_draw_counts(&vec![0; gizmo_entry_count], &vec![0; override_entry_count]);
         }
         return Ok(());
     }
-    let frame = world
+    let gizmo_frame = world
         .get_resource::<GizmoSelection>()
         .map(|selection| GizmoFrame::new(selection.selected.clone(), selection.hovered))
         .unwrap_or_default();
-    // What each type draws, resolved once: the declared gizmo, the override
-    // that wins for it, or both, with the person's switches already applied.
-    let mut drawable: Vec<DrawableGizmo> = Vec::new();
-    for (index, entry) in gizmo_registry.entries().iter().enumerate() {
-        match gizmo_registry.drawing(&entry.type_name) {
-            Some(GizmoDrawing::Declared(_)) => drawable.push(DrawableGizmo {
-                entry: Some(index),
-                overridden: None,
+    // What each type draws - the declared gizmo, the override that wins for
+    // it, or both - worked out once, with the visibility switch already
+    // applied.
+    let mut drawable_gizmos: Vec<DrawableGizmo> = Vec::new();
+    for (entry_index, gizmo_entry) in gizmo_registry.entries().iter().enumerate() {
+        match gizmo_registry.drawing(&gizmo_entry.type_name) {
+            Some(GizmoDrawing::Declared(_)) => drawable_gizmos.push(DrawableGizmo {
+                declared_entry_index: Some(entry_index),
+                override_entry_index: None,
             }),
-            Some(GizmoDrawing::DeclaredThenOverride(_, over)) => drawable.push(DrawableGizmo {
-                entry: Some(index),
-                overridden: override_index(gizmo_registry.overrides(), over),
-            }),
-            Some(GizmoDrawing::Override(over)) => drawable.push(DrawableGizmo {
-                entry: None,
-                overridden: override_index(gizmo_registry.overrides(), over),
+            Some(GizmoDrawing::DeclaredThenOverride(_, override_gizmo)) => {
+                drawable_gizmos.push(DrawableGizmo {
+                    declared_entry_index: Some(entry_index),
+                    override_entry_index: find_override_index(
+                        gizmo_registry.overrides(),
+                        override_gizmo,
+                    ),
+                })
+            }
+            Some(GizmoDrawing::Override(override_gizmo)) => drawable_gizmos.push(DrawableGizmo {
+                declared_entry_index: None,
+                override_entry_index: find_override_index(
+                    gizmo_registry.overrides(),
+                    override_gizmo,
+                ),
             }),
             None => {}
         }
     }
     // An override for a type nothing declares still draws, which is how an
     // editor crate visualises a component the project no longer declares.
-    for over in gizmo_registry.overrides().iter() {
-        let declared = gizmo_registry
+    for override_entry in gizmo_registry.overrides().iter() {
+        let is_declared = gizmo_registry
             .entries()
             .iter()
-            .any(|entry| entry.type_name == over.type_name);
-        let wins = gizmo_registry
-            .override_for(&over.type_name)
-            .is_some_and(|winner| winner.owner == over.owner && winner.order == over.order);
-        if !declared && wins && gizmo_registry.is_type_visible(&over.type_name) {
-            drawable.push(DrawableGizmo {
-                entry: None,
-                overridden: override_index(gizmo_registry.overrides(), over),
+            .any(|gizmo_entry| gizmo_entry.type_name == override_entry.type_name);
+        let is_winning_override = gizmo_registry
+            .override_for(&override_entry.type_name)
+            .is_some_and(|winner| {
+                winner.owner == override_entry.owner && winner.order == override_entry.order
+            });
+        if !is_declared
+            && is_winning_override
+            && gizmo_registry.is_type_visible(&override_entry.type_name)
+        {
+            drawable_gizmos.push(DrawableGizmo {
+                declared_entry_index: None,
+                override_entry_index: find_override_index(
+                    gizmo_registry.overrides(),
+                    override_entry,
+                ),
             });
         }
     }
-    if drawable.is_empty() {
+    if drawable_gizmos.is_empty() {
         if let Some(gizmo_registry) = world.get_resource_mut::<GizmoRegistry>() {
-            gizmo_registry.set_draw_counts(&vec![0; entry_count], &vec![0; override_count]);
+            gizmo_registry
+                .record_draw_counts(&vec![0; gizmo_entry_count], &vec![0; override_entry_count]);
         }
         return Ok(());
     }
 
     // Step 2: the declared gizmos draw into the one buffer, then the overrides
-    // that won for their type, so an added drawing lands on top.
-    let mut buffer = GizmoDraw::new();
-    let mut counts = vec![0_usize; entry_count];
-    let mut override_counts = vec![0_usize; override_count];
-    for gizmo in &drawable {
-        if let Some(index) = gizmo.entry {
-            let entry = &gizmo_registry.entries()[index];
-            counts[index] = (entry.draw)(world, &frame, &mut buffer);
+    // that won for their type, so an added override draws over the declared
+    // gizmo.
+    let mut gizmo_draw = GizmoDraw::new();
+    let mut declared_draw_counts = vec![0_usize; gizmo_entry_count];
+    let mut override_draw_counts = vec![0_usize; override_entry_count];
+    for drawable_gizmo in &drawable_gizmos {
+        if let Some(entry_index) = drawable_gizmo.declared_entry_index {
+            let gizmo_entry = &gizmo_registry.entries()[entry_index];
+            declared_draw_counts[entry_index] =
+                (gizmo_entry.draw)(world, &gizmo_frame, &mut gizmo_draw);
         }
     }
-    for gizmo in &drawable {
-        if let Some(index) = gizmo.overridden {
-            let over = &gizmo_registry.overrides()[index];
-            override_counts[index] = (over.draw)(world, &frame, &mut buffer);
+    for gizmo_with_override in &drawable_gizmos {
+        if let Some(override_index) = gizmo_with_override.override_entry_index {
+            let drawn_override = &gizmo_registry.overrides()[override_index];
+            override_draw_counts[override_index] =
+                (drawn_override.draw)(world, &gizmo_frame, &mut gizmo_draw);
         }
     }
 
     // Step 3: the buffer becomes the world's debug drawing. A world with none
     // - a game that never asked for debug drawing - still records the counts,
     // so `dump gizmos` can tell "nothing drawn" from "not registered".
-    if !buffer.is_empty() {
+    if !gizmo_draw.is_empty() {
         if let Some(debug_draw) = world.get_resource_mut::<DebugDraw>() {
-            buffer.flush_into(debug_draw, visibility == GizmoVisibility::EditorOnly);
+            gizmo_draw.push_into_debug_draw(debug_draw, visibility == GizmoVisibility::EditorOnly);
         }
     }
     if let Some(gizmo_registry) = world.get_resource_mut::<GizmoRegistry>() {
-        gizmo_registry.set_draw_counts(&counts, &override_counts);
+        gizmo_registry.record_draw_counts(&declared_draw_counts, &override_draw_counts);
     }
     Ok(())
 }
@@ -1179,9 +1242,10 @@ mod tests {
 
     impl Component for Marker {}
 
-    /// The wrapper the derive macro generates for `Marker`.
-    fn draw_marker(world: &World, frame: &GizmoFrame, draw: &mut GizmoDraw) -> usize {
-        let mut drawn = 0;
+    /// The wrapper the derive macro generates for `Marker`, written out here
+    /// for the tests.
+    fn draw_marker(world: &World, frame: &GizmoFrame, gizmo_draw: &mut GizmoDraw) -> usize {
+        let mut drawn_entity_count = 0;
         for archetype in world.archetypes_iter() {
             if !archetype.has_component::<Marker>() {
                 continue;
@@ -1190,16 +1254,16 @@ mod tests {
                 let Some(marker) = world.get_component::<Marker>(entity) else {
                     continue;
                 };
-                let context = frame.context(world, entity);
-                draw.line(
-                    context.translation(),
+                let gizmo_context = frame.context(world, entity);
+                gizmo_draw.line(
+                    gizmo_context.translation(),
                     [marker.size, 0.0, 0.0],
                     [1.0, 0.0, 0.0, 1.0],
                 );
-                drawn += 1;
+                drawn_entity_count += 1;
             }
         }
-        drawn
+        drawn_entity_count
     }
 
     /// A declaration naming the wrapper above.
@@ -1281,10 +1345,10 @@ mod tests {
     #[test]
     fn an_owner_that_publishes_nothing_loses_its_entries() {
         let mut registry = GizmoRegistry::default();
-        let mut other = marker_declaration(GizmoWhen::Always);
-        other.type_name = "other::Marker";
-        other.owner = "other";
-        registry.publish(&[marker_declaration(GizmoWhen::Always), other]);
+        let mut other_declaration = marker_declaration(GizmoWhen::Always);
+        other_declaration.type_name = "other::Marker";
+        other_declaration.owner = "other";
+        registry.publish(&[marker_declaration(GizmoWhen::Always), other_declaration]);
         assert_eq!(registry.len(), 2);
 
         registry.publish_owner("tests", &[]);
@@ -1296,37 +1360,37 @@ mod tests {
     #[test]
     fn publishing_keeps_another_owners_entries() {
         let mut registry = GizmoRegistry::default();
-        let mut other = marker_declaration(GizmoWhen::Always);
-        other.type_name = "other::Marker";
-        other.owner = "other";
+        let mut other_declaration = marker_declaration(GizmoWhen::Always);
+        other_declaration.type_name = "other::Marker";
+        other_declaration.owner = "other";
         registry.publish(&[marker_declaration(GizmoWhen::Always)]);
-        registry.publish(&[other]);
+        registry.publish(&[other_declaration]);
         assert_eq!(registry.len(), 2);
-        let names: Vec<&str> = registry
+        let type_names: Vec<&str> = registry
             .entries()
             .iter()
-            .map(|entry| entry.type_name.as_str())
+            .map(|gizmo_entry| gizmo_entry.type_name.as_str())
             .collect();
-        assert_eq!(names, ["other::Marker", "tests::Marker"]);
+        assert_eq!(type_names, ["other::Marker", "tests::Marker"]);
     }
 
     /// A kept entry takes the arriving declaration's text, not the text of the
     /// image that published it first.
     ///
-    /// The registry survives a reload, and the names a declaration carries are
-    /// pointers into the declaring image, which the reload unmaps. An entry
-    /// that kept the first generation's text would be read out of freed memory
-    /// by the next editor snapshot.
+    /// The registry survives a reload. The names a declaration carries point
+    /// into the declaring image, and the reload retires that image, so an entry
+    /// that kept the first generation's text would answer with text from a
+    /// generation that no longer runs.
     #[test]
     fn publishing_replaces_the_text_a_previous_generation_published() {
         let mut registry = GizmoRegistry::default();
         registry.publish(&[marker_declaration(GizmoWhen::Always)]);
         // A later generation's declaration, with different text for the same
         // type: whatever it publishes is what the entry must answer with.
-        let mut arriving = marker_declaration(GizmoWhen::Always);
-        arriving.type_name = "tests::Marker";
-        arriving.owner = "arriving-package";
-        registry.publish(&[arriving]);
+        let mut arriving_declaration = marker_declaration(GizmoWhen::Always);
+        arriving_declaration.type_name = "tests::Marker";
+        arriving_declaration.owner = "arriving-package";
+        registry.publish(&[arriving_declaration]);
         assert_eq!(registry.len(), 1, "the type is still one entry");
         assert_eq!(registry.entries()[0].owner, "arriving-package");
     }
@@ -1344,20 +1408,28 @@ mod tests {
                 0,
             )],
         );
-        let drawing = registry.drawing("tests::Marker").expect("it draws");
-        assert!(drawing.declared().is_none(), "the declaration is replaced");
+        let drawing_with_override = registry.drawing("tests::Marker").expect("it draws");
+        assert!(
+            drawing_with_override.declared().is_none(),
+            "the declaration is replaced"
+        );
         assert_eq!(
-            drawing.overridden().map(|entry| entry.owner.as_str()),
+            drawing_with_override
+                .overridden()
+                .map(|override_entry| override_entry.owner.as_str()),
             Some("spline-editor")
         );
 
         registry.publish_overrides("spline-editor", &[]);
-        let drawing = registry.drawing("tests::Marker").expect("it draws");
-        assert!(drawing.declared().is_some(), "the declaration is back");
-        assert!(drawing.overridden().is_none());
+        let drawing_after_clear = registry.drawing("tests::Marker").expect("it draws");
+        assert!(
+            drawing_after_clear.declared().is_some(),
+            "the declaration is back"
+        );
+        assert!(drawing_after_clear.overridden().is_none());
     }
 
-    /// An adding override draws beside the declaration instead of instead of it.
+    /// An adding override draws beside the declaration instead of replacing it.
     #[test]
     fn an_adding_override_draws_beside_the_declaration() {
         let mut registry = registry_with_marker();
@@ -1370,8 +1442,8 @@ mod tests {
         assert!(drawing.overridden().is_some());
     }
 
-    /// Two overrides on one type resolve by order, then by owner, and the winner
-    /// is the one thing the pass and the dump both see.
+    /// Two overrides on one type are ranked by order number, then by owner name,
+    /// and the pass and the dump see the same winner.
     #[test]
     fn two_overrides_on_one_type_resolve_to_one_winner() {
         let mut registry = registry_with_marker();
@@ -1386,7 +1458,7 @@ mod tests {
         assert_eq!(
             registry
                 .override_for("tests::Marker")
-                .map(|entry| entry.owner.as_str()),
+                .map(|override_entry| override_entry.owner.as_str()),
             Some("second"),
             "the higher order number wins"
         );
@@ -1397,13 +1469,13 @@ mod tests {
         assert_eq!(
             registry
                 .override_for("tests::Marker")
-                .map(|entry| entry.owner.as_str()),
+                .map(|override_entry| override_entry.owner.as_str()),
             Some("first"),
             "a lower order number loses"
         );
     }
 
-    /// The person's switch hides the override with the declaration.
+    /// Hiding a type hides its override together with the declaration.
     #[test]
     fn the_persons_switch_wins_over_an_override() {
         let mut registry = registry_with_marker();
@@ -1433,7 +1505,7 @@ mod tests {
             );
         }
 
-        run_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
+        run_gizmo_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
         let registry = world
             .get_resource::<GizmoRegistry>()
             .expect("the registry is there");
@@ -1456,35 +1528,35 @@ mod tests {
         world.insert_resource(GizmoSelection::default());
         world.insert_resource(DebugDraw::new(true));
 
-        run_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
-        let drawn = world
+        run_gizmo_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
+        let drawn_while_visible = world
             .get_resource::<GizmoRegistry>()
             .expect("the registry is there")
             .entries()[0]
             .drew_last_frame();
-        assert_eq!(drawn, 3);
+        assert_eq!(drawn_while_visible, 3);
 
         if let Some(registry) = world.get_resource_mut::<GizmoRegistry>() {
             registry.set_type_visible("tests::Marker", false);
         }
-        run_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
-        let drawn = world
+        run_gizmo_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
+        let drawn_when_hidden = world
             .get_resource::<GizmoRegistry>()
             .expect("the registry is there")
             .entries()[0]
             .drew_last_frame();
-        assert_eq!(drawn, 0, "a hidden type draws nothing");
+        assert_eq!(drawn_when_hidden, 0, "a hidden type draws nothing");
 
         if let Some(registry) = world.get_resource_mut::<GizmoRegistry>() {
             registry.set_type_visible("tests::Marker", true);
         }
-        run_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
-        let drawn = world
+        run_gizmo_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
+        let drawn_when_shown_again = world
             .get_resource::<GizmoRegistry>()
             .expect("the registry is there")
             .entries()[0]
             .drew_last_frame();
-        assert_eq!(drawn, 3, "showing the type draws again");
+        assert_eq!(drawn_when_shown_again, 3, "showing the type draws again");
     }
 
     /// The lines a gizmo drew reach the debug drawing, marked editor-only in an
@@ -1502,7 +1574,7 @@ mod tests {
             world.insert_resource(GizmoSelection::default());
             world.insert_resource(DebugDraw::new(true));
 
-            run_pass(&mut world, visibility).expect("the pass runs");
+            run_gizmo_pass(&mut world, visibility).expect("the pass runs");
             let frame = world
                 .get_resource_mut::<DebugDraw>()
                 .expect("debug drawing is there")
@@ -1522,8 +1594,8 @@ mod tests {
         }
     }
 
-    /// A gizmo declared for the selection only draws nothing until an editor
-    /// selects something.
+    /// The frame the pass builds reports the editor's selection and the
+    /// hovered entity.
     #[test]
     fn the_frame_reports_the_selection() {
         let (mut world, entities) = world_with_markers();
@@ -1536,7 +1608,7 @@ mod tests {
         });
         world.insert_resource(DebugDraw::new(true));
 
-        run_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
+        run_gizmo_pass(&mut world, GizmoVisibility::EditorOnly).expect("the pass runs");
         let frame = world
             .get_resource::<GizmoSelection>()
             .map(|selection| GizmoFrame::new(selection.selected.clone(), selection.hovered))
@@ -1549,33 +1621,36 @@ mod tests {
     /// The buffer's shapes become the segments a renderer draws.
     #[test]
     fn shapes_become_segments() {
-        let mut draw = GizmoDraw::new();
-        assert!(draw.is_empty());
-        draw.box_outline([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3], [1.0; 4]);
-        assert_eq!(draw.segment_count(), 12, "a box has twelve edges");
-        draw.circle([0.0; 3], [0.0, 1.0, 0.0], 1.0, [1.0; 4]);
-        assert_eq!(draw.segment_count(), 12 + CIRCLE_SEGMENTS);
-        draw.line_loop(&[[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]], [1.0; 4]);
-        assert_eq!(draw.segment_count(), 12 + CIRCLE_SEGMENTS + 3);
-        draw.label([0.0; 3], "a label", [1.0; 4]);
-        assert!(!draw.is_empty());
+        let mut gizmo_draw = GizmoDraw::new();
+        assert!(gizmo_draw.is_empty());
+        gizmo_draw.box_outline([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3], [1.0; 4]);
+        assert_eq!(gizmo_draw.segment_count(), 12, "a box has twelve edges");
+        gizmo_draw.circle([0.0; 3], [0.0, 1.0, 0.0], 1.0, [1.0; 4]);
+        assert_eq!(gizmo_draw.segment_count(), 12 + CIRCLE_SEGMENTS);
+        gizmo_draw.line_loop(&[[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]], [1.0; 4]);
+        assert_eq!(gizmo_draw.segment_count(), 12 + CIRCLE_SEGMENTS + 3);
+        gizmo_draw.label([0.0; 3], "a label", [1.0; 4]);
+        assert!(!gizmo_draw.is_empty());
     }
 
     /// A point is a mark measured in pixels, not three world-sized axis
-    /// segments, and it reaches the frame unpickable.
+    /// segments, and it reaches the frame as a mark a pick passes through.
     #[test]
     fn a_point_is_a_pixel_sized_mark_a_pick_passes_through() {
-        let mut draw = GizmoDraw::new();
-        draw.point([1.0, 2.0, 3.0], 9.0, GizmoPointShape::Square, [0.5; 4]);
+        let mut gizmo_draw = GizmoDraw::new();
+        gizmo_draw.point([1.0, 2.0, 3.0], 9.0, GizmoPointShape::Square, [0.5; 4]);
         assert_eq!(
-            draw.segment_count(),
+            gizmo_draw.segment_count(),
             0,
             "a mark draws no segments, so its size cannot be world units"
         );
-        assert!(!draw.is_empty(), "the mark is still something to draw");
+        assert!(
+            !gizmo_draw.is_empty(),
+            "the mark is still something to draw"
+        );
 
         let mut debug_draw = DebugDraw::new(true);
-        draw.flush_into(&mut debug_draw, true);
+        gizmo_draw.push_into_debug_draw(&mut debug_draw, true);
         let frame = debug_draw.collect_frame(0.0);
         assert_eq!(frame.gizmo_points.len(), 1);
         let mark = frame.gizmo_points[0];
@@ -1599,23 +1674,23 @@ mod tests {
             transform.scale = [2.0, 2.0, 2.0];
         }
         let frame = GizmoFrame::default();
-        let context = frame.context(&world, entities[2]);
-        assert_eq!(context.translation(), [1.0, 2.0, 3.0]);
-        assert_eq!(context.scale(), [2.0, 2.0, 2.0]);
+        let gizmo_context = frame.context(&world, entities[2]);
+        assert_eq!(gizmo_context.translation(), [1.0, 2.0, 3.0]);
+        assert_eq!(gizmo_context.scale(), [2.0, 2.0, 2.0]);
         assert_eq!(
-            transform_point(&context.to_world(), [1.0, 0.0, 0.0]),
+            transform_point(&gizmo_context.to_world(), [1.0, 0.0, 0.0]),
             [3.0, 2.0, 3.0],
             "a scaled local point is scaled, then placed"
         );
         assert_eq!(
-            context
+            gizmo_context
                 .get_component::<TransformComponent>()
                 .map(|transform| transform.translation),
             Some([1.0, 2.0, 3.0]),
             "a gizmo reads a component beside its own"
         );
         assert!(
-            context.get_resource::<GizmoSelection>().is_some(),
+            gizmo_context.get_resource::<GizmoSelection>().is_some(),
             "a gizmo reads a resource of its world"
         );
     }

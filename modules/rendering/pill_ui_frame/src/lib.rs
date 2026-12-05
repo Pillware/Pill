@@ -9,9 +9,9 @@
 //! - [`frame`]: a frame of UI output. [`UiFrame`] holds one [`UiDraw`] per
 //!   surface, and the frame carries the textures those lists sample.
 //! - [`texture`]: the versioned texture set ([`UiTextureSet`], [`UiTexture`],
-//!   [`UiTextureFilter`]). A backend uploads a texture again when its revision
-//!   changes, so a rebuilt backend uploads what it lacks instead of drawing
-//!   nothing.
+//!   [`UiTextureFilter`]). A backend uploads a texture when its revision
+//!   changes, and a rebuilt backend asks for the whole set again, so it
+//!   uploads what it lacks instead of drawing nothing.
 //! - [`slot`]: the world resource ([`UiFrameSlot`]) that carries a frame from
 //!   the producer to the renderer.
 //!

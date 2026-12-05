@@ -35,9 +35,9 @@ pub struct RenderViewport {
 impl RenderViewport {
     /// Creates a viewport from explicit pixel bounds.
     ///
-    /// Nothing is checked here: the values are stored unchanged. To fit the
-    /// rectangle to a target that may be smaller, use
-    /// [`RenderViewport::clamped_to`].
+    /// Nothing is checked here; the values are stored unchanged. Call
+    /// [`RenderViewport::clamped_to`] to fit the rectangle to a target that may
+    /// be smaller.
     pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
         Self {
             x,
@@ -50,17 +50,18 @@ impl RenderViewport {
     /// Returns a viewport that covers the whole target.
     ///
     /// It starts at the origin and measures `target_width` by
-    /// `target_height`. The renderer substitutes it when no viewport is set,
-    /// or when an explicit one would draw nothing.
+    /// `target_height`. The renderer uses it when no viewport is set, or when
+    /// an explicit one would draw nothing.
     pub const fn full(target_width: u32, target_height: u32) -> Self {
         Self::new(0, 0, target_width, target_height)
     }
 
     /// Clips the rectangle to a target of the given pixel size.
     ///
-    /// Returns `None` when nothing of the rectangle stays inside the target:
-    /// the origin is at or past the target's edge, or the visible width or
-    /// height is zero. The renderer treats `None` as "draw the full target".
+    /// Returns `None` when no part of the rectangle stays inside the target,
+    /// which happens when the origin is at or past the target's edge, or when
+    /// the visible width or height is zero. The renderer reads `None` as "draw
+    /// the full target".
     pub fn clamped_to(self, target_width: u32, target_height: u32) -> Option<Self> {
         let x = self.x.min(target_width);
         let y = self.y.min(target_height);

@@ -1,4 +1,5 @@
-//! Whether the frame's reflections are traced with hardware ray tracing.
+//! Whether the game asks for the frame's reflections to be traced with
+//! hardware ray tracing.
 //!
 //! # Responsibilities
 //!
@@ -7,15 +8,16 @@
 //! # Design
 //!
 //! The switch is renderer-neutral: it says what the game wants, not how it is
-//! done. A renderer that cannot trace rays reads the flag and ignores it, which
-//! is the same posture [`crate::RayTracedShadows`] takes for the shadows. The
-//! flag travels in the frame as [`crate::RenderFrame::ray_traced_reflections`],
-//! so a renderer never reaches back into the world for it.
+//! done. A renderer that cannot trace rays reads the flag and ignores it, just
+//! as it does with the shadow flag ([`crate::RayTracedShadows`]). The flag
+//! travels in the frame as [`crate::RenderFrame::ray_traced_reflections`], so a
+//! renderer never reaches back into the world for it.
 //!
-//! It is a switch of its own rather than a field of the shadow one: the two
-//! passes trace different rays for different terms of the shading, and a game
-//! that wants one and not the other says so. A build or an adapter without ray
-//! tracing draws today's shading whatever either flag says.
+//! Reflections have a switch of their own rather than a field on the shadow
+//! switch. The two passes trace different rays for different parts of the
+//! shading, and a game may want one pass and not the other. A build or an
+//! adapter without ray tracing draws the frame with its usual shading whatever
+//! either flag says.
 
 // =============================================================================
 // RayTracedReflections
@@ -38,7 +40,8 @@ impl Default for RayTracedReflections {
 
 impl pill_engine::Resource for RayTracedReflections {
     /// Infrastructure, not game state: Play leaves this value alone and Stop
-    /// does not restore it, so a switch flipped mid-run survives a replay.
+    /// does not restore it, so a switch flipped mid-run keeps its value on the
+    /// next Play.
     fn play_state() -> pill_engine::resource::PlayState {
         pill_engine::resource::PlayState::Keep
     }
@@ -57,12 +60,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reflections_start_traced() {
+    fn default_reflections_are_ray_traced() {
         assert!(RayTracedReflections::default().enabled);
     }
 
     #[test]
-    fn the_switch_is_its_own_value_beside_the_shadow_one() {
+    fn the_reflections_switch_is_separate_from_the_shadow_switch() {
         let reflections = RayTracedReflections { enabled: false };
         assert!(!reflections.enabled);
         assert!(crate::RayTracedShadows::default().enabled);

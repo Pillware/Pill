@@ -13,20 +13,22 @@
 //! A frontend that owns a window shows a [`PanelFrame`] itself. A board has no
 //! window, and which display is wired to it, and how, is the project's choice,
 //! so the project owns the output and the frontend only hands each finished
-//! frame to it. The frame is lent, never copied: at panel resolution one frame
-//! can be most of a small chip's free memory.
+//! frame to it. The frame is lent, not copied: at panel resolution one frame
+//! can be most of a small chip's free memory. An output that takes the frame in
+//! bands ([`StripHandover`]) gets a copy of one band at a time, never of the
+//! whole frame.
 //!
-//! The slot holds code from the image that filled it. Only a statically linked
-//! build may fill it: a development host reloads a project's image, and an
-//! output left in the slot would then point at code that is no longer the
-//! project's.
+//! The slot holds a trait object whose code lives in the image that filled it.
+//! Only a statically linked build may fill it: a development host reloads a
+//! project's image, and an output left in the slot would then point at code
+//! that is no longer the project's.
 //!
 //! The output sits behind a [`Mutex`] because a world resource must be `Sync`
 //! and a display driver usually is not. Nothing contends for the lock: the
 //! frontend presents from the frame loop's one thread.
 //!
-//! Two things differ from one display, bus and chip to the next, so the output
-//! declares them rather than the frontend assuming them:
+//! Three things differ from one display, bus and chip to the next, so the
+//! output declares them rather than the frontend assuming them:
 //!
 //! - **The byte order** a pixel is read in ([`PanelOutput::byte_order`]). The
 //!   frontend tells the renderer, which stores its pixels that way, so the
@@ -34,10 +36,14 @@
 //! - **Whether a frame is sent while the next one is prepared.** Sending a
 //!   frame over a serial bus takes about as long as drawing it, and a bus with
 //!   DMA moves it without the processor. An output that can do that starts the
-//!   transfer in [`PanelOutput::begin_present`] and returns, and the frontend
+//!   transfer in [`PanelOutput::begin_present`] and returns. The frontend then
 //!   waits in [`PanelOutput::finish_present`] only when the renderer is about
 //!   to draw into the same pixels again. An output that cannot keeps the
 //!   defaults: the frame is sent, whole, before `begin_present` returns.
+//! - **Whether a frame can be sent in bands** ([`PanelOutput::strip_rows`]).
+//!   A display controller that can set its row window takes the frame a band
+//!   at a time, so the panel reads one band while the processor copies the
+//!   next. That is how a target with no second framebuffer still overlaps.
 
 // Standard library
 use std::sync::{Mutex, PoisonError};
@@ -54,8 +60,10 @@ use crate::api::{PanelFrame, PixelByteOrder};
 
 /// A display that shows the frames a processor renderer draws.
 ///
-/// The frontend asks for [`Self::size`] and [`Self::byte_order`] once and sets
-/// the renderer up to match. After every frame the renderer drew it calls
+/// The frontend asks for [`Self::size`] and [`Self::byte_order`] once, before
+/// the first frame, and sets the renderer up to match. It asks
+/// [`Self::strip_rows`] once while attaching, to learn whether it can hand the
+/// frame over in bands. After every frame the renderer drew it calls
 /// [`Self::begin_present`], and before the renderer draws into the same pixels
 /// again it calls [`Self::finish_present`]. An output that sends a frame in one
 /// go implements [`Self::present`] alone; the other two then default to it.
@@ -74,22 +82,22 @@ pub trait PanelOutput: Send + 'static {
 
     /// Shows one finished frame, and returns once the panel has every pixel.
     ///
-    /// `frame` is borrowed from the renderer for this call only, and holds
-    /// `size().0 * size().1` packed RGB565 pixels, row-major from the top, in
-    /// `frame.byte_order`. A display that cannot take the frame reports that
-    /// itself; the frame loop goes on either way.
+    /// `frame` is borrowed from the renderer for this call only. It holds
+    /// `size().0 * size().1` packed RGB565 pixels, row by row from the top, in
+    /// `frame.byte_order`. A display that cannot send the frame reports that
+    /// itself, and the frame loop goes on either way.
     fn present(&mut self, frame: PanelFrame<'_>);
 
     /// Starts showing one finished frame, and may return before the panel has
     /// read all of it.
     ///
-    /// An output whose bus can move a frame without the processor - SPI with
-    /// DMA, for example - queues the transfer here and returns, so the frame
-    /// loop runs the next frame while the panel receives this one. The default
+    /// An output whose bus moves a frame without the processor - SPI with
+    /// DMA, for example - queues the transfer here and returns. The frame loop
+    /// then runs the next frame while the panel receives this one. The default
     /// is [`Self::present`]: the frame is sent before the call returns.
     ///
-    /// A frame begun here is finished before the next one is begun: an output
-    /// waits for its own transfer first, so the caller does not have to.
+    /// An output that queues waits for the transfer it started before it
+    /// begins the next one, so the caller does not have to.
     ///
     /// # Safety
     ///
@@ -103,13 +111,13 @@ pub trait PanelOutput: Send + 'static {
     /// The most rows this output takes in one transfer, when it can address a
     /// band of the panel.
     ///
-    /// A display controller that writes a band needs its row window set for
-    /// that band, and finds the rows in [`PanelFrame::first_row`]. Returning
-    /// `Some(rows)` is what lets a target whose profile offers no second
-    /// framebuffer still overlap: the frame loop copies the frame out in bands
-    /// size `rows` and starts each band's transfer as the next one is copied,
-    /// so the panel drains one band while the processor fills the other. The
-    /// default is `None`, which means a frame is always handed over whole.
+    /// A display controller that writes a band sets its row window to that
+    /// band, and finds the rows in [`PanelFrame::first_row`]. Returning
+    /// `Some(rows)` lets a target with no second framebuffer still send one
+    /// band while the next is copied: the frame loop copies the frame out one
+    /// band of `rows` rows at a time and starts each band's transfer while it
+    /// copies the next. The default is `None`, which means a frame is always
+    /// handed over whole.
     fn strip_rows(&self) -> Option<u32> {
         None
     }
@@ -130,24 +138,24 @@ pub trait PanelOutput: Send + 'static {
 /// The world resource holding the panel output a project registered.
 ///
 /// A project inserts it from its `init`. A frontend with no window looks for
-/// it once the project is set up: when it is there, the frontend attaches the
-/// linked renderer at the output's size and presents every frame to it.
+/// it once the project is set up. When the slot is there, the frontend attaches
+/// the linked renderer at the output's size and presents every frame to it.
 pub struct PanelOutputSlot {
-    /// The output, behind a lock so the resource is `Sync`.
-    output: Mutex<Box<dyn PanelOutput>>,
+    /// The panel output, behind a lock so the resource is `Sync`.
+    panel_output: Mutex<Box<dyn PanelOutput>>,
 }
 
 impl PanelOutputSlot {
-    /// Wraps `output` so it can be inserted into the world.
-    pub fn new(output: impl PanelOutput) -> Self {
+    /// Wraps `panel_output` so it can be inserted into the world.
+    pub fn new(panel_output: impl PanelOutput) -> Self {
         Self {
-            output: Mutex::new(Box::new(output)),
+            panel_output: Mutex::new(Box::new(panel_output)),
         }
     }
 
     /// The output's resolution, as `(width, height)`.
     pub fn size(&self) -> (u32, u32) {
-        self.output
+        self.panel_output
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .size()
@@ -155,7 +163,7 @@ impl PanelOutputSlot {
 
     /// The order the output's panel reads each pixel's two bytes in.
     pub fn byte_order(&self) -> PixelByteOrder {
-        self.output
+        self.panel_output
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .byte_order()
@@ -164,7 +172,7 @@ impl PanelOutputSlot {
     /// Hands one finished frame to the output and returns once the panel has
     /// every pixel.
     pub fn present(&self, frame: PanelFrame<'_>) {
-        self.output
+        self.panel_output
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .present(frame);
@@ -179,16 +187,19 @@ impl PanelOutputSlot {
     /// caller keeps that memory allocated and unchanged until
     /// [`Self::finish_present`] has returned.
     pub unsafe fn begin_present(&self, frame: PanelFrame<'_>) {
-        let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut panel_output = self
+            .panel_output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the caller upholds this function's contract, which is the
         // output's.
-        unsafe { output.begin_present(frame) };
+        unsafe { panel_output.begin_present(frame) };
     }
 
     /// Waits until the output has read every pixel of the frame
     /// [`Self::begin_present`] last started.
     pub fn finish_present(&self) {
-        self.output
+        self.panel_output
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .finish_present();
@@ -197,7 +208,7 @@ impl PanelOutputSlot {
     /// The most rows the output takes in one transfer, when it can address a
     /// band of the panel; see [`PanelOutput::strip_rows`].
     pub fn strip_rows(&self) -> Option<u32> {
-        self.output
+        self.panel_output
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .strip_rows()
@@ -211,6 +222,9 @@ impl Resource for PanelOutputSlot {
         pill_engine::PlayState::Keep
     }
 
+    /// The name that gives the slot one identity across artifacts, so an output
+    /// a project inserted is still found when the frontend was compiled
+    /// separately.
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::PanelOutputSlot")
     }
@@ -223,26 +237,27 @@ impl Resource for PanelOutputSlot {
 /// How a renderer hands its frames to a panel output.
 ///
 /// The renderer decides this from the profile its build carries, inside its own
-/// crate: the frontend asks, and the profile never crosses the contract.
+/// crate; the frontend only asks, and the profile never crosses the contract.
 pub struct PanelHandover {
     /// The renderer keeps a second framebuffer, so the frame it hands out is
     /// never the one the panel was handed last.
     pub overlaps: bool,
-    /// The renderer draws in bands, so the panel output takes one band at a
-    /// time instead of a whole frame.
+    /// The renderer draws in bands, so the frontend hands over one band at a
+    /// time, to an output that takes bands ([`PanelOutput::strip_rows`]),
+    /// instead of a whole frame.
     pub strips: bool,
 }
 
 impl PanelHandover {
-    /// One whole frame at a time, waited for: what a renderer needs when it
-    /// keeps a single buffer.
+    /// One whole frame at a time, waited for. That is what a renderer needs
+    /// when it keeps a single buffer.
     pub const SINGLE: Self = Self {
         overlaps: false,
         strips: false,
     };
 
-    /// The handover a renderer draws under: `overlaps` for a second
-    /// framebuffer, `strips` for a frame the panel takes in bands.
+    /// The handover a renderer draws under. `overlaps` is set for a second
+    /// framebuffer and `strips` for a frame the panel takes in bands.
     pub const fn new(overlaps: bool, strips: bool) -> Self {
         Self { overlaps, strips }
     }
@@ -252,57 +267,58 @@ impl PanelHandover {
 // StripHandover
 // =============================================================================
 
-/// Hands a finished frame to an output in bands, so the panel drains one band
-/// while the processor fills the next.
+/// Hands a finished frame to an output in bands, so the panel can read one band
+/// while the processor copies the next.
 ///
-/// A target whose profile has no second framebuffer still has something to gain:
-/// copying the frame into two small buffers costs one pass over its pixels and
-/// saves a whole frame of RAM. What it buys is that the band being sent and the
-/// band being copied are different memory, so the copy of band `k + 1` runs while
-/// the panel is still reading band `k` - and the frame the renderer draws next is
-/// never the memory the panel is reading.
+/// This is for a target whose profile has no second framebuffer. Copying the
+/// frame into two small buffers costs one pass over its pixels and saves a
+/// whole frame of RAM. The gain is that the band being sent and the band being
+/// copied are different memory: the copy of band `k + 1` runs while the panel
+/// still reads band `k`, and the frame the renderer draws next is never the
+/// memory the panel is reading.
 ///
-/// The bands are the output's own size ([`PanelOutput::strip_rows`]). A frame
-/// whose rows do not divide evenly ends with a shorter band, and a frame that
-/// fits in one band is handed over in one.
+/// A band holds as many rows as the output asked for
+/// ([`PanelOutput::strip_rows`]). A frame whose rows do not divide evenly ends
+/// with a shorter band, and a frame that fits in one band is handed over in
+/// one.
 ///
-/// A buffer is only refilled when the output says its previous band is done,
+/// A buffer is refilled only when the output says its previous band is done,
 /// which is what makes the hand-over safe for any output, whether it queues its
-/// transfers or waits in the call: the pair of buffers alternates, and every
-/// second band begins by waiting for the one before it.
+/// transfers or waits in the call. The two buffers alternate, and once both
+/// have been used, every band begins by waiting for the transfer before it.
 pub struct StripHandover {
     /// Rows per band, as the output asked for; at least one.
-    rows: u32,
+    band_row_count: u32,
     /// The two staging buffers, alternating band by band.
-    buffers: [Vec<u16>; 2],
-    /// The buffer the next band is copied into.
-    next: usize,
+    staging_buffers: [Vec<u16>; 2],
+    /// The index of the buffer the next band is copied into.
+    next_buffer_index: usize,
     /// Whether both buffers have been handed out, so the next reuse has to wait
     /// for the transfer that read the older one.
-    both_used: bool,
+    both_buffers_used: bool,
 }
 
 impl StripHandover {
-    /// A handover that copies `rows` rows at a time.
-    pub fn new(rows: u32) -> Self {
+    /// A handover that copies `band_row_count` rows at a time.
+    pub fn new(band_row_count: u32) -> Self {
         Self {
-            rows: rows.max(1),
-            buffers: [Vec::new(), Vec::new()],
-            next: 0,
-            both_used: false,
+            band_row_count: band_row_count.max(1),
+            staging_buffers: [Vec::new(), Vec::new()],
+            next_buffer_index: 0,
+            both_buffers_used: false,
         }
     }
 
     /// The rows a band carries.
     pub fn rows(&self) -> u32 {
-        self.rows
+        self.band_row_count
     }
 
     /// The bytes the two staging buffers hold, once they have been filled.
     pub fn staging_bytes(&self) -> usize {
-        self.buffers
+        self.staging_buffers
             .iter()
-            .map(|buffer| buffer.len() * core::mem::size_of::<u16>())
+            .map(|staging_buffer| staging_buffer.len() * core::mem::size_of::<u16>())
             .sum()
     }
 
@@ -311,33 +327,34 @@ impl StripHandover {
     ///
     /// # Safety
     ///
-    /// The output may read a band after the call returns. A buffer is refilled
-    /// only after [`PanelOutputSlot::finish_present`] has returned, and the
-    /// hand-over is dropped with its buffers, so nothing frees or rewrites the
-    /// pixels a transfer is reading.
-    pub unsafe fn present(&mut self, output: &PanelOutputSlot, frame: PanelFrame<'_>) {
+    /// The output may read a band after the call returns. The caller must keep
+    /// the hand-over alive, and must call
+    /// [`PanelOutputSlot::finish_present`] before dropping it: a band is sent
+    /// straight out of a staging buffer that belongs to the hand-over.
+    pub unsafe fn present(&mut self, panel_output_slot: &PanelOutputSlot, frame: PanelFrame<'_>) {
         let mut first_row = 0;
         while first_row < frame.height {
             // Step 1: a buffer that has already been handed out is only refilled
             // once the output has finished with it.
-            if self.both_used {
-                output.finish_present();
+            if self.both_buffers_used {
+                panel_output_slot.finish_present();
             }
-            let band = frame.band(first_row, self.rows);
-            let staging = &mut self.buffers[self.next];
-            staging.clear();
-            staging.extend_from_slice(band.pixels);
-            let copied = PanelFrame {
+            // Step 2: copy the band into the next buffer and start its transfer.
+            let band = frame.band(first_row, self.band_row_count);
+            let staging_buffer = &mut self.staging_buffers[self.next_buffer_index];
+            staging_buffer.clear();
+            staging_buffer.extend_from_slice(band.pixels);
+            let staged_band = PanelFrame {
                 height: band.height,
-                pixels: staging,
+                pixels: staging_buffer,
                 ..band
             };
             // SAFETY: the buffer belongs to this hand-over and is not written
             // again until `finish_present` has returned for this band.
-            unsafe { output.begin_present(copied) };
+            unsafe { panel_output_slot.begin_present(staged_band) };
             first_row += band.height;
-            self.next = (self.next + 1) % self.buffers.len();
-            self.both_used = self.both_used || self.next == 0;
+            self.next_buffer_index = (self.next_buffer_index + 1) % self.staging_buffers.len();
+            self.both_buffers_used = self.both_buffers_used || self.next_buffer_index == 0;
         }
     }
 }
@@ -376,12 +393,12 @@ mod tests {
     #[test]
     fn the_slot_forwards_the_size_and_every_frame() {
         let first_pixels = Arc::new(Mutex::new(Vec::new()));
-        let slot = PanelOutputSlot::new(RecordingOutput {
+        let output_slot = PanelOutputSlot::new(RecordingOutput {
             first_pixels: Arc::clone(&first_pixels),
         });
-        assert_eq!(slot.size(), (2, 1));
+        assert_eq!(output_slot.size(), (2, 1));
         for first_pixel in [0x1234_u16, 0xABCD] {
-            slot.present(PanelFrame {
+            output_slot.present(PanelFrame {
                 width: 2,
                 height: 1,
                 pixels: &[first_pixel, 0],
@@ -397,11 +414,11 @@ mod tests {
 
     /// An output that records what it was shown, band by band.
     struct BandedOutput {
-        /// One entry per band begun: its first panel row, its row count and the
-        /// value of its first pixel.
+        /// One entry per band begun, holding its first panel row, its row count
+        /// and the value of its first pixel.
         bands: Arc<Mutex<Vec<(u32, u32, u16)>>>,
         /// How many rows this output takes in one band.
-        rows: u32,
+        band_row_count: u32,
     }
 
     impl PanelOutput for BandedOutput {
@@ -421,23 +438,24 @@ mod tests {
         }
 
         fn strip_rows(&self) -> Option<u32> {
-            Some(self.rows)
+            Some(self.band_row_count)
         }
     }
 
     /// A frame handed over in bands arrives in panel order, each band carrying
     /// its own rows and the row it belongs at, with the last band short when the
-    /// panel's rows do not divide evenly.
+    /// frame's rows do not divide evenly.
     #[test]
     fn a_frame_is_handed_over_in_bands_of_the_outputs_own_size() {
         let bands = Arc::new(Mutex::new(Vec::new()));
-        let slot = PanelOutputSlot::new(BandedOutput {
+        let output_slot = PanelOutputSlot::new(BandedOutput {
             bands: Arc::clone(&bands),
-            rows: 2,
+            band_row_count: 2,
         });
-        assert_eq!(slot.strip_rows(), Some(2));
+        assert_eq!(output_slot.strip_rows(), Some(2));
 
-        // Rows of one value each, so a band's first pixel names its row.
+        // Each row starts with a different value, so a band's first pixel names
+        // its row.
         let pixels: Vec<u16> = [10_u16, 11, 20, 21, 30, 31, 40, 41, 50, 51].to_vec();
         let frame = PanelFrame {
             width: 2,
@@ -449,7 +467,7 @@ mod tests {
         let mut handover = StripHandover::new(2);
         // SAFETY: `pixels` outlives the hand-over, and each band is copied into
         // the hand-over's own buffer before it is begun.
-        unsafe { handover.present(&slot, frame) };
+        unsafe { handover.present(&output_slot, frame) };
 
         assert_eq!(
             *bands.lock().unwrap_or_else(PoisonError::into_inner),
@@ -480,9 +498,9 @@ mod tests {
 
         assert_eq!((band.first_row, band.height), (102, 2));
         assert_eq!(band.pixels, &pixels[4..8]);
-        let rest = frame.band(4, 8);
+        let clipped_band = frame.band(4, 8);
         assert_eq!(
-            (rest.first_row, rest.height),
+            (clipped_band.first_row, clipped_band.height),
             (104, 2),
             "a band past the last row stops at it"
         );
@@ -494,15 +512,15 @@ mod tests {
     #[test]
     fn an_output_without_a_queue_presents_when_a_frame_is_begun() {
         let first_pixels = Arc::new(Mutex::new(Vec::new()));
-        let slot = PanelOutputSlot::new(RecordingOutput {
+        let output_slot = PanelOutputSlot::new(RecordingOutput {
             first_pixels: Arc::clone(&first_pixels),
         });
-        assert_eq!(slot.byte_order(), PixelByteOrder::native());
+        assert_eq!(output_slot.byte_order(), PixelByteOrder::native());
 
         let pixels = [0x0F0F_u16, 0];
         // SAFETY: `pixels` outlives the call and the `finish_present` after it.
         unsafe {
-            slot.begin_present(PanelFrame {
+            output_slot.begin_present(PanelFrame {
                 width: 2,
                 height: 1,
                 pixels: &pixels,
@@ -515,7 +533,7 @@ mod tests {
             [0x0F0F],
             "the default begin presents before it returns"
         );
-        slot.finish_present();
+        output_slot.finish_present();
     }
 
     /// A pixel stored in either byte order reads back as the value it was

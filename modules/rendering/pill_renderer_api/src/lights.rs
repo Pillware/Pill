@@ -10,17 +10,17 @@
 //!
 //! The frame carries the block, so a renderer never reads a light component
 //! itself: `pill_rendering_core::frame` fills it once per frame from the
-//! world's components, and the GPU writes these bytes into the uniform buffer
-//! its shaders read while the processor renderer reads the fields directly.
+//! world's components. The GPU renderer writes these bytes into the uniform
+//! buffer its shaders read, and the processor renderer reads the fields
+//! directly.
 //!
 //! The type lives in the contract rather than in the shader crate because
 //! [`RenderFrame`](crate::RenderFrame) carries it, and the contract must not
-//! depend on a renderer's crates. The shader crate re-exports it beside the
-//! other uniform blocks.
+//! depend on a renderer's crates.
 //!
 //! A scene is lit only by what it declares: the block has room for four
-//! directional lights and the shaders shade from the count it names. With no
-//! light declared every count is zero, and a lit surface comes out black.
+//! directional lights and the shaders shade from its count. With no light
+//! declared every count is zero, and a lit surface comes out black.
 
 // Standard library
 use core::mem::size_of;
@@ -32,8 +32,7 @@ use core::mem::size_of;
 /// How many directional lights the block holds.
 ///
 /// A scene with more keeps its first four, in entity order, and the rest are
-/// ignored. Four 16-byte vector slots stay inside the 128-byte range a uniform
-/// block commonly allows on a device.
+/// ignored. The four lights fill the first 128 bytes of the block.
 pub const DIRECTIONAL_LIGHT_CAPACITY: usize = 4;
 
 // =============================================================================
@@ -44,7 +43,7 @@ pub const DIRECTIONAL_LIGHT_CAPACITY: usize = 4;
 ///
 /// The HLSL `DirectionalLightData` in `common.hlsl` declares the same four
 /// fields in the same order: a 16-byte vector of direction and intensity, then
-/// one of colour and the shadow flag.
+/// a second 16-byte vector of colour and the shadow flag.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DirectionalLightBlock {
@@ -54,7 +53,10 @@ pub struct DirectionalLightBlock {
     pub intensity: f32,
     /// Linear RGB colour the light emits.
     pub colour: [f32; 3],
-    /// 1 when the traced shadow pass honours this light, 0 when it does not.
+    /// 1 when the light is meant to cast traced shadows, 0 when it is not.
+    ///
+    /// The traced shadow mask follows the first directional light whatever this
+    /// value says; a shader can still read the value.
     pub casts_shadows: f32,
 }
 
@@ -76,13 +78,13 @@ impl Default for DirectionalLightBlock {
 /// The lights a frame is drawn with, in the byte layout the shaders read.
 ///
 /// The HLSL `LightParams` declares one array of
-/// [`DIRECTIONAL_LIGHT_CAPACITY`] lights, then the ambient pair and the count,
-/// which is exactly this struct's field order. The block is 160 bytes: four
-/// 32-byte lights, one 16-byte ambient vector, one 16-byte count vector.
+/// [`DIRECTIONAL_LIGHT_CAPACITY`] lights, then the ambient vector and the
+/// counts, which is exactly this struct's field order. The block is 160 bytes:
+/// four 32-byte lights, one 16-byte ambient vector, one 16-byte count vector.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightBlock {
-    /// The scene's directional lights; only the first `counts[0]` are live.
+    /// The scene's directional lights. Only the first `counts[0]` are live.
     pub directional: [DirectionalLightBlock; DIRECTIONAL_LIGHT_CAPACITY],
     /// The summed ambient light: xyz is the colour, w the intensity.
     pub ambient: [f32; 4],
@@ -97,7 +99,8 @@ impl Default for LightBlock {
 }
 
 impl LightBlock {
-    /// The block with no light declared: every surface it shades is black.
+    /// Returns the block with no light declared, so every surface it shades is
+    /// black.
     pub fn new() -> Self {
         Self {
             directional: [DirectionalLightBlock::default(); DIRECTIONAL_LIGHT_CAPACITY],
@@ -113,19 +116,20 @@ impl LightBlock {
 
     /// Pushes one directional light into the next free slot.
     ///
-    /// Returns `false` when the block is full, which is how the frame builder
-    /// knows a light was left out and can say so.
-    pub fn push_directional(&mut self, light: DirectionalLightBlock) -> bool {
-        let count = self.directional_count();
-        if count >= DIRECTIONAL_LIGHT_CAPACITY {
+    /// Returns `false` when the block is full, so the frame builder can warn
+    /// about the lights it dropped.
+    pub fn push_directional(&mut self, directional_light: DirectionalLightBlock) -> bool {
+        let live_light_count = self.directional_count();
+        if live_light_count >= DIRECTIONAL_LIGHT_CAPACITY {
             return false;
         }
-        self.directional[count] = light;
-        self.counts[0] = (count + 1) as u32;
+        self.directional[live_light_count] = directional_light;
+        self.counts[0] = (live_light_count + 1) as u32;
         true
     }
 
-    /// Adds one ambient light's colour and intensity to the block.
+    /// Adds one ambient light's colour, scaled by its intensity, to the summed
+    /// ambient term.
     pub fn add_ambient(&mut self, colour: [f32; 3], intensity: f32) {
         for channel in 0..3 {
             self.ambient[channel] += colour[channel] * intensity;
@@ -133,31 +137,31 @@ impl LightBlock {
         self.ambient[3] += intensity;
     }
 
-    /// Appends the block's bytes in the order the shaders read them.
+    /// Writes the block's bytes in the order the shaders read them.
     ///
-    /// A renderer uploads these into a uniform buffer. The write follows the
-    /// field order of the HLSL `LightParams`: four lights of a direction and
-    /// intensity then a colour and shadow flag, then the ambient vector, then
-    /// the counts. A renderer therefore never restates the layout. The buffer
-    /// is cleared first, so a caller can reuse one.
+    /// A renderer uploads these into a uniform buffer. Each light is written as
+    /// its direction, intensity, colour and shadow flag, then the ambient
+    /// vector, then the counts: the field order of the HLSL `LightParams`. A
+    /// renderer therefore never restates the layout. The buffer is cleared
+    /// first, so a caller can reuse one.
     pub fn write_bytes(&self, bytes: &mut Vec<u8>) {
         bytes.clear();
         bytes.reserve(size_of::<Self>());
-        for light in &self.directional {
-            for value in light.direction {
-                bytes.extend_from_slice(&value.to_le_bytes());
+        for directional_light in &self.directional {
+            for axis_value in directional_light.direction {
+                bytes.extend_from_slice(&axis_value.to_le_bytes());
             }
-            bytes.extend_from_slice(&light.intensity.to_le_bytes());
-            for value in light.colour {
-                bytes.extend_from_slice(&value.to_le_bytes());
+            bytes.extend_from_slice(&directional_light.intensity.to_le_bytes());
+            for colour_channel in directional_light.colour {
+                bytes.extend_from_slice(&colour_channel.to_le_bytes());
             }
-            bytes.extend_from_slice(&light.casts_shadows.to_le_bytes());
+            bytes.extend_from_slice(&directional_light.casts_shadows.to_le_bytes());
         }
-        for value in self.ambient {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        for ambient_value in self.ambient {
+            bytes.extend_from_slice(&ambient_value.to_le_bytes());
         }
-        for value in self.counts {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        for count_value in self.counts {
+            bytes.extend_from_slice(&count_value.to_le_bytes());
         }
     }
 }
@@ -171,8 +175,9 @@ mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
 
-    /// The block's size and offsets are the ones the HLSL and the wgpu buffer
-    /// assume: four 32-byte lights, then the ambient vector, then the counts.
+    /// The block's size and offsets are the ones the HLSL and the GPU
+    /// renderer's uniform buffer assume: four 32-byte lights, then the ambient
+    /// vector, then the counts.
     #[test]
     fn the_light_block_keeps_its_layout() {
         assert_eq!(size_of::<LightBlock>(), 160);
@@ -189,37 +194,37 @@ mod tests {
     /// over the first.
     #[test]
     fn the_block_holds_four_lights_and_refuses_a_fifth() {
-        let mut block = LightBlock::new();
-        let light = DirectionalLightBlock {
+        let mut light_block = LightBlock::new();
+        let directional_light = DirectionalLightBlock {
             direction: [0.0, 0.0, 1.0],
             intensity: 1.0,
             colour: [1.0; 3],
             casts_shadows: 1.0,
         };
-        for expected in 1..=DIRECTIONAL_LIGHT_CAPACITY {
-            assert!(block.push_directional(light));
-            assert_eq!(block.directional_count(), expected);
+        for expected_count in 1..=DIRECTIONAL_LIGHT_CAPACITY {
+            assert!(light_block.push_directional(directional_light));
+            assert_eq!(light_block.directional_count(), expected_count);
         }
-        assert!(!block.push_directional(light));
-        assert_eq!(block.directional_count(), DIRECTIONAL_LIGHT_CAPACITY);
+        assert!(!light_block.push_directional(directional_light));
+        assert_eq!(light_block.directional_count(), DIRECTIONAL_LIGHT_CAPACITY);
     }
 
-    /// The written bytes are the block's layout: 160 bytes, the second light
-    /// at byte 32, the ambient vector at 128 and the count at 144, little
-    /// endian as every target the engine ships to is.
+    /// Checks the written bytes against the block layout: 160 bytes, the second
+    /// light at byte 32, the ambient vector at 128 and the count at 144. The
+    /// bytes are little endian, which every target the engine ships to is.
     #[test]
     fn the_written_bytes_follow_the_block_layout() {
-        let mut block = LightBlock::new();
-        block.push_directional(DirectionalLightBlock {
+        let mut light_block = LightBlock::new();
+        light_block.push_directional(DirectionalLightBlock {
             direction: [0.0, 0.0, 1.0],
             intensity: 2.0,
             colour: [1.0, 0.5, 0.25],
             casts_shadows: 1.0,
         });
-        block.add_ambient([0.2, 0.4, 0.6], 1.0);
+        light_block.add_ambient([0.2, 0.4, 0.6], 1.0);
         let mut bytes = Vec::new();
 
-        block.write_bytes(&mut bytes);
+        light_block.write_bytes(&mut bytes);
 
         assert_eq!(bytes.len(), 160);
         let float_at = |offset: usize| {
@@ -230,16 +235,16 @@ mod tests {
         assert_eq!(float_at(28), 1.0, "the first light's shadow flag");
         assert_eq!(float_at(128), 0.2, "the ambient red");
         assert_eq!(float_at(140), 1.0, "the ambient intensity");
-        let count = u32::from_le_bytes(bytes[144..148].try_into().expect("four bytes"));
-        assert_eq!(count, 1, "the live light count");
+        let live_light_count = u32::from_le_bytes(bytes[144..148].try_into().expect("four bytes"));
+        assert_eq!(live_light_count, 1, "the live light count");
     }
 
-    /// Ambient lights add their values, colour times intensity each.
+    /// Ambient lights add up: each contributes its colour times its intensity.
     #[test]
     fn ambient_lights_add_up() {
-        let mut block = LightBlock::new();
-        block.add_ambient([0.5, 0.25, 0.0], 2.0);
-        block.add_ambient([0.1, 0.0, 0.2], 1.0);
-        assert_eq!(block.ambient, [1.1, 0.5, 0.2, 3.0]);
+        let mut light_block = LightBlock::new();
+        light_block.add_ambient([0.5, 0.25, 0.0], 2.0);
+        light_block.add_ambient([0.1, 0.0, 0.2], 1.0);
+        assert_eq!(light_block.ambient, [1.1, 0.5, 0.2, 3.0]);
     }
 }
