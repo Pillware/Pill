@@ -7,11 +7,11 @@
 //!
 //! # Design
 //!
-//! A generated module carries one [`ShaderInfo`] beside its functions, so a
-//! renderer can find the entry points and check the bindings it was handed
-//! without parsing the module's source or naming its types. Every field is a
-//! `'static` string or slice, because the module is generated code: its values
-//! are literals in the program, not data read at run time.
+//! A generated module carries one [`ShaderInfo`] beside its functions. A renderer
+//! reads it to find a shader by name and to see its entry points and the bindings
+//! it declares, without parsing the module's source or naming its types. Every
+//! field is a `'static` string or slice, because the module is generated code.
+//! Its values are literals in the program, not data read at run time.
 
 // =============================================================================
 // ShaderInfo
@@ -58,10 +58,10 @@ pub struct ShaderInfo {
     pub bindings: &'static [ShaderBinding],
     /// Whether the fragment stage reads the pixel's own position.
     ///
-    /// A renderer that wants to shade a triangle once, because every corner
-    /// carries the same inputs, can only do that when the answer is `false`:
-    /// a shader that reads its position gives a different colour to every
-    /// pixel whatever the varyings say.
+    /// A renderer can shade a triangle once when every corner carries the same
+    /// inputs, but only while the answer is `false`. A shader that reads its
+    /// position gives a different colour to every pixel, whatever the varyings
+    /// say.
     pub reads_fragment_position: bool,
 }
 
@@ -84,16 +84,16 @@ mod tests {
             kind: BindingKind::Texture,
             name: "color_texture_0",
         }];
-        const INFO: ShaderInfo = ShaderInfo {
+        const SHADER_INFO: ShaderInfo = ShaderInfo {
             name: "unlit",
             vertex: "vs_main",
             fragment: "ps_main",
             bindings: &BINDINGS,
             reads_fragment_position: false,
         };
-        assert_eq!(INFO.name, "unlit");
-        assert_eq!(INFO.bindings.len(), 1);
-        assert_eq!(INFO.bindings[0].kind, BindingKind::Texture);
-        assert_eq!(INFO.bindings[0].group, 3);
+        assert_eq!(SHADER_INFO.name, "unlit");
+        assert_eq!(SHADER_INFO.bindings.len(), 1);
+        assert_eq!(SHADER_INFO.bindings[0].kind, BindingKind::Texture);
+        assert_eq!(SHADER_INFO.bindings[0].group, 3);
     }
 }

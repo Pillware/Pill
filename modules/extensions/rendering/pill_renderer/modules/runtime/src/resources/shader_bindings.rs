@@ -1,5 +1,5 @@
-//! The bind groups a shader's declared slots resolve to, built once for each
-//! material or pass that has any.
+//! The bind groups a shader's declared slots resolve to, built when the
+//! material or pass that reads them is built.
 //!
 //! # Responsibilities
 //!
@@ -14,14 +14,14 @@
 //! To a shader, a material and a pass look the same: a set of parameter values
 //! and one texture per declared slot. They differ only in where an extra
 //! texture can come from. A pass reads a frame an earlier pass wrote; a
-//! material has nothing beyond the store. That difference is one closure, and
-//! everything else is shared here, so a change to the way a slot binds is made
-//! in one file and the slots of both are read by the same code.
+//! material has nothing beyond the store. That one difference is the closure
+//! the caller passes in. Everything else is shared here, so a change to the way
+//! a slot binds is made once and serves both.
 //!
 //! Both groups follow the shader's declaration, not the maps the material or
 //! pass carries. A value or texture named for a slot the shader never declares
 //! is ignored, and a declared slot left unresolved gets the renderer's
-//! stand-in for its type. Depth is refused instead: the renderer has no default
+//! stand-in for its type. A depth slot gets none: the renderer has no default
 //! depth texture, so a slot that asks for depth has to name the source it
 //! means.
 
@@ -117,8 +117,8 @@ pub(crate) fn write_parameters(
 /// material or pass.
 ///
 /// `owner_label` names the material or pass being built. It appears in the
-/// debug labels and in every message about a slot, so a refused slot says what
-/// asked for it.
+/// debug labels and in every message that names a slot, so a refused slot says
+/// what asked for it.
 ///
 /// `resolve_extra_texture` is the caller's own source of textures: a pass's
 /// inputs, and nothing for a material. It runs before the textures the material
@@ -154,57 +154,63 @@ pub(crate) fn shader_bind_groups<'views>(
     let parameters_bind_group = if shader.parameter_slots.is_empty() {
         None
     } else {
-        // The buffer is not kept anywhere else: a bind group holds what it
-        // references, so the buffer lives as long as the group that reads it.
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        // The buffer is not kept anywhere else. A bind group keeps the
+        // resources it references alive, so the buffer lives as long as the
+        // group that reads it.
+        let parameters_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&format!("{owner_label}_parameters_buffer")),
             size: uniform_size(&shader.parameter_slots) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        write_parameters(queue, &buffer, &shader.parameter_slots, parameters);
-        let layout = shader
+        write_parameters(
+            queue,
+            &parameters_uniform_buffer,
+            &shader.parameter_slots,
+            parameters,
+        );
+        let parameters_bind_group_layout = shader
             .parameters_bind_group_layout
             .as_ref()
             .context("a shader with parameter slots has a parameters layout")?;
-        let bind_group = capturing_validation(device, || {
+        let created_parameters_bind_group = capturing_validation(device, || {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("{owner_label}_parameters_bind_group")),
-                layout,
+                layout: parameters_bind_group_layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0, // (set = 2, binding = 0)
-                    resource: buffer.as_entire_binding(),
+                    resource: parameters_uniform_buffer.as_entire_binding(),
                 }],
             })
         })
         .map_err(|detail| RendererError::Other { detail })?;
-        Some(bind_group)
+        Some(created_parameters_bind_group)
     };
 
     // Step 2: The textures group, when the shader declares texture slots.
     let textures_bind_group = if shader.texture_slots.is_empty() {
         None
     } else {
-        let mut entries = Vec::new();
+        let mut bind_group_entries = Vec::new();
         for (slot_name, slot) in &shader.texture_slots {
             let resolved_texture = match resolve_extra_texture(slot_name, slot)? {
                 Some(caller_texture) => Some(caller_texture),
                 None => match textures.iter().find(|(name, _)| name == slot_name) {
                     Some((_, committed_handle)) => {
-                        let texture = rendering_resource_storage
+                        let committed_texture = rendering_resource_storage
                             .textures
                             .get(*committed_handle)
                             .context(format!(
                                 "{owner_label} binds `{slot_name}` to a texture that is not loaded"
                             ))?;
-                        check_slot_shape(owner_label, slot_name, slot.kind, texture)?;
-                        Some((&texture.texture_view, &texture.sampler))
+                        check_slot_shape(owner_label, slot_name, slot.kind, committed_texture)?;
+                        Some((&committed_texture.texture_view, &committed_texture.sampler))
                     }
                     // The shader declares the slot and the material or pass
                     // names nothing for it, so it gets the renderer's stand-in
                     // texture for that kind of map. A depth slot has no
-                    // stand-in and fails the bind: only the pass that owns a
-                    // depth buffer knows which one it means.
+                    // stand-in, so the group is refused: only the pass that
+                    // owns a depth buffer knows which one it means.
                     None => {
                         let default_texture_handle = rendering_resource_storage
                             .default_texture_for(slot.kind)
@@ -213,39 +219,39 @@ pub(crate) fn shader_bind_groups<'views>(
                                     "{owner_label} declares texture slot `{slot_name}` as depth, which has no stand-in"
                                 ),
                             })?;
-                        let texture = rendering_resource_storage
+                        let stand_in_texture = rendering_resource_storage
                             .textures
                             .get(default_texture_handle)
                             .context("the renderer's default textures exist")?;
-                        Some((&texture.texture_view, &texture.sampler))
+                        Some((&stand_in_texture.texture_view, &stand_in_texture.sampler))
                     }
                 },
             };
             let Some((view, sampler)) = resolved_texture else {
                 continue;
             };
-            entries.push(wgpu::BindGroupEntry {
+            bind_group_entries.push(wgpu::BindGroupEntry {
                 binding: slot.texture_binding,
                 resource: wgpu::BindingResource::TextureView(view),
             });
-            entries.push(wgpu::BindGroupEntry {
+            bind_group_entries.push(wgpu::BindGroupEntry {
                 binding: slot.sampler_binding,
                 resource: wgpu::BindingResource::Sampler(sampler),
             });
         }
-        let layout = shader
+        let textures_bind_group_layout = shader
             .textures_bind_group_layout
             .as_ref()
             .context("a shader with texture slots has a textures layout")?;
-        let bind_group = capturing_validation(device, || {
+        let created_textures_bind_group = capturing_validation(device, || {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("{owner_label}_textures_bind_group")),
-                layout,
-                entries: &entries,
+                layout: textures_bind_group_layout,
+                entries: &bind_group_entries,
             })
         })
         .map_err(|detail| RendererError::Other { detail })?;
-        Some(bind_group)
+        Some(created_textures_bind_group)
     };
 
     Ok((parameters_bind_group, textures_bind_group))

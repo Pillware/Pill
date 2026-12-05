@@ -5,7 +5,7 @@
 //! - Define [`Vec2`], [`Vec3`] and [`Vec4`] with `f32` components, the shapes
 //!   WGSL declares.
 //! - Give each one the arithmetic a shader writes: adding, subtracting,
-//!   scaling, negation and component-wise multiplication.
+//!   scaling, dividing, negation and component-wise multiplication.
 //!
 //! # Design
 //!
@@ -32,17 +32,17 @@ pub struct Vec2 {
 }
 
 impl Vec2 {
-    /// The vector `(x, y)`.
+    /// Builds the vector `(x, y)`.
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
 
-    /// The vector with both components set to `value`.
+    /// Builds a vector with both components set to `value`.
     pub const fn splat(value: f32) -> Self {
         Self::new(value, value)
     }
 
-    /// Both components the same value.
+    /// Both components zero.
     pub const ZERO: Self = Self::splat(0.0);
 }
 
@@ -111,12 +111,12 @@ pub struct Vec3 {
 }
 
 impl Vec3 {
-    /// The vector `(x, y, z)`.
+    /// Builds the vector `(x, y, z)`.
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
     }
 
-    /// The vector with all three components set to `value`.
+    /// Builds a vector with all three components set to `value`.
     pub const fn splat(value: f32) -> Self {
         Self::new(value, value, value)
     }
@@ -204,18 +204,18 @@ pub struct Vec4 {
 }
 
 impl Vec4 {
-    /// The vector `(x, y, z, w)`.
+    /// Builds the vector `(x, y, z, w)`.
     pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
         Self { x, y, z, w }
     }
 
-    /// The vector with all four components set to `value`.
+    /// Builds a vector with all four components set to `value`.
     pub const fn splat(value: f32) -> Self {
         Self::new(value, value, value, value)
     }
 
-    /// `(vector, w)`, which is how a shader turns a point into a homogeneous
-    /// one.
+    /// Builds `(vector.x, vector.y, vector.z, w)`, which is how a shader turns
+    /// a point into a homogeneous one.
     pub const fn from_vec3(vector: Vec3, w: f32) -> Self {
         Self::new(vector.x, vector.y, vector.z, w)
     }
@@ -314,14 +314,14 @@ mod tests {
     /// The arithmetic is component-wise, which is what WGSL's operators mean.
     #[test]
     fn vector_arithmetic_is_component_wise() {
-        let a = Vec3::new(1.0, 2.0, 3.0);
-        let b = Vec3::new(4.0, 5.0, 6.0);
+        let left = Vec3::new(1.0, 2.0, 3.0);
+        let right = Vec3::new(4.0, 5.0, 6.0);
 
-        assert_eq!(a + b, Vec3::new(5.0, 7.0, 9.0));
-        assert_eq!(b - a, Vec3::new(3.0, 3.0, 3.0));
-        assert_eq!(a * 2.0, Vec3::new(2.0, 4.0, 6.0));
-        assert_eq!(a * b, Vec3::new(4.0, 10.0, 18.0));
-        assert_eq!(-a, Vec3::new(-1.0, -2.0, -3.0));
+        assert_eq!(left + right, Vec3::new(5.0, 7.0, 9.0));
+        assert_eq!(right - left, Vec3::new(3.0, 3.0, 3.0));
+        assert_eq!(left * 2.0, Vec3::new(2.0, 4.0, 6.0));
+        assert_eq!(left * right, Vec3::new(4.0, 10.0, 18.0));
+        assert_eq!(-left, Vec3::new(-1.0, -2.0, -3.0));
     }
 
     /// A homogeneous point keeps its three components and gains `w`.

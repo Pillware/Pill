@@ -13,7 +13,7 @@
 //! # Design
 //!
 //! The projection is the same code the GPU renderer's overlay uses
-//! (`pill_rendering_core::projection`), so a debug line lands on the same pixels
+//! (`pill_rendering_core::projection`), so a debug line covers the same pixels
 //! on both backends. A line becomes two triangles whose screen corners carry the
 //! segment's depth, which is what lets the depth buffer hide it behind scene
 //! geometry.
@@ -61,7 +61,9 @@ const GLYPH_ADVANCE: u32 = GLYPH_WIDTH + 1;
 ///
 /// `depth` is the scene's depth buffer, one entry per panel pixel, or an empty
 /// slice when there is none; a drawing that asks for a depth test against an
-/// empty buffer is drawn. Returns whether anything reached the framebuffer.
+/// empty buffer is drawn. Drawings marked editor-only are skipped, because this
+/// renderer draws no editor overlay. Returns whether anything reached the
+/// framebuffer.
 pub fn render(
     framebuffer: &mut Framebuffer,
     frame: &DebugFrame,
@@ -86,7 +88,8 @@ pub fn render(
 // Lines
 // =============================================================================
 
-/// Draws one line segment, or nothing when it is behind the camera.
+/// Draws one line segment, or nothing when it is behind the camera or shorter
+/// than a pixel on screen.
 fn draw_line(
     framebuffer: &mut Framebuffer,
     line: &pill_renderer_api::DebugLine,
@@ -138,7 +141,7 @@ fn draw_line(
     drew
 }
 
-/// Fills one triangle with one blended colour, honouring `depth`.
+/// Fills one triangle with one blended colour, honouring the depth test.
 ///
 /// A drawing that shows through geometry keeps its colour where it is in front
 /// and takes the hidden look where it is behind: muted, and checkered when the
@@ -151,7 +154,8 @@ fn fill_triangle(
     mode: DebugDepth,
     depth: &[u16],
 ) -> bool {
-    // Step 1: One winding for the three edge tests.
+    // Step 1: Make the triangle wind one way, so the three edge tests share a
+    // sign.
     let mut area = edge_function(triangle[0], triangle[1], triangle[2]);
     if !area.is_finite() || area == 0.0 {
         return false;
@@ -162,7 +166,8 @@ fn fill_triangle(
     }
     let [first, second, third] = triangle;
 
-    // Step 2: Walk the covered pixels inside the drawing area.
+    // Step 2: Visit each pixel of the triangle's bounding box, clamped to the
+    // viewport.
     let minimum_x = first
         .0
         .min(second.0)
@@ -188,7 +193,7 @@ fn fill_triangle(
         .ceil()
         .min((viewport.y + viewport.height) as f32);
 
-    let depth_test = matches!(mode, DebugDepth::Hidden | DebugDepth::Dimmed { .. })
+    let depth_test_applies = matches!(mode, DebugDepth::Hidden | DebugDepth::Dimmed { .. })
         && depth.len() == framebuffer.width() as usize * framebuffer.height() as usize;
     let mut drew = false;
     for y in minimum_y as u32..maximum_y as u32 {
@@ -202,22 +207,22 @@ fn fill_triangle(
                 continue;
             }
             let mut pixel_color = color;
-            if depth_test {
+            if depth_test_applies {
                 let line_depth =
                     weight_first * first.2 + weight_second * second.2 + weight_third * third.2;
-                let line_depth = (line_depth * f32::from(u16::MAX)) as u16;
+                let line_depth_u16 = (line_depth * f32::from(u16::MAX)) as u16;
                 let index = y as usize * framebuffer.width() as usize + x as usize;
-                if line_depth > depth[index] {
+                if line_depth_u16 > depth[index] {
                     // Geometry is in front of this pixel. A drawing that hides
                     // behind it stops here; a dimmed one goes on in its muted
                     // look, which is what tells a hidden part from a visible one.
-                    let Some(hidden) = mode.hidden_look() else {
+                    let Some(hidden_look) = mode.hidden_look() else {
                         continue;
                     };
-                    if hidden.checker && (x + y) % 2 == 1 {
+                    if hidden_look.checker && (x + y) % 2 == 1 {
                         continue;
                     }
-                    let brightness = hidden.brightness.clamp(0.0, 1.0);
+                    let brightness = hidden_look.brightness.clamp(0.0, 1.0);
                     pixel_color = [
                         pixel_color[0] * brightness,
                         pixel_color[1] * brightness,
@@ -264,17 +269,17 @@ fn draw_label(
     let Some((origin_x, origin_y)) = label_origin(label.anchor, view_projection, viewport) else {
         return false;
     };
-    // Step 1: the anchor's depth, tested once for the whole label.
+    // Step 1: Test the anchor's depth once, for the whole label.
     let mut color = label.color;
     if let Some(anchor_depth) = label_depth(label.anchor, view_projection) {
         let index = origin_y as usize * framebuffer.width() as usize + origin_x as usize;
         let covered = depth.len() == framebuffer.width() as usize * framebuffer.height() as usize
             && depth[index] < (anchor_depth * f32::from(u16::MAX)) as u16;
         if covered {
-            let Some(hidden) = label.depth.hidden_look() else {
+            let Some(hidden_look) = label.depth.hidden_look() else {
                 return false;
             };
-            let brightness = hidden.brightness.clamp(0.0, 1.0);
+            let brightness = hidden_look.brightness.clamp(0.0, 1.0);
             color = [
                 color[0] * brightness,
                 color[1] * brightness,
@@ -284,12 +289,12 @@ fn draw_label(
         }
     }
 
-    // Step 2: the text's cell, placed around the anchor by its alignment, and
-    // the plate behind it.
+    // Step 2: Place the text's cell around the anchor by its alignment, and
+    // draw the plate behind it.
     let scale = label.scale.max(0.1);
-    let cell = |value: u32| (value as f32 * scale) as u32;
-    let columns = label.text.chars().count() as u32;
-    let text_width = columns * cell(GLYPH_ADVANCE);
+    let to_panel_pixels = |value: u32| (value as f32 * scale) as u32;
+    let column_count = label.text.chars().count() as u32;
+    let text_width = column_count * to_panel_pixels(GLYPH_ADVANCE);
     let start_x = match label.align {
         LabelAlign::Left => origin_x,
         LabelAlign::Center => origin_x - text_width as f32 * 0.5,
@@ -302,17 +307,17 @@ fn draw_label(
             start_x,
             origin_y,
             text_width,
-            cell(GLYPH_ROWS as u32),
+            to_panel_pixels(GLYPH_ROWS as u32),
             background,
         );
     }
 
-    // Step 3: the glyphs, one cell each.
+    // Step 3: Draw the glyphs, one cell each.
     for (index, character) in label.text.chars().enumerate() {
         let Some(glyph) = glyph_rows(character) else {
             continue;
         };
-        let cell_x = start_x + (index as u32 * cell(GLYPH_ADVANCE)) as f32;
+        let cell_x = start_x + (index as u32 * to_panel_pixels(GLYPH_ADVANCE)) as f32;
         drew |= draw_glyph(framebuffer, glyph, cell_x, origin_y, color, scale);
     }
     drew
@@ -323,13 +328,13 @@ fn fill_plate(
     framebuffer: &mut Framebuffer,
     origin_x: f32,
     origin_y: f32,
-    width: u32,
-    height: u32,
+    plate_width_pixels: u32,
+    plate_height_pixels: u32,
     color: [f32; 4],
 ) -> bool {
     let mut drew = false;
-    for y in origin_y as u32..origin_y as u32 + height {
-        for x in origin_x as u32..origin_x as u32 + width {
+    for y in origin_y as u32..origin_y as u32 + plate_height_pixels {
+        for x in origin_x as u32..origin_x as u32 + plate_width_pixels {
             framebuffer.blend_pixel(x, y, color);
             drew = true;
         }
@@ -337,7 +342,7 @@ fn fill_plate(
     drew
 }
 
-/// Draws one glyph's lit font pixels at `origin`, scaled up.
+/// Draws one glyph's lit font pixels at `origin_x` and `origin_y`, scaled up.
 fn draw_glyph(
     framebuffer: &mut Framebuffer,
     glyph: [u8; GLYPH_ROWS],
@@ -347,16 +352,16 @@ fn draw_glyph(
     scale: f32,
 ) -> bool {
     let mut drew = false;
-    let step = (GLYPH_SCALE as f32 * scale).max(1.0) as u32;
+    let pixel_step = (GLYPH_SCALE as f32 * scale).max(1.0) as u32;
     for (row, bits) in glyph.iter().enumerate() {
         for column in 0..GLYPH_WIDTH {
             if bits & (1 << (GLYPH_WIDTH - 1 - column)) == 0 {
                 continue;
             }
-            for offset_y in 0..step {
-                for offset_x in 0..step {
-                    let x = origin_x as u32 + column * step + offset_x;
-                    let y = origin_y as u32 + row as u32 * step + offset_y;
+            for offset_y in 0..pixel_step {
+                for offset_x in 0..pixel_step {
+                    let x = origin_x as u32 + column * pixel_step + offset_x;
+                    let y = origin_y as u32 + row as u32 * pixel_step + offset_y;
                     framebuffer.blend_pixel(x, y, color);
                     drew = true;
                 }
@@ -436,7 +441,7 @@ mod tests {
     #[test]
     fn a_hidden_line_is_covered_by_the_scene() {
         for hidden in [true, false] {
-            let depth = if hidden {
+            let depth_mode = if hidden {
                 DebugDepth::Hidden
             } else {
                 DebugDepth::OnTop
@@ -445,17 +450,17 @@ mod tests {
             let mut frame = DebugFrame::default();
             frame
                 .lines
-                .push(line([-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], depth));
+                .push(line([-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], depth_mode));
             // A scene depth of zero everywhere: geometry at the near plane, in
             // front of any debug line.
-            let depth = vec![0u16; 240 * 240];
+            let scene_depth = vec![0u16; 240 * 240];
 
             render(
                 &mut framebuffer,
                 &frame,
                 &view_projection(),
                 RenderViewport::full(240, 240),
-                &depth,
+                &scene_depth,
             );
 
             let drawn = framebuffer.pixel(120, 120) != Some(0x0000);

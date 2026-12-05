@@ -15,10 +15,9 @@
 //! # Design
 //!
 //! The fields mirror [`Material`](crate::Material) on purpose: a shader handle,
-//! a parameter map and a texture map, packed by the same rules. A pass therefore
-//! holds what a material holds for a mesh - the shader and the values that
-//! shader reads - and the renderer draws it through the same binder it uses for
-//! materials.
+//! a parameter map and a texture map, packed by the same rules. A pass
+//! therefore holds what a material holds for a mesh, and the renderer draws it
+//! through the same binder it uses for materials.
 //!
 //! A pass can also name a [`Material`](crate::Material) outright
 //! ([`RenderPass::material`]). The material supplies the shader, parameters and
@@ -49,9 +48,9 @@ use crate::{Material, Shader, Texture};
 ///
 /// Its maps are `BTreeMap`s, never `HashMap`s. An empty `HashMap` does not
 /// allocate, but it points at a static inside the binary that created it.
-/// This value lives in the world and can outlive that binary: a project or
+/// This value lives in the world and can outlive that binary. A project or
 /// module that built it is reloaded, and its retired image is eventually
-/// unmapped. Reading such a map afterwards faults. A `BTreeMap` holds no such
+/// unmapped; reading such a map after that faults. A `BTreeMap` holds no such
 /// pointer.
 #[asset(standalone)]
 #[pill_mirror_object(
@@ -88,7 +87,7 @@ pub struct RenderPass {
     pub textures: BTreeMap<String, Handle<Texture>>,
     /// The frame an earlier pass wrote, by the texture slot it binds to.
     ///
-    /// Separate from [`Self::textures`] because a target is not an asset: it
+    /// Separate from [`Self::textures`] because a target is not an asset. It
     /// lives for one frame, is named by the pass that writes it, and has no
     /// handle to hold. The name `depth` means the frame's depth buffer instead
     /// of a colour target. A target name that no earlier pass writes stops the
@@ -215,9 +214,9 @@ impl RenderPass {
 /// loads. Every other field means the same as the [`RenderPass`] field of the
 /// same name.
 ///
-/// The default document is [`RenderPass::new`]'s pass: a geometry pass onto the
-/// surface with no shader of its own. The renderer draws that pass as it is, so
-/// a newly created file is valid before anyone edits it.
+/// The default document is the pass [`RenderPass::new`] builds: a geometry pass
+/// onto the surface with no shader of its own. The renderer draws that pass as
+/// it is, so a newly created file is valid before anyone edits it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderPassDocument {
@@ -282,8 +281,8 @@ impl StandaloneAsset for RenderPass {
             parameters: document.parameters,
             textures,
             inputs: document.inputs,
-            // A hand-edited file can write a zero scale, which no target can
-            // be divided by.
+            // A hand-edited file can write a zero scale, and a target cannot
+            // be divided by zero.
             settings: PassSettings {
                 target_scale: document.settings.target_scale.max(1),
                 ..document.settings
@@ -312,10 +311,10 @@ mod tests {
             &assets,
         )
         .unwrap();
-        let reference = RenderPass::new("passes/a.render_pass");
-        assert_eq!(pass.name, reference.name);
+        let expected_pass = RenderPass::new("passes/a.render_pass");
+        assert_eq!(pass.name, expected_pass.name);
         assert_eq!(pass.shader, Handle::INVALID);
-        assert_eq!(pass.settings, reference.settings);
+        assert_eq!(pass.settings, expected_pass.settings);
         assert!(pass.enabled);
     }
 

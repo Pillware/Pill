@@ -54,8 +54,8 @@ pub struct MaterialTexture {
 // Material
 // =============================================================================
 
-/// How a surface looks: the shader a draw runs and the values that shader
-/// reads.
+/// A material says how a surface looks: which shader a draw runs, and the
+/// values that shader reads.
 ///
 /// A material is an asset, so the renderer rebuilds its bind groups whenever the
 /// asset's content version changes. A game never has to edit renderer state in
@@ -216,14 +216,16 @@ pub const DEFAULT_MATERIAL_PATH: &str = "materials/pill.pbr.material";
 /// The parameters a newly created material starts with, by slot name.
 ///
 /// A plain, lit surface: a light grey base, roughness halfway, no metalness and
-/// no light of its own. Those are the values a person who just created a
-/// material expects to see shading from, and to be able to pull a colour away
-/// from; `neutral_material_parameters` is the other kind of default, the
-/// multipliers the shipped default material uses so that a bound map passes
-/// through unchanged, which with no maps bound draws as a mirror that gives off
-/// white light.
+/// no light of its own. Those are the values someone who just created a
+/// material expects to see shading from, and to be able to change the colour
+/// of.
 ///
-/// The names are the material slot vocabulary the shipped shaders use; a
+/// [`neutral_material_parameters`] is the other kind of default: the
+/// multipliers the shipped default material carries, so that a bound map passes
+/// through unchanged. With no maps bound it is a fully metallic white surface
+/// that gives off white light.
+///
+/// The names are the material slot vocabulary the shipped shaders use. A
 /// renderer whose shader declares other slots ignores them.
 pub fn new_material_parameters() -> BTreeMap<String, MaterialParameter> {
     BTreeMap::from([
@@ -240,7 +242,8 @@ pub fn new_material_parameters() -> BTreeMap<String, MaterialParameter> {
     ])
 }
 
-/// The parameters a newly created material starts with, by slot name.
+/// The parameter multipliers the shipped default material carries, by slot
+/// name.
 ///
 /// Each factor multiplies the map bound to its slot, so these values leave a
 /// bound map unchanged, and a slot left unset would pack as zero instead. The
@@ -263,21 +266,23 @@ pub fn neutral_material_parameters() -> BTreeMap<String, MaterialParameter> {
 
 /// A material as written in its `.material` file.
 ///
-/// It is the asset itself, stored under the standard asset header (format
-/// version, asset type, guid). Its shader and textures are guids
-/// ([`AssetReference`]), resolved to handles when the file loads: a handle means
-/// nothing in the next run, a guid does. A reference that names no loaded asset
-/// resolves to [`Handle::INVALID`], which draws with the renderer's default
-/// shader or the slot's default texture.
+/// It is the asset itself, under the standard asset header (format version,
+/// asset type, guid). Its shader and textures are guids ([`AssetReference`])
+/// that the load turns into handles, because a handle means nothing in the next
+/// run and a guid does. A reference that names no loaded asset resolves to
+/// [`Handle::INVALID`], which draws with the renderer's default shader or the
+/// slot's default texture.
 ///
 /// A newly created file starts from the default document: no shader of its own,
-/// so the renderer substitutes the one it draws an unqualified material with, at
-/// the neutral parameters below, with no maps bound. The editor fills that
-/// shader in when the renderer names one, so the material a person just made
-/// says which shader it draws through instead of leaving it to a substitution
-/// they cannot see. Naming a shader is also how a material joins a chain that
-/// draws only its own: a project with a custom chain points its materials at
-/// that chain's shader. Maps are `BTreeMap`s for the reason [`Material`] gives.
+/// no maps bound, and the parameters [`new_material_parameters`] lists. The
+/// renderer then substitutes the shader it draws an unqualified material with.
+/// The editor fills that shader in when the renderer names one, so a material a
+/// person just made says which shader it draws through instead of leaving it to
+/// a substitution they cannot see.
+///
+/// Naming a shader is also how a material joins a chain that draws only its
+/// own: a project with a custom chain points its materials at that chain's
+/// shader. The maps are `BTreeMap`s for the reason [`Material`] gives.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaterialDocument {
@@ -341,11 +346,11 @@ mod tests {
     use super::*;
 
     /// A newly created `.material` file draws as it is and looks like a plain
-    /// surface: it names no shader, so a renderer substitutes its own default,
-    /// and it starts at [`new_material_parameters`] - grey, halfway rough,
-    /// non-metal, no light of its own - with nothing bound. The file this crate
-    /// ships as the default material is the other kind of default: the neutral
-    /// multipliers, which is what makes it renderer-neutral.
+    /// surface. It names no shader, so a renderer substitutes its own default,
+    /// and it starts at [`new_material_parameters`]: grey, halfway rough,
+    /// non-metal and with no light of its own, with nothing bound. The file this
+    /// crate ships is the other kind of default, the neutral multipliers, which
+    /// is what makes it renderer-neutral.
     #[test]
     fn the_default_document_is_a_plain_surface() {
         let mut assets = AssetManager::new();
@@ -370,11 +375,11 @@ mod tests {
             "an unset reference saves as no guid"
         );
 
-        let shipped = assets
+        let shipped_import = assets
             .import_standalone::<Material>(std::path::Path::new(DEFAULT_MATERIAL_PATH))
             .expect("the crate ships its default material");
         let shipped_material = assets
-            .get(shipped.handle)
+            .get(shipped_import.handle)
             .expect("the material it just imported");
         assert_eq!(shipped_material.shader, material.shader);
         assert_eq!(

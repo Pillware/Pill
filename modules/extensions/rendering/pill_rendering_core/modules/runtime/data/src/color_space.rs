@@ -20,14 +20,16 @@
 //! # Design
 //!
 //! Both directions are plain arithmetic with no GPU involved, so they live in
-//! the data crate and texture import here and the GPU module share one copy.
-//! The UI painter's shader has its own WGSL version of the same curve.
+//! this data crate, and the texture import here and the GPU module call the
+//! same copy. The UI painter's shader has its own WGSL version of the curve,
+//! and the shader runtime crate keeps another copy on `libm`, so generated
+//! shader code gets the same bits on every platform.
 //!
 //! The tables are built from the two functions rather than written out, so a
 //! table cannot drift from the curve. They are generic over their step count
-//! because their callers index different code widths: a packed RGB565 texel
-//! has 5-bit red and blue codes and 6-bit green ones, while an encoded result
-//! is picked from finer steps so the curve keeps its shape near black.
+//! because their callers index channels of different widths: a packed RGB565
+//! texel has 5-bit red and blue codes and 6-bit green ones, while an encoded
+//! result is picked from finer steps so the curve keeps its shape near black.
 
 /// Converts one sRGB-encoded channel in `[0, 1]` to linear light.
 pub fn srgb_to_linear(srgb_channel: f32) -> f32 {
@@ -63,10 +65,10 @@ pub const SRGB_SIX_BIT_STEPS: usize = 64;
 
 /// How many steps the encoding table holds.
 ///
-/// It is indexed by a linear value rounded to a step, so this is also the
-/// resolution of the encoding near black. 256 steps are finer than an RGB565
-/// channel anywhere but the darkest band, where a 5-bit code is already
-/// coarser than a step.
+/// The table is indexed by a linear value rounded to a step, so this number
+/// is also the resolution of the encoded colour. 256 steps are finer than an
+/// RGB565 channel everywhere except the darkest band, where one step is
+/// coarser than a 5-bit code.
 pub const SRGB_ENCODE_STEPS: usize = 256;
 
 /// Decodes every sRGB code of an `STEPS`-wide channel to linear light.
@@ -74,17 +76,21 @@ pub const SRGB_ENCODE_STEPS: usize = 256;
 /// Entry `code` is [`srgb_to_linear`] of `code / (STEPS - 1)`, which is the
 /// value an RGB565 channel's code stands for.
 pub fn srgb_to_linear_table<const STEPS: usize>() -> [f32; STEPS] {
-    let steps = (STEPS - 1).max(1) as f32;
-    std::array::from_fn(|code| srgb_to_linear(code as f32 / steps))
+    let last_step = (STEPS - 1).max(1) as f32;
+    std::array::from_fn(|code| srgb_to_linear(code as f32 / last_step))
 }
 
 /// Encodes every linear step of an `STEPS`-wide channel as sRGB.
 ///
 /// Entry `step` is [`linear_to_srgb`] of `step / (STEPS - 1)`.
 pub fn linear_to_srgb_table<const STEPS: usize>() -> [f32; STEPS] {
-    let steps = (STEPS - 1).max(1) as f32;
-    std::array::from_fn(|step| linear_to_srgb(step as f32 / steps))
+    let last_step = (STEPS - 1).max(1) as f32;
+    std::array::from_fn(|step| linear_to_srgb(step as f32 / last_step))
 }
+
+// =============================================================================
+// Tests
+// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -115,31 +121,31 @@ mod tests {
     }
 
     /// The decode tables keep the curve's endpoints and its shape: black stays
-    /// black, the top code stays white, and a mid code lands where the function
-    /// says.
+    /// black, the top code stays white, and a middle code holds the value the
+    /// function gives it.
     #[test]
     fn the_decode_tables_follow_the_curve() {
-        let five_bit: [f32; SRGB_FIVE_BIT_STEPS] = srgb_to_linear_table();
-        let six_bit: [f32; SRGB_SIX_BIT_STEPS] = srgb_to_linear_table();
+        let five_bit_decode_table: [f32; SRGB_FIVE_BIT_STEPS] = srgb_to_linear_table();
+        let six_bit_decode_table: [f32; SRGB_SIX_BIT_STEPS] = srgb_to_linear_table();
 
-        assert_eq!(five_bit[0], 0.0);
-        assert_eq!(six_bit[0], 0.0);
-        assert!((five_bit[SRGB_FIVE_BIT_STEPS - 1] - 1.0).abs() < 1e-6);
-        assert!((six_bit[SRGB_SIX_BIT_STEPS - 1] - 1.0).abs() < 1e-6);
-        assert!((five_bit[16] - srgb_to_linear(16.0 / 31.0)).abs() < 1e-6);
-        assert!((six_bit[32] - srgb_to_linear(32.0 / 63.0)).abs() < 1e-6);
+        assert_eq!(five_bit_decode_table[0], 0.0);
+        assert_eq!(six_bit_decode_table[0], 0.0);
+        assert!((five_bit_decode_table[SRGB_FIVE_BIT_STEPS - 1] - 1.0).abs() < 1e-6);
+        assert!((six_bit_decode_table[SRGB_SIX_BIT_STEPS - 1] - 1.0).abs() < 1e-6);
+        assert!((five_bit_decode_table[16] - srgb_to_linear(16.0 / 31.0)).abs() < 1e-6);
+        assert!((six_bit_decode_table[32] - srgb_to_linear(32.0 / 63.0)).abs() < 1e-6);
     }
 
     /// The encode table is the curve over equal linear steps, so an entry and
     /// the function it came from agree.
     #[test]
     fn the_encode_table_follows_the_curve() {
-        let encode: [f32; SRGB_ENCODE_STEPS] = linear_to_srgb_table();
+        let encode_table: [f32; SRGB_ENCODE_STEPS] = linear_to_srgb_table();
 
-        assert_eq!(encode[0], 0.0);
-        assert!((encode[SRGB_ENCODE_STEPS - 1] - 1.0).abs() < 1e-6);
-        let middle = SRGB_ENCODE_STEPS / 2;
-        let expected = linear_to_srgb(middle as f32 / (SRGB_ENCODE_STEPS - 1) as f32);
-        assert!((encode[middle] - expected).abs() < 1e-6);
+        assert_eq!(encode_table[0], 0.0);
+        assert!((encode_table[SRGB_ENCODE_STEPS - 1] - 1.0).abs() < 1e-6);
+        let middle_index = SRGB_ENCODE_STEPS / 2;
+        let expected = linear_to_srgb(middle_index as f32 / (SRGB_ENCODE_STEPS - 1) as f32);
+        assert!((encode_table[middle_index] - expected).abs() < 1e-6);
     }
 }

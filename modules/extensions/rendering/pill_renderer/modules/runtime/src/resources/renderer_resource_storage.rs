@@ -9,10 +9,10 @@
 //! # Design
 //!
 //! One struct carries all five maps and the engine parameters, so asset sync,
-//! pass building, and drawing reach every GPU resource through the same
-//! reference. The stand-in textures are created at construction and their
-//! handles stay in this struct, so a slot that binds nothing falls back to the
-//! same white, flat-normal, or black environment texture.
+//! pass building and drawing all find the GPU resources in the same place. The
+//! stand-in textures are created at construction and their handles stay in this
+//! struct, so a slot that binds nothing falls back to the same white,
+//! flat-normal, or black environment texture.
 
 // External crates
 use pill_core::slot_map::SlotMap;
@@ -51,7 +51,7 @@ pub const INITIAL_CAMERA_CAPACITY: usize = 10;
 // RendererResourceStorage
 // =============================================================================
 
-/// Every GPU resource the renderer holds, keyed by the handles it hands out.
+/// Every GPU resource the renderer holds, in one slot map per resource kind.
 ///
 /// One storage carries all five maps plus the engine parameters, so asset
 /// sync, pass building, and drawing reach any resource through the same
@@ -136,14 +136,14 @@ impl RendererResourceStorage {
         Ok(storage)
     }
 
-    /// Returns the stand-in texture a slot of `kind` falls back to when it
-    /// binds nothing. Returns `None` for a depth slot, because only a pass's
-    /// own input can supply one.
+    /// Returns the handle of the stand-in texture that a slot of `slot_kind`
+    /// falls back to when it binds nothing. Returns `None` for a depth slot,
+    /// because only a pass's own input can supply one.
     pub(crate) fn default_texture_for(
         &self,
-        kind: ShaderTextureKind,
+        slot_kind: ShaderTextureKind,
     ) -> Option<RendererTextureHandle> {
-        match kind.texture_type()? {
+        match slot_kind.texture_type()? {
             TextureType::Color => Some(self.default_color_texture),
             TextureType::Normal => Some(self.default_normal_texture),
             TextureType::Equirect => Some(self.default_equirect_texture),

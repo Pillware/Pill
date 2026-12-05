@@ -10,9 +10,9 @@
 //! The component is shared and persistable, so a scene keeps it and the C#
 //! side sees the same type. Both renderers read it: their frame builder sums
 //! every ambient light in the world into one term of the light block the
-//! shaders read. Its intensity defaults to zero, so a scene that declares no
-//! ambient light is lit only by what it does declare. The shared name is
-//! written out in full rather than derived from the module path;
+//! shaders read. The intensity defaults to zero, so an ambient light a scene
+//! adds without setting a strength adds no light. The shared name is pinned in
+//! full rather than left to the derive, which builds it from the crate's name;
 //! [`crate::components`] explains why.
 
 // External crates

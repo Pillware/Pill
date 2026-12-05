@@ -3,8 +3,8 @@
 //! # Responsibilities
 //!
 //! - Cook every HLSL source under `res/` to the WGSL the GPU renderer embeds,
-//!   but only with the `wgsl` feature on. A device build links this crate
-//!   without that feature and must not need `slangc`.
+//!   but only with the `wgsl` feature on: a build that leaves the feature off
+//!   embeds no shader text and must not need `slangc`.
 //! - Tell cargo which directories, headers and sources to watch, so that a
 //!   shader edit rebuilds the crate.
 //!
@@ -19,8 +19,9 @@
 //! runtime cook and the development host's watcher all look at the same files.
 //!
 //! Cargo cannot watch a glob, so a list of files written now would miss a
-//! `.hlsl` that does not exist yet. Watching a directory catches a file added
-//! inside it, and watching each file catches edits to that file.
+//! `.hlsl` that does not exist yet. The script therefore watches the
+//! directories as well as the files: a new source lands in a watched directory
+//! and re-runs the script.
 
 // Standard library
 use std::path::PathBuf;
@@ -44,24 +45,24 @@ fn main() {
     // Step 2: Cook every source that has no up-to-date output. A cook that
     // fails stops the build.
     let resources_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("res");
-    // The whole tree, as one directory: cargo watches it recursively, so a
-    // source added in a directory the last run never saw still re-runs this
-    // script. The per-file watches below only cover what existed then.
+    // The whole tree goes in as one directory. Cargo watches it recursively, so
+    // a source added in a directory the last run never saw still re-runs this
+    // script; the per-file watches below cover only what existed then.
     println!("cargo:rerun-if-changed={}", resources_directory.display());
-    let report = pill_assets::cook_shader_tree(&resources_directory)
+    let cook_report = pill_assets::cook_shader_tree(&resources_directory)
         .unwrap_or_else(|error| panic!("shader cooking failed: {error}"));
 
-    // Step 3: Tell cargo what to watch. A watched directory reports a file
-    // added inside it, and a watched file reports an edit to that file.
-    // Headers go in too: every source can include them through the include
-    // path, and cargo's directives take no glob.
-    for directory in report.layout.watched_directories() {
+    // Step 3: Tell cargo what to watch: the layout's directories, every header
+    // and every source the cook found. Headers go in too, because a source can
+    // include any of them through the include path and cargo's directives take
+    // no glob.
+    for directory in cook_report.layout.watched_directories() {
         println!("cargo:rerun-if-changed={}", directory.display());
     }
-    for header_path in &report.header_files {
+    for header_path in &cook_report.header_files {
         println!("cargo:rerun-if-changed={}", header_path.display());
     }
-    for source_path in &report.discovered_sources {
+    for source_path in &cook_report.discovered_sources {
         println!("cargo:rerun-if-changed={}", source_path.display());
     }
 }

@@ -1,7 +1,6 @@
 //! The software renderer: a [`PillRenderer`] with no graphics device behind it,
 //! which draws a frame's meshes into an RGB565 framebuffer at the panel's
-//! resolution. Every other header here names it this and points back to this
-//! paragraph.
+//! resolution.
 //!
 //! # Responsibilities
 //!
@@ -21,20 +20,22 @@
 //! # Design
 //!
 //! This renderer fills the same role as `pill_renderer`, and both name the same
-//! data crate (`pill_rendering`): the components, assets, materials and the
-//! shared frame building in `pill_rendering_core` are theirs, and only the
-//! drawing differs. It links no wgpu, no window and no build script, so it can
-//! run on a device without a GPU.
+//! data crate (`pill_rendering`). Both draw the components, assets and
+//! materials of that crate and share the frame building in
+//! `pill_rendering_core`; only the drawing differs. This crate links no wgpu,
+//! no windowing library and no build script, so it can run on a device without
+//! a GPU.
 //!
-//! Everything the frame carries is plain data published by the scene's systems,
-//! so this crate registers no component, resource or system of its own: it
-//! reads a [`RenderFrame`] and writes pixels. A preview or a device frontend
-//! drives it through the same [`PillRenderer`] trait the GPU backend
-//! implements.
+//! Everything the frame carries is plain data published by the scene's systems.
+//! The crate registers one system of its own, [`frame::rendering_system`], and
+//! no component, resource or asset type: it reads a [`RenderFrame`] and writes
+//! pixels. A preview or a device frontend drives it through the same
+//! [`PillRenderer`] trait the GPU backend implements.
 //!
-//! The whole rasterizer is plain floats and integers over slice indices: no
-//! allocation happens per frame after the buffers are sized, which is what the
-//! smallest target - a device core without an FPU-heavy budget - needs.
+//! The whole rasterizer is plain floats and integers over slice indices. Its
+//! large buffers are sized once, so a frame allocates only the material-slot
+//! buffer that each pass grows. That suits the smallest target: a device core
+//! with little spare memory.
 //!
 //! # Memory budget
 //!
@@ -49,9 +50,9 @@
 //! texture costs `width * height * 2` bytes, once per texture the frame
 //! samples, and the byte view exists only while a driver is reading it.
 //!
-//! An offscreen target the chain names costs `width * height * 4` bytes in
-//! `RGBA8` and `* 8` in `RGBA16F`, sized from the panel and the scale of the
-//! pass that names it. On a board whose profile allows no offscreen memory
+//! An offscreen target costs `width * height * 4` bytes in `RGBA8` and
+//! `width * height * 8` in `RGBA16F`, sized from the panel and the scale of the
+//! pass that names it. On a board whose profile allows no offscreen memory,
 //! nothing is allocated for one; see [`targets`].
 //!
 //! [`PillRenderer`]: pill_renderer_api::PillRenderer
@@ -73,7 +74,7 @@ pub mod frame;
 /// The C ABI a host drives this renderer through when it loads it as a module.
 pub mod module_entry;
 
-/// The tiers finer than flat: a material's generated shader run on the
+/// The tiers finer than flat, where a material's generated shader runs on the
 /// processor, per pixel or per corner.
 pub mod shaded;
 
@@ -86,20 +87,22 @@ pub mod targets;
 /// The software renderer itself: the contract implementation and the panel's
 /// resolution.
 pub mod renderer;
+
+/// The renderer's module settings and the schema a board and a project declare
+/// them through.
 pub mod settings;
 
 /// The RGB565 copies of the textures a frame samples.
 pub mod texture_cache;
 
-/// The shaders a draw runs as their own text, which is how an edited built-in
-/// reaches a frame without a build. Only a development-host build has it.
-#[cfg(feature = "interpreter")]
-pub mod interpret;
-/// Test-only fixtures: the profiles the renderer's tests draw under.
-#[cfg(test)]
-mod test_support;
 /// The frame's UI draw lists.
 pub mod ui;
+
+/// The shaders a draw runs as their own text, which is how an edited built-in
+/// reaches a frame without a build. Only a build that turns the `interpreter`
+/// feature on has it.
+#[cfg(feature = "interpreter")]
+pub mod interpret;
 
 /// The scene components the frame system reads, re-exported from the renderer
 /// contract and the data crate so a game imports them all from the renderer it
@@ -112,8 +115,8 @@ pub mod components {
     };
 }
 
-// Re-exported so a caller - a preview, a device frontend, a test - names the
-// renderer and its panel without the module path.
+// Re-exported so a caller (a preview, a device frontend, a test) can name the
+// renderer, its panel and the rest without the module path.
 pub use cubemap::{CachedCubemap, CubemapCache};
 pub use framebuffer::{pack_rgb565, unpack_rgb565, Framebuffer};
 pub use renderer::{PanelSize, SoftwareRenderer, DEFAULT_PANEL_SIZE};
@@ -121,9 +124,8 @@ pub use targets::{offscreen_allowance, RenderTarget, TargetAllowance, TargetStor
 pub use texture_cache::{CachedTexture, TextureCache};
 pub use ui::UiRasterizer;
 
-// The contract and the data crate are re-exported here - their items and their
-// module names - so this crate's own paths resolve and a host names the same
-// types whichever renderer it loaded.
+// The contract's items are re-exported here so this crate's own paths resolve
+// and a host names the same types whichever renderer it loaded.
 pub use pill_renderer_api::{
     FrameOutcome, PillRenderer, RawWindowData, RenderCapabilities, RenderFrame, RenderMetrics,
 };
@@ -135,31 +137,32 @@ use pill_engine::{pill_module, Engine};
 // Free Functions
 // =============================================================================
 
-/// The registration half: declares the data crate's content roots and returns
-/// zero.
+/// The registration half of the artifact: it declares the data crate's content
+/// roots and returns zero.
 ///
 /// This is the half a reload repeats. The post-update `rendering` system needs
-/// no call of its own: [`frame::rendering_system`] declares itself, so the
+/// no call of its own. [`frame::rendering_system`] declares itself, so the
 /// engine registers it under the module's own owner before this function runs,
 /// and the next generation registers its own after the reload removed the
 /// previous one.
 ///
-/// It registers no components or asset types, and installs no pipeline: the
+/// It registers no components or asset types, and installs no pipeline. The
 /// data crate declares them before this module loads, and the software renderer
 /// draws whatever chain the project selected, through its own rasterizer. What
-/// it declares is the materials the frame's materials come from.
+/// this function declares is the content root the frame's materials come from.
 pub fn register(_engine: &mut Engine) -> u32 {
-    // The materials a frame draws with are the data crate's, so its root has
-    // to be part of this renderer's content as well. A running process usually
-    // has it already, from the data module's own registration; a test and a
+    // The materials a frame draws with belong to the data crate, so its root
+    // has to be part of this renderer's content too. A running process usually
+    // has it already, from the data module's own registration. A test and a
     // statically linked build do not.
     pill_rendering::declare_crate_roots();
     0
 }
-/// The artifact's one-time entry point: nothing is one-time here.
+/// The artifact's one-time entry point.
 ///
-/// Everything the module owns is registration that [`register`] repeats on
-/// every generation, and the system [`frame::rendering_system`] declares.
+/// Nothing here is one-time: everything the module owns is registration that
+/// [`register`] repeats on every generation, plus the system
+/// [`frame::rendering_system`] declares.
 #[pill_module(register = register)]
 pub fn init(engine: &mut Engine) -> u32 {
     register(engine)
@@ -169,16 +172,16 @@ pub fn init(engine: &mut Engine) -> u32 {
 /// statically.
 ///
 /// A host that loads this crate as a module reaches the same renderer through
-/// the blocking `pill_renderer_attach` export instead. A window is accepted and
-/// not drawn into, and the panel's resolution is read from the environment; an
-/// attach with no window ([`RawWindowData::panel`]) draws at `width` by
-/// `height` instead ([`renderer::panel_for_attach`]).
+/// the blocking `pill_renderer_attach` export instead. A window is accepted but
+/// nothing is drawn into it, and the panel's resolution comes from the
+/// environment. An attach with no window ([`RawWindowData::panel`]) draws at
+/// `width` by `height` instead ([`renderer::panel_for_attach`]).
 ///
 /// # Errors
 ///
 /// The future fails when the renderer's framebuffer or depth buffer cannot be
-/// allocated, which is the one step that can fail while it draws into its own
-/// memory.
+/// allocated. That is the only step that can fail, because the renderer draws
+/// into its own memory.
 ///
 /// # Safety
 ///
@@ -197,18 +200,18 @@ pub unsafe fn attach(
     })
 }
 
-/// Starts building a renderer that draws the project's own shaders from the
-/// code `shaders` holds, which a bundle's build generated for them.
+/// Starts building a renderer that draws the project's own shaders, using the
+/// code a bundle's build generated for them, which `shaders` holds.
 ///
-/// This is the [`attach`] a bundle uses: a project shader has no generated code
+/// This is the [`attach`] a bundle uses. A project shader has no generated code
 /// in `pill_shader_generated`, so without this table an instance drawn with one
 /// falls back to the flat tier. Every other build attaches with [`attach`] and
 /// leaves the table empty.
 ///
 /// # Errors
 ///
-/// The future fails when a surface buffer cannot be allocated, for the reason
-/// [`attach`] gives.
+/// The future fails when the renderer's framebuffer or depth buffer cannot be
+/// allocated, for the reason [`attach`] gives.
 ///
 /// # Safety
 ///
@@ -232,6 +235,10 @@ pub unsafe fn attach_with_project_shaders(
 // =============================================================================
 // Tests
 // =============================================================================
+
+/// Test-only fixtures: the profiles the renderer's tests draw under.
+#[cfg(test)]
+mod test_support;
 
 #[cfg(test)]
 mod tests {
@@ -267,12 +274,15 @@ mod tests {
         );
         assert_eq!(register(&mut engine), 0);
 
-        let registered = engine
+        let registered_system_count = engine
             .system_snapshots()
             .iter()
             .filter(|snapshot| snapshot.name == "rendering")
             .count();
-        assert_eq!(registered, 1, "the rendering system is registered once");
+        assert_eq!(
+            registered_system_count, 1,
+            "the rendering system is registered once"
+        );
     }
 
     /// An attach that cannot allocate its surface reports the failure, which is
@@ -281,14 +291,14 @@ mod tests {
     fn an_attach_that_cannot_allocate_its_surface_reports_it() {
         // SAFETY: a panel window names no window, so there is nothing that has
         // to outlive the renderer.
-        let attached = pill_core::platform::futures::block_on(unsafe {
+        let attached_renderer = pill_core::platform::futures::block_on(unsafe {
             attach(
                 pill_renderer_api::RawWindowData::panel(),
                 u32::MAX,
                 u32::MAX,
             )
         });
-        let error = match attached {
+        let error = match attached_renderer {
             Ok(_) => panic!("an impossible surface was attached"),
             Err(error) => error,
         };

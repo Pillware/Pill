@@ -1,18 +1,18 @@
-//! A read-only view of a storage buffer, the shape WGSL's `array<T>` binding
-//! has.
+//! A read-only view of a storage buffer: the shape a WGSL `array<T>` storage
+//! binding has.
 //!
 //! # Responsibilities
 //!
-//! - Borrow a slice as a shader reads it ([`StorageBuffer`]): one length, one
-//!   element at a time, no growth.
+//! - Borrow a slice the way a shader reads a buffer ([`StorageBuffer`]): a
+//!   fixed length, one element at a time, and no growth.
 //!
 //! # Design
 //!
-//! A storage buffer a shader declares read-only has a length the shader is told
-//! and an element type it knows; the buffer itself never changes under it. That
-//! is a slice with two rules attached, so this type is a borrowed slice and the
-//! index is checked rather than trusted: an index past the end is a bug in the
-//! generated code, not a reason to read someone else's memory.
+//! A storage buffer that a shader declares read-only has a fixed length, which
+//! the shader can ask for, and an element type it knows. Its contents never
+//! change while the shader reads them. So this type is a borrowed slice whose
+//! index is checked: an index past the end is a bug in the generated code, and
+//! the read returns `None` instead of reading memory outside the buffer.
 
 // =============================================================================
 // StorageBuffer
@@ -21,12 +21,12 @@
 /// A borrowed, read-only storage buffer.
 #[derive(Clone, Copy, Debug)]
 pub struct StorageBuffer<'a, T> {
-    /// The elements, borrowed for as long as the binding lives.
+    /// The elements, borrowed for the lifetime of the caller's slice.
     elements: &'a [T],
 }
 
 impl<'a, T> StorageBuffer<'a, T> {
-    /// A buffer over `elements`.
+    /// Builds a buffer over `elements`.
     pub const fn from_slice(elements: &'a [T]) -> Self {
         Self { elements }
     }
@@ -59,11 +59,12 @@ impl<'a, T> StorageBuffer<'a, T> {
 mod tests {
     use super::*;
 
-    /// The view reads every element and refuses the one past the end.
+    /// The view reads every element and returns `None` for the one past the
+    /// end.
     #[test]
     fn the_view_reads_what_it_holds_and_nothing_past_it() {
-        let data = [10u32, 20, 30];
-        let buffer = StorageBuffer::from_slice(&data);
+        let sample_elements = [10u32, 20, 30];
+        let buffer = StorageBuffer::from_slice(&sample_elements);
 
         assert_eq!(buffer.len(), 3);
         assert!(!buffer.is_empty());

@@ -1,28 +1,30 @@
-//! The packed copies of the textures a frame samples.
+//! Keeps one packed copy of each texture a frame samples, and samples it.
 //!
 //! # Responsibilities
 //!
 //! - Convert a colour or normal texture's 8-bit texels into packed RGB565 once,
-//!   when the asset's content version moves ([`TextureCache::ensure`]).
+//!   when the asset's content version changes ([`TextureCache::ensure`]).
 //! - Place each texture in RAM or on the flash side of a RAM budget, by size,
 //!   honouring the placement its own `.meta` names ([`TextureCache::place`],
 //!   [`Placement`]).
-//! - Sample the texels, returning linear light, whether they are packed in RAM
-//!   or read from their stored bytes: nearest-neighbour at the base level
-//!   ([`CachedTexture::sample_nearest`]) or bilinear at a level of the mip chain
-//!   ([`CachedTexture::sample_bilinear`]).
-//! - Build that chain once per content version for a profile that keeps one
+//! - Sample the texels and return linear light, whether they are packed in RAM
+//!   or read from their stored bytes. Sampling is nearest-neighbour at the base
+//!   level ([`CachedTexture::sample_nearest`]) or bilinear at a level of the
+//!   mip chain ([`CachedTexture::sample_bilinear`]).
+//! - Build that chain once per content version, for a profile that keeps one
 //!   ([`TextureCache::with_settings`]).
-//! - Reuse each entry's buffer, so a texture re-imported mid-run allocates no
-//!   new memory.
+//! - Reuse each copy's buffer, so a texture re-imported while the game runs
+//!   needs no new memory.
 //!
 //! # Design
 //!
-//! A texture is converted once per content version, not once per frame: a
-//! 256x256 base-colour map is 128 KiB of RGB565, and rebuilding it every frame
-//! would cost more than drawing with it. The cache is keyed by the asset key
-//! the frame carries, which packs the handle's index and generation, so a slot
-//! reused for a new texture never reads the old texels.
+//! A texture is converted once per content version, not once per frame. A
+//! 256x256 base-colour map is 128 KiB of RGB565, so rebuilding it every frame
+//! would cost more than drawing with it.
+//!
+//! The cache is keyed by the asset key of the handle the frame carries. That
+//! key packs the handle's index and its generation, so a slot reused for a new
+//! texture never reads the old texels.
 //!
 //! Only colour and normal textures are converted. An environment texture holds
 //! half-float texels and is never a material's base-colour map, so it is left
@@ -30,14 +32,14 @@
 //!
 //! The cache stores the texels sRGB-encoded, as the file and the display both
 //! are. Sampling decodes them to linear light, because the lighting that reads
-//! them multiplies in linear light; the pack that writes the panel encodes the
+//! them multiplies in linear light. The pack that writes the panel encodes the
 //! result again.
 //!
-//! A mip chain is a third of the base picture again, so only a profile that asks
-//! for one pays for it, and only for a texture that is resident: a texture read
-//! from flash is sampled at its base level, because a chain would be the RAM the
-//! budget refused it. Each level is a 2x2 average in linear light, taken before
-//! the sRGB encoding, which is what a GPU's own downsample does.
+//! A mip chain is a third of the base picture again. Only a profile that asks
+//! for one pays for it, and only for a texture that is resident. A texture read
+//! from flash is sampled at its base level, because a chain would be the RAM
+//! that the budget refused it. Each level is a 2x2 average taken in linear
+//! light before the sRGB encoding, which is what a GPU's own downsample does.
 
 // Standard library
 use std::cell::{Cell, OnceCell};
@@ -56,10 +58,10 @@ use crate::framebuffer::{pack_rgb565, unpack_rgb565_linear};
 
 /// Where a texture's packed texels live.
 ///
-/// A board has a flash it reads and a RAM it holds: a texture whose packed copy
-/// fits the profile's texture budget is converted once and kept, and the rest
-/// are read as they are sampled. This is the vocabulary for that choice; a
-/// texture whose `.meta` names one is placed there whatever its size.
+/// A board has a flash it reads and a RAM it holds. A texture whose packed copy
+/// fits the profile's texture budget is converted once and kept; the rest are
+/// read as they are sampled. These three values are the words for that choice,
+/// and a texture whose `.meta` names one is placed there whatever its size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Placement {
     /// The RAM budget decides: resident while there is room, from the stored
@@ -97,9 +99,9 @@ impl Placement {
 /// One texture's texels: packed in RAM, or kept as they are stored.
 pub struct CachedTexture {
     /// The asset key the texels were converted from.
-    key: u64,
+    asset_key: u64,
     /// The asset's content version when they were converted.
-    version: u64,
+    content_version: u64,
     /// Texels across.
     width: u32,
     /// Texel rows.
@@ -107,28 +109,28 @@ pub struct CachedTexture {
     /// Where this texture was placed.
     placement: Placement,
     /// The packed texels of the base level, when it is resident.
-    texels: Vec<u16>,
+    base_texels: Vec<u16>,
     /// The coarser levels of the mip chain, each half the level before it. Empty
     /// when the profile keeps no chain or the texture is read from flash.
-    mips: Vec<Vec<u16>>,
+    mip_levels: Vec<Vec<u16>>,
     /// The stored 8-bit texels, when it is read from flash.
-    stored: Vec<u8>,
+    stored_texels: Vec<u8>,
     /// The packed copy a flash-resident texture gets the first time a shader
     /// samples it directly, which is what the per-pixel tier does.
-    packed: OnceCell<Vec<u16>>,
+    packed_copy: OnceCell<Vec<u16>>,
 }
 
 impl CachedTexture {
-    /// Reads the texel a texture coordinate points at, with no filtering, as
-    /// linear light.
+    /// Reads the texel that a texture coordinate points at, with no filtering,
+    /// and returns linear light.
     ///
-    /// `(0.0, 0.0)` is the top-left texel and `(1.0, 1.0)` the bottom-right
+    /// `(0.0, 0.0)` is the top-left texel and `(1.0, 1.0)` is the bottom-right
     /// one, which is the orientation the mesh decoder produces. A coordinate
     /// outside `0.0..=1.0` reads the nearest edge texel, as a clamped sampler
     /// does on the GPU. A texture with no texels samples as black.
     ///
-    /// A resident texture reads its packed copy and a flash-resident one packs
-    /// the stored texel it needs, so both answer with the same value: the
+    /// A resident texture reads its packed copy. A flash-resident one packs the
+    /// single stored texel it needs, so both answer with the same value: the
     /// packing is the same quantisation either way.
     #[inline]
     pub fn sample_nearest(&self, u: f32, v: f32) -> [f32; 3] {
@@ -140,57 +142,58 @@ impl CachedTexture {
         let x = ((u.clamp(0.0, 1.0) * width as f32) as usize).min(width - 1);
         let y = ((v.clamp(0.0, 1.0) * height as f32) as usize).min(height - 1);
         let index = y * width + x;
-        match self.packed.get() {
-            Some(packed) => unpack_rgb565_linear(packed[index]),
-            None if !self.texels.is_empty() => unpack_rgb565_linear(self.texels[index]),
-            None => unpack_rgb565_linear(pack_stored(&self.stored, index)),
+        match self.packed_copy.get() {
+            Some(packed_copy) => unpack_rgb565_linear(packed_copy[index]),
+            None if !self.base_texels.is_empty() => unpack_rgb565_linear(self.base_texels[index]),
+            None => unpack_rgb565_linear(pack_stored(&self.stored_texels, index)),
         }
     }
 
-    /// Reads a texture coordinate bilinearly at `level` of the mip chain, as
-    /// linear light.
+    /// Reads a texture coordinate bilinearly at `level` of the mip chain, and
+    /// returns linear light.
     ///
-    /// A sample lands between four texel centres, so it is the average of those
-    /// four weighted by how close it is to each; a sample exactly at a texel's
-    /// centre is that texel. `level` is clamped to the coarsest level the
-    /// texture holds, and a texture with no chain answers from the base level, so
-    /// a caller that sizes a level from the geometry never reads past the end.
-    /// The address mode is clamped, as [`Self::sample_nearest`] is.
+    /// A sample usually falls between four texel centres. The result is then the
+    /// average of those four texels, weighted by how close the sample is to
+    /// each. A sample exactly at a texel's centre is that texel.
+    ///
+    /// `level` is clamped to the coarsest level the texture holds, and a
+    /// texture with no chain answers from the base level. A caller that sizes a
+    /// level from the geometry therefore never reads past the end. The address
+    /// mode is clamped, as it is in [`Self::sample_nearest`].
     #[inline]
     pub fn sample_bilinear(&self, u: f32, v: f32, level: u32) -> [f32; 3] {
-        let level = level.min(self.coarsest_level());
-        let (width, height) = self.level_dimensions(level);
-        let texels = self.level_texels(level);
+        let clamped_level = level.min(self.coarsest_level_index());
+        let (width, height) = self.level_dimensions(clamped_level);
+        let texels = self.level_texels(clamped_level);
         if width == 0 || height == 0 || texels.is_empty() {
             return [0.0; 3];
         }
         let width_usize = width as usize;
         let height_usize = height as usize;
 
-        // Texel centres sit at half texels, so a coordinate of `u * width`
-        // measures from the corner of the picture rather than from the first
-        // centre.
+        // A texel's centre sits half a texel inside it, so `u * width` measures
+        // from the corner of the picture rather than from the first centre.
         let x = u.clamp(0.0, 1.0) * width as f32 - 0.5;
         let y = v.clamp(0.0, 1.0) * height as f32 - 0.5;
         let first_x = x.floor();
         let first_y = y.floor();
         let mix_x = x - first_x;
         let mix_y = y - first_y;
-        let clamp_to = |value: i64, limit: usize| value.clamp(0, limit as i64 - 1) as usize;
+        let clamp_index = |index: i64, limit: usize| index.clamp(0, limit as i64 - 1) as usize;
         let (left, right) = (
-            clamp_to(first_x as i64, width_usize),
-            clamp_to(first_x as i64 + 1, width_usize),
+            clamp_index(first_x as i64, width_usize),
+            clamp_index(first_x as i64 + 1, width_usize),
         );
         let (top, bottom) = (
-            clamp_to(first_y as i64, height_usize),
-            clamp_to(first_y as i64 + 1, height_usize),
+            clamp_index(first_y as i64, height_usize),
+            clamp_index(first_y as i64 + 1, height_usize),
         );
-        let at = |x: usize, y: usize| unpack_rgb565_linear(texels[y * width_usize + x]);
+        let texel_at = |x: usize, y: usize| unpack_rgb565_linear(texels[y * width_usize + x]);
         let [top_left, top_right, bottom_left, bottom_right] = [
-            at(left, top),
-            at(right, top),
-            at(left, bottom),
-            at(right, bottom),
+            texel_at(left, top),
+            texel_at(right, top),
+            texel_at(left, bottom),
+            texel_at(right, bottom),
         ];
 
         std::array::from_fn(|channel| {
@@ -203,26 +206,29 @@ impl CachedTexture {
 
     /// How many mip levels this texture holds, the base level included.
     pub fn levels(&self) -> usize {
-        self.mips.len() + 1
+        self.mip_levels.len() + 1
     }
 
     /// The index of the coarsest level this texture holds.
-    fn coarsest_level(&self) -> u32 {
-        self.mips.len() as u32
+    fn coarsest_level_index(&self) -> u32 {
+        self.mip_levels.len() as u32
     }
 
     /// The size of one level: the base level is the texture's own size and each
     /// coarser one is half the level before it, rounded down and never empty.
     fn level_dimensions(&self, level: u32) -> (u32, u32) {
-        let shift = level.min(self.mips.len() as u32);
-        ((self.width >> shift).max(1), (self.height >> shift).max(1))
+        let level_shift = level.min(self.mip_levels.len() as u32);
+        (
+            (self.width >> level_shift).max(1),
+            (self.height >> level_shift).max(1),
+        )
     }
 
     /// The packed texels of one level.
     fn level_texels(&self, level: u32) -> &[u16] {
         match level as usize {
-            0 => &self.texels,
-            level => self.mips.get(level - 1).map_or(&[], Vec::as_slice),
+            0 => &self.base_texels,
+            level => self.mip_levels.get(level - 1).map_or(&[], Vec::as_slice),
         }
     }
 
@@ -233,22 +239,22 @@ impl CachedTexture {
 
     /// How many bytes of RAM the texture holds.
     ///
-    /// A resident texture holds its packed copy; a flash-resident one holds the
+    /// A resident texture holds its packed copy. A flash-resident one holds the
     /// stored texels it reads, or its packed copy once a shader has sampled it
     /// directly.
     pub fn ram_bytes(&self) -> u64 {
-        let packed = self
-            .packed
+        let packed_copy_bytes = self
+            .packed_copy
             .get()
-            .map_or(0, |packed| packed.len() as u64 * 2);
-        let chain = self
-            .mips
+            .map_or(0, |packed_copy| packed_copy.len() as u64 * 2);
+        let chain_bytes = self
+            .mip_levels
             .iter()
-            .map(|level| level.len() as u64 * 2)
+            .map(|level_texels| level_texels.len() as u64 * 2)
             .sum::<u64>();
-        let resident = self.texels.len() as u64 * 2 + chain;
-        let stored = self.stored.len() as u64;
-        packed.max(resident) + stored
+        let resident_texel_bytes = self.base_texels.len() as u64 * 2 + chain_bytes;
+        let stored_texel_bytes = self.stored_texels.len() as u64;
+        packed_copy_bytes.max(resident_texel_bytes) + stored_texel_bytes
     }
 
     /// Texels across.
@@ -265,8 +271,8 @@ impl CachedTexture {
     /// samples it once per pixel.
     ///
     /// A flash-resident texture is packed on first use, because the shading
-    /// library reads packed texels: that is the cost the profile's budget
-    /// accepted when it placed it there, and it is paid once.
+    /// library reads packed texels. The profile's budget accepted that cost when
+    /// it placed the texture here, and it is paid once.
     pub fn as_texture(&self) -> pill_shader_runtime::Texture2d<'_> {
         pill_shader_runtime::Texture2d::new(self.width, self.height, self.packed_texels())
     }
@@ -280,75 +286,18 @@ impl CachedTexture {
     /// The packed texels, packing the stored ones first when this texture is
     /// read from flash.
     fn packed_texels(&self) -> &[u16] {
-        if !self.texels.is_empty() {
-            return &self.texels;
+        if !self.base_texels.is_empty() {
+            return &self.base_texels;
         }
-        self.packed.get_or_init(|| {
-            self.stored
+        self.packed_copy.get_or_init(|| {
+            self.stored_texels
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|texel| pack_stored(texel, 0))
+                .map(|stored_texel| pack_stored(stored_texel, 0))
                 .collect()
         })
     }
-}
-
-/// One stored RGBA texel, packed as RGB565.
-fn pack_stored(stored: &[u8], index: usize) -> u16 {
-    let start = index * 4;
-    let Some(texel) = stored.get(start..start + 4) else {
-        return 0;
-    };
-    let channel = |offset: usize| texel[offset] as f32 / 255.0;
-    pack_rgb565(channel(0), channel(1), channel(2))
-}
-
-/// Every coarser level of `texels`, halving the size each time until both
-/// dimensions are one texel.
-///
-/// Each texel is the average of the 2x2 block above it, taken in linear light
-/// and encoded again, so a level holds the same colour as the picture it stands
-/// for rather than a darker one. An odd size drops its last column or row: the
-/// coarse level stands for the whole picture, and a renderer that samples it is
-/// asking for its average, not its edge.
-fn mip_chain(texels: &[u16], width: u32, height: u32) -> Vec<Vec<u16>> {
-    let mut levels: Vec<Vec<u16>> = Vec::new();
-    let (mut source_width, mut source_height) = (width, height);
-    while source_width > 1 || source_height > 1 {
-        let next_width = (source_width / 2).max(1);
-        let next_height = (source_height / 2).max(1);
-        let source: &[u16] = levels.last().map_or(texels, Vec::as_slice);
-        let mut level = Vec::with_capacity(next_width as usize * next_height as usize);
-        for y in 0..next_height {
-            for x in 0..next_width {
-                let mut total = [0.0_f32; 3];
-                let mut samples = 0.0_f32;
-                for offset_y in 0..2 {
-                    for offset_x in 0..2 {
-                        let source_x = (x * 2 + offset_x).min(source_width - 1);
-                        let source_y = (y * 2 + offset_y).min(source_height - 1);
-                        let texel = source[(source_y * source_width + source_x) as usize];
-                        let decoded = unpack_rgb565_linear(texel);
-                        for (channel, value) in decoded.iter().enumerate() {
-                            total[channel] += value;
-                        }
-                        samples += 1.0;
-                    }
-                }
-                let average = total.map(|channel| channel / samples);
-                level.push(pack_rgb565(
-                    linear_to_srgb(average[0]),
-                    linear_to_srgb(average[1]),
-                    linear_to_srgb(average[2]),
-                ));
-            }
-        }
-        source_width = next_width;
-        source_height = next_height;
-        levels.push(level);
-    }
-    levels
 }
 
 // =============================================================================
@@ -357,31 +306,31 @@ fn mip_chain(texels: &[u16], width: u32, height: u32) -> Vec<Vec<u16>> {
 
 /// The packed copies of the textures a frame samples.
 ///
-/// Entries are never removed while the renderer draws: a texture that leaves
-/// the frame is forgotten only by [`TextureCache::clear`], which the renderer's
-/// `invalidate_assets` calls. The list is short - a
-/// scene samples the maps its materials name - so a linear search costs less
-/// than the bookkeeping of a hash map.
+/// An entry is removed only by [`TextureCache::clear`], which the renderer's
+/// `invalidate_assets` calls; nothing is dropped while the renderer draws. The
+/// list is short, because a scene samples the maps its materials name, so a
+/// linear search costs less than a hash map and its bookkeeping.
 ///
-/// A cache built with a RAM budget places each texture as it arrives: resident
+/// A cache built with a RAM budget places each texture as it arrives: in RAM
 /// while the packed copies fit, and read from the stored texels after that. The
-/// order is the order the frame asks for them, so the same scene and budget
-/// always give the same split.
+/// order is the order the frame asks for the textures, so the same scene and the
+/// same budget always split them the same way.
 #[derive(Default)]
 pub struct TextureCache {
-    entries: Vec<CachedTexture>,
+    cached_textures: Vec<CachedTexture>,
     /// How many bytes of resident texels the budget allows, or `None` for no
     /// limit.
     ram_budget: Option<u64>,
-    /// How many bytes the resident texels take now.
-    resident_bytes: Cell<u64>,
+    /// How many packed texel bytes the cache has converted so far.
+    /// [`TextureCache::resident_bytes`] never reports less than this.
+    packed_bytes_added: Cell<u64>,
     /// Whether a resident texture gets a mip chain, which the profile decides.
     mipmaps: bool,
 }
 
 impl TextureCache {
-    /// An empty cache with no RAM budget: every texture is converted once and
-    /// kept, which is what the desktop wants.
+    /// An empty cache that keeps every texture in RAM, which is what the
+    /// desktop wants.
     pub fn new() -> Self {
         Self::default()
     }
@@ -394,9 +343,9 @@ impl TextureCache {
         }
     }
 
-    /// An empty cache with the profile's texture settings: at most `ram_budget`
-    /// bytes of packed texels in RAM, and a mip chain for each resident texture
-    /// when `mipmaps` is set.
+    /// An empty cache built with the profile's texture settings. It keeps at
+    /// most `ram_budget` bytes of packed texels in RAM, and builds a mip chain
+    /// for each resident texture when `mipmaps` is set.
     pub fn with_settings(ram_budget: Option<u64>, mipmaps: bool) -> Self {
         Self {
             ram_budget,
@@ -415,30 +364,32 @@ impl TextureCache {
         self.ram_budget
     }
 
-    /// How many bytes of packed texels are in RAM now.
+    /// How many bytes of RAM the cached textures hold now.
     pub fn resident_bytes(&self) -> u64 {
-        self.entries
+        self.cached_textures
             .iter()
             .map(CachedTexture::ram_bytes)
             .sum::<u64>()
-            .max(self.resident_bytes.get())
+            .max(self.packed_bytes_added.get())
     }
 
     /// Forgets every cached texture.
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.resident_bytes.set(0);
+        self.cached_textures.clear();
+        self.packed_bytes_added.set(0);
     }
 
     /// Returns the index of `handle`'s copy, converting it first when the cache
-    /// holds none at the asset's current version, placed where the texture's
-    /// own `.meta` asks and otherwise where the budget allows.
+    /// holds none at the asset's current version.
+    ///
+    /// The copy is placed where the texture's own `.meta` asks, and otherwise
+    /// where the budget allows.
     ///
     /// `None` when the handle names no live texture, when the texture is not an
     /// 8-bit colour or normal map, or when its texel count does not match its
     /// dimensions.
     pub fn ensure(&mut self, assets: &AssetManager, handle: Handle<Texture>) -> Option<usize> {
-        let placement =
+        let requested_placement =
             assets
                 .get(handle)
                 .map_or(Placement::Auto, |texture| match texture.placement {
@@ -446,39 +397,44 @@ impl TextureCache {
                     pill_rendering::assets::TexturePlacement::Flash => Placement::Flash,
                     pill_rendering::assets::TexturePlacement::Auto => Placement::Auto,
                 });
-        self.place(assets, handle, placement)
+        self.place(assets, handle, requested_placement)
     }
 
-    /// Returns the index of `handle`'s copy, placed where `placement` says.
+    /// Returns the index of `handle`'s copy, placed where `requested_placement`
+    /// says.
     ///
-    /// [`Placement::Auto`] leaves it to the budget; [`Placement::Ram`] and
-    /// [`Placement::Flash`] are a texture's own `.meta` choice and win over the
-    /// size decision.
+    /// [`Placement::Auto`] leaves the choice to the budget. [`Placement::Ram`]
+    /// and [`Placement::Flash`] are a texture's own `.meta` choice and win over
+    /// the size decision.
+    ///
+    /// `None` when the handle names no live texture, when the texture is not an
+    /// 8-bit colour or normal map, or when its texel count does not match its
+    /// dimensions.
     pub fn place(
         &mut self,
         assets: &AssetManager,
         handle: Handle<Texture>,
-        placement: Placement,
+        requested_placement: Placement,
     ) -> Option<usize> {
-        let version = assets.content_version(handle)?;
+        let content_version = assets.content_version(handle)?;
         let texture = assets.get(handle)?;
-        let key = pill_rendering::assets::asset_key(handle);
+        let asset_key = pill_rendering::assets::asset_key(handle);
 
         // Step 1: A copy converted from this version of the asset is correct
-        // already, and an explicit placement only moves it if it disagrees.
-        if let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.key == key && entry.version == version)
-        {
-            if placement == Placement::Auto || self.entries[index].placement == placement {
+        // already. An explicit placement only moves it when it disagrees.
+        if let Some(index) = self.cached_textures.iter().position(|entry| {
+            entry.asset_key == asset_key && entry.content_version == content_version
+        }) {
+            if requested_placement == Placement::Auto
+                || self.cached_textures[index].placement == requested_placement
+            {
                 return Some(index);
             }
         }
 
-        // Step 2: Convert the texels. A half-float environment texture and a
-        // texel count that disagrees with the dimensions are refused rather
-        // than misread.
+        // Step 2: Convert the texels. A half-float environment texture is
+        // refused, and so is a texel count that disagrees with the dimensions,
+        // rather than being misread.
         let (width, height) = (texture.width, texture.height);
         if texture.texture_type.is_high_dynamic_range() {
             return None;
@@ -488,78 +444,147 @@ impl TextureCache {
             return None;
         }
         let packed_bytes = texel_count as u64 * 2;
-        let resident_now = self
-            .entries
+        let resident_texel_bytes = self
+            .cached_textures
             .iter()
             .filter(|entry| entry.placement != Placement::Flash)
             .map(CachedTexture::ram_bytes)
             .sum::<u64>();
-        let placement = match placement {
-            Placement::Ram | Placement::Flash => placement,
+        let resolved_placement = match requested_placement {
+            Placement::Ram | Placement::Flash => requested_placement,
             Placement::Auto => match self.ram_budget {
-                Some(budget) if resident_now + packed_bytes > budget => Placement::Flash,
+                Some(budget) if resident_texel_bytes + packed_bytes > budget => Placement::Flash,
                 _ => Placement::Ram,
             },
         };
 
-        // Step 3: Reuse the entry this key already had - a re-imported texture
-        // keeps its place and its buffer - or add one.
-        let index = match self.entries.iter().position(|entry| entry.key == key) {
+        // Step 3: Reuse the cached copy this asset key already had, so a
+        // re-imported texture keeps its place and its buffer, or add one.
+        let index = match self
+            .cached_textures
+            .iter()
+            .position(|entry| entry.asset_key == asset_key)
+        {
             Some(index) => index,
             None => {
-                self.entries.push(CachedTexture {
-                    key,
-                    version,
+                self.cached_textures.push(CachedTexture {
+                    asset_key,
+                    content_version,
                     width: 0,
                     height: 0,
                     placement: Placement::Auto,
-                    texels: Vec::new(),
-                    mips: Vec::new(),
-                    stored: Vec::new(),
-                    packed: OnceCell::new(),
+                    base_texels: Vec::new(),
+                    mip_levels: Vec::new(),
+                    stored_texels: Vec::new(),
+                    packed_copy: OnceCell::new(),
                 });
-                self.entries.len() - 1
+                self.cached_textures.len() - 1
             }
         };
-        let entry = &mut self.entries[index];
-        entry.version = version;
-        entry.width = width;
-        entry.height = height;
-        entry.placement = placement;
-        entry.texels.clear();
-        entry.mips.clear();
-        entry.stored.clear();
-        entry.packed = OnceCell::new();
-        match placement {
-            Placement::Flash => entry.stored.extend_from_slice(&texture.rgba),
+        let cached_texture = &mut self.cached_textures[index];
+        cached_texture.content_version = content_version;
+        cached_texture.width = width;
+        cached_texture.height = height;
+        cached_texture.placement = resolved_placement;
+        cached_texture.base_texels.clear();
+        cached_texture.mip_levels.clear();
+        cached_texture.stored_texels.clear();
+        cached_texture.packed_copy = OnceCell::new();
+        match resolved_placement {
+            Placement::Flash => cached_texture
+                .stored_texels
+                .extend_from_slice(&texture.rgba),
             _ => {
-                entry
-                    .texels
-                    .extend((0..texel_count).map(|texel| pack_stored(&texture.rgba, texel)));
+                cached_texture.base_texels.extend(
+                    (0..texel_count).map(|texel_index| pack_stored(&texture.rgba, texel_index)),
+                );
                 if self.mipmaps {
-                    entry.mips = mip_chain(&entry.texels, width, height);
+                    cached_texture.mip_levels =
+                        mip_chain(&cached_texture.base_texels, width, height);
                 }
             }
         }
-        self.resident_bytes
-            .set(self.resident_bytes.get() + packed_bytes);
+        self.packed_bytes_added
+            .set(self.packed_bytes_added.get() + packed_bytes);
         Some(index)
     }
 
-    /// Returns the copy at `index`, which a previous [`Self::ensure`] returned.
+    /// Returns the copy at `index`, which a previous [`Self::ensure`] or
+    /// [`Self::place`] returned.
     pub fn entry(&self, index: usize) -> Option<&CachedTexture> {
-        self.entries.get(index)
+        self.cached_textures.get(index)
     }
 
     /// How many textures are cached.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.cached_textures.len()
     }
 
     /// Whether nothing is cached.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.cached_textures.is_empty()
     }
+}
+
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// One stored RGBA texel, packed as RGB565.
+fn pack_stored(stored_texels: &[u8], index: usize) -> u16 {
+    let start_byte = index * 4;
+    let Some(texel_bytes) = stored_texels.get(start_byte..start_byte + 4) else {
+        return 0;
+    };
+    let channel = |offset: usize| texel_bytes[offset] as f32 / 255.0;
+    pack_rgb565(channel(0), channel(1), channel(2))
+}
+
+/// Builds every coarser level of `base_texels`, halving the size each time until
+/// both dimensions are one texel.
+///
+/// Each texel is the average of the 2x2 block above it, taken in linear light
+/// and encoded again. A level therefore keeps the colour of the picture it
+/// stands for instead of turning darker. An odd size drops its last column or
+/// row, because the coarse level stands for the whole picture. A renderer that
+/// samples it asks for its average, not for its edge.
+fn mip_chain(base_texels: &[u16], width: u32, height: u32) -> Vec<Vec<u16>> {
+    let mut coarser_levels: Vec<Vec<u16>> = Vec::new();
+    let (mut source_width, mut source_height) = (width, height);
+    while source_width > 1 || source_height > 1 {
+        let next_width = (source_width / 2).max(1);
+        let next_height = (source_height / 2).max(1);
+        let source_texels: &[u16] = coarser_levels.last().map_or(base_texels, Vec::as_slice);
+        let mut level_texels = Vec::with_capacity(next_width as usize * next_height as usize);
+        for y in 0..next_height {
+            for x in 0..next_width {
+                let mut channel_totals = [0.0_f32; 3];
+                let mut sample_count = 0.0_f32;
+                for offset_y in 0..2 {
+                    for offset_x in 0..2 {
+                        let source_x = (x * 2 + offset_x).min(source_width - 1);
+                        let source_y = (y * 2 + offset_y).min(source_height - 1);
+                        let texel = source_texels[(source_y * source_width + source_x) as usize];
+                        let linear_color = unpack_rgb565_linear(texel);
+                        for (channel, channel_value) in linear_color.iter().enumerate() {
+                            channel_totals[channel] += channel_value;
+                        }
+                        sample_count += 1.0;
+                    }
+                }
+                let average = channel_totals.map(|channel_total| channel_total / sample_count);
+                level_texels.push(pack_rgb565(
+                    linear_to_srgb(average[0]),
+                    linear_to_srgb(average[1]),
+                    linear_to_srgb(average[2]),
+                ));
+            }
+        }
+        source_width = next_width;
+        source_height = next_height;
+        coarser_levels.push(level_texels);
+    }
+    coarser_levels
 }
 
 // =============================================================================
@@ -613,8 +638,8 @@ mod tests {
     fn four_by_four(assets: &mut AssetManager) -> Handle<Texture> {
         let rgba: Vec<u8> = (0..16_u16)
             .flat_map(|texel| {
-                let level = texel as u8 * 16;
-                [level, 255 - level, 128, 255]
+                let first_channel = texel as u8 * 16;
+                [first_channel, 255 - first_channel, 128, 255]
             })
             .collect();
         assets
@@ -658,8 +683,8 @@ mod tests {
         assert_eq!(texture.sample_nearest(4.0, 4.0), [1.0, 1.0, 1.0]);
     }
 
-    /// Bilinear sampling averages the four texels a coordinate lands between,
-    /// and returns the texel itself at a texel's centre.
+    /// Bilinear sampling averages the four texels around a coordinate, and
+    /// returns the texel itself at a texel's centre.
     #[test]
     fn bilinear_sampling_blends_the_four_texels_around_a_coordinate() {
         let mut assets = AssetManager::new();
@@ -686,54 +711,58 @@ mod tests {
     /// one that does not keeps the base level alone.
     #[test]
     fn a_mip_chain_is_built_only_when_the_profile_keeps_one() {
-        for (mipmaps, levels) in [(false, 1), (true, 3)] {
+        for (mipmaps, level_count) in [(false, 1), (true, 3)] {
             let mut assets = AssetManager::new();
             let handle = four_by_four(&mut assets);
             let mut cache = TextureCache::with_settings(None, mipmaps);
             let index = cache.ensure(&assets, handle).expect("a colour texture");
             let texture = cache.entry(index).expect("the entry just added");
 
-            assert_eq!(texture.levels(), levels, "mipmaps={mipmaps}");
+            assert_eq!(texture.levels(), level_count, "mipmaps={mipmaps}");
             assert_eq!(cache.mipmaps(), mipmaps);
             if mipmaps {
                 // The coarsest level of this chain is one texel standing for the
                 // whole picture, so every coordinate reads it.
-                let coarse = texture.levels() as u32 - 1;
+                let coarsest_level = texture.levels() as u32 - 1;
                 assert_eq!(
-                    texture.sample_bilinear(0.0, 0.0, coarse),
-                    texture.sample_bilinear(1.0, 1.0, coarse),
+                    texture.sample_bilinear(0.0, 0.0, coarsest_level),
+                    texture.sample_bilinear(1.0, 1.0, coarsest_level),
                     "the coarsest level is a single texel"
                 );
                 assert!(
-                    texture.sample_bilinear(0.0, 0.0, coarse)[0] > 0.0,
+                    texture.sample_bilinear(0.0, 0.0, coarsest_level)[0] > 0.0,
                     "the level holds the picture's average, which is not black"
                 );
             }
         }
     }
 
-    /// The budget decides by size, exactly at the boundary: a texture whose
-    /// packed copy still fits is resident, and the next one, which does not, is
+    /// The budget decides by size, exactly at the boundary. A texture whose
+    /// packed copy still fits is resident; the next one, which does not fit, is
     /// read from its stored texels.
     #[test]
     fn the_budget_keeps_what_fits_and_reads_the_rest_from_flash() {
         let mut assets = AssetManager::new();
-        let first = checkerboard_named(&mut assets, "first");
-        let second = checkerboard_named(&mut assets, "second");
+        let first_handle = checkerboard_named(&mut assets, "first");
+        let second_handle = checkerboard_named(&mut assets, "second");
         // A 2x2 texture packs to 8 bytes, so a budget of 8 holds exactly one:
         // the first just fits and the second does not.
         let mut cache = TextureCache::with_ram_budget(8);
 
-        let resident = cache.ensure(&assets, first).expect("a colour texture");
-        let flash = cache.ensure(&assets, second).expect("a colour texture");
+        let resident_index = cache
+            .ensure(&assets, first_handle)
+            .expect("a colour texture");
+        let flash_index = cache
+            .ensure(&assets, second_handle)
+            .expect("a colour texture");
 
         assert_eq!(
-            cache.entry(resident).expect("the first").placement(),
+            cache.entry(resident_index).expect("the first").placement(),
             Placement::Ram,
             "a texture that just fits the budget stays in RAM"
         );
         assert_eq!(
-            cache.entry(flash).expect("the second").placement(),
+            cache.entry(flash_index).expect("the second").placement(),
             Placement::Flash,
             "a texture that no longer fits is read from its stored texels"
         );
@@ -745,25 +774,31 @@ mod tests {
     #[test]
     fn a_textures_own_placement_wins_over_the_budget() {
         let mut assets = AssetManager::new();
-        let spacious = checkerboard_named(&mut assets, "spacious");
-        let cramped = checkerboard_named(&mut assets, "cramped");
+        let spacious_handle = checkerboard_named(&mut assets, "spacious");
+        let cramped_handle = checkerboard_named(&mut assets, "cramped");
 
-        let mut generous = TextureCache::with_ram_budget(1024);
-        let forced = generous
-            .place(&assets, spacious, Placement::Flash)
+        let mut generous_cache = TextureCache::with_ram_budget(1024);
+        let forced_index = generous_cache
+            .place(&assets, spacious_handle, Placement::Flash)
             .expect("a colour texture");
         assert_eq!(
-            generous.entry(forced).expect("the entry").placement(),
+            generous_cache
+                .entry(forced_index)
+                .expect("the entry")
+                .placement(),
             Placement::Flash,
             "a texture that asks for flash is not kept in RAM to spare the budget"
         );
 
-        let mut tight = TextureCache::with_ram_budget(0);
-        let kept = tight
-            .place(&assets, cramped, Placement::Ram)
+        let mut tight_cache = TextureCache::with_ram_budget(0);
+        let kept_index = tight_cache
+            .place(&assets, cramped_handle, Placement::Ram)
             .expect("a colour texture");
         assert_eq!(
-            tight.entry(kept).expect("the entry").placement(),
+            tight_cache
+                .entry(kept_index)
+                .expect("the entry")
+                .placement(),
             Placement::Ram,
             "a texture that asks for RAM is kept there even when the budget is full"
         );
@@ -775,20 +810,22 @@ mod tests {
     fn a_flash_texture_samples_the_same_texels_as_a_resident_one() {
         let mut assets = AssetManager::new();
         let handle = checkerboard_named(&mut assets, "both");
-        let mut resident = TextureCache::with_ram_budget(1024);
-        let mut flash = TextureCache::with_ram_budget(1024);
+        let mut resident_cache = TextureCache::with_ram_budget(1024);
+        let mut flash_cache = TextureCache::with_ram_budget(1024);
 
-        let ram_index = resident.ensure(&assets, handle).expect("a colour texture");
-        let flash_index = flash
+        let ram_index = resident_cache
+            .ensure(&assets, handle)
+            .expect("a colour texture");
+        let flash_index = flash_cache
             .place(&assets, handle, Placement::Flash)
             .expect("a colour texture");
-        let ram = resident.entry(ram_index).expect("the RAM entry");
-        let stored = flash.entry(flash_index).expect("the flash entry");
+        let ram_texture = resident_cache.entry(ram_index).expect("the RAM entry");
+        let flash_texture = flash_cache.entry(flash_index).expect("the flash entry");
 
         for (u, v) in [(0.0, 0.0), (0.9, 0.0), (0.0, 0.9), (0.9, 0.9)] {
             assert_eq!(
-                stored.sample_nearest(u, v),
-                ram.sample_nearest(u, v),
+                flash_texture.sample_nearest(u, v),
+                ram_texture.sample_nearest(u, v),
                 "the flash path read another texel at ({u}, {v})"
             );
         }
@@ -801,10 +838,10 @@ mod tests {
         let handle = checkerboard(&mut assets);
         let mut cache = TextureCache::new();
 
-        let first = cache.ensure(&assets, handle).expect("a colour texture");
-        let second = cache.ensure(&assets, handle).expect("a colour texture");
+        let first_index = cache.ensure(&assets, handle).expect("a colour texture");
+        let second_index = cache.ensure(&assets, handle).expect("a colour texture");
 
-        assert_eq!(first, second);
+        assert_eq!(first_index, second_index);
         assert_eq!(cache.len(), 1);
     }
 
@@ -821,16 +858,16 @@ mod tests {
             .expect("still loaded")
             .rgba
             .copy_from_slice(&[9, 9, 9, 255, 9, 9, 9, 255, 9, 9, 9, 255, 9, 9, 9, 255]);
-        let changed = cache.ensure(&assets, handle).expect("a colour texture");
+        let changed_index = cache.ensure(&assets, handle).expect("a colour texture");
 
-        assert_eq!(changed, index);
+        assert_eq!(changed_index, index);
         assert_eq!(cache.len(), 1);
-        // 9/255 is the first 5-bit code for red and blue and the second for
-        // green once the texel is packed, so the linear value is each code
-        // decoded through the shared curve.
+        // 9/255 packs to the first 5-bit code for red and blue, and to the
+        // second 6-bit code for green. The linear value of each channel is that
+        // code decoded through the shared curve.
         assert_eq!(
             cache
-                .entry(changed)
+                .entry(changed_index)
                 .expect("the entry")
                 .sample_nearest(0.0, 0.0),
             [

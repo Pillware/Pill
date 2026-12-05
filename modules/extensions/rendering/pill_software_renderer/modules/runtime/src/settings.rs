@@ -11,20 +11,19 @@
 //!
 //! # Design
 //!
-//! A board folder holds its renderer's numbers in `pill_software_renderer.yaml`,
-//! and these keys are exactly that file: every value the profile used to carry
-//! is one flat setting here, so the board, a project and a build target write
-//! the same names and one resolution reads them.
+//! A board folder holds its renderer's numbers in `pill_software_renderer.yaml`.
+//! Every key in that file is one flat setting here, so a board, a project and a
+//! build target write the same names, and one resolution reads them.
 //!
 //! The entry is written as a constant rather than derived, because the derive
 //! spells one scalar per field and a profile has lists and a table. Every row
-//! applies at build time: these values decide what the renderer compiles and
-//! what a bundle bakes, never something a running frame changes.
+//! applies at build time. These values decide what the renderer compiles and
+//! what a bundle bakes; a running frame never changes them.
 //!
-//! A capability - what the hardware can do - is marked board-only, so a project
-//! that writes one is refused: a project cannot give a chip a feature it does
-//! not have. A choice is what a project or a target may set to make the same
-//! board draw differently.
+//! A capability is what the hardware can do. Only a board may state one, so a
+//! project that writes one is refused, because a project cannot give a chip a
+//! feature it does not have. A choice is a value a project or a build target
+//! may set to make the same board draw differently.
 
 // External crates
 use pill_engine::{ModuleSettingsSchema, SettingDefault, SettingSpec};
@@ -33,20 +32,20 @@ use pill_engine::{ModuleSettingsSchema, SettingDefault, SettingSpec};
 // Constants
 // =============================================================================
 
-/// The entry these settings sit in.
+/// The name of the entry these settings sit in.
 pub const MODULE: &str = "pill_software_renderer";
 
-/// What a target does with a requirement its capabilities cannot meet, when
-/// neither the board nor the project says.
+/// The default for `on_unsupported`: what a build does with something the board
+/// cannot draw, when neither the board nor the project says.
 pub const DEFAULT_ON_UNSUPPORTED: &str = "degrade";
 
 /// The software renderer's settings, as a project's file and a board folder
 /// write them.
 ///
 /// The entry's name is written out here rather than taken from [`MODULE`]
-/// because the settings index reads a schema's name from the literal: a scan
-/// cannot evaluate a constant, and a name it could not read would list these
-/// settings under nothing.
+/// because the settings index reads a schema's name from the literal. A scan of
+/// the sources cannot evaluate a constant, and a schema whose name it could not
+/// read would leave these settings out of the index.
 pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::new(
     "pill_software_renderer",
     &[

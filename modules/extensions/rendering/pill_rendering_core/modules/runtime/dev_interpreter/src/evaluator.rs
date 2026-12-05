@@ -2,26 +2,27 @@
 //!
 //! # Responsibilities
 //!
-//! - Walk a function's statements and expressions of naga's IR and compute
-//!   their values ([`Run`]).
-//! - Keep a frame per call: its arguments, its locals and the value of each
-//!   expression it has already computed ([`Frame`]).
-//! - Name the first construct the interpreter does not cover, so a shader that
-//!   outgrows it is refused rather than run wrong.
+//! - Walk the statements and expressions of one function in naga's IR and
+//!   compute their values ([`Run`]).
+//! - Hold one frame per call, with the arguments, the locals and the value of
+//!   each expression already computed ([`Frame`]).
+//! - Name the construct the interpreter cannot run, so a shader that needs one
+//!   is refused instead of run incorrectly.
 //!
 //! # Design
 //!
 //! The walk is a direct reading of the IR: a value expression computes a
-//! [`Value`], and a store is a [`Place`] - a local or a global and the way into
-//! it - written with a value. Nothing is compiled or cached between calls,
-//! because the point of interpreting is to run shader text that was edited a
-//! moment ago; the only cache is one function's expressions within one call.
+//! [`Value`], and a store writes one value into a [`Place`]. A place is a
+//! local plus the members and elements that lead into it; a global is only
+//! read. Nothing is compiled or cached between calls, because the point of
+//! interpreting is to run shader text that was edited a moment ago. The one
+//! cache is a function's expressions for the length of one call.
 //!
-//! A callee that takes a uniform or a texture takes a pointer to a global, so
-//! an argument is either a value or a place, and reading the parameter reads
-//! through the place. Sampling is delegated to the runtime's own
-//! [`Texture2d::sample_nearest`], so an interpreted shader and a generated one
-//! cannot disagree about how a texel is read.
+//! A parameter that stands for a uniform or a texture arrives as a pointer to
+//! a global. So an argument is either a value or a place, and reading such a
+//! parameter reads through its place. Sampling is delegated to the runtime's
+//! own [`Texture2d::sample_nearest`], so an interpreted shader and a generated
+//! one cannot disagree about how a texel is read.
 
 // External crates
 use naga::{BinaryOperator, Expression, Handle, MathFunction, Statement, TypeInner, UnaryOperator};
@@ -36,10 +37,11 @@ use crate::value::{vector_size, zero_of, Globals, Resource, Value};
 // Place
 // =============================================================================
 
-/// The value a store writes into: a local or a global, then the way into it.
+/// Where a value lives: a local or a global, and the members or elements that
+/// lead into it.
 #[derive(Clone, Debug)]
 pub(crate) struct Place {
-    /// Where the value lives.
+    /// The local or the global the way in starts from.
     root: Root,
     /// The way in: a member, a column, a component or an element.
     steps: Vec<Step>,
@@ -70,7 +72,7 @@ enum Step {
 /// What a callee was handed for one parameter.
 #[derive(Clone, Debug)]
 pub(crate) enum Argument {
-    /// A value the shader computes with.
+    /// A value, which is what a plain parameter receives.
     Value(Value),
     /// A place, which is what a pointer parameter receives.
     Place(Place),
@@ -130,8 +132,8 @@ pub(crate) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    /// Runs `function` with `arguments` already bound, and answers with what it
-    /// returns.
+    /// Creates the run of `function`, with `arguments` already bound to its
+    /// parameters.
     pub(crate) fn new(
         module: &'a naga::Module,
         globals: &'a Globals<'a>,
@@ -146,8 +148,9 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// The value an argument handed over, for the argument list of a call.
-    fn argument(&mut self, handle: Handle<Expression>) -> Result<Argument, String> {
+    /// What to hand a callee for one argument expression: the place it points
+    /// at, or else the value it computes.
+    fn argument_for(&mut self, handle: Handle<Expression>) -> Result<Argument, String> {
         match self.place_of(handle) {
             Some(place) => Ok(Argument::Place(place)),
             None => Ok(Argument::Value(self.value_of(handle)?)),
@@ -155,6 +158,13 @@ impl<'a> Run<'a> {
     }
 
     /// Runs the body of the function and answers what it returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a statement or an expression is one the
+    /// interpreter does not cover, when a value cannot be read or stored, when
+    /// a callee cannot be called, and when the body finishes without returning
+    /// a value.
     pub(crate) fn execute(&mut self) -> Result<Value, String> {
         let body = self.function.body.clone();
         match self.block(&body)? {
@@ -183,6 +193,9 @@ impl<'a> Run<'a> {
     fn statement(&mut self, statement: &Statement) -> Result<Flow, String> {
         match statement {
             Statement::Emit(_) | Statement::ControlBarrier(_) | Statement::MemoryBarrier(_) => {
+                // Expressions are computed when something asks for their
+                // value, and this interpreter runs on one thread, so `Emit`
+                // and the two barriers have nothing to do here.
                 Ok(Flow::Next)
             }
             Statement::Block(block) => self.block(block),
@@ -190,8 +203,8 @@ impl<'a> Run<'a> {
                 let place = self
                     .place_of(*pointer)
                     .ok_or_else(|| "a store into something that is not a place".to_string())?;
-                let value = self.value_of(*value)?;
-                self.write(&place, value)?;
+                let stored_value = self.value_of(*value)?;
+                self.write(&place, stored_value)?;
                 Ok(Flow::Next)
             }
             Statement::Call {
@@ -199,13 +212,13 @@ impl<'a> Run<'a> {
                 arguments,
                 result,
             } => {
-                let mut handed = Vec::with_capacity(arguments.len());
+                let mut handed_arguments = Vec::with_capacity(arguments.len());
                 for argument in arguments {
-                    handed.push(self.argument(*argument)?);
+                    handed_arguments.push(self.argument_for(*argument)?);
                 }
-                let value = self.call_function(*function, handed)?;
+                let call_value = self.call_function(*function, handed_arguments)?;
                 if let Some(handle) = result {
-                    self.frame.computed[handle.index()] = Some(value);
+                    self.frame.computed[handle.index()] = Some(call_value);
                 }
                 Ok(Flow::Next)
             }
@@ -232,15 +245,15 @@ impl<'a> Run<'a> {
             Statement::Break => Ok(Flow::Break),
             Statement::Continue => Ok(Flow::Continue),
             Statement::Return { value } => {
-                let value = match value {
+                let returned_value = match value {
                     Some(handle) => self.value_of(*handle)?,
                     None => Value::Float(0.0),
                 };
-                Ok(Flow::Return(value))
+                Ok(Flow::Return(returned_value))
             }
             other => Err(format!(
                 "the interpreter does not cover the {} statement",
-                named(other)
+                construct_name(other)
             )),
         }
     }
@@ -252,9 +265,9 @@ impl<'a> Run<'a> {
         break_if: Option<Handle<Expression>>,
     ) -> Result<Flow, String> {
         loop {
-            // A loop body stores into the values its next test reads - the
-            // light counter, for one - so no expression computed in an earlier
-            // iteration may be handed back for this one.
+            // A loop body stores into the values the next test reads (a light
+            // counter, for example), so every expression is computed again for
+            // each pass: clear what earlier passes cached.
             self.frame.computed.iter_mut().for_each(|slot| *slot = None);
             match self.block(body)? {
                 Flow::Break => return Ok(Flow::Next),
@@ -354,7 +367,7 @@ impl<'a> Run<'a> {
         Ok(value)
     }
 
-    fn write(&mut self, place: &Place, value: Value) -> Result<(), String> {
+    fn write(&mut self, place: &Place, stored_value: Value) -> Result<(), String> {
         let Root::Local(index) = place.root else {
             return Err("the interpreter only writes a local".to_string());
         };
@@ -364,18 +377,18 @@ impl<'a> Run<'a> {
             path.push(self.step_index(step)?);
         }
         if path.is_empty() {
-            self.frame.locals[index] = Some(value);
+            self.frame.locals[index] = Some(stored_value);
             return Ok(());
         }
         let mut target = self.local_for_write(index)?;
-        set_element(&mut target, &path, value)?;
+        set_element(&mut target, &path, stored_value)?;
         self.frame.locals[index] = Some(target);
         Ok(())
     }
 
-    /// The value a store starts from: what the local holds, or the zero of its
-    /// type when the store is the first thing that reaches it - a local written
-    /// field by field is built up from its zero.
+    /// The value a store starts from: what the local already holds, or the zero
+    /// of its type when nothing has written it yet. A local written field by
+    /// field is built up from its zero.
     fn local_for_write(&mut self, index: usize) -> Result<Value, String> {
         if let Some(Some(value)) = self.frame.locals.get(index) {
             return Ok(value.clone());
@@ -465,22 +478,21 @@ impl<'a> Run<'a> {
     // -------------------------------------------------------------------------
 
     fn value_of(&mut self, handle: Handle<Expression>) -> Result<Value, String> {
-        if let Some(value) = &self.frame.computed[handle.index()] {
-            return Ok(value.clone());
+        if let Some(cached_value) = &self.frame.computed[handle.index()] {
+            return Ok(cached_value.clone());
         }
         let expression = self.function.expressions[handle].clone();
-        let value = self.expression(&expression)?;
-        self.frame.computed[handle.index()] = Some(value.clone());
-        Ok(value)
+        let expression_value = self.evaluate_expression(&expression)?;
+        self.frame.computed[handle.index()] = Some(expression_value.clone());
+        Ok(expression_value)
     }
 
-    /// The value of an expression that describes a constant: a `const` the
-    /// shader declares, however deeply it is built from literals and other
-    /// constants.
+    /// The value of a constant expression: a `const` the shader declares,
+    /// however deeply it is built from literals and other constants.
     ///
-    /// A constant's expressions live in the module's own arena rather than in
-    /// the running function's, so they are walked here instead of through
-    /// [`Run::value_of`].
+    /// A constant's expressions live in the module's own expression list, not
+    /// in the list of the function being run, so they are read here rather
+    /// than through [`Run::value_of`].
     fn constant_value(&mut self, handle: Handle<Expression>) -> Result<Value, String> {
         let expression = self.module.global_expressions[handle].clone();
         match expression {
@@ -491,11 +503,11 @@ impl<'a> Run<'a> {
                 self.constant_value(init)
             }
             Expression::Compose { ty, components } => {
-                let mut values = Vec::with_capacity(components.len());
+                let mut component_values = Vec::with_capacity(components.len());
                 for component in components {
-                    values.push(self.constant_value(component)?);
+                    component_values.push(self.constant_value(component)?);
                 }
-                compose(&self.module.types[ty].inner, values)
+                compose(&self.module.types[ty].inner, component_values)
             }
             Expression::Splat { size, value } => {
                 let size = vector_size(size);
@@ -519,12 +531,12 @@ impl<'a> Run<'a> {
             }
             other => Err(format!(
                 "the interpreter does not cover the {} expression in a constant",
-                named(&other)
+                construct_name(&other)
             )),
         }
     }
 
-    fn expression(&mut self, expression: &Expression) -> Result<Value, String> {
+    fn evaluate_expression(&mut self, expression: &Expression) -> Result<Value, String> {
         match expression {
             Expression::Literal(literal) => literal_value(*literal),
             Expression::ZeroValue(ty) => zero_of(self.module, *ty),
@@ -559,11 +571,12 @@ impl<'a> Run<'a> {
                         self.read(&place)
                     }
                     None => {
-                        // A constant array is a value, not a place: the shader
-                        // text indexes it by a band or a count it computed.
-                        let value = self.value_of(base)?;
+                        // The base is a value rather than a place, which is
+                        // what a constant array is: compute the value, then
+                        // pick the element with the index the shader computed.
+                        let base_value = self.value_of(base)?;
                         let position = self.step_index(&step)?;
-                        element(&value, position)
+                        element(&base_value, position)
                     }
                 }
             }
@@ -576,19 +589,19 @@ impl<'a> Run<'a> {
                         self.read(&place)
                     }
                     None => {
-                        let value = self.value_of(base)?;
+                        let base_value = self.value_of(base)?;
                         let position = self.step_index(&step)?;
-                        element(&value, position)
+                        element(&base_value, position)
                     }
                 }
             }
             Expression::Compose { ty, components } => {
-                let mut values = Vec::with_capacity(components.len());
+                let mut component_values = Vec::with_capacity(components.len());
                 for component in components {
                     let component = *component;
-                    values.push(self.value_of(component)?);
+                    component_values.push(self.value_of(component)?);
                 }
-                compose(&self.module.types[*ty].inner, values)
+                compose(&self.module.types[*ty].inner, component_values)
             }
             Expression::Splat { size, value } => {
                 let size = vector_size(*size);
@@ -724,7 +737,7 @@ impl<'a> Run<'a> {
             }
             other => Err(format!(
                 "the interpreter does not cover the {} expression",
-                named(other)
+                construct_name(other)
             )),
         }
     }
@@ -770,7 +783,7 @@ impl<'a> Run<'a> {
                 ))
             }
             MathFunction::Dot => {
-                let other = self.value_of(self.required(arg1, "a dot product")?)?;
+                let other = self.value_of(self.required_argument(arg1, "a dot product")?)?;
                 let left = self.numbers_of(&first)?;
                 let right = self.numbers_of(&other)?;
                 Ok(Value::Float(
@@ -778,7 +791,7 @@ impl<'a> Run<'a> {
                 ))
             }
             MathFunction::Distance => {
-                let other = self.value_of(self.required(arg1, "a distance")?)?;
+                let other = self.value_of(self.required_argument(arg1, "a distance")?)?;
                 let left = self.numbers_of(&first)?;
                 let right = self.numbers_of(&other)?;
                 Ok(Value::Float(
@@ -790,7 +803,7 @@ impl<'a> Run<'a> {
                 ))
             }
             MathFunction::Cross => {
-                let other = self.value_of(self.required(arg1, "a cross product")?)?;
+                let other = self.value_of(self.required_argument(arg1, "a cross product")?)?;
                 let left = self.numbers_of(&first)?;
                 let right = self.numbers_of(&other)?;
                 if left.len() != 3 || right.len() != 3 {
@@ -805,7 +818,7 @@ impl<'a> Run<'a> {
                 ]))
             }
             MathFunction::Min | MathFunction::Max => {
-                let other = self.value_of(self.required(arg1, "a min or a max")?)?;
+                let other = self.value_of(self.required_argument(arg1, "a min or a max")?)?;
                 let pick = if fun == MathFunction::Min {
                     f32::min
                 } else {
@@ -814,25 +827,25 @@ impl<'a> Run<'a> {
                 zip_two(&first, &other, pick)
             }
             MathFunction::Pow => {
-                let other = self.value_of(self.required(arg1, "a power")?)?;
+                let other = self.value_of(self.required_argument(arg1, "a power")?)?;
                 zip_two(&first, &other, f32::powf)
             }
             MathFunction::Clamp => {
-                let low = self.value_of(self.required(arg1, "a clamp")?)?;
-                let high = self.value_of(self.required(arg2, "a clamp")?)?;
+                let low = self.value_of(self.required_argument(arg1, "a clamp")?)?;
+                let high = self.value_of(self.required_argument(arg2, "a clamp")?)?;
                 let clamped = zip_two(&first, &low, f32::max)?;
                 zip_two(&clamped, &high, f32::min)
             }
             MathFunction::Mix => {
-                let other = self.value_of(self.required(arg1, "a mix")?)?;
-                let weight = self.value_of(self.required(arg2, "a mix")?)?;
+                let other = self.value_of(self.required_argument(arg1, "a mix")?)?;
+                let weight = self.value_of(self.required_argument(arg2, "a mix")?)?;
                 let difference = zip_two(&first, &other, |a, b| b - a)?;
                 let scaled = zip_two(&difference, &weight, |d, w| d * w)?;
                 zip_two(&first, &scaled, |a, s| a + s)
             }
             MathFunction::Step => {
                 let edge = first;
-                let value = self.value_of(self.required(arg1, "a step")?)?;
+                let value = self.value_of(self.required_argument(arg1, "a step")?)?;
                 zip_two(
                     &edge,
                     &value,
@@ -847,8 +860,8 @@ impl<'a> Run<'a> {
             }
             MathFunction::SmoothStep => {
                 let low = first;
-                let high = self.value_of(self.required(arg1, "a smooth step")?)?;
-                let value = self.value_of(self.required(arg2, "a smooth step")?)?;
+                let high = self.value_of(self.required_argument(arg1, "a smooth step")?)?;
+                let value = self.value_of(self.required_argument(arg2, "a smooth step")?)?;
                 let span = zip_two(&high, &low, |high, low| high - low)?;
                 let position = zip_two(&value, &low, |value, low| value - low)?;
                 let ratio = zip_two(&position, &span, |position, span| {
@@ -873,12 +886,12 @@ impl<'a> Run<'a> {
             .ok_or_else(|| format!("a numeric function of {}", value.shape()))
     }
 
-    fn required(
+    fn required_argument(
         &self,
         argument: Option<Handle<Expression>>,
-        what: &str,
+        operation: &str,
     ) -> Result<Handle<Expression>, String> {
-        argument.ok_or_else(|| format!("{what} with a missing argument"))
+        argument.ok_or_else(|| format!("{operation} with a missing argument"))
     }
 }
 
@@ -892,7 +905,7 @@ fn literal_value(literal: naga::Literal) -> Result<Value, String> {
         naga::Literal::I32(number) => Ok(Value::Int(number)),
         naga::Literal::U32(number) => Ok(Value::Uint(number)),
         naga::Literal::Bool(flag) => Ok(Value::Bool(flag)),
-        other => Err(format!("the {} literal", named(&other))),
+        other => Err(format!("the {} literal", construct_name(&other))),
     }
 }
 
@@ -919,10 +932,11 @@ fn element(value: &Value, index: usize) -> Result<Value, String> {
     }
 }
 
-/// Stores `new` at `path` inside `target`.
-fn set_element(target: &mut Value, path: &[usize], new: Value) -> Result<(), String> {
+/// Stores `new_value` at `path` inside `target`, stepping down through the
+/// members and elements on the way.
+fn set_element(target: &mut Value, path: &[usize], new_value: Value) -> Result<(), String> {
     let Some((index, rest)) = path.split_first() else {
-        *target = new;
+        *target = new_value;
         return Ok(());
     };
     match target {
@@ -931,9 +945,9 @@ fn set_element(target: &mut Value, path: &[usize], new: Value) -> Result<(), Str
             let slot = numbers
                 .get_mut(*index)
                 .ok_or_else(|| format!("component {index} of a {count}-channel vector"))?;
-            *slot = new
+            *slot = new_value
                 .single()
-                .ok_or_else(|| format!("{} stored into a component", new.shape()))?;
+                .ok_or_else(|| format!("{} stored into a component", new_value.shape()))?;
             Ok(())
         }
         Value::Matrix(columns) => {
@@ -943,16 +957,16 @@ fn set_element(target: &mut Value, path: &[usize], new: Value) -> Result<(), Str
                 .ok_or_else(|| format!("column {index} of a {count}x matrix"))?;
             match rest.is_empty() {
                 true => {
-                    let numbers = new
+                    let numbers = new_value
                         .numbers()
-                        .ok_or_else(|| format!("{} stored into a column", new.shape()))?;
+                        .ok_or_else(|| format!("{} stored into a column", new_value.shape()))?;
                     *column = numbers.to_vec();
                     Ok(())
                 }
                 false => {
-                    let mut value = Value::Vector(column.clone());
-                    set_element(&mut value, rest, new)?;
-                    if let Value::Vector(numbers) = value {
+                    let mut column_value = Value::Vector(column.clone());
+                    set_element(&mut column_value, rest, new_value)?;
+                    if let Value::Vector(numbers) = column_value {
                         *column = numbers;
                     }
                     Ok(())
@@ -964,34 +978,36 @@ fn set_element(target: &mut Value, path: &[usize], new: Value) -> Result<(), Str
             let element = elements
                 .get_mut(*index)
                 .ok_or_else(|| format!("element {index} of {count} elements"))?;
-            set_element(element, rest, new)
+            set_element(element, rest, new_value)
         }
         Value::Struct(members) => {
             let count = members.len();
             let member = members
                 .get_mut(*index)
                 .ok_or_else(|| format!("member {index} of {count} members"))?;
-            set_element(member, rest, new)
+            set_element(member, rest, new_value)
         }
         other => Err(format!("element {index} of {}", other.shape())),
     }
 }
 
-/// Builds a value of `inner`'s shape from the components a shader composed.
-fn compose(inner: &TypeInner, values: Vec<Value>) -> Result<Value, String> {
-    match inner {
+/// Builds a value of `type_inner`'s shape from the components a shader
+/// composed.
+fn compose(type_inner: &TypeInner, component_values: Vec<Value>) -> Result<Value, String> {
+    match type_inner {
         TypeInner::Vector { size, .. } => {
             let count = vector_size(*size);
             let mut numbers = Vec::new();
-            for value in &values {
+            for component in &component_values {
                 numbers.extend_from_slice(
-                    value
+                    component
                         .numbers()
-                        .ok_or_else(|| format!("a composed {} in a vector", value.shape()))?,
+                        .ok_or_else(|| format!("a composed {} in a vector", component.shape()))?,
                 );
             }
-            // A vector built from one scalar - `vec3<f32>(factor)` - repeats it,
-            // which is what WGSL means by composing a shorter value.
+            // A vector composed of one number, `vec3<f32>(factor)`, repeats that
+            // number in every component, which is what the shader text means by
+            // it.
             if numbers.len() == 1 && count > 1 {
                 numbers = vec![numbers[0]; count];
             }
@@ -1005,20 +1021,20 @@ fn compose(inner: &TypeInner, values: Vec<Value>) -> Result<Value, String> {
             Ok(Value::Vector(numbers))
         }
         TypeInner::Matrix { .. } => {
-            let mut columns = Vec::with_capacity(values.len());
-            for value in &values {
+            let mut columns = Vec::with_capacity(component_values.len());
+            for component in &component_values {
                 columns.push(
-                    value
+                    component
                         .numbers()
-                        .ok_or_else(|| format!("a composed {} in a matrix", value.shape()))?
+                        .ok_or_else(|| format!("a composed {} in a matrix", component.shape()))?
                         .to_vec(),
                 );
             }
             Ok(Value::Matrix(columns))
         }
-        TypeInner::Struct { .. } => Ok(Value::Struct(values)),
-        TypeInner::Array { .. } => Ok(Value::Array(values)),
-        TypeInner::Scalar(_) => values
+        TypeInner::Struct { .. } => Ok(Value::Struct(component_values)),
+        TypeInner::Array { .. } => Ok(Value::Array(component_values)),
+        TypeInner::Scalar(_) => component_values
             .into_iter()
             .next()
             .ok_or_else(|| "a scalar composed of nothing".to_string()),
@@ -1038,27 +1054,27 @@ fn spread(value: &Value) -> Result<(Vec<f32>, bool), String> {
 /// Applies `change` to two values component by component, repeating a single
 /// number across a vector.
 fn zip_two(left: &Value, right: &Value, change: impl Fn(f32, f32) -> f32) -> Result<Value, String> {
-    let (left, left_vector) = spread(left)?;
-    let (right, right_vector) = spread(right)?;
-    let count = left.len().max(right.len());
-    if left.len() != count && left.len() != 1 {
+    let (left_numbers, left_vector) = spread(left)?;
+    let (right_numbers, right_vector) = spread(right)?;
+    let count = left_numbers.len().max(right_numbers.len());
+    if left_numbers.len() != count && left_numbers.len() != 1 {
         return Err(format!(
             "arithmetic on {} and {} numbers",
-            left.len(),
-            right.len()
+            left_numbers.len(),
+            right_numbers.len()
         ));
     }
-    if right.len() != count && right.len() != 1 {
+    if right_numbers.len() != count && right_numbers.len() != 1 {
         return Err(format!(
             "arithmetic on {} and {} numbers",
-            left.len(),
-            right.len()
+            left_numbers.len(),
+            right_numbers.len()
         ));
     }
     let mut numbers = Vec::with_capacity(count);
     for index in 0..count {
-        let a = left[if left.len() == 1 { 0 } else { index }];
-        let b = right[if right.len() == 1 { 0 } else { index }];
+        let a = left_numbers[if left_numbers.len() == 1 { 0 } else { index }];
+        let b = right_numbers[if right_numbers.len() == 1 { 0 } else { index }];
         numbers.push(change(a, b));
     }
     Ok(match left_vector || right_vector {
@@ -1082,7 +1098,7 @@ fn arithmetic(op: BinaryOperator, left: &Value, right: &Value) -> Result<Value, 
             right.shape()
         )),
     };
-    let integral = |a: f32, b: f32| match op {
+    let integer_operation = |a: f32, b: f32| match op {
         BinaryOperator::Add => Ok(Value::Uint((a + b) as u32)),
         BinaryOperator::Subtract => Ok(Value::Uint((a - b) as u32)),
         BinaryOperator::Multiply => Ok(Value::Uint((a * b) as u32)),
@@ -1094,15 +1110,17 @@ fn arithmetic(op: BinaryOperator, left: &Value, right: &Value) -> Result<Value, 
             right.shape()
         )),
     };
-    let integral_of = |value: &Value| matches!(value, Value::Int(_) | Value::Uint(_));
-    let both_counts = matches!(left, Value::Uint(_)) && matches!(right, Value::Uint(_));
-    let whole = |value: &Value| {
+    let is_integral = |value: &Value| matches!(value, Value::Int(_) | Value::Uint(_));
+    let both_are_counts = matches!(left, Value::Uint(_)) && matches!(right, Value::Uint(_));
+    let is_scalar = |value: &Value| {
         matches!(
             value,
             Value::Int(_) | Value::Uint(_) | Value::Float(_) | Value::Bool(_)
         )
     };
-    if whole(left) && whole(right) {
+    // Step 1: two single numbers. Every comparison ends here, and so does all
+    // integer arithmetic.
+    if is_scalar(left) && is_scalar(right) {
         let a = left
             .single()
             .ok_or_else(|| format!("the {op:?} operator on a condition"))?;
@@ -1120,9 +1138,9 @@ fn arithmetic(op: BinaryOperator, left: &Value, right: &Value) -> Result<Value, 
         ) {
             return comparison(a, b);
         }
-        if both_counts || (integral_of(left) && integral_of(right)) {
-            let mut answer = integral(a, b)?;
-            if !both_counts {
+        if both_are_counts || (is_integral(left) && is_integral(right)) {
+            let mut answer = integer_operation(a, b)?;
+            if !both_are_counts {
                 if let Value::Uint(number) = answer {
                     answer = Value::Int(number as i32);
                 }
@@ -1130,11 +1148,14 @@ fn arithmetic(op: BinaryOperator, left: &Value, right: &Value) -> Result<Value, 
             return Ok(answer);
         }
     }
+    // Step 2: every other shape. A matrix times a vector is worked out one
+    // column at a time; the rest is done component by component, repeating a
+    // single number across a vector.
     match (op, left, right) {
-        (BinaryOperator::Multiply, Value::Matrix(columns), value) => {
-            let weights = value
+        (BinaryOperator::Multiply, Value::Matrix(columns), right_value) => {
+            let weights = right_value
                 .numbers()
-                .ok_or_else(|| format!("a matrix times {}", value.shape()))?;
+                .ok_or_else(|| format!("a matrix times {}", right_value.shape()))?;
             if weights.len() != columns.len() {
                 return Err(format!(
                     "a matrix of {} columns times {} numbers",
@@ -1164,11 +1185,13 @@ fn arithmetic(op: BinaryOperator, left: &Value, right: &Value) -> Result<Value, 
     }
 }
 
-/// The name of a construct, for a refusal that names what it could not run.
-fn named(construct: &impl std::fmt::Debug) -> String {
+/// The name of a construct, for an error message that says what the
+/// interpreter cannot run.
+fn construct_name(construct: &impl std::fmt::Debug) -> String {
     let text = format!("{construct:?}");
-    // A statement or expression's own text ends at its first `{`, `(` or `,`:
-    // `Store { pointer: ... }` is named by its variant.
+    // The debug text of a statement or an expression ends at its first space,
+    // `{`, `(` or `,`, and the word before it is the variant: `Store {
+    // pointer: ... }` is named by `Store`.
     text.split(['{', '(', ',', ' '])
         .next()
         .unwrap_or(&text)

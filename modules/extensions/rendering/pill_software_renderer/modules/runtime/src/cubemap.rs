@@ -11,21 +11,20 @@
 //!
 //! # Design
 //!
-//! A direction is turned into a face and a position on it once, and the four
-//! texels a bilinear sample needs are found by turning each one's position back
-//! into a direction: a position outside the face lands in the neighbouring one
-//! by construction, which is what makes a sample across a seam blend both faces
-//! rather than clamp at the edge.
+//! A direction is turned into a face and a position on that face once. The four
+//! texels a bilinear sample needs are found by turning each tap's position back
+//! into a direction. A position outside the face points into the neighbouring
+//! face, which is what makes a sample across a seam blend both faces rather than
+//! clamp at the edge.
 //!
 //! The faces are packed RGB565 like every other texture this renderer keeps, so
 //! a sample decodes through the same table a material's does. An environment
 //! texture is high dynamic range, so the pack encodes linear light to sRGB and
-//! clamps above 1.0: a sky's sun loses its excess brightness here, which a board
+//! clamps above 1.0. A sky's sun loses its excess brightness here, which a board
 //! with no HDR target shows anyway.
 //!
-//! Nothing samples a cube yet: the generated shaders the processor runs have no
-//! cube slot, so this cache waits for the shader that reads it (the skybox
-//! fragment, once the processor can run one).
+//! Nothing samples a cube yet. The shaders the processor runs have no cube slot,
+//! so this cache waits for the skybox fragment that reads one.
 
 // External crates
 use half::f16;
@@ -92,9 +91,9 @@ impl CachedCubemap {
         let blend_x = x - first_x;
         let blend_y = y - first_y;
 
-        // A tap is the texel at `first + offset`; its direction is the one that
-        // position on the face looks along, which the face table gives even when
-        // the position lies outside the face.
+        // One tap reads the texel at `first + offset`. Its direction is the one
+        // that position on the face looks along, and the face table gives it even
+        // when the position lies outside the face.
         let tap = |offset_x: f32, offset_y: f32| {
             let s = 2.0 * (first_x + offset_x + 0.5) / size - 1.0;
             let t = 2.0 * (first_y + offset_y + 0.5) / size - 1.0;
@@ -135,7 +134,7 @@ impl CachedCubemap {
 // CubemapCache
 // =============================================================================
 
-/// The cube pictures the frame samples, built once each.
+/// The cubemaps this renderer keeps, built once each.
 ///
 /// A cubemap is expensive to build - a panorama becomes six faces, each a
 /// bilinear sample of it - so it is built once per content version, the same way
@@ -143,7 +142,7 @@ impl CachedCubemap {
 /// bookkeeping of a map.
 #[derive(Default)]
 pub struct CubemapCache {
-    entries: Vec<CachedCubemap>,
+    cached_cubemaps: Vec<CachedCubemap>,
 }
 
 impl CubemapCache {
@@ -154,22 +153,22 @@ impl CubemapCache {
 
     /// Forgets every cached cubemap.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.cached_cubemaps.clear();
     }
 
     /// Returns the index of `handle`'s faces, building them first when the cache
     /// holds none at the asset's current version.
     ///
     /// `None` when the handle names no live texture, when the texture is neither
-    /// an environment panorama nor a cubemap, or when its texels disagree with
-    /// its dimensions.
+    /// an environment panorama nor a cubemap, when its texels disagree with its
+    /// dimensions, or when six faces cannot be read from it.
     pub fn ensure(&mut self, assets: &AssetManager, handle: Handle<Texture>) -> Option<usize> {
         let version = assets.content_version(handle)?;
         let key = pill_rendering::assets::asset_key(handle);
         if let Some(index) = self
-            .entries
+            .cached_cubemaps
             .iter()
-            .position(|entry| entry.key == key && entry.version == version)
+            .position(|cached| cached.key == key && cached.version == version)
         {
             return Some(index);
         }
@@ -177,14 +176,15 @@ impl CubemapCache {
         let texture = assets.get(handle)?;
         let (faces, face_size) = match texture.texture_type {
             TextureType::Cubemap => {
-                let expected = FACE_COUNT * (texture.width * texture.height) as usize * 8;
-                if texture.rgba.len() != expected || texture.width == 0 || texture.height == 0 {
+                let expected_bytes = FACE_COUNT * (texture.width * texture.height) as usize * 8;
+                if texture.rgba.len() != expected_bytes || texture.width == 0 || texture.height == 0
+                {
                     return None;
                 }
-                let stored = decode_faces(&texture.rgba);
+                let face_texels = decode_faces(&texture.rgba);
                 let floats_per_face = texture.width as usize * texture.height as usize * 4;
                 (
-                    stored
+                    face_texels
                         .chunks(floats_per_face)
                         .map(pack_face)
                         .collect::<Vec<_>>(),
@@ -193,8 +193,8 @@ impl CubemapCache {
             }
             TextureType::Equirect => {
                 let (width, height) = (texture.width, texture.height);
-                let expected = width as usize * height as usize * 8;
-                if texture.rgba.len() != expected || width == 0 || height == 0 {
+                let expected_bytes = width as usize * height as usize * 8;
+                if texture.rgba.len() != expected_bytes || width == 0 || height == 0 {
                     return None;
                 }
                 // The size the data crate projects a panorama to at import, so
@@ -202,10 +202,10 @@ impl CubemapCache {
                 let face_size = (width / 4).max(1);
                 let panorama = decode_texels(&texture.rgba);
                 let projected = project_equirect_to_cubemap(&panorama, width, height, face_size);
-                let per_face = (face_size as usize).pow(2) * 4;
+                let floats_per_face = (face_size as usize).pow(2) * 4;
                 (
                     projected
-                        .chunks(per_face)
+                        .chunks(floats_per_face)
                         .map(pack_face)
                         .collect::<Vec<_>>(),
                     face_size,
@@ -217,39 +217,43 @@ impl CubemapCache {
             return None;
         }
 
-        let entry = match self.entries.iter().position(|entry| entry.key == key) {
+        let entry_index = match self
+            .cached_cubemaps
+            .iter()
+            .position(|cached| cached.key == key)
+        {
             Some(index) => index,
             None => {
-                self.entries.push(CachedCubemap {
+                self.cached_cubemaps.push(CachedCubemap {
                     key,
                     version,
                     face_size: 0,
                     faces: Vec::new(),
                 });
-                self.entries.len() - 1
+                self.cached_cubemaps.len() - 1
             }
         };
-        let cached = &mut self.entries[entry];
-        cached.version = version;
-        cached.face_size = face_size;
-        cached.faces = faces;
-        Some(entry)
+        let cached_cubemap = &mut self.cached_cubemaps[entry_index];
+        cached_cubemap.version = version;
+        cached_cubemap.face_size = face_size;
+        cached_cubemap.faces = faces;
+        Some(entry_index)
     }
 
     /// Returns the cubemap at `index`, which a previous [`Self::ensure`]
     /// returned.
     pub fn entry(&self, index: usize) -> Option<&CachedCubemap> {
-        self.entries.get(index)
+        self.cached_cubemaps.get(index)
     }
 
     /// How many cubemaps are cached.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.cached_cubemaps.len()
     }
 
     /// Whether nothing is cached.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.cached_cubemaps.is_empty()
     }
 }
 
@@ -257,19 +261,19 @@ impl CubemapCache {
 // Free Functions
 // =============================================================================
 
-/// The face a direction looks into, and where on it, in `[0, 1]` from that
-/// face's top-left corner.
+/// Returns the face a direction looks into, and the position on that face, in
+/// `[0, 1]` measured from the face's top-left corner.
 ///
 /// This is the inverse of the data crate's [`cube_face_direction`]: the axis the
 /// direction leans on most names the face, and the other two components place the
 /// point across it. A direction of zero reads the middle of `+X`.
 pub fn direction_to_face_uv(direction: [f32; 3]) -> (usize, f32, f32) {
     let [x, y, z] = direction;
-    let (axis, absolute) = [(0, x.abs()), (1, y.abs()), (2, z.abs())]
+    let (axis, largest_absolute_component) = [(0, x.abs()), (1, y.abs()), (2, z.abs())]
         .into_iter()
         .max_by(|left, right| left.1.total_cmp(&right.1))
         .unwrap_or((0, 0.0));
-    if !absolute.is_finite() || absolute == 0.0 {
+    if !largest_absolute_component.is_finite() || largest_absolute_component == 0.0 {
         return (0, 0.5, 0.5);
     }
     let (face, s, t) = match axis {
@@ -283,11 +287,11 @@ pub fn direction_to_face_uv(direction: [f32; 3]) -> (usize, f32, f32) {
     (face, (s + 1.0) * 0.5, (t + 1.0) * 0.5)
 }
 
-/// One face's linear RGBA texels as packed RGB565.
+/// Returns one face's linear RGBA texels packed as RGB565.
 ///
-/// An environment texture is linear light, so each channel is encoded to sRGB
-/// before it is packed, which is the encoding every other packed texel this
-/// renderer keeps uses. A value above 1.0 packs as white.
+/// An environment texture holds linear light, so each channel is encoded to sRGB
+/// before it is packed. That is the encoding every other packed texel this
+/// renderer keeps uses. A channel above 1.0 packs as white.
 fn pack_face(texels: &[f32]) -> Vec<u16> {
     texels
         .as_chunks::<4>()
@@ -303,7 +307,8 @@ fn pack_face(texels: &[f32]) -> Vec<u16> {
         .collect()
 }
 
-/// The linear RGBA texels an environment texture stores, as floats.
+/// Returns a stored environment texture's texels as linear RGBA floats, with
+/// each channel decoded from the half float the bytes hold.
 fn decode_texels(stored: &[u8]) -> Vec<f32> {
     stored
         .as_chunks::<2>()
@@ -313,7 +318,8 @@ fn decode_texels(stored: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Every face of a stored cubemap, one after another, as linear RGBA floats.
+/// Returns every face of a stored cubemap, one face after another, as linear
+/// RGBA floats.
 fn decode_faces(stored: &[u8]) -> Vec<f32> {
     decode_texels(stored)
 }
@@ -346,8 +352,8 @@ mod tests {
                 }
             }
         }
-        // Built face by face rather than projected from a panorama: a
-        // constructor that takes a panorama would project this one.
+        // Built face by face rather than projected from a panorama:
+        // `from_rgba_f32` would project a cubemap instead of storing one.
         let texture = Texture::from_rgba("axis", TextureType::Cubemap, bytes, face_size, face_size)
             .expect("six faces of one colour");
         assets.add_named("axis", texture).expect("a free name")
@@ -357,9 +363,9 @@ mod tests {
     #[test]
     fn each_axis_reads_its_faces_centre_texel() {
         let mut assets = AssetManager::new();
-        let handle = axis_colours(&mut assets);
+        let texture_handle = axis_colours(&mut assets);
         let mut cache = CubemapCache::new();
-        let index = cache.ensure(&assets, handle).expect("a cubemap");
+        let index = cache.ensure(&assets, texture_handle).expect("a cubemap");
         let cubemap = cache.entry(index).expect("the entry just added");
         assert_eq!(cubemap.face_size(), 4);
 
@@ -386,12 +392,12 @@ mod tests {
     #[test]
     fn a_sample_across_a_seam_blends_both_faces() {
         let mut assets = AssetManager::new();
-        let handle = axis_colours(&mut assets);
+        let texture_handle = axis_colours(&mut assets);
         let mut cache = CubemapCache::new();
-        let index = cache.ensure(&assets, handle).expect("a cubemap");
+        let index = cache.ensure(&assets, texture_handle).expect("a cubemap");
         let cubemap = cache.entry(index).expect("the entry just added");
 
-        // Between `+X` red and `+Y` blue, a hair off the edge so the four taps
+        // Between `+X` red and `+Y` blue, just off the edge so the four taps
         // straddle it.
         let length = (2.0_f32).sqrt();
         let seam = cubemap.sample_direction([1.0 / length, 1.0 / length, 0.0]);
@@ -401,7 +407,7 @@ mod tests {
         );
     }
 
-    /// A panorama's centre texel becomes the `+Z` face's centre, which is the one
+    /// A panorama's centre texel becomes the `-Z` face's centre, which is the one
     /// place the arrangement of a panorama is worth pinning down.
     #[test]
     fn a_panorama_projects_its_centre_onto_the_face_ahead() {
@@ -409,41 +415,43 @@ mod tests {
         // A 4x2 panorama whose middle texel is red and whose rest is black.
         let (width, height) = (4, 2);
         let mut texels = vec![0.0_f32; (width * height * 4) as usize];
-        let centre = ((height / 2) * width + width / 2) as usize * 4;
-        texels[centre] = 1.0;
-        texels[centre + 3] = 1.0;
+        let centre_channel_offset = ((height / 2) * width + width / 2) as usize * 4;
+        texels[centre_channel_offset] = 1.0;
+        texels[centre_channel_offset + 3] = 1.0;
         let texture =
             Texture::from_rgba_f32("panorama", TextureType::Equirect, &texels, width, height)
                 .expect("a panorama");
-        let handle = assets.add_named("panorama", texture).expect("a free name");
+        let texture_handle = assets.add_named("panorama", texture).expect("a free name");
         let mut cache = CubemapCache::new();
-        let index = cache.ensure(&assets, handle).expect("a cubemap");
+        let index = cache.ensure(&assets, texture_handle).expect("a cubemap");
         let cubemap = cache.entry(index).expect("the entry just added");
 
-        // A panorama is projected at a quarter of its width, so this one has one
-        // texel a face: every direction reads the texel its face was built from.
+        // A panorama is projected at a quarter of its width, so this one has a
+        // single texel per face. Every direction reads the texel its own face was
+        // built from.
         assert_eq!(cubemap.face_size(), 1);
-        // A panorama's middle is the direction `-Z`, and one texel a face means
-        // the sample mixes the four texels its centre falls between, so a quarter
-        // of it is red.
+        // The panorama's middle is the direction `-Z`. The projection reads that
+        // middle with a bilinear sample of four panorama texels, so only a quarter
+        // of the red reaches the face's one texel.
         let ahead = cubemap.sample_direction([0.0, 0.0, -1.0]);
         assert!(
             ahead[0] > 0.1,
             "looking down -Z read {ahead:?} instead of the panorama's centre"
         );
 
-        // A colour texture is not an environment, so a cold cache refuses it.
-        // (A cache that already holds a cubemap answers by key, and two stores
-        // number their first asset the same way, so this one starts empty.)
-        let mut fresh = CubemapCache::new();
-        let mut plain = AssetManager::new();
-        let colour = plain
+        // A colour texture is not an environment, so a cache with nothing in it
+        // refuses it. A cache that already holds a cubemap answers by key instead,
+        // and two stores number their first asset the same way, so this check
+        // needs a fresh cache and a fresh store.
+        let mut fresh_cache = CubemapCache::new();
+        let mut other_assets = AssetManager::new();
+        let colour_handle = other_assets
             .add_named(
                 "colour",
                 Texture::from_rgba("colour", TextureType::Color, vec![255; 16], 2, 2)
                     .expect("a 2x2 RGBA texture"),
             )
             .expect("a free name");
-        assert!(fresh.ensure(&plain, colour).is_none());
+        assert!(fresh_cache.ensure(&other_assets, colour_handle).is_none());
     }
 }

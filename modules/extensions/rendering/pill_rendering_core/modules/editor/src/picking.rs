@@ -16,16 +16,16 @@
 //! The renderer only draws instance ids: it writes one more than an instance's
 //! position into a small target. Everything that decides what is pickable lives
 //! here, so the renderer knows nothing about entities, gizmos or editor
-//! handles: the list this system builds is the list the ids index.
+//! handles: the list these functions build is the list the ids index.
 //!
-//! The camera comes from the surface's binding, which is the camera the frame
-//! draws that surface through, so a click finds what the person sees under the
-//! pointer. The projection is cropped to the pixel's neighbourhood, so a
-//! one-texel target shows exactly the pixel that was asked about.
+//! The camera comes from the surface's camera binding, which is the camera the
+//! frame draws that surface through, so a click finds what the person sees
+//! under the pointer. The projection is cropped to the pixel's neighbourhood,
+//! so a one-texel target shows exactly the pixel that was asked about.
 //!
-//! The system runs in the `project` phase, before the renderer's `rendering`
-//! system in `post_project`, so a pick asked for this frame is drawn this
-//! frame.
+//! These functions run from the snapshot exchange in [`crate::snapshots`], in
+//! the `project` phase, before the renderer's `rendering` system in
+//! `post_project`, so a pick asked for this frame is drawn this frame.
 
 // External crates
 use pill_core::math::Matrix4f;
@@ -54,7 +54,7 @@ const PICK_TARGET_SIZE: u32 = 1;
 
 /// How many unanswered requests keep their entity lists.
 ///
-/// A request is answered within a few frames; the cap keeps a renderer that
+/// A request is answered within a few frames. The cap stops a renderer that
 /// never answers from growing the list for the whole session.
 const PENDING_PICKS_MAX: usize = 64;
 
@@ -64,32 +64,33 @@ const PENDING_PICKS_MAX: usize = 64;
 
 /// The entities each unanswered pick sent, by request id.
 ///
-/// The answer is one number - a position in the list the request carried - so
-/// the list has to outlive the frame that asked for it. It lives in the world
-/// and keeps its shared name, so a reloaded editor crate finds the picks the
+/// The answer is one number, a position in the list the request carried, so the
+/// list has to outlive the frame that asked for it. The lists live in the world
+/// and keep their shared name, so a reloaded editor crate finds the picks the
 /// previous image was still waiting for.
 #[derive(Default)]
 pub struct PickInstances {
     /// The remembered requests and their lists, oldest first.
-    entries: Vec<(PickRequest, Vec<Entity>)>,
+    remembered_picks: Vec<(PickRequest, Vec<Entity>)>,
 }
 
 impl PickInstances {
     /// Remembers one request and the entities it sent.
     pub fn remember(&mut self, request: PickRequest, entities: Vec<Entity>) {
-        self.entries.push((request, entities));
-        if self.entries.len() > PENDING_PICKS_MAX {
-            self.entries.remove(0);
+        self.remembered_picks.push((request, entities));
+        if self.remembered_picks.len() > PENDING_PICKS_MAX {
+            self.remembered_picks.remove(0);
         }
     }
 
-    /// Takes one request and its entities, leaving the list empty.
+    /// Removes one remembered request and its entities from the list, and
+    /// returns them.
     pub fn take(&mut self, id: u64) -> Option<(PickRequest, Vec<Entity>)> {
-        let index = self
-            .entries
+        let remembered_pick_index = self
+            .remembered_picks
             .iter()
             .position(|(request, _)| request.id == id)?;
-        Some(self.entries.remove(index))
+        Some(self.remembered_picks.remove(remembered_pick_index))
     }
 }
 
@@ -106,27 +107,27 @@ impl pill_engine::Resource for PickInstances {
 }
 
 // =============================================================================
-// The registered system
+// Free Functions
 // =============================================================================
 
 /// Names the entity one instance-id answer stands for, and appends the result.
 ///
-/// `value` is `0` for nothing, or one more than the position of the instance
-/// the request sent.
+/// `encoded_instance_id` is `0` for nothing, or one more than the position of
+/// the instance the request sent.
 pub fn answer_pick(
     id: u64,
-    value: u32,
+    encoded_instance_id: u32,
     pick_results: &mut PickResults,
     pick_instances: &mut PickInstances,
 ) {
     let Some((request, entities)) = pick_instances.take(id) else {
         return;
     };
-    let hit = if value == 0 {
+    let hit = if encoded_instance_id == 0 {
         PickHit::Nothing
     } else {
         entities
-            .get(value as usize - 1)
+            .get(encoded_instance_id as usize - 1)
             .map_or(PickHit::Nothing, |entity| PickHit::Entity(*entity))
     };
     pick_results.results.push(PickResult { request, hit });
@@ -154,10 +155,10 @@ pub fn build_snapshot(
         return Vec::new();
     }
     let entities = instances.iter().map(|instance| instance.entity).collect();
-    let Some(view) = camera_for(request, surface_cameras, cameras) else {
+    let Some(surface_view) = camera_for(request, surface_cameras, cameras) else {
         return Vec::new();
     };
-    let Some(view_projection) = cropped_view_projection(&view, request) else {
+    let Some(view_projection) = cropped_view_projection(&surface_view, request) else {
         return Vec::new();
     };
     snapshot_requests.pending.push(SnapshotRequest {
@@ -168,7 +169,7 @@ pub fn build_snapshot(
         content: SnapshotContent::Scene {
             instances,
             camera: SnapshotCamera {
-                position: view.transform.translation,
+                position: surface_view.transform.translation,
                 view_projection: view_projection.to_cols_array_2d(),
             },
         },
@@ -183,50 +184,57 @@ pub fn camera_for(
     surface_cameras: &SurfaceCameras,
     cameras: &mut Query<(Entity, &TransformComponent, &CameraComponent)>,
 ) -> Option<SurfaceView> {
-    let binding = surface_cameras.bindings.get(&request.surface)?;
+    let camera_binding = surface_cameras.bindings.get(&request.surface)?;
     resolve_camera_binding(
-        binding,
+        camera_binding,
         cameras
             .iter_mut()
             .map(|(entity, transform, camera)| (entity, *camera, *transform)),
     )
 }
 
-/// The crop of one pixel's projection: the region around the pixel fills the
-/// whole target.
-pub fn cropped_view_projection(view: &SurfaceView, request: &PickRequest) -> Option<Matrix4f> {
-    let (width, height) = (request.width, request.height);
-    if width == 0 || height == 0 || request.x >= width || request.y >= height {
+/// Returns one pixel's projection, cropped so that the region around the pixel
+/// fills the whole target.
+pub fn cropped_view_projection(
+    surface_view: &SurfaceView,
+    request: &PickRequest,
+) -> Option<Matrix4f> {
+    let (surface_width, surface_height) = (request.width, request.height);
+    if surface_width == 0
+        || surface_height == 0
+        || request.x >= surface_width
+        || request.y >= surface_height
+    {
         return None;
     }
-    let aspect = width as f32 / height as f32;
-    let projection = if view.camera.orthographic {
-        let (camera_height, _) = sanitize_orthographic_height(&view.camera);
-        let (_, near, far, _) = sanitize(&view.camera);
+    let aspect = surface_width as f32 / surface_height as f32;
+    let projection = if surface_view.camera.orthographic {
+        let (camera_height, _) = sanitize_orthographic_height(&surface_view.camera);
+        let (_, near, far, _) = sanitize(&surface_view.camera);
         orthographic_matrix(camera_height, near, far, aspect)
     } else {
-        let (vertical_fov, near, far, _) = sanitize(&view.camera);
+        let (vertical_fov, near, far, _) = sanitize(&surface_view.camera);
         projection_matrix(vertical_fov, near, far, aspect)
     };
     // Step 1: The pixel's centre in clip space. Pixel y runs down the screen
     // while clip y runs up.
-    let centre_x = (request.x as f32 + 0.5) / width as f32 * 2.0 - 1.0;
-    let centre_y = 1.0 - (request.y as f32 + 0.5) / height as f32 * 2.0;
+    let centre_x = (request.x as f32 + 0.5) / surface_width as f32 * 2.0 - 1.0;
+    let centre_y = 1.0 - (request.y as f32 + 0.5) / surface_height as f32 * 2.0;
     // Step 2: One pixel's width and height in clip space, so the crop covers
     // the asked pixel and nothing else.
-    let half_width = 1.0 / width as f32;
-    let half_height = 1.0 / height as f32;
+    let half_width = 1.0 / surface_width as f32;
+    let half_height = 1.0 / surface_height as f32;
     let crop = crop_matrix(
         centre_x - half_width,
         centre_x + half_width,
         centre_y - half_height,
         centre_y + half_height,
     );
-    Some(crop * projection * view_matrix(&view.transform))
+    Some(crop * projection * view_matrix(&surface_view.transform))
 }
 
-/// The matrix that maps the clip-space box `x0..x1` by `y0..y1` onto the whole
-/// target.
+/// Returns the matrix that maps the clip-space box from `x0` to `x1` and from
+/// `y0` to `y1` onto the whole target.
 pub fn crop_matrix(x0: f32, x1: f32, y0: f32, y1: f32) -> Matrix4f {
     let scale_x = 2.0 / (x1 - x0);
     let scale_y = 2.0 / (y1 - y0);
@@ -259,11 +267,11 @@ mod tests {
     use super::*;
     use pill_engine::{Resource, World};
 
-    /// Two pixels of one surface crop to different projections, and both point
-    /// at the pixel they asked about.
+    /// Two pixels of one surface crop to different projections, and the middle
+    /// one maps the camera's forward axis onto the middle of the target.
     #[test]
     fn the_crop_maps_the_asked_pixel_onto_the_target() {
-        let view = SurfaceView {
+        let surface_view = SurfaceView {
             camera: CameraComponent::default(),
             transform: TransformComponent::default(),
         };
@@ -283,8 +291,8 @@ mod tests {
             ..middle
         };
 
-        let middle_matrix = cropped_view_projection(&view, &middle).expect("a crop");
-        let corner_matrix = cropped_view_projection(&view, &corner).expect("a crop");
+        let middle_matrix = cropped_view_projection(&surface_view, &middle).expect("a crop");
+        let corner_matrix = cropped_view_projection(&surface_view, &corner).expect("a crop");
         assert_ne!(middle_matrix, corner_matrix);
 
         // The middle pixel's ray points down the camera's forward axis, so its
@@ -300,7 +308,7 @@ mod tests {
     /// to look at.
     #[test]
     fn a_pixel_outside_the_surface_has_no_crop() {
-        let view = SurfaceView {
+        let surface_view = SurfaceView {
             camera: CameraComponent::default(),
             transform: TransformComponent::default(),
         };
@@ -313,7 +321,7 @@ mod tests {
             y: 3,
         };
 
-        assert!(cropped_view_projection(&view, &request).is_none());
+        assert!(cropped_view_projection(&surface_view, &request).is_none());
     }
 
     /// A remembered request and its list are handed back once, so a late

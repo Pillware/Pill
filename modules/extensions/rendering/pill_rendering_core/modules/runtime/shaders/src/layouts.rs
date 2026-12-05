@@ -1,31 +1,32 @@
-//! The uniform-block layouts the shaders read, defined once for both renderers.
+//! The uniform-block layouts the shaders read, mirrored from the HLSL headers
+//! that declare them.
 //!
 //! # Responsibilities
 //!
-//! - Hold the engine block ([`EngineBlock`]) the shaders' `EngineParams` reads,
-//!   plus the fog pair and the frame size and time the engine adds.
+//! - Hold the engine block ([`EngineBlock`]): the fog pair the shaders'
+//!   `EngineParams` reads, and the frame size and time the engine adds after
+//!   it.
 //! - Hold the group 1 blocks the PBR shader reads for its traced shadows and
 //!   reflections ([`ShadowBlock`], [`ReflectionBlock`]) and their off values.
-//! - Prove each block's size and field offsets against the HLSL that declares
-//!   it, so the two cannot drift apart.
+//! - Pin each block's size and field offsets to the values its HLSL declaration
+//!   implies, so the two cannot drift apart.
 //!
 //! # Design
 //!
-//! The layouts live here, next to the HLSL headers that declare them, because
-//! both renderers need the same bytes: the GPU writes them into a uniform
-//! buffer and the software renderer reads them straight out of a frame. A
-//! struct that changed here without the header changing would draw nonsense,
-//! which is why the tests pin sizes and offsets rather than only the values.
+//! The layouts live here, next to the HLSL headers that declare them, so a
+//! declaration and the struct that mirrors it are edited in one place. The GPU
+//! renderer copies these bytes into a uniform buffer, and a struct that changed
+//! here while its header stayed the same would make every shader read the wrong
+//! bytes. That is why the tests pin sizes and offsets, not only the values.
 //!
 //! The blocks are plain `#[repr(C)]` values with a byte-for-byte layout, so a
 //! renderer can copy one into a buffer without knowing anything else. They hold
 //! no GPU handle and no shader text: only wgpu's buffer and bind group belong to
 //! a renderer.
 //!
-//! The camera's values are not here: `pill_rendering_core` already defines
-//! [`CameraParameters`](pill_rendering_core::camera::CameraParameters) for
-//! every renderer, so this crate re-uses that one instead of moving a second
-//! definition next to it.
+//! The camera's values are not here: the `pill_rendering_core` crate defines
+//! `CameraParameters` for the renderers, so this crate reuses that one instead
+//! of defining a second copy.
 
 // =============================================================================
 // EngineBlock
@@ -36,9 +37,10 @@
 /// The first 16 bytes must match the HLSL `EngineParams` in
 /// `res/shaders/common_shaders/include/common.hlsl`, which declares the fog pair
 /// and nothing after it. The rest is the engine's own addition, and no shipped
-/// shader declares it: `frame_size` at offset 16 (xy = pixels, zw = their
-/// reciprocal) and `time` at offset 32 (x = seconds, y = delta, z = frame).
-/// The struct is 48 bytes in total.
+/// shader declares it: `frame_size` at offset 16 holds the pixel size in xy and
+/// one over each dimension in zw, and `time` at offset 32 holds seconds in x,
+/// this frame's duration in y and the frame's sequence number in z. The struct
+/// is 48 bytes in total.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct EngineBlock {
@@ -118,7 +120,7 @@ impl EngineBlock {
 
 /// The shadow values the lit shaders read, laid out as
 /// `pbr_surface.hlsl`'s `ShadowParams` declares them: four 32-bit words, which
-/// is also a uniform buffer's minimum size.
+/// is also the smallest size a uniform buffer takes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ShadowBlock {
@@ -203,8 +205,11 @@ impl ReflectionBlock {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Standard library
     use std::mem::offset_of;
+
+    // Current crate
+    use super::*;
 
     /// The engine block's size and offsets are the ones the HLSL and the wgpu
     /// buffer assume: 48 bytes, the fog pair first, then the frame size and
@@ -218,8 +223,8 @@ mod tests {
         assert_eq!(offset_of!(EngineBlock, time), 32);
     }
 
-    /// Both group 1 blocks are four 32-bit words, which is what the uniform
-    /// buffer's minimum size and the shaders' declaration agree on.
+    /// Both group 1 blocks are four 32-bit words: the size the HLSL declares,
+    /// and the smallest size a uniform buffer takes.
     #[test]
     fn the_traced_blocks_are_four_words() {
         assert_eq!(size_of::<ShadowBlock>(), 16);

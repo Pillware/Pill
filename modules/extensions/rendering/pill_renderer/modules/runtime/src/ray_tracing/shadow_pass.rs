@@ -5,7 +5,7 @@
 //! - Create the ray tracing pipeline, its descriptor set layout and the shader
 //!   binding table once, from the cooked SPIR-V stages ([`ShadowPass::new`]).
 //! - Bind the frame's top-level structure and the surface's mask into a
-//!   descriptor set, then record the dispatch into wgpu's command stream
+//!   descriptor set, then record the dispatch into a wgpu command encoder
 //!   ([`ShadowPass::record`]).
 //! - Destroy every raw object it owns, before the device it was made on.
 //!
@@ -13,14 +13,13 @@
 //!
 //! wgpu exposes no way to create a ray tracing pipeline or to dispatch one, so
 //! this is raw Vulkan: modules, groups, the table, the set and
-//! `vkCmdTraceRaysKHR`. It is recorded into an encoder the renderer already
-//! owns, so the dispatch sits in the same command stream as the raster work
-//! and the queue orders both.
+//! `vkCmdTraceRaysKHR`. The renderer records the dispatch into a command
+//! encoder of its own and submits it before its raster work, so the queue runs
+//! the rays first.
 //!
-//! One descriptor set is kept per (frame slot, surface): the frame slot keeps a
-//! set from being rewritten while a submitted frame still executes it, and the
-//! surface keeps two surfaces of one frame from fighting over the mask they
-//! bind.
+//! One descriptor set is kept per (frame slot, surface). The frame slot means a
+//! set is not rewritten while a submitted frame still runs it. The surface
+//! means two surfaces in one frame do not fight over the mask they bind.
 
 // Standard library
 use std::collections::HashMap;
@@ -50,31 +49,36 @@ const CLOSEST_HIT_STAGE: &[u8] =
 
 /// The entry point every stage's module carries.
 ///
-/// slangc names each stage's SPIR-V entry point main, whatever the source
-/// called it, and a ray tracing pipeline names the entry it wants, so all
-/// three stages are addressed by that one name.
+/// slangc gives each stage's SPIR-V module the entry point `main`, whatever the
+/// source function was called. A ray tracing pipeline names the entry point it
+/// wants, so all three stages are addressed by that one name.
 const STAGE_ENTRY: &CStr = c"main";
 
 /// How many shader groups the pipeline has: one ray generation, one miss and
 /// one hit group.
 const SHADER_GROUP_COUNT: usize = 3;
 
-/// How deep a ray may recurse. One bounce is all a mask needs.
+/// How deep a ray may recurse.
+///
+/// One: the ray generation stage traces both the primary and the shadow ray, so
+/// no hit shader ever starts another ray.
 const MAXIMUM_RECURSION_DEPTH: u32 = 1;
 
 // =============================================================================
 // Push constants
 // =============================================================================
 
-/// The light values the two traced passes read, laid out as each stage's push
-/// block declares them after its own size and matrix.
+/// The light values the two traced passes carry.
 ///
-/// Both stages read the same three vectors, so one struct and one conversion
-/// keep them together: the first directional light the frame carries, which is
-/// the light the traced mask follows, and the frame's summed ambient light.
-/// The traced passes read these through their push constants rather than
-/// binding the light block: their descriptor sets are created by hand, and a
-/// 128-byte push range needs no extra buffer kept alive across frames.
+/// Each stage's push block declares them after its own size and matrix. Both
+/// passes carry the same three vectors, so one struct and one conversion serve
+/// them: the first directional light the frame carries, and the frame's summed
+/// ambient light. The shadow stage reads only the light's direction. The
+/// reflection stage also uses its colour, its intensity and the ambient fill.
+///
+/// The passes read these through push constants rather than binding the light
+/// block: their descriptor sets are built by hand, and a 128-byte push range
+/// needs no extra buffer kept alive across frames.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct RayTracingLights {
@@ -96,21 +100,25 @@ impl RayTracingLights {
     /// The values to trace with, taken from a frame's light block.
     ///
     /// A frame with no directional light gives the traced passes a black key
-    /// light, and a frame with no ambient light no fill: a scene that declares
-    /// no light is unlit in the traced picture too.
-    pub(crate) fn from_block(block: &pill_renderer_api::LightBlock) -> Self {
-        let directional = block
+    /// light. A frame with no ambient light gives them no fill, so a scene that
+    /// declares no light stays unlit in the traced picture too.
+    pub(crate) fn from_block(light_block: &pill_renderer_api::LightBlock) -> Self {
+        let directional_light = light_block
             .directional
             .first()
             .copied()
-            .filter(|_| block.directional_count() > 0)
+            .filter(|_| light_block.directional_count() > 0)
             .unwrap_or_default();
         Self {
-            direction: directional.direction,
-            intensity: directional.intensity,
-            colour: directional.colour,
+            direction: directional_light.direction,
+            intensity: directional_light.intensity,
+            colour: directional_light.colour,
             reserved: 0.0,
-            ambient: [block.ambient[0], block.ambient[1], block.ambient[2]],
+            ambient: [
+                light_block.ambient[0],
+                light_block.ambient[1],
+                light_block.ambient[2],
+            ],
             ambient_reserved: 0.0,
         }
     }
@@ -128,7 +136,8 @@ pub(crate) struct ShadowPushConstants {
     pub(crate) mask_width: u32,
     /// How many pixels tall the mask is.
     pub(crate) mask_height: u32,
-    /// Padding to the block's std140 size, which the shader declares too.
+    /// Padding so the light vectors start at byte 80, a 16-byte boundary, as
+    /// the shader declares them.
     pub(crate) reserved: [u32; 2],
     /// The light the shadow rays travel toward.
     pub(crate) lights: RayTracingLights,
@@ -185,9 +194,11 @@ impl ShadowPass {
     ///
     /// # Errors
     ///
-    /// Returns a message when a module, the layout, the pool, the pipeline or
-    /// the table cannot be created. The ray tracing path is then reported as
-    /// unusable rather than retried every frame.
+    /// Returns a message when a stage module, the descriptor set layout, the
+    /// pipeline layout, the pipeline, the group handles, the binding table or
+    /// the descriptor pool cannot be built, or when the table cannot be
+    /// written. The renderer warns once for that surface and draws it without
+    /// shadows; a later frame tries again.
     pub(crate) fn new(raw: &RawDevice) -> Result<Self, String> {
         // Step 1: The device's shader-group handle size and alignments, which
         // the binding table's layout follows.
@@ -342,9 +353,10 @@ impl ShadowPass {
         )?;
         let mut table = vec![0u8; table_size as usize];
         for (group, offset) in [(0usize, raygen_offset), (1, miss_offset), (2, hit_offset)] {
-            let start = offset as usize;
-            let handle = &handles[group * handle_size as usize..(group + 1) * handle_size as usize];
-            table[start..start + handle.len()].copy_from_slice(handle);
+            let record_start = offset as usize;
+            let group_handle =
+                &handles[group * handle_size as usize..(group + 1) * handle_size as usize];
+            table[record_start..record_start + group_handle.len()].copy_from_slice(group_handle);
         }
         binding_table.write(raw, &table)?;
         // SAFETY: the table was just written and stays alive with the pass.
@@ -367,9 +379,9 @@ impl ShadowPass {
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(8),
         ];
+        // SAFETY: the pool sizes name live descriptor types, and the pool is
+        // created on this pass's own device.
         let descriptor_pool = unsafe {
-            // SAFETY: the pool sizes name live descriptor types, and the pool is
-            // created on this pass's own device.
             raw.device().create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(8)
@@ -396,13 +408,13 @@ impl ShadowPass {
     /// Records one surface's dispatch: bind the frame's top-level structure and
     /// the surface's mask, then trace one ray per pixel.
     ///
-    /// The dispatch is recorded into `command_buffer`, which the caller
-    /// recorded raster work into as well, so it is ordered with it.
+    /// The renderer records the dispatch into a command encoder of its own and
+    /// submits it before the raster work, so the queue runs the rays first.
     ///
     /// # Errors
     ///
-    /// Returns a message when the set cannot be allocated or the table is
-    /// unusable.
+    /// Returns a message when the descriptor set for this dispatch cannot be
+    /// allocated.
     pub(crate) fn record(
         &mut self,
         raw: &RawDevice,
@@ -416,14 +428,14 @@ impl ShadowPass {
             dispatch.top_level,
             dispatch.mask,
         )?;
-        let push = ShadowPushConstants {
+        let push_constants = ShadowPushConstants {
             inverse_view_projection: dispatch.inverse_view_projection,
             mask_width: dispatch.size.0.max(1),
             mask_height: dispatch.size.1.max(1),
             reserved: [0, 0],
             lights: dispatch.lights,
         };
-        let push_bytes: &[u8] = bytemuck::bytes_of(&push);
+        let push_bytes: &[u8] = bytemuck::bytes_of(&push_constants);
         let device = raw.device();
         // SAFETY: every handle bound here was created by this pass on this
         // device, and the command buffer is recording.
@@ -455,8 +467,8 @@ impl ShadowPass {
                 &self.miss_region,
                 &self.hit_region,
                 &empty,
-                push.mask_width,
-                push.mask_height,
+                push_constants.mask_width,
+                push_constants.mask_height,
                 1,
             );
         }
@@ -476,8 +488,8 @@ impl ShadowPass {
         top_level: vk::AccelerationStructureKHR,
         mask: vk::Buffer,
     ) -> Result<vk::DescriptorSet, String> {
-        let key = (slot, surface);
-        let set = match self.sets.get(&key) {
+        let set_key = (slot, surface);
+        let set = match self.sets.get(&set_key) {
             Some(set) => *set,
             None => {
                 let layouts = [self.descriptor_layout];
@@ -493,7 +505,7 @@ impl ShadowPass {
                 let Some(set) = allocated.first().copied() else {
                     return Err("shadow descriptor set: the pool returned none".to_string());
                 };
-                self.sets.insert(key, set);
+                self.sets.insert(set_key, set);
                 set
             }
         };
@@ -560,18 +572,23 @@ pub(super) struct ShaderStage {
     /// The stage the module's entry point runs at.
     pub(super) stage: vk::ShaderStageFlags,
     /// The entry point's name.
-    entry: &'static CStr,
+    entry_point_name: &'static CStr,
 }
 
 impl ShaderStage {
     /// Loads one cooked `.spv` file into a module.
     ///
     /// `label` names the pass in the message a bad module produces.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the bytes are not a SPIR-V module, or when the
+    /// device cannot create the shader module.
     pub(super) fn new(
         raw: &RawDevice,
         bytes: &[u8],
         stage: vk::ShaderStageFlags,
-        entry: &'static CStr,
+        entry_point_name: &'static CStr,
         label: &str,
     ) -> Result<Self, String> {
         let mut reader = std::io::Cursor::new(bytes);
@@ -587,7 +604,7 @@ impl ShaderStage {
         Ok(Self {
             module,
             stage,
-            entry,
+            entry_point_name,
         })
     }
 
@@ -596,7 +613,7 @@ impl ShaderStage {
         vk::PipelineShaderStageCreateInfo::default()
             .stage(self.stage)
             .module(self.module)
-            .name(self.entry)
+            .name(self.entry_point_name)
     }
 }
 
@@ -604,10 +621,13 @@ impl ShaderStage {
 // Free Functions
 // =============================================================================
 
-/// Rounds `value` up to the next multiple of `alignment`.
-pub(super) fn align_up(value: vk::DeviceSize, alignment: vk::DeviceSize) -> vk::DeviceSize {
-    let alignment = alignment.max(1);
-    value.div_ceil(alignment) * alignment
+/// Rounds `value_to_align` up to the next multiple of `alignment`.
+pub(super) fn align_up(
+    value_to_align: vk::DeviceSize,
+    alignment: vk::DeviceSize,
+) -> vk::DeviceSize {
+    let clamped_alignment = alignment.max(1);
+    value_to_align.div_ceil(clamped_alignment) * clamped_alignment
 }
 
 /// The device's ray tracing pipeline properties: the handle size and the
@@ -643,30 +663,30 @@ mod tests {
 
     #[test]
     fn the_traced_passes_read_the_frames_first_light_and_its_ambient() {
-        let mut block = pill_renderer_api::LightBlock::new();
-        block.add_ambient([0.1, 0.2, 0.3], 2.0);
+        let mut light_block = pill_renderer_api::LightBlock::new();
+        light_block.add_ambient([0.1, 0.2, 0.3], 2.0);
         // No directional light yet: the traced key light is black.
-        let lights = RayTracingLights::from_block(&block);
-        assert_eq!(lights.intensity, 0.0);
-        assert_eq!(lights.colour, [0.0; 3]);
-        assert_eq!(lights.ambient, [0.2, 0.4, 0.6]);
+        let unlit_lights = RayTracingLights::from_block(&light_block);
+        assert_eq!(unlit_lights.intensity, 0.0);
+        assert_eq!(unlit_lights.colour, [0.0; 3]);
+        assert_eq!(unlit_lights.ambient, [0.2, 0.4, 0.6]);
 
-        block.push_directional(pill_renderer_api::DirectionalLightBlock {
+        light_block.push_directional(pill_renderer_api::DirectionalLightBlock {
             direction: [0.0, 1.0, 0.0],
             intensity: 3.0,
             colour: [1.0, 0.9, 0.8],
             casts_shadows: 1.0,
         });
-        block.push_directional(pill_renderer_api::DirectionalLightBlock {
+        light_block.push_directional(pill_renderer_api::DirectionalLightBlock {
             direction: [1.0, 0.0, 0.0],
             intensity: 9.0,
             colour: [0.0; 3],
             casts_shadows: 1.0,
         });
-        let lights = RayTracingLights::from_block(&block);
-        assert_eq!(lights.direction, [0.0, 1.0, 0.0]);
-        assert_eq!(lights.intensity, 3.0);
-        assert_eq!(lights.colour, [1.0, 0.9, 0.8]);
+        let lit_lights = RayTracingLights::from_block(&light_block);
+        assert_eq!(lit_lights.direction, [0.0, 1.0, 0.0]);
+        assert_eq!(lit_lights.intensity, 3.0);
+        assert_eq!(lit_lights.colour, [1.0, 0.9, 0.8]);
     }
 
     #[test]
@@ -676,9 +696,9 @@ mod tests {
         assert_eq!(align_up(32, 32), 32);
         assert_eq!(align_up(33, 32), 64);
         assert_eq!(align_up(0, 64), 0);
-        let record = align_up(32, 32);
-        let miss = align_up(record, 64);
-        let hit = miss + align_up(record, 64);
-        assert_eq!((miss, hit), (64, 128));
+        let record_size = align_up(32, 32);
+        let miss_offset = align_up(record_size, 64);
+        let hit_offset = miss_offset + align_up(record_size, 64);
+        assert_eq!((miss_offset, hit_offset), (64, 128));
     }
 }

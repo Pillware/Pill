@@ -21,8 +21,9 @@
 //! generated type.
 //!
 //! The material arrives as one four-wide value per slot, in the order the shader
-//! declares them, which is how the GPU path packs a material's parameters: a
-//! colour in the first three channels and a number in the first.
+//! declares them, the same way the GPU path packs a material's parameters. A
+//! colour fills the first three channels of its slot, and a number sits in the
+//! first channel.
 
 // Current crate
 use crate::info::ShaderInfo;
@@ -36,8 +37,8 @@ use crate::vec::{Vec2, Vec3, Vec4};
 
 /// The values a project shader's fragment stage reads for one pixel.
 pub struct FragmentInput<'a> {
-    /// The corner's position in the tangent space, as the vertex stage leaves
-    /// it.
+    /// The point's position in the tangent space the lighting works in, as the
+    /// vertex stage leaves it.
     pub tangent_space_position: Vec3,
     /// The texture coordinate the vertex stage interpolated.
     pub texture_coords: Vec2,
@@ -47,7 +48,7 @@ pub struct FragmentInput<'a> {
     pub bitangent: Vec3,
     /// The surface's normal.
     pub normal: Vec3,
-    /// Where the corner is in the world.
+    /// Where the point is in the world.
     pub world_position: Vec3,
     /// The pixel's own position on the panel.
     pub position: Vec4,
@@ -55,7 +56,8 @@ pub struct FragmentInput<'a> {
     pub camera_position: Vec3,
     /// The camera's view-projection matrix.
     pub view_projection: Mat4,
-    /// The matrix that turns a clip position back into the world's.
+    /// The inverse of that matrix, which turns a clip position back into a world
+    /// position.
     pub inverse_view_projection: Mat4,
     /// The fog's colour, in linear light.
     pub fog_colour: Vec3,
@@ -74,7 +76,7 @@ pub struct FragmentInput<'a> {
 
 /// One project shader the build generated code for.
 pub struct GeneratedProjectShader {
-    /// What the shader is: its name, and the bindings it reads.
+    /// What the shader is: its name, its entry points and the bindings it reads.
     pub info: &'static ShaderInfo,
     /// Runs the shader's fragment stage for one pixel and answers its colour in
     /// linear light.

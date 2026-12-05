@@ -1,4 +1,4 @@
-//! Development shader reload, data half: writes a re-cooked WGSL file into the
+//! Shader hot reload, renderer side: writes a re-cooked WGSL file into the
 //! shader assets built from it.
 //!
 //! # Responsibilities
@@ -6,22 +6,22 @@
 //! - Map one re-cooked WGSL file back to the shader assets built from it, using
 //!   the table each pipeline publishes ([`all_shader_sources`]).
 //! - Write the new text into those assets. That raises their content version,
-//!   so the GPU module rebuilds only those shaders on its next sync.
+//!   so the renderer rebuilds only those shaders on its next sync.
 //! - Offer that as `pill_render_data_shader_changed`, a named C-ABI export the
 //!   development host calls.
 //!
 //! # Design
 //!
 //! Watching and cooking belong to the host: a worker thread there cooks the
-//! crate's HLSL sources with `pill_assets::cook_shader_tree`, the routine this
-//! crate's build script also runs, and passes each re-cooked file to the main
-//! thread. That thread calls this export on whichever renderer generation is
-//! current at that moment. The renderer uses neither `notify` nor the cooker at
-//! run time, so reloading it cannot leave a watcher thread running code from a
-//! retired image.
+//! shared shader crate's HLSL sources with `pill_assets::cook_shader_tree`, the
+//! routine this crate's own build script also runs, and passes each re-cooked
+//! file to the main thread. That thread calls this export on whichever
+//! renderer generation is current at that moment. The renderer uses neither
+//! `notify` nor the cooker at run time, so reloading it cannot leave a watcher
+//! thread running code from a retired image.
 //!
 //! A shader edit is an asset edit. The renderer's pipelines keep their shaders
-//! as `Shader` assets, and the GPU module rebuilds any asset whose content
+//! as `Shader` assets, and the renderer rebuilds any asset whose content
 //! version went up. Nothing here touches a device, a pipeline or a bind group.
 //! An asset is rewritten only when the new text differs from what it holds, so
 //! a save that changes nothing costs no GPU work.
@@ -58,10 +58,10 @@ pub const SHADER_CHANGE_REFUSED: u32 = u32::MAX;
 /// Replaces one stage's WGSL in every recorded shader asset built from
 /// `relative_path` and returns the names of the assets whose text changed.
 ///
-/// `relative_path` is relative to the crate's `res/` and uses `/`
-/// separators, which is how the records spell it. A record whose asset is not
-/// in the store is skipped, which happens for a pipeline this project never
-/// installed (the opt-in simple pipeline, for example).
+/// `relative_path` is relative to the shared shader crate's `res/` and uses
+/// `/` separators, which is how the records spell it. A record whose asset is
+/// not in the store is skipped, which happens for a pipeline this project
+/// never installed (the opt-in simple pipeline, for example).
 pub fn apply_shader_source<'a>(
     assets: &mut AssetManager,
     relative_path: &str,
@@ -101,8 +101,8 @@ pub fn apply_shader_source<'a>(
 /// Writes one re-cooked WGSL file into the shader assets built from it, in
 /// `world`'s `AssetManager`.
 ///
-/// `path` is the cooked file's path relative to the crate's `res/`, with `/`
-/// separators (for example
+/// `path` is the cooked file's path relative to the shared shader crate's
+/// `res/`, with `/` separators (for example
 /// `shaders/pbr_pipeline/pbr_fragment.wgsl`), and `wgsl` is its text. The
 /// return value is the number of shader assets that changed, or
 /// [`SHADER_CHANGE_REFUSED`].
@@ -197,16 +197,16 @@ mod tests {
             .with_wgsl(RECORD_VERTEX, RECORD_FRAGMENT)
             .build()
             .expect("both stages set");
-        let handle = assets
+        let shader_handle = assets
             .add_named(RECORD.shader_asset_name, shader)
             .expect("a free name");
-        (assets, handle)
+        (assets, shader_handle)
     }
 
     #[test]
     fn an_edited_stage_replaces_its_text_and_moves_the_version() {
-        let (mut assets, handle) = store_with_shader();
-        let before = assets.content_version(handle);
+        let (mut assets, shader_handle) = store_with_shader();
+        let content_version_before = assets.content_version(shader_handle);
 
         let changed_shader_asset_names = apply_shader_source(
             &mut assets,
@@ -216,16 +216,19 @@ mod tests {
         );
 
         assert_eq!(changed_shader_asset_names, ["test.shader"]);
-        let shader = assets.get(handle).expect("still live");
+        let shader = assets.get(shader_handle).expect("still live");
         assert_eq!(shader.fragment_wgsl, "fragment two");
         assert_eq!(shader.vertex_wgsl, RECORD_VERTEX);
-        assert_ne!(assets.content_version(handle), before);
+        assert_ne!(
+            assets.content_version(shader_handle),
+            content_version_before
+        );
     }
 
     #[test]
     fn unchanged_text_leaves_the_version_alone() {
-        let (mut assets, handle) = store_with_shader();
-        let before = assets.content_version(handle);
+        let (mut assets, shader_handle) = store_with_shader();
+        let content_version_before = assets.content_version(shader_handle);
 
         let changed_shader_asset_names = apply_shader_source(
             &mut assets,
@@ -235,19 +238,25 @@ mod tests {
         );
 
         assert!(changed_shader_asset_names.is_empty());
-        assert_eq!(assets.content_version(handle), before);
+        assert_eq!(
+            assets.content_version(shader_handle),
+            content_version_before
+        );
     }
 
     #[test]
     fn a_path_no_record_names_changes_nothing() {
-        let (mut assets, handle) = store_with_shader();
-        let before = assets.content_version(handle);
+        let (mut assets, shader_handle) = store_with_shader();
+        let content_version_before = assets.content_version(shader_handle);
 
         let changed_shader_asset_names =
             apply_shader_source(&mut assets, "other/other.wgsl", "text", [&RECORD]);
 
         assert!(changed_shader_asset_names.is_empty());
-        assert_eq!(assets.content_version(handle), before);
+        assert_eq!(
+            assets.content_version(shader_handle),
+            content_version_before
+        );
     }
 
     #[test]
@@ -261,7 +270,8 @@ mod tests {
 
     #[test]
     fn the_export_writes_through_a_world() {
-        // One of the crate's own records, so the export's table finds it.
+        // One of the shared shader crate's records, so the export's table
+        // finds it.
         let record = all_shader_sources()
             .next()
             .expect("the crate records shaders");
@@ -270,13 +280,13 @@ mod tests {
             .with_wgsl("vertex one", "fragment one")
             .build()
             .expect("both stages set");
-        let handle = assets
+        let shader_handle = assets
             .add_named(record.shader_asset_name, shader)
             .expect("a free name");
         let mut world = World::new();
         world.insert_resource(assets);
         let path = record.fragment_path;
-        let text = "edited fragment";
+        let edited_wgsl = "edited fragment";
 
         // SAFETY: a live, unshared world and two valid UTF-8 buffers.
         let changed = unsafe {
@@ -284,22 +294,22 @@ mod tests {
                 &mut world,
                 path.as_ptr(),
                 path.len(),
-                text.as_ptr(),
-                text.len(),
+                edited_wgsl.as_ptr(),
+                edited_wgsl.len(),
             )
         };
 
         assert_eq!(changed, 1);
         let assets = world.get_resource::<AssetManager>().expect("inserted");
-        let shader = assets.get(handle).expect("still live");
-        assert_eq!(shader.fragment_wgsl, text);
+        let shader = assets.get(shader_handle).expect("still live");
+        assert_eq!(shader.fragment_wgsl, edited_wgsl);
         assert_eq!(shader.vertex_wgsl, "vertex one");
     }
 
     #[test]
     fn the_export_refuses_a_null_world_and_non_utf8_text() {
         let path = "a.wgsl";
-        let invalid = [0xff_u8, 0xfe];
+        let invalid_utf8_bytes = [0xff_u8, 0xfe];
 
         // SAFETY: a null world is part of the contract; the buffers are valid.
         let null_world = unsafe {
@@ -312,14 +322,14 @@ mod tests {
             )
         };
         let mut world = World::new();
-        // SAFETY: a live world; `invalid` is two readable bytes.
+        // SAFETY: a live world; `invalid_utf8_bytes` is two readable bytes.
         let bad_text = unsafe {
             pill_render_data_shader_changed(
                 &mut world,
                 path.as_ptr(),
                 path.len(),
-                invalid.as_ptr(),
-                invalid.len(),
+                invalid_utf8_bytes.as_ptr(),
+                invalid_utf8_bytes.len(),
             )
         };
 

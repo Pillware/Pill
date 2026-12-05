@@ -5,19 +5,20 @@
 //!
 //! - Hold one value of any shape a shader computes with ([`Value`]): a number, a
 //!   vector, a matrix, a struct or an array.
-//! - Build the zero of any type the shader declares, which is what a local that
-//!   is written field by field starts as.
+//! - Build the zero of any type the shader declares: what a local of that type
+//!   holds before it is written, and what a zero-value expression gives.
 //! - Hold what a shader's globals are bound to for one draw ([`Globals`],
-//!   [`Resource`]): a uniform's value, a texture, or a sampler.
+//!   [`Resource`]): a uniform's value or its bytes, a texture, or a sampler.
 //!
 //! # Design
 //!
 //! A value carries its own shape rather than pointing at a type, so the
 //! evaluator never has to ask the module what an expression's type is: a vector
 //! is as long as its components, a struct has as many members as it was built
-//! with. A component is an `f32` throughout, which is what every built-in
-//! shader computes with; a shader that wants integers is refused rather than
-//! quietly rounded.
+//! with. A vector or a matrix holds only `f32` components, which is what every
+//! built-in shader computes with; a single value keeps the shape it arrived in,
+//! so a signed integer, an unsigned integer and a condition each have their own
+//! variant.
 
 // Standard library
 use std::fmt;
@@ -54,8 +55,8 @@ pub enum Value {
 }
 
 impl Value {
-    /// The numbers of a scalar or a vector, which is what an arithmetic
-    /// operator works on, or `None` for any other shape.
+    /// The numbers of a scalar or a vector: what an arithmetic operator works
+    /// on. Any other shape gives `None`.
     pub fn numbers(&self) -> Option<&[f32]> {
         match self {
             Value::Float(number) => Some(std::slice::from_ref(number)),
@@ -93,11 +94,14 @@ impl Value {
         }
     }
 
-    /// The same value with every number changed by `change`.
-    pub fn map(&self, change: impl Fn(f32) -> f32) -> Self {
+    /// Returns the same value with `change_number` applied to its number or to
+    /// each of a vector's components. Any other shape comes back unchanged.
+    pub fn map(&self, change_number: impl Fn(f32) -> f32) -> Self {
         match self {
-            Value::Float(number) => Value::Float(change(*number)),
-            Value::Vector(numbers) => Value::Vector(numbers.iter().copied().map(change).collect()),
+            Value::Float(number) => Value::Float(change_number(*number)),
+            Value::Vector(numbers) => {
+                Value::Vector(numbers.iter().copied().map(change_number).collect())
+            }
             other => other.clone(),
         }
     }
@@ -126,7 +130,14 @@ impl fmt::Display for Value {
     }
 }
 
-/// The zero of `ty`: what a local of that type holds before it is written.
+/// Returns the zero of `ty`: what a local of that type holds before it is
+/// written, and what a zero-value expression gives.
+///
+/// # Errors
+///
+/// Returns a description of the shape it cannot build a zero for: a vector
+/// whose components are not `f32`, a runtime-sized array, or any type that is
+/// not a scalar, vector, matrix, struct or array.
 pub fn zero_of(module: &naga::Module, ty: Handle<naga::Type>) -> Result<Value, String> {
     match &module.types[ty].inner {
         TypeInner::Scalar(scalar) => match scalar.kind {
@@ -149,27 +160,27 @@ pub fn zero_of(module: &naga::Module, ty: Handle<naga::Type>) -> Result<Value, S
             Ok(Value::Matrix(vec![vec![0.0; row_count]; column_count]))
         }
         TypeInner::Struct { members, .. } => {
-            let mut values = Vec::with_capacity(members.len());
+            let mut member_values = Vec::with_capacity(members.len());
             for member in members {
-                values.push(zero_of(module, member.ty)?);
+                member_values.push(zero_of(module, member.ty)?);
             }
-            Ok(Value::Struct(values))
+            Ok(Value::Struct(member_values))
         }
         TypeInner::Array { base, size, .. } => {
-            let count = match size {
+            let element_count = match size {
                 naga::ArraySize::Constant(count) => count.get() as usize,
                 naga::ArraySize::Pending(_) | naga::ArraySize::Dynamic => {
                     return Err("a runtime-sized array".to_string())
                 }
             };
-            let element = zero_of(module, *base)?;
-            Ok(Value::Array(vec![element; count]))
+            let element_zero = zero_of(module, *base)?;
+            Ok(Value::Array(vec![element_zero; element_count]))
         }
         other => Err(format!("a {other:?}")),
     }
 }
 
-/// How many components a vector size names.
+/// Returns how many components a vector size names.
 pub fn vector_size(size: naga::VectorSize) -> usize {
     match size {
         naga::VectorSize::Bi => 2,
@@ -190,10 +201,10 @@ pub enum Resource<'a> {
     /// A uniform buffer as the bytes the draw bound, read as the type the
     /// shader declares with [`crate::bytes::read`].
     Bytes(&'a [u8]),
-    /// A texture a sampled read reads.
+    /// A texture a sampled read takes its texels from.
     Texture(Texture2d<'a>),
-    /// A sampler. The runtime samples at the nearest texel, so what the sampler
-    /// is set to does not change a read yet.
+    /// A sampler. The runtime always samples the nearest texel, so the sampler's
+    /// own settings do not change what a read returns.
     Sampler,
 }
 
@@ -204,7 +215,7 @@ pub enum Resource<'a> {
 /// The bindings of one shader's globals, by the name the shader declares.
 #[derive(Clone, Debug, Default)]
 pub struct Globals<'a> {
-    entries: Vec<(String, Resource<'a>)>,
+    bindings: Vec<(String, Resource<'a>)>,
 }
 
 impl<'a> Globals<'a> {
@@ -215,18 +226,22 @@ impl<'a> Globals<'a> {
 
     /// The same bindings with `name` bound to `resource`.
     pub fn with(mut self, name: &str, resource: Resource<'a>) -> Self {
-        match self.entries.iter_mut().find(|(bound, _)| bound == name) {
-            Some(entry) => entry.1 = resource,
-            None => self.entries.push((name.to_string(), resource)),
+        match self
+            .bindings
+            .iter_mut()
+            .find(|(bound_name, _)| bound_name == name)
+        {
+            Some(binding) => binding.1 = resource,
+            None => self.bindings.push((name.to_string(), resource)),
         }
         self
     }
 
     /// What `name` is bound to, when it is bound at all.
     pub fn find(&self, name: &str) -> Option<Resource<'a>> {
-        self.entries
+        self.bindings
             .iter()
-            .find(|(bound, _)| bound == name)
+            .find(|(bound_name, _)| bound_name == name)
             .map(|(_, resource)| *resource)
     }
 }
@@ -243,20 +258,20 @@ mod tests {
     /// binding of the same name replaces the first rather than shadowing it.
     #[test]
     fn a_binding_is_found_by_its_name() {
-        let fog = Value::Float(0.25);
-        let other = Value::Float(0.5);
+        let fog_density = Value::Float(0.25);
+        let replacement_density = Value::Float(0.5);
         let globals = Globals::new()
-            .with("engine_0", Resource::Value(&fog))
-            .with("engine_0", Resource::Value(&other));
-        let Some(Resource::Value(bound)) = globals.find("engine_0") else {
+            .with("engine_0", Resource::Value(&fog_density))
+            .with("engine_0", Resource::Value(&replacement_density));
+        let Some(Resource::Value(bound_value)) = globals.find("engine_0") else {
             panic!("the binding is missing");
         };
-        assert_eq!(*bound, other);
+        assert_eq!(*bound_value, replacement_density);
         assert!(globals.find("camera_0").is_none());
     }
 
-    /// Arithmetic treats a scalar as the one number it is and a vector as its
-    /// components.
+    /// A scalar answers with its one number and a vector with its components,
+    /// which is how arithmetic reads them.
     #[test]
     fn a_value_says_what_numbers_it_holds() {
         assert_eq!(Value::Float(2.0).numbers(), Some([2.0].as_slice()));

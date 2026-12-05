@@ -7,25 +7,24 @@
 //!   the instances to draw, the clocks, the debug geometry and the UI.
 //! - Turn the game's pipeline into plain passes ([`resolve_passes`]). Entries
 //!   that are switched off or point at dead assets are left out, and a chain
-//!   whose surface pass breaks the renderer's contract is reported in the log.
+//!   whose surface pass is not the last pass is reported in the log.
 //! - Collect the drawables the world offers ([`collect_instances`]) and pick
 //!   the camera the primary surface draws through ([`pick_camera`]).
 //!
 //! # Design
 //!
 //! The frame itself ([`RenderFrame`], [`RenderInstance`] and [`ResolvedPass`])
-//! is plain data from `pill_renderer_api`. Filling it is shared rendering
-//! behaviour, so it lives here, where every renderer gets the same frame from
-//! the same world.
+//! is plain data from `pill_renderer_api`. Every renderer fills it the same
+//! way, so the filling code lives here and no renderer repeats it.
 //!
-//! A renderer's system reads the world's resources and queries and hands the
-//! results over as plain values ([`FrameInput`]) plus two iterators: the
-//! cameras and the drawables. Nothing here reads a world, so the same code runs
-//! inside a module image and inside a statically linked build.
+//! A renderer's system reads the world's resources and queries, then hands the
+//! results to [`update_frame`] as [`FrameInput`] plus two iterators: the
+//! cameras and the drawables. Nothing in this file reads a world, so the same
+//! code runs inside a module image and inside a statically linked build.
 //!
-//! Filling the frame also makes choices the world data does not spell out:
-//! which of several cameras to use, what each pipeline pass turns into, and the
-//! draw order each instance carries.
+//! Filling the frame also decides things the world data does not say on its
+//! own: which of several cameras to use, what each pipeline pass turns into,
+//! and the draw order each instance carries.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -50,13 +49,13 @@ use pill_rendering::AppendPipeline;
 // Constants
 // =============================================================================
 
-/// Which producer filled `RenderFrame.ui` on the last frame, so the log states
-/// a change once instead of on every frame.
+/// The producer that filled `RenderFrame.ui` on the last frame, so the log
+/// reports a change once instead of on every frame.
 ///
-/// This is module state rather than a frame field: the frame is plain data
-/// shared through the renderer contract, while the producer is a fact about the
-/// world this code last filled a frame from. A reload gives the image fresh
-/// statics, so the next frame logs which producer is feeding it again.
+/// This is module state and not a frame field. The frame is plain data shared
+/// through the renderer contract, while the producer belongs to the world this
+/// code last filled a frame from. A reload gives the image fresh statics, so
+/// the next frame logs its producer again.
 static UI_PRODUCER: AtomicU8 = AtomicU8::new(PRODUCER_UNSET);
 
 /// Whether this renderer image has already said that a scene declares more
@@ -80,10 +79,10 @@ const PRODUCER_NONE: u8 = 2;
 /// Everything one frame's update reads from the world, gathered by the
 /// renderer's system.
 ///
-/// Each field is a plain value the system took out of its resource, so this
-/// struct borrows nothing that has to outlive the call. A world without a
-/// resource hands over `None` or the empty value, and the frame says what that
-/// means: no camera binding, no debug geometry, no outlines, no UI.
+/// Each field is either a value copied out of its resource or a reference the
+/// caller already holds, so nothing here has to outlive the call. A world
+/// without a resource hands over `None` or the empty value, and the frame says
+/// what that means: no camera binding, no debug geometry, no outlines, no UI.
 pub struct FrameInput<'a> {
     /// The store the instances and the chain are resolved from.
     pub assets: &'a AssetManager,
@@ -128,17 +127,21 @@ pub fn frame_asset_key<T: pill_engine::Asset>(handle: Handle<T>) -> AssetKey {
     AssetKey(asset_key(handle))
 }
 
-/// Returns the pass chain this frame should run, read from the pipeline the
+/// Returns the pass chain this frame should run, taken from the pipeline the
 /// game selected.
 ///
-/// The result keeps only the passes that are switched on and whose handle still
-/// resolves, and sorts them by their `order` value. Passes with equal `order`
-/// keep the pipeline's own order, so a game lists its passes in the order it
-/// wants and only a pass inserted later needs an explicit `order`.
+/// Only passes that are switched on and whose handle still resolves are kept.
+/// They are sorted by their `order` value, and passes with the same `order`
+/// keep the order the pipeline lists them in. A game can therefore list its
+/// passes in the order it wants, and only a pass inserted later needs an
+/// explicit `order`.
 ///
 /// A pass can be switched off in two places, and both are the game's own
 /// choice rather than a fault: on the pipeline entry, which affects only this
 /// chain, or on the pass asset itself, which affects every chain that names it.
+///
+/// With no pipeline, or one whose handle no longer resolves, the result is the
+/// built-in pass alone.
 pub fn resolve_passes(
     assets: &AssetManager,
     pipeline: Option<Handle<RenderingPipeline>>,
@@ -253,34 +256,34 @@ pub fn resolve_passes(
     passes
 }
 
-/// Returns the passes the frame appends after each surface's chain.
+/// Returns the passes the frame runs after each surface's chain.
 ///
-/// Every owner's pipeline is resolved the way the chain is, and each of its
-/// passes carries the owner's surface choice. The list keeps the order the
-/// manager hands over - by `order`, then by owner - so the passes run in the
-/// order their owners asked for.
+/// Each owner's pipeline is resolved the same way the chain is, and every pass
+/// it yields carries the owner's choice of surfaces. The passes stay in the
+/// order the manager hands the pipelines over, which is by `order` and then by
+/// owner name, so they run in the order their owners asked for.
 ///
-/// An owner whose pipeline no longer resolves appends nothing: the frame says
-/// so in the log instead of running the built-in pass a second time, which is
-/// what the chain fallback would do.
+/// An owner whose pipeline no longer resolves appends nothing. The frame logs
+/// that instead of running the built-in pass a second time, which is what the
+/// chain fallback would do.
 pub fn resolve_append_passes(
     assets: &AssetManager,
     append_pipelines: &[AppendPipeline],
 ) -> Vec<AppendPass> {
     let mut passes = Vec::new();
-    for append in append_pipelines {
-        if assets.get(append.pipeline).is_none() {
+    for append_pipeline in append_pipelines {
+        if assets.get(append_pipeline.pipeline).is_none() {
             warn!(
                 target: telemetry_target::RENDERING,
-                owner = append.owner.as_str(),
+                owner = append_pipeline.owner.as_str(),
                 "an appended pipeline no longer resolves and is left out"
             );
             continue;
         }
-        for pass in resolve_passes(assets, Some(append.pipeline)) {
+        for pass in resolve_passes(assets, Some(append_pipeline.pipeline)) {
             passes.push(AppendPass {
                 pass,
-                surfaces: append.surfaces,
+                surfaces: append_pipeline.surfaces,
             });
         }
     }
@@ -288,11 +291,13 @@ pub fn resolve_append_passes(
 }
 
 /// Picks the camera the primary surface draws through, out of every enabled
-/// camera in the world.///
-/// The highest `priority` wins. Equal priorities go to the lowest entity id, so
-/// the choice stays the same from frame to frame while the same cameras exist,
-/// whatever order the query walks them in. `None` means no camera is enabled;
-/// the primary surface is then drawn only if a camera is bound to it.
+/// camera in the world.
+///
+/// The highest `priority` wins. When two cameras share the highest priority,
+/// the one with the lowest entity id wins, so the choice stays the same from
+/// frame to frame while the same cameras exist, whatever order the query walks
+/// them in. `None` means no camera is enabled; the primary surface is then
+/// drawn only if a camera is bound to it.
 pub fn pick_camera(
     cameras: impl IntoIterator<Item = (u64, CameraComponent, TransformComponent)>,
 ) -> Option<(CameraComponent, TransformComponent)> {
@@ -315,17 +320,17 @@ pub fn pick_camera(
     selected.map(|(_, camera, transform)| (camera, transform))
 }
 
-/// Pushes one instance into `instances` for every drawable the world offers.
+/// Adds one instance to `instances` for every drawable the world offers.
 ///
-/// A drawable whose material or mesh handle has no live asset behind it is left
-/// out, so a dangling handle draws nothing instead of failing the frame. Each
-/// instance carries the material's rendering order, which the renderer applies
+/// A drawable whose mesh or material handle no longer points at an asset is
+/// left out, so a dead handle draws nothing instead of failing the frame. Each
+/// instance carries the material's rendering order, which the renderer uses
 /// when it builds its draw queue.
 ///
-/// The mesh and material pair resolved last is remembered: many drawables share
-/// one mesh and one material, and those usually sit next to each other in an
-/// archetype, so one pair skips nearly every asset lookup. Those lookups
-/// dominate this function's time once thousands of draws share one pair.
+/// The mesh and material pair resolved for the previous drawable is kept. Many
+/// drawables share one mesh and one material and usually sit next to each other
+/// in an archetype, so one lookup serves the whole run. Those lookups are the
+/// expensive part of this loop once thousands of draws share one pair.
 pub fn collect_instances(
     assets: &AssetManager,
     drawables: impl IntoIterator<Item = (Entity, TransformComponent, MeshRendererComponent)>,
@@ -366,24 +371,24 @@ pub fn collect_instances(
 /// The directional lights keep the order they arrive in, which the caller sorts
 /// by entity id, and only the first
 /// [`DIRECTIONAL_LIGHT_CAPACITY`](pill_renderer_api::DIRECTIONAL_LIGHT_CAPACITY)
-/// fit. Each light's direction is the unit vector from a surface toward it: its
-/// entity's forward axis (`-Z` rotated) reversed and normalised, so a light
+/// fit. Each light gets the unit vector from a surface toward it: the entity's
+/// forward axis (`-Z` rotated) reversed and normalised. A light therefore
 /// shines along its own forward axis. A rotation that is not finite or has no
-/// length reads as the identity, the same rule the instance matrix applies.
+/// length reads as the identity, the same rule the instance matrix follows.
 ///
-/// Ambient lights add up: each one contributes its colour times its intensity.
-/// A world with neither kind of light leaves the block empty, which shades
-/// every surface black.
+/// Ambient lights add up, each one contributing its colour times its
+/// intensity. A world with neither kind of light leaves the block empty, so lit
+/// surfaces receive no light.
 ///
-/// Returns how many directional lights did not fit, so the caller can say so
-/// once instead of dropping them silently.
+/// Returns how many directional lights did not fit, so the caller can report
+/// that once instead of dropping them without a word.
 pub fn fill_light_block(
     block: &mut pill_renderer_api::LightBlock,
     directional_lights: &[(TransformComponent, DirectionalLightComponent)],
     ambient_lights: &[AmbientLightComponent],
 ) -> usize {
     *block = pill_renderer_api::LightBlock::new();
-    let mut overflow = 0;
+    let mut unplaced_light_count = 0;
     for (transform, light) in directional_lights {
         let block_light = DirectionalLightBlock {
             direction: direction_toward_light(transform.rotation),
@@ -392,20 +397,21 @@ pub fn fill_light_block(
             casts_shadows: if light.casts_shadows { 1.0 } else { 0.0 },
         };
         if !block.push_directional(block_light) {
-            overflow += 1;
+            unplaced_light_count += 1;
         }
     }
     for light in ambient_lights {
         block.add_ambient(light.color, light.intensity);
     }
-    overflow
+    unplaced_light_count
 }
 
-/// The unit vector from a surface toward a light turned to `rotation`.
+/// Returns the unit vector from a surface toward a light whose entity has the
+/// rotation `rotation`.
 ///
 /// A directional light shines along its entity's forward axis, which is `-Z`
-/// rotated; the direction shading needs is the one toward the light, so this is
-/// the entity's `+Z` axis, normalised.
+/// rotated. Shading needs the direction toward the light, so this is the
+/// entity's `+Z` axis, normalised.
 fn direction_toward_light(rotation: [f32; 4]) -> [f32; 3] {
     let rotation = glam::Quat::from_array(pill_engine::common_components::rotation_or_identity(
         rotation,
@@ -435,16 +441,16 @@ pub fn consumed_component_names() -> Vec<String> {
 
 /// Fills `frame` from one update's worth of world values.
 ///
-/// The pass chain is resolved again only when the asset revision or the
-/// pipeline's key moves, so most frames reuse the previous result. Everything
-/// else is rebuilt each frame: the clock, the debug geometry, the surfaces'
-/// cameras, the UI and the instances.
+/// The pass chain is resolved again only when the asset revision, the
+/// pipeline's key or the list of appended pipelines moves, so most frames reuse
+/// the previous result. Everything else is rebuilt every frame: the clock, the
+/// debug geometry, the surfaces' cameras, the UI and the instances.
 ///
-/// `cameras` yields every camera in the world as `(entity id, camera,
-/// transform)`, and `drawables` every drawable as `(entity, transform, mesh
-/// renderer)`. A world with no enabled camera still gets a frame, but the
-/// primary surface has no view unless a camera is bound to it, and a renderer
-/// skips a frame that has no views at all.
+/// `cameras` yields every camera in the world as `(entity, camera, transform)`
+/// and `drawables` every drawable as `(entity, transform, mesh renderer)`. A
+/// world with no enabled camera still gets a frame, but the primary surface has
+/// no view unless a camera is bound to it, and a renderer skips a frame that
+/// has no views at all.
 pub fn update_frame(
     frame: &mut RenderFrame,
     input: FrameInput<'_>,
@@ -453,18 +459,20 @@ pub fn update_frame(
 ) {
     let assets = input.assets;
 
+    // Step 1: Read the pipeline and resolve the chain when its inputs moved.
     // Read the pipeline every frame, because a game can set one, or switch a
-    // pass inside one, at any point between two frames. Resolve the chain again
-    // only when the pipeline key, the appended pipelines or the asset revision
-    // moved: resolution clones every pass's strings and maps. The generation it
-    // bumps tells the renderer whether the chain it built is still this chain.
+    // pass inside one, between any two frames. Resolve the chain again only
+    // when the pipeline key, the appended pipelines or the asset revision
+    // moved, because resolving copies every pass's strings and maps. Each
+    // re-resolve adds one to `chain_generation`, which tells the renderer
+    // whether the chain it built is still this chain.
     let chain_source = ChainSource {
         revision: assets.revision(),
         pipeline: input.pipeline.map(frame_asset_key),
         append_pipelines: input
             .append_pipelines
             .iter()
-            .map(|append| frame_asset_key(append.pipeline))
+            .map(|append_pipeline| frame_asset_key(append_pipeline.pipeline))
             .collect(),
     };
     if frame.chain_source.as_ref() != Some(&chain_source) {
@@ -474,10 +482,12 @@ pub fn update_frame(
         frame.chain_generation = frame.chain_generation.wrapping_add(1);
     }
 
+    // Step 2: Copy this update's values into the frame: the clock, the debug
+    // geometry, the outlines, the instances and the lights.
     frame.sequence = frame.sequence.wrapping_add(1);
     if let Some(delta_seconds) = input.delta_seconds {
-        // Add the step to the frame's own clock instead of reading the world's
-        // clock: a shader is handed this value, so it should grow by the same
+        // Add the step to the frame's own clock instead of reading the world's,
+        // because a shader is handed this value: it should grow by the same
         // step the game's update saw.
         frame.delta_seconds = delta_seconds;
         frame.seconds += frame.delta_seconds;
@@ -498,6 +508,8 @@ pub fn update_frame(
         note_ignored_lights();
     }
 
+    // Step 3: Choose a camera for each surface, and the surfaces the editor
+    // draws on.
     let world_cameras: Vec<(Entity, CameraComponent, TransformComponent)> =
         cameras.into_iter().collect();
     // A binding for the primary surface chooses its camera outright. Without
@@ -519,7 +531,7 @@ pub fn update_frame(
                 .map(|(entity, camera, transform)| (entity.id(), *camera, *transform)),
         ),
     };
-    // One entry per surface that has a camera: the primary surface takes the
+    // One entry per surface that has a camera. The primary surface takes the
     // camera chosen above, and every other surface takes the camera its binding
     // resolves to. A surface with no camera is left out, and draws nothing.
     frame.surface_views.clear();
@@ -542,9 +554,9 @@ pub fn update_frame(
         }
     }
     // The scene grid's spacing, when a frontend turned the grid on and at least
-    // one surface is bound to a view camera. Those view-bound surfaces are the
-    // only ones that draw the grid, and they are the editor views listed below;
-    // a surface drawn through a world camera never does.
+    // one surface is bound to a view camera. Only those view-bound surfaces draw
+    // the grid, and they are the editor views listed below; a surface drawn
+    // through a world camera never draws it.
     frame.grid_cell_size = input
         .surface_cameras
         .and_then(pill_renderer_api::editor::frame_grid);
@@ -556,11 +568,12 @@ pub fn update_frame(
         .map(pill_renderer_api::editor::editor_view_surfaces)
         .unwrap_or_default();
 
-    // The frame's UI comes from the world's only producer. When one published
-    // this update, whatever it published is what the frame carries, even when
-    // it drew nothing: a game that owns the UI must not have an empty frame
-    // read as "no UI". A world with no producer carries no UI. The log names
-    // the producer once, when it changes.
+    // Step 4: Publish the frame's UI.
+    // The frame's UI comes from the world's only producer. When a producer did
+    // publish this update, the frame carries what it published even if it drew
+    // nothing: a game that owns the UI must not have an empty frame read as "no
+    // UI". A world with no producer carries no UI. The log names the producer
+    // once, when it changes.
     match input.ui {
         Some(ui) => {
             frame.ui = ui;
@@ -573,9 +586,9 @@ pub fn update_frame(
     }
 }
 
-/// Says once that a scene declares more directional lights than the block
-/// holds, so the lights past the fourth are visibly ignored rather than
-/// silently dropped.
+/// Reports once that a scene declares more directional lights than the block
+/// holds, so the extra lights are known to be ignored rather than dropped
+/// without a word.
 fn note_ignored_lights() {
     if !IGNORED_LIGHTS_REPORTED.swap(true, Ordering::Relaxed) {
         warn!(
@@ -640,9 +653,9 @@ mod tests {
             pass: left_out,
             enabled: false,
         });
-        let pipeline = assets.add_named("chain", pipeline).expect("a free name");
+        let pipeline_handle = assets.add_named("chain", pipeline).expect("a free name");
 
-        let passes = resolve_passes(&assets, Some(pipeline));
+        let passes = resolve_passes(&assets, Some(pipeline_handle));
 
         assert_eq!(
             passes
@@ -1025,13 +1038,13 @@ mod tests {
     }
 
     /// The chain is resolved once and reused until the pipeline or the store
-    /// moves, which is what keeps a per-frame cost off the chain.
+    /// moves, which keeps the cost of resolving it out of every frame.
     #[test]
     fn the_chain_is_resolved_once_until_the_store_or_pipeline_moves() {
         let assets = AssetManager::new();
         let mut frame = RenderFrame::default();
 
-        fn input(assets: &AssetManager) -> FrameInput<'_> {
+        fn frame_input(assets: &AssetManager) -> FrameInput<'_> {
             FrameInput {
                 assets,
                 pipeline: None,
@@ -1047,10 +1060,10 @@ mod tests {
             }
         }
 
-        update_frame(&mut frame, input(&assets), [], []);
+        update_frame(&mut frame, frame_input(&assets), [], []);
         let generation = frame.chain_generation;
 
-        update_frame(&mut frame, input(&assets), [], []);
+        update_frame(&mut frame, frame_input(&assets), [], []);
 
         assert_eq!(
             frame.chain_generation, generation,
@@ -1145,7 +1158,10 @@ mod tests {
             list: pill_ui_frame::DrawList::new(),
         });
 
-        fn input(assets: &AssetManager, ui: Option<pill_ui_frame::UiFrame>) -> FrameInput<'_> {
+        fn frame_input(
+            assets: &AssetManager,
+            ui: Option<pill_ui_frame::UiFrame>,
+        ) -> FrameInput<'_> {
             FrameInput {
                 assets,
                 pipeline: None,
@@ -1161,10 +1177,10 @@ mod tests {
             }
         }
 
-        update_frame(&mut frame, input(&assets, Some(ui)), [], []);
+        update_frame(&mut frame, frame_input(&assets, Some(ui)), [], []);
         assert_eq!(frame.ui.draws.len(), 1, "the published frame arrives");
 
-        update_frame(&mut frame, input(&assets, None), [], []);
+        update_frame(&mut frame, frame_input(&assets, None), [], []);
         assert!(
             frame.ui.draws.is_empty(),
             "a world without a producer carries no UI"

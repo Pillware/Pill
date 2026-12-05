@@ -10,7 +10,8 @@
 //! The overlay's geometry and the UI painter's lists are rebuilt on the
 //! processor for every surface, so neither can be uploaded once and reused as
 //! it is. A [`StreamBuffer`] keeps one GPU buffer and rewrites it for each
-//! surface, so a frame allocates only when a surface's bytes outgrow it.
+//! surface, so a frame allocates only when a surface needs more room than the
+//! buffer has.
 //!
 //! A queue write is applied at the next submission, and each surface submits
 //! its own frame. Writing the buffer once per surface is therefore enough for
@@ -48,6 +49,9 @@ impl StreamBuffer {
     ///
     /// Empty input allocates nothing and writes nothing, so the caller can skip
     /// its draw for that surface.
+    ///
+    /// A new buffer is rounded up to a power of two of at least 4096 bytes, so
+    /// a surface slightly larger than the previous one reuses it.
     pub(crate) fn write(
         &mut self,
         device: &wgpu::Device,
@@ -57,7 +61,8 @@ impl StreamBuffer {
         if bytes.is_empty() {
             return None;
         }
-        // Step 1: Replace the buffer when this surface's bytes do not fit.
+        // Step 1: Allocate the buffer on first use, or replace it when this
+        // surface's bytes do not fit.
         let needed_bytes = bytes.len() as u64;
         if self.allocated_buffer.is_none() || needed_bytes > self.capacity_bytes {
             self.capacity_bytes = needed_bytes.next_power_of_two().max(4096);
@@ -68,7 +73,8 @@ impl StreamBuffer {
                 mapped_at_creation: false,
             }));
         }
-        // Step 2: Copy the bytes in; the draw recorded after this reads them.
+        // Step 2: Copy the bytes into the buffer. The draw recorded after this
+        // reads them.
         let written_buffer = self.allocated_buffer.as_ref()?;
         queue.write_buffer(written_buffer, 0, bytes);
         Some(written_buffer)

@@ -1,35 +1,36 @@
-//! The GPU side of one pass of the chain.
+//! The GPU side of one pass in the render chain.
 //!
 //! # Responsibilities
 //!
 //! - Hold what recording one pass needs: its pipeline, the bind groups for the
-//!   values the pass carries itself, and the two flags that say which shared
-//!   groups its draws bind.
-//! - Build that pipeline for whichever shape the pass takes, geometry included.
-//! - Hand its values and textures to the shared bind-group builder, so a pass
-//!   and a material reach a shader's slots the same way.
+//!   parameter values and textures the pass carries itself, and two flags that
+//!   say whether its shader reads the engine's or the camera's parameters.
+//! - Build the pipeline for whichever shape the pass takes.
+//! - Hand the pass's values and textures to the shared bind-group builder, so a
+//!   pass and a material fill a shader's slots in the same way.
 //!
 //! # Design
 //!
-//! Built when the chain changes, not every frame: a pass changes when the game
-//! swaps its pipeline, not when the scene moves. One type covers the three
-//! shapes a pass takes, told apart by [`PassKind`]:
+//! A pass is built when the chain changes, not every frame: a game that swaps
+//! its pipeline rebuilds it, while a scene that moves does not. One type covers
+//! the three shapes a pass takes, told apart by [`PassKind`]:
 //!
-//! - a geometry pass that names its own shader - the mesh and instance vertex
-//!   layouts, the pass's cull mode, and a depth attachment it tests, writing it
-//!   unless the pass asked not to;
-//! - a fullscreen pass - three vertices, no vertex buffers, no depth test, no
-//!   instance data, reading what an earlier pass wrote. Every post-processing
-//!   step the default pipeline declares has this shape, and it is the shape
-//!   that carries its own parameters and reads earlier passes' pictures;
-//! - a skybox, which is the same triangle, tested against the depth the
-//!   geometry passes wrote (less-or-equal, without writing) and put at the far
-//!   plane by its shader, so it draws only where no mesh did.
+//! - A geometry pass draws meshes through its own shader. It uses the mesh and
+//!   instance vertex layouts, the pass's cull mode, and a depth attachment it
+//!   tests, writing to it unless the pass asked not to.
+//! - A fullscreen pass draws three vertices with no vertex buffers, no depth
+//!   test and no instance data, and reads what an earlier pass wrote. Every
+//!   post-processing step the default pipeline declares has this shape, and
+//!   this is the shape whose passes carry their own parameters and read
+//!   earlier passes' pictures.
+//! - A skybox draws the same triangle. Its shader puts it at the far plane, and
+//!   it is tested against the depth the geometry passes wrote (less-or-equal,
+//!   without writing), so it draws only where no mesh did.
 //!
 //! A geometry pass reaches the frame through the mesh path like any other
 //! drawable: the chain resolves it into a [`ResolvedPass`] and the renderer
 //! records it with this pipeline. A geometry pass that names no shader has no
-//! type here at all: it draws through each material's pipeline.
+//! type here: it draws through each material's own pipeline.
 
 // Standard library
 use std::collections::{HashMap, HashSet};
@@ -78,20 +79,22 @@ pub struct RendererPass {
 impl RendererPass {
     /// Builds the pipeline, the bind groups and the flags a pass draws with.
     ///
-    /// `shader` is the cooked source the pipeline's modules are created from,
-    /// and `renderer_shader` is the GPU shader built from it, whose group
-    /// layouts the bind groups are created against. `target_formats` holds one
-    /// format per output the pass writes, in the order the shader declares
-    /// them. `offscreen_targets` holds the texture created for each offscreen
-    /// target name in the chain, `depth_texture` is the renderer's own depth
-    /// buffer, and `defined_targets` names the targets the passes before this
-    /// one declared, which are the only ones this pass may read.
+    /// `shader` is the cooked source: the WGSL generated from the shader's HLSL,
+    /// which the pipeline's modules are created from. `renderer_shader` is the
+    /// GPU shader built from that source, and the bind groups are created
+    /// against its group layouts. `target_formats` holds one format per output
+    /// the pass writes, in the order the shader declares them.
+    /// `offscreen_targets` holds the texture created for each offscreen target
+    /// name in the chain, and `depth_texture` is the renderer's own depth
+    /// buffer. `defined_targets` names the targets the passes before this one
+    /// declared, which are the only ones this pass may read.
     ///
     /// # Errors
     ///
-    /// Returns [`RendererError::Other`] when wgpu refuses the pipeline, when a
-    /// texture slot cannot be resolved (a pass input no earlier pass writes is
-    /// one case), or when a shader declares slots and has no layout for them.
+    /// Returns [`RendererError::Other`] when wgpu refuses the pipeline, or when
+    /// a texture slot cannot be resolved; a pass input that no earlier pass
+    /// writes is one case of that. It also returns it when a shader declares
+    /// slots and has no layout for them.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         device: &wgpu::Device,
@@ -99,7 +102,7 @@ impl RendererPass {
         rendering_resource_storage: &RendererResourceStorage,
         engine_bind_group_layout: &wgpu::BindGroupLayout,
         camera_bind_group_layout: &wgpu::BindGroupLayout,
-        pass: &ResolvedPass,
+        resolved_pass: &ResolvedPass,
         shader: &Shader,
         renderer_shader: &RendererShader,
         target_formats: &[wgpu::TextureFormat],
@@ -110,63 +113,63 @@ impl RendererPass {
         defined_targets: &HashSet<String>,
     ) -> Result<Self> {
         // Step 1: Create the shader modules and the pipeline layout.
-        let vertex_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let vertex_shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pass_vertex_shader"),
             source: wgpu::ShaderSource::Wgsl(shader.vertex_wgsl.as_str().into()),
         });
-        let fragment_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let fragment_shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pass_fragment_shader"),
             source: wgpu::ShaderSource::Wgsl(shader.fragment_wgsl.as_str().into()),
         });
 
-        // A pass may declare no parameters, or no textures, and still has to
-        // fill its slot in the pipeline layout: every shader in the engine puts
-        // its parameters at group 2 and its texture inputs at group 3. A
-        // missing group is padded with an empty layout here, so a shader never
-        // has to declare slots it does not use.
+        // A pass may declare no parameters or no textures, and still has to
+        // fill its slot in the pipeline layout. Every shader in the engine puts
+        // its parameters at group 2 and its texture inputs at group 3, so a
+        // missing group is padded with an empty layout here. That way a shader
+        // never has to declare slots it does not use.
         let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pass_empty_bind_group_layout"),
             entries: &[],
         });
-        let parameters_layout = renderer_shader
+        let parameters_bind_group_layout = renderer_shader
             .parameters_bind_group_layout
             .as_ref()
             .unwrap_or(&empty_layout);
-        let textures_layout = renderer_shader
+        let textures_bind_group_layout = renderer_shader
             .textures_bind_group_layout
             .as_ref()
             .unwrap_or(&empty_layout);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(&format!("{}_pipeline_layout", pass.name)),
+            label: Some(&format!("{}_pipeline_layout", resolved_pass.name)),
             bind_group_layouts: &[
                 Some(engine_bind_group_layout),
                 Some(camera_bind_group_layout),
-                Some(parameters_layout),
-                Some(textures_layout),
+                Some(parameters_bind_group_layout),
+                Some(textures_bind_group_layout),
             ],
             immediate_size: 0,
         });
 
-        // Step 2: Set up the state that follows the pass's kind - its vertex
+        // Step 2: Set up the state that follows the pass's kind: its vertex
         // layouts, its culling and its depth attachment.
         //
-        // The pipeline is built for the target the pass writes, not for the
-        // surface: a lit frame is drawn into a half-float target and the pass
-        // that tonemaps it writes the swapchain, so one pipeline cannot serve
-        // both. The vertex layout follows the kind for the same reason:
-        // instances for geometry, nothing at all for a fullscreen triangle,
-        // which takes its corners from `SV_VertexID`.
-        let vertex_layouts: Vec<wgpu::VertexBufferLayout> = match pass.settings.kind {
+        // A pipeline is built for the format of the target the pass writes, not
+        // for the surface. A lit frame is drawn into a half-float target, and a
+        // pass that writes the surface writes the swapchain's format, so one
+        // pipeline cannot serve both. The vertex layout follows the kind too:
+        // the mesh and instance layouts for geometry, and no buffers at all for
+        // a fullscreen triangle, which takes its corners from `SV_VertexID`.
+        let vertex_layouts: Vec<wgpu::VertexBufferLayout> = match resolved_pass.settings.kind {
             PassKind::Geometry => vec![
                 RendererMesh::data_layout_descriptor(),
                 Instance::data_layout_descriptor(),
             ],
             PassKind::Fullscreen | PassKind::Skybox => Vec::new(),
         };
-        let (cull_mode, depth_stencil) = match pass.settings.kind {
+        let (cull_mode, depth_stencil) = match resolved_pass.settings.kind {
             PassKind::Geometry => (
-                match pass.settings.cull {
+                match resolved_pass.settings.cull {
                     CullMode::Back => Some(wgpu::Face::Back),
                     CullMode::Front => Some(wgpu::Face::Front),
                     CullMode::None => None,
@@ -175,7 +178,7 @@ impl RendererPass {
                     format: depth_format,
                     // A translucent pass reads depth without writing it, so the
                     // draws that come after it are not hidden by it.
-                    depth_write_enabled: Some(pass.settings.depth_write),
+                    depth_write_enabled: Some(resolved_pass.settings.depth_write),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -211,7 +214,7 @@ impl RendererPass {
             .map(|format| {
                 Some(wgpu::ColorTargetState {
                     format: *format,
-                    blend: Some(if pass.settings.blend {
+                    blend: Some(if resolved_pass.settings.blend {
                         wgpu::BlendState::ALPHA_BLENDING
                     } else {
                         wgpu::BlendState::REPLACE
@@ -227,16 +230,16 @@ impl RendererPass {
         // the error becomes this pass's reason for not being drawn.
         let pipeline = capturing_validation(device, || {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&format!("{}_pipeline", pass.name)),
+                label: Some(&format!("{}_pipeline", resolved_pass.name)),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: &vertex_module,
+                    module: &vertex_shader_module,
                     entry_point: Some("vs_main"),
                     buffers: &vertex_layouts.into_iter().map(Some).collect::<Vec<_>>(),
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &fragment_module,
+                    module: &fragment_shader_module,
                     entry_point: Some("fs_main"),
                     targets: &color_targets,
                     compilation_options: Default::default(),
@@ -271,12 +274,12 @@ impl RendererPass {
             device,
             queue,
             rendering_resource_storage,
-            &format!("pass {}", pass.name),
+            &format!("pass {}", resolved_pass.name),
             renderer_shader,
-            &pass.parameters,
+            &resolved_pass.parameters,
             textures,
             |slot_name, slot| {
-                let Some(target) = pass.inputs.get(slot_name) else {
+                let Some(target) = resolved_pass.inputs.get(slot_name) else {
                     return Ok(None);
                 };
                 // Depth is not an offscreen colour target, but a pass names it
@@ -295,16 +298,16 @@ impl RendererPass {
                     return Err(RendererError::Other {
                         detail: format!(
                             "pass {} reads `{target}`, which no earlier pass writes",
-                            pass.name
+                            resolved_pass.name
                         ),
                     });
                 }
                 let texture = offscreen_targets.get(target).context(format!(
                     "pass {} reads `{target}`, which no earlier pass writes",
-                    pass.name
+                    resolved_pass.name
                 ))?;
                 check_slot_shape(
-                    &format!("pass {}", pass.name),
+                    &format!("pass {}", resolved_pass.name),
                     slot_name,
                     slot.kind,
                     texture,
@@ -317,11 +320,11 @@ impl RendererPass {
         // the pass document after its shader changed. Saying so is the
         // difference between a pass that is missing a texture and one whose
         // author believes it bound it.
-        for slot_name in pass.inputs.keys() {
+        for slot_name in resolved_pass.inputs.keys() {
             if !renderer_shader.texture_slots.contains_key(slot_name) {
                 warn!(
                     target: telemetry_target::RENDERING,
-                    pass = pass.name.as_str(),
+                    pass = resolved_pass.name.as_str(),
                     slot = %slot_name,
                     "pass names an input its shader has no slot for"
                 );
@@ -331,7 +334,7 @@ impl RendererPass {
             if !renderer_shader.texture_slots.contains_key(slot_name) {
                 warn!(
                     target: telemetry_target::RENDERING,
-                    pass = pass.name.as_str(),
+                    pass = resolved_pass.name.as_str(),
                     slot = %slot_name,
                     "pass binds a texture its shader has no slot for"
                 );
@@ -339,7 +342,7 @@ impl RendererPass {
         }
 
         Ok(Self {
-            name: pass.name.clone(),
+            name: resolved_pass.name.clone(),
             pipeline,
             reads_engine_parameters: renderer_shader.reads_engine_parameters,
             reads_camera_parameters: renderer_shader.reads_camera_parameters,

@@ -3,8 +3,8 @@
 //! # Responsibilities
 //!
 //! - Decide when a chain's pipelines, bind groups and offscreen targets must be
-//!   rebuilt. A tuple of the frame's chain generation, resource epoch and
-//!   surface size is checked every frame; the chain itself and the offscreen
+//!   rebuilt. Every frame checks one tuple: the frame's chain generation, the
+//!   resource epoch and the surface size. The chain itself and the offscreen
 //!   layout are compared only when that tuple changes.
 //! - Build one pass object per pass of the chain, and remember the reason for
 //!   each pass it could not build.
@@ -20,8 +20,8 @@
 //! A game writes its chain as a [`RenderingPipeline`] of [`RenderPass`]es. The
 //! frame resolves that into [`ResolvedPass`]es, and this module turns each of
 //! them into a GPU pass object. A [`ChainContext`] carries what the chain needs
-//! from the renderer, and one pass build yields either that object or the reason
-//! there is none.
+//! from the renderer. Building one pass yields either its GPU object or the
+//! reason there is none.
 //!
 //! [`RenderingPipeline`]: crate::RenderingPipeline
 //! [`RenderPass`]: crate::RenderPass
@@ -103,11 +103,12 @@ pub(crate) struct DrawRange {
 pub(crate) enum PassPlan<'a> {
     /// Draws instances, batched by material, into the pass's targets.
     ///
-    /// The pass draws the queue items in `ranges`. A position there is a
-    /// position in the frame's sorted queue, which is also the instance's
-    /// position in the instance buffer, so nothing is copied. A pass that takes
-    /// the whole queue - the built-in chain's shape - has one range; a pass
-    /// filtered by shader has one range per run of that shader.
+    /// The pass draws the queue items that `ranges` point at. A position in a
+    /// range is a position in the frame's sorted queue, and that is also the
+    /// instance's index in the instance buffer, so nothing is copied. A pass
+    /// that takes the whole queue, which is the built-in chain's shape, has one
+    /// range. A pass filtered by shader has one range for each run of that
+    /// shader.
     ///
     /// The first pass that names a shader and writes only the surface also
     /// takes the runs no pass in the chain claimed, so an assigned material is
@@ -177,7 +178,7 @@ impl PassPlan<'_> {
         match self {
             PassPlan::Geometry { ranges, .. } => ranges
                 .iter()
-                .map(|draw| (draw.range.end - draw.range.start) as usize)
+                .map(|draw_range| (draw_range.range.end - draw_range.range.start) as usize)
                 .sum(),
             PassPlan::Fullscreen { .. } => 1,
         }
@@ -194,9 +195,9 @@ impl PassPlan<'_> {
 /// caches their GPU objects under the same key, so the chain is handed the
 /// caches instead of a way to look them up.
 ///
-/// The fields travel as one struct because the chain is mutated while the
-/// renderer's state is borrowed, and eight separate arguments at every call
-/// site would stop the chain reading as one unit.
+/// The fields travel as one struct because the chain is changed while the
+/// renderer's state is borrowed. Passing eight arguments at every call site
+/// would make the chain hard to read as one unit.
 pub(crate) struct ChainContext<'a> {
     /// The device, caches and layouts the passes are built from.
     pub(crate) state: &'a mut State,
@@ -204,7 +205,7 @@ pub(crate) struct ChainContext<'a> {
     pub(crate) surface_format: wgpu::TextureFormat,
     /// The surface size, in pixels: every offscreen target is sized from it.
     pub(crate) size: (u32, u32),
-    /// The depth buffer every geometry pass writes.
+    /// The depth buffer every geometry pass draws against.
     pub(crate) depth_texture: &'a RendererTexture,
     /// The offscreen colour targets the chain declares, by name.
     pub(crate) offscreen: &'a mut HashMap<String, RendererTexture>,
@@ -212,9 +213,10 @@ pub(crate) struct ChainContext<'a> {
     pub(crate) shader_handles: &'a GpuColumn<RendererShaderHandle>,
     /// Texture objects by asset key: a pass's committed textures.
     pub(crate) texture_handles: &'a GpuColumn<RendererTextureHandle>,
-    /// Bumped whenever a shader or texture object is created, recreated, or
-    /// dropped. It is part of both comparison keys, because a pass's bind
-    /// groups reference those objects by handle.
+    /// Goes up whenever a shader or texture object is created, recreated, or
+    /// dropped. It is compared in the tuple checked every frame and in the
+    /// chain the passes were built from, because a pass's bind groups
+    /// reference those objects by handle.
     pub(crate) resource_epoch: u64,
 }
 
@@ -244,8 +246,8 @@ pub(crate) struct GpuChain {
     /// were built at.
     ///
     /// Held only for comparison: [`ResolvedPass`] derives equality, so a field
-    /// added to it is compared here without any change in this file, which a
-    /// hand-built string could not promise.
+    /// added to it is compared here without any change in this file. A string
+    /// built by hand could not promise that.
     built_from: Option<(Vec<ResolvedPass>, u64)>,
     /// What `built_from` was last checked against: the frame's chain generation,
     /// the resource epoch and the surface size. One tuple comparison per frame,
@@ -257,9 +259,9 @@ pub(crate) struct GpuChain {
     /// Passes this chain cannot record yet, remembered so each one is named
     /// once in the log instead of once per frame.
     skipped_passes: HashSet<String>,
-    /// The chain last written to the log, so a chain that does not change does
-    /// not write a line per frame.
-    chain_log: Option<String>,
+    /// Signature of the chain last written to the log, so a chain that does
+    /// not change does not write a line per frame.
+    logged_chain_signature: Option<String>,
 }
 
 impl GpuChain {
@@ -271,7 +273,7 @@ impl GpuChain {
             frame_inputs: None,
             offscreen_key: None,
             skipped_passes: HashSet::new(),
-            chain_log: None,
+            logged_chain_signature: None,
         }
     }
 
@@ -283,36 +285,42 @@ impl GpuChain {
     /// Build the GPU objects the chain needs, when something they depend on
     /// changed.
     ///
-    /// Two comparisons decide. The offscreen layout - every target and scale
-    /// the chain declares, at the surface size - decides the render target
-    /// textures. Everything else decides the pass pipelines and their bind
-    /// groups: the chain itself, compared field by field, and the resource
-    /// epoch.
+    /// Two comparisons decide what to rebuild. The offscreen layout - every
+    /// target the chain declares, with its scale, at the surface size - decides
+    /// the render target textures. The rest decides the pass pipelines and
+    /// their bind groups: the chain itself, compared field by field, and the
+    /// resource epoch.
     ///
-    /// An unchanged frame costs one tuple comparison. The chain is cloned and
+    /// An unchanged frame costs one tuple comparison. The chain is copied and
     /// compared only after the chain generation, the resource epoch or the
     /// surface size has changed.
     ///
     /// This never fails. A pass that would not build is stored as
-    /// [`PassSlot::Unsupported`] and named in the log, so one bad shader does
-    /// not cost the frame the passes that would have drawn.
+    /// [`PassSlot::Unsupported`], which the next plan reports in the log, so
+    /// one bad shader does not cost the frame the passes that would have
+    /// drawn.
     pub(crate) fn ensure(
         &mut self,
         chain: &[ResolvedPass],
         assets: &AssetManager,
         chain_generation: u64,
-        context: ChainContext<'_>,
+        chain_context: ChainContext<'_>,
     ) {
         // Step 1: Stop here when nothing the chain depends on changed.
-        let (width, height) = context.size;
-        let frame_inputs = (chain_generation, context.resource_epoch, width, height);
+        let (width, height) = chain_context.size;
+        let frame_inputs = (
+            chain_generation,
+            chain_context.resource_epoch,
+            width,
+            height,
+        );
         if self.frame_inputs == Some(frame_inputs) {
             return;
         }
 
         let offscreen_key = offscreen_layout(chain, width, height);
         let targets_changed = self.offscreen_key.as_ref() != Some(&offscreen_key);
-        let built_from = (chain.to_vec(), context.resource_epoch);
+        let built_from = (chain.to_vec(), chain_context.resource_epoch);
         if !targets_changed && self.built_from.as_ref() == Some(&built_from) {
             self.frame_inputs = Some(frame_inputs);
             return;
@@ -322,9 +330,9 @@ impl GpuChain {
         // size changed.
         if targets_changed {
             ensure_offscreen_targets(
-                &context.state.device,
-                context.size,
-                context.offscreen,
+                &chain_context.state.device,
+                chain_context.size,
+                chain_context.offscreen,
                 chain,
             );
             self.offscreen_key = Some(offscreen_key);
@@ -345,10 +353,10 @@ impl GpuChain {
             .map(|(handle, shader)| (asset_key(handle), shader))
             .collect();
 
-        // Passes are built in chain order and may only read targets an earlier
-        // pass declares: the set grows as the chain is walked, so a pass that
-        // reads its own output, or a later pass's, is refused instead of
-        // binding whatever the map happens to hold.
+        // Passes are built in chain order, and each one may only read targets
+        // an earlier pass declares. The set grows as the chain is walked, so a
+        // pass that reads its own output, or a later pass's output, is refused
+        // instead of binding whatever the map happens to hold.
         let mut defined_targets: HashSet<String> = HashSet::new();
         let mut passes: Vec<PassSlot> = Vec::with_capacity(chain.len());
         for pass in chain {
@@ -356,7 +364,7 @@ impl GpuChain {
                 pass,
                 &shaders_by_key,
                 &defined_targets,
-                &context,
+                &chain_context,
             ));
             for target in
                 std::iter::once(&pass.settings.target).chain(pass.settings.extra_targets.iter())
@@ -371,15 +379,15 @@ impl GpuChain {
         self.frame_inputs = Some(frame_inputs);
     }
 
-    /// Hand each pass the draws it was given.
+    /// Give each pass the draws it should record.
     ///
     /// A geometry pass that names a shader draws the instances shaded by that
-    /// shader and leaves the rest to the other passes. One that names no shader
-    /// draws every instance, each with the pipeline its own material names,
-    /// which is what the built-in chain does. The first pass that names a shader
-    /// and writes only the surface also takes the instances no pass claimed.
-    /// A fullscreen pass draws nothing but its triangle, and reads what earlier
-    /// passes left in the targets it names.
+    /// shader and leaves the rest to the other passes. One that names no
+    /// shader draws every instance, each through the pipeline its own material
+    /// names; that is what the built-in chain does. The first pass that names a
+    /// shader and writes only the surface also takes the instances no pass
+    /// claimed. A fullscreen pass draws nothing but its triangle, and reads
+    /// what earlier passes left in the targets it names.
     pub(crate) fn plan<'a>(
         &mut self,
         chain: &'a [ResolvedPass],
@@ -431,9 +439,9 @@ impl GpuChain {
 
                     let mut ranges: Vec<DrawRange> = match pass.shader {
                         // The pass draws the instances shaded by the shader it
-                        // names, when that shader is still loaded. One that no
-                        // longer is draws nothing: falling back to the default
-                        // shader would hand this pass instances another pass
+                        // names, if that shader is still loaded. If it is not,
+                        // the pass draws nothing: falling back to the default
+                        // shader would give this pass instances another pass
                         // already took.
                         Some(key) => match shader_handles.handle(key.0) {
                             Some(handle) => shader_ranges(render_queue, handle)
@@ -456,29 +464,29 @@ impl GpuChain {
                             })
                             .collect(),
                     };
-                    // The instances no pass in the chain claimed are drawn
-                    // here, through the pipeline of their own material, so an
-                    // assigned material never disappears from the picture.
-                    // Only a pass that writes the surface may take them: a
-                    // material's pipeline is built for the surface's formats.
+                    // The instances no pass in the chain claimed are drawn here
+                    // through the pipeline of their own material, so a material
+                    // the game assigned still draws. Only a pass that writes the
+                    // surface may take them, because a material's pipeline is
+                    // built for the surface's formats.
                     let writes_surface_only = outputs
                         .iter()
                         .all(|output| matches!(output, PassOutput::Surface));
                     if pass.shader.is_some() && !has_taken_unclaimed_runs && writes_surface_only {
-                        let unclaimed = unclaimed_ranges(render_queue, &claimed_shaders);
-                        if !unclaimed.is_empty() {
+                        let unclaimed_runs = unclaimed_ranges(render_queue, &claimed_shaders);
+                        if !unclaimed_runs.is_empty() {
                             // Per frame, so it stays at debug: the chain's own
                             // line already reports the pass's draw count.
                             debug!(
                                 target: telemetry_target::RENDERING,
                                 pass = pass.name.as_str(),
-                                instances = unclaimed
+                                instances = unclaimed_runs
                                     .iter()
                                     .map(|range| (range.end - range.start) as usize)
                                     .sum::<usize>(),
                                 "pass draws the instances no pass in the chain claimed"
                             );
-                            ranges.extend(unclaimed.into_iter().map(|range| DrawRange {
+                            ranges.extend(unclaimed_runs.into_iter().map(|range| DrawRange {
                                 range,
                                 own_pipeline: false,
                             }));
@@ -538,19 +546,20 @@ impl GpuChain {
     /// rebuilds them.
     ///
     /// The offscreen targets are kept on purpose: they depend on the chain's
-    /// layout and the surface size, and an asset edit - which is what calls
-    /// this - changes neither. Use [`invalidate_targets`](Self::invalidate_targets)
-    /// when the surface size changed.
+    /// layout and on the surface size, and an asset edit, which is what calls
+    /// this, changes neither. Call
+    /// [`invalidate_targets`](Self::invalidate_targets) when the surface size
+    /// changed.
     pub(crate) fn invalidate(&mut self) {
         self.forget_passes();
     }
 
-    /// Drop the built passes, the keys they were built from, and what was said
-    /// about them.
+    /// Drop the built passes, the keys they were built from, and the record of
+    /// which broken passes were already reported.
     ///
-    /// The skip set keeps the log quiet: a pass that stays broken is named once,
-    /// not once per frame. It therefore has to be cleared together with the
-    /// slots it describes, or a pass that breaks, is fixed and breaks again
+    /// The skip set keeps the log quiet: a pass that stays broken is named
+    /// once, not once per frame. It therefore has to be cleared together with
+    /// the slots it describes, or a pass that breaks, is fixed and breaks again
     /// would stay silent. Every path that replaces the slots goes through here.
     fn forget_passes(&mut self) {
         self.passes.clear();
@@ -571,9 +580,9 @@ impl GpuChain {
     /// Write the chain to the log, once per change.
     ///
     /// Each pass is named with the number of draws it was handed. That number
-    /// is what shows whether the chain runs the passes the game asked for, or
-    /// quietly falls back to the built-in pass. A line per frame would bury
-    /// everything else, and an unchanged chain is the normal case.
+    /// shows whether the chain runs the passes the game asked for, or quietly
+    /// falls back to the built-in pass. A line per frame would hide everything
+    /// else, and an unchanged chain is the normal case.
     pub(crate) fn log(&mut self, plan: &[PassPlan]) {
         let mut chain_signature = String::new();
         for entry in plan {
@@ -585,14 +594,14 @@ impl GpuChain {
             chain_signature.push_str(&entry.draws().to_string());
             chain_signature.push(')');
         }
-        if self.chain_log.as_deref() == Some(chain_signature.as_str()) {
+        if self.logged_chain_signature.as_deref() == Some(chain_signature.as_str()) {
             return;
         }
 
         // Logged once per change, like the renderer's other diagnostics: this
         // line is what a reader has when the window shows the wrong thing.
         info!(target: telemetry_target::RENDERING, "pass chain: {chain_signature}");
-        self.chain_log = Some(chain_signature);
+        self.logged_chain_signature = Some(chain_signature);
     }
 
     /// Name a pass the renderer cannot record, once rather than once per frame.
@@ -615,13 +624,13 @@ impl GpuChain {
 // Free Functions
 // =============================================================================
 
-/// Why a pass cannot write a target scaled down from the surface, or `None`
-/// when it can.
+/// Why a pass cannot write a target that is smaller than the surface, or
+/// `None` when it can.
 ///
-/// A render pass's attachments must all be one size. The depth buffer is the
-/// surface's, and a geometry pass writes it while a skybox reads it, so neither
-/// can pair it with a smaller colour target. A fullscreen pass attaches no
-/// depth buffer, so it may write a scaled target.
+/// Every attachment of one render pass must have the same size. The depth
+/// buffer is the surface's size, and a geometry pass draws against it while a
+/// skybox reads it, so neither can pair it with a smaller colour target. A
+/// fullscreen pass attaches no depth buffer, so it may write a scaled target.
 fn scaled_target_refusal(pass: &ResolvedPass) -> Option<String> {
     if pass.settings.target_scale.max(1) == 1 {
         return None;
@@ -637,13 +646,14 @@ fn scaled_target_refusal(pass: &ResolvedPass) -> Option<String> {
     ))
 }
 
-/// Why a pass with no shader of its own cannot draw into `pass`'s targets, or
-/// `None` when it can.
+/// Why a pass with no shader of its own cannot draw into the targets it names,
+/// or `None` when it can.
 ///
 /// A geometry pass without a shader draws through each material's pipeline, and
 /// those pipelines are built for the surface's formats. A target that is not
-/// the surface would be recorded against the wrong format, so the pass is
-/// refused while the chain is built, instead of every draw failing.
+/// the surface would be recorded against the wrong format. The pass is refused
+/// while the chain is built, so the failure shows up there instead of at every
+/// draw.
 fn shaderless_target_refusal(pass: &ResolvedPass) -> Option<String> {
     if pass.settings.kind != PassKind::Geometry || pass.shader.is_some() {
         return None;
@@ -662,14 +672,14 @@ fn shaderless_target_refusal(pass: &ResolvedPass) -> Option<String> {
 
 /// One pass's GPU object, or the reason there is none.
 ///
-/// `defined_targets` is what earlier passes of the chain declared so far, and
-/// the pass may only read those. `context` is what the renderer provides for
-/// building GPU objects.
+/// `defined_targets` holds the targets the earlier passes of the chain
+/// declared, and this pass may read only those. `chain_context` holds what the
+/// renderer provides for building GPU objects.
 fn build_pass(
     pass: &ResolvedPass,
     shaders_by_key: &HashMap<u64, &Shader>,
     defined_targets: &HashSet<String>,
-    context: &ChainContext<'_>,
+    chain_context: &ChainContext<'_>,
 ) -> PassSlot {
     // Step 1: Refuse the pass when its targets cannot work.
     // The depth buffer is the surface's size, so a pass that uses it cannot
@@ -702,10 +712,17 @@ fn build_pass(
     let Some(shader) = shaders_by_key.get(&shader_key.0).copied() else {
         return PassSlot::Unsupported("it names no shader the renderer loaded".to_owned());
     };
-    let Some(renderer_shader) = context
-        .shader_handles
-        .handle(shader_key.0)
-        .and_then(|handle| context.state.renderer_resource_storage.shaders.get(handle))
+    let Some(renderer_shader) =
+        chain_context
+            .shader_handles
+            .handle(shader_key.0)
+            .and_then(|handle| {
+                chain_context
+                    .state
+                    .renderer_resource_storage
+                    .shaders
+                    .get(handle)
+            })
     else {
         return PassSlot::Unsupported("its shader has no pipeline".to_owned());
     };
@@ -716,8 +733,8 @@ fn build_pass(
     let target_formats: Vec<wgpu::TextureFormat> = std::iter::once(&pass.settings.target)
         .chain(pass.settings.extra_targets.iter())
         .map(|target| match target {
-            PassTarget::Surface => context.surface_format,
-            PassTarget::Offscreen(name) => context
+            PassTarget::Surface => chain_context.surface_format,
+            PassTarget::Offscreen(name) => chain_context
                 .offscreen
                 .get(name)
                 .map(|texture| texture.texture.format())
@@ -725,14 +742,14 @@ fn build_pass(
         })
         .collect();
 
-    // The pass's own committed textures, by slot. They resolve to the same GPU
-    // handles a material's textures do, so a pass and a material reach one
-    // texture by one key. A slot whose texture is not loaded falls through to
-    // the binder's default, which the log names rather than leaving a pass
-    // quietly showing the wrong map.
+    // The textures the pass binds itself, by slot name. They resolve to the
+    // same GPU handles a material's textures do, so a pass and a material reach
+    // one texture by one key. When a texture is not loaded, the slot gets the
+    // binder's default texture, and the log names the slot instead of letting
+    // the pass show the wrong map without a word.
     let mut textures: Vec<(String, RendererTextureHandle)> = Vec::new();
     for (slot, key) in &pass.textures {
-        match context.texture_handles.handle(key.0) {
+        match chain_context.texture_handles.handle(key.0) {
             Some(handle) => textures.push((slot.clone(), handle)),
             None => warn!(
                 target: telemetry_target::RENDERING,
@@ -744,20 +761,22 @@ fn build_pass(
     }
 
     // Step 4: Build the pass object.
-    let storage = &context.state.renderer_resource_storage;
+    let renderer_resource_storage = &chain_context.state.renderer_resource_storage;
     match RendererPass::new(
-        &context.state.device,
-        &context.state.queue,
-        storage,
-        &storage.engine_parameters.bind_group_layout,
-        &context.state.camera_bind_group_layout,
+        &chain_context.state.device,
+        &chain_context.state.queue,
+        renderer_resource_storage,
+        &renderer_resource_storage
+            .engine_parameters
+            .bind_group_layout,
+        &chain_context.state.camera_bind_group_layout,
         pass,
         shader,
         renderer_shader,
         &target_formats,
-        context.state.depth_format,
-        context.offscreen,
-        context.depth_texture,
+        chain_context.state.depth_format,
+        chain_context.offscreen,
+        chain_context.depth_texture,
         &textures,
         defined_targets,
     ) {
@@ -798,17 +817,17 @@ fn unclaimed_ranges(
     ranges
 }
 
-/// The runs of the queue drawn by `shader`.
+/// The runs of the queue drawn by `shader_handle`.
 ///
 /// The queue is sorted by draw order first and shader second, so one shader's
 /// items are one run per draw order they appear in: usually a single run.
 fn shader_ranges(
     render_queue: &[RenderQueueItem],
-    shader: RendererShaderHandle,
+    shader_handle: RendererShaderHandle,
 ) -> Vec<Range<u32>> {
     let mut ranges: Vec<Range<u32>> = Vec::new();
     for (position, item) in render_queue.iter().enumerate() {
-        if item.shader != shader {
+        if item.shader != shader_handle {
             continue;
         }
         let position = position as u32;
@@ -824,9 +843,9 @@ fn shader_ranges(
 /// The layout of the offscreen targets a chain needs: one entry per pass and
 /// target it names, with that pass's scale, plus the surface size.
 ///
-/// Kept apart from the chain itself on purpose: editing an asset changes the
-/// chain (a pass's parameters are part of it) but changes none of this, so the
-/// offscreen textures survive an asset edit.
+/// It is kept apart from the chain on purpose. Editing an asset changes the
+/// chain, because a pass's parameters are part of it, but changes none of this,
+/// so the offscreen textures survive an asset edit.
 fn offscreen_layout(chain: &[ResolvedPass], width: u32, height: u32) -> OffscreenLayoutKey {
     let mut targets = Vec::new();
     for pass in chain {
@@ -845,9 +864,9 @@ fn offscreen_layout(chain: &[ResolvedPass], width: u32, height: u32) -> Offscree
 /// Create a target for every offscreen output the chain declares.
 ///
 /// The targets are rebuilt when the offscreen layout or the surface size
-/// changes, and every one is sized from the surface. A target that kept an old
-/// size would be sampled at a different scale from the pass that writes it, so
-/// the picture would shrink with the window instead of resizing with it.
+/// changes, and every one is sized from the surface. If a target kept its old
+/// size, the pass that writes it would sample it at a different scale, so the
+/// picture would shrink with the window instead of resizing with it.
 fn ensure_offscreen_targets(
     device: &wgpu::Device,
     (width, height): (u32, u32),
@@ -857,12 +876,12 @@ fn ensure_offscreen_targets(
     offscreen_targets.clear();
     for pass in chain {
         // The pass's own target comes first, then the ones it writes beside it.
-        // The size is the first naming pass's: a target belongs to the chain,
-        // so the pass that names it first decides for all of them.
+        // The first pass that names a target sets its size: a target belongs to
+        // the chain, so that pass decides for all of them.
         let scale = pass.settings.target_scale.max(1);
-        let written =
+        let written_targets =
             std::iter::once(&pass.settings.target).chain(pass.settings.extra_targets.iter());
-        for target in written {
+        for target in written_targets {
             let PassTarget::Offscreen(name) = target else {
                 continue;
             };
@@ -879,9 +898,9 @@ fn ensure_offscreen_targets(
                 Ok(texture) => {
                     offscreen_targets.insert(name.clone(), texture);
                 }
-                // Reported instead of fatal: the passes that read it each say
-                // they are not drawn, which is the same outcome their own
-                // failure path would produce.
+                // The error is reported, not fatal. Each pass that reads the
+                // target then reports that it is not drawn, which is what would
+                // have happened if that pass had failed on its own.
                 Err(error) => {
                     warn!(
                         target: telemetry_target::RENDERING,
@@ -927,14 +946,14 @@ mod tests {
     /// is what happens to a material whose shader the chain never mentions.
     #[test]
     fn a_pass_that_names_a_shader_takes_the_runs_no_pass_claims() {
-        let mut naming = pass(PassKind::Geometry, PassTarget::Surface);
-        naming.shader = Some(AssetKey(7));
-        let chain = vec![naming];
+        let mut naming_pass = pass(PassKind::Geometry, PassTarget::Surface);
+        naming_pass.shader = Some(AssetKey(7));
+        let chain = vec![naming_pass];
         let queue = vec![item_of_shader(3), item_of_shader(3), item_of_shader(3)];
-        let mut pipeline = GpuChain::new();
-        pipeline.passes.push(PassSlot::Unshaded);
+        let mut gpu_chain = GpuChain::new();
+        gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = pipeline.plan(&chain, &queue, &no_shaders());
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders());
 
         assert_eq!(plan.len(), 1);
         match &plan[0] {
@@ -954,14 +973,14 @@ mod tests {
     /// material's pipeline is built for the surface's formats.
     #[test]
     fn an_offscreen_pass_leaves_the_unclaimed_runs_alone() {
-        let mut naming = pass(PassKind::Geometry, PassTarget::Offscreen("hdr".to_owned()));
-        naming.shader = Some(AssetKey(7));
-        let chain = vec![naming];
+        let mut naming_pass = pass(PassKind::Geometry, PassTarget::Offscreen("hdr".to_owned()));
+        naming_pass.shader = Some(AssetKey(7));
+        let chain = vec![naming_pass];
         let queue = vec![item_of_shader(3)];
-        let mut pipeline = GpuChain::new();
-        pipeline.passes.push(PassSlot::Unshaded);
+        let mut gpu_chain = GpuChain::new();
+        gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = pipeline.plan(&chain, &queue, &no_shaders());
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders());
 
         match &plan[0] {
             PassPlan::Geometry { ranges, .. } => assert!(ranges.is_empty()),
@@ -1024,9 +1043,9 @@ mod tests {
         // first frame after a chain arrives. Even then the frame's targets have
         // to be opened, so the plan holds a clear pass instead of nothing.
         let chain = vec![pass(PassKind::Geometry, PassTarget::Surface)];
-        let mut pipeline = GpuChain::new();
+        let mut gpu_chain = GpuChain::new();
 
-        let plan = pipeline.plan(&chain, &[], &no_shaders());
+        let plan = gpu_chain.plan(&chain, &[], &no_shaders());
 
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].label(), "frame.clear");
@@ -1050,10 +1069,10 @@ mod tests {
                 ..item_of_shader(0)
             },
         ];
-        let mut pipeline = GpuChain::new();
-        pipeline.passes.push(PassSlot::Unshaded);
+        let mut gpu_chain = GpuChain::new();
+        gpu_chain.passes.push(PassSlot::Unshaded);
 
-        let plan = pipeline.plan(&chain, &queue, &no_shaders());
+        let plan = gpu_chain.plan(&chain, &queue, &no_shaders());
 
         assert_eq!(plan.len(), 1);
         match &plan[0] {
@@ -1110,19 +1129,19 @@ mod tests {
             item_of_shader(2),
             item_of_shader(1),
         ];
-        let claimed: std::collections::HashSet<RendererShaderHandle> =
+        let claimed_shaders: std::collections::HashSet<RendererShaderHandle> =
             [shader_handle(0), shader_handle(1)].into_iter().collect();
-        assert_eq!(unclaimed_ranges(&queue, &claimed), vec![3..4]);
-        let nothing: std::collections::HashSet<RendererShaderHandle> =
+        assert_eq!(unclaimed_ranges(&queue, &claimed_shaders), vec![3..4]);
+        let no_claimed_shaders: std::collections::HashSet<RendererShaderHandle> =
             std::collections::HashSet::new();
         // Adjacent runs of unclaimed shaders join into one range.
-        assert_eq!(unclaimed_ranges(&queue, &nothing), vec![0..5]);
-        let everything: std::collections::HashSet<RendererShaderHandle> =
+        assert_eq!(unclaimed_ranges(&queue, &no_claimed_shaders), vec![0..5]);
+        let every_shader_claimed: std::collections::HashSet<RendererShaderHandle> =
             [shader_handle(0), shader_handle(1), shader_handle(2)]
                 .into_iter()
                 .collect();
         assert_eq!(
-            unclaimed_ranges(&queue, &everything),
+            unclaimed_ranges(&queue, &every_shader_claimed),
             Vec::<Range<u32>>::new()
         );
     }
@@ -1142,22 +1161,22 @@ mod tests {
 
     #[test]
     fn a_pass_that_uses_the_shared_depth_buffer_refuses_a_scaled_target() {
-        let scaled = |kind| {
-            let mut pass = pass(kind, PassTarget::Offscreen("half".to_owned()));
-            pass.settings.target_scale = 2;
-            pass
+        let scaled_pass_of_kind = |kind| {
+            let mut scaled_pass = pass(kind, PassTarget::Offscreen("half".to_owned()));
+            scaled_pass.settings.target_scale = 2;
+            scaled_pass
         };
 
         assert!(
-            scaled_target_refusal(&scaled(PassKind::Geometry)).is_some(),
+            scaled_target_refusal(&scaled_pass_of_kind(PassKind::Geometry)).is_some(),
             "a geometry pass writes the surface-sized depth buffer"
         );
         assert!(
-            scaled_target_refusal(&scaled(PassKind::Skybox)).is_some(),
+            scaled_target_refusal(&scaled_pass_of_kind(PassKind::Skybox)).is_some(),
             "a skybox reads the surface-sized depth buffer"
         );
         assert!(
-            scaled_target_refusal(&scaled(PassKind::Fullscreen)).is_none(),
+            scaled_target_refusal(&scaled_pass_of_kind(PassKind::Fullscreen)).is_none(),
             "a post-processing pass reads no depth, so a scaled target is its own business"
         );
         assert!(
@@ -1185,36 +1204,36 @@ mod tests {
             "the reason names the target that has no pipeline: {reason}"
         );
 
-        let mut extra = pass(PassKind::Geometry, PassTarget::Surface);
-        extra
+        let mut pass_with_extra_target = pass(PassKind::Geometry, PassTarget::Surface);
+        pass_with_extra_target
             .settings
             .extra_targets
             .push(PassTarget::Offscreen("normals".to_owned()));
         assert!(
-            shaderless_target_refusal(&extra).is_some(),
+            shaderless_target_refusal(&pass_with_extra_target).is_some(),
             "a second target is offscreen even when the first is the surface"
         );
     }
 
-    /// A pass that breaks, is fixed and breaks again has to be named twice: the
-    /// dedupe exists so a still-broken pass is not named every frame, not so a
-    /// new breakage is silent.
+    /// A pass that breaks, is fixed and breaks again has to be named twice. The
+    /// dedupe keeps a still-broken pass from being named every frame; it must
+    /// not hide a new breakage.
     #[test]
     fn a_pass_that_breaks_again_after_a_rebuild_is_named_again() {
-        let mut pipeline = GpuChain::new();
-        pipeline.report_skip("p", "it has no pipeline");
-        assert!(pipeline.skipped_passes.contains("p"));
+        let mut gpu_chain = GpuChain::new();
+        gpu_chain.report_skip("p", "it has no pipeline");
+        assert!(gpu_chain.skipped_passes.contains("p"));
 
         // The rebuild replaces the passes the report described, so the report
         // goes with them.
-        pipeline.invalidate();
+        gpu_chain.invalidate();
         assert!(
-            pipeline.skipped_passes.is_empty(),
+            gpu_chain.skipped_passes.is_empty(),
             "the report outlived the pass it was about"
         );
-        pipeline.report_skip("p", "it has no pipeline");
+        gpu_chain.report_skip("p", "it has no pipeline");
         assert!(
-            pipeline.skipped_passes.contains("p"),
+            gpu_chain.skipped_passes.contains("p"),
             "the second breakage is named"
         );
     }

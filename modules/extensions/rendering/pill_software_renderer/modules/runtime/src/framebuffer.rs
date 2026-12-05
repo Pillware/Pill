@@ -20,19 +20,14 @@
 //! every access.
 //!
 //! Each pixel is stored in the framebuffer's [`PixelByteOrder`], which the
-//! frontend sets to the order its display reads: the ST7789, for example,
-//! reads the high byte first, while the processor stores a `u16` low byte
-//! first. Storing the display's order means a driver can send the buffer's
-//! memory straight to the bus, by DMA, instead of swapping every pixel on the
-//! way out. Every method here takes and returns plain RGB565 values and
-//! converts at the buffer, so only code that reaches into the raw pixels -
-//! [`Framebuffer::span_mut`] and [`Framebuffer::pixels`] - sees the stored
-//! order. The order defaults to the processor's own, where the conversion is
-//! no work at all.
-//!
-//! This file was salvaged from the sprite renderer this crate replaces: the
-//! packing, the spans and the byte view are unchanged, because they describe
-//! the panel rather than the geometry drawn into it.
+//! frontend sets to the order its display reads. The ST7789, for example, reads
+//! the high byte first, while the processor stores a `u16` low byte first.
+//! Storing the display's order lets a driver send the buffer's memory straight
+//! to the bus, by DMA, instead of swapping every pixel on the way out. Every
+//! method here takes and returns plain RGB565 values and converts at the buffer,
+//! so only code that reaches into the raw pixels - [`Framebuffer::span_mut`] and
+//! [`Framebuffer::pixels`] - sees the stored order. The order defaults to the
+//! processor's own, where the conversion is no work at all.
 //!
 //! # Colour
 //!
@@ -45,8 +40,11 @@
 //! GPU backend's sRGB surface blends.
 //!
 //! The conversions go through the tables in `pill_rendering::color_space`, so
-//! no pixel loop calls `powf`: on a core without an FPU a transcendental call
-//! is a library call of about 340 ns.
+//! packing and unpacking a pixel never calls `powf`. A blend does call it, once
+//! per channel, through `srgb_to_linear`: a blended span decodes its source
+//! colour once for the whole span, and a blended pixel decodes it on every
+//! call. On a core without an FPU such a call is a library call of about
+//! 340 ns.
 
 // =============================================================================
 // Constants
@@ -70,30 +68,30 @@ pub const BYTES_PER_PIXEL: usize = 2;
 // =============================================================================
 
 /// The linear value of every 5-bit sRGB code, built on first use.
-static DECODE_FIVE_BIT: OnceLock<[f32; SRGB_FIVE_BIT_STEPS]> = OnceLock::new();
+static FIVE_BIT_DECODE_TABLE: OnceLock<[f32; SRGB_FIVE_BIT_STEPS]> = OnceLock::new();
 
 /// The linear value of every 6-bit sRGB code, built on first use.
-static DECODE_SIX_BIT: OnceLock<[f32; SRGB_SIX_BIT_STEPS]> = OnceLock::new();
+static SIX_BIT_DECODE_TABLE: OnceLock<[f32; SRGB_SIX_BIT_STEPS]> = OnceLock::new();
 
 /// The sRGB encoding of every linear step, built on first use.
-static ENCODE: OnceLock<[f32; SRGB_ENCODE_STEPS]> = OnceLock::new();
+static ENCODE_TABLE: OnceLock<[f32; SRGB_ENCODE_STEPS]> = OnceLock::new();
 
 /// The 5-bit decode table.
 #[inline]
-fn decode_five_bit() -> &'static [f32; SRGB_FIVE_BIT_STEPS] {
-    DECODE_FIVE_BIT.get_or_init(srgb_to_linear_table)
+fn five_bit_decode_table() -> &'static [f32; SRGB_FIVE_BIT_STEPS] {
+    FIVE_BIT_DECODE_TABLE.get_or_init(srgb_to_linear_table)
 }
 
 /// The 6-bit decode table.
 #[inline]
-fn decode_six_bit() -> &'static [f32; SRGB_SIX_BIT_STEPS] {
-    DECODE_SIX_BIT.get_or_init(srgb_to_linear_table)
+fn six_bit_decode_table() -> &'static [f32; SRGB_SIX_BIT_STEPS] {
+    SIX_BIT_DECODE_TABLE.get_or_init(srgb_to_linear_table)
 }
 
 /// The encode table.
 #[inline]
 fn encode_table() -> &'static [f32; SRGB_ENCODE_STEPS] {
-    ENCODE.get_or_init(linear_to_srgb_table)
+    ENCODE_TABLE.get_or_init(linear_to_srgb_table)
 }
 
 /// Encodes one linear-light channel through the shared table.
@@ -105,9 +103,9 @@ fn encode_table() -> &'static [f32; SRGB_ENCODE_STEPS] {
 /// same table, so eight bits mean the same value on the panel and in a target.
 #[inline]
 pub(crate) fn encode_channel(linear_channel: f32) -> f32 {
-    let steps = SRGB_ENCODE_STEPS - 1;
-    let step = (linear_channel.clamp(0.0, 1.0) * steps as f32 + 0.5) as usize;
-    encode_table()[step.min(steps)]
+    let last_step = SRGB_ENCODE_STEPS - 1;
+    let step = (linear_channel.clamp(0.0, 1.0) * last_step as f32 + 0.5) as usize;
+    encode_table()[step.min(last_step)]
 }
 
 // =============================================================================
@@ -135,7 +133,7 @@ pub struct Framebuffer {
     /// pixels itself never pays for a second frame-sized buffer, which on a
     /// device is a third of the free heap. Once allocated it is kept between
     /// frames, so handing on a frame costs one copy and no allocation.
-    bytes: Vec<u8>,
+    little_endian_bytes: Vec<u8>,
 }
 
 impl Framebuffer {
@@ -146,9 +144,14 @@ impl Framebuffer {
     /// would force a special case into every index calculation, and no display
     /// has a zero-pixel axis.
     ///
-    /// The pixels are the largest allocation the renderer takes, so a board
-    /// that cannot find them has to be told rather than ended: the failure is
-    /// [`RendererError::Other`] naming the size.
+    /// The pixels are the largest allocation the renderer takes. A board that
+    /// cannot find room for them has to be told, not killed, so the failure
+    /// comes back as [`RendererError::Other`] naming the size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::Other`] when the pixels cannot be allocated,
+    /// with the size that was asked for in the message.
     pub fn try_new(width: u32, height: u32) -> Result<Self, RendererError> {
         let width = width.max(1);
         let height = height.max(1);
@@ -163,7 +166,7 @@ impl Framebuffer {
             width,
             height,
             byte_order: PixelByteOrder::native(),
-            bytes: Vec::new(),
+            little_endian_bytes: Vec::new(),
         })
     }
 
@@ -172,8 +175,9 @@ impl Framebuffer {
     ///
     /// # Panics
     ///
-    /// Panics when the allocation fails. Every path a board can take uses
-    /// [`Self::try_new`] instead, which reports the failure.
+    /// Panics when the allocation fails. An offscreen target's surface allocates
+    /// through this constructor; the panel's framebuffers use [`Self::try_new`],
+    /// which reports the failure.
     pub fn new(width: u32, height: u32) -> Self {
         Self::try_new(width, height).unwrap_or_else(|error| panic!("{error}"))
     }
@@ -215,6 +219,11 @@ impl Framebuffer {
     ///
     /// Pixels are not preserved. They are dropped only after the new size is
     /// allocated, so a failure keeps the old frame and its dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::Other`] when the new size cannot be allocated.
+    /// The frame and its dimensions stay as they were.
     pub fn try_resize(&mut self, width: u32, height: u32) -> Result<(), RendererError> {
         let width = width.max(1);
         let height = height.max(1);
@@ -230,7 +239,7 @@ impl Framebuffer {
         self.pixels.clear();
         self.pixels.resize(pixel_count, 0);
         // The byte view is sized again by the next call that asks for it.
-        self.bytes = Vec::new();
+        self.little_endian_bytes = Vec::new();
         Ok(())
     }
 
@@ -256,8 +265,10 @@ impl Framebuffer {
     /// Reads one pixel, or returns `None` when the coordinate is outside the
     /// buffer.
     ///
-    /// The tests use this. Drawing resolves a run of pixels once per row and
-    /// writes them directly, so it does not pay for a bounds check per texel.
+    /// The tests use this, and so does an offscreen target when it copies its
+    /// surface into its wide picture. Drawing resolves a run of pixels once per
+    /// row and writes them directly, so it does not pay for a bounds check per
+    /// texel.
     #[inline]
     pub fn pixel(&self, x: u32, y: u32) -> Option<u16> {
         (x < self.width && y < self.height).then(|| {
@@ -287,12 +298,12 @@ impl Framebuffer {
 
     /// Blends one pixel over the pixel already there.
     ///
-    /// `color` is RGBA in 0.0-1.0 with straight alpha: how much of the source
+    /// `color` is RGBA in 0.0-1.0, with straight alpha: how much of the source
     /// shows through. Both the source colour and the stored pixel are sRGB, and
-    /// they are mixed in linear light - each channel as
-    /// `source * alpha + destination * (1 - alpha)` - before the result is
-    /// encoded again. That is the source-over blend the wgpu backend gets from
-    /// its sRGB surface and `ALPHA_BLENDING`.
+    /// the two are mixed in linear light, channel by channel, as
+    /// `source * alpha + destination * (1 - alpha)`. The result is encoded again
+    /// before it is stored. This is the same source-over blend the wgpu backend
+    /// gets from its sRGB surface and `ALPHA_BLENDING`.
     #[inline]
     pub fn blend_pixel(&mut self, x: u32, y: u32, color: [f32; 4]) {
         if x >= self.width || y >= self.height {
@@ -316,9 +327,9 @@ impl Framebuffer {
 
     /// Fills a horizontal span with one opaque colour.
     ///
-    /// `x_start..x_end` is half-open. The range is clamped here and again by
-    /// the caller, so a span that reaches past the right edge is cut short
-    /// instead of wrapping onto the next row.
+    /// `x_start..x_end` is half-open. The range is clamped to the row, so a
+    /// span that reaches past the right edge is cut short instead of wrapping
+    /// onto the next row.
     #[inline]
     pub fn fill_span(&mut self, y: u32, x_start: u32, x_end: u32, packed_pixel: u16) {
         let Some((start, end)) = self.span_bounds(y, x_start, x_end) else {
@@ -358,10 +369,10 @@ impl Framebuffer {
     /// The pixels of one row's span as stored, for a caller that writes a whole
     /// run of them itself, or `None` when the span covers no pixel.
     ///
-    /// `x_start..x_end` is half-open and clipped exactly as
-    /// [`Self::fill_span`] clips it. The rasterizer's pixel loop uses this so it
-    /// checks the bounds once per row instead of once per pixel. The values are
-    /// in [`Self::byte_order`]: a caller converts a colour with
+    /// `x_start..x_end` is half-open and clipped exactly as [`Self::fill_span`]
+    /// clips it. The rasterizer's pixel loop uses this, so it checks the bounds
+    /// once per row instead of once per pixel. The values are in
+    /// [`Self::byte_order`], so a caller converts a colour with
     /// [`PixelByteOrder::to_stored`] before writing it.
     #[inline]
     pub fn span_mut(&mut self, y: u32, x_start: u32, x_end: u32) -> Option<&mut [u16]> {
@@ -399,19 +410,21 @@ impl Framebuffer {
     /// [`Self::pixels`] instead, stored in its own order, which costs no copy.
     pub fn try_as_rgb565_le(&mut self) -> Option<&[u8]> {
         let byte_count = self.pixels.len() * BYTES_PER_PIXEL;
-        if self.bytes.len() != byte_count {
-            self.bytes.try_reserve_exact(byte_count).ok()?;
-            self.bytes.resize(byte_count, 0);
+        if self.little_endian_bytes.len() != byte_count {
+            self.little_endian_bytes
+                .try_reserve_exact(byte_count)
+                .ok()?;
+            self.little_endian_bytes.resize(byte_count, 0);
         }
         let byte_order = self.byte_order;
-        for (pixel, chunk) in self
-            .pixels
-            .iter()
-            .zip(self.bytes.as_chunks_mut::<BYTES_PER_PIXEL>().0)
-        {
+        for (pixel, chunk) in self.pixels.iter().zip(
+            self.little_endian_bytes
+                .as_chunks_mut::<BYTES_PER_PIXEL>()
+                .0,
+        ) {
             chunk.copy_from_slice(&byte_order.from_stored(*pixel).to_le_bytes());
         }
-        Some(&self.bytes)
+        Some(&self.little_endian_bytes)
     }
 
     /// Returns the finished frame as little-endian RGB565 bytes.
@@ -424,22 +437,22 @@ impl Framebuffer {
         if self.try_as_rgb565_le().is_none() {
             panic!("could not allocate the framebuffer's byte view");
         }
-        &self.bytes
+        &self.little_endian_bytes
     }
 }
 
 /// The error a surface that could not be allocated reports.
 ///
-/// `what` names the buffer and the size says which surface asked for it, so the
-/// line a device logs is actionable on its own.
+/// `buffer_name` names the buffer and the width and height give its size, so the
+/// message a device logs says what could not be allocated.
 pub(crate) fn surface_allocation_failed(
-    what: &str,
+    buffer_name: &str,
     width: u32,
     height: u32,
     error: std::collections::TryReserveError,
 ) -> RendererError {
     RendererError::Other {
-        detail: format!("could not allocate a {width}x{height} {what}: {error}"),
+        detail: format!("could not allocate a {width}x{height} {buffer_name}: {error}"),
     }
 }
 
@@ -447,35 +460,34 @@ pub(crate) fn surface_allocation_failed(
 // Filling
 // =============================================================================
 
-/// Fills `pixels` with `value`, a 32-bit word at a time.
+/// Fills `pixels` with `halfword`, two pixels to each 32-bit store.
 ///
-/// A core without wide stores writes 16 bits per instruction, so a `fill` over
-/// halfwords costs one instruction per two buffer bytes; pairing two halfwords
-/// into one word halves that. On the ESP32-C6 the difference for a 240x280 panel
-/// is the difference between about 2.5 ms and about 1 ms per frame.
+/// A core without wide stores writes 16 bits per instruction, so a plain fill
+/// over halfwords costs one instruction for every two buffer bytes. Filling two
+/// halfwords per 32-bit store halves that. On the ESP32-C6, for a 240x280 panel,
+/// that is the difference between about 2.5 ms and about 1 ms per frame.
 ///
-/// A slice's first and last bytes need not fall on a word boundary and a
-/// `Vec<u16>`'s allocation is not guaranteed to be word-aligned, so the fill
+/// A slice's first and last bytes need not fall on a word boundary, and a
+/// `Vec<u16>`'s allocation is not guaranteed to be word-aligned. So the fill
 /// takes the aligned middle from [`slice::align_to_mut`] and writes the leading
 /// and trailing halfwords one at a time.
-pub fn fill_halfwords(pixels: &mut [u16], value: u16) {
-    let word = u32::from(value) | (u32::from(value) << 16);
-    // SAFETY: `align_to_mut` splits the slice into the leading halfwords that do
-    // not reach a word boundary, the aligned middle and the trailing ones. The
-    // middle's bytes are the slice's own bytes, read as `u32`s, and each element
-    // is written exactly once with a value built from `value` alone.
+pub fn fill_halfwords(pixels: &mut [u16], halfword: u16) {
+    let word = u32::from(halfword) | (u32::from(halfword) << 16);
+    // SAFETY: `align_to_mut` splits the slice into the leading halfwords that miss
+    // a word boundary, the aligned middle and the trailing ones. The middle is the
+    // slice's own bytes read as `u32`s, each written once from `halfword` alone.
     let (head, words, tail) = unsafe { pixels.align_to_mut::<u32>() };
-    head.fill(value);
+    head.fill(halfword);
     fill_words(words, word);
-    tail.fill(value);
+    tail.fill(halfword);
 }
 
 /// Fills `words` with `pattern`, four stores per loop iteration.
 ///
-/// A plain `fill` on a `u32` slice spends more instructions on the loop than on
-/// the store, which on a core with no wide stores is what the clear's cost is
-/// made of; four stores between the loop's own instructions takes a 240x280
-/// panel from about 1.3 ms to about 0.5 ms.
+/// A plain `fill` on a `u32` slice spends more instructions on its loop than on
+/// the stores. On a core with no wide stores, that loop is most of what a clear
+/// costs. Four stores between the loop's own instructions take a 240x280 panel
+/// from about 1.3 ms to about 0.5 ms.
 #[inline]
 fn fill_words(words: &mut [u32], pattern: u32) {
     let (groups, remainder) = words.as_chunks_mut::<4>();
@@ -519,7 +531,8 @@ pub fn pack_rgb565(red: f32, green: f32, blue: f32) -> u16 {
 /// Unpacks one RGB565 pixel back into 0.0-1.0 channels.
 ///
 /// This is the inverse of [`pack_rgb565`], in the sRGB encoding both work in.
-/// The tests use it to check the round trip.
+/// An offscreen target copies its surface into its wide picture through it, and
+/// the tests use it to check the round trip.
 #[inline]
 pub fn unpack_rgb565(pixel: u16) -> (f32, f32, f32) {
     let red = ((pixel >> 11) & 0x1F) as f32 / 31.0;
@@ -535,8 +548,8 @@ pub fn unpack_rgb565(pixel: u16) -> (f32, f32, f32) {
 /// the same curve texture import uses.
 #[inline]
 pub fn unpack_rgb565_linear(pixel: u16) -> [f32; 3] {
-    let five_bit = decode_five_bit();
-    let six_bit = decode_six_bit();
+    let five_bit = five_bit_decode_table();
+    let six_bit = six_bit_decode_table();
     [
         five_bit[((pixel >> 11) & 0x1F) as usize],
         six_bit[((pixel >> 5) & 0x3F) as usize],
@@ -717,9 +730,9 @@ mod tests {
         }
     }
 
-    /// A zero-blend and a full blend are exact in either direction: the two
-    /// ends of the curve are fixed points, so the linear round trip cannot move
-    /// them.
+    /// A zero blend leaves the pixel exactly as it was: unpacking and packing
+    /// the same stored code gives that code back, so the round trip cannot move
+    /// it.
     #[test]
     fn a_linear_blend_round_trips_between_its_endpoints() {
         let mut framebuffer = Framebuffer::new(1, 1);
@@ -757,25 +770,32 @@ mod tests {
         }
         // The same value packed as if it were already sRGB comes out much
         // brighter, which is the mistake this conversion removes.
-        let mistaken = unpack_rgb565(pack_rgb565(midtone, midtone, midtone)).0;
-        assert!(mistaken < 0.25, "linear 0.214 is not the sRGB midtone");
+        let unencoded_channel = unpack_rgb565(pack_rgb565(midtone, midtone, midtone)).0;
+        assert!(
+            unencoded_channel < 0.25,
+            "linear 0.214 is not the sRGB midtone"
+        );
     }
 
     /// A single blended pixel mixes the same way a blended span does.
     #[test]
     fn a_blended_pixel_matches_a_blended_span() {
-        let mut one_pixel = Framebuffer::new(1, 1);
-        let mut one_span = Framebuffer::new(1, 1);
-        one_pixel.clear(0x07E0);
-        one_span.clear(0x07E0);
+        let mut pixel_blend_target = Framebuffer::new(1, 1);
+        let mut span_blend_target = Framebuffer::new(1, 1);
+        pixel_blend_target.clear(0x07E0);
+        span_blend_target.clear(0x07E0);
 
-        one_pixel.blend_pixel(0, 0, [0.2, 0.4, 0.6, 0.25]);
-        one_span.blend_span(0, 0, 1, [0.2, 0.4, 0.6, 0.25]);
+        pixel_blend_target.blend_pixel(0, 0, [0.2, 0.4, 0.6, 0.25]);
+        span_blend_target.blend_span(0, 0, 1, [0.2, 0.4, 0.6, 0.25]);
 
-        assert_eq!(one_pixel.pixel(0, 0), one_span.pixel(0, 0));
+        assert_eq!(
+            pixel_blend_target.pixel(0, 0),
+            span_blend_target.pixel(0, 0)
+        );
     }
 
-    /// Resizing takes the new dimensions and updates the byte buffer to match.
+    /// Resizing takes the new dimensions, and the byte view built afterwards
+    /// matches them.
     #[test]
     fn resizing_updates_dimensions_and_byte_length() {
         let mut framebuffer = Framebuffer::new(4, 4);
@@ -800,9 +820,9 @@ mod tests {
         framebuffer.clear(pack_rgb565(1.0, 0.0, 0.0));
         let before = framebuffer.pixels().to_vec();
 
-        let outcome = framebuffer.try_resize(u32::MAX, u32::MAX);
+        let resize_outcome = framebuffer.try_resize(u32::MAX, u32::MAX);
 
-        assert!(outcome.is_err(), "an impossible resize was accepted");
+        assert!(resize_outcome.is_err(), "an impossible resize was accepted");
         assert_eq!((framebuffer.width(), framebuffer.height()), (2, 1));
         assert_eq!(framebuffer.pixels(), before.as_slice());
     }

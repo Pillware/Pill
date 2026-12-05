@@ -19,10 +19,11 @@
 //! tile shows lives here, next to the editor that owns the tiles, so the
 //! renderer holds no asset kind, no preview sphere and no editor colour.
 //!
-//! The system runs in the `project` phase, before the renderer's `rendering`
-//! system in `post_project`, so a preview asked for this frame is drawn this
-//! frame. The background comes from the editor theme, so a transparent texture
-//! still reads as a tile rather than as a hole.
+//! These functions run from the snapshot exchange in [`crate::snapshots`], in
+//! the `project` phase, before the renderer's `rendering` system in
+//! `post_project`, so a preview asked for this frame is drawn this frame. The
+//! background comes from the editor theme, so a transparent texture still reads
+//! as a tile rather than as a hole.
 
 // Standard library
 use std::f32::consts::FRAC_PI_4;
@@ -51,32 +52,34 @@ pub const PREVIEW_SIZE: u32 = 128;
 
 /// The name the editor installs its preview sphere under.
 ///
-/// The sphere is an asset like any other, so the chain draws a material on it
-/// exactly as it draws a game's meshes: one instance, through its own material.
+/// The sphere is an ordinary asset, so the chain (the project's list of render
+/// passes) draws a material on it exactly as it draws a game's mesh: one
+/// instance, with its own material.
 pub const SPHERE_MESH_NAME: &str = "pill.preview.sphere";
 
-/// The name the editor installs the material a mesh preview draws with under.
+/// The asset name the editor gives the material a mesh preview draws with.
 ///
 /// A bare mesh has no material of its own, and the chain's default one is a
-/// mirror - metal with nothing behind the camera reads as a flat dark shape -
-/// so a preview of a mesh gets a surface that shows its form instead.
+/// mirror. A metal with nothing behind the camera shows no diffuse light and
+/// reads as a flat dark shape, so a preview of a mesh gets a surface that shows
+/// its form instead.
 pub const MESH_MATERIAL_NAME: &str = "pill.preview.material";
 
 /// How wide the preview camera's field of view is, in radians.
 ///
 /// A preview is square, so the vertical and horizontal angles are the same.
-const PREVIEW_FIELD_OF_VIEW: f32 = FRAC_PI_4;
+const PREVIEW_FIELD_OF_VIEW_RADIANS: f32 = FRAC_PI_4;
 
 // =============================================================================
-// The registered system
+// Free Functions
 // =============================================================================
 
 /// Turns the editor's queued preview requests into snapshot requests, and
 /// answers an asset that cannot be drawn at once.
 ///
-/// A request whose asset cannot be resolved - an unloaded material, a mesh with
-/// no bounds - is answered at once with a refusal, so the grid asks for the next
-/// tile instead of waiting for a picture that will never come.
+/// A request whose asset is missing or cannot be drawn - an unloaded material,
+/// a mesh with no bounds - is answered at once with a refusal. The grid then
+/// asks for the next tile instead of waiting for a picture that will never come.
 pub fn request_preview_snapshots(
     preview_requests: &mut PreviewRequests,
     assets: &AssetManager,
@@ -124,30 +127,30 @@ pub fn asset_label(asset: &PreviewAsset) -> &'static str {
     }
 }
 
-/// The snapshot one preview request asks for, or `None` when its asset cannot
-/// be drawn.
+/// Returns the snapshot one preview request asks for, or `None` when its asset
+/// cannot be drawn.
 pub fn snapshot_for(
     asset: &PreviewAsset,
     id: &u64,
     background: [f32; 4],
     assets: &AssetManager,
 ) -> Option<SnapshotRequest> {
-    let (content, output) = match asset {
+    let (content, snapshot_output) = match asset {
         PreviewAsset::Texture { path } => (
             SnapshotContent::TextureFile { path: path.clone() },
             SnapshotOutput::Colour,
         ),
         PreviewAsset::Material { guid } => {
-            let guid = pill_engine::AssetGuid::parse(guid)?;
-            let material = assets.handle_by_guid::<Material>(guid)?;
-            let sphere = assets.handle_by_name::<Mesh>(SPHERE_MESH_NAME)?;
+            let asset_guid = pill_engine::AssetGuid::parse(guid)?;
+            let material_handle = assets.handle_by_guid::<Material>(asset_guid)?;
+            let sphere_handle = assets.handle_by_name::<Mesh>(SPHERE_MESH_NAME)?;
             let instance = RenderInstance {
                 entity: Entity::NULL,
                 // The sphere sits at the origin; the camera is what stands
                 // back from it.
                 transform: TransformComponent::default(),
-                mesh: frame_asset_key(sphere),
-                material: frame_asset_key(material),
+                mesh: frame_asset_key(sphere_handle),
+                material: frame_asset_key(material_handle),
                 rendering_order: 0,
             };
             (
@@ -168,9 +171,9 @@ pub fn snapshot_for(
                 // framing's camera looks at their centre.
                 transform: TransformComponent::default(),
                 mesh: frame_asset_key(mesh_handle),
-                // A bare mesh names no material of its own, so it draws with
-                // the neutral one installed for previews rather than the
-                // chain's mirror-like default, which reads as an unlit shape.
+                // A bare mesh names no material, so it draws with the neutral
+                // one installed for previews rather than the chain's
+                // mirror-like default, which reads as an unlit shape.
                 material: preview_material_key(assets),
                 rendering_order: 0,
             };
@@ -188,24 +191,24 @@ pub fn snapshot_for(
         size: PREVIEW_SIZE,
         background,
         content,
-        output,
+        output: snapshot_output,
     })
 }
 
-/// The key of the material a mesh preview draws with.
+/// Returns the renderer key of the material a mesh preview draws with.
 ///
-/// A store that does not hold it - a test, or a renderer whose registration
-/// never ran against this world - leaves the instance naming no material, and
-/// the chain draws it with its own default.
+/// If the store does not hold it - in a test, or on a renderer whose
+/// registration never ran against this world - the instance names no material,
+/// and the chain draws it with its own default.
 pub fn preview_material_key(assets: &AssetManager) -> AssetKey {
-    let handle = assets
+    let material_handle = assets
         .handle_by_name::<Material>(MESH_MATERIAL_NAME)
         .unwrap_or(pill_engine::Handle::INVALID);
-    frame_asset_key(handle)
+    frame_asset_key(material_handle)
 }
 
-/// The camera a framing's snapshot draws through, with the matrices a renderer
-/// reads.
+/// Returns the camera a framing's snapshot draws through, with the matrices a
+/// renderer reads.
 pub fn snapshot_camera(framing: &PreviewFraming) -> SnapshotCamera {
     let view_projection = projection_matrix(
         framing.camera.vertical_fov,
@@ -233,23 +236,23 @@ pub fn snapshot_camera(framing: &PreviewFraming) -> SnapshotCamera {
 pub struct PreviewFraming {
     /// The camera to draw through.
     pub camera: CameraComponent,
-    /// Where it stands and which way it looks - the camera's own transform,
-    /// never the drawn object's.
+    /// Where the camera stands and which way it looks: the camera's own
+    /// transform, never the drawn object's.
     pub transform: TransformComponent,
 }
 
 /// Frames a sphere of `radius` around `centre`, or returns `None` when the
-/// bounds are unusable: a radius that is zero or not finite, or a centre that
-/// is not finite.
+/// bounds are unusable: a radius that is not positive or not finite, or a
+/// centre that is not finite.
 pub fn framing_for_bounds(centre: Vector3f, radius: f32) -> Option<PreviewFraming> {
     if !centre.is_finite() || !radius.is_finite() || radius <= 0.0 {
         return None;
     }
-    let distance = radius / (PREVIEW_FIELD_OF_VIEW * 0.5).tan() * 1.15;
+    let distance = radius / (PREVIEW_FIELD_OF_VIEW_RADIANS * 0.5).tan() * 1.15;
     let direction = Vector3f::new(0.45, 0.35, 1.0).normalize();
     let eye = centre + direction * distance;
     let camera = CameraComponent {
-        vertical_fov: PREVIEW_FIELD_OF_VIEW.to_degrees(),
+        vertical_fov: PREVIEW_FIELD_OF_VIEW_RADIANS.to_degrees(),
         near: (distance - radius * 2.0).max(distance * 0.01),
         far: distance + radius * 4.0,
         ..Default::default()
@@ -260,27 +263,30 @@ pub fn framing_for_bounds(centre: Vector3f, radius: f32) -> Option<PreviewFramin
     })
 }
 
-/// The framing a material preview draws through: the unit sphere at the
-/// origin, whose bounds are known before a single vertex is read.
+/// Returns the framing a material preview draws through, for the unit sphere at
+/// the origin, whose bounds are known before a single vertex is read.
 pub fn sphere_framing() -> PreviewFraming {
     framing_for_bounds(Vector3f::ZERO, 1.0).expect("a unit sphere has usable bounds")
 }
 
 /// Frames `vertices` with a camera, or returns `None` when the mesh has no
-/// usable bounds: no vertices, all of them at one point, or coordinates that are
-/// not finite.
+/// usable bounds: no vertices, all of them at one point, or bounds that never
+/// become finite.
 pub fn mesh_framing(vertices: &[MeshVertex]) -> Option<PreviewFraming> {
-    let mut min = Vector3f::splat(f32::INFINITY);
-    let mut max = Vector3f::splat(f32::NEG_INFINITY);
+    let mut bounds_min = Vector3f::splat(f32::INFINITY);
+    let mut bounds_max = Vector3f::splat(f32::NEG_INFINITY);
     for vertex in vertices {
         let position = Vector3f::from_array(vertex.position);
-        min = min.min(position);
-        max = max.max(position);
+        bounds_min = bounds_min.min(position);
+        bounds_max = bounds_max.max(position);
     }
-    if !min.is_finite() || !max.is_finite() || min == max {
+    if !bounds_min.is_finite() || !bounds_max.is_finite() || bounds_min == bounds_max {
         return None;
     }
-    framing_for_bounds((min + max) * 0.5, ((max - min) * 0.5).length())
+    framing_for_bounds(
+        (bounds_min + bounds_max) * 0.5,
+        ((bounds_max - bounds_min) * 0.5).length(),
+    )
 }
 
 // =============================================================================
@@ -290,8 +296,8 @@ pub fn mesh_framing(vertices: &[MeshVertex]) -> Option<PreviewFraming> {
 /// Adds the sphere a material preview draws on and the material a mesh preview
 /// draws with, unless the store already holds them.
 ///
-/// The names are the editor's own, so a project never collides with them, and a
-/// second registration - which is what a reload does - finds them and changes
+/// The names are the editor's own, so a project never collides with them. A
+/// second registration, which is what a reload does, finds them and changes
 /// nothing.
 pub fn install_preview_assets(world: &mut pill_engine::World) {
     let Some(assets) = world.get_resource_mut::<AssetManager>() else {
@@ -308,10 +314,10 @@ pub fn install_preview_assets(world: &mut pill_engine::World) {
     }
 }
 
-/// The sphere a material preview draws on: how many segments around it, and
-/// how many rings from pole to pole.
-const SPHERE_SEGMENTS: u32 = 32;
-const SPHERE_RINGS: u32 = 16;
+/// The sphere a material preview draws on is built from this many segments
+/// around it and this many rings from pole to pole.
+const SPHERE_SEGMENT_COUNT: u32 = 32;
+const SPHERE_RING_COUNT: u32 = 16;
 
 /// The base colour of the surface a mesh preview draws.
 const PREVIEW_SURFACE_COLOR: [f32; 3] = [0.8, 0.8, 0.8];
@@ -322,24 +328,26 @@ const PREVIEW_SURFACE_ROUGHNESS: f32 = 0.55;
 
 /// Builds the unit sphere a material preview draws on.
 ///
-/// The sphere carries positions, normals and texture coordinates, so any shader
-/// that reads those three draws it: a material whose shader samples maps shows
-/// them wrapped around the ball. Its triangles wind the way the chain's culling
-/// expects, so the faces turned away from the camera are the ones dropped.
+/// Every vertex carries a position, a normal and texture coordinates, so a
+/// shader that reads those three draws the ball, and one that samples a map
+/// shows it wrapped around the ball. Its triangles wind the way the chain's
+/// culling expects, so the faces turned away from the camera are the ones
+/// dropped.
 pub fn sphere_mesh() -> Mesh {
-    let mut vertices = Vec::with_capacity(((SPHERE_RINGS + 1) * (SPHERE_SEGMENTS + 1)) as usize);
-    for ring in 0..=SPHERE_RINGS {
-        let polar = std::f32::consts::PI * (ring as f32 / SPHERE_RINGS as f32);
+    let mut vertices =
+        Vec::with_capacity(((SPHERE_RING_COUNT + 1) * (SPHERE_SEGMENT_COUNT + 1)) as usize);
+    for ring in 0..=SPHERE_RING_COUNT {
+        let polar = std::f32::consts::PI * (ring as f32 / SPHERE_RING_COUNT as f32);
         let (sin_polar, cos_polar) = polar.sin_cos();
-        for segment in 0..=SPHERE_SEGMENTS {
-            let azimuth = std::f32::consts::TAU * (segment as f32 / SPHERE_SEGMENTS as f32);
+        for segment in 0..=SPHERE_SEGMENT_COUNT {
+            let azimuth = std::f32::consts::TAU * (segment as f32 / SPHERE_SEGMENT_COUNT as f32);
             let (sin_azimuth, cos_azimuth) = azimuth.sin_cos();
             let normal = [sin_polar * cos_azimuth, cos_polar, sin_polar * sin_azimuth];
             vertices.push(MeshVertex {
                 position: normal,
                 texture_coordinates: [
-                    segment as f32 / SPHERE_SEGMENTS as f32,
-                    ring as f32 / SPHERE_RINGS as f32,
+                    segment as f32 / SPHERE_SEGMENT_COUNT as f32,
+                    ring as f32 / SPHERE_RING_COUNT as f32,
                 ],
                 normal,
                 tangent: [-sin_azimuth, 0.0, cos_azimuth],
@@ -347,16 +355,16 @@ pub fn sphere_mesh() -> Mesh {
             });
         }
     }
-    let stride = SPHERE_SEGMENTS + 1;
-    let mut indices = Vec::with_capacity((SPHERE_RINGS * SPHERE_SEGMENTS * 6) as usize);
-    for ring in 0..SPHERE_RINGS {
-        for segment in 0..SPHERE_SEGMENTS {
-            let top = ring * stride + segment;
-            let bottom = top + stride;
-            // Wound so that the face turned toward the camera - the one the
-            // chain keeps when it culls back faces - is the outside of the
-            // ball. Swapping the two corners of a triangle flips which side is
-            // the front, so the order here is the whole of it.
+    let vertices_per_ring = SPHERE_SEGMENT_COUNT + 1;
+    let mut indices = Vec::with_capacity((SPHERE_RING_COUNT * SPHERE_SEGMENT_COUNT * 6) as usize);
+    for ring in 0..SPHERE_RING_COUNT {
+        for segment in 0..SPHERE_SEGMENT_COUNT {
+            let top = ring * vertices_per_ring + segment;
+            let bottom = top + vertices_per_ring;
+            // Wound so that the outside of the ball is the face turned toward
+            // the camera, the side the chain keeps when it culls back faces.
+            // Swapping two corners of a triangle flips which side is the
+            // front, so the order of the three indices is all that decides it.
             indices.extend_from_slice(&[top, top + 1, bottom]);
             indices.extend_from_slice(&[top + 1, bottom + 1, bottom]);
         }
@@ -366,10 +374,10 @@ pub fn sphere_mesh() -> Mesh {
 
 /// Builds the material a mesh preview draws with.
 ///
-/// It names no shader, so it draws through the shader the chain would draw a
-/// material that names none with - a project with its own chain sees its own
-/// shading, exactly as its scenes do. Its parameters are the slots the shipped
-/// PBR shader reads; a chain whose shader declares others ignores them.
+/// It names no shader, so it is drawn by whichever shader the chain uses for a
+/// material that names none: a project with its own chain sees its own shading,
+/// exactly as its scenes do. Its parameters are the slots the shipped PBR
+/// shader reads; a chain whose shader declares other slots ignores them.
 pub fn mesh_preview_material() -> Material {
     Material::builder(MESH_MATERIAL_NAME)
         .color_parameter("pbr_base", PREVIEW_SURFACE_COLOR)
@@ -387,7 +395,8 @@ pub fn mesh_preview_material() -> Material {
 mod tests {
     use super::*;
 
-    /// A vertex at `position`, with the fields a preview never reads zeroed.
+    /// A vertex at `position`, with the attributes a preview never reads set to
+    /// a unit basis.
     fn vertex(position: [f32; 3]) -> MeshVertex {
         MeshVertex {
             position,
@@ -411,10 +420,10 @@ mod tests {
         corners
     }
 
-    /// The sphere a material preview draws on is a closed, unit-sized ball with
-    /// the attributes a material's shader reads.
+    /// The sphere a material preview draws on is a unit ball whose triangles are
+    /// well formed: three indices per face, and every index in range.
     #[test]
-    fn the_preview_sphere_is_a_unit_ball_with_its_normals() {
+    fn the_preview_sphere_is_a_unit_ball_with_valid_triangles() {
         let mesh = sphere_mesh();
         assert!(!mesh.vertices.is_empty() && !mesh.indices.is_empty());
         assert_eq!(mesh.indices.len() % 3, 0);
@@ -428,22 +437,22 @@ mod tests {
         assert!(
             mesh.indices
                 .iter()
-                .all(|index| (*index as usize) < mesh.vertices.len()),
+                .all(|vertex_index| (*vertex_index as usize) < mesh.vertices.len()),
             "an index points past the vertices"
         );
     }
 
     /// Every triangle of the preview sphere turns its front toward the outside
     /// of the ball, so the chain's back-face culling drops the far side and the
-    /// camera sees the near side. Wound the other way round, the sphere's
-    /// visible pixels would be the inside of the far side, lit by nothing.
+    /// camera sees the near side. Wound the other way round, the visible pixels
+    /// would be the inside of the far side, lit by nothing.
     #[test]
     fn the_preview_spheres_faces_turn_outward() {
         let mesh = sphere_mesh();
-        let mut checked = 0;
+        let mut checked_face_count = 0;
         for triangle in mesh.indices.as_chunks::<3>().0 {
-            let corner = |index: usize| {
-                Vector3f::from_array(mesh.vertices[triangle[index] as usize].position)
+            let corner = |corner_index: usize| {
+                Vector3f::from_array(mesh.vertices[triangle[corner_index] as usize].position)
             };
             let (first, second, third) = (corner(0), corner(1), corner(2));
             let face_normal = (second - first).cross(third - first);
@@ -458,11 +467,13 @@ mod tests {
                 face_normal.dot(centroid) > 0.0,
                 "a face at {centroid} turns away from the ball: {face_normal}"
             );
-            checked += 1;
+            checked_face_count += 1;
         }
         assert!(
-            checked >= (SPHERE_RINGS * SPHERE_SEGMENTS * 2 - SPHERE_SEGMENTS * 2) as usize,
-            "only {checked} faces had any surface to check"
+            checked_face_count
+                >= (SPHERE_RING_COUNT * SPHERE_SEGMENT_COUNT * 2 - SPHERE_SEGMENT_COUNT * 2)
+                    as usize,
+            "only {checked_face_count} faces had any surface to check"
         );
     }
 
@@ -498,8 +509,8 @@ mod tests {
         );
     }
 
-    /// A material preview frames the unit sphere it draws on, from outside it:
-    /// the eye stands clear of the ball, looks at its centre, and the ball fits
+    /// A material preview frames the unit sphere it draws on from outside: the
+    /// eye stands clear of the ball, looks at its centre, and the ball fits
     /// inside the field of view.
     #[test]
     fn the_material_preview_frames_the_unit_sphere_from_outside() {
@@ -535,7 +546,7 @@ mod tests {
         let framing = mesh_framing(&unit_box()).expect("a box has bounds to frame");
         let camera = snapshot_camera(&framing);
         let matrix = pill_core::math::Matrix4f::from_cols_array_2d(&camera.view_projection);
-        let mut widest: f32 = 0.0;
+        let mut widest_extent: f32 = 0.0;
         for corner in unit_box() {
             let clip = matrix
                 * pill_core::math::Vector4f::new(
@@ -550,11 +561,11 @@ mod tests {
                 ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && (0.0..=1.0).contains(&ndc.z),
                 "a corner fell outside the clip volume: {ndc:?}"
             );
-            widest = widest.max(ndc.x.abs().max(ndc.y.abs()));
+            widest_extent = widest_extent.max(ndc.x.abs().max(ndc.y.abs()));
         }
         assert!(
-            widest >= 0.5,
-            "the mesh filled only {widest:.2} of the square, so the preview would be mostly empty"
+            widest_extent >= 0.5,
+            "the mesh filled only {widest_extent:.2} of the square, so the preview would be mostly empty"
         );
     }
 

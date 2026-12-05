@@ -12,8 +12,8 @@
 //!
 //! Nothing here is written by hand. `pill_shader_translator` reads each shader's
 //! WGSL and writes the modules under `generated/`, and its tests compare them
-//! byte for byte, so this crate is the compiled copy of what the shaders say.
-//! The translator is a host-side tool that links naga; this crate links only
+//! byte for byte, so this crate compiles exactly what the translator wrote. The
+//! translator is a host-side tool that links naga; this crate links only
 //! [`pill_shader_runtime`], which is what lets a processor renderer run a
 //! material's shader on a machine with no GPU and no shader compiler.
 //!
@@ -27,8 +27,6 @@
 //! stem is the part that names the shader. A shader the translator has not
 //! generated code for has no entry, which is what a renderer logs and falls back
 //! from.
-
-// Current crate
 
 /// The unlit shader, generated.
 pub mod unlit {
@@ -56,9 +54,9 @@ pub mod simple_lit {
 
 /// A built-in shader the translator has generated Rust for.
 ///
-/// The variants are the shaders the engine ships; a project shader has no
-/// variant until the translator can generate one on demand, which is why a
-/// lookup answers with an `Option`.
+/// The variants are the four shaders the engine ships. A project's own shader is
+/// not one of them: the translator writes its module into the bundle instead, so
+/// a lookup by name answers with an `Option`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeneratedShader {
     /// Unlit: the base colour map times the tint, fogged.
@@ -74,10 +72,9 @@ pub enum GeneratedShader {
 impl GeneratedShader {
     /// The shader whose source file is named `name`.
     ///
-    /// `name` is what the asset store holds for a shader, which for the
-    /// built-ins is the path they were imported from, but a bare file stem
-    /// answers too, so a caller that has already stripped the path does not have
-    /// to put it back.
+    /// `name` is what the asset store holds for a shader: for the built-ins, the
+    /// path they were imported from. A bare file stem answers too, so a caller
+    /// that has already stripped the path does not have to put it back.
     pub fn named(name: &str) -> Option<Self> {
         let stem = name
             .rsplit('/')
@@ -125,6 +122,7 @@ impl GeneratedShader {
 
 #[cfg(test)]
 mod tests {
+    // Current crate
     use super::*;
 
     /// Each built-in's generated module is found by the name its asset carries,
@@ -151,8 +149,12 @@ mod tests {
         ] {
             assert_eq!(GeneratedShader::named(path), Some(expected), "{path}");
             // The bare stem answers too, for a caller that has stripped the path.
-            let stem = path.rsplit('/').next().unwrap_or(path);
-            assert_eq!(GeneratedShader::named(stem), Some(expected), "{stem}");
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            assert_eq!(
+                GeneratedShader::named(file_name),
+                Some(expected),
+                "{file_name}"
+            );
         }
     }
 

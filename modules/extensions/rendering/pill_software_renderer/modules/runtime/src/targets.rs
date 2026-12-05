@@ -7,29 +7,30 @@
 //! - Size a target from the surface and the scale of the pass that names it.
 //! - Store a target in the format the profile allows ([`TargetAllowance`]), and
 //!   refuse the ones a profile has no room for ([`Refusal`]).
-//! - Encode and decode a target's pixels through the colour tables the
-//!   framebuffer already uses, so a target costs the same conversions as the
-//!   panel.
+//! - Encode and decode a target's pixels: encoding goes through the
+//!   framebuffer's colour table, so a pixel costs the same conversion as the
+//!   panel, and decoding converts directly.
 //!
 //! # Design
 //!
-//! A target belongs to the chain, not to one pass: two passes can name the same
-//! one, which is how a blur reads back the level it just wrote. The store is
+//! A target belongs to the chain, not to one pass. Two passes can name the same
+//! target, which is how a blur reads back the level it just wrote. The store is
 //! therefore keyed by the name a pass carries, and the first pass that names a
 //! target decides its size.
 //!
 //! Every target is a buffer of whole pixels, so it costs `width * height * 4`
 //! bytes in `RGBA8` and `width * height * 8` in `RGBA16F`. That memory is the
-//! profile's decision, not this store's: a profile with no offscreen memory
-//! (the C6) allows no format, so a chain that names a target costs nothing
-//! there beyond one log line, and the pass that wanted it is skipped.
+//! profile's decision, not this store's. A profile with no offscreen memory (the
+//! C6) allows no format, so a chain that names a target costs nothing there
+//! beyond one log line, and the pass that wanted it is skipped.
 //!
 //! `RGBA8` holds sRGB-encoded channels, like the framebuffer and the panel, so
-//! eight bits go as far as they do in a texture. `RGBA16F` holds linear light
-//! as halves, because a chain that adds passes up - a bloom summing bright
-//! pixels - needs values above 1.0, which eight encoded bits cannot hold.
-//! Reading a pixel back returns linear light whatever the storage is, so the
-//! code that samples a target sees one kind of value.
+//! eight bits go as far as they do in a texture. `RGBA16F` holds linear light as
+//! halves, because a chain that adds passes up - a bloom summing bright pixels -
+//! needs values above 1.0, which eight encoded bits cannot hold. A pass samples
+//! the target's packed surface, so the drawing code always works in one kind of
+//! value, and [`RenderTarget::pixel`] returns linear light whatever the storage
+//! is.
 
 // Standard library
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,12 +68,13 @@ const fn bytes_per_pixel(format: OffscreenFormat) -> usize {
 
 /// What a profile allows a chain's offscreen targets to be.
 ///
-/// This is the one question the store asks a profile, and the answer is worked
-/// out before the store is called, because the profile is borrowed from the
-/// renderer that also owns the store.
+/// It answers the one question the store asks about a profile: whether it can
+/// hold a target at all, and in which format. The answer is worked out before
+/// the store is called, because the profile is borrowed from the renderer that
+/// also owns the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetAllowance {
-    /// Stores a target in this format: the widest one the profile allows.
+    /// Stores a target in this format, the widest one the profile allows.
     Format(OffscreenFormat),
     /// The profile has no offscreen memory at all, so there is nowhere to put a
     /// target.
@@ -104,9 +106,9 @@ impl TargetAllowance {
 /// What `profile` allows a chain's targets to be.
 ///
 /// A chain names no format of its own yet, so this is the most precise format
-/// the profile lists; a profile's list is ascending by precision. A renderer
-/// given no profile draws on the machine it was built for, which is the desktop
-/// reference profile's answer: both formats, in internal RAM.
+/// the profile lists, and a profile's list is ascending by precision. A renderer
+/// with no profile draws on the machine it was built for, so it gets what the
+/// desktop reference profile allows: both formats, in internal RAM.
 pub fn offscreen_allowance(profile: Option<&RenderProfile>) -> TargetAllowance {
     let Some(profile) = profile else {
         return TargetAllowance::Format(OffscreenFormat::Rgba16f);
@@ -154,14 +156,14 @@ pub struct RenderTarget {
     /// The packed surface the rasterizer draws into, allocated the first time a
     /// pass draws here.
     ///
-    /// The rasterizer shades into packed RGB565 pixels and the target reads back
-    /// as linear `RGBA8` or `RGBA16F`, so a pass draws here and
-    /// [`Self::publish`] carries the picture across. A target nothing draws into
-    /// never allocates one.
+    /// The rasterizer shades into packed RGB565 pixels, and the target itself
+    /// holds `RGBA8` or `RGBA16F`, so a pass draws into this buffer and
+    /// [`Self::publish`] copies the result into the target's own picture. A
+    /// target nothing draws into never allocates one.
     surface: Option<Framebuffer>,
     /// The number of the frame the target was last cleared for, so a chain that
     /// writes it twice in one frame clears it once.
-    drawn_in_frame: Option<u64>,
+    last_cleared_frame: Option<u64>,
 }
 
 impl RenderTarget {
@@ -180,7 +182,7 @@ impl RenderTarget {
             format,
             pixels: Vec::new(),
             surface: None,
-            drawn_in_frame: None,
+            last_cleared_frame: None,
         };
         target.pixels = vec![0; target.byte_len()];
         target.clear([0.0, 0.0, 0.0, 1.0]);
@@ -215,9 +217,9 @@ impl RenderTarget {
     /// The memory the drawing surface holds, in bytes, or zero while no pass has
     /// drawn here.
     ///
-    /// A pass costs this much on top of [`Self::bytes`] while the target is
-    /// being drawn into, because the rasterizer shades into packed RGB565 and
-    /// [`Self::publish`] carries the result into the wide picture.
+    /// A target costs this much on top of [`Self::bytes`] while a pass draws
+    /// into it, because the rasterizer shades into packed RGB565 and
+    /// [`Self::publish`] copies the result into the target's picture.
     pub fn surface_bytes(&self) -> u64 {
         self.surface.as_ref().map_or(0, |surface| {
             u64::from(surface.width()) * u64::from(surface.height()) * 2
@@ -263,40 +265,39 @@ impl RenderTarget {
     /// over what the one before left, so only the first clears. `frame` is the
     /// number of the frame being drawn.
     pub fn clear_for_frame(&mut self, frame: u64, rgba: [f32; 4]) {
-        if self.drawn_in_frame == Some(frame) {
+        if self.last_cleared_frame == Some(frame) {
             return;
         }
-        self.drawn_in_frame = Some(frame);
+        self.last_cleared_frame = Some(frame);
         self.clear(rgba);
     }
 
-    /// The packed RGB565 picture a pass left here, which is what a later shader
-    /// samples when it reads this target, or `None` while no pass has drawn into
-    /// it.
+    /// The packed RGB565 picture a pass left here. It is what a later shader
+    /// samples when it reads this target, and `None` while no pass has drawn
+    /// into it.
     pub fn packed_texels(&self) -> Option<&[u16]> {
         self.surface.as_ref().map(Framebuffer::pixels)
     }
 
-    /// Carries what a pass drew on the surface into the wide picture a sampling
-    /// pass reads.
+    /// Carries what a pass drew on the surface into the target's own picture.
     ///
     /// `RGBA8` stores the surface's own sRGB-encoded channels, so the picture a
     /// target hands on is the one a panel would have shown. `RGBA16F` stores it
-    /// in linear light, which is what a later pass adds up; until a tier shades
-    /// in floats the values it holds are the ones eight bits could carry.
+    /// in linear light, the form a lighting chain adds up; until a tier shades in
+    /// floats, the values it holds are the ones eight bits could carry.
     pub fn publish(&mut self) {
         // The surface is lent out and given back, so reading it and writing the
-        // wide picture are not two borrows of the same target at once.
+        // target's picture are not two borrows of the same target at once.
         let Some(surface) = self.surface.take() else {
             return;
         };
         let (width, height) = (self.width, self.height);
         for y in 0..height {
             for x in 0..width {
-                let Some(packed) = surface.pixel(x, y) else {
+                let Some(packed_texel) = surface.pixel(x, y) else {
                     continue;
                 };
-                let (red, green, blue) = unpack_rgb565(packed);
+                let (red, green, blue) = unpack_rgb565(packed_texel);
                 let rgba = match self.format {
                     OffscreenFormat::Rgba8 => [red, green, blue, 1.0],
                     OffscreenFormat::Rgba16f => [
@@ -318,21 +319,21 @@ impl RenderTarget {
         let offset = self.pixel_offset(x, y)?;
         Some(match self.format {
             OffscreenFormat::Rgba8 => {
-                let pixel = &self.pixels[offset..offset + RGBA8_BYTES];
+                let pixel_bytes = &self.pixels[offset..offset + RGBA8_BYTES];
                 [
-                    decode_byte(pixel[0]),
-                    decode_byte(pixel[1]),
-                    decode_byte(pixel[2]),
-                    f32::from(pixel[3]) / 255.0,
+                    decode_byte(pixel_bytes[0]),
+                    decode_byte(pixel_bytes[1]),
+                    decode_byte(pixel_bytes[2]),
+                    f32::from(pixel_bytes[3]) / 255.0,
                 ]
             }
             OffscreenFormat::Rgba16f => {
-                let pixel = &self.pixels[offset..offset + RGBA16F_BYTES];
+                let pixel_bytes = &self.pixels[offset..offset + RGBA16F_BYTES];
                 [
-                    decode_half(&pixel[0..2]),
-                    decode_half(&pixel[2..4]),
-                    decode_half(&pixel[4..6]),
-                    decode_half(&pixel[6..8]),
+                    decode_half(&pixel_bytes[0..2]),
+                    decode_half(&pixel_bytes[2..4]),
+                    decode_half(&pixel_bytes[4..6]),
+                    decode_half(&pixel_bytes[6..8]),
                 ]
             }
         })
@@ -346,17 +347,17 @@ impl RenderTarget {
         };
         match self.format {
             OffscreenFormat::Rgba8 => {
-                let pixel = encode_rgba8(rgba);
-                self.pixels[offset..offset + RGBA8_BYTES].copy_from_slice(&pixel);
+                let pixel_bytes = encode_rgba8(rgba);
+                self.pixels[offset..offset + RGBA8_BYTES].copy_from_slice(&pixel_bytes);
             }
             OffscreenFormat::Rgba16f => {
-                let pixel = encode_rgba16f(rgba);
-                self.pixels[offset..offset + RGBA16F_BYTES].copy_from_slice(&pixel);
+                let pixel_bytes = encode_rgba16f(rgba);
+                self.pixels[offset..offset + RGBA16F_BYTES].copy_from_slice(&pixel_bytes);
             }
         }
     }
 
-    /// The byte every pixel takes.
+    /// The bytes the whole picture takes.
     fn byte_len(&self) -> usize {
         self.width as usize * self.height as usize * bytes_per_pixel(self.format)
     }
@@ -384,7 +385,7 @@ pub struct TargetStore {
     /// The targets already reported as impossible. A profile cannot change
     /// while a renderer runs, so a target refused once is refused for good, and
     /// saying so once is enough.
-    reported: BTreeSet<String>,
+    reported_target_names: BTreeSet<String>,
 }
 
 impl TargetStore {
@@ -402,10 +403,9 @@ impl TargetStore {
     /// already there, because a target is one picture and not one per pass.
     ///
     /// `allowance` is what the profile allows ([`offscreen_allowance`]). When it
-    /// allows no format, nothing is allocated and each target name comes back
-    /// once as a [`Refusal`], so the caller can log it: a chain with a bloom in
-    /// it stays a chain with a bloom in it on a board that cannot hold one, and
-    /// the pass is skipped instead.
+    /// allows no format, nothing is allocated, and each target name comes back
+    /// once as a [`Refusal`] so the caller can log it. The chain keeps its
+    /// passes, and the pass that wanted such a target is skipped instead.
     pub fn prepare<'a>(
         &mut self,
         passes: impl IntoIterator<Item = &'a ResolvedPass>,
@@ -413,20 +413,20 @@ impl TargetStore {
         allowance: TargetAllowance,
     ) -> Vec<Refusal> {
         let mut refusals = Vec::new();
-        let mut named: BTreeSet<&str> = BTreeSet::new();
+        let mut named_target_names: BTreeSet<&str> = BTreeSet::new();
         for pass in passes {
-            let size = scaled(surface, pass.settings.target_scale);
+            let target_size = scaled(surface, pass.settings.target_scale);
             for target in
                 std::iter::once(&pass.settings.target).chain(pass.settings.extra_targets.iter())
             {
                 let PassTarget::Offscreen(name) = target else {
                     continue;
                 };
-                if !named.insert(name.as_str()) {
+                if !named_target_names.insert(name.as_str()) {
                     continue;
                 }
                 let Some(format) = allowance.format() else {
-                    if self.reported.insert(name.clone()) {
+                    if self.reported_target_names.insert(name.clone()) {
                         refusals.push(Refusal {
                             name: name.clone(),
                             detail: allowance.detail().to_owned(),
@@ -435,18 +435,18 @@ impl TargetStore {
                     continue;
                 };
                 let unchanged = self.targets.get(name).is_some_and(|target| {
-                    (target.width, target.height) == size && target.format == format
+                    (target.width, target.height) == target_size && target.format == format
                 });
                 if !unchanged {
                     self.targets.insert(
                         name.clone(),
-                        RenderTarget::allocate(name, size.0, size.1, format),
+                        RenderTarget::allocate(name, target_size.0, target_size.1, format),
                     );
                 }
             }
         }
         self.targets
-            .retain(|name, _target| named.contains(name.as_str()));
+            .retain(|name, _target| named_target_names.contains(name.as_str()));
         refusals
     }
 
@@ -480,19 +480,22 @@ impl TargetStore {
 // Free Functions
 // =============================================================================
 
-/// The size a target is drawn at: `surface` divided by a pass's `target_scale`,
-/// in whole pixels and never empty.
-fn scaled(surface: (u32, u32), scale: u32) -> (u32, u32) {
-    let scale = scale.max(1);
-    ((surface.0 / scale).max(1), (surface.1 / scale).max(1))
+/// The size a target is drawn at. It is `surface` divided by a pass's target
+/// scale, in whole pixels, and never empty.
+fn scaled(surface: (u32, u32), target_scale: u32) -> (u32, u32) {
+    let target_scale = target_scale.max(1);
+    (
+        (surface.0 / target_scale).max(1),
+        (surface.1 / target_scale).max(1),
+    )
 }
 
 /// Fills a buffer of whole `PIXEL`-byte pixels with `pixel`.
 ///
 /// The caller sizes the buffer to whole pixels, so the remainder this ignores is
 /// always empty.
-fn fill_pixels<const PIXEL: usize>(buffer: &mut [u8], pixel: [u8; PIXEL]) {
-    for slot in buffer.as_chunks_mut::<PIXEL>().0 {
+fn fill_pixels<const PIXEL: usize>(pixel_buffer: &mut [u8], pixel: [u8; PIXEL]) {
+    for slot in pixel_buffer.as_chunks_mut::<PIXEL>().0 {
         *slot = pixel;
     }
 }
@@ -510,17 +513,17 @@ fn encode_rgba8(rgba: [f32; 4]) -> [u8; RGBA8_BYTES] {
 
 /// One `RGBA16F` pixel: four linear-light halves, low byte first.
 fn encode_rgba16f(rgba: [f32; 4]) -> [u8; RGBA16F_BYTES] {
-    let mut pixel = [0; RGBA16F_BYTES];
-    for (channel, value) in rgba.iter().enumerate() {
-        let bytes = f16::from_f32(*value).to_le_bytes();
-        pixel[channel * 2..channel * 2 + 2].copy_from_slice(&bytes);
+    let mut pixel_bytes = [0; RGBA16F_BYTES];
+    for (channel_index, channel_value) in rgba.iter().enumerate() {
+        let channel_bytes = f16::from_f32(*channel_value).to_le_bytes();
+        pixel_bytes[channel_index * 2..channel_index * 2 + 2].copy_from_slice(&channel_bytes);
     }
-    pixel
+    pixel_bytes
 }
 
 /// One linear-light channel as an sRGB byte, through the framebuffer's table.
-fn encode_byte(linear: f32) -> u8 {
-    channel_byte(encode_channel(linear))
+fn encode_byte(linear_channel: f32) -> u8 {
+    channel_byte(encode_channel(linear_channel))
 }
 
 /// One channel already in `[0, 1]` as a byte, rounding to the nearest code.
@@ -530,16 +533,16 @@ fn channel_byte(channel: f32) -> u8 {
 
 /// One sRGB byte back to linear light.
 ///
-/// This is the direct conversion rather than a table: a target is read a pixel
-/// at a time by the pass that samples it, and the boards with an offscreen
-/// target are the ones with a floating-point unit.
+/// This is the direct conversion rather than a table, because a target's pixels
+/// are read one at a time and the boards with an offscreen target are the ones
+/// with a floating-point unit.
 fn decode_byte(byte: u8) -> f32 {
     srgb_to_linear(f32::from(byte) / 255.0)
 }
 
 /// One linear-light half back to `f32`.
-fn decode_half(bytes: &[u8]) -> f32 {
-    f16::from_le_bytes([bytes[0], bytes[1]]).to_f32()
+fn decode_half(half_bytes: &[u8]) -> f32 {
+    f16::from_le_bytes([half_bytes[0], half_bytes[1]]).to_f32()
 }
 
 // =============================================================================
@@ -554,12 +557,12 @@ mod tests {
         desktop_reference, floating_point_profile, narrow_profile, psram_profile,
     };
 
-    /// A pass that writes the offscreen target `name` at `scale`.
-    fn pass_naming(name: &str, scale: u32) -> ResolvedPass {
+    /// A pass that writes the offscreen target `name` at `target_scale`.
+    fn pass_naming(name: &str, target_scale: u32) -> ResolvedPass {
         let mut pass = ResolvedPass::builtin();
         pass.name = name.to_owned();
         pass.settings.target = PassTarget::Offscreen(name.to_owned());
-        pass.settings.target_scale = scale;
+        pass.settings.target_scale = target_scale;
         pass
     }
 
@@ -589,7 +592,7 @@ mod tests {
         assert_eq!(half.bytes(), 120 * 140 * 8);
     }
 
-    /// Two names are two pictures: writing or clearing one leaves the other
+    /// Two names are two pictures, so writing or clearing one leaves the other
     /// where it was.
     #[test]
     fn two_targets_hold_two_independent_pictures() {
@@ -631,7 +634,7 @@ mod tests {
         );
     }
 
-    /// A board with no offscreen memory costs nothing: no buffer is allocated,
+    /// A board with no offscreen memory costs nothing. No buffer is allocated,
     /// and the chain's target is reported once rather than every frame.
     #[test]
     fn a_profile_with_no_offscreen_memory_allocates_nothing_and_says_so_once() {

@@ -1,5 +1,5 @@
-//! The editor crate's one snapshot exchange: the requests previews and picks
-//! send to a renderer, and the answers it sends back.
+//! The editor crate's single snapshot exchange: the requests previews and picks
+//! send to a renderer, and the answers the renderer sends back.
 //!
 //! # Responsibilities
 //!
@@ -14,8 +14,8 @@
 //! One system drains the renderer's answers, because two systems reading the
 //! same answer queue would race: whichever ran first would take an answer the
 //! other was waiting for. The policy stays in [`crate::previews`] and
-//! [`crate::picking`]; this module is only the exchange, so it knows which
-//! answer belongs to which caller and nothing about assets or cameras.
+//! [`crate::picking`]; this module only routes, so it decides nothing about
+//! assets or cameras.
 //!
 //! The system runs in the `project` phase, before the renderer's `rendering`
 //! system in `post_project`, so a request made this frame is drawn this frame.
@@ -39,9 +39,10 @@ use crate::previews;
 // =============================================================================
 
 /// Exchanges the editor's requests with the renderer's snapshot answers.
-// A system takes at most seven parameters, so the resources and the two
-// queries travel as tuples; clippy would rather have a named type, which the
-// system macro cannot take.
+///
+/// A system takes at most seven parameters, so the resources and the two
+/// queries travel as tuples. Clippy would rather have a named type, which the
+/// system macro cannot take.
 #[allow(clippy::type_complexity)]
 #[system(
     name = "rendering_core_snapshots",
@@ -92,33 +93,38 @@ pub fn snapshots_exchange(
         return;
     };
     // Step 1: Hand every finished answer to its own caller.
-    for result in snapshot_results.take() {
-        match result.answer {
+    for snapshot_result in snapshot_results.take() {
+        match snapshot_result.answer {
             SnapshotAnswer::Colour(image) => preview_results.results.push(image),
-            SnapshotAnswer::InstanceIds(value) => {
-                picking::answer_pick(result.id, value, &mut pick_results, &mut pick_instances);
+            SnapshotAnswer::InstanceIds(encoded_instance_id) => {
+                picking::answer_pick(
+                    snapshot_result.id,
+                    encoded_instance_id,
+                    &mut pick_results,
+                    &mut pick_instances,
+                );
             }
         }
     }
-    let Some(assets) = assets.get() else {
+    let Some(asset_manager) = assets.get() else {
         return;
     };
     // Step 2: Ask for the previews this frame queued.
     previews::request_preview_snapshots(
         &mut preview_requests,
-        assets,
+        asset_manager,
         &mut snapshot_requests,
         &mut preview_results,
     );
     // Step 3: Ask for the picks this frame queued.
-    let Some(surface_cameras) = surface_cameras.get() else {
+    let Some(surface_camera_bindings) = surface_cameras.get() else {
         return;
     };
     for request in std::mem::take(&mut pick_requests.pending) {
         let entities = picking::build_snapshot(
             &request,
-            assets,
-            surface_cameras,
+            asset_manager,
+            surface_camera_bindings,
             &mut cameras,
             &mut drawables,
             &mut snapshot_requests,

@@ -5,26 +5,27 @@
 //! - Name the four lanes of a quad ([`Lane`]) and hold one value per lane
 //!   ([`Quad`]).
 //! - Answer `dpdx` and `dpdy` the way WGSL does ([`Quad::dpdx`],
-//!   [`Quad::dpdy`]): the difference between a lane and its neighbour in the
-//!   quad, with the neighbour's own value standing in at the quad's edge.
+//!   [`Quad::dpdy`]): the difference across one row and down one column of the
+//!   quad, for every lane, whether or not the triangle covers the lane's
+//!   neighbour.
 //!
 //! # Design
 //!
 //! A GPU shades fragments in 2x2 blocks whether or not the shader asks for
-//! derivatives, because that is the smallest block a neighbour difference can be
-//! taken over. This module is the vocabulary for that block: a generated shader
-//! that calls `dpdx` builds a [`Quad`] from the four pixels' values and asks it
-//! for the difference at its own lane.
+//! derivatives. A neighbour difference needs at least those four pixels, so that
+//! block is the smallest one it can be taken over. This module is the vocabulary
+//! for that block. A generated shader that calls `dpdx` builds a [`Quad`] from
+//! the four pixels' values and asks it for the difference at its own lane.
 //!
 //! The lanes are named in the order a GPU runs them - upper-left, upper-right,
 //! lower-left, lower-right - with `y` growing down the picture, as it does
 //! everywhere in this engine.
 //!
 //! A pixel at the edge of a triangle has no neighbour inside it. The quad still
-//! carries a value for every lane: the neighbour's, repeated, which is what the
-//! hardware reads as a "helper" pixel. A derivative taken there is therefore the
+//! carries a value for every lane: the neighbour's value, repeated. Hardware
+//! calls that a helper pixel. A derivative taken there is therefore the
 //! derivative of the surface the triangle belongs to, not of the pixels the
-//! triangle covers, and the pixel the shader returns for it is thrown away.
+//! triangle covers. The colour the shader returns for that pixel is thrown away.
 
 // =============================================================================
 // Lane
@@ -94,7 +95,8 @@ impl<T> Quad<T> {
     }
 }
 
-/// A value a derivative can be taken of: it knows how to subtract itself.
+/// A value a derivative can be taken of. It can subtract another value of the
+/// same type.
 pub trait Difference: Copy {
     /// `self - other`.
     fn difference(self, other: Self) -> Self;
@@ -148,11 +150,12 @@ impl Difference for crate::Vec4 {
 }
 
 impl<T: Difference> Quad<T> {
-    /// `dpdx` at `lane`: the value one pixel to the right less this one.
+    /// `dpdx` at `lane`: the difference across one row of the quad.
     ///
-    /// The right half of the quad has no pixel to its right, so it takes the
-    /// difference the left half took: a derivative is constant across a quad,
-    /// which is what makes it usable as a single value for the block.
+    /// Every lane answers, so a lane with no pixel to its right takes a
+    /// difference the quad already holds instead of one of its own: `UpperRight`
+    /// the top row's and `LowerRight` the bottom row's. `UpperLeft` and
+    /// `LowerLeft` take the top row's.
     pub fn dpdx(&self, lane: Lane) -> T {
         match lane {
             Lane::UpperLeft | Lane::LowerLeft => self.upper_right.difference(self.upper_left),
@@ -161,10 +164,12 @@ impl<T: Difference> Quad<T> {
         }
     }
 
-    /// `dpdy` at `lane`: the value one pixel below less this one.
+    /// `dpdy` at `lane`: the difference down one column of the quad.
     ///
-    /// The lower half of the quad has no pixel below it, so it takes the
-    /// difference the upper half took, for the same reason [`Self::dpdx`] does.
+    /// Every lane answers, so a lane with no pixel below it takes a difference
+    /// the quad already holds instead of one of its own, the way [`Self::dpdx`]
+    /// does along a row: `LowerLeft` the left column's and `LowerRight` the
+    /// right column's. `UpperLeft` and `UpperRight` take the left column's.
     pub fn dpdy(&self, lane: Lane) -> T {
         match lane {
             Lane::UpperLeft | Lane::UpperRight => self.lower_left.difference(self.upper_left),
@@ -173,8 +178,11 @@ impl<T: Difference> Quad<T> {
         }
     }
 
-    /// The derivative at a lane whose neighbours at the quad's edge are the
-    /// lane itself, which is what a pixel shaded with no neighbour carries.
+    /// `dpdx` at `lane` when `has_right` is true, and zero otherwise.
+    ///
+    /// A pixel with no pixel to its right has nothing to compare itself with, so
+    /// it reports no change rather than a difference taken from the rest of the
+    /// quad.
     pub fn dpdx_or_zero(&self, lane: Lane, has_right: bool) -> T {
         if has_right {
             self.dpdx(lane)
@@ -243,7 +251,7 @@ mod tests {
     /// lane, which is how a shader differentiates something it computed.
     #[test]
     fn a_quad_maps_lane_by_lane() {
-        let doubled = stepped().map(|value, _lane| value * 2.0);
+        let doubled = stepped().map(|lane_value, _lane| lane_value * 2.0);
         assert_eq!(doubled.upper_right, 2.0);
         assert_eq!(doubled.lower_left, 20.0);
     }

@@ -10,10 +10,10 @@
 //!
 //! # Design
 //!
-//! This is the same curve the rendering data crate and the GPU module use, and
-//! the same numbers: the tables are built from the two functions rather than
-//! written out. `pow` comes from `libm`, so a decoded channel is the same bits
-//! on every platform.
+//! This is the same curve, with the same numbers, as the one in the rendering
+//! data crate and the one in the UI renderer's shader. The tables are built from
+//! the two functions rather than written out. `pow` comes from `libm`, so a
+//! decoded channel is the same bits on every platform.
 
 // External crates
 use libm::powf;
@@ -49,6 +49,8 @@ pub fn srgb_to_linear_table<const STEPS: usize>() -> [f32; STEPS] {
 }
 
 /// Encodes every linear step of an `STEPS`-wide channel as sRGB.
+///
+/// Entry `step` is [`linear_to_srgb`] of `step / (STEPS - 1)`.
 pub fn linear_to_srgb_table<const STEPS: usize>() -> [f32; STEPS] {
     let steps = (STEPS.max(2) - 1) as f32;
     core::array::from_fn(|step| linear_to_srgb(step as f32 / steps))

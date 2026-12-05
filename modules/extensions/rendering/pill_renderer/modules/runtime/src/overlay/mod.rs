@@ -1,34 +1,37 @@
-//! Everything the renderer draws over what the chain rendered: the debug lines
-//! on every surface, the editor's chrome (selection outlines, gizmo handles and
-//! the scene grid) on the surfaces the frame marks as editor views, and the
-//! debug labels, which it lays out for the UI painter to draw.
+//! Draws everything that goes on top of the scene, after the project's render
+//! chain has drawn it.
+//!
+//! The overlay draws the debug lines on every surface. On the surfaces the
+//! frame marks as editor views it also draws the editor's chrome: selection
+//! outlines, gizmo handles and the scene grid. Last, it lays the debug labels
+//! out for the UI painter to draw.
 //!
 //! # Responsibilities
 //!
 //! - Build the overlay's pipelines once, beside the chain's ([`Overlay::new`]).
 //! - Record a surface's overlay after its chain: the outline mask and edge,
-//!   the scene grid, the depth-tested and on-top debug lines and the gizmos
-//!   ([`Overlay::record`]).
+//!   the scene grid, the depth-tested, dimmed and on-top debug lines, the
+//!   gizmos and the scene icons ([`Overlay::record`]).
 //! - Lay the debug labels out as a `pill_ui_frame` list over the bitmap font
-//!   ([`label_list`], [`font::texture_set`]); the UI painter draws it, since
-//!   a label is a screen-space textured quad like any UI.
+//!   ([`label_list`], [`font::texture_set`]). The UI painter draws that list,
+//!   because a label is a screen-space textured quad like any UI element.
 //!
 //! # Design
 //!
-//! None of this goes through the chain: a project's chain decides how its
-//! scene looks, and an outline or a debug line has to look the same whatever
-//! the chain is. The overlay draws after the chain into the same surface view,
-//! reading the depth buffer the chain's geometry passes left, so geometry in
+//! None of this goes through the chain. A project's chain decides how its
+//! scene looks, but an outline or a debug line has to look the same whatever
+//! the chain is. The overlay draws after the chain into the same surface view
+//! and reads the depth buffer the chain's geometry passes left, so geometry in
 //! front of a depth-tested line hides it. The mask pass draws the frame's
-//! instances straight from the instance buffer the chain already uploaded, so a
-//! queue position is an instance index there too.
+//! instances straight from the instance buffer the chain already uploaded, so
+//! a queue position is also an instance index there.
 //!
-//! Lines, gizmo triangles and the outline are anti-aliased without
-//! multisampling: each primitive is projected on the processor, widened in
-//! screen space by a pixel of feather, and its fragment shader fades that
-//! band back down to the edge the shape really has. Multisampling would cost
-//! every surface of every frontend; this costs only the overlay's own
-//! primitives.
+//! Lines and gizmo triangles are anti-aliased without multisampling. Their
+//! corners are projected on the processor, each shape is widened in screen
+//! space by its feather, and the shape's fragment shader fades that band back
+//! down to the edge the shape really has. The outline fades the outermost
+//! pixel of the band it traces around the mask. Multisampling would cost every
+//! surface of every frontend; this costs only the overlay's own primitives.
 
 // Standard library
 use std::collections::HashSet;
@@ -79,14 +82,22 @@ const LINE_QUAD_SIDES: [f32; 6] = [1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
 /// How far a gizmo triangle's corners are pushed out, in pixels, so its
 /// anti-aliasing has a band to fade in.
 const TRIANGLE_FEATHER: f32 = 1.0;
+/// The corner order of a point quad, as `point_quad` returns its six corners:
+/// top-left, top-right, bottom-right, top-left, bottom-right, bottom-left.
+const ICON_QUAD_CORNERS: [usize; 6] = [0, 1, 2, 0, 2, 3];
+/// How far past the icon's own size its quad reaches, in pixels, so the sheet's
+/// edge texels are not clipped by the sampling.
+const ICON_FEATHER: f32 = 0.5;
 
 // =============================================================================
 // Vertex and Uniform Types
 // =============================================================================
 
-/// A line vertex after projection: the corner of the line's quad, its colour,
-/// and how far in pixels it sits from the line's centre (negative on the other
-/// side). The fragment shader turns that distance into coverage.
+/// One corner of a line's quad after projection.
+///
+/// It carries the clip-space position, the colour, and how far in pixels the
+/// corner sits from the line's centre (negative on the other side). The
+/// fragment shader turns that distance into coverage.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct LineVertex {
@@ -95,12 +106,14 @@ struct LineVertex {
     across_pixels: f32,
     /// Whether the fragment shader drops every other pixel of this line, which
     /// is how a dimmed drawing reads as being behind the geometry.
-    hidden: f32,
+    checker: f32,
 }
 
-/// A gizmo-triangle vertex after projection: the corner pushed out by the
-/// feather, its colour, and the barycentric coordinate of the corner it stands
-/// for. The fragment shader turns that coordinate into edge coverage.
+/// One corner of a gizmo triangle after projection, pushed out by the feather.
+///
+/// It carries the corner's colour and a weight for each corner of the triangle
+/// (barycentric coordinates), which the fragment shader uses to measure how far
+/// the pixel is from the triangle's real edges.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct TriangleVertex {
@@ -109,10 +122,11 @@ struct TriangleVertex {
     barycentric: [f32; 3],
 }
 
-/// A gizmo-point vertex after projection: the corner of the screen-aligned
-/// quad, its colour, the corner's offset from the point's centre in pixels,
-/// the point's half size in pixels, and the silhouette it draws as. The
-/// fragment shader tests each pixel sample against the shape.
+/// One corner of a gizmo point's screen-aligned quad after projection.
+///
+/// It carries the corner's colour, the corner's offset from the point's centre
+/// in pixels, the point's half size in pixels, and the silhouette it draws as.
+/// The fragment shader tests each pixel sample against that shape.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct PointVertex {
@@ -141,8 +155,8 @@ struct GridParameters {
     viewport: [f32; 4],
 }
 
-/// A vertex of one scene icon: where it lands, the sheet texel it samples and
-/// the style it is drawn in.
+/// One corner of a scene icon's quad after projection: the spot on the icon
+/// sheet it samples and the style it is drawn in.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct IconVertex {
@@ -151,80 +165,7 @@ struct IconVertex {
     tint: [f32; 4],
     /// The style: `x` the brightness, `y` the shape (`0` a sheet cell, `1` the
     /// plain dot).
-    parameters: [f32; 4],
-}
-
-/// The corner order of a point quad, as `point_quad` returns its six corners:
-/// top-left, top-right, bottom-right, top-left, bottom-right, bottom-left.
-const ICON_QUAD_CORNERS: [usize; 6] = [0, 1, 2, 0, 2, 3];
-
-/// How far past the icon's own size its quad reaches, in pixels, so the sheet's
-/// edge texels are not clipped by the sampling.
-const ICON_FEATHER: f32 = 0.5;
-
-/// The icon quads of one surface as vertices: the depth-tested list and the
-/// covered one.
-///
-/// The covered list is the same drawing with the tint muted by
-/// [`HiddenLook`]'s brightness, queued for the pass that keeps what the scene is
-/// in front of - the same treatment a [`DebugDepth::Dimmed`] line gets, from the
-/// same numbers.
-fn icon_vertices(
-    icons: &[IconQuad],
-    view_projection: &pill_core::math::Matrix4f,
-    viewport_size: (f32, f32),
-) -> (Vec<IconVertex>, Vec<IconVertex>) {
-    let mut tested = Vec::new();
-    let mut dimmed = Vec::new();
-    if icons.is_empty() {
-        return (tested, dimmed);
-    }
-    let hidden = HiddenLook::default();
-    let brightness = hidden.brightness.clamp(0.0, 1.0);
-    for quad in icons {
-        let Some(corners) = pill_rendering_core::projection::point_quad(
-            quad.world_position,
-            quad.size_pixels,
-            view_projection,
-            viewport_size,
-            ICON_FEATHER,
-        ) else {
-            continue;
-        };
-        let (uv, shape) = match quad.shape {
-            IconShape::Sheet => (
-                [
-                    [quad.uv[0], quad.uv[1]],
-                    [quad.uv[2], quad.uv[1]],
-                    [quad.uv[2], quad.uv[3]],
-                    [quad.uv[0], quad.uv[3]],
-                ],
-                0.0,
-            ),
-            IconShape::Dot => ([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 1.0),
-        };
-        let push = |list: &mut Vec<IconVertex>, tint: [f32; 4]| {
-            for (index, clip_position) in corners.iter().enumerate() {
-                list.push(IconVertex {
-                    clip_position: *clip_position,
-                    uv: uv[ICON_QUAD_CORNERS[index]],
-                    tint,
-                    parameters: [quad.brightness, shape, 0.0, 0.0],
-                });
-            }
-        };
-        push(&mut tested, quad.tint);
-        push(
-            &mut dimmed,
-            [
-                quad.tint[0] * brightness,
-                quad.tint[1] * brightness,
-                quad.tint[2] * brightness,
-                quad.tint[3],
-            ],
-        );
-    }
-    (tested, dimmed)
+    style_parameters: [f32; 4],
 }
 
 /// A vertex on its way to the screen, as `pill_rendering_core` names it: its
@@ -265,13 +206,13 @@ pub(crate) struct OverlayFrame<'a> {
     pub viewport: RenderViewport,
     /// The camera the surface was drawn through.
     pub camera: &'a RendererCamera,
-    /// The frame.
+    /// The render frame this surface draws its overlay from.
     pub frame: &'a RenderFrame,
     /// The frame's queue: queue position is instance index.
     pub render_queue: &'a [RenderQueueItem],
     /// The instance buffer the chain drew from.
     pub instance_buffer: &'a wgpu::Buffer,
-    /// The meshes the queue names.
+    /// The storage the queue's meshes are fetched from.
     pub storage: &'a RendererResourceStorage,
     /// The scene icons this surface shows, in the editor's own order.
     pub icons: &'a [IconQuad],
@@ -328,13 +269,17 @@ macro_rules! attributes {
 }
 
 impl Overlay {
-    /// Creates every overlay pipeline, for a surface drawn in `color_format`
-    /// whose geometry writes `depth_format`. Every pipeline that reads the
-    /// camera binds `camera_bind_group_layout` at group 0.
+    /// Creates every overlay pipeline.
+    ///
+    /// `color_format` is the format of the surface the overlay draws into, and
+    /// `depth_format` is the format of the depth buffer the scene's geometry
+    /// writes. Every pipeline that reads the camera binds
+    /// `camera_bind_group_layout` at group 0.
     ///
     /// # Errors
     ///
-    /// Returns [`RendererError::Other`] when wgpu refuses a shader or pipeline.
+    /// Returns [`RendererError::Other`] when wgpu reports an error while the
+    /// pipelines are created.
     pub fn new(
         device: &wgpu::Device,
         color_format: wgpu::TextureFormat,
@@ -493,36 +438,36 @@ impl Overlay {
             ..Default::default()
         });
 
-        let line_vertex = wgpu::VertexBufferLayout {
+        let line_vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: attributes![0 => Float32x4, 1 => Float32x4, 2 => Float32, 3 => Float32],
         };
-        let triangle_vertex = wgpu::VertexBufferLayout {
+        let triangle_vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<TriangleVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: attributes![0 => Float32x4, 1 => Float32x4, 2 => Float32x3],
         };
-        let point_vertex = wgpu::VertexBufferLayout {
+        let point_vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<PointVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: attributes![
                 0 => Float32x4, 1 => Float32x4, 2 => Float32x2, 3 => Float32, 4 => Uint32
             ],
         };
-        let icon_vertex = wgpu::VertexBufferLayout {
+        let icon_vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<IconVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: attributes![0 => Float32x4, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4],
         };
         // A mesh position, from the mesh's own vertex buffer, and the
         // instance's model rows from the chain's instance buffer.
-        let mesh_position = wgpu::VertexBufferLayout {
+        let mesh_position_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<MeshVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: attributes![0 => Float32x3],
         };
-        let mesh_buffers = [mesh_position, Instance::data_layout_descriptor()];
+        let mesh_buffers = [mesh_position_layout, Instance::data_layout_descriptor()];
 
         let blended = Some(wgpu::ColorTargetState {
             format: color_format,
@@ -536,9 +481,10 @@ impl Overlay {
         });
         let tested = depth_state(depth_format, wgpu::CompareFunction::LessEqual, false);
         let on_top = depth_state(depth_format, wgpu::CompareFunction::Always, false);
-        // A drawing that shows through geometry is drawn where the scene is
-        // nearer, so it is the pixels the scene covers that it lands on; the
-        // fragment shader mutes them and drops every other one.
+        // A drawing that shows through geometry is drawn only where the scene
+        // is nearer than it is, which is exactly the pixels the scene covers.
+        // The vertices carry a muted colour and the fragment shader drops every
+        // other pixel.
         let dimmed = depth_state(depth_format, wgpu::CompareFunction::Greater, false);
         // The grid is pinned to the far plane, so its own compare keeps it
         // behind the chain's geometry and lets it show everywhere else.
@@ -594,10 +540,10 @@ impl Overlay {
             color_target,
             depth_stencil,
         };
-        let line_buffers = std::slice::from_ref(&line_vertex);
-        let triangle_buffers = std::slice::from_ref(&triangle_vertex);
-        let point_buffers = std::slice::from_ref(&point_vertex);
-        let icon_buffers = std::slice::from_ref(&icon_vertex);
+        let line_buffers = std::slice::from_ref(&line_vertex_layout);
+        let triangle_buffers = std::slice::from_ref(&triangle_vertex_layout);
+        let point_buffers = std::slice::from_ref(&point_vertex_layout);
+        let icon_buffers = std::slice::from_ref(&icon_vertex_layout);
         let icon_tested_pipeline = pipeline(PipelineDescription {
             label: "overlay_icons_tested",
             pipeline_layout: &icon_pipeline_layout,
@@ -732,8 +678,8 @@ impl Overlay {
         }
     }
 
-    /// Creates the targets a surface of `width` by `height` draws its overlay
-    /// into.
+    /// Creates the overlay targets for a surface `width` pixels wide and
+    /// `height` pixels tall.
     ///
     /// They are made when the surface is attached or resized, so the overlay's
     /// targets follow the surface they are sized to rather than a cache keyed
@@ -785,20 +731,20 @@ impl Overlay {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        sheet: &UiTexture,
+        icon_sheet: &UiTexture,
     ) {
         if self
             .icon_sheet
             .as_ref()
-            .is_some_and(|(revision, _)| *revision == sheet.revision)
+            .is_some_and(|(revision, _)| *revision == icon_sheet.revision)
         {
             return;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("overlay_icon_sheet"),
             size: wgpu::Extent3d {
-                width: sheet.width.max(1),
-                height: sheet.height.max(1),
+                width: icon_sheet.width.max(1),
+                height: icon_sheet.height.max(1),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -815,15 +761,15 @@ impl Overlay {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &sheet.pixels,
+            &icon_sheet.pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(sheet.width * 4),
-                rows_per_image: Some(sheet.height),
+                bytes_per_row: Some(icon_sheet.width * 4),
+                rows_per_image: Some(icon_sheet.height),
             },
             wgpu::Extent3d {
-                width: sheet.width.max(1),
-                height: sheet.height.max(1),
+                width: icon_sheet.width.max(1),
+                height: icon_sheet.height.max(1),
                 depth_or_array_layers: 1,
             },
         );
@@ -842,11 +788,12 @@ impl Overlay {
                 },
             ],
         });
-        self.icon_sheet = Some((sheet.revision, bind_group));
+        self.icon_sheet = Some((icon_sheet.revision, bind_group));
     }
 
-    /// Records one surface's overlay after its chain: the outlines, the scene
-    /// grid, the debug lines and the gizmos into the surface.
+    /// Records one surface's overlay after its chain has drawn: the outlines,
+    /// the scene grid, the debug lines, the gizmos and the scene icons, all into
+    /// that surface.
     pub fn record(
         &mut self,
         device: &wgpu::Device,
@@ -864,7 +811,7 @@ impl Overlay {
         let editor_view = frame
             .editor_views
             .contains(&pill_renderer_api::SurfaceId(overlay_frame.surface));
-        let outlined_positions = if editor_view {
+        let outlined_queue_positions = if editor_view {
             outlined_queue_positions(frame, overlay_frame.render_queue)
         } else {
             Vec::new()
@@ -872,31 +819,31 @@ impl Overlay {
         // The scene grid, when the frame asked for one on this surface. The
         // editor draws it on the viewports bound to a view; a game's surface
         // never draws one.
-        let grid = if editor_view {
+        let grid_cell_size = if editor_view {
             frame.grid_cell_size
         } else {
             None
         };
         if frame.debug.is_empty()
-            && outlined_positions.is_empty()
-            && grid.is_none()
+            && outlined_queue_positions.is_empty()
+            && grid_cell_size.is_none()
             && overlay_frame.icons.is_empty()
         {
             return;
         }
 
-        // Step 2: Prepare the pass inputs: the outline mask, the outline and
-        // grid uniforms, and the vertex buffers.
-        if !outlined_positions.is_empty() {
-            self.record_outline_mask(encoder, targets, &overlay_frame, &outlined_positions);
-            let parameters = OutlineParameters {
+        // Step 2: Prepare the pass inputs. That means the outline mask, the
+        // outline and grid uniforms, and the vertex buffers.
+        if !outlined_queue_positions.is_empty() {
+            self.record_outline_mask(encoder, targets, &overlay_frame, &outlined_queue_positions);
+            let outline_parameters = OutlineParameters {
                 color: frame.outlines.color,
                 outline_settings: [OUTLINE_WIDTH, 0.0, 0.0, 0.0],
             };
             queue.write_buffer(
                 &self.outline_parameters_buffer,
                 0,
-                bytemuck::bytes_of(&parameters),
+                bytemuck::bytes_of(&outline_parameters),
             );
         }
 
@@ -951,7 +898,7 @@ impl Overlay {
             .write(device, queue, bytemuck::cast_slice(&icon_dimmed))
             .cloned();
 
-        let draws_into_surface = !outlined_positions.is_empty()
+        let draws_into_surface = !outlined_queue_positions.is_empty()
             || tested_buffer.is_some()
             || dimmed_buffer.is_some()
             || on_top_buffer.is_some()
@@ -959,12 +906,11 @@ impl Overlay {
             || points_buffer.is_some()
             || icon_tested_buffer.is_some()
             || icon_dimmed_buffer.is_some()
-            || grid.is_some();
-        // What this surface's icons came to, logged once per change: the
-        // evidence that the editor's marks reached the scene's depth. Both
-        // lists hold every quad - the depth buffer decides per pixel which of
-        // the two a fragment belongs to - so the count of what was drawn is the
-        // whole of what a log can say about them.
+            || grid_cell_size.is_some();
+        // The icon counts for this surface, logged once whenever they change.
+        // Both lists hold every quad, because the depth buffer decides per
+        // pixel which pass a fragment belongs to, so a count is all a log can
+        // say about them.
         let icon_report = (
             icon_tested_count / 6,
             icon_dimmed_count / 6,
@@ -972,19 +918,19 @@ impl Overlay {
         );
         if icon_report.0 > 0 && self.logged_icons != Some(icon_report) {
             self.logged_icons = Some(icon_report);
-            let sheet = self.icon_sheet.is_some();
+            let has_icon_sheet = self.icon_sheet.is_some();
             pill_core::info!(
                 target: telemetry_target::RENDERING,
                 surface = overlay_frame.surface,
                 drawn = icon_report.0,
                 covered = icon_report.1,
-                sheet,
+                sheet = has_icon_sheet,
                 "icon quads"
             );
         }
-        if let Some(grid_cell_size) = grid {
-            let parameters = GridParameters {
-                cell_size: [grid_cell_size, 0.0, 0.0, 0.0],
+        if let Some(cell_size) = grid_cell_size {
+            let grid_parameters = GridParameters {
+                cell_size: [cell_size, 0.0, 0.0, 0.0],
                 viewport: [
                     overlay_frame.viewport.x as f32,
                     overlay_frame.viewport.y as f32,
@@ -995,7 +941,7 @@ impl Overlay {
             queue.write_buffer(
                 &self.grid_parameters_buffer,
                 0,
-                bytemuck::bytes_of(&parameters),
+                bytemuck::bytes_of(&grid_parameters),
             );
         }
         // Step 3: Draw the overlay into the surface.
@@ -1026,7 +972,7 @@ impl Overlay {
             set_viewport(&mut pass, overlay_frame.viewport);
             // The grid first: it is the scene's floor, and every other overlay
             // primitive is drawn over it.
-            if grid.is_some() {
+            if grid_cell_size.is_some() {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.set_bind_group(0, &overlay_frame.camera.bind_group, &[]);
                 pass.set_bind_group(1, &self.grid_bind_group, &[]);
@@ -1034,7 +980,7 @@ impl Overlay {
             }
             // Outlines first, so a debug line drawn over a selected entity
             // stays visible.
-            if !outlined_positions.is_empty() {
+            if !outlined_queue_positions.is_empty() {
                 pass.set_pipeline(&self.outline_edge_pipeline);
                 pass.set_bind_group(0, &targets.outline_bind_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -1066,8 +1012,8 @@ impl Overlay {
             // editor drew at the same place. Both lists sample the sheet the
             // editor published; a surface whose icons arrived before any sheet
             // did draws none.
-            if let Some((_, sheet)) = &self.icon_sheet {
-                pass.set_bind_group(1, sheet, &[]);
+            if let Some((_, icon_sheet_bind_group)) = &self.icon_sheet {
+                pass.set_bind_group(1, icon_sheet_bind_group, &[]);
                 for (pipeline, buffer, count) in [
                     (
                         &self.icon_tested_pipeline,
@@ -1147,15 +1093,16 @@ struct PipelineDescription<'a> {
 // Free Functions
 // =============================================================================
 
-/// A depth state that reads `format` with `compare`, writing when `write`.
+/// A depth state that reads `format` with `compare`, writing when
+/// `writes_depth`.
 fn depth_state(
     format: wgpu::TextureFormat,
     compare: wgpu::CompareFunction,
-    write: bool,
+    writes_depth: bool,
 ) -> wgpu::DepthStencilState {
     wgpu::DepthStencilState {
         format,
-        depth_write_enabled: Some(write),
+        depth_write_enabled: Some(writes_depth),
         depth_compare: Some(compare),
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
@@ -1224,20 +1171,20 @@ fn outlined_queue_positions(frame: &RenderFrame, render_queue: &[RenderQueueItem
 fn draw_queue_positions(
     pass: &mut wgpu::RenderPass,
     overlay_frame: &OverlayFrame,
-    positions: impl Iterator<Item = u32>,
+    queue_positions: impl Iterator<Item = u32>,
 ) {
     let mut bound_mesh: Option<(RendererMeshHandle, u32)> = None;
     let mut queue_position_run: Option<std::ops::Range<u32>> = None;
-    for position in positions {
-        let Some(item) = overlay_frame.render_queue.get(position as usize) else {
+    for queue_position in queue_positions {
+        let Some(queue_item) = overlay_frame.render_queue.get(queue_position as usize) else {
             continue;
         };
-        let mesh_handle = item.mesh;
-        let continues = bound_mesh.is_some_and(|(bound, _)| bound == mesh_handle)
+        let mesh_handle = queue_item.mesh;
+        let run_continues = bound_mesh.is_some_and(|(bound, _)| bound == mesh_handle)
             && queue_position_run
                 .as_ref()
-                .is_some_and(|run| run.end == position);
-        if continues {
+                .is_some_and(|run| run.end == queue_position);
+        if run_continues {
             if let Some(run) = &mut queue_position_run {
                 run.end += 1;
             }
@@ -1255,16 +1202,81 @@ fn draw_queue_positions(
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             bound_mesh = Some((mesh_handle, mesh.index_count));
         }
-        queue_position_run = Some(position..position + 1);
+        queue_position_run = Some(queue_position..queue_position + 1);
     }
     if let (Some((_, index_count)), Some(run)) = (bound_mesh, queue_position_run) {
         pass.draw_indexed(0..index_count, 0, run);
     }
 }
 
-/// The frame's debug lines and gizmo lines as screen-space quads, split into
-/// the lines the scene's depth hides, the lines that show through it in the
-/// muted look, and the lines drawn on top.
+/// Turns one surface's icon quads into vertices, in two lists: the depth-tested
+/// one and the covered one.
+///
+/// The covered list is the same drawing with the tint muted by
+/// [`HiddenLook`]'s brightness. It is drawn by the pass that keeps only the
+/// pixels the scene is in front of, the same treatment a [`DebugDepth::Dimmed`]
+/// line gets, from the same numbers.
+fn icon_vertices(
+    icons: &[IconQuad],
+    view_projection: &pill_core::math::Matrix4f,
+    viewport_size: (f32, f32),
+) -> (Vec<IconVertex>, Vec<IconVertex>) {
+    let mut tested = Vec::new();
+    let mut dimmed = Vec::new();
+    if icons.is_empty() {
+        return (tested, dimmed);
+    }
+    let hidden = HiddenLook::default();
+    let brightness = hidden.brightness.clamp(0.0, 1.0);
+    for quad in icons {
+        let Some(corners) = pill_rendering_core::projection::point_quad(
+            quad.world_position,
+            quad.size_pixels,
+            view_projection,
+            viewport_size,
+            ICON_FEATHER,
+        ) else {
+            continue;
+        };
+        let (uv, shape) = match quad.shape {
+            IconShape::Sheet => (
+                [
+                    [quad.uv[0], quad.uv[1]],
+                    [quad.uv[2], quad.uv[1]],
+                    [quad.uv[2], quad.uv[3]],
+                    [quad.uv[0], quad.uv[3]],
+                ],
+                0.0,
+            ),
+            IconShape::Dot => ([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], 1.0),
+        };
+        let push_quad = |vertices: &mut Vec<IconVertex>, tint: [f32; 4]| {
+            for (index, clip_position) in corners.iter().enumerate() {
+                vertices.push(IconVertex {
+                    clip_position: *clip_position,
+                    uv: uv[ICON_QUAD_CORNERS[index]],
+                    tint,
+                    style_parameters: [quad.brightness, shape, 0.0, 0.0],
+                });
+            }
+        };
+        push_quad(&mut tested, quad.tint);
+        push_quad(
+            &mut dimmed,
+            [
+                quad.tint[0] * brightness,
+                quad.tint[1] * brightness,
+                quad.tint[2] * brightness,
+                quad.tint[3],
+            ],
+        );
+    }
+    (tested, dimmed)
+}
+
+/// Turns the frame's debug lines and gizmo lines into screen-space quads. The
+/// result is three lists: the ones the scene's depth hides, the ones that show
+/// through the scene in a muted look, and the ones drawn on top.
 ///
 /// Each quad is the segment widened by the line's half width plus its feather
 /// on each side. Every corner carries its distance from the line's centre, so
@@ -1283,7 +1295,7 @@ fn line_vertices(
                      start: [f32; 3],
                      end: [f32; 3],
                      color: [f32; 4],
-                     hidden: f32| {
+                     checker: f32| {
         let Some(quad) = line_quad(start, end, view_projection, viewport_size, offset) else {
             return;
         };
@@ -1292,7 +1304,7 @@ fn line_vertices(
                 clip_position,
                 color,
                 across_pixels: side * offset,
-                hidden,
+                checker,
             });
         }
     };
@@ -1314,10 +1326,10 @@ fn line_vertices(
                 push_line(&mut tested, line.start, line.end, line.color, 0.0);
             }
             DebugDepth::Dimmed { hidden } => {
-                // The part in front of the geometry keeps the line's colour, and
-                // the part the geometry covers is drawn too, muted - the same
-                // vertices, under the pipeline that keeps what the scene is in
-                // front of.
+                // The part in front of the geometry keeps the line's colour.
+                // The part the geometry covers is drawn as well, muted, from
+                // the same vertices, under the pipeline that keeps only the
+                // pixels the scene is in front of.
                 push_line(&mut tested, line.start, line.end, line.color, 0.0);
                 let checker = if hidden.checker { 1.0 } else { 0.0 };
                 push_line(
@@ -1353,11 +1365,11 @@ fn triangle_vertices(
     }
     let mut vertices = Vec::new();
     for triangle in &debug_frame.gizmo_triangles {
-        let corners = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let barycentric_corners = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let polygon: Vec<ClipVertex> = triangle
             .corners
             .iter()
-            .zip(corners)
+            .zip(barycentric_corners)
             .map(|(corner, barycentric)| {
                 let clip_position = (*view_projection
                     * glam::Vec4::new(corner[0], corner[1], corner[2], 1.0))
@@ -1411,7 +1423,7 @@ fn point_vertices(
         let half_size_pixels = point.size_pixels.max(1.0) * 0.5;
         // The quad's corners in order, as offsets from the centre: two
         // triangles sharing the diagonal.
-        let corners = [
+        let corner_offsets = [
             [-half_size_pixels, -half_size_pixels],
             [half_size_pixels, -half_size_pixels],
             [half_size_pixels, half_size_pixels],
@@ -1424,7 +1436,7 @@ fn point_vertices(
             GizmoPointShape::Square => 1,
             GizmoPointShape::Diamond => 2,
         };
-        for (clip_position, offset_pixels) in quad.into_iter().zip(corners) {
+        for (clip_position, offset_pixels) in quad.into_iter().zip(corner_offsets) {
             vertices.push(PointVertex {
                 clip_position,
                 color: point.color,
@@ -1540,9 +1552,9 @@ mod tests {
         assert_eq!(on_top.len(), 12, "the on-top line and the gizmo line");
     }
 
-    /// A line that shows through geometry becomes three vertex sets: the part in
-    /// front, the muted part behind it, and the check flag that marks the
-    /// latter.
+    /// A line that shows through geometry becomes two vertex lists: the part in
+    /// front and the muted part behind it. The check flag that marks the second
+    /// list is written into each of its vertices.
     #[test]
     fn a_dimmed_line_draws_its_hidden_part_in_the_muted_look() {
         let mut draw = pill_renderer_api::DebugDraw::new(true);
@@ -1562,7 +1574,7 @@ mod tests {
         assert_eq!(tested.len(), 6, "the visible part keeps the line's colour");
         assert_eq!(dimmed.len(), 6, "the covered part is drawn too");
         assert!(on_top.is_empty());
-        assert_eq!(dimmed[0].hidden, 1.0, "the covered part is checkered");
+        assert_eq!(dimmed[0].checker, 1.0, "the covered part is checkered");
         assert!(
             dimmed[0].color[0] < tested[0].color[0],
             "the covered part is muted"
@@ -1596,8 +1608,14 @@ mod tests {
             [0.5, 0.75],
             "the far corner samples the cell's right edge at its bottom"
         );
-        assert_eq!(tested[0].parameters[0], 1.0, "the brightness it carried");
-        assert_eq!(tested[0].parameters[1], 0.0, "a sheet cell, not the dot");
+        assert_eq!(
+            tested[0].style_parameters[0], 1.0,
+            "the brightness it carried"
+        );
+        assert_eq!(
+            tested[0].style_parameters[1], 0.0,
+            "a sheet cell, not the dot"
+        );
         let brightness = HiddenLook::default().brightness.clamp(0.0, 1.0);
         assert!((dimmed[0].tint[0] - 0.8 * brightness).abs() < 1e-6);
         assert!(
@@ -1626,9 +1644,12 @@ mod tests {
         };
         let (tested, dimmed) = icon_vertices(&[dot], &projection, (100.0, 100.0));
         assert_eq!(tested.len(), 6, "the dot is one quad");
-        assert_eq!(tested[0].parameters[1], 1.0, "the shader draws the dot");
         assert_eq!(
-            tested[0].parameters[0], 0.8,
+            tested[0].style_parameters[1], 1.0,
+            "the shader draws the dot"
+        );
+        assert_eq!(
+            tested[0].style_parameters[0], 0.8,
             "at the brightness it was sent"
         );
         assert_eq!(dimmed.len(), 6, "and it is depth-tested like a sheet cell");
@@ -1637,10 +1658,10 @@ mod tests {
             world_position: [0.0, 0.0, 2.0],
             ..dot
         };
-        let (hidden, hidden_dimmed) = icon_vertices(&[behind], &projection, (100.0, 100.0));
-        assert!(hidden.is_empty() && hidden_dimmed.is_empty());
-        let (none, none_dimmed) = icon_vertices(&[], &projection, (100.0, 100.0));
-        assert!(none.is_empty() && none_dimmed.is_empty());
+        let (behind_tested, behind_dimmed) = icon_vertices(&[behind], &projection, (100.0, 100.0));
+        assert!(behind_tested.is_empty() && behind_dimmed.is_empty());
+        let (empty_tested, empty_dimmed) = icon_vertices(&[], &projection, (100.0, 100.0));
+        assert!(empty_tested.is_empty() && empty_dimmed.is_empty());
     }
 
     /// A surface that is not an editor view draws the project's own debug
@@ -1740,13 +1761,13 @@ mod tests {
             "{moved_x} {moved_y} vs {raw_x} {raw_y}"
         );
 
-        let mut behind = pill_renderer_api::DebugDraw::new(true);
-        behind.gizmo_triangle(
+        let mut behind_draw = pill_renderer_api::DebugDraw::new(true);
+        behind_draw.gizmo_triangle(
             [[-1.0, -1.0, 5.0], [1.0, -1.0, 5.0], [0.0, 1.0, 5.0]],
             [1.0, 1.0, 1.0, 1.0],
             7,
         );
-        let behind = behind.collect_frame(0.016);
+        let behind = behind_draw.collect_frame(0.016);
         assert!(triangle_vertices(&behind, &projection, (100.0, 100.0), true).is_empty());
     }
 
@@ -1782,7 +1803,7 @@ mod tests {
 
     /// A device and queue without a surface, forcing the platform's fallback
     /// adapter (WARP on Windows) so the test runs without a GPU. Returns `None`
-    /// when the machine offers no adapter at all.
+    /// when the machine offers no adapter, or no device for it.
     async fn windowless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
@@ -1943,19 +1964,23 @@ mod tests {
         };
 
         // Linear 0.5 and 0.25 encode to sRGB 188 and 137.
-        let text = pixel(5, 1);
-        let expected = [188, 137, 255, 255];
-        for (channel, (got, want)) in text.iter().zip(expected).enumerate() {
+        let text_pixel = pixel(5, 1);
+        let expected_text_pixel = [188, 137, 255, 255];
+        for (channel, (got, want)) in text_pixel.iter().zip(expected_text_pixel).enumerate() {
             assert!(
                 got.abs_diff(want) <= 1,
-                "text channel {channel}: {text:?} vs {expected:?}"
+                "text channel {channel}: {text_pixel:?} vs {expected_text_pixel:?}"
             );
         }
-        let shadow = pixel(7, 8);
-        assert_eq!(&shadow[..3], &[0, 0, 0], "the shadow is black: {shadow:?}");
+        let shadow_pixel = pixel(7, 8);
+        assert_eq!(
+            &shadow_pixel[..3],
+            &[0, 0, 0],
+            "the shadow is black: {shadow_pixel:?}"
+        );
         assert!(
-            shadow[3].abs_diff(217) <= 1,
-            "the shadow is 85% opaque: {shadow:?}"
+            shadow_pixel[3].abs_diff(217) <= 1,
+            "the shadow is 85% opaque: {shadow_pixel:?}"
         );
         assert_eq!(pixel(20, 20), [0, 0, 0, 0], "nothing outside the label");
     }

@@ -11,10 +11,10 @@
 //!
 //! # Design
 //!
-//! A built-in shader is an ordinary asset: its slots, its bindings and the guid
-//! a material file names live in the meta beside the source. The only thing
-//! that makes it built in is that the engine imports it without anyone asking,
-//! so a renderer can draw the material that names it.
+//! A built-in shader is an ordinary asset. Its slots, its bindings and the guid
+//! a material file names all live in the meta beside the source. What makes it
+//! built in is that the engine imports it without anyone asking, so a renderer
+//! can draw the material that names it.
 //!
 //! The installers are idempotent. A reload calls them again on every
 //! generation, and a store that already holds an asset hands back the one it
@@ -33,7 +33,7 @@ pub mod pbr_pipeline;
 /// The post-processing passes the PBR frame composes.
 #[cfg(feature = "wgsl")]
 pub mod post_processing;
-/// The built-in lit pipeline, the fallback a project can opt into.
+/// The simple lit chain a project can opt into.
 #[cfg(feature = "wgsl")]
 pub mod simple_pipeline;
 /// The sky pass drawn where the lit pass wrote nothing.
@@ -55,9 +55,8 @@ pub mod skybox;
 /// was imported from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShaderSourceRecord {
-    /// The name the shader asset is stored under. That is the path of the
-    /// `.hlsl` source it was imported from, because an imported asset is named
-    /// after the path it came from.
+    /// The name the shader asset is stored under. An imported asset takes its
+    /// name from the path of the `.hlsl` source it came from.
     pub shader_asset_name: &'static str,
     /// Its vertex stage.
     pub vertex_path: &'static str,
@@ -88,9 +87,9 @@ pub fn all_shader_sources() -> impl Iterator<Item = &'static ShaderSourceRecord>
 /// already holds.
 ///
 /// `relative_path` is the `.hlsl` source, relative to this crate's `res/`. The
-/// settings come from the `.hlsl.meta` beside it, so the slots, the bindings
-/// and the guid are declared once, next to the source, exactly as a project's
-/// shader declares them.
+/// settings come from the `.hlsl.meta` beside it. The slots, the bindings and
+/// the guid are therefore declared once, next to the source, exactly as a
+/// project's shader declares them.
 ///
 /// # Errors
 ///
@@ -138,9 +137,10 @@ mod tests {
     /// Every record names a shader the pipelines really install, and the two
     /// cooked files it points at are the ones its stages came from.
     ///
-    /// This keeps the table and the installs in step. A record whose paths
-    /// moved would send an edited file nowhere, and a meta naming a different
-    /// vertex stage would show up here, not as a shader that draws wrong.
+    /// This makes the table agree with what the installers really do. If a
+    /// record's paths moved, an edited file would no longer find its asset; if
+    /// the meta named a different vertex stage, this test would fail instead of
+    /// a shader drawing wrong.
     #[test]
     fn every_shader_source_record_matches_an_installed_shader() {
         let mut engine = Engine::new();
@@ -160,15 +160,15 @@ mod tests {
             let shader = assets
                 .get_by_name::<Shader>(record.shader_asset_name)
                 .unwrap_or_else(|| panic!("{} is not installed", record.shader_asset_name));
-            for path in [record.vertex_path, record.fragment_path] {
-                let file_text = std::fs::read_to_string(resources_directory.join(path))
-                    .unwrap_or_else(|error| panic!("{path}: {error}"));
-                let stage = if path == record.vertex_path {
+            for stage_path in [record.vertex_path, record.fragment_path] {
+                let file_text = std::fs::read_to_string(resources_directory.join(stage_path))
+                    .unwrap_or_else(|error| panic!("{stage_path}: {error}"));
+                let stage_wgsl = if stage_path == record.vertex_path {
                     &shader.vertex_wgsl
                 } else {
                     &shader.fragment_wgsl
                 };
-                assert_eq!(stage, &file_text, "{}", record.shader_asset_name);
+                assert_eq!(stage_wgsl, &file_text, "{}", record.shader_asset_name);
             }
         }
     }

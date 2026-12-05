@@ -39,11 +39,11 @@ pub use pill_renderer_api::error::{ErrorContext, RendererError, Result};
 
 /// The report of the device loss this image has seen, if any.
 ///
-/// This is module state rather than a renderer field because the loss arrives
-/// on a driver thread, and the renderer that has to act on it is the one this
-/// image built. A reload gives a fresh image with a fresh static, which is
-/// correct: the replacement renderer creates its own device.
-static DEVICE_LOSS: Mutex<Option<String>> = Mutex::new(None);
+/// This is module state rather than a renderer field, because the loss arrives
+/// on a driver thread and the renderer that has to act on it is the one this
+/// image built. A reload makes a fresh image with a fresh static, which is
+/// right: the replacement renderer creates its own device.
+static DEVICE_LOSS_REPORT: Mutex<Option<String>> = Mutex::new(None);
 
 // =============================================================================
 // Types
@@ -84,10 +84,12 @@ pub(crate) fn report_uncaptured_errors(device: &wgpu::Device) {
 
 /// Locks the device loss latch.
 ///
-/// A poisoned lock is still used: it holds the last value written, which is all
-/// a reader needs.
+/// A lock poisoned by an earlier panic is still used: it holds the last value
+/// written, and that is all a reader needs.
 fn latched_device_loss() -> MutexGuard<'static, Option<String>> {
-    DEVICE_LOSS.lock().unwrap_or_else(PoisonError::into_inner)
+    DEVICE_LOSS_REPORT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Records a lost device, so the frame path can report it.
@@ -126,35 +128,35 @@ pub(crate) fn device_loss() -> Option<String> {
     latched_device_loss().clone()
 }
 
-/// Runs `make` with wgpu's errors captured, and waits for wgpu's answers.
+/// Runs `gpu_work` with wgpu's errors captured, and waits for wgpu's answers.
 ///
 /// Use this for work done while the renderer is built. That work already runs
 /// asynchronously, so both the browser and native builds can wait for the error
 /// scopes.
 pub(crate) async fn captured<T>(
     device: &wgpu::Device,
-    make: impl FnOnce() -> T,
+    gpu_work: impl FnOnce() -> T,
 ) -> (T, CapturedErrors) {
     // Step 1: Push one error scope for each class wgpu reports.
     let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let block_value = make();
+    let block_value = gpu_work();
 
     // Step 2: Pop the scopes. They form a stack, so the scope pushed last is
     // the one popped first.
     let internal = internal_scope.pop().await;
     let out_of_memory = out_of_memory_scope.pop().await;
     let validation = validation_scope.pop().await;
-    let errors = CapturedErrors {
+    let captured_errors = CapturedErrors {
         validation,
         out_of_memory,
         internal,
     };
-    (block_value, errors)
+    (block_value, captured_errors)
 }
 
-/// Runs `make` with wgpu's errors captured, and blocks until wgpu answers.
+/// Runs `gpu_work` with wgpu's errors captured, and blocks until wgpu answers.
 ///
 /// Only native development builds get this version. A browser frame cannot
 /// block on an error scope, and only development has to survive a refused
@@ -162,21 +164,21 @@ pub(crate) async fn captured<T>(
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
 pub(crate) fn captured_now<T>(
     device: &wgpu::Device,
-    make: impl FnOnce() -> T,
+    gpu_work: impl FnOnce() -> T,
 ) -> (T, CapturedErrors) {
-    pill_core::platform::futures::block_on(captured(device, make))
+    pill_core::platform::futures::block_on(captured(device, gpu_work))
 }
 
-/// Runs `make` without capturing.
+/// Runs `gpu_work` without capturing.
 ///
 /// An error it provokes reaches the handler [`report_uncaptured_errors`]
 /// installed, which logs it.
 #[cfg(any(not(debug_assertions), target_arch = "wasm32"))]
 pub(crate) fn captured_now<T>(
     _device: &wgpu::Device,
-    make: impl FnOnce() -> T,
+    gpu_work: impl FnOnce() -> T,
 ) -> (T, CapturedErrors) {
-    (make(), CapturedErrors::default())
+    (gpu_work(), CapturedErrors::default())
 }
 
 /// Runs a block of GPU work and captures any error wgpu raises for it.
@@ -184,24 +186,25 @@ pub(crate) fn captured_now<T>(
 /// wgpu reports a refused pipeline, bind group or texture to the device's
 /// uncaptured-error handler. The call itself returns nothing to check. A
 /// capture turns the refusal into a message the caller can attach to whatever
-/// asked for the work, so the problem names the pass that is not drawn instead
-/// of failing the whole frame. A build that cannot capture returns the block's
-/// result, and the handler logs the refusal.
+/// asked for the work. The problem then names the pass that is not drawn,
+/// instead of failing the whole frame. A build that cannot capture returns the
+/// block's result, and the handler logs the refusal.
 ///
 /// # Errors
 ///
-/// Returns the text of the captured error: the validation error if the block
-/// provoked one, otherwise the out-of-memory or internal error. Returns the
-/// block's result as `Ok` when wgpu reported nothing.
+/// Returns the text of the captured error. A validation error is used when the
+/// block provoked one; otherwise the text comes from the out-of-memory or
+/// internal error. Returns the block's result as `Ok` when wgpu reported
+/// nothing.
 pub(crate) fn capturing_validation<T>(
     device: &wgpu::Device,
-    make: impl FnOnce() -> T,
+    gpu_work: impl FnOnce() -> T,
 ) -> std::result::Result<T, String> {
-    let (block_value, errors) = captured_now(device, make);
-    match errors
+    let (block_value, captured_errors) = captured_now(device, gpu_work);
+    match captured_errors
         .validation
-        .or(errors.out_of_memory)
-        .or(errors.internal)
+        .or(captured_errors.out_of_memory)
+        .or(captured_errors.internal)
     {
         Some(error) => Err(error.to_string()),
         None => Ok(block_value),

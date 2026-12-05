@@ -2,22 +2,24 @@
 //!
 //! # Responsibilities
 //!
-//! - Create a buffer, allocate dedicated memory for it and bind the two,
-//!   choosing a memory type from the flags the caller needs
+//! - Create a buffer, allocate memory that belongs to it alone and bind the
+//!   two, picking the memory type from the flags the caller needs
 //!   ([`RawBuffer::new`]).
-//! - Hand out the buffer handle, its device address and its mapped bytes, so an
-//!   acceleration-structure build and the instance list can use it.
-//! - Destroy both together, in the one order Vulkan allows
+//! - Hand out the buffer handle, its device address and its size, and copy
+//!   bytes in, so an acceleration-structure build and the instance list can use
+//!   it.
+//! - Destroy both together, the buffer first and then its memory
 //!   ([`RawBuffer::destroy`]).
 //!
 //! # Design
 //!
-//! Acceleration-structure storage and build scratch memory have no wgpu usage
-//! flag, so wgpu cannot own them. Each one gets its own `vkAllocateMemory`: the
-//! path holds a handful of objects, and a dedicated allocation keeps destruction
-//! to one pair of calls per object with no allocator crate in the dependency
-//! graph. Every buffer here is readable through a device address, so each
-//! allocation asks for the device-address flag that makes that address valid.
+//! wgpu's public buffer usage flags have no value for acceleration-structure
+//! storage or for build scratch memory, so wgpu cannot own those buffers. Each
+//! one gets its own `vkAllocateMemory`. The path holds only a handful of
+//! objects, and one allocation per object keeps destruction to one pair of
+//! calls, with no allocator crate in the dependency graph. Every buffer here is
+//! read through a device address, so each allocation asks for the
+//! device-address flag that makes that address valid.
 
 // Standard library
 use std::ptr;
@@ -58,17 +60,20 @@ pub(crate) struct RawBuffer {
 }
 
 impl RawBuffer {
-    /// Creates `size` bytes of buffer memory with `usage`.
+    /// Creates a buffer of `size` bytes, at least one, with `usage`, and gives
+    /// it memory of its own.
     ///
     /// `memory_use` picks the memory type: a build reads from upload memory the
-    /// CPU wrote, and a structure's storage lives in device memory.
+    /// CPU wrote, and a structure's storage lives in device memory. `usage` has
+    /// to include `SHADER_DEVICE_ADDRESS`, because the allocation asks for the
+    /// device-address flag.
     ///
     /// # Errors
     ///
-    /// Returns a message naming the buffer when it cannot be created, no memory
-    /// type fits it, or the allocation or the bind fails. Each of those is a
-    /// real refusal - a device out of memory, or a usage flag the GPU does not
-    /// support - so it is reported rather than ignored.
+    /// Returns a message naming the buffer when the buffer cannot be created,
+    /// no memory type fits it, or the allocation or the bind fails. Each of
+    /// those is a real refusal - a device out of memory, or a usage flag the
+    /// GPU does not support - so it is reported rather than ignored.
     pub(crate) fn new(
         raw: &RawDevice,
         size: vk::DeviceSize,
@@ -79,9 +84,9 @@ impl RawBuffer {
         // Step 1: Create the buffer. Vulkan refuses a zero-sized one, and an
         // empty instance list is an ordinary frame, so the size is at least one
         // byte.
-        let size = size.max(1);
+        let clamped_size = size.max(1);
         let create_info = vk::BufferCreateInfo::default()
-            .size(size)
+            .size(clamped_size)
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: the create info is valid and the device outlives the buffer.
@@ -132,7 +137,7 @@ impl RawBuffer {
         Ok(Self {
             buffer,
             memory,
-            size,
+            size: clamped_size,
             name,
         })
     }
@@ -151,7 +156,9 @@ impl RawBuffer {
     ///
     /// # Safety
     ///
-    /// The buffer must still be alive.
+    /// The buffer must still be alive, and it must have been created with
+    /// `SHADER_DEVICE_ADDRESS`; every buffer the ray tracing path allocates
+    /// asks for that flag.
     pub(crate) unsafe fn address(&self, raw: &RawDevice) -> vk::DeviceAddress {
         // SAFETY: forwarded from this function's contract.
         unsafe { raw.buffer_address(self.buffer) }
@@ -162,8 +169,8 @@ impl RawBuffer {
     /// # Errors
     ///
     /// Returns a message when `bytes` does not fit or the memory cannot be
-    /// mapped. Mapping per write keeps no pointer in the renderer's state, so
-    /// nothing raw has to travel between threads.
+    /// mapped. Each write maps the memory and unmaps it again, so no mapped
+    /// pointer is kept in the renderer's state.
     pub(crate) fn write(&self, raw: &RawDevice, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() as vk::DeviceSize > self.size {
             return Err(format!(
@@ -207,18 +214,20 @@ impl RawBuffer {
 // Free Functions
 // =============================================================================
 
-/// Returns the index of the first memory type the requirements accept.
+/// Returns the index of the first memory type that fits the requirements, or
+/// `None` when no type fits.
 ///
-/// `Upload` asks for host-visible coherent memory the CPU writes and
-/// `DeviceOnly` for device-local memory. Both also require the type bits the
-/// buffer set: a type the driver did not offer for this buffer is not a
-/// candidate, whatever its flags say.
+/// `Upload` asks for host-visible coherent memory, which the CPU can write
+/// straight into; `DeviceOnly` asks for device-local memory, which lives on the
+/// GPU. The type bits the buffer set must also allow the type: a type the
+/// driver did not offer for this buffer is not a candidate, whatever its flags
+/// say.
 fn find_memory_type(
     properties: vk::PhysicalDeviceMemoryProperties,
     requirements: vk::MemoryRequirements,
     memory_use: MemoryUse,
 ) -> Option<u32> {
-    let required = match memory_use {
+    let required_flags = match memory_use {
         MemoryUse::DeviceOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
         MemoryUse::Upload => {
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
@@ -227,7 +236,7 @@ fn find_memory_type(
     (0..properties.memory_type_count).find(|index| {
         let supported = requirements.memory_type_bits & (1 << index) != 0;
         let flags = properties.memory_types[*index as usize].property_flags;
-        supported && flags.contains(required)
+        supported && flags.contains(required_flags)
     })
 }
 
@@ -241,7 +250,7 @@ mod tests {
 
     /// The memory types the test device offers: type 0 is device-local only and
     /// type 1 is host-visible coherent.
-    fn two_types() -> vk::PhysicalDeviceMemoryProperties {
+    fn two_memory_types() -> vk::PhysicalDeviceMemoryProperties {
         let mut properties = vk::PhysicalDeviceMemoryProperties {
             memory_type_count: 2,
             ..Default::default()
@@ -253,7 +262,7 @@ mod tests {
     }
 
     /// Requirements only a buffer in the first memory type accepts.
-    fn first_type_only() -> vk::MemoryRequirements {
+    fn first_memory_type_only() -> vk::MemoryRequirements {
         vk::MemoryRequirements {
             size: 256,
             alignment: 64,
@@ -264,7 +273,11 @@ mod tests {
     #[test]
     fn device_memory_is_taken_from_a_device_local_type() {
         assert_eq!(
-            find_memory_type(two_types(), first_type_only(), MemoryUse::DeviceOnly),
+            find_memory_type(
+                two_memory_types(),
+                first_memory_type_only(),
+                MemoryUse::DeviceOnly
+            ),
             Some(0)
         );
     }
@@ -273,10 +286,10 @@ mod tests {
     fn upload_memory_is_taken_from_whatever_host_visible_type_is_allowed() {
         let requirements = vk::MemoryRequirements {
             memory_type_bits: 0b11,
-            ..first_type_only()
+            ..first_memory_type_only()
         };
         assert_eq!(
-            find_memory_type(two_types(), requirements, MemoryUse::Upload),
+            find_memory_type(two_memory_types(), requirements, MemoryUse::Upload),
             Some(1)
         );
     }
@@ -285,7 +298,11 @@ mod tests {
     fn a_buffer_no_offered_type_fits_reports_nothing() {
         // Host-visible memory exists, but this buffer may not be placed in it.
         assert_eq!(
-            find_memory_type(two_types(), first_type_only(), MemoryUse::Upload),
+            find_memory_type(
+                two_memory_types(),
+                first_memory_type_only(),
+                MemoryUse::Upload
+            ),
             None
         );
     }

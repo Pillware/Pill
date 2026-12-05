@@ -1,11 +1,11 @@
-//! What a shader asset becomes on the GPU: its render pipeline and the
-//! layouts of the groups its draws bind.
+//! What a shader asset becomes on the GPU: its render pipeline and the group
+//! layouts its draws bind.
 //!
 //! # Responsibilities
 //!
-//! - Build the render pipeline and the group layouts from a shader's WGSL,
-//!   and report a shader wgpu refuses against the asset that named it instead
-//!   of taking the host down ([`RendererShader::new`]).
+//! - Build the render pipeline and the group layouts from a shader's WGSL, and
+//!   report a shader wgpu refuses against the asset that named it instead of
+//!   taking the host down ([`RendererShader::new`]).
 //! - Create the parameters group layout (set 2) and the textures group layout
 //!   (set 3). Each one is absent when the shader declares no slots of that
 //!   kind.
@@ -25,9 +25,9 @@
 //! an empty layout, so every pipeline has the same shape the drawers bind
 //! against.
 //!
-//! The WGSL is not written by hand. This crate's build script compiles its
-//! HLSL sources to it, and in development the host's shader watcher compiles
-//! an edited source again and sends the new text to the shader asset.
+//! The WGSL is not written by hand. A build script compiles the HLSL sources
+//! into it, and in development the host's shader watcher compiles an edited
+//! source again and sends the new text to the shader asset.
 
 // External crates
 use indexmap::IndexMap;
@@ -85,12 +85,15 @@ pub struct RendererShader {
 }
 
 impl RendererShader {
-    /// Builds a shader's render pipeline and group layouts from its WGSL, for
-    /// the given color and depth formats.
+    /// Builds a shader's render pipeline and group layouts from its WGSL.
     ///
-    /// The parameters and textures layouts exist only when the shader declares
-    /// slots of that kind. A missing one is padded with an empty layout, so the
-    /// shader keeps the engine's fixed group convention.
+    /// `name` labels every wgpu object the shader creates, and `color_format`
+    /// is the format of the one colour target the pipeline writes.
+    /// `depth_format` is `None` for a pipeline that attaches no depth buffer;
+    /// otherwise its state tests and writes depth. The parameters and textures
+    /// layouts exist only when the shader declares slots of that kind, and a
+    /// missing one is padded with an empty layout, so the shader keeps the
+    /// engine's fixed group convention.
     ///
     /// # Errors
     ///
@@ -115,9 +118,9 @@ impl RendererShader {
         uniform_groups: UniformGroups,
     ) -> Result<Self> {
         // Step 1: Create the two shader modules. The WGSL is not written by
-        // hand: this crate's build script compiles its HLSL sources to it,
-        // and a shader edited in development is compiled again by the host's
-        // shader watcher. wgpu parses the WGSL when the module is created.
+        // hand: a build script compiles the HLSL sources into it, and a shader
+        // edited in development is compiled again by the host's shader watcher.
+        // wgpu parses the WGSL when the module is created.
         let vertex_shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("master_vertex_shader"),
             source: wgpu::ShaderSource::Wgsl(vertex_wgsl.into()),
@@ -156,7 +159,7 @@ impl RendererShader {
         // Textures bind at group 3, one texture and one sampler per slot.
         let textures_bind_group_layout = {
             if !texture_slots.is_empty() {
-                let mut bind_group_entries = Vec::new();
+                let mut bind_group_layout_entries = Vec::new();
 
                 for texture_slot in texture_slots.values() {
                     // A depth slot binds a depth view, sampled without filtering.
@@ -178,7 +181,7 @@ impl RendererShader {
 
                     // The texture half of the slot. A cubemap slot takes a cube
                     // view, which is what an HLSL `TextureCube` declares.
-                    bind_group_entries.push(wgpu::BindGroupLayoutEntry {
+                    bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
                         binding: texture_slot.texture_binding,
                         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Texture {
@@ -189,7 +192,7 @@ impl RendererShader {
                         count: None,
                     });
 
-                    bind_group_entries.push(wgpu::BindGroupLayoutEntry {
+                    bind_group_layout_entries.push(wgpu::BindGroupLayoutEntry {
                         binding: texture_slot.sampler_binding,
                         visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Sampler(sampler_type),
@@ -200,7 +203,7 @@ impl RendererShader {
                 Some(
                     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                         label: Some(&format!("{}_textures_bind_group_layout", name)),
-                        entries: &bind_group_entries,
+                        entries: &bind_group_layout_entries,
                     }),
                 )
             } else {
@@ -208,10 +211,10 @@ impl RendererShader {
             }
         };
 
-        // Step 3: Create the render pipeline. The four group slots are fixed by
-        // the engine's convention, and a shader that declares neither
-        // parameters nor textures gets an empty layout in that slot, so every
-        // pipeline has the same shape to bind against.
+        // Step 3: Create the render pipeline. The four group slots follow the
+        // engine's convention, and a shader that declares neither parameters
+        // nor textures gets an empty layout in that slot. Every pipeline
+        // therefore has the same shape to bind against.
         let pipeline_layout = {
             let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("shader_empty_bind_group_layout"),
@@ -319,8 +322,8 @@ impl RendererShader {
 
         // One line per shader, hidden unless `engine::rendering` is at debug:
         // the slots it declares and the two uniform-group flags.
-        let joined_slot_names = |names: Vec<&String>| {
-            names
+        let joined_slot_names = |slot_names: Vec<&String>| {
+            slot_names
                 .into_iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
@@ -346,7 +349,7 @@ impl RendererShader {
 
 /// Says which of the renderer's shared uniform groups a shader reads.
 ///
-/// The two flags travel together because `RendererShader::new` already takes
+/// The two flags are one struct because `RendererShader::new` already takes
 /// twelve arguments, and two bare booleans at the end of the call would not
 /// say which group each one turns on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -361,8 +364,8 @@ pub struct UniformGroups {
 // Free Functions
 // =============================================================================
 
-/// Returns the view shape a texture slot of `kind` binds: a cube for a cubemap,
-/// a 2D image for every other kind, depth included.
+/// Returns the view shape a texture slot of `kind` binds. A cubemap slot takes
+/// a cube view, and every other kind takes a 2D image, depth included.
 pub(crate) fn slot_view_dimension(kind: ShaderTextureKind) -> wgpu::TextureViewDimension {
     match kind {
         ShaderTextureKind::Cubemap => wgpu::TextureViewDimension::Cube,
@@ -370,20 +373,21 @@ pub(crate) fn slot_view_dimension(kind: ShaderTextureKind) -> wgpu::TextureViewD
     }
 }
 
-/// Checks that `texture` fits a slot of `slot_kind`, and names both when it
-/// does not.
+/// Checks that `texture` fits a slot of `slot_kind`, and names the owner and
+/// the slot when it does not.
 ///
 /// A cubemap bound where a shader reads a 2D image (or the other way round)
 /// would fail wgpu's bind group validation with a message about view
-/// dimensions. This check runs while the names are still known, so the error
-/// can say which slot and which texture.
+/// dimensions. This check runs while the owner's and the slot's names are still
+/// known, so the error can say which slot asked for the wrong shape and what
+/// shape the texture has.
 ///
 /// # Errors
 ///
 /// Returns [`RendererError::Other`] when the texture's view shape differs from
 /// the shape the slot declares.
 pub(crate) fn check_slot_shape(
-    owner: &str,
+    owner_label: &str,
     slot_name: &str,
     slot_kind: ShaderTextureKind,
     texture: &crate::resources::RendererTexture,
@@ -394,7 +398,7 @@ pub(crate) fn check_slot_shape(
     }
     Err(RendererError::Other {
         detail: format!(
-            "{owner} binds a {:?} texture to slot `{slot_name}`, which its shader declares as {slot_kind:?}",
+            "{owner_label} binds a {:?} texture to slot `{slot_name}`, which its shader declares as {slot_kind:?}",
             texture.view_dimension
         ),
     })

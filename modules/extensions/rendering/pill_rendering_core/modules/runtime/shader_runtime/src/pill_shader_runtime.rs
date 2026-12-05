@@ -23,25 +23,27 @@
 //! different. So every transcendental function here comes from `libm`, which
 //! has one algorithm rather than the host's, and no SIMD-backed maths crate is
 //! involved. Sums are written in a fixed order for the same reason: `dot` and
-//! the matrix products walk their terms left to right, never in parallel.
+//! the matrix products add their terms left to right, never in parallel.
 //!
-//! The crate is `no_std`: it is compiled for the board profile beside the
-//! renderer that calls it, so it allocates nothing and names nothing from the
-//! standard library. The WGSL rules that are undefined - a zero-length
+//! The crate is `no_std`: the desktop and the board build it the same way,
+//! beside the renderer that calls it, so it allocates nothing and names nothing
+//! from the standard library. The WGSL rules that are undefined - a zero-length
 //! `normalize`, a `clamp` with its bounds inverted, a `smoothstep` with equal
 //! edges - are given one documented answer each, because a generated shader
 //! must have a result rather than a platform's whim.
 
 #![no_std]
 
-// The tests use `std`'s printing and panicking on a host build only.
+// Only a host test build links `std`, for the test harness's panic output; the
+// library itself uses nothing from it.
 #[cfg(test)]
 extern crate std;
 
-/// WGSL's built-in functions and the edge case each one answers.
+/// The 2x2 quad a fragment stage runs over, and `dpdx` and `dpdy` across it.
 pub mod derivatives;
-
+/// The WGSL built-in functions, with one documented answer per edge case.
 pub mod functions;
+/// One shader's name, entry points and bindings, as plain data.
 pub mod info;
 /// WGSL's wrapping integer arithmetic.
 pub mod integer;

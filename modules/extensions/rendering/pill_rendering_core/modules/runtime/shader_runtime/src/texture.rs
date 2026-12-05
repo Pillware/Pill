@@ -4,15 +4,18 @@
 //!
 //! - Hold a texture's dimensions and its packed RGB565 texels ([`Texture2d`]).
 //! - Read the texel a coordinate points at ([`Texture2d::sample_nearest`]) as
-//!   a linear-light [`Vec4`] with opaque alpha.
+//!   a [`Vec4`] with opaque alpha, decoded to linear light when the texels are
+//!   colour.
 //!
 //! # Design
 //!
 //! The texels are the ones the processor renderer already keeps: 16-bit RGB565,
-//! sRGB-encoded, row-major from the top-left. A shader samples linear light, so
-//! the read decodes each channel through [`srgb::srgb_to_linear`]. A caller
-//! that samples a texture once per pixel builds the decode tables once and
-//! indexes them, which is what [`srgb::srgb_to_linear_table`] is for.
+//! row-major from the top-left. A colour texture stores sRGB-encoded values,
+//! the form the engine's images use. A shader multiplies linear light, so the
+//! read decodes each channel through [`srgb::srgb_to_linear`]. A caller that
+//! samples a texture once per pixel builds the decode tables once and indexes
+//! them, which is what [`srgb::srgb_to_linear_table`] is for. A data texture
+//! stores numbers instead, and a read returns them unchanged.
 //!
 //! The coordinate follows the renderer's convention: `(0, 0)` is the top-left
 //! texel, `(1, 1)` the bottom-right one, and a coordinate outside the texture
@@ -29,65 +32,65 @@ use crate::vec::Vec4;
 
 /// A texture's packed texels, borrowed for one draw.
 ///
-/// The texels are RGB565 either way; what changes is how a read treats them. A
-/// colour map is sRGB-encoded and is decoded to linear light, which is what a
-/// shader multiplies. A map that carries numbers - a normal map is the one the
-/// engine ships - is read as it was written, because a normal is not a colour
-/// and decoding it would bend every normal towards the light.
+/// Both kinds store RGB565 texels; what changes is how a read treats them. A
+/// colour texture is sRGB-encoded and is decoded to linear light, which is what
+/// a shader multiplies. A texture that carries numbers (the engine's normal
+/// maps are the ones it ships) is read as it was written, because a normal is
+/// not a colour and decoding it would bend every normal towards the light.
 #[derive(Clone, Copy, Debug)]
 pub struct Texture2d<'a> {
-    /// Texels across.
+    /// How many texels fit across the texture.
     width: u32,
-    /// Texel rows.
+    /// How many rows of texels the texture has.
     height: u32,
     /// The packed RGB565 texels, row-major from the top-left.
     texels: &'a [u16],
     /// Whether the texels are sRGB-encoded colour, which a read decodes.
-    colour: bool,
+    is_colour: bool,
 }
 
 impl<'a> Texture2d<'a> {
-    /// A colour texture over `texels`, which must be `width * height` long.
+    /// Creates a colour texture over `texels`, whose length is `width * height`.
     ///
-    /// A texel count that disagrees with the dimensions is not refused here:
-    /// the sampler reads only the texels the dimensions name, so a truncated
-    /// buffer reads black past its end instead of out of bounds.
+    /// The length is not checked here: the sampler reads only the texels the
+    /// dimensions name, so a buffer that is too short reads black past its end
+    /// instead of out of bounds.
     pub const fn new(width: u32, height: u32, texels: &'a [u16]) -> Self {
         Self {
             width,
             height,
             texels,
-            colour: true,
+            is_colour: true,
         }
     }
 
-    /// A texture over `texels` holding numbers rather than colour, so a read
-    /// returns them unchanged.
+    /// Creates a texture over `texels` that holds numbers rather than colour, so
+    /// a read returns them unchanged.
     pub const fn data(width: u32, height: u32, texels: &'a [u16]) -> Self {
         Self {
             width,
             height,
             texels,
-            colour: false,
+            is_colour: false,
         }
     }
 
-    /// Texels across.
+    /// The number of texels across the texture.
     pub const fn width(&self) -> u32 {
         self.width
     }
 
-    /// Texel rows.
+    /// The number of texel rows in the texture.
     pub const fn height(&self) -> u32 {
         self.height
     }
 
-    /// The texel under `uv`, as linear light with opaque alpha, or as the
-    /// numbers it holds for a data texture.
+    /// Samples the texel that `uv` points at: linear light with opaque alpha
+    /// for a colour texture, the stored numbers for a data texture.
     ///
-    /// A texture with no texels samples as black, and one with no area as
-    /// black too: a sampler with nothing to read returns the absence of light
-    /// rather than an arbitrary texel.
+    /// A texture with no texels, or with a width or height of zero, samples as
+    /// black with opaque alpha. With nothing to read, the answer is the absence
+    /// of light rather than an arbitrary texel.
     pub fn sample_nearest(&self, uv: crate::vec::Vec2) -> Vec4 {
         if self.width == 0 || self.height == 0 {
             return Vec4::new(0.0, 0.0, 0.0, 1.0);
@@ -99,11 +102,11 @@ impl<'a> Texture2d<'a> {
         let Some(&texel) = self.texels.get(y * self.width as usize + x) else {
             return Vec4::new(0.0, 0.0, 0.0, 1.0);
         };
-        let channel = |value: f32| {
-            if self.colour {
-                srgb_to_linear(value)
+        let channel = |channel_fraction: f32| {
+            if self.is_colour {
+                srgb_to_linear(channel_fraction)
             } else {
-                value
+                channel_fraction
             }
         };
         let red = channel(((texel >> 11) & 0x1F) as f32 / 31.0);
@@ -122,15 +125,15 @@ mod tests {
     use super::*;
     use crate::vec::Vec2;
 
-    /// A 2x2 texture whose four texels are the primary colours.
-    fn checkerboard() -> [u16; 4] {
+    /// Builds the four texels of a 2x2 texture: red, green, blue and white.
+    fn corner_texels() -> [u16; 4] {
         [0xF800, 0x07E0, 0x001F, 0xFFFF]
     }
 
     /// Each corner reads the texel stored there, in linear light.
     #[test]
     fn sampling_reads_the_texel_under_the_coordinate() {
-        let texels = checkerboard();
+        let texels = corner_texels();
         let texture = Texture2d::new(2, 2, &texels);
 
         let top_left = texture.sample_nearest(Vec2::new(0.0, 0.0));
@@ -153,7 +156,7 @@ mod tests {
     /// with no texels reads black.
     #[test]
     fn sampling_clamps_and_survives_an_empty_texture() {
-        let texels = checkerboard();
+        let texels = corner_texels();
         let texture = Texture2d::new(2, 2, &texels);
         assert_eq!(
             texture.sample_nearest(Vec2::new(-3.0, -3.0)),
@@ -175,19 +178,19 @@ mod tests {
         let texels = [0x7BFF_u16];
         let uv = Vec2::new(0.5, 0.5);
         let colour = Texture2d::new(1, 1, &texels).sample_nearest(uv);
-        let data = Texture2d::data(1, 1, &texels).sample_nearest(uv);
+        let data_sample = Texture2d::data(1, 1, &texels).sample_nearest(uv);
 
         assert!(
-            (data.x - 0.4839).abs() < 1.0e-3,
+            (data_sample.x - 0.4839).abs() < 1.0e-3,
             "the data texel's red is {}",
-            data.x
+            data_sample.x
         );
-        assert_eq!(data.z, 1.0);
+        assert_eq!(data_sample.z, 1.0);
         assert!(
-            colour.x < data.x,
+            colour.x < data_sample.x,
             "the colour texture did not decode its texel: {} against {}",
             colour.x,
-            data.x
+            data_sample.x
         );
     }
 }

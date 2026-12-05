@@ -1,6 +1,5 @@
-//! The software renderer's struct: the [`PillRenderer`] implementation and the
-//! panel it draws into. What the renderer is, and the memory it costs, is
-//! stated once in the crate root's header.
+//! The software renderer's [`PillRenderer`] implementation and the panel it
+//! draws into. The crate root's header describes the crate as a whole.
 //!
 //! # Responsibilities
 //!
@@ -14,30 +13,29 @@
 //!
 //! # Design
 //!
-//! The renderer draws at the panel's resolution, never at the window's: the
-//! window is only where a preview shows the finished frame, scaled up. A frame
-//! therefore looks the same on a 240x240 panel and in a 960x960 window, which
-//! is the point of a preview.
+//! The renderer draws at the panel's resolution, never at the window's. The
+//! window only shows the finished frame, scaled up. A frame therefore looks the
+//! same on a 240x240 panel and in a 960x960 window, which is what a preview
+//! needs.
 //!
-//! A project's chain may also render into offscreen colour targets
-//! ([`crate::targets`]) before its last pass writes the panel: each target is
-//! sized from the panel and the pass that names it, in `RGBA8` or `RGBA16F`,
-//! and costs nothing on a profile that allows no offscreen memory. The panel is
-//! the only surface the renderer shows; the targets are where the passes in
-//! front of it draw.
+//! A project's chain may also draw into offscreen colour targets
+//! ([`crate::targets`]) before its last pass writes the panel. The panel and
+//! the pass that names a target decide its size, and the target holds `RGBA8`
+//! or `RGBA16F` pixels. A profile that allows no offscreen memory allocates
+//! none of them. The panel is the only surface the renderer shows; the targets
+//! are where the passes in front of it draw.
 //!
 //! `resize_surface` records the window's size, because a surface the frontend
 //! minimized draws nothing, but it never changes the panel. The panel comes
-//! from [`SoftwareRenderer::new`], defaulting to the 240x240 ST7789 the first
-//! device build targets; an attach with no window takes it from the attach's
-//! own size instead ([`panel_for_attach`]).
+//! from [`SoftwareRenderer::new`], which defaults to the 240x240 ST7789 the
+//! first device build targets. An attach with no window takes the panel from
+//! the size that attach was given instead ([`panel_for_attach`]).
 //!
-//! There is no GPU state to keep in step with the assets: a mesh is read from
-//! the store each frame and a texture is converted once per content version by
-//! [`crate::texture_cache`]. `invalidate_assets` therefore only empties the
-//! texture cache.
+//! Nothing here has to keep track of the assets. A mesh is read from the store
+//! every frame, and [`crate::texture_cache`] converts a texture once per
+//! content version, so `invalidate_assets` only empties the texture cache.
 //!
-//! The panel's memory is small enough to state: at the default 240x240 the
+//! The memory cost is small enough to state. At the default 240x240 the
 //! framebuffer and the depth buffer are 240 * 240 * 2 bytes each, 225 KiB
 //! together, before any texture is cached.
 
@@ -87,9 +85,8 @@ pub const DEFAULT_PANEL_SIZE: PanelSize = PanelSize {
 /// The colour an empty frame clears to, as sRGB channel values in
 /// `0.0..=1.0`.
 ///
-/// The dark blue-grey `#23282F`, the colour the GPU chain clears its surface
-/// to, so an empty panel and an empty window look the same. Nothing is
-/// converted to linear: the panel takes sRGB values as stored.
+/// The dark blue-grey `#23282F`. Nothing is converted to linear: the panel
+/// takes sRGB values as stored.
 const BACKGROUND_SRGB: [f32; 3] = [35.0 / 255.0, 40.0 / 255.0, 47.0 / 255.0];
 
 /// The variable that sets the panel's width in pixels.
@@ -100,8 +97,8 @@ const PANEL_HEIGHT_VARIABLE: &str = "PILL_PANEL_HEIGHT";
 
 /// The breakdown section the framebuffer clear is reported under.
 ///
-/// The four section names this renderer reports sit inside the section the
-/// frontend reports the whole draw under, so a reader sees the draw's total and
+/// This renderer reports four sections. They are recorded inside the section
+/// the frontend uses for the whole draw, so a reader sees the draw's total and
 /// what it was spent on.
 const CLEAR_SECTION: &str = "panel clear";
 
@@ -118,9 +115,9 @@ const DEBUG_SECTION: &str = "panel debug";
 /// draws into it, as linear channel values.
 ///
 /// A target is a picture the chain builds, not a panel, so it starts black
-/// rather than at the panel's background: a pass that draws a blossom of light
-/// or a depth of field sum adds to what is there, and a tinted start would show
-/// through the result.
+/// rather than at the panel's background. A pass that adds light, such as a
+/// bloom or a depth-of-field sum, adds onto what is already there, so a tinted
+/// start would show through the result.
 const OFFSCREEN_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 // =============================================================================
@@ -129,10 +126,10 @@ const OFFSCREEN_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// The panel's pixel resolution.
 ///
-/// The device's display decides it: a 240x240 ST7789 is the default because it
+/// The device's display decides it. A 240x240 ST7789 is the default because it
 /// is the smallest panel the first device build targets. A larger panel costs
-/// memory in proportion: the framebuffer and the depth buffer are two bytes per
-/// pixel each.
+/// memory in proportion, since the framebuffer and the depth buffer are two
+/// bytes per pixel each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelSize {
     /// Pixels across.
@@ -151,29 +148,28 @@ impl Default for PanelSize {
 /// [`DEFAULT_PANEL_SIZE`].
 ///
 /// A preview or a device frontend sets `PILL_PANEL_WIDTH` and
-/// `PILL_PANEL_HEIGHT` to describe the display it drives; a value that is not a
+/// `PILL_PANEL_HEIGHT` to describe the display it drives. A value that is not a
 /// positive whole number is ignored, so a typo leaves the default panel rather
 /// than a buffer of no pixels.
 pub fn panel_from_environment() -> PanelSize {
-    let read = |variable: &str| -> Option<u32> {
+    let read_panel_dimension = |variable: &str| -> Option<u32> {
         std::env::var(variable)
             .ok()
             .and_then(|value| value.trim().parse::<u32>().ok())
             .filter(|value| *value > 0)
     };
     PanelSize {
-        width: read(PANEL_WIDTH_VARIABLE).unwrap_or(DEFAULT_PANEL_SIZE.width),
-        height: read(PANEL_HEIGHT_VARIABLE).unwrap_or(DEFAULT_PANEL_SIZE.height),
+        width: read_panel_dimension(PANEL_WIDTH_VARIABLE).unwrap_or(DEFAULT_PANEL_SIZE.width),
+        height: read_panel_dimension(PANEL_HEIGHT_VARIABLE).unwrap_or(DEFAULT_PANEL_SIZE.height),
     }
 }
 
 /// The panel an attach to `window` draws into.
 ///
-/// Attached with no window ([`RawWindowKind::Panel`]), the frontend drives the
-/// display itself, so the `width` and `height` it passed are the panel's
-/// resolution. A window is only where a preview shows the frame scaled up, so
-/// its size says nothing about the panel, which then comes from the
-/// environment.
+/// When the attach has no window ([`RawWindowKind::Panel`]), the frontend
+/// drives the display itself, so the `width` and `height` passed here are the
+/// panel's resolution. A window only shows the frame scaled up, so its size
+/// says nothing about the panel. That panel then comes from the environment.
 ///
 /// [`RawWindowKind::Panel`]: pill_renderer_api::RawWindowKind::Panel
 pub fn panel_for_attach(window: RawWindowData, width: u32, height: u32) -> PanelSize {
@@ -194,9 +190,9 @@ pub struct SoftwareRenderer {
     panel: PanelSize,
     /// The frame being drawn.
     framebuffer: Framebuffer,
-    /// The second framebuffer, when the target's panel can be fed from one
-    /// while the next frame is drawn.
-    spare: Option<Framebuffer>,
+    /// The second framebuffer, which exists when the panel can be fed from one
+    /// buffer while the next frame is drawn into the other.
+    second_framebuffer: Option<Framebuffer>,
     /// The triangle rasterizer and its depth buffer.
     rasterizer: SceneRasterizer,
     /// The offscreen colour targets the chain renders into, by name.
@@ -215,30 +211,33 @@ pub struct SoftwareRenderer {
     viewport: Option<RenderViewport>,
     /// The statistics of the most recent frame that drew.
     metrics: RenderMetrics,
-    /// The passes already reported as needing a shader the processor does not
-    /// run yet, so a chain that has one says so once rather than every frame.
+    /// The passes this renderer has already reported as skipped, so a chain that
+    /// names one says so once rather than every frame.
     reported_passes: BTreeSet<String>,
-    /// How many frames this renderer has drawn, counted here rather than read
-    /// from the frame, so a target is cleared once per draw whatever a caller
-    /// puts in the frame's own sequence number.
+    /// How many frames this renderer has drawn.
+    ///
+    /// The count is kept here rather than read from the frame, so each draw
+    /// clears a target exactly once, whatever sequence number a caller puts in
+    /// its frame.
     frame_number: u64,
     /// The pixels of the target a fullscreen pass samples, copied so the pass can
     /// read one target while it writes another.
     target_scratch: Vec<u16>,
 }
 
-/// The profile the build this binary belongs to resolved, when one set it.
+/// The profile this binary's build chose for the board, when a build set one.
 ///
-/// A shipped build calls [`set_build_profile`] once, before anything attaches:
-/// the profile is the same one the capability check agreed with the board, with
-/// the project's overrides already applied. A development run never sets it, so
-/// the renderer keeps its own defaults there.
+/// A shipped build calls [`set_build_profile`] once, before anything attaches.
+/// That profile is the one the capability check agreed with the board, with the
+/// project's overrides already applied. A development run never sets it, so the
+/// renderer keeps its own defaults there.
 static BUILD_PROFILE: OnceLock<pill_software_renderer_profile::RenderProfile> = OnceLock::new();
 
 /// Gives every renderer built after this call the profile its build resolved.
 ///
-/// Only the first call counts: the profile describes the binary, not one
-/// attach, and a second caller would be claiming another board's numbers.
+/// Only the first call counts. The profile describes the binary as a whole, not
+/// one attach, so a second call would replace this board's settings with
+/// another board's.
 pub fn set_build_profile(profile: pill_software_renderer_profile::RenderProfile) {
     let _ = BUILD_PROFILE.set(profile);
 }
@@ -246,13 +245,13 @@ pub fn set_build_profile(profile: pill_software_renderer_profile::RenderProfile)
 impl SoftwareRenderer {
     /// Builds a renderer for a panel of the given resolution.
     ///
-    /// An axis of zero is raised to one pixel: the framebuffer and the depth
-    /// buffer are sized from the panel, and an empty one cannot be allocated.
-    /// A frontend that has no display yet takes its size from the attach
-    /// instead ([`panel_for_attach`]).
+    /// An axis of zero is raised to one pixel, because the framebuffer and the
+    /// depth buffer are sized from the panel and an empty one cannot be
+    /// allocated. A frontend that has no display yet takes the panel from the
+    /// attach instead ([`panel_for_attach`]).
     ///
-    /// The window starts as the panel, so a frame can be drawn before a
-    /// frontend reports a resize.
+    /// The window starts as the panel, so a frame can be drawn before a frontend
+    /// reports a resize.
     ///
     /// # Errors
     ///
@@ -265,15 +264,16 @@ impl SoftwareRenderer {
             width: panel.width.max(1),
             height: panel.height.max(1),
         };
-        // The framebuffer and the depth buffer are taken one after the other,
-        // so the two largest allocations find long free blocks.
+        // Allocate the framebuffer and then the depth buffer, before any smaller
+        // one, so fragmentation cannot leave either of the two large buffers
+        // without a block big enough for it.
         let framebuffer = Framebuffer::try_new(panel.width, panel.height)?;
         let rasterizer = SceneRasterizer::try_for_framebuffer(&framebuffer)?;
         let window_size = (framebuffer.width(), framebuffer.height());
         Ok(Self {
             panel,
             framebuffer,
-            spare: None,
+            second_framebuffer: None,
             rasterizer,
             targets: TargetStore::new(),
             textures: TextureCache::new(),
@@ -304,19 +304,20 @@ impl SoftwareRenderer {
 
     /// Draws every frame afterwards at `tier`.
     ///
-    /// A per-pixel tier runs each material's generated shader per pixel; the
-    /// flat tier shades each triangle once. Which one a frame should use is the
-    /// profile's call, so this takes the answer rather than deciding it.
+    /// A per-pixel tier runs each material's generated shader for every pixel.
+    /// The Gouraud tier shades each triangle's corners, and the flat tier
+    /// shades each triangle once. Which one a frame should use is the profile's
+    /// decision, so this method takes the answer instead of choosing it.
     pub fn set_shading_tier(&mut self, tier: pill_software_renderer_profile::ShadingTier) {
         self.rasterizer.set_tier(tier);
     }
 
-    /// Draws every frame afterwards through the code a bundle generated for a
-    /// project's own shaders, which it looks up by the name each shader asset
+    /// Draws every frame afterwards with the code a bundle generated for a
+    /// project's own shaders. The code is found by the name each shader asset
     /// carries.
     ///
-    /// A bundle hands its renderer the table its build wrote; every other build
-    /// has none, and a project shader there runs its own text through the
+    /// Only a bundle passes a table here, which its build wrote. Every other
+    /// build has none, and a project shader there runs its own text through the
     /// interpreter or draws flat.
     pub fn set_project_shaders(
         &mut self,
@@ -325,17 +326,17 @@ impl SoftwareRenderer {
         self.rasterizer.set_project_shaders(shaders);
     }
 
-    /// Draws every frame afterwards under the plan a target's check resolved.
+    /// Draws every frame afterwards under the plan a target's check chose.
     ///
     /// The plan carries the profile the target offered and the tier each
-    /// material draws at, so the renderer stops deciding either for itself: it
-    /// caps every request to the profile and takes the texture budget from the
-    /// same numbers. A renderer given no plan keeps drawing at its own tier,
-    /// which is what a host without a target does.
+    /// material draws at, so the renderer no longer decides either one. It caps
+    /// every request to the profile and takes the texture budget from the same
+    /// numbers. A renderer given no plan keeps its own tier, which is what a
+    /// host without a target does.
     pub fn set_plan(&mut self, plan: &pill_software_renderer_profile::ResolvedPlan) {
         self.rasterizer.set_plan(plan);
-        let (budget, mipmaps) = self.texture_settings();
-        self.set_texture_settings(budget, mipmaps);
+        let (ram_budget, mipmaps) = self.texture_settings();
+        self.set_texture_settings(ram_budget, mipmaps);
     }
 
     /// The profile the frames draw under, when a plan named one.
@@ -345,23 +346,23 @@ impl SoftwareRenderer {
 
     /// Draws from now on at the tier `profile` names and within its budgets.
     ///
-    /// This is what a shipped image does at start: the bundle carries the
-    /// target's profile with the project's overrides applied, and the renderer
-    /// stops keeping its own default tier. The tier it asks for is the
-    /// profile's default capped by the profile itself, so a board that only
-    /// draws flat is never asked for more.
+    /// A shipped image does this at start. The bundle carries the target's
+    /// profile with the project's overrides applied, and the renderer stops
+    /// using its own default tier. The tier it asks for is the profile's
+    /// default, capped by the profile itself, so a board that only draws flat
+    /// is never asked for more.
     pub fn apply_profile(&mut self, profile: &pill_software_renderer_profile::RenderProfile) {
         self.rasterizer.set_profile(profile.clone());
         self.set_shading_tier(profile.tier_within_limit(profile.default_tier));
         self.set_texture_settings(profile.texture_ram_budget_bytes, profile.mipmaps);
     }
 
-    /// Draws from now on under the profile the build this binary belongs to
-    /// resolved for this board, when there is one.
+    /// Draws from now on under the profile this binary's build chose for this
+    /// board, when it set one.
     ///
-    /// A shipped image starts here: the tier, the budgets and the way frames
-    /// leave all come from the board's own settings, so the renderer stops
-    /// keeping its own defaults and the frontend never sees a profile.
+    /// A shipped image starts here. The tier, the budgets and the way frames
+    /// leave all come from the board's own settings, so the renderer stops using
+    /// its own defaults and the frontend passes no profile.
     pub fn configure_from_build(&mut self) {
         let Some(profile) = BUILD_PROFILE.get() else {
             return;
@@ -374,49 +375,48 @@ impl SoftwareRenderer {
             "[panel] drawing under the target's profile"
         );
         self.apply_profile(profile);
-        let spare = profile.double_buffering == DoubleBuffering::PsramFramebuffer;
-        self.enable_double_buffering(spare);
+        let uses_second_framebuffer = profile.double_buffering == DoubleBuffering::PsramFramebuffer;
+        self.enable_double_buffering(uses_second_framebuffer);
     }
 
     /// Keeps a second framebuffer from now on, or gives the second one back.
     ///
     /// With two buffers the renderer alternates between them, so the frame it
-    /// hands out is never the frame the panel was handed last: a frontend can
-    /// start the next draw while the previous frame is still on its way to the
-    /// display. A target whose profile says it can be fed that way
-    /// ([`DoubleBuffering`]) turns this on; a target that cannot keeps one
-    /// buffer and the frame loop waits for its transfer before drawing into it
-    /// again.
+    /// hands out is never the one the panel was handed last. A frontend can
+    /// then start the next draw while the previous frame is still on its way to
+    /// the display. A target whose profile allows this ([`DoubleBuffering`])
+    /// turns it on. A target that cannot keeps one buffer, and the frame loop
+    /// waits for the transfer before drawing into it again.
     ///
     /// [`DoubleBuffering`]: pill_software_renderer_profile::DoubleBuffering
     ///
-    /// A second frame that cannot be allocated leaves the renderer drawing into
-    /// one buffer, and says so once: a board that has no room for it can still
-    /// draw, just not overlapped.
+    /// A second buffer that cannot be allocated leaves the renderer drawing into
+    /// one, and it says so once. A board with no room for it can still draw,
+    /// just not overlapped.
     pub fn enable_double_buffering(&mut self, enabled: bool) {
         if !enabled {
-            self.spare = None;
+            self.second_framebuffer = None;
             return;
         }
-        let mut spare =
+        let mut second_framebuffer =
             match Framebuffer::try_new(self.framebuffer.width(), self.framebuffer.height()) {
-                Ok(spare) => spare,
+                Ok(second_framebuffer) => second_framebuffer,
                 Err(error) => {
                     warn!(
                         target: telemetry_target::RENDERING,
                         "the second framebuffer could not be allocated, drawing into one: {error}"
                     );
-                    self.spare = None;
+                    self.second_framebuffer = None;
                     return;
                 }
             };
-        spare.set_byte_order(self.framebuffer.byte_order());
-        self.spare = Some(spare);
+        second_framebuffer.set_byte_order(self.framebuffer.byte_order());
+        self.second_framebuffer = Some(second_framebuffer);
     }
 
     /// Whether a second framebuffer is in use.
     pub fn double_buffering(&self) -> bool {
-        self.spare.is_some()
+        self.second_framebuffer.is_some()
     }
 
     /// The tier this renderer draws at.
@@ -430,8 +430,8 @@ impl SoftwareRenderer {
         self.set_texture_settings(bytes, mipmaps);
     }
 
-    /// The texture settings the profile in force names: its RAM budget and
-    /// whether it keeps a mip chain.
+    /// The texture settings the active profile names. They are its RAM budget
+    /// and whether it keeps a mip chain.
     fn texture_settings(&self) -> (Option<u64>, bool) {
         self.profile().map_or((None, false), |profile| {
             (profile.texture_ram_budget_bytes, profile.mipmaps)
@@ -454,7 +454,7 @@ impl SoftwareRenderer {
         &self.framebuffer
     }
 
-    /// The finished frame as mutable pixels, for a test.
+    /// The finished frame as mutable pixels.
     pub fn framebuffer_mut(&mut self) -> &mut Framebuffer {
         &mut self.framebuffer
     }
@@ -497,11 +497,11 @@ impl SoftwareRenderer {
 
     /// Draws one pass into the target it names.
     ///
-    /// A geometry pass draws the frame's instances; a fullscreen or skybox pass
+    /// A geometry pass draws the frame's instances. A fullscreen or skybox pass
     /// runs its shader once for every pixel of its target. An offscreen pass
     /// draws over the whole of its own picture, whose size its `target_scale`
-    /// already decided; a surface pass draws inside the frame's viewport.
-    /// Returns whether anything reached the target.
+    /// sets. A surface pass draws inside the frame's viewport. Returns whether
+    /// anything reached the target.
     fn draw_pass(
         &mut self,
         frame: &RenderFrame,
@@ -512,9 +512,9 @@ impl SoftwareRenderer {
     ) -> bool {
         let settings = &pass.settings;
         // A geometry pass pairs its colour target with the surface's depth
-        // buffer, so two of its attachments would have two sizes. The plan
-        // refuses one, and drawing it at the wrong size would be worse than not
-        // drawing it.
+        // buffer, so a scaled one would have two attachments of different sizes.
+        // The plan refuses that, and drawing at the wrong size would be worse
+        // than not drawing at all.
         if settings.kind == PassKind::Geometry && settings.target_scale > 1 {
             self.report_once(
                 &pass.name,
@@ -555,8 +555,8 @@ impl SoftwareRenderer {
             PassKind::Skybox => {
                 // A profile that draws no sky per pixel shows a clear colour
                 // instead: the pass's target is wiped, which is what the clear
-                // it replaces would do. The plan names that outcome for the
-                // pass, and the profile is the field it was decided from.
+                // it replaces would do. The plan records that outcome for the
+                // pass, and it was decided from the profile's `skybox` field.
                 if !self.profile_draws_sky_per_pixel() {
                     self.clear_target_to_background(&settings.target);
                     return false;
@@ -593,24 +593,25 @@ impl SoftwareRenderer {
             return false;
         };
 
-        // The two slots the generated shaders sample: the base-colour map and
-        // the normal map. A slot naming an offscreen target is read from a copy
-        // of that target, so a pass can read one target while it writes another.
+        // The base-colour slot the generated shaders sample, with the normal
+        // slot left neutral. A slot naming an offscreen target is read from a
+        // copy of that target, so a pass can read one target while it writes
+        // another.
         let base_texture = match pass.inputs.get(materials::BASE_COLOUR_TEXTURE_SLOT) {
             Some(name) => match self.copy_target(name) {
                 Some((width, height)) => Texture2d::new(width, height, &self.target_scratch),
                 None => shaded::white_texture(),
             },
             None => {
-                let cached = pass
+                let cached_texture = pass
                     .textures
                     .get(materials::BASE_COLOUR_TEXTURE_SLOT)
                     .and_then(|key| {
-                        let handle = crate::rasterizer::handle_from_key::<Texture>(*key);
-                        let index = self.textures.ensure(assets, handle)?;
-                        self.textures.entry(index)
+                        let texture_handle = crate::rasterizer::handle_from_key::<Texture>(*key);
+                        let texture_index = self.textures.ensure(assets, texture_handle)?;
+                        self.textures.entry(texture_index)
                     });
-                match cached {
+                match cached_texture {
                     Some(texture) => texture.as_texture(),
                     None => shaded::white_texture(),
                 }
@@ -640,23 +641,24 @@ impl SoftwareRenderer {
                     return false;
                 };
                 target.clear_for_frame(self.frame_number, OFFSCREEN_CLEAR);
-                let written =
+                let written_pixel_count =
                     self.rasterizer
                         .render_fullscreen(target.surface_mut(), shader, &draw);
                 target.publish();
-                written > 0
+                written_pixel_count > 0
             }
         }
     }
 
-    /// Copies the offscreen target `name` into the scratch picture a fullscreen
-    /// pass samples, returning its size.
+    /// Copies the offscreen target `target_name` into the scratch picture a
+    /// fullscreen pass samples, and returns its size.
     ///
-    /// The store hands one target out mutably at a time, so a pass that samples
-    /// a target reads a copy of it; the copy is one frame-sized buffer that is
-    /// reused, so the second pass that reads a target allocates nothing.
-    fn copy_target(&mut self, name: &str) -> Option<(u32, u32)> {
-        let target = self.targets.target(name)?;
+    /// The store lends out one target at a time as a mutable reference, so a
+    /// pass that samples a target reads a copy of it. The copy is one
+    /// frame-sized buffer that is reused, so the second pass that reads a target
+    /// allocates nothing.
+    fn copy_target(&mut self, target_name: &str) -> Option<(u32, u32)> {
+        let target = self.targets.target(target_name)?;
         let (width, height) = (target.width(), target.height());
         let texels = target.packed_texels()?;
         self.target_scratch.clear();
@@ -664,7 +666,7 @@ impl SoftwareRenderer {
         Some((width, height))
     }
 
-    /// Whether the profile in force draws a sky per pixel, which is what makes a
+    /// Whether the active profile draws a sky per pixel, which is what makes a
     /// skybox pass worth running.
     fn profile_draws_sky_per_pixel(&self) -> bool {
         self.profile().is_none_or(|profile| {
@@ -687,24 +689,24 @@ impl SoftwareRenderer {
                     1.0,
                 ];
                 if let Some(target) = self.targets.target_mut(name) {
-                    // Unconditionally: a clear pass replaces the picture its
-                    // target already holds, which is what the sky a profile
-                    // cannot draw is replaced with.
+                    // Unconditionally, unlike `clear_for_frame`: a clear pass
+                    // replaces the picture its target already holds, and that is
+                    // what stands in for the sky this profile cannot draw.
                     target.clear(linear);
                 }
             }
         }
     }
 
-    /// Reports `name` once, so a chain that names something this renderer cannot
-    /// draw says so a single time rather than every frame.
-    fn report_once(&mut self, name: &str, detail: &str) {
-        if !self.reported_passes.insert(name.to_owned()) {
+    /// Reports `pass_name` once, so a chain that names something this renderer
+    /// cannot draw says so a single time rather than every frame.
+    fn report_once(&mut self, pass_name: &str, detail: &str) {
+        if !self.reported_passes.insert(pass_name.to_owned()) {
             return;
         }
         warn!(
             target: telemetry_target::RENDERING,
-            pass = name,
+            pass = pass_name,
             detail = detail,
             "pass skipped"
         );
@@ -726,10 +728,11 @@ impl Default for SoftwareRenderer {
 impl PillRenderer for SoftwareRenderer {
     fn capabilities(&self) -> RenderCapabilities {
         RenderCapabilities {
-            // A processor reads a texture straight from memory, so the only
-            // limit is the panel's own size. The host only compares the
-            // consumed components, which is what a frontend uses to warn about
-            // a component this renderer ignores.
+            // A processor reads a texture straight from memory, so its only
+            // limit is the panel's own size, and the limit fields keep their
+            // defaults. The host only compares the consumed components, which
+            // is what a frontend uses to warn about a component this renderer
+            // ignores.
             consumed_components: consumed_component_names(),
             // The target's profile, when a plan named one: what the frame is
             // allowed to draw, not what this machine could.
@@ -773,30 +776,30 @@ impl PillRenderer for SoftwareRenderer {
         if self.window_size.0 == 0 || self.window_size.1 == 0 {
             return Ok(FrameOutcome::Skipped);
         }
-        let Some(view) = frame.surface_views.get(&SurfaceId::PRIMARY) else {
+        let Some(surface_view) = frame.surface_views.get(&SurfaceId::PRIMARY) else {
             return Ok(FrameOutcome::Skipped);
         };
 
-        // Step 1b: With a second framebuffer, draw into the other one this
+        // Step 2: With a second framebuffer, draw into the other one this
         // frame. The buffer handed out last frame is the one still on its way
         // to the panel, and it is not the one written now.
-        if let Some(mut spare) = self.spare.take() {
-            std::mem::swap(&mut self.framebuffer, &mut spare);
-            self.spare = Some(spare);
+        if let Some(mut second_framebuffer) = self.second_framebuffer.take() {
+            std::mem::swap(&mut self.framebuffer, &mut second_framebuffer);
+            self.second_framebuffer = Some(second_framebuffer);
         }
 
-        // Step 2: Build the camera's matrices at the panel's aspect ratio, not
+        // Step 3: Build the camera's matrices at the panel's aspect ratio, not
         // the window's, because the panel is what the frame is drawn into.
         let prepare_started = Instant::now();
         let mut camera = CameraParameters::new();
         camera.update(
-            &view.camera,
-            &view.transform,
+            &surface_view.camera,
+            &surface_view.transform,
             self.panel.width as f32 / self.panel.height as f32,
         );
         let viewport = self.drawing_viewport();
 
-        // Step 2b: Size the offscreen targets the chain names, and report the
+        // Step 4: Size the offscreen targets the chain names, and report the
         // ones this profile cannot hold. A target costs real memory, so the
         // pass that wanted it is what pays for it, and a board with none says
         // so once instead of failing the frame.
@@ -817,11 +820,11 @@ impl PillRenderer for SoftwareRenderer {
             );
         }
 
-        // Step 3: Clear the panel and run the chain. Each geometry pass draws
+        // Step 5: Clear the panel and run the chain. Each geometry pass draws
         // every instance into the target it names, with its own cull and depth
-        // settings, in chain order; the pass that writes the surface is what the
-        // frontend presents. Each part is timed on its own, so the frame
-        // breakdown can say which one the draw's time went into.
+        // settings, in chain order. The pass that writes the surface is what the
+        // frontend presents. Each part is timed separately, so the frame
+        // breakdown can say where the draw's time went.
         self.frame_number = self.frame_number.wrapping_add(1);
         let clear_started = Instant::now();
         self.clear();
@@ -830,7 +833,7 @@ impl PillRenderer for SoftwareRenderer {
         let (passes_with_draws, stats) = self.run_chain(frame, &camera, viewport, assets);
         let scene_micros = scene_started.elapsed().as_micros() as u64;
 
-        // Step 4: Draw the UI the frame carries for this surface, then the
+        // Step 6: Draw the UI the frame carries for this surface, then the
         // debug lines and labels over it. The UI textures are applied even
         // when no list draws this frame, so the next frame that draws one has
         // them.
@@ -857,8 +860,8 @@ impl PillRenderer for SoftwareRenderer {
         let debug_micros = debug_started.elapsed().as_micros() as u64;
         let prepare_micros = prepare_started.elapsed().as_micros() as u64;
 
-        // Step 5: Record what the frame did, so the host can log it the way it
-        // logs the GPU backend's stats. The four section times add up to
+        // Step 7: Record what the frame did, so the host can log it the way it
+        // logs the GPU backend's stats. The four section times are parts of
         // `prepare_micros`, and the pixel counts say how much of the loop's
         // work reached the screen.
         self.metrics = RenderMetrics {
@@ -900,12 +903,13 @@ impl PillRenderer for SoftwareRenderer {
     }
 
     fn set_panel_byte_order(&mut self, byte_order: pill_renderer_api::PixelByteOrder) {
-        // Every write goes through the framebuffer, which converts at the
-        // buffer, so the order is the framebuffer's alone. The second buffer
-        // follows, or a frame drawn into it would reach the panel swapped.
+        // Every write goes through a framebuffer, and each one converts its own
+        // pixels, so the order belongs to the framebuffer alone. The second
+        // buffer is set the same way, or a frame drawn into it would reach the
+        // panel with its bytes swapped.
         self.framebuffer.set_byte_order(byte_order);
-        if let Some(spare) = self.spare.as_mut() {
-            spare.set_byte_order(byte_order);
+        if let Some(second_framebuffer) = self.second_framebuffer.as_mut() {
+            second_framebuffer.set_byte_order(byte_order);
         }
     }
 }
@@ -1001,14 +1005,14 @@ mod tests {
         }
     }
 
-    /// The lights every test scene is drawn with: the key light the renderer
-    /// used to hard-code, now declared as a light component would declare it,
-    /// plus its flat ambient term.
+    /// The lights every test scene is drawn with: a directional key light
+    /// declared the way a light component declares one, plus its flat ambient
+    /// term.
     fn test_lights() -> pill_renderer_api::LightBlock {
         let mut lights = pill_renderer_api::LightBlock::new();
         lights.add_ambient([0.05; 3], 1.0);
         lights.push_directional(pill_renderer_api::DirectionalLightBlock {
-            // Toward the light: the opposite of the old light -> scene direction.
+            // Toward the light: the vector from the surface to it.
             direction: glam::Vec3::new(0.5, 0.6, 1.0).normalize().to_array(),
             intensity: 3.0,
             colour: [1.0, 0.97, 0.92],
@@ -1122,7 +1126,6 @@ mod tests {
         )
     }
 
-    /// A material painted one flat colour.
     /// A white material whose shader is the asset named `shader_name`, which is
     /// how a material reaches a generated shader.
     fn material_with_shader(
@@ -1154,15 +1157,15 @@ mod tests {
             .build()
     }
 
-    /// The simple-lit scene's pixels drawn onto the panel at `tier`, with the
-    /// material naming `softest` as the cheapest tier it still looks right at.
+    /// The simple-lit scene's pixels drawn onto the panel at `tier`.
     ///
-    /// Its material carries a base colour map with a different texel at each
-    /// corner, which makes the three tiers draw three different pictures: the
-    /// per-pixel tier samples the map pixel by pixel, the Gouraud tier blends
-    /// the four colours it shaded at the corners, and the flat tier shades the
-    /// face from its geometry and never reads the second map, a normal map
-    /// pointing away from the camera.
+    /// The material names `softest` as the cheapest tier it still looks right
+    /// at. It carries a base colour map with a different texel at each corner,
+    /// which makes the three tiers draw three different pictures. The per-pixel
+    /// tier samples the map pixel by pixel. The Gouraud tier blends the four
+    /// colours it shaded at the corners. The flat tier shades the face from its
+    /// geometry and never reads the second map, a normal map pointing away from
+    /// the camera.
     fn lit_scene(tier: ShadingTier, softest: Option<ShadingTier>) -> Vec<u16> {
         let (assets, mesh, material) = lit_assets(softest);
         let mut renderer = SoftwareRenderer::default();
@@ -1247,7 +1250,7 @@ mod tests {
         renderer.framebuffer().pixels().to_vec()
     }
 
-    /// A material may name the cheapest tier it still looks right at: it is
+    /// A material may name the cheapest tier it still looks right at. It is
     /// drawn no finer than that, and a request finer than the renderer's own
     /// tier is capped to the renderer's, the way a profile caps one.
     #[test]
@@ -1276,22 +1279,23 @@ mod tests {
         );
     }
 
-    /// The lambert scene under a plan: the pixels it drew, and the profile the
-    /// renderer reported afterwards.
+    /// The lambert scene drawn under a plan, as the pixels it drew and the
+    /// profile the renderer reported afterwards.
     ///
-    /// `ceiling` is the renderer's own tier, which is what a host sets; the
-    /// plan's profile caps what a material may ask for; `slot` is the
-    /// material's own `software_tier`.
+    /// `renderer_tier` is the tier the host sets on the renderer. The plan's
+    /// profile caps what a material may ask for, and `planned_tier` is the tier
+    /// the plan names for the material. `material_tier` is the material's own
+    /// `software_tier`.
     fn planned_scene(
-        ceiling: ShadingTier,
+        renderer_tier: ShadingTier,
         profile: pill_software_renderer_profile::RenderProfile,
-        planned: ShadingTier,
-        slot: Option<ShadingTier>,
+        planned_tier: ShadingTier,
+        material_tier: Option<ShadingTier>,
     ) -> (Vec<u16>, Option<String>) {
         let mut assets = AssetManager::new();
         // The quad's face points at the camera while its corner normals point up
-        // and down, so the flat tier (which shades the face) and the Gouraud
-        // tier (which shades the corners) light it differently.
+        // and down. That makes the flat tier, which shades the face, and the
+        // Gouraud tier, which shades the corners, light it differently.
         let mut bent = view_filling_quad();
         for (index, vertex) in bent.vertices.iter_mut().enumerate() {
             vertex.normal = if index < 2 {
@@ -1317,10 +1321,10 @@ mod tests {
             .expect("a free name");
         let mut builder = Material::builder("materials/lambert.material")
             .color_parameter(materials::BASE_COLOUR_SLOT, [1.0; 3]);
-        if let Some(slot) = slot {
+        if let Some(material_tier) = material_tier {
             let position = ShadingTier::ALL
                 .iter()
-                .position(|tier| *tier == slot)
+                .position(|tier| *tier == material_tier)
                 .expect("every tier is in ALL");
             builder = builder.scalar_parameter(materials::SOFTWARE_TIER_SLOT, position as f32);
         }
@@ -1329,13 +1333,13 @@ mod tests {
         let material = assets.add_named("lambert", material).expect("a free name");
 
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(ceiling);
+        renderer.set_shading_tier(renderer_tier);
         renderer.set_plan(&pill_software_renderer_profile::ResolvedPlan {
             target: "board".to_string(),
             profile,
             materials: vec![pill_software_renderer_profile::PlannedMaterial {
                 asset: "materials/lambert.material".to_string(),
-                tier: planned,
+                tier: planned_tier,
             }],
             passes: Vec::new(),
             textures: Vec::new(),
@@ -1381,8 +1385,9 @@ mod tests {
         assert_ne!(flat, vec![0_u16; flat.len()], "the flat tier drew nothing");
     }
 
-    /// The profile caps a material's request: a Lambert material asking for the
-    /// per-pixel tier on a board that offers flat and Gouraud draws Gouraud.
+    /// The profile caps a material's request. A Lambert material that asks for
+    /// the per-pixel tier on a board offering flat and Gouraud is drawn at
+    /// Gouraud.
     #[test]
     fn the_profile_caps_the_tier_a_material_asks_for() {
         let (gouraud, _) = planned_scene(
@@ -1446,10 +1451,10 @@ mod tests {
     }
 
     /// A shipped image hands the renderer the profile its bundle carries, and
-    /// the picture changes with it: the same scene drawn under the C6's flat
-    /// profile and under the same profile with Gouraud as the default is not
-    /// the same picture. This is what a target's `default_tier` means on a
-    /// device, where nothing else sets the tier.
+    /// the picture changes with it. The same scene drawn under a board's flat
+    /// profile and under the same profile with Gouraud as the default is not the
+    /// same picture. That is what a target's `default_tier` means on a device,
+    /// where nothing else sets the tier.
     #[test]
     fn a_bundle_profile_sets_the_tier_the_next_frames_draw_at() {
         let mut flat_profile = narrow_profile();
@@ -1481,7 +1486,7 @@ mod tests {
     }
 
     /// A profile whose tier list stops at flat is never asked for more, even
-    /// when it names a finer default: the renderer follows the board, not the
+    /// when it names a finer default. The renderer follows the board, not the
     /// request.
     #[test]
     fn a_profile_that_cannot_draw_gouraud_is_asked_only_for_flat() {
@@ -1495,9 +1500,9 @@ mod tests {
         assert_eq!(renderer.shading_tier(), ShadingTier::Flat);
     }
 
-    /// A chain that draws into two targets draws both, each at its own pass's
-    /// scale: the frame carries one instance list, so the two pictures are the
-    /// same scene at two sizes.
+    /// A chain that draws into two targets draws both, at the scale each pass
+    /// names. The frame carries one instance list, so the two pictures show the
+    /// same scene at the same size.
     #[test]
     fn two_geometry_passes_draw_into_their_own_targets() {
         let (assets, mesh, material) = lit_assets(None);
@@ -1635,8 +1640,8 @@ mod tests {
         );
     }
 
-    /// A fullscreen pass needs a shader the processor does not run yet, so the
-    /// chain skips it, reports it once by name and draws the geometry after it.
+    /// A fullscreen pass with no shader the processor can run is skipped,
+    /// reported once by name, and the geometry after it still draws.
     #[test]
     fn a_fullscreen_pass_is_skipped_and_reported_once() {
         let (assets, mesh, material) = lit_assets(None);
@@ -1677,10 +1682,10 @@ mod tests {
     }
 
     /// The profile decides the texture filtering and whether a mip chain is
-    /// kept: the cache is rebuilt when one arrives, and a profile that keeps
-    /// neither leaves the renderer as it was.
+    /// kept: the cache is rebuilt when a profile arrives, and a board that
+    /// keeps no chain gets none.
     #[test]
-    fn the_profile_decides_the_filtering_and_the_mip_chain() {
+    fn the_profile_decides_whether_the_mip_chain_is_kept() {
         let mut renderer = SoftwareRenderer::default();
         assert!(
             !renderer.textures.mipmaps(),
@@ -1773,9 +1778,9 @@ mod tests {
         );
     }
 
-    /// A fullscreen pass's target is its `target_scale` of the surface and its
-    /// shader writes exactly that many pixels; a geometry pass at another scale
-    /// is refused rather than drawn at the wrong size.
+    /// A fullscreen pass's target is its `target_scale` times the surface, and
+    /// its shader writes exactly that many pixels. A geometry pass at another
+    /// scale is refused rather than drawn at the wrong size.
     #[test]
     fn target_scale_sizes_a_fullscreen_pass_and_never_a_geometry_pass() {
         let mut assets = AssetManager::new();
@@ -1816,7 +1821,7 @@ mod tests {
     }
 
     /// A profile that draws no sky per pixel replaces a skybox pass with a clear
-    /// colour: the pass wipes its target instead of drawing, and it is not
+    /// colour. The pass wipes its target instead of drawing, and it is not
     /// reported as a skip.
     #[test]
     fn a_skybox_pass_on_a_profile_without_a_per_pixel_sky_is_a_clear_colour() {
@@ -1855,9 +1860,9 @@ mod tests {
     }
 
     /// A chain that names an offscreen target gets the memory it asks for when
-    /// the profile allows one, and none at all when it does not: the frame is
-    /// still presented either way, because a target is what a pass draws into
-    /// and not what the whole frame needs.
+    /// the profile allows one, and none at all when it does not. The frame is
+    /// still presented either way, because a target is what a pass draws into,
+    /// not something the whole frame needs.
     #[test]
     fn an_offscreen_target_is_held_only_where_the_profile_allows_one() {
         let assets = AssetManager::new();
@@ -1890,10 +1895,10 @@ mod tests {
         );
     }
 
-    /// With a second framebuffer the renderer alternates: the frame it hands out
-    /// is never the frame it handed out last, so the draw that follows cannot
-    /// write into pixels the panel is still reading. Both buffers hold the same
-    /// picture, which is what makes the swap invisible.
+    /// With a second framebuffer the renderer alternates between them. The frame
+    /// it hands out is never the one it handed out last, so the draw that follows
+    /// cannot write into pixels the panel is still reading. Both buffers hold the
+    /// same picture, which is what makes the swap invisible.
     #[test]
     fn a_second_framebuffer_alternates_so_the_last_frame_can_still_be_read() {
         let (assets, mesh, material) = lit_assets(None);
@@ -1919,9 +1924,9 @@ mod tests {
         );
     }
 
-    /// The second buffer reads its pixels in the panel's byte order too: the
+    /// The second buffer reads its pixels in the panel's byte order too. The
     /// order is set once, before the first frame, and the buffer drawn after a
-    /// swap is the one a swap put there.
+    /// swap is the one that swap put there.
     #[test]
     fn the_second_framebuffer_reads_its_pixels_in_the_panels_order() {
         let (assets, mesh, material) = lit_assets(None);
@@ -1975,7 +1980,7 @@ mod tests {
         }
     }
 
-    /// A 2x2 texture whose four texels are the four primary colours, so a
+    /// A 2x2 texture whose four texels are red, green, blue and white, so a
     /// sampled corner is recognisable by its channels.
     fn corner_texture() -> Texture {
         Texture::from_rgba(
@@ -2026,9 +2031,9 @@ mod tests {
         assert_eq!(renderer.metrics().passes_with_draws, 1);
     }
 
-    /// The per-pixel tier draws a material's generated shader per pixel: the
-    /// unlit built-in paints a white mesh white through its own fragment stage,
-    /// and the panel outside the triangle keeps the background.
+    /// The per-pixel tier runs a material's generated shader for every pixel.
+    /// The unlit built-in paints a white mesh white through its own fragment
+    /// stage, and the panel outside the triangle keeps the background.
     #[test]
     fn a_per_pixel_material_draws_with_its_generated_shader() {
         let mut assets = AssetManager::new();
@@ -2069,7 +2074,7 @@ mod tests {
         "../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/unlit_fragment.wgsl"
     );
 
-    /// An edited built-in draws its own text: the shader asset carries the unlit
+    /// An edited built-in draws its own text. The shader asset carries the unlit
     /// shader with the tint multiply removed, so the frame shows the texture
     /// rather than the green tint the material asks for.
     #[cfg(feature = "interpreter")]
@@ -2130,8 +2135,9 @@ mod tests {
     }
 
     /// An edit to a shader's text reaches the next frame drawn from the same
-    /// assets: the frame before the edit shows the generated stage's picture, the
-    /// one after shows what the new text computes, with no rebuild in between.
+    /// assets. The frame before the edit shows the generated stage's picture, and
+    /// the one after shows what the new text computes, with no rebuild in
+    /// between.
     #[cfg(feature = "interpreter")]
     #[test]
     fn an_edit_to_a_shader_reaches_the_next_frame() {
@@ -2193,8 +2199,8 @@ mod tests {
         );
     }
 
-    /// Code the build generated for a project's shader draws the frame, found by
-    /// the name the shader asset carries.
+    /// Code the build generated for a project's shader draws the frame. The code
+    /// is found by the name the shader asset carries.
     #[test]
     fn a_generated_project_shader_draws_its_own_code() {
         /// What the build would write for this shader: a flat colour of its own.
@@ -2358,9 +2364,9 @@ mod tests {
         draw_lit(&mut renderer, &assets, mesh, material)
     }
 
-    /// The two tiers agree on a face that carries one colour and one normal: the
-    /// flat tier shades it once, the per-pixel tier shades every pixel the same
-    /// way, so the pictures differ by at most one RGB565 step.
+    /// The two tiers agree on a face that carries one colour and one normal. The
+    /// flat tier shades it once, and the per-pixel tier shades every pixel the
+    /// same way, so the pictures differ by at most one RGB565 step.
     #[test]
     fn the_per_pixel_tier_matches_the_flat_tier_on_a_flat_face() {
         let flat = plain_face(ShadingTier::Flat);
@@ -2717,18 +2723,18 @@ mod tests {
     fn the_consumed_components_are_the_ones_the_frame_needs() {
         let renderer = SoftwareRenderer::default();
 
-        let consumed = renderer.capabilities().consumed_components;
+        let consumed_components = renderer.capabilities().consumed_components;
 
-        assert!(consumed
+        assert!(consumed_components
             .iter()
             .any(|name| name == "pill_rendering::CameraComponent"));
-        assert!(consumed
+        assert!(consumed_components
             .iter()
             .any(|name| name == "pill_rendering::MeshRendererComponent"));
-        assert!(consumed
+        assert!(consumed_components
             .iter()
             .any(|name| name == "pill_rendering::DirectionalLightComponent"));
-        assert!(consumed
+        assert!(consumed_components
             .iter()
             .any(|name| name == "pill_rendering::AmbientLightComponent"));
     }
@@ -2774,8 +2780,8 @@ mod tests {
         }
     }
 
-    /// A frame with something of every kind the renderer draws, and the same
-    /// frame's UI and debug payload for the second draw.
+    /// A frame with something of every kind the renderer draws: a mesh, a UI
+    /// list, and a debug line and label.
     fn frame_with_everything(
         mesh: pill_engine::Handle<Mesh>,
         material: pill_engine::Handle<Material>,
@@ -2886,9 +2892,9 @@ mod tests {
         assert_eq!(renderer.ui.clip_capacity(), clip_capacity);
     }
 
-    /// A renderer told to store its pixels high byte first draws the same
-    /// picture - scene, texture, UI and debug lines - with each pixel's bytes
-    /// the other way round, and its panel frame says which order they are in.
+    /// A renderer told to store its pixels high byte first draws the same picture
+    /// (scene, texture, UI and debug lines), with each pixel's bytes the other
+    /// way round. Its panel frame says which order they are in.
     #[test]
     fn a_renderer_draws_the_same_picture_in_either_byte_order() {
         let mut assets = AssetManager::new();
@@ -2959,7 +2965,7 @@ mod tests {
         }
     }
 
-    /// A surface no machine can allocate is reported, not a process end: the
+    /// A surface no machine can allocate is reported, not a process end. The
     /// framebuffer and the depth buffer are sized from the panel, so a failed
     /// allocation has to come back as an error the attach can log.
     #[test]

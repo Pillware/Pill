@@ -1,5 +1,5 @@
-//! The post-processing half of the PBR frame: bloom, its composite, the tonemap
-//! and the lens pass that writes the surface.
+//! The post-processing half of the PBR frame, from bloom to the lens pass that
+//! writes the surface.
 //!
 //! # Responsibilities
 //!
@@ -25,8 +25,8 @@
 //!
 //! # Where the shaders are
 //!
-//! In the shared crate's `res/shaders/post_processing/`: the fullscreen vertex
-//! stage each pass here draws through, and the four fragment stages. The
+//! In the shared crate's `res/shaders/post_processing/` live the fullscreen
+//! vertex stage each pass here draws through, and the four fragment stages. The
 //! fragment stages `#include` nothing. The vertex stage includes
 //! `common.hlsl`, which lives in `res/shaders/common_shaders/include/` of the
 //! same crate.
@@ -58,8 +58,8 @@ pub const GRAIN_TEXTURE_NAME: &str = "pill.pbr.grain";
 /// The cooked fullscreen vertex stage every pass here draws through.
 const FULLSCREEN_VERTEX: &str = "shaders/post_processing/fullscreen_vertex.wgsl";
 
-/// The bloom prefilter's fragment stage, named twice: once as the `.hlsl`
-/// source path it is imported from, and once as the cooked file beside it.
+/// The bloom prefilter's fragment stage, named twice. One name is the `.hlsl`
+/// source path it is imported from, the other the cooked file beside it.
 const PREFILTER_SHADER: &str = "shaders/post_processing/bloom_prefilter_fragment.hlsl";
 const PREFILTER_FRAGMENT: &str = "shaders/post_processing/bloom_prefilter_fragment.wgsl";
 /// The bloom prefilter shader's guid, which its meta repeats.
@@ -123,8 +123,7 @@ const LENS_PASS: &str = "pill.pbr.pass.lens";
 // Every value below is a look choice. They are named so the frame's look can be
 // read and tuned from this file. The engine gives every parameter one 16-byte
 // slot, so a pass with unrelated scalars carries them in one `Color`, in the
-// order its shader's `MaterialParams` declares them. Each constant that fills a
-// slot is named after the field it fills.
+// order its shader's `MaterialParams` declares them.
 
 /// Brightness a pixel has to exceed before it blooms.
 const BLOOM_THRESHOLD: f32 = 1.0;
@@ -151,7 +150,7 @@ const LENS_BARREL_K1: f32 = -0.06;
 ///
 /// The shader multiplies the radius by this value before the `smoothstep`. At
 /// 1.0 the whole falloff fits inside the frame and the corners go black. At 0.5
-/// the falloff stops short of the corners: they lose about 40 percent of their
+/// the falloff stops short of the corners. They lose about 40 percent of their
 /// light, and the edges almost none.
 const LENS_VIGNETTE_STRENGTH: f32 = 0.5;
 /// How far red and blue split at the edge, as a scale of the radius squared.
@@ -183,19 +182,25 @@ const GRAIN_TILE_SIZE: u32 = 256;
 // Free Functions
 // =============================================================================
 
-/// Install the four post-processing passes.
+/// Installs the four post-processing passes.
 ///
 /// The passes come back in the order the frame runs them. The grain tile the
-/// last pass samples is not returned: the lens pass already holds that texture,
-/// and a second handle would let the two disagree.
+/// last pass samples is not returned, because the lens pass already holds that
+/// texture, and a second handle would let the two disagree.
 ///
 /// A store that already holds all four passes gets the same handles back
 /// instead of a second copy, so this is safe to call once per generation.
 ///
 /// # Errors
 ///
-/// Returns an error when the store already holds an asset of the same kind
-/// under one of these names, or when one of the shaders fails to build.
+/// Returns an error when a name it stores under already belongs to a live
+/// asset, or when a shader's source or `.hlsl.meta` will not load.
+///
+/// # Panics
+///
+/// Panics when a shader's `.hlsl.meta` is missing or does not declare the guid
+/// its constant here holds; see
+/// [`import_shader`](crate::pipelines::import_shader).
 pub fn install(
     assets: &mut AssetManager,
 ) -> Result<Vec<Handle<RenderPass>>, Box<dyn std::error::Error>> {
@@ -230,7 +235,7 @@ pub fn install(
         // saving is why a pass can ask for its own target scale.
         .with_target_scale(2)
         .with_order(1);
-    let bloom_pass = assets.add_named_with_guid(
+    let bloom_pass_handle = assets.add_named_with_guid(
         BLOOM_PASS,
         pill_engine::AssetGuid::from_name(BLOOM_PASS),
         bloom_pass,
@@ -249,7 +254,7 @@ pub fn install(
         )
         .with_target(PassTarget::Offscreen(LIT_TARGET.to_owned()))
         .with_order(2);
-    let composite_pass = assets.add_named_with_guid(
+    let composite_pass_handle = assets.add_named_with_guid(
         COMPOSITE_PASS,
         pill_engine::AssetGuid::from_name(COMPOSITE_PASS),
         composite_pass,
@@ -275,7 +280,7 @@ pub fn install(
         .with_parameter("c", MaterialParameter::Scalar(c))
         .with_target(PassTarget::Offscreen(LDR_TARGET.to_owned()))
         .with_order(3);
-    let tonemap_pass = assets.add_named_with_guid(
+    let tonemap_pass_handle = assets.add_named_with_guid(
         TONEMAP_PASS,
         pill_engine::AssetGuid::from_name(TONEMAP_PASS),
         tonemap_pass,
@@ -314,20 +319,25 @@ pub fn install(
         )
         .with_target(PassTarget::Surface)
         .with_order(4);
-    let lens_pass = assets.add_named_with_guid(
+    let lens_pass_handle = assets.add_named_with_guid(
         LENS_PASS,
         pill_engine::AssetGuid::from_name(LENS_PASS),
         lens_pass,
     )?;
 
-    Ok(vec![bloom_pass, composite_pass, tonemap_pass, lens_pass])
+    Ok(vec![
+        bloom_pass_handle,
+        composite_pass_handle,
+        tonemap_pass_handle,
+        lens_pass_handle,
+    ])
 }
 
-/// Solve the two constants that define the shape of Lottes' tonemap.
+/// Solves the two constants that define the shape of Lottes' tonemap.
 ///
-/// `b` and `c` are solved rather than authored: an artist says where mid grey
+/// `b` and `c` are computed rather than authored. An artist says where mid grey
 /// should be on the display and how much highlight the display has to fit, and
-/// these two follow. See Tim Lottes' GDC 2016 talk on HDR color pipelines; the
+/// these two follow. See Tim Lottes' GDC 2016 talk on HDR color pipelines. The
 /// fragment shader's own `lottes` function evaluates the curve these place.
 fn lottes_bc(
     contrast: f32,
@@ -353,7 +363,7 @@ fn lottes_bc(
 /// the crate needs no binary for it.
 fn grain_texture() -> Texture {
     const SIZE: u32 = GRAIN_TILE_SIZE;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let mut rgba_bytes = Vec::with_capacity((SIZE * SIZE * 4) as usize);
 
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -363,12 +373,18 @@ fn grain_texture() -> Texture {
             hash = hash.wrapping_mul(0x2545_F491);
             hash ^= hash >> 13;
             let noise_level = (hash & 0xFF) as u8;
-            rgba.extend_from_slice(&[noise_level, noise_level, noise_level, 255]);
+            rgba_bytes.extend_from_slice(&[noise_level, noise_level, noise_level, 255]);
         }
     }
 
-    Texture::from_rgba(GRAIN_TEXTURE_NAME, TextureType::Color, rgba, SIZE, SIZE)
-        .expect("the tile is SIZE x SIZE RGBA")
+    Texture::from_rgba(
+        GRAIN_TEXTURE_NAME,
+        TextureType::Color,
+        rgba_bytes,
+        SIZE,
+        SIZE,
+    )
+    .expect("the tile is SIZE x SIZE RGBA")
 }
 
 // =============================================================================

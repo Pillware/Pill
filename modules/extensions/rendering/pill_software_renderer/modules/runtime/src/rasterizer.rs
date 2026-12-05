@@ -2,51 +2,53 @@
 //!
 //! # Responsibilities
 //!
-//! - Transform each instance's vertices from object space to the panel once
-//!   each, sharing them between the triangles that use them
+//! - Transform each instance's vertices from object space into world and clip
+//!   space once each, sharing them between the triangles that use them
 //!   ([`SceneRasterizer::render`]).
 //! - Clip a triangle at the camera's near side and drop the parts behind it.
-//! - Fill the covered pixels with a flat-shaded, textured colour, kept in
-//!   front-to-back order by a 16-bit depth buffer.
-//! - Shade with the scene's declared lights, the way the GPU chains do.
+//! - Fill the covered pixels with a flat-shaded, textured colour, keeping the
+//!   nearest one wherever two triangles overlap, using a 16-bit depth buffer.
+//! - Shade with the scene's declared lights, using the same light block the GPU
+//!   renderer reads.
 //!
 //! # Design
 //!
 //! One pass draws every instance of the frame. There is no batching and no
-//! draw-order key: the depth buffer decides what is visible, so the order the
-//! instances arrive in changes nothing on screen.
+//! draw-order key. The depth buffer decides what is visible, so in a pass that
+//! writes depth the order the instances arrive in changes nothing on screen.
 //!
 //! Shading is flat, per triangle, from the triangle's own face normal. That is
 //! enough for the panels this renderer targets and costs one dot product per
 //! triangle instead of one per pixel. The face is shaded from the side the
 //! camera sees, so a mesh whose winding points inward still draws lit.
 //!
-//! The lights are the ones the frame carries, the same block the GPU chains
-//! read: every directional light the scene declares, plus the summed ambient
+//! The lights are the ones the frame carries, the same block the GPU renderer
+//! reads: every directional light the scene declares, plus the summed ambient
 //! term. Lambert alone, with no specular, keeps the inner loop small enough for
-//! a device core without an FPU-heavy budget.
+//! a device core that cannot afford much floating-point work.
 //!
-//! Nothing here allocates per triangle or per pixel: the depth buffer is sized
-//! once, the clipping of a triangle uses a fixed four-corner array, and the
-//! pixel loop writes straight into the framebuffer.
+//! Nothing here allocates per triangle or per pixel. The depth buffer is sized
+//! once, clipping a triangle uses a fixed four-corner array, and the pixel loop
+//! writes straight into the framebuffer.
 //!
 //! The pixel loop of an untextured triangle does no floating-point work. On a
 //! core without an FPU every float operation is a library call of about 340 ns,
-//! and the loop used to spend 18 of them on each pixel. Two facts remove them.
-//! A triangle is convex, so the pixels it covers on a row are one unbroken run:
-//! the row's span is worked out exactly from where the three edges cross it, and
-//! every pixel inside it is drawn without testing the edges again. And depth -
-//! `z / w` per corner - is a plane on the screen, so it changes by the same
-//! amount from one pixel to the next: it is worked out once per triangle and
+//! so these two facts keep floats out of it.
+//!
+//! A triangle is convex, so the pixels it covers on a row are one unbroken run.
+//! The row's span is worked out exactly from where the three edges cross it, and
+//! every pixel inside it is drawn without testing the edges again. Depth
+//! (`z / w` per corner) is a plane on the screen, so it changes by the same
+//! amount from one pixel to the next. It is worked out once per triangle and
 //! stepped along each span as a fixed-point integer.
 //!
 //! The rows are found the same way. Each edge of a triangle is a straight line,
-//! so where it meets one row and the next differs by a constant: the edges are
-//! set up once per triangle and walked down the rows with one integer add each
-//! ([`EDGE_WALKING_ROW_SETUP`] switches back to evaluating the three edge
+//! so the place it meets one row differs from the next by a constant. The edges
+//! are set up once per triangle and moved down the rows with one integer add
+//! each ([`EDGE_WALKING_ROW_SETUP`] switches back to evaluating the three edge
 //! functions on every row). What remains in floats is a few dozen operations
-//! per triangle, and a texture's coordinates, which still need the weights at
-//! every pixel.
+//! per triangle, and a texture's coordinates, which still need the per-pixel
+//! weights.
 
 // Standard library
 use std::collections::BTreeSet;
@@ -87,10 +89,10 @@ pub(crate) const DEPTH_AT_FAR_PLANE: u16 = u16::MAX;
 
 /// The fraction bits the pixel loop carries below a depth buffer step.
 ///
-/// Depth is stepped across a span as a fixed-point integer: the depth buffer's
-/// 16 bits on top and these below them, so the far plane times this scale still
-/// fits an `i32` and a step that rounds down loses well under one buffer step
-/// across the widest span.
+/// Depth is stepped across a span as a fixed-point integer, with the depth
+/// buffer's 16 bits on top and these fraction bits below them. With these bits,
+/// the far plane times this scale still fits an `i32`, and a step that rounds
+/// down loses well under one buffer step across the widest span.
 pub(crate) const DEPTH_FRACTION_BITS: u32 = 15;
 
 /// Normalised depth `1.0` - the far plane - in the pixel loop's fixed point.
@@ -104,17 +106,18 @@ const DEPTH_FIXED_AT_FAR_PLANE: i64 = (DEPTH_AT_FAR_PLANE as i64) << DEPTH_FRACT
 /// row (`false`).
 ///
 /// Edge walking works out, once per triangle, where each edge meets its first
-/// row and how far it moves from one row to the next, then moves it with one
-/// integer add per row: an untextured triangle does no float work per row. The
-/// edge functions cost three evaluations and three float divisions per row,
-/// about 14 us a row on a core without an FPU. On the ESP32-C6 cube, edge
-/// walking takes the scene from about 8.6 ms to about 4.4 ms a frame.
+/// row and how far it moves from one row to the next. After that it moves the
+/// edge with one integer add per row, so an untextured triangle does no float
+/// work per row. The edge functions cost three evaluations and three float
+/// divisions per row, about 14 us a row on a core without an FPU. On the
+/// ESP32-C6 cube, edge walking takes the scene from about 8.6 ms to about
+/// 4.4 ms a frame.
 ///
-/// Both draw the same pixels but for a pixel centre that lies exactly on an
-/// edge. The edge functions count it inside both triangles that share the
-/// edge; edge walking gives it to one of them, because a span holds the centres
-/// from its left edge up to, not including, its right edge, and a triangle the
-/// rows from its top up to, not including, its bottom.
+/// Both find the same pixels, except at a pixel centre that lies exactly on an
+/// edge. The edge functions count that centre inside both triangles that share
+/// the edge. Edge walking gives it to one of them, because a span holds the
+/// centres from its left edge up to, not including, its right edge, and a
+/// triangle holds the rows from its top up to, not including, its bottom.
 const EDGE_WALKING_ROW_SETUP: bool = true;
 
 /// The fraction bits of an edge's position on a row while it is walked.
@@ -135,7 +138,7 @@ const POSITION_HALF: i64 = POSITION_ONE / 2;
 // ScreenVertex
 // =============================================================================
 
-/// One triangle corner after projection: where it lands on the panel and what
+/// One triangle corner after projection: where it sits on the panel, and what
 /// the pixel loop interpolates from it.
 #[derive(Clone, Copy)]
 struct ScreenVertex {
@@ -147,7 +150,7 @@ struct ScreenVertex {
     depth: f32,
     /// `1 / w`, which turns the interpolated texture coordinates back into
     /// perspective-correct ones.
-    inv_w: f32,
+    inverse_w: f32,
     /// Texture coordinate `u` divided by `w`.
     u_over_w: f32,
     /// Texture coordinate `v` divided by `w`.
@@ -157,14 +160,14 @@ struct ScreenVertex {
 impl ScreenVertex {
     /// Projects one clip-space corner into panel pixels.
     fn from_clip(clip: [f32; 4], uv: [f32; 2], viewport: RenderViewport) -> Self {
-        let inv_w = 1.0 / clip[3];
+        let inverse_w = 1.0 / clip[3];
         Self {
-            x: viewport.x as f32 + (clip[0] * inv_w * 0.5 + 0.5) * viewport.width as f32,
-            y: viewport.y as f32 + (0.5 - clip[1] * inv_w * 0.5) * viewport.height as f32,
-            depth: (clip[2] * inv_w).clamp(0.0, 1.0),
-            inv_w,
-            u_over_w: uv[0] * inv_w,
-            v_over_w: uv[1] * inv_w,
+            x: viewport.x as f32 + (clip[0] * inverse_w * 0.5 + 0.5) * viewport.width as f32,
+            y: viewport.y as f32 + (0.5 - clip[1] * inverse_w * 0.5) * viewport.height as f32,
+            depth: (clip[2] * inverse_w).clamp(0.0, 1.0),
+            inverse_w,
+            u_over_w: uv[0] * inverse_w,
+            v_over_w: uv[1] * inverse_w,
         }
     }
 }
@@ -175,8 +178,9 @@ impl ScreenVertex {
 
 /// One triangle corner in clip space, with the texture coordinate it carries.
 ///
-/// Clipping the near side adds corners on the cut, so each corner keeps its own
-/// texture coordinate to blend once the shape is drawn.
+/// Clipping at the near plane adds corners where the triangle crosses it, so
+/// each corner keeps its own texture coordinate for the blend once the shape is
+/// drawn.
 #[derive(Clone, Copy)]
 struct ClipVertex {
     /// Position before the perspective divide.
@@ -246,8 +250,8 @@ struct TriangleSetup<'a> {
     /// The centre of the box's first column, where row values are measured
     /// from.
     first_pixel_x: f32,
-    /// Whether a pixel that passes the depth test also writes it. A pass that
-    /// reads depth without writing it draws over what is nearer without hiding
+    /// Whether a pixel that passes the depth test also stores its depth. A pass
+    /// that reads depth without writing it still draws, and hides nothing from
     /// what comes after it.
     depth_write: bool,
     /// The mip level the triangle samples, chosen once from how many texels it
@@ -285,11 +289,11 @@ impl TriangleSetup<'_> {
 /// One triangle edge followed down the rows it crosses.
 ///
 /// `x` is where the edge meets the current row's line of pixel centres, in
-/// fixed point, and `step` is how far it moves from one row to the next: a
-/// straight edge moves the same amount on every row. Both are worked out from
-/// the edge's own two corners, top to bottom, at the edge's own first row, so
-/// two triangles that share an edge walk it to the same bit on every row - the
-/// shared edge has no gap and no pixel drawn twice.
+/// fixed point, and `step` is how far it moves from one row to the next. A
+/// straight edge moves the same amount on every row. Both values are worked out
+/// from the edge's own two corners, top to bottom, at the edge's own first row,
+/// so two triangles that share an edge get the same value on every row. That
+/// leaves no gap along the shared edge and no pixel drawn twice.
 #[derive(Clone, Copy)]
 struct WalkedEdge {
     /// Where the edge meets the current row's pixel centres.
@@ -325,11 +329,11 @@ impl WalkedEdge {
 // SceneRasterizer
 // =============================================================================
 
-/// What one scene pass draws: the draw list, the camera it is seen through and
-/// the store those two name.
+/// What one scene pass draws: the draw list, the camera it is seen through, and
+/// the asset store that holds what the draw list names.
 ///
 /// It exists so [`SceneRasterizer::render`] takes the pass as one value instead
-/// of six arguments that always travel together.
+/// of eight arguments that always travel together.
 pub struct ScenePass<'a> {
     /// Matrix every vertex is projected through.
     pub view_projection: &'a Matrix4f,
@@ -357,8 +361,7 @@ pub struct ScenePass<'a> {
 ///
 /// The counters are the reason the pixel loop can be judged without a
 /// profiler: a pass that visits four times the pixels it writes is spending
-/// its time on bounding boxes, back faces and depth-rejected overdraw rather
-/// than on the picture.
+/// its time on depth-rejected overdraw rather than on the picture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RasterStats {
     /// Triangles the pixel loop took.
@@ -381,8 +384,8 @@ pub struct RasterStats {
 /// Draws a frame's mesh instances into a [`Framebuffer`] on the CPU.
 ///
 /// The framebuffer belongs to the caller, so one rasterizer can draw into
-/// several of them. Its state is the depth buffer, which is sized to the
-/// framebuffer it last drew into, and the counters of the last pass.
+/// several of them. Its per-frame state is the depth buffer, which is sized to
+/// the framebuffer it last drew into, and the counters of the last pass.
 pub struct SceneRasterizer {
     /// Depth of the nearest pixel written so far, one entry per framebuffer
     /// pixel. A larger value is further away.
@@ -405,7 +408,8 @@ pub struct SceneRasterizer {
     /// The tier the frame is drawn at: flat by default, per pixel when a caller
     /// asks for it.
     tier: ShadingTier,
-    /// The profile the frame draws under, from the plan a target resolved.
+    /// The profile the frame draws under, taken from the plan a target
+    /// produced.
     profile: Option<RenderProfile>,
     /// The tier the plan gives each material, by the asset name the plan and
     /// the material share.
@@ -478,12 +482,13 @@ impl SceneRasterizer {
         self.tier = tier;
     }
 
-    /// Draws the next frames under `plan`, which a target's check resolved.
+    /// Draws the next frames under `plan`, which a target's capability check
+    /// produced.
     ///
-    /// The plan decides two things the renderer must not decide for itself: the
-    /// profile the target offered, which caps every tier request, and the tier
-    /// each material draws at. The profile arrives with the target's own limits
-    /// already applied, so a board that overrode one is followed rather than the
+    /// The plan decides two things the renderer must not decide for itself:
+    /// the profile the target offered, which caps every tier request, and the
+    /// tier each material draws at. The profile arrives with the target's own
+    /// limits already applied, so a board's override is followed instead of the
     /// profile as shipped. A renderer given no plan keeps drawing at its own
     /// tier, which is what a host without a target does.
     pub fn set_plan(&mut self, plan: &pill_software_renderer_profile::ResolvedPlan) {
@@ -504,9 +509,9 @@ impl SceneRasterizer {
     /// Draws the next frames under `profile`, which is the target's built-in
     /// profile with the project's overrides already applied.
     ///
-    /// A target whose bundle names a profile pushes it here even when no
-    /// capability check resolved a plan for it, so the material without a tier
-    /// of its own draws at the tier the board declares.
+    /// A target whose bundle names a profile sets it here even when no
+    /// capability check produced a plan, so a material with no tier of its own
+    /// still draws at the tier the board declares.
     pub fn set_profile(&mut self, profile: RenderProfile) {
         self.profile = Some(profile);
     }
@@ -515,20 +520,20 @@ impl SceneRasterizer {
     /// the material's own request, else the renderer's tier - and never finer
     /// than the profile allows or the renderer offers.
     fn tier_of(&self, material: Option<&Material>) -> ShadingTier {
-        let planned = material.and_then(|material| {
+        let planned_tier = material.and_then(|material| {
             self.planned_tiers
                 .iter()
                 .find(|(asset, _)| *asset == material.name)
                 .map(|(_, tier)| *tier)
         });
-        let requested = planned.or_else(|| material.and_then(materials::softest_tier));
-        match requested {
-            Some(requested) => {
-                let allowed = match &self.profile {
-                    Some(profile) => profile.tier_within_limit(requested),
-                    None => requested,
+        let requested_tier = planned_tier.or_else(|| material.and_then(materials::softest_tier));
+        match requested_tier {
+            Some(requested_tier) => {
+                let allowed_tier = match &self.profile {
+                    Some(profile) => profile.tier_within_limit(requested_tier),
+                    None => requested_tier,
                 };
-                self.tier.min(allowed)
+                self.tier.min(allowed_tier)
             }
             None => self.tier,
         }
@@ -551,6 +556,11 @@ impl SceneRasterizer {
     /// process makes. Taking it right after the framebuffer, before the first
     /// frame scatters small allocations through the heap, is what leaves a
     /// free block long enough for it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the depth buffer cannot be allocated.
+    /// [`Self::try_for_framebuffer`] returns the failure instead.
     pub fn for_framebuffer(framebuffer: &Framebuffer) -> Self {
         Self::try_for_framebuffer(framebuffer).unwrap_or_else(|error| panic!("{error}"))
     }
@@ -622,27 +632,26 @@ impl SceneRasterizer {
             let texture_index = material
                 .and_then(materials::base_colour_texture)
                 .and_then(|handle| textures.ensure(assets, handle));
-            let model = model_rows(&instance.transform);
+            let model_matrix_rows = model_rows(&instance.transform);
 
             // The shader asset the material names, which carries both the text a
             // draw interprets and the slots a build-generated shader reads.
             let shader_asset = material.and_then(|material| assets.get(material.shader));
             // The shader the material names, when the translator generated code
-            // for it. That is what the tiers finer than flat draw with; a shader
-            // with no generated code draws flat, which is the tier every
-            // material had before the processor could run one.
+            // for it. The tiers finer than flat draw with it; a shader with no
+            // generated code draws flat instead.
             let shader = shader_asset.and_then(|shader| GeneratedShader::named(&shader.name));
-            // A material may name the cheapest tier it still looks right at, so
-            // a single colour is not shaded per pixel for nothing, and the
-            // plan a target resolved names the tier it draws at. Either way it
-            // can only ask for less than the renderer gives: a request above
-            // the profile's limit is capped to it, and the renderer's own tier
-            // is the ceiling.
+            // A material can name the cheapest tier it still looks right at, so
+            // a plain colour is not shaded per pixel for nothing, and the plan a
+            // target produced names the tier it draws at. Either way it can only
+            // ask for less than the renderer gives: a request above the
+            // profile's limit is capped to it, and the renderer's own tier is
+            // the ceiling.
             let tier = self.tier_of(material);
             // An edited built-in, or a project shader whose vertex stage is the
-            // shared one, draws its own text: the shader's content version is
-            // what says the text moved, and the program is held for as long as
-            // this instance is drawn.
+            // shared one, draws its own text. The shader's content version says
+            // whether the text changed, and the program stays loaded for as long
+            // as this instance is drawn.
             #[cfg(feature = "interpreter")]
             let interpreted = match (tier == ShadingTier::Flat, material) {
                 (false, Some(material)) => self.interpreters.program(
@@ -651,9 +660,9 @@ impl SceneRasterizer {
                 ),
                 _ => None,
             };
-            // A shader whose own text is what runs is worth saying once per
-            // material: it is what a person sees in the host's log when an edit
-            // reached a frame.
+            // Say once per material that a shader runs from its own text: that
+            // line is what a person sees in the host's log when an edit reached
+            // a frame.
             #[cfg(feature = "interpreter")]
             if interpreted.is_some() {
                 if let Some(material) = material {
@@ -704,18 +713,16 @@ impl SceneRasterizer {
             let draws_shader =
                 shaded_shader.is_some() || project_shader.is_some() || interpreted_any;
             // A material whose shader no generated code answers draws flat
-            // instead, which is the tier every material had before the
-            // processor could run one. It is only worth saying when the tier
-            // asked for the shader and nothing ran its text, and only once per
-            // material.
+            // instead. The line is only worth writing when the tier asked for a
+            // shader and nothing ran its text, and only once per material.
             if !draws_shader && tier != ShadingTier::Flat {
-                let name = material
+                let material_name = material
                     .map(|material| material.name.clone())
                     .unwrap_or_default();
-                if self.fallen_back.insert(name.clone()) {
+                if self.fallen_back.insert(material_name.clone()) {
                     warn!(
                         target: telemetry_target::RENDERING,
-                        material = name.as_str(),
+                        material = material_name.as_str(),
                         tier = ?tier,
                         "material has no generated shader; drawing it flat"
                     );
@@ -737,7 +744,7 @@ impl SceneRasterizer {
             self.world_positions.extend(
                 mesh.vertices
                     .iter()
-                    .map(|vertex| world_position(&model, vertex.position)),
+                    .map(|vertex| world_position(&model_matrix_rows, vertex.position)),
             );
             self.clip_positions.clear();
             self.clip_positions.extend(
@@ -760,17 +767,17 @@ impl SceneRasterizer {
                 ) else {
                     continue;
                 };
-                let world = [first_index, second_index, third_index]
+                let world_corners = [first_index, second_index, third_index]
                     .map(|index| self.world_positions[index as usize]);
                 let clip = [first_index, second_index, third_index]
                     .map(|index| self.clip_positions[index as usize]);
-                let shade = shade_face(world, camera_position, lights);
+                let shade = shade_face(world_corners, camera_position, lights);
                 // A tier finer than flat places each corner with the shader's
-                // own vertex stage and shades the triangle with its fragment:
-                // per corner for Gouraud, per pixel for the finest tier, where
-                // the flat tier shades the face once. A project shader is placed
-                // by the shared default vertex stage, which every built-in also
-                // draws with.
+                // own vertex stage and shades the triangle with its fragment
+                // stage: per corner for Gouraud, per pixel for the finest tier,
+                // while the flat tier shades the face once. A project shader is
+                // placed by the shared default vertex stage, which every
+                // built-in also draws with.
                 if draws_shader {
                     let placer = shaded_shader.unwrap_or(GeneratedShader::Unlit);
                     let texture = match per_pixel_texture {
@@ -825,7 +832,7 @@ impl SceneRasterizer {
                         shaded::place(
                             placer,
                             &draw,
-                            &model,
+                            &model_matrix_rows,
                             &shaded::VertexIn {
                                 position: vertex.position,
                                 texture_coords: vertex.texture_coordinates,
@@ -879,13 +886,17 @@ impl SceneRasterizer {
                     },
                 ];
 
-                // Step 2: Clip at the camera's near side, then draw the
-                // resulting polygon as a fan of triangles.
-                let (count, clipped) = clip_triangle_to_near(vertices);
+                // Step 3: Clip the triangle at the camera's near side, then
+                // draw the resulting shape as a fan of triangles.
+                let (corner_count, clipped_corners) = clip_triangle_to_near(vertices);
                 let texture = texture_index.and_then(|index| textures.entry(index));
-                for corner in 1..count.saturating_sub(1) {
-                    let screen = [clipped[0], clipped[corner], clipped[corner + 1]]
-                        .map(|vertex| ScreenVertex::from_clip(vertex.clip, vertex.uv, viewport));
+                for corner in 1..corner_count.saturating_sub(1) {
+                    let screen = [
+                        clipped_corners[0],
+                        clipped_corners[corner],
+                        clipped_corners[corner + 1],
+                    ]
+                    .map(|vertex| ScreenVertex::from_clip(vertex.clip, vertex.uv, viewport));
                     drew |= self.rasterize(
                         framebuffer,
                         viewport,
@@ -953,8 +964,7 @@ impl SceneRasterizer {
 
     /// What the frame last drawn looked at and wrote.
     ///
-    /// A renderer that has drawn nothing, or a pass skipped for a minimized
-    /// surface, reports zeros.
+    /// A rasterizer that has drawn nothing reports zeros.
     pub fn stats(&self) -> RasterStats {
         self.stats
     }
@@ -1020,13 +1030,13 @@ impl SceneRasterizer {
         // Step 1: Give the triangle one winding, so its three edge tests share
         // one sign. A triangle with no area covers no pixel.
         //
-        // The projection puts the face a camera sees on the negative side: a
-        // mesh wound counter-clockwise seen from outside, drawn with `y` growing
-        // down the panel, comes out that way. So a positive area is a face
-        // turned away, which a pass that culls back faces skips entirely
-        // instead of walking its pixels only for the depth test to throw them
-        // away. A pass that culls front faces drops the one the camera sees
-        // instead, which is how the inside of a shape is drawn.
+        // The projection puts the face the camera sees on the negative side: a
+        // mesh wound counter-clockwise as seen from outside, drawn with `y`
+        // growing down the panel, comes out that way. A positive area is
+        // therefore a face turned away, and a pass that culls back faces skips
+        // it here, before walking pixels the depth test would only reject. A
+        // pass that culls front faces drops the face the camera sees instead,
+        // which is how the inside of a shape is drawn.
         self.ensure_depth(framebuffer);
         let mut area = edge_function(triangle[0], triangle[1], triangle[2]);
         if !area.is_finite() || area == 0.0 {
@@ -1083,11 +1093,10 @@ impl SceneRasterizer {
 
         // Step 3: Work done once per triangle rather than once per pixel. On a
         // core without a floating-point unit every float operation is a library
-        // call, so each one taken out of the pixel loop counts: the area is
-        // inverted once, each edge function moves by a constant from one pixel
-        // to the next along a row, and an untextured triangle has one colour,
-        // converted to the framebuffer's byte order here rather than per
-        // pixel.
+        // call, so each one taken out of the pixel loop counts. The area is
+        // inverted once, each edge value gains a constant from one pixel to the
+        // next along a row, and an untextured triangle's one colour is converted
+        // to the framebuffer's byte order here rather than per pixel.
         let inverse_area = 1.0 / area;
         let edge_steps_per_pixel = [second.y - third.y, third.y - first.y, first.y - second.y];
         let [first_edge_step, second_edge_step, third_edge_step] = edge_steps_per_pixel;
@@ -1103,8 +1112,8 @@ impl SceneRasterizer {
         // Step 4: Depth is a plane on the screen. Each corner weight is an edge
         // function divided by the area, and every edge function moves by a
         // constant per pixel and per row, so the depth they mix does too. The
-        // plane is evaluated once at the box's first pixel and turned into
-        // fixed point; from there a row adds one constant and a pixel another.
+        // plane is evaluated once at the box's first pixel and turned into fixed
+        // point. From there, a row adds one constant and a pixel adds another.
         let depth_step_per_pixel = inverse_area
             * (first_edge_step * first.depth
                 + second_edge_step * second.depth
@@ -1119,10 +1128,10 @@ impl SceneRasterizer {
                 + edge_function_of(first, second, first_pixel_x, first_pixel_y) * third.depth);
         // Step 5: The mip level the triangle samples. Its UVs cover some part of
         // the texture and its pixels cover some part of the screen, so the ratio
-        // says how many texels a pixel covers; a triangle seen from far away
-        // covers more texels per pixel and reads a coarser level. A bilinear
-        // profile reads that level, and one that filters nearest stays at the
-        // base level because a coarse level would only make its steps bigger.
+        // says how many texels a pixel covers. A triangle seen from far away
+        // covers more texels per pixel and so reads a coarser level. A bilinear
+        // profile reads that level; a profile that filters nearest stays at the
+        // base level, because a coarse level would only make its steps bigger.
         let bilinear = texture.is_some_and(|texture| texture.levels() > 1)
             && self
                 .profile
@@ -1151,7 +1160,7 @@ impl SceneRasterizer {
             bilinear,
         };
 
-        // Step 5: Find each row's span and draw it, the way the rasterizer is
+        // Step 6: Find each row's span and draw it, the way the rasterizer is
         // set to find rows.
         self.stats.triangles = self.stats.triangles.saturating_add(1);
         let (visited_pixels, written_pixels) = if self.walks_edges {
@@ -1239,10 +1248,11 @@ impl SceneRasterizer {
     /// then moves to the next row with one integer add, so a row costs no
     /// float work unless the triangle is textured.
     ///
-    /// A row holds the pixel centres from its left edge up to, not including,
-    /// its right edge, and the triangle the rows whose centres lie from its top
-    /// corner up to, not including, its bottom one. That rule gives a centre
-    /// on an edge two triangles share to exactly one of them.
+    /// A row holds the pixel centres from its left edge up to, but not
+    /// including, its right edge, and the triangle holds the rows whose centres
+    /// lie from its top corner up to, but not including, its bottom one. That
+    /// rule gives a centre on an edge two triangles share to exactly one of
+    /// them.
     fn walk_rows_along_edges(
         &mut self,
         framebuffer: &mut Framebuffer,
@@ -1381,10 +1391,10 @@ impl SceneRasterizer {
             bilinear,
             ..
         } = *setup;
-        let skipped = (start - setup.pixel_box.first_x) as f32;
-        let mut first_edge = row_first_edge + first_edge_step * skipped;
-        let mut second_edge = row_second_edge + second_edge_step * skipped;
-        let mut third_edge = row_third_edge + third_edge_step * skipped;
+        let skipped_pixels = (start - setup.pixel_box.first_x) as f32;
+        let mut first_edge = row_first_edge + first_edge_step * skipped_pixels;
+        let mut second_edge = row_second_edge + second_edge_step * skipped_pixels;
+        let mut third_edge = row_third_edge + third_edge_step * skipped_pixels;
         let mut depth = span_start_depth;
         for (stored_depth, pixel) in depth_row.iter_mut().zip(pixel_row.iter_mut()) {
             let pixel_depth = (depth >> DEPTH_FRACTION_BITS) as u16;
@@ -1413,9 +1423,9 @@ impl SceneRasterizer {
                 weight_first,
                 weight_second,
                 weight_third,
-                first.inv_w,
-                second.inv_w,
-                third.inv_w,
+                first.inverse_w,
+                second.inverse_w,
+                third.inverse_w,
             );
             let texel = match texture {
                 Some(texture) if inverse_w != 0.0 => {
@@ -1458,13 +1468,13 @@ impl SceneRasterizer {
 // =============================================================================
 
 /// The mip level a triangle samples: how many texels of `texture` one screen
-/// pixel covers, in powers of two.
+/// pixel covers, given as a power of two.
 ///
 /// `screen` are the triangle's corners on the panel and `area` is its area in
 /// pixels; their UVs say which part of the texture it spans. A triangle that
-/// covers one texel per pixel reads level 0, one that covers four reads level 1,
-/// and one that magnifies the texture reads level 0 as well, because the base
-/// level is the sharpest there is.
+/// covers one texel per pixel reads level 0, and one that covers four reads
+/// level 1. A triangle that magnifies the texture also reads level 0, because
+/// the base level is the sharpest there is.
 fn mip_level_of(screen: [ScreenVertex; 3], area: f32, texture: &CachedTexture) -> u32 {
     if !area.is_finite() || area <= 0.0 {
         return 0;
@@ -1472,12 +1482,12 @@ fn mip_level_of(screen: [ScreenVertex; 3], area: f32, texture: &CachedTexture) -
     // A corner's perspective-correct texture coordinate is its `u / w` back
     // through `1 / w`, which is what the pixel loop interpolates.
     let uv = |corner: &ScreenVertex| {
-        if corner.inv_w == 0.0 {
+        if corner.inverse_w == 0.0 {
             [0.0, 0.0]
         } else {
             [
-                corner.u_over_w / corner.inv_w,
-                corner.v_over_w / corner.inv_w,
+                corner.u_over_w / corner.inverse_w,
+                corner.v_over_w / corner.inverse_w,
             ]
         }
     };
@@ -1485,9 +1495,9 @@ fn mip_level_of(screen: [ScreenVertex; 3], area: f32, texture: &CachedTexture) -
     let uv_area = ((second[0] - first[0]) * (third[1] - first[1])
         - (second[1] - first[1]) * (third[0] - first[0]))
         .abs();
-    // Texels the triangle spans, over the pixels it covers: the square root of
-    // that ratio is the texels one pixel holds, and its power of two is the
-    // level whose texels are about the size of a pixel.
+    // Texels the triangle spans, over the pixels it covers. The square root of
+    // that ratio is how many texels one pixel holds, and rounding its base-2
+    // logarithm down gives the level whose texels are about the size of a pixel.
     let texels_per_pixel_squared =
         uv_area * (texture.width() as f32 * texture.height() as f32) / area;
     if !texels_per_pixel_squared.is_finite() || texels_per_pixel_squared <= 1.0 {
@@ -1528,12 +1538,12 @@ fn fullscreen_corners() -> [shaded::Placed; 3] {
 /// The model matrix's rows are what the shared instance code builds, so this
 /// uses the same transform the GPU chain's vertex shader applies.
 #[inline]
-fn world_position(model: &[[f32; 4]; 3], position: [f32; 3]) -> [f32; 3] {
+fn world_position(model_matrix_rows: &[[f32; 4]; 3], position: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|row| {
-        model[row][0] * position[0]
-            + model[row][1] * position[1]
-            + model[row][2] * position[2]
-            + model[row][3]
+        model_matrix_rows[row][0] * position[0]
+            + model_matrix_rows[row][1] * position[1]
+            + model_matrix_rows[row][2] * position[2]
+            + model_matrix_rows[row][3]
     })
 }
 
@@ -1546,9 +1556,9 @@ fn clip_position(view_projection: &Matrix4f, position: [f32; 3]) -> [f32; 4] {
 /// The direction a triangle faces, from its three world positions.
 ///
 /// A triangle with no area has no direction; it is dropped by the pixel loop
-/// anyway, so the face reads as unlit.
-fn face_normal(world: [[f32; 3]; 3]) -> Option<glam::Vec3> {
-    let [first, second, third] = world.map(glam::Vec3::from_array);
+/// anyway, so the face takes only the ambient term.
+fn face_normal(world_corners: [[f32; 3]; 3]) -> Option<glam::Vec3> {
+    let [first, second, third] = world_corners.map(glam::Vec3::from_array);
     let normal = (second - first).cross(third - first);
     (normal.length_squared() > f32::EPSILON).then(|| normal.normalize())
 }
@@ -1559,14 +1569,18 @@ fn face_normal(world: [[f32; 3]; 3]) -> Option<glam::Vec3> {
 /// lit and a mesh whose winding points inward still draws lit. Every
 /// directional light the scene declares adds its Lambert term, and the ambient
 /// term is added once. A scene that declares no light leaves the face black.
-fn shade_face(world: [[f32; 3]; 3], camera_position: [f32; 3], lights: &LightBlock) -> [f32; 3] {
+fn shade_face(
+    world_corners: [[f32; 3]; 3],
+    camera_position: [f32; 3],
+    lights: &LightBlock,
+) -> [f32; 3] {
     let ambient = [lights.ambient[0], lights.ambient[1], lights.ambient[2]];
-    let Some(mut normal) = face_normal(world) else {
+    let Some(mut normal) = face_normal(world_corners) else {
         return ambient;
     };
-    let centre = (glam::Vec3::from_array(world[0])
-        + glam::Vec3::from_array(world[1])
-        + glam::Vec3::from_array(world[2]))
+    let centre = (glam::Vec3::from_array(world_corners[0])
+        + glam::Vec3::from_array(world_corners[1])
+        + glam::Vec3::from_array(world_corners[2]))
         / 3.0;
     if normal.dot(glam::Vec3::from_array(camera_position) - centre) < 0.0 {
         normal = -normal;
@@ -1589,20 +1603,20 @@ fn shade_face(world: [[f32; 3]; 3], camera_position: [f32; 3], lights: &LightBlo
 /// that crosses the plane gains one; one fully behind the camera has none.
 /// The corners live in a fixed array, so the clip allocates nothing.
 fn clip_triangle_to_near(vertices: [ClipVertex; 3]) -> (usize, [ClipVertex; 4]) {
-    let mut clipped = [vertices[0]; 4];
-    let mut count = 0;
+    let mut clipped_corners = [vertices[0]; 4];
+    let mut corner_count = 0;
     for index in 0..3 {
         let current = vertices[index];
         let next = vertices[(index + 1) % 3];
         let current_inside = current.clip[3] >= NEAR_CLIP_DEPTH;
         let next_inside = next.clip[3] >= NEAR_CLIP_DEPTH;
         if current_inside {
-            clipped[count] = current;
-            count += 1;
+            clipped_corners[corner_count] = current;
+            corner_count += 1;
         }
         if current_inside != next_inside {
             let crossing = (NEAR_CLIP_DEPTH - current.clip[3]) / (next.clip[3] - current.clip[3]);
-            clipped[count] = ClipVertex {
+            clipped_corners[corner_count] = ClipVertex {
                 clip: std::array::from_fn(|component| {
                     current.clip[component]
                         + (next.clip[component] - current.clip[component]) * crossing
@@ -1613,11 +1627,11 @@ fn clip_triangle_to_near(vertices: [ClipVertex; 3]) -> (usize, [ClipVertex; 4]) 
             };
             // The crossing lies on the plane by construction; rounding can put
             // its `w` a hair below the plane, so it is written exactly.
-            clipped[count].clip[3] = NEAR_CLIP_DEPTH;
-            count += 1;
+            clipped_corners[corner_count].clip[3] = NEAR_CLIP_DEPTH;
+            corner_count += 1;
         }
     }
-    (count, clipped)
+    (corner_count, clipped_corners)
 }
 
 /// Twice the signed area of the triangle the three corners form.
@@ -1649,32 +1663,32 @@ fn edge_function_of(from: ScreenVertex, to: ScreenVertex, x: f32, y: f32) -> f32
 /// The span is exact: the caller fills every pixel in it without testing the
 /// edges again. Where an edge crosses the row comes from one float division, so
 /// a pixel centre within rounding distance of an edge - a few millionths of a
-/// pixel - can land on either side of it. A per-pixel `>= 0` test on stepped
+/// pixel - can fall on either side of it. A per-pixel `>= 0` test on stepped
 /// edge values has the same tolerance, and for the same reason.
 fn row_span(first_x: u32, last_x: u32, edges: [(f32, f32); 3]) -> Option<(u32, u32)> {
     let range_start = i64::from(first_x);
     let range_end = i64::from(last_x);
     let mut start = range_start;
     let mut end = range_end;
-    for (value, step) in edges {
-        if step == 0.0 {
+    for (edge_value, edge_step) in edges {
+        if edge_step == 0.0 {
             // A constant edge either rules the whole row out or says nothing.
-            if value < 0.0 {
+            if edge_value < 0.0 {
                 return None;
             }
             continue;
         }
-        let crossing = -value / step;
+        let crossing = -edge_value / edge_step;
         if !crossing.is_finite() {
             // A step too small to divide by: across one row the edge is as good
             // as constant, so its value at the first pixel decides. A NaN fails
             // the test and rules the row out.
-            if value >= 0.0 {
+            if edge_value >= 0.0 {
                 continue;
             }
             return None;
         }
-        if step > 0.0 {
+        if edge_step > 0.0 {
             start = start.max(range_start.saturating_add(crossing.ceil() as i64));
         } else {
             // At or before the crossing, and the range is half-open.
@@ -1783,11 +1797,11 @@ fn interpolate(
     first_weight: f32,
     second_weight: f32,
     third_weight: f32,
-    a: f32,
-    b: f32,
-    c: f32,
+    first_value: f32,
+    second_value: f32,
+    third_value: f32,
 ) -> f32 {
-    first_weight * a + second_weight * b + third_weight * c
+    first_weight * first_value + second_weight * second_value + third_weight * third_value
 }
 
 /// The smallest of three screen coordinates.
@@ -1871,19 +1885,19 @@ mod tests {
             x,
             y,
             depth: 0.5,
-            inv_w: 1.0,
+            inverse_w: 1.0,
             u_over_w: 0.0,
             v_over_w: 0.0,
         })
     }
 
-    /// A triangle blocked by these corners, with `(u, v)` at each one.
+    /// A triangle built from these corners, with `(u, v)` at each one.
     fn uv_triangle(corners: [(f32, f32, f32, f32); 3]) -> [ScreenVertex; 3] {
         corners.map(|(x, y, u, v)| ScreenVertex {
             x,
             y,
             depth: 0.5,
-            inv_w: 1.0,
+            inverse_w: 1.0,
             u_over_w: u,
             v_over_w: v,
         })
@@ -2042,9 +2056,8 @@ mod tests {
             assert_eq!(stats.triangles, 1, "{setup}");
             // The triangle spans x 1..5 and y 1..5, so its bounding box holds
             // 16 pixels. Its pixel centres fill 4 on the first row, 2 on each
-            // of the next two and none on the last, where the apex lies
-            // between centres; the spans are exact, so those 8 are all the
-            // loop visits.
+            // of the next two and none on the last, where the apex lies between
+            // centres. The spans are exact, so those 8 are all the loop visits.
             assert_eq!(stats.pixels_visited, 8, "{setup}");
             assert_eq!(stats.pixels_covered, stats.pixels_visited, "{setup}");
             // Nothing overlaps it, so every pixel inside the triangle was
@@ -2113,7 +2126,7 @@ mod tests {
             x,
             y,
             depth: 0.5,
-            inv_w: 1.0,
+            inverse_w: 1.0,
             u_over_w: 0.0,
             v_over_w: 0.0,
         };
@@ -2183,7 +2196,7 @@ mod tests {
             let covered = rasterizer.stats().pixels_covered;
 
             // The quad's outline, measured in f64, decides what is inside.
-            let mut checked = 0;
+            let mut checked_pixel_count = 0;
             for y in 0..16 {
                 for x in 0..16 {
                     let (centre_x, centre_y) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -2200,10 +2213,13 @@ mod tests {
                     let inside = signs.iter().all(|sign| *sign) || signs.iter().all(|sign| !sign);
                     let drawn = framebuffer.pixel(x, y) == Some(0xFFFF);
                     assert_eq!(drawn, inside, "{setup}: pixel ({x}, {y})");
-                    checked += 1;
+                    checked_pixel_count += 1;
                 }
             }
-            assert!(checked > 200, "the test should look at most of the frame");
+            assert!(
+                checked_pixel_count > 200,
+                "the test should look at most of the frame"
+            );
             if walks_edges {
                 let drawn = framebuffer
                     .pixels()
@@ -2272,7 +2288,7 @@ mod tests {
                 [level, 255 - level, 128, 255]
             })
             .collect();
-        let handle = assets
+        let texture_handle = assets
             .add_named(
                 "four",
                 pill_rendering::assets::Texture::from_rgba(
@@ -2286,7 +2302,9 @@ mod tests {
             )
             .expect("a free name");
         let mut cache = crate::texture_cache::TextureCache::with_settings(None, true);
-        let index = cache.ensure(&assets, handle).expect("a colour texture");
+        let index = cache
+            .ensure(&assets, texture_handle)
+            .expect("a colour texture");
         let texture = cache.entry(index).expect("the entry just added");
         assert_eq!(texture.levels(), 3, "4x4 halves to 2x2 and then to 1x1");
 
@@ -2378,7 +2396,7 @@ mod tests {
             x,
             y,
             depth,
-            inv_w: 1.0,
+            inverse_w: 1.0,
             u_over_w: 0.0,
             v_over_w: 0.0,
         };
@@ -2402,7 +2420,7 @@ mod tests {
                 true,
             );
 
-            let mut checked = 0;
+            let mut checked_pixel_count = 0;
             for y in 0..32u32 {
                 for x in 0..32u32 {
                     if framebuffer.pixel(x, y) != Some(0xFFFF) {
@@ -2414,11 +2432,15 @@ mod tests {
                         (stored - expected).abs() <= 1,
                         "{setup}: pixel ({x}, {y}): stored depth {stored}, plane {expected}"
                     );
-                    checked += 1;
+                    checked_pixel_count += 1;
                 }
             }
-            assert_eq!(checked, rasterizer.stats().pixels_written, "{setup}");
-            assert!(checked > 400, "{setup}");
+            assert_eq!(
+                checked_pixel_count,
+                rasterizer.stats().pixels_written,
+                "{setup}"
+            );
+            assert!(checked_pixel_count > 400, "{setup}");
         }
     }
 
@@ -2451,7 +2473,7 @@ mod tests {
             x,
             y,
             depth: 0.5,
-            inv_w: 1.0,
+            inverse_w: 1.0,
             u_over_w: 0.0,
             v_over_w: 0.0,
         };
@@ -2471,13 +2493,19 @@ mod tests {
     #[test]
     fn a_nearly_constant_edge_decides_the_row_from_its_value() {
         let tiny_step = f32::MIN_POSITIVE / 1024.0;
-        let inside = (1.0, 0.0);
+        let inside_edge = (1.0, 0.0);
         assert_eq!(
-            row_span(0, 10, [(1.0, tiny_step), inside, inside]),
+            row_span(0, 10, [(1.0, tiny_step), inside_edge, inside_edge]),
             Some((0, 10))
         );
-        assert_eq!(row_span(0, 10, [(-1.0, tiny_step), inside, inside]), None);
-        assert_eq!(row_span(0, 10, [(f32::NAN, 1.0), inside, inside]), None);
+        assert_eq!(
+            row_span(0, 10, [(-1.0, tiny_step), inside_edge, inside_edge]),
+            None
+        );
+        assert_eq!(
+            row_span(0, 10, [(f32::NAN, 1.0), inside_edge, inside_edge]),
+            None
+        );
     }
 
     /// A span's depth never leaves the depth buffer's range, however steep the
@@ -2554,9 +2582,9 @@ mod tests {
             clip: [-1.0, -1.0, 0.0, -1.0],
             uv: [0.0; 2],
         }; 3];
-        let (count, _) = clip_triangle_to_near(behind);
+        let (corner_count, _) = clip_triangle_to_near(behind);
 
-        assert_eq!(count, 0);
+        assert_eq!(corner_count, 0);
     }
 
     /// A triangle crossing the near plane keeps the part in front and gains
@@ -2578,21 +2606,20 @@ mod tests {
             },
         ];
 
-        let (count, clipped) = clip_triangle_to_near(vertices);
+        let (corner_count, clipped_corners) = clip_triangle_to_near(vertices);
 
-        assert_eq!(count, 4);
-        assert!(clipped[..count]
+        assert_eq!(corner_count, 4);
+        assert!(clipped_corners[..corner_count]
             .iter()
             .all(|corner| corner.clip[3] >= NEAR_CLIP_DEPTH));
     }
 
     /// A face turned toward the light is brighter than one turned away from it.
-    /// The lights a shading test uses: the key light the renderer used to
-    /// hard-code, now declared, and a small ambient term.
+    /// The lights a shading test uses: a key light and a small ambient term.
     fn test_lights() -> LightBlock {
         let mut lights = LightBlock::new();
         lights.add_ambient([0.05; 3], 1.0);
-        // Toward the light: the opposite of the old light -> scene direction.
+        // Toward the light: the direction from the surface to the light.
         let direction = glam::Vec3::new(0.5, 0.6, 1.0).normalize().to_array();
         lights.push_directional(pill_renderer_api::DirectionalLightBlock {
             direction,

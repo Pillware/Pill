@@ -1,12 +1,12 @@
-//! The window surface and the swapchain lifecycle it carries.
+//! The window surface, and the swapchain it presents through.
 //!
 //! # Responsibilities
 //!
 //! - Build the GPU bootstrap in the one order that works: instance, surface,
 //!   adapter, device, queue, configuration ([`Surface::create`]).
-//! - Keep the surface configured - at startup, on a resize, and on the
-//!   recovery path a lost or outdated swapchain needs - in vsync unless the
-//!   caller or `PILL_PRESENT_MODE` asked for another present mode.
+//! - Keep the surface configured at startup, on a resize, and on the recovery
+//!   path a lost or outdated swapchain needs. Its present mode is vsync unless
+//!   the caller or `PILL_PRESENT_MODE` asked for another mode.
 //! - Hand out frames ([`Surface::acquire`]), and own the colour format every
 //!   pipeline that renders to it declares.
 //!
@@ -14,10 +14,10 @@
 //!
 //! [`Surface::create`] builds the surface, the device and the queue together,
 //! because the adapter and the device are chosen for the surface they have to
-//! present to. The type owns the state that belongs to the surface: the
-//! swapchain, its configuration, and the format chosen from the surface's
-//! capabilities. It takes the device as an argument wherever it needs one, so
-//! a type named for the surface does not quietly become the device's owner.
+//! present to. The type owns the swapchain, its configuration, and the format
+//! chosen from the surface's capabilities. It takes the device as an argument
+//! wherever it needs one, so a type named for the surface does not quietly
+//! become the device's owner.
 //!
 //! Nothing here names a windowing crate. The surface is built from a
 //! [`RawWindowData`], which carries the window's platform handles as plain
@@ -46,20 +46,20 @@ const PRESENT_MODE_VARIABLE: &str = "PILL_PRESENT_MODE";
 /// A window's swapchain, its configuration, and the colour format its
 /// pipelines draw in.
 ///
-/// Built by [`Surface::create`] or [`Surface::create_additional`], and
-/// reconfigured in place for the rest of its life. The device it was configured
-/// against is passed in rather than held: the same device creates every other
-/// GPU object in the renderer, so holding it here would make this type look
-/// like the device's owner as well as the surface's.
+/// [`Surface::create`] or [`Surface::create_additional`] builds it, and it is
+/// reconfigured in place for the rest of its life. It does not hold the device
+/// it was configured on: the same device creates every other GPU object in the
+/// renderer, so holding it here would make this type look like the device's
+/// owner as well as the surface's.
 pub struct Surface {
     surface: wgpu::Surface<'static>,
     surface_configuration: wgpu::SurfaceConfiguration,
     /// The render format: what the pipelines render to and what each frame is
-    /// drawn through. It is the configured format with an sRGB suffix where
-    /// the surface has an sRGB variant; see [`Surface::create`].
+    /// drawn through. It is the configured format's sRGB variant, or the
+    /// configured format itself when it has none; see [`Surface::create`].
     render_format: wgpu::TextureFormat,
-    /// The graphics API the device runs on, which the GPU profiler names its
-    /// timeline with.
+    /// The graphics API the device runs on, which the GPU profiler uses to
+    /// label its timeline.
     backend: wgpu::Backend,
 }
 
@@ -72,10 +72,10 @@ impl Surface {
     ///
     /// # Errors
     ///
-    /// Returns a [`RendererError`] when a creation step fails: surface or
-    /// adapter acquisition, device creation, a surface advertising no texture
-    /// format or alpha mode, or a configuration every candidate was refused
-    /// for.
+    /// Returns a [`RendererError`] when a creation step fails: the window
+    /// cannot give its handles, surface or adapter acquisition, device
+    /// creation, a surface advertising no texture format or alpha mode, or a
+    /// configuration every candidate was refused for.
     ///
     /// # Safety
     ///
@@ -92,25 +92,25 @@ impl Surface {
         wgpu::Instance,
         wgpu::Adapter,
     )> {
-        // Step 1: Clamp the requested size and build the instance and the
+        // Step 1: Clamp the requested size, then build the instance and the
         // window surface. A zero-sized window still needs a surface it can
         // configure, and the first resize replaces the clamped size.
-        let width = width.max(1);
-        let height = height.max(1);
+        let clamped_width = width.max(1);
+        let clamped_height = height.max(1);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             // Vulkan, DX12, Metal or WebGPU, never OpenGL unless `WGPU_BACKEND`
             // asks for it. On Windows, wgpu's GL backend leaves a hidden helper
-            // window behind, whose message handler is code in this DLL. Once
-            // the host unloads the renderer (on a reload or at shutdown), the
-            // next message to that window calls freed code, and the process
-            // dies with 0xC000041D or 0xC0000005. Every machine this renders on
-            // has one of the primary backends, so GL only ever added that
-            // hazard.
+            // window behind, and that window's message handler is code in this
+            // DLL. Once the host unloads the renderer (on a reload or at
+            // shutdown), the next message to that window runs freed code and
+            // kills the process with 0xC000041D or 0xC0000005. Every machine
+            // this renders on has one of the primary backends, so GL only ever
+            // added that risk.
             backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
-            // Debug labels in a debug build, the backend's validation layer off
-            // unless `WGPU_VALIDATION=1` asks for it: that layer ships with the
-            // Vulkan SDK, and without it every start warns that it is missing.
-            // wgpu's own API validation runs either way.
+            // Debug labels are on in a debug build. The backend's validation
+            // layer stays off unless `WGPU_VALIDATION=1` asks for it: that layer
+            // ships with the Vulkan SDK, so asking for it without the SDK warns
+            // on every start. wgpu's own API validation runs either way.
             flags: wgpu::InstanceFlags::from_build_config()
                 .difference(wgpu::InstanceFlags::VALIDATION)
                 .with_env(),
@@ -146,19 +146,19 @@ impl Surface {
         let backend = adapter_info.backend;
         info!(target: telemetry_target::RENDERING, adapter = adapter_info.name.as_str(), backend = ?adapter_info.backend, "using GPU");
         let mut wanted_features = wgpu::Features::DEPTH_CLIP_CONTROL;
-        // Only when GPU profiling was asked for: the query features change
-        // nothing until a query is recorded, and the renderer asks the device
-        // only for what it uses. Occlusion queries need no feature; they are
-        // core in wgpu.
+        // Added only when GPU profiling was asked for: the query features
+        // change nothing until a query is recorded, and the renderer asks the
+        // device only for what it uses. Occlusion queries need no feature,
+        // because wgpu has them built in.
         if crate::profiler::gpu_profiling_requested() {
             wanted_features |= crate::profiler::GPU_PROFILE_FEATURES;
         }
-        // Step 3: decide whether this run traces rays. The answer is logged
-        // either way, because a run that expected the path and did not get it
-        // has to be able to read why from the log.
-        let ray_tracing =
+        // Step 3: Decide whether this run traces rays. The answer is logged
+        // either way, so a run that expected the path and did not get it can
+        // read the reason in the log.
+        let ray_tracing_decision =
             crate::ray_tracing::decide(crate::ray_tracing::COMPILED, backend, adapter.features());
-        match ray_tracing.reason() {
+        match ray_tracing_decision.reason() {
             None => info!(
                 target: telemetry_target::RENDERING,
                 state = "on",
@@ -173,7 +173,7 @@ impl Surface {
                 "ray tracing"
             ),
         }
-        if ray_tracing.is_on() {
+        if ray_tracing_decision.is_on() {
             wanted_features |= crate::ray_tracing::device_features();
         }
         let (device, queue) = adapter
@@ -188,11 +188,10 @@ impl Surface {
                 // caller accepted an in-progress API. The path is opt-in and
                 // its own code is behind the `ray_tracing` feature, so the
                 // token is only taken when that path runs.
-                experimental_features: if ray_tracing.is_on() {
-                    // SAFETY: this is the opt-in for wgpu's experimental
-                    // features, and the ray tracing path is what asked for
-                    // it: the build was compiled with the feature and the
-                    // adapter reports the extensions.
+                experimental_features: if ray_tracing_decision.is_on() {
+                    // SAFETY: the opt-in token for wgpu's experimental features.
+                    // The ray tracing path asked for it: the build carries the
+                    // feature and the adapter reports the extensions.
                     unsafe { wgpu::ExperimentalFeatures::enabled() }
                 } else {
                     wgpu::ExperimentalFeatures::disabled()
@@ -206,46 +205,47 @@ impl Surface {
         crate::error::latch_device_loss(&device);
         // Step 4: Choose the format and the alpha mode, then configure the
         // surface.
-        let capabilities = surface.get_capabilities(&adapter);
-        let color_format =
-            pick_color_format(&capabilities.formats).ok_or_else(|| RendererError::Backend {
+        let surface_capabilities = surface.get_capabilities(&adapter);
+        let color_format = pick_color_format(&surface_capabilities.formats).ok_or_else(|| {
+            RendererError::Backend {
                 detail: "the surface offers no texture format to render into".to_owned(),
-            })?;
+            }
+        })?;
         // Pipelines draw through an sRGB view, so the hardware encodes the
         // linear colours they write. A surface with no sRGB format of its own
-        // (a WebGPU canvas has none) is configured in its plain format, with
-        // the sRGB variant allowed as a view format. Drawing straight into the
-        // plain format would put linear values on screen, which looks far too
-        // dark.
+        // (a WebGPU canvas has none) is configured in its plain format, and
+        // its sRGB variant is allowed as a view format. Drawing straight into
+        // the plain format would put linear values on screen, which looks far
+        // too dark.
         let render_format = color_format.add_srgb_suffix();
-        let alpha_mode =
-            pick_alpha_mode(&capabilities.alpha_modes).ok_or_else(|| RendererError::Backend {
+        let alpha_mode = pick_alpha_mode(&surface_capabilities.alpha_modes).ok_or_else(|| {
+            RendererError::Backend {
                 detail: "the surface offers no alpha mode to present with".to_owned(),
-            })?;
+            }
+        })?;
         // `Fifo` is the one present mode a surface is required to support, and
         // a mode listed by `Surface::get_capabilities` is not necessarily one
         // the driver can create: the NVIDIA Vulkan driver on Windows
         // advertises `Mailbox` and then fails the flip-model swapchain with
-        // "Not enough memory left". A mode the driver refuses is retried as
-        // `Fifo` below, so an uncapped mode stays an opt-in for a driver
-        // verified to create one (`PILL_PRESENT_MODE`, see
-        // `requested_present_mode`).
-        let requested = requested_present_mode(&capabilities.present_modes);
-        let present_mode = requested.unwrap_or(wgpu::PresentMode::Fifo);
+        // "Not enough memory left". A refused mode is retried as `Fifo` below,
+        // so an uncapped mode stays opt-in for a driver known to create one
+        // (`PILL_PRESENT_MODE`, see `requested_present_mode`).
+        let environment_present_mode = requested_present_mode(&surface_capabilities.present_modes);
+        let present_mode = environment_present_mode.unwrap_or(wgpu::PresentMode::Fifo);
         let mut surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: color_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            width,
-            height,
+            width: clamped_width,
+            height: clamped_height,
             desired_maximum_frame_latency: 2,
             present_mode,
             alpha_mode,
             view_formats: vec![render_format],
         };
-        // A requested mode the driver refuses falls back to `Fifo` instead of
-        // failing the renderer: the request is a development knob, and vsync
-        // is always creatable.
+        // A requested mode that the driver refuses falls back to `Fifo` instead
+        // of failing the renderer: the request is a development knob, and vsync
+        // can always be created.
         if let Err(error) = configure_first(&surface, &device, &mut surface_configuration).await {
             if surface_configuration.present_mode == wgpu::PresentMode::Fifo {
                 return Err(error);
@@ -275,11 +275,11 @@ impl Surface {
     /// Builds a surface for another window on the device the first surface
     /// created, drawing in that surface's format.
     ///
-    /// The format has to match: every pass pipeline declares the first
-    /// surface's format, and one surface's pipelines cannot draw into another
-    /// format. A window whose surface cannot offer it is refused. The present
-    /// mode follows `present`, falling back to `Fifo` where the surface does
-    /// not list the preferred mode or the driver refuses it.
+    /// The format has to match. Every pass pipeline declares the first
+    /// surface's format, and a pipeline cannot draw into another one. A window
+    /// whose surface cannot offer that format is refused. The present mode
+    /// follows `present`: the preferred mode where the surface lists it, and
+    /// `Fifo` otherwise or when the driver refuses it.
     ///
     /// # Errors
     ///
@@ -324,10 +324,10 @@ impl Surface {
         }
         // Step 2: Find the configured format whose sRGB view is the render
         // format, and pick an alpha mode.
-        let capabilities = surface.get_capabilities(adapter);
-        // A configured format whose sRGB view is the render format: the same
-        // format, or its plain variant on a surface without sRGB formats.
-        let color_format = capabilities
+        let surface_capabilities = surface.get_capabilities(adapter);
+        // The same format, or its plain variant, whose sRGB view is the one the
+        // pipelines declare.
+        let color_format = surface_capabilities
             .formats
             .iter()
             .copied()
@@ -335,14 +335,15 @@ impl Surface {
             .ok_or_else(|| RendererError::UnsupportedSurface {
                 detail: format!(
                     "the window offers no format drawable as {render_format:?} ({:?})",
-                    capabilities.formats
+                    surface_capabilities.formats
                 ),
             })?;
-        let alpha_mode =
-            pick_alpha_mode(&capabilities.alpha_modes).ok_or_else(|| RendererError::Backend {
+        let alpha_mode = pick_alpha_mode(&surface_capabilities.alpha_modes).ok_or_else(|| {
+            RendererError::Backend {
                 detail: "the surface offers no alpha mode to present with".to_owned(),
-            })?;
-        let present_mode = preferred_present_mode(present, &capabilities.present_modes);
+            }
+        })?;
+        let present_mode = preferred_present_mode(present, &surface_capabilities.present_modes);
         let mut surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: color_format,
@@ -399,11 +400,10 @@ impl Surface {
 
     /// Whether the swapchain image's alpha reaches the compositor.
     ///
-    /// This decides whether a transparent pixel means "leave this pixel to
-    /// whatever else paints this window" or is simply opaque black, because
-    /// only a compositing mode carries alpha out of the image. [`configure`]
-    /// records the mode the surface accepted, so an `Opaque` fallback shows up
-    /// here instead of being assumed away.
+    /// A transparent pixel either lets whatever else paints this window show
+    /// through, or becomes opaque black. Only a compositing mode carries alpha
+    /// out of the image. [`configure`] keeps the mode the surface accepted, so
+    /// a fallback to `Opaque` is visible here instead of being assumed away.
     pub fn composites(&self) -> bool {
         matches!(
             self.surface_configuration.alpha_mode,
@@ -419,9 +419,9 @@ impl Surface {
     /// Reconfigures the surface for a new size.
     ///
     /// The new size goes through [`configure`], with its `Opaque` fallback, and
-    /// is only committed once the surface accepted it. A refusal therefore
-    /// leaves the old configuration in place, instead of one that disagrees
-    /// with the swapchain.
+    /// is stored only once the surface accepted it. A refused size therefore
+    /// leaves the previous configuration in place instead of storing one that
+    /// nothing accepted.
     ///
     /// # Errors
     ///
@@ -438,6 +438,8 @@ impl Surface {
 
     /// Acquires the next frame, recovering a lost or outdated swapchain once.
     ///
+    /// Returns `None` when the window is occluded, so there is nothing to draw.
+    ///
     /// # Errors
     ///
     /// Returns [`RendererError::Backend`] when the swapchain is still lost or
@@ -449,8 +451,9 @@ impl Surface {
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(Some(frame)),
             wgpu::CurrentSurfaceTexture::Occluded => Ok(None),
             // A lost or outdated swapchain is recovered by reconfiguring and
-            // retrying once; a second failure is reported, because waiting for
-            // a later resize event leaves the renderer dead until one arrives.
+            // retrying once. A second failure is reported instead of waiting for
+            // a later resize event, which would leave the renderer dead until
+            // one arrives.
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.reconfigure(device)?;
                 match self.surface.get_current_texture() {
@@ -477,8 +480,8 @@ impl Surface {
     /// Reconfigures the surface from its current settings.
     ///
     /// The recovery path for a lost or outdated swapchain: the configuration is
-    /// still what the window wants, only the platform-side surface needs
-    /// recreating.
+    /// still what the window wants, and only the platform-side swapchain needs
+    /// creating again.
     ///
     /// # Errors
     ///
@@ -504,15 +507,19 @@ impl Surface {
 fn requested_present_mode(
     available_present_modes: &[wgpu::PresentMode],
 ) -> Option<wgpu::PresentMode> {
-    let requested = std::env::var(PRESENT_MODE_VARIABLE).ok()?;
-    let present_mode = match requested.trim().to_ascii_lowercase().as_str() {
+    let present_mode_variable_text = std::env::var(PRESENT_MODE_VARIABLE).ok()?;
+    let present_mode = match present_mode_variable_text
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "immediate" => wgpu::PresentMode::Immediate,
         "mailbox" => wgpu::PresentMode::Mailbox,
         "fifo" => wgpu::PresentMode::Fifo,
         _ => {
             warn!(
                 target: telemetry_target::RENDERING,
-                "{PRESENT_MODE_VARIABLE}={requested} is not a present mode (immediate, mailbox, fifo); using Fifo"
+                "{PRESENT_MODE_VARIABLE}={present_mode_variable_text} is not a present mode (immediate, mailbox, fifo); using Fifo"
             );
             return None;
         }
@@ -532,19 +539,19 @@ fn requested_present_mode(
     Some(present_mode)
 }
 
-/// The present mode a surface asking for `present` gets: that mode when the
-/// surface supports it, vsync otherwise.
+/// The present mode to give a surface that asks for `present_preference`: that
+/// mode when the surface lists it, and vsync otherwise.
 fn preferred_present_mode(
-    present: pill_renderer_api::PresentPreference,
+    present_preference: pill_renderer_api::PresentPreference,
     available_present_modes: &[wgpu::PresentMode],
 ) -> wgpu::PresentMode {
-    let preferred = match present {
+    let wanted_present_mode = match present_preference {
         pill_renderer_api::PresentPreference::Vsync => wgpu::PresentMode::Fifo,
         pill_renderer_api::PresentPreference::LowLatency => wgpu::PresentMode::Mailbox,
         pill_renderer_api::PresentPreference::Immediate => wgpu::PresentMode::Immediate,
     };
-    if available_present_modes.contains(&preferred) {
-        preferred
+    if available_present_modes.contains(&wanted_present_mode) {
+        wanted_present_mode
     } else {
         wgpu::PresentMode::Fifo
     }
@@ -552,9 +559,10 @@ fn preferred_present_mode(
 
 /// The configured colour format to ask a surface for.
 ///
-/// An sRGB format where the surface offers one, Rgba ahead of Bgra because it
-/// needs no channel swizzle, and otherwise the first format the surface
-/// advertises, since a poor format beats refusing to start.
+/// An sRGB format comes first, Rgba ahead of Bgra because it needs no channel
+/// swizzle, then plain Bgra, which can still be viewed as sRGB. Any other
+/// format is taken only when the surface offers none of those, because a poor
+/// format beats refusing to start.
 fn pick_color_format(available_formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
     [
         wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -568,12 +576,12 @@ fn pick_color_format(available_formats: &[wgpu::TextureFormat]) -> Option<wgpu::
 
 /// The alpha mode to ask a new surface for.
 ///
-/// A compositing mode comes first because the editor paints its panels over
-/// the same window the scene viewport lives in. That needs the swapchain image
-/// to carry alpha, which a window created transparent can provide. The
-/// renderer's own shaders write opaque pixels, so a window with nothing to
-/// show through stays opaque either way, and [`configure`] and
-/// [`configure_first`] fall back to `Opaque` when the compositor refuses.
+/// A compositing mode comes first: the editor paints its panels over the same
+/// window the scene viewport lives in, which needs the swapchain image to carry
+/// alpha. A window created transparent provides that. The renderer's own
+/// shaders write opaque pixels, so a window with nothing behind it stays opaque
+/// either way, and [`configure`] and [`configure_first`] fall back to `Opaque`
+/// when the compositor refuses.
 fn pick_alpha_mode(
     available_alpha_modes: &[wgpu::CompositeAlphaMode],
 ) -> Option<wgpu::CompositeAlphaMode> {
@@ -602,16 +610,17 @@ fn alpha_mode_candidates(
     alpha_modes
 }
 
-/// Configures the surface for the first time, giving up the compositing alpha
-/// mode if the driver refuses it.
+/// Configures the surface for the first time, dropping the compositing alpha
+/// mode when the driver refuses it.
 ///
-/// `Surface::configure` returns nothing: a refused configuration only reaches
-/// the device's error handler, which logs it, so the call would look like it
-/// succeeded. A refusal is realistic because a compositing alpha mode needs a
-/// compositing window, which a capability list does not promise. The requested
-/// mode is therefore tried inside its own error scopes, and `Opaque`, the mode
-/// every surface must support, is the fallback. The scopes are awaited: the
-/// renderer is being built asynchronously, so every target can wait for them.
+/// wgpu's `Surface::configure` returns nothing: a refused configuration only
+/// reaches the device's error handler, which logs it, so the call looks like it
+/// worked. A refusal is realistic because a compositing alpha mode needs a
+/// compositing window, and a capability list does not promise one. Each
+/// candidate is therefore applied inside its own error scopes, with `Opaque`
+/// (the mode every surface must support) as the fallback. The scopes are
+/// awaited, because the renderer is built asynchronously and every target can
+/// wait for them.
 ///
 /// # Errors
 ///
@@ -625,11 +634,11 @@ async fn configure_first(
     let mut failures = Vec::new();
     for alpha_mode in alpha_mode_candidates(surface_configuration.alpha_mode) {
         surface_configuration.alpha_mode = alpha_mode;
-        let (probe_outcome, errors) = captured(device, || {
-            apply_and_probe(surface, device, surface_configuration)
+        let (probe_outcome, captured_errors) = captured(device, || {
+            configure_and_probe(surface, device, surface_configuration)
         })
         .await;
-        match configuration_attempt_failure(probe_outcome, errors) {
+        match configuration_attempt_failure(probe_outcome, captured_errors) {
             None => {
                 info!(target: telemetry_target::RENDERING, alpha_mode = ?alpha_mode, "surface configured");
                 return Ok(());
@@ -648,10 +657,10 @@ async fn configure_first(
 /// Reconfigures the surface during a frame (on a resize, or for a lost
 /// swapchain), with the same `Opaque` fallback as [`configure_first`].
 ///
-/// A frame cannot await, so the error scopes are only blocked on in a native
+/// A frame cannot wait, so the error scopes are only waited on in a native
 /// development build. Elsewhere a refusal reaches the device's error handler,
 /// which logs it, and the frame probe still reports it here. The alpha mode
-/// reused is the one the first configuration proved, so this is the rare path.
+/// starts as the one the first configuration proved, so a fallback is rare.
 ///
 /// # Errors
 ///
@@ -665,10 +674,10 @@ fn configure(
     let mut failures = Vec::new();
     for alpha_mode in alpha_mode_candidates(surface_configuration.alpha_mode) {
         surface_configuration.alpha_mode = alpha_mode;
-        let (probe_outcome, errors) = captured_now(device, || {
-            apply_and_probe(surface, device, surface_configuration)
+        let (probe_outcome, captured_errors) = captured_now(device, || {
+            configure_and_probe(surface, device, surface_configuration)
         });
-        match configuration_attempt_failure(probe_outcome, errors) {
+        match configuration_attempt_failure(probe_outcome, captured_errors) {
             None => return Ok(()),
             Some(failure) => failures.push(format!("{alpha_mode:?} ({failure})")),
         }
@@ -690,7 +699,7 @@ fn configure(
 /// # Errors
 ///
 /// Returns the swapchain status as text when no frame could be acquired.
-fn apply_and_probe(
+fn configure_and_probe(
     surface: &wgpu::Surface<'static>,
     device: &wgpu::Device,
     surface_configuration: &wgpu::SurfaceConfiguration,
@@ -704,16 +713,18 @@ fn apply_and_probe(
     }
 }
 
-/// Why one configuration attempt failed, or `None` when it succeeded: a
-/// captured error first, else the probe's own failure.
+/// Why one configuration attempt failed, or `None` when it succeeded.
+///
+/// A captured error is reported first; the probe's own failure is used when
+/// nothing was captured.
 fn configuration_attempt_failure(
     probe_outcome: std::result::Result<Option<wgpu::SurfaceTexture>, String>,
-    errors: CapturedErrors,
+    captured_errors: CapturedErrors,
 ) -> Option<String> {
-    let reported_error = errors
+    let reported_error = captured_errors
         .internal
-        .or(errors.out_of_memory)
-        .or(errors.validation)
+        .or(captured_errors.out_of_memory)
+        .or(captured_errors.validation)
         .map(|error| error.to_string());
     match probe_outcome {
         Ok(frame) => {

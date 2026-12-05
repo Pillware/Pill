@@ -1,5 +1,5 @@
 //! The master renderer: draws a frame's chain and instances on the device and
-//! state [`State`] owns.
+//! state that [`State`] owns.
 //!
 //! # Responsibilities
 //!
@@ -19,11 +19,11 @@
 //!
 //! # Design
 //!
-//! The renderer is the two halves a frame needs: an asset store kept current
-//! on the GPU, and a chain turned into passes. Both are checked against
-//! something cheap - the store's revision and the chain's generation - so an
-//! unchanged frame costs two comparisons and no rebuilds. A resource that
-//! fails to build is named in the log and skipped.
+//! A frame needs two things from the renderer: an asset store kept current on
+//! the GPU, and a chain turned into passes. Each is checked cheaply - the
+//! store's revision and the chain's generation - so an unchanged frame costs
+//! two comparisons and no rebuilds. A resource that fails to build is named in
+//! the log and skipped.
 //!
 //! A surface owns what is sized to it: its swapchain, depth buffer, offscreen
 //! targets, their pass objects, its camera handle and the overlay's targets.
@@ -95,9 +95,9 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
 
 /// What a frame leaves outside a viewport that does not cover the whole target.
 ///
-/// Zero in every channel, which is transparent in both alpha conventions, so a
-/// frame that draws into only part of a window does not hide whatever else
-/// paints the rest of that window.
+/// Zero in every channel. That is transparent whether the surface stores
+/// straight or premultiplied alpha, so a frame that draws into only part of a
+/// window does not hide whatever else paints the rest of it.
 const CLEAR_TRANSPARENT: wgpu::Color = wgpu::Color {
     r: 0.0,
     g: 0.0,
@@ -130,9 +130,9 @@ const REFLECTION_BYTES_PER_PIXEL: u64 = 16;
 /// The master renderer: the asset caches, a chain per surface, and the
 /// submission behind the [`PillRenderer`] contract.
 ///
-/// One renderer owns the surface of the window it was built on, every surface
-/// attached since, and everything drawn to them: the shared GPU state, the
-/// resource cache that keeps the GPU's copy of each asset current, and each
+/// One renderer owns the surface of the window it was built on and every
+/// surface attached since, along with what they draw with: the shared GPU
+/// state, the cache that keeps the GPU's copy of each asset current, and each
 /// surface's chain.
 pub struct Renderer {
     /// The wgpu device, queue and shared caches this renderer draws from.
@@ -159,10 +159,10 @@ pub struct Renderer {
 
 /// One surface the renderer draws into, and everything sized to it.
 ///
-/// The primary surface the renderer was built on and every surface attached
-/// since are the same type in one map: a swapchain, the depth buffer sized to
-/// it, the offscreen targets its chain declares, the chain's own pass objects,
-/// the camera it is drawn through, and the overlay's targets.
+/// The primary surface and every surface attached since share this one type,
+/// held in one map. Each owns its swapchain, a depth buffer sized to it, the
+/// offscreen targets its chain declares, the chain's own pass objects, the
+/// camera it is drawn through, and the overlay's targets.
 pub(crate) struct SurfaceTarget {
     /// Which surface this is, as the frame's views, picks and UI name it.
     id: SurfaceId,
@@ -174,8 +174,8 @@ pub(crate) struct SurfaceTarget {
     offscreen: HashMap<String, RendererTexture>,
     /// The chain's pass objects bound to this surface's targets.
     chain: GpuChain,
-    /// The pass objects of the pipelines owners appended after the chain, bound
-    /// to the same targets.
+    /// The pass objects for the passes owners append after the chain, bound to
+    /// the same targets.
     appended: GpuChain,
     /// The append passes last written to the log for this surface, so an
     /// unchanged set does not write a line per frame.
@@ -235,21 +235,21 @@ impl SurfaceBuffer {
     /// Returns the buffer sized to `size`, building it when the surface has no
     /// buffer yet or changed size, and says whether it built one.
     ///
-    /// A new buffer is cleared in a submission of its own. wgpu queues a clear
-    /// for a buffer it hands out, and that clear travels with the *next*
+    /// A new buffer is cleared in a submission of its own. wgpu records a clear
+    /// for a buffer it hands out, and that clear is sent with the *next*
     /// submission - which would be the frame's, after the dispatch that already
-    /// wrote the buffer, wiping every value it wrote. Clearing it here flushes
-    /// wgpu's clear before any dispatch can run, and leaves the buffer defined
-    /// for a frame that draws before its first dispatch.
+    /// wrote the buffer, wiping every value it wrote. Clearing the buffer here
+    /// submits wgpu's clear before any dispatch can run, and leaves the buffer
+    /// defined for a frame that draws before its first dispatch.
     fn prepare(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        slot: &mut Option<Self>,
+        buffer_slot: &mut Option<Self>,
         size: (u32, u32),
         bytes_per_pixel: u64,
         label: &'static str,
     ) -> (wgpu::Buffer, bool) {
-        if let Some(held) = slot.as_ref().filter(|held| held.size == size) {
+        if let Some(held) = buffer_slot.as_ref().filter(|held| held.size == size) {
             return (held.buffer.clone(), false);
         }
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -265,7 +265,7 @@ impl SurfaceBuffer {
         });
         encoder.clear_buffer(&buffer, 0, None);
         queue.submit(std::iter::once(encoder.finish()));
-        *slot = Some(Self {
+        *buffer_slot = Some(Self {
             buffer: buffer.clone(),
             size,
         });
@@ -273,7 +273,7 @@ impl SurfaceBuffer {
     }
 
     /// How many bytes the buffer holds.
-    fn bytes(&self, bytes_per_pixel: u64) -> u64 {
+    fn byte_count(&self, bytes_per_pixel: u64) -> u64 {
         u64::from(self.size.0) * u64::from(self.size.1) * bytes_per_pixel
     }
 }
@@ -368,10 +368,10 @@ struct SurfacePlans<'a> {
 
 /// The passes owners appended after `surface`'s chain, ready to plan.
 ///
-/// A pass runs here when its surfaces match the one asked for:
-/// [`PassSurfaces::Every`] everywhere, and [`PassSurfaces::EditorViews`] only on
-/// the frame's editor views, which is what keeps an editor's own pass off a
-/// game's window.
+/// A pass is included when its `surfaces` setting matches the surface asked
+/// for: [`PassSurfaces::Every`] matches every surface, and
+/// [`PassSurfaces::EditorViews`] matches only the frame's editor views. That is
+/// what keeps an editor's own pass off a game's window.
 fn append_passes_for(frame: &RenderFrame, surface: SurfaceId) -> Vec<ResolvedPass> {
     let editor_view = frame.editor_views.contains(&surface);
     frame
@@ -391,28 +391,28 @@ impl Renderer {
     /// The line names the surface and every pass that ran on it, so a suite can
     /// read where an appended pass drew instead of inferring it from pixels.
     fn note_append_passes(target: &mut SurfaceTarget, passes: &[ResolvedPass]) {
-        let names = passes
+        let pass_names = passes
             .iter()
             .map(|pass| pass.name.as_str())
             .collect::<Vec<&str>>()
             .join(", ");
-        if target.appended_log.as_deref() == Some(names.as_str()) {
+        if target.appended_log.as_deref() == Some(pass_names.as_str()) {
             return;
         }
-        target.appended_log = Some(names.clone());
+        target.appended_log = Some(pass_names.clone());
         info!(
             target: telemetry_target::RENDERING,
             surface = target.id.0,
-            passes = names.as_str(),
+            passes = pass_names.as_str(),
             "append passes"
         );
     }
 
     /// Creates the renderer synchronously, blocking on [`Renderer::new_async`].
     ///
-    /// For the renderer module's attach export, which crosses a C ABI no
-    /// future can: loaded modules exist only in a native development build,
-    /// which can block.
+    /// Called by the renderer module's attach export. That export crosses a C
+    /// ABI, which cannot carry a future, and it only runs in a native
+    /// development build, where blocking is allowed.
     ///
     /// # Errors
     ///
@@ -462,9 +462,9 @@ impl Renderer {
 
     /// Rebuilds the acceleration structures the frame's ray tracing reads.
     ///
-    /// A frame with the path off does nothing here, and so does a frame whose
-    /// structures could not be built: a missing structure costs the frame its
-    /// rays, not the frame.
+    /// A frame with ray tracing off does nothing here, and so does a frame
+    /// whose structures could not be built: without structures the frame loses
+    /// its ray-traced effects but still draws.
     fn build_acceleration_structures(&mut self, render_queue: &[RenderQueueItem]) {
         #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
         {
@@ -532,8 +532,8 @@ impl PillRenderer for Renderer {
             hdr: false,
             consumed_components: crate::frame::consumed_component_names(),
             // A GPU renderer's limits come from the device it acquired, not
-            // from a board profile: it reports a target's profile once a
-            // frontend hands it one.
+            // from a board profile, so it names no target profile. A frontend
+            // then has no profile to tune its drawing for.
             profile: None,
         }
     }
@@ -566,8 +566,8 @@ impl PillRenderer for Renderer {
             if target.minimized || !target.ready {
                 continue;
             }
-            // A surface with no camera this frame is not drawn, and its picks
-            // are answered as undrawn below.
+            // A surface with no camera this frame is not drawn. When no
+            // surface draws, the frame's snapshot requests are refused below.
             let Some(view) = frame.surface_views.get(&SurfaceId(*id)) else {
                 continue;
             };
@@ -624,19 +624,18 @@ impl PillRenderer for Renderer {
 
         // Step 4: Plan the primary surface's chain.
         //
-        // The frame's chain generation makes reading the chain every frame
-        // cheap. The frame resolves the chain only when it changes, and the
-        // chain rebuild restarts only when the generation it was built from
-        // changes. An empty chain means the game asked for nothing, not that
-        // it wants the built-in pass: the code that fills the frame adds that
-        // pass to the chain itself.
+        // Planning is cheap because the frame carries a chain generation: the
+        // frame resolves its chain only when it changes, and the chain rebuilds
+        // its passes only when the generation it was built from changes. An
+        // empty chain means the game asked for nothing; it does not ask for the
+        // built-in pass, because the code that fills the frame adds that pass
+        // itself.
         //
-        // The primary surface's chain is rebuilt and logged on every frame
-        // that gets this far, whether or not the primary is one of the drawn
-        // surfaces. It is the frame's chain, so both the log line and the
-        // metrics describe the frame rather than the window. The chain is
-        // never missing, because it is inserted when the renderer is built and
-        // detaching it is refused, so the `else` below is unreachable.
+        // This happens on every frame that gets this far, whether or not the
+        // primary surface draws, because this is the frame's chain: the log
+        // line and the metrics describe the frame, not the window. The chain is
+        // always present - it is inserted at build time and detaching it is
+        // refused - so the `else` cannot be reached.
         let plan_zone = pill_core::profile_scope!("renderer: plan");
         let Some(primary_target) = self.surface_targets.get_mut(&primary_surface_id) else {
             return Ok(FrameOutcome::Skipped);
@@ -655,13 +654,13 @@ impl PillRenderer for Renderer {
                 frame.chain_generation,
                 chain_context,
             );
-            let plan = primary_target.chain.plan(
+            let chain_plan = primary_target.chain.plan(
                 &frame.passes,
                 &render_queue,
                 self.rendering_resources_manager.shader_handles(),
             );
-            primary_target.chain.log(&plan);
-            plan
+            primary_target.chain.log(&chain_plan);
+            chain_plan
         };
         self.metrics.passes_with_draws = primary_plan
             .iter()
@@ -681,7 +680,7 @@ impl PillRenderer for Renderer {
             // The primary's plan is the one prepared above; every other surface
             // keeps a chain of its own, rebuilt from the same frame here.
             let extra_plan;
-            let plan = if id == primary_surface_id {
+            let surface_plan = if id == primary_surface_id {
                 primary_plan.as_slice()
             } else {
                 let _extra_zone = pill_core::profile_scope!("renderer: extra surface");
@@ -741,7 +740,7 @@ impl PillRenderer for Renderer {
             let surface_render = self.state.render(
                 target,
                 SurfacePlans {
-                    chain: plan,
+                    chain: surface_plan,
                     appended: &appended_plan,
                 },
                 frame,
@@ -803,13 +802,14 @@ impl PillRenderer for Renderer {
         window: RawWindowData,
         width: u32,
         height: u32,
-        options: SurfaceOptions,
+        surface_options: SurfaceOptions,
     ) -> Result<()> {
         if id == SurfaceId::PRIMARY {
             return Err(RendererError::UnsupportedSurface {
                 detail: "surface 0 is the window the renderer was built on".to_string(),
             });
         }
+        // Step 1: Create the surface and everything sized to it.
         // SAFETY: the window outlives the surface, which is this function's
         // own contract with its caller.
         let surface = unsafe {
@@ -821,7 +821,7 @@ impl PillRenderer for Renderer {
                 width,
                 height,
                 self.state.surface_format,
-                options.present,
+                surface_options.present,
             )
         }?;
         let depth_texture = RendererTexture::new_depth_texture(
@@ -841,6 +841,8 @@ impl PillRenderer for Renderer {
                 &self.state.device,
                 self.state.camera_bind_group_layout.clone(),
             ));
+        // Step 2: Build the target and insert it, replacing any surface already
+        // attached under this id.
         let target = SurfaceTarget {
             id,
             surface,
@@ -1040,17 +1042,17 @@ impl State {
             unsafe { Surface::create(window, width, height) }.await?;
         // Step 2: Record the formats, and build the depth buffer and the
         // camera bind group layout every pass shares.
-        // One definition for both sides of the contract: the attachment is
-        // created with this format and every pipeline that renders into it
-        // declares it, so the constant is the only place it is written.
+        // The attachment is created with this format and every pipeline that
+        // renders into it declares the same one, so the constant is the only
+        // place the format is written.
         let depth_format = RendererTexture::DEPTH_FORMAT;
         let surface_format = surface.format();
         let depth_texture =
             RendererTexture::new_depth_texture(&device, surface.configuration(), "depth_texture")?;
-        // Run inside validation capture, like every other creation here:
-        // without it, a refused layout would reach the uncaptured-error
-        // handler and take the host down before a `RendererError` exists to
-        // explain it.
+        // Built inside the error-capture wrapper, like every other object
+        // created here: without it, a refused layout would reach wgpu's
+        // uncaptured-error handler and take the host down before a
+        // `RendererError` could explain it.
         let camera_bind_group_layout = capturing_validation(&device, || {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("camera_parameters_bind_group_layout"),
@@ -1237,13 +1239,13 @@ impl State {
         if frame.ui.is_empty() {
             return;
         }
-        // Observable proof for the runtime suites, sampled like the GPU
+        // What the UI painter drew, logged every sampled frame like the GPU
         // profiler's report so the log stays readable. It counts the game's
         // lists only; the debug labels are not part of the count.
         let draw_count = draw_lists.len() - 1;
         let vertex_count: usize = draw_lists[1..]
             .iter()
-            .map(|(list, _)| list.vertices.len())
+            .map(|(draw_list, _)| draw_list.vertices.len())
             .sum();
         self.frames_since_ui_report += 1;
         if self.frames_since_ui_report >= GPU_REPORT_INTERVAL {
@@ -1328,9 +1330,10 @@ impl State {
         draw: &SurfaceDraw<'_>,
     ) -> Option<(wgpu::Buffer, (u32, u32))> {
         let traced = draw.frame.ray_traced_shadows;
-        // A change of the switch is reported once, so a run that pressed the key
-        // proves it did something: the pass says it stopped, and reports its
-        // count again the next time it starts.
+        // A change of the switch is logged once, so an automated run that
+        // toggles ray-traced shadows gets a line proving the toggle took
+        // effect: the pass logs that it stopped, and logs its count again the
+        // next time it starts.
         if traced != target.shadow_traced {
             target.shadow_traced = traced;
             let surface = target.id.0;
@@ -1377,10 +1380,10 @@ impl State {
             return;
         };
         target.shadow_reported = true;
-        let bytes = mask.bytes(SHADOW_BYTES_PER_PIXEL);
+        let byte_count = mask.byte_count(SHADOW_BYTES_PER_PIXEL);
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("shadow_mask_evidence"),
-            size: bytes,
+            size: byte_count,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1389,7 +1392,7 @@ impl State {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("shadow evidence"),
             });
-        encoder.copy_buffer_to_buffer(&mask.buffer, 0, &staging, 0, bytes);
+        encoder.copy_buffer_to_buffer(&mask.buffer, 0, &staging, 0, byte_count);
         self.queue.submit(std::iter::once(encoder.finish()));
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -1397,10 +1400,10 @@ impl State {
             submission_index: None,
             timeout: None,
         });
-        let Ok(data) = slice.get_mapped_range() else {
+        let Ok(readback_bytes) = slice.get_mapped_range() else {
             return;
         };
-        let visibility: &[f32] = bytemuck::cast_slice(&data);
+        let visibility: &[f32] = bytemuck::cast_slice(&readback_bytes);
         let shadowed = visibility.iter().filter(|value| **value < 0.5).count();
         info!(
             target: telemetry_target::RENDERING,
@@ -1411,9 +1414,10 @@ impl State {
     /// Reports the frame's reflection switch, once per change, and says why the
     /// pass cannot run when the frame asked for it.
     ///
-    /// A change is reported before anything is traced, so a run that pressed a
-    /// key proves it did something even when the machine cannot trace. The
-    /// count itself comes from [`Self::report_reflection_evidence`].
+    /// The change is logged before anything is traced, so an automated run that
+    /// toggles ray-traced reflections gets a line proving the toggle took
+    /// effect even when the machine cannot trace. The count itself comes from
+    /// [`Self::report_reflection_evidence`].
     fn report_reflection_switch(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
         let requested = draw.frame.ray_traced_reflections;
         if requested != target.reflection_traced {
@@ -1430,8 +1434,8 @@ impl State {
         if !requested || target.reflection_reported {
             return;
         }
-        // One reason for the whole runtime: a machine that cannot trace says so
-        // once, rather than every frame.
+        // Say it once per run: a machine that cannot trace reports that once
+        // instead of on every frame.
         #[cfg(not(all(feature = "ray_tracing", not(target_arch = "wasm32"))))]
         {
             target.reflection_reported = true;
@@ -1492,10 +1496,10 @@ impl State {
             return;
         };
         target.reflection_reported = true;
-        let bytes = colour.bytes(REFLECTION_BYTES_PER_PIXEL);
+        let byte_count = colour.byte_count(REFLECTION_BYTES_PER_PIXEL);
         let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("reflection_colour_evidence"),
-            size: bytes,
+            size: byte_count,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1504,7 +1508,7 @@ impl State {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("reflection evidence"),
             });
-        encoder.copy_buffer_to_buffer(&colour.buffer, 0, &staging, 0, bytes);
+        encoder.copy_buffer_to_buffer(&colour.buffer, 0, &staging, 0, byte_count);
         self.queue.submit(std::iter::once(encoder.finish()));
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
@@ -1512,17 +1516,20 @@ impl State {
             submission_index: None,
             timeout: None,
         });
-        let Ok(data) = slice.get_mapped_range() else {
+        let Ok(readback_bytes) = slice.get_mapped_range() else {
             return;
         };
         // The fourth value of each pixel says whether its ray reached geometry,
         // so a picture with no reflections in it is distinguishable from one
         // whose rays all left the scene.
-        let values: &[[f32; 4]] = bytemuck::cast_slice(&data);
-        let lit = values.iter().filter(|value| value[3] >= 0.5).count();
+        let reflection_values: &[[f32; 4]] = bytemuck::cast_slice(&readback_bytes);
+        let lit = reflection_values
+            .iter()
+            .filter(|value| value[3] >= 0.5)
+            .count();
         info!(
             target: telemetry_target::RENDERING,
-            lit, pixels = values.len(), surface, "ray traced reflections"
+            lit, pixels = reflection_values.len(), surface, "ray traced reflections"
         );
     }
 
@@ -1530,8 +1537,8 @@ impl State {
     /// ray-traced reflections and this build can trace them.
     ///
     /// A frame that did not ask, a build without the feature, or a device that
-    /// cannot trace leaves the surface's lit shaders on the stand-in, which is
-    /// the shading the renderer has always drawn.
+    /// cannot trace leaves the surface's lit shaders on the stand-in, the
+    /// shading the renderer draws when it traces no rays.
     fn trace_surface_reflections(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
         let Some(buffer) = self.prepare_reflection_colour(target, draw) else {
             // The switch is off: the lit shaders blend no reflection in.
@@ -1626,8 +1633,8 @@ impl State {
     /// trace them.
     ///
     /// A frame that did not ask, a build without the feature, or a device that
-    /// cannot trace leaves the surface's camera bound to the stand-in, which is
-    /// the shading the renderer has always drawn.
+    /// cannot trace leaves the surface's camera bound to the stand-in, the
+    /// shading the renderer draws when it traces no rays.
     fn trace_surface_shadows(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
         let Some((buffer, size)) = self.prepare_shadow_mask(target, draw) else {
             return;
@@ -1852,9 +1859,8 @@ impl State {
         // the whole swapchain image whatever the viewport says. When the frame
         // owns only part of the target, that would paint over everything else
         // sharing the window, once per frame. A transparent clear keeps those
-        // pixels, and it is used only where the surface can actually carry
-        // alpha. In an `Opaque` mode the same clear would be opaque black
-        // instead.
+        // pixels; it is used only where the surface can carry alpha, because in
+        // `Opaque` mode the same clear would come out opaque black.
         let shared_target = !covers_target(viewport, width, height) && target.surface.composites();
         let clear = entry.clears();
         Some(
@@ -1963,10 +1969,11 @@ impl State {
         };
         let timed = write_gpu_timestamp(&mut self.gpu_profiler, encoder, label);
         // A post-processing step has no depth: it overwrites every pixel it
-        // covers, and the depth left behind describes geometry that is not what
-        // this triangle is. A skybox reads that depth without writing it, so it
-        // fills only what no mesh covered; as the frame's first pass it opens
-        // the buffer at the far plane like a geometry pass would.
+        // covers, so the depth left behind would describe geometry this
+        // triangle does not represent. A skybox reads that depth without
+        // writing it, so it fills only the pixels no mesh covered; when it is
+        // the frame's first pass it also clears the buffer to the far plane,
+        // the way a geometry pass would.
         let depth_stencil_attachment =
             tests_depth.then(|| depth_attachment(&target.depth_texture.texture_view, clear));
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1985,10 +1992,10 @@ impl State {
         //
         // Only the scissor moves. The viewport has to stay the whole target,
         // because this pass derives its texture coordinates from its own
-        // position in NDC: mapping NDC onto a sub-rectangle would stretch the
-        // source into it rather than clip the picture to it. The scissor is
-        // expressed in this pass's own target, which the chain may have scaled
-        // down.
+        // position in NDC (normalised device coordinates): mapping NDC onto a
+        // sub-rectangle would stretch the source into it rather than clip the
+        // picture to it. The scissor is expressed in this pass's own target,
+        // which the chain may have scaled down.
         let (width, height) = draw.size;
         let (target_width, target_height) = match entry.outputs().first() {
             Some(PassOutput::Offscreen(name)) => {
@@ -2112,10 +2119,10 @@ impl State {
             profiler.resolve_pipeline_statistics_queries(&self.device, &mut encoder);
             profiler.resolve_occlusion_queries(&self.device, &mut encoder);
         }
-        // Step 2: Submit the frame's commands. This is the last creation-class
-        // failure a frame can hit. wgpu validates a command buffer when it is
-        // submitted, and a validation failure would otherwise reach the
-        // uncaptured-error handler as a panic.
+        // Step 2: Submit the frame's commands. This is the last step of the
+        // frame that can fail while creating GPU objects. wgpu validates a
+        // command buffer when it is submitted, and a validation failure would
+        // otherwise reach the uncaptured-error handler as a panic.
         let queue_submit_zone = pill_core::profile_scope!("renderer: queue submit");
         capturing_validation(&self.device, || {
             self.queue.submit(std::iter::once(encoder.finish()));
@@ -2219,13 +2226,13 @@ fn create_ray_tracing_scene(
 /// because a caller that waits for an answer that never comes stops asking.
 fn record_snapshots(renderer: &mut Renderer, frame: &RenderFrame) {
     for request in &frame.snapshot_requests {
-        let drawable = match request.output {
+        let is_drawable = match request.output {
             pill_renderer_api::editor::SnapshotOutput::InstanceIds => true,
             pill_renderer_api::editor::SnapshotOutput::Colour => {
                 renderer.state.snapshot.ready_for_colour()
             }
         };
-        if !drawable {
+        if !is_drawable {
             renderer.state.snapshot.refuse(request);
             continue;
         }
@@ -2303,7 +2310,7 @@ fn draw_snapshot(
 /// exactly as it resolves a game's meshes: the material's shader builds the
 /// pipeline and the geometry pass draws the mesh through it. The instance-id
 /// output draws the same upload through the pick shader instead, writing one
-/// more than the queue position.
+/// more than the instance's position in the request.
 fn draw_scene_snapshot(
     renderer: &mut Renderer,
     request: &pill_renderer_api::editor::SnapshotRequest,
@@ -2504,8 +2511,8 @@ fn draw_scene_snapshot(
                     pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     // The instance index is the request's own position, so a
                     // texel's value names the instance its caller sent.
-                    let index = item.frame_instance_index;
-                    pass.draw_indexed(0..mesh.index_count, 0, index..index + 1);
+                    let instance_index = item.frame_instance_index;
+                    pass.draw_indexed(0..mesh.index_count, 0, instance_index..instance_index + 1);
                 }
             }
         }
@@ -2587,9 +2594,9 @@ fn write_gpu_timestamp(
 
 /// The depth attachment a geometry pass writes, or a skybox reads.
 ///
-/// A pass that opens the frame's targets clears it to the far plane, so the
-/// oldest geometry is drawn wherever nothing has written yet; every later pass
-/// keeps what is there.
+/// A pass that opens the frame's targets clears it to the far plane, so
+/// geometry drawn afterwards passes the depth test wherever nothing has been
+/// written yet; every later pass keeps what is there.
 fn depth_attachment(
     view: &wgpu::TextureView,
     clear: bool,
@@ -2730,7 +2737,7 @@ mod tests {
             ..RenderFrame::default()
         };
 
-        let names = |surface: u32| {
+        let pass_names = |surface: u32| {
             append_passes_for(&frame, SurfaceId(surface))
                 .into_iter()
                 .map(|pass| pass.name)
@@ -2738,9 +2745,9 @@ mod tests {
         };
 
         // The game's own window is surface 0 and gets the shared pass alone.
-        assert_eq!(names(0), vec!["everywhere".to_string()]);
+        assert_eq!(pass_names(0), vec!["everywhere".to_string()]);
         assert_eq!(
-            names(1),
+            pass_names(1),
             vec!["everywhere".to_string(), "editor only".to_string()]
         );
     }

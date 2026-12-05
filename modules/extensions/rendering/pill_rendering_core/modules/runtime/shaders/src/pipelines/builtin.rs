@@ -1,4 +1,4 @@
-//! The unlit, lambert and toon built-ins: three shaders and a material each.
+//! The unlit, lambert and toon built-ins, and the material each one ships.
 //!
 //! # Responsibilities
 //!
@@ -8,14 +8,14 @@
 //!
 //! # Design
 //!
-//! The three shaders are the cheapest materials the engine ships and the first
-//! ones a software renderer can afford, so they are installed wherever the
-//! engine's own content is: a project gets them without declaring anything, and
-//! a material file can name one by guid.
+//! The three shaders make the cheapest materials the engine ships, and the
+//! simplest ones the software renderer can draw. They are installed wherever
+//! the engine's own content is. A project gets them without declaring anything,
+//! and a material file can name one by guid.
 //!
 //! The guids are literals, not derived from a name. A guid is an asset's
 //! identity, and one derived from a path would follow whatever file took the
-//! path later. These values are part of the engine's content contract: changing
+//! path later. These values are part of the engine's content contract. Changing
 //! one breaks every material file that names it.
 
 // Standard library
@@ -70,14 +70,19 @@ pub const MATERIALS: &[&str] = &[
 ///
 /// Idempotent, so it is safe to call once per generation, which is what a
 /// renderer's registration does. A material is named by the path it was
-/// imported from and keyed by the guid in its own header, so a project that
-/// references it by guid keeps the reference.
+/// imported from and keyed by the guid in its own header. A project that
+/// references it by guid therefore keeps the reference.
 ///
 /// # Errors
 ///
 /// Returns the store's error when a source, a meta or a material file will not
-/// load, or when a name one of them owns is already taken by another asset
-/// type.
+/// load. It also fails when a name one of them owns is already taken by another
+/// asset type.
+///
+/// # Panics
+///
+/// Panics when a built-in shader's `.hlsl.meta` is missing or does not declare
+/// the guid its constant here holds; see [`import_shader`].
 pub fn install(assets: &mut AssetManager) -> Result<(), Box<dyn std::error::Error>> {
     // Step 1: The shaders first, because a material file names one by guid and
     // could load before this runs.
@@ -113,9 +118,9 @@ mod tests {
     use pill_engine::Engine;
     use pill_rendering::Shader;
 
-    /// Installing puts all six assets in the store, each shader under the path
-    /// it was imported from and keyed by the guid its material names, and a
-    /// second install adds nothing.
+    /// Installing puts all six assets in the store. Each shader sits under the
+    /// path it was imported from and is keyed by the guid its material names,
+    /// and a second install adds nothing.
     #[test]
     fn installing_the_builtins_puts_their_assets_in_the_store() {
         let mut engine = Engine::new();

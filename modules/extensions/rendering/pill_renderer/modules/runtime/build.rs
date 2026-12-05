@@ -11,7 +11,7 @@
 //! # Design
 //!
 //! Cargo runs build scripts before the crate's own compilation, so the cooked
-//! files are on disk by the time `include_str!` looks for them.
+//! files are on disk by the time `include_bytes!` looks for them.
 //!
 //! This file does not list which directories hold sources and which hold
 //! headers. `pill_assets`' shader-tree convention decides that
@@ -26,12 +26,12 @@
 use std::path::PathBuf;
 
 fn main() {
-    // Step 1: Build the path to the crate's resource root, whose `shaders/`
-    // holds the shader tree. It sits at the crate root instead of under
+    // Step 1: Build the path to the crate's `res` folder, which holds the
+    // shader tree under `shaders/`. It sits at the crate root instead of under
     // `src/`, because the development host rebuilds this module when a file
-    // under `src/` changes. A shader edit reaches the running game through
-    // the shader watcher instead. The whole root is cooked, as the host cooks
-    // a project's `res`: only directories that hold `.hlsl` take part.
+    // under `src/` changes, and a shader edit reaches the running game through
+    // the shader watcher instead. The whole folder is cooked, the way the host
+    // cooks a project's `res`: only directories that hold `.hlsl` take part.
     let resources_directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("res");
 
     println!("cargo:rerun-if-changed=build.rs");

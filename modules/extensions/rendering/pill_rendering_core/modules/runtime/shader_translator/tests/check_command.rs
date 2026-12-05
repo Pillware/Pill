@@ -1,5 +1,5 @@
-//! The check command's contract with the build: the report on stdout and a
-//! non-zero exit when the target refuses.
+//! Proves the check command keeps its promise to the build: a report on
+//! stdout, and a non-zero exit when the target refuses.
 //!
 //! # Responsibilities
 //!
@@ -24,11 +24,12 @@ struct Project {
 }
 
 impl Project {
-    /// A project with one fullscreen pass, which the C6 profile does not run.
+    /// A scratch project with one fullscreen pass, which the C6 profile does not
+    /// run.
     ///
-    /// Each test names its own folder: they run in parallel, and a shared one
-    /// would be deleted by whichever finished first.
-    fn fullscreen_pass(name: &str) -> Project {
+    /// Each test passes its own folder name, because the tests run in parallel
+    /// and a shared folder would be deleted by whichever finished first.
+    fn with_fullscreen_pass(name: &str) -> Project {
         let root = std::env::temp_dir().join(format!("pill_check_cli_{name}"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("res")).expect("a scratch project");
@@ -54,25 +55,29 @@ impl Project {
 
     /// Runs the check command against one of this project's builds, returning
     /// the exit code, stdout and the plan file's text.
-    fn check(&self, build: &str) -> (i32, String, String) {
-        let plan = self.root.join(format!("plan-{build}.json"));
-        let output = self.run(build, Some(&plan));
+    fn check(&self, build_target: &str) -> (i32, String, String) {
+        let plan_path = self.root.join(format!("plan-{build_target}.json"));
+        let output = self.run_check_command(build_target, Some(&plan_path));
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let written = std::fs::read_to_string(&plan).unwrap_or_default();
-        (output.status.code().unwrap_or(-1), stdout, written)
+        let plan_text = std::fs::read_to_string(&plan_path).unwrap_or_default();
+        (output.status.code().unwrap_or(-1), stdout, plan_text)
     }
 
     /// Runs the check command, optionally writing the plan.
-    fn run(&self, build: &str, plan: Option<&Path>) -> std::process::Output {
+    fn run_check_command(
+        &self,
+        build_target: &str,
+        plan_path: Option<&Path>,
+    ) -> std::process::Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_pill_shader_check"));
         command
             .arg("check")
             .arg("--project")
             .arg(&self.root)
             .arg("--target")
-            .arg(build);
-        if let Some(plan) = plan {
-            command.arg("--plan").arg(plan);
+            .arg(build_target);
+        if let Some(plan_path) = plan_path {
+            command.arg("--plan").arg(plan_path);
         }
         command.output().expect("the command runs")
     }
@@ -85,12 +90,12 @@ impl Drop for Project {
 }
 
 /// A target that refuses a requirement exits non-zero and writes its resolved
-/// plan; the same project on a target that accepts the fallback passes with a
-/// warning.
+/// plan. The same project on a target that accepts the fallback exits zero and
+/// reports the pass as degraded.
 #[test]
 fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
-    let project = Project::fullscreen_pass("refused");
-    let (code, stdout, plan) = project.check("embedded.board");
+    let project = Project::with_fullscreen_pass("refused");
+    let (exit_code, stdout, plan_text) = project.check("embedded.board");
 
     assert!(
         stdout.contains("target embedded.board (profile esp32_c6_devkitc_1_n8)"),
@@ -104,19 +109,20 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
         stdout.contains("refused: build stopped"),
         "the report says the build stopped: {stdout}"
     );
-    assert_ne!(code, 0, "a refusal is a non-zero exit: {stdout}");
+    assert_ne!(exit_code, 0, "a refusal is a non-zero exit: {stdout}");
     assert!(
-        plan.contains("\"target\": \"embedded.board\""),
-        "the resolved plan names the target: {plan}"
+        plan_text.contains("\"target\": \"embedded.board\""),
+        "the resolved plan names the target: {plan_text}"
     );
     assert!(
-        plan.contains("res/bloom.render_pass"),
-        "the resolved plan names the pass: {plan}"
+        plan_text.contains("res/bloom.render_pass"),
+        "the resolved plan names the pass: {plan_text}"
     );
 
-    let (accepted, accepted_stdout, accepted_plan) = project.check("embedded.lenient");
+    let (accepted_exit_code, accepted_stdout, accepted_plan_text) =
+        project.check("embedded.lenient");
     assert_eq!(
-        accepted, 0,
+        accepted_exit_code, 0,
         "a target that accepts the fallback degrades instead: {accepted_stdout}"
     );
     assert!(
@@ -124,7 +130,7 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
         "the report says what was degraded: {accepted_stdout}"
     );
     assert!(
-        !accepted_plan.is_empty(),
+        !accepted_plan_text.is_empty(),
         "the plan is written for a target that degrades too"
     );
 }
@@ -133,8 +139,8 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
 /// than reporting on a target that does not exist.
 #[test]
 fn an_undeclared_build_fails_the_command() {
-    let project = Project::fullscreen_pass("unknown_target");
-    let output = project.run("embedded.elsewhere", None);
+    let project = Project::with_fullscreen_pass("unknown_target");
+    let output = project.run_check_command("embedded.elsewhere", None);
 
     assert_eq!(output.status.code(), Some(2), "a broken command exits 2");
     let message = String::from_utf8_lossy(&output.stderr);
@@ -144,18 +150,18 @@ fn an_undeclared_build_fails_the_command() {
     );
 }
 
-/// A project that still writes the old `targets:` shape fails the command: the
+/// A project that still writes the old `targets:` shape fails the command. The
 /// check reads one resolution, and that resolution refuses the old shape.
 #[test]
 fn a_project_still_writing_targets_fails_the_command() {
-    let project = Project::fullscreen_pass("legacy_shape");
+    let project = Project::with_fullscreen_pass("legacy_shape");
     std::fs::write(
         project.root.join("project_settings.yaml"),
         "targets:\n  board:\n    board: esp32_c6_devkitc_1_n8\n    renderer: pill_software_renderer\n",
     )
     .expect("the old shape");
 
-    let output = project.run("embedded.board", None);
+    let output = project.run_check_command("embedded.board", None);
 
     assert_eq!(
         output.status.code(),
@@ -173,11 +179,11 @@ fn a_project_still_writing_targets_fails_the_command() {
 /// bundle links beside the built-in ones, and fails when a stage does not read.
 #[test]
 fn the_emit_command_writes_a_shaders_module() {
-    let project = Project::fullscreen_pass("emit");
-    let vertex = project.root.join("vertex.wgsl");
-    let fragment = project.root.join("fragment.wgsl");
+    let project = Project::with_fullscreen_pass("emit");
+    let vertex_path = project.root.join("vertex.wgsl");
+    let fragment_path = project.root.join("fragment.wgsl");
     std::fs::write(
-        &vertex,
+        &vertex_path,
         "struct VertexInput_0
 {
     @location(0) position_0 : vec3<f32>,
@@ -199,7 +205,7 @@ fn vs_main(input_0 : VertexInput_0) -> VertexOutput_0
     )
     .expect("a vertex stage");
     std::fs::write(
-        &fragment,
+        &fragment_path,
         "struct FragmentOutput_0
 {
     @location(0) output_0 : vec4<f32>,
@@ -220,9 +226,9 @@ fn fs_main() -> FragmentOutput_0
     let output = Command::new(env!("CARGO_BIN_EXE_pill_shader_check"))
         .args(["emit", "--name", "project/flat"])
         .arg("--vertex")
-        .arg(&vertex)
+        .arg(&vertex_path)
         .arg("--fragment")
-        .arg(&fragment)
+        .arg(&fragment_path)
         .arg("--out")
         .arg(&module_path)
         .output()
@@ -233,35 +239,35 @@ fn fs_main() -> FragmentOutput_0
         "the emit command failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let module = std::fs::read_to_string(&module_path).expect("the module is written");
+    let module_text = std::fs::read_to_string(&module_path).expect("the module is written");
     assert!(
-        module.contains("name: \"project/flat\""),
-        "the module names its shader: {module}"
+        module_text.contains("name: \"project/flat\""),
+        "the module names its shader: {module_text}"
     );
     assert!(
-        module.contains("pub const SHADER_INFO: ShaderInfo"),
-        "the module carries the shader's info: {module}"
+        module_text.contains("pub const SHADER_INFO: ShaderInfo"),
+        "the module carries the shader's info: {module_text}"
     );
     assert!(
-        module.contains("fn fragment"),
-        "the module carries the fragment stage: {module}"
+        module_text.contains("fn fragment"),
+        "the module carries the fragment stage: {module_text}"
     );
 
-    let missing = Command::new(env!("CARGO_BIN_EXE_pill_shader_check"))
+    let missing_stage_output = Command::new(env!("CARGO_BIN_EXE_pill_shader_check"))
         .args(["emit", "--name", "project/flat"])
         .arg("--vertex")
-        .arg(&vertex)
+        .arg(&vertex_path)
         .arg("--fragment")
         .arg(project.root.join("absent.wgsl"))
         .output()
         .expect("the command runs");
     assert_eq!(
-        missing.status.code(),
+        missing_stage_output.status.code(),
         Some(2),
         "a stage that does not read is a command that cannot run"
     );
     assert!(
-        String::from_utf8_lossy(&missing.stderr).contains("absent.wgsl"),
+        String::from_utf8_lossy(&missing_stage_output.stderr).contains("absent.wgsl"),
         "the message names the stage it could not read"
     );
 }

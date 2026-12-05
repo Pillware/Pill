@@ -5,8 +5,8 @@
 //! - Build the two bind groups a material's draws bind, following the slots
 //!   its shader declares ([`RendererMaterial`]). Parameters go to group 2 and
 //!   textures to group 3.
-//! - Pack the material's parameter values, one 16-byte slot each, in
-//!   declaration order. A pass packs through the same two functions, so a
+//! - Fill the shader's parameter slots through the shared builder a pass also
+//!   uses: one 16-byte slot per declared parameter, in declaration order, so a
 //!   material and a pass cannot hand a shader different layouts.
 //! - Fall back to the renderer's default texture for a slot's type, and
 //!   refuse a depth slot: depth belongs to a pass, the only thing that can
@@ -16,12 +16,12 @@
 //! # Design
 //!
 //! A material is built during asset sync, when its own content version moves,
-//! and never per frame: a frame only binds what is already built. When the
-//! shader or a texture a material names is rebuilt, the material is rebuilt
-//! too, because the sync drops the version record of every material whose
-//! shader or texture changed. The struct keeps the bind groups and never the
-//! uniform buffer: a bind group holds what it references, so the buffer lives
-//! exactly as long as the group that reads it.
+//! and never per frame: a frame only binds what is already built. The sync
+//! rebuilds a material when the shader or a texture it names is rebuilt too,
+//! because it drops the version record of every material whose shader or
+//! texture changed. The struct keeps the bind groups and never the uniform
+//! buffer: a bind group holds what it references, so the buffer lives exactly
+//! as long as the group that reads it.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -39,11 +39,15 @@ use crate::{
     },
 };
 
-// --- Handle ---
+// =============================================================================
+// Handle
+// =============================================================================
 
 pill_core::define_slot_key!(RendererMaterialHandle);
 
-// --- Material ---
+// =============================================================================
+// Material
+// =============================================================================
 
 /// One material's GPU resources: the bind groups its draws bind.
 ///
@@ -56,10 +60,9 @@ pub struct RendererMaterial {
     pub name: String,
     /// Shader the bind groups were built against.
     ///
-    /// Kept because the frame's queue packs it into the sort key, so draws
-    /// that share a shader within one rendering order end up adjacent, and
-    /// the drawer rebinds pipeline state once per run instead of once per
-    /// draw.
+    /// The frame's queue packs it into the sort key, so draws that share a
+    /// shader within one rendering order end up next to each other. The drawer
+    /// then binds the pipeline once per run of draws instead of once per draw.
     pub shader_handle: RendererShaderHandle,
     /// Values the shader reads, bound at group 2.
     ///
@@ -74,9 +77,9 @@ pub struct RendererMaterial {
     pub textures_bind_group: Option<wgpu::BindGroup>,
     /// The material's base colour, as its `pbr_base` slot declares it.
     ///
-    /// The ray tracing reflection pass shades a hit from a dispatch, where no
-    /// bind group of the material exists: it reads these three values from the
-    /// frame's instance table instead.
+    /// The ray tracing reflection pass shades a hit from a dispatch, where the
+    /// material's bind groups are not bound, so it reads these three values
+    /// from the frame's instance table instead.
     pub base_color: [f32; 4],
     /// The material's metallic value, from `pbr_metallic`.
     pub metallic: f32,
@@ -170,27 +173,31 @@ impl RendererMaterial {
 // Free functions
 // =============================================================================
 
-/// The colour a material declares under `slot`, or `fallback` when it declares
-/// none there.
+/// The colour a material declares for `slot_name`, or `fallback` when it
+/// declares none there.
 ///
-/// The reflection pass shades a hit far from the material's bind group, so the
-/// three values it needs are kept on the resource. A slot bound to another kind
-/// of parameter reads as the fallback rather than as a colour nothing wrote.
+/// The reflection pass shades hits in its own dispatch, so the three values it
+/// needs are kept on the resource. A slot bound to another kind of parameter
+/// reads as the fallback rather than as a colour nothing wrote.
 fn pbr_color(
     parameters: &BTreeMap<String, MaterialParameter>,
-    slot: &str,
+    slot_name: &str,
     fallback: [f32; 4],
 ) -> [f32; 4] {
-    match parameters.get(slot) {
+    match parameters.get(slot_name) {
         Some(MaterialParameter::Color([red, green, blue])) => [*red, *green, *blue, 1.0],
         _ => fallback,
     }
 }
 
-/// The scalar a material declares under `slot`, or `fallback` when it declares
-/// none there.
-fn pbr_scalar(parameters: &BTreeMap<String, MaterialParameter>, slot: &str, fallback: f32) -> f32 {
-    match parameters.get(slot) {
+/// The scalar a material declares for `slot_name`, or `fallback` when it
+/// declares none there.
+fn pbr_scalar(
+    parameters: &BTreeMap<String, MaterialParameter>,
+    slot_name: &str,
+    fallback: f32,
+) -> f32 {
+    match parameters.get(slot_name) {
         Some(MaterialParameter::Scalar(value)) => *value,
         _ => fallback,
     }

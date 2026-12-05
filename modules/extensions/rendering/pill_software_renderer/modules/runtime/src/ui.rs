@@ -2,29 +2,30 @@
 //!
 //! # Responsibilities
 //!
-//! - Keep the UI textures a frame carries, one entry per texture id at the
-//!   revision that was applied ([`UiRasterizer::apply_textures`]).
+//! - Keep the UI textures a frame carries, one per texture id, at the revision
+//!   that was applied ([`UiRasterizer::apply_textures`]).
 //! - Draw a surface's draw list ([`DrawList`]) into the framebuffer: textured,
 //!   vertex-coloured triangles, clipped by the list's own clip commands.
-//! - Blend straight alpha over what the scene already drew.
+//! - Blend the UI's straight alpha (each colour carries its own opacity) over
+//!   what the scene already drew.
 //!
 //! # Design
 //!
 //! The lists are plain data from `pill_ui_frame`, the same lists the GPU
 //! renderer paints, so a game builds its UI once and either renderer draws it.
-//! The list's positions are in logical pixels; they are mapped onto the panel
-//! with one factor per surface, `scale_factor * panel_width / window_width`.
-//! That is what makes a UI built for a window readable on a 240-pixel panel:
-//! the same layout, shrunk to the panel.
+//! The list's positions are in logical pixels. They are mapped onto the panel
+//! with one factor per surface, `scale_factor * panel_width / window_width`,
+//! so a layout built for a window keeps its shape on a 240-pixel panel, only
+//! smaller.
 //!
-//! A texture is copied into the cache only when the frame carries a revision
-//! the cache does not hold, and the image is handed over as the shared
-//! [`Arc`] the producer built, so applying a set allocates nothing for a
-//! texture that did not change.
+//! The cache keeps each texture as the shared [`Arc`] the producer built, and
+//! it replaces a texture only when the frame carries a revision the cache does
+//! not hold. Applying a texture set therefore allocates nothing for a texture
+//! that did not change.
 //!
 //! The clip stack is a vector that is reused between frames, and the pixel
-//! loop writes straight into the framebuffer: after the first frame a UI that
-//! does not change allocates nothing.
+//! loop writes straight into the framebuffer. After the first frame, drawing a
+//! UI that does not change allocates nothing.
 
 // Standard library
 use std::sync::Arc;
@@ -44,13 +45,13 @@ use crate::framebuffer::Framebuffer;
 
 /// One UI texture at the revision the cache last applied.
 struct CachedUiTexture {
-    /// The id the draw lists sample it by.
+    /// The id the draw lists use to sample this texture.
     id: TextureId,
     /// The revision of the image held here.
     revision: u64,
-    /// Texels across.
+    /// The image's width in texels.
     width: u32,
-    /// Texel rows.
+    /// The image's height in texel rows.
     height: u32,
     /// Whether the image is sampled with interpolation.
     filter: UiTextureFilter,
@@ -59,10 +60,12 @@ struct CachedUiTexture {
 }
 
 impl CachedUiTexture {
-    /// Reads the texel at a texture coordinate.
+    /// Reads the colour at a texture coordinate.
     ///
-    /// `Nearest` reads the one texel the coordinate lands in; `Linear` mixes
-    /// the four around it, which keeps a scaled or rotated drawing smooth.
+    /// `u` and `v` run from 0 to 1 across the image; a value outside that
+    /// reads the edge texel. With `Nearest` the coordinate reads the one texel
+    /// it falls inside. With `Linear` it reads a mix of the four texels around
+    /// it, which keeps a scaled or rotated drawing smooth.
     fn sample(&self, u: f32, v: f32) -> [f32; 4] {
         if self.width == 0 || self.height == 0 {
             return [0.0; 4];
@@ -74,23 +77,24 @@ impl CachedUiTexture {
             let channel = |index: usize| self.pixels[offset + index] as f32 / 255.0;
             [channel(0), channel(1), channel(2), channel(3)]
         };
-        let x = (u.clamp(0.0, 1.0) * self.width as f32 - 0.5).max(0.0);
-        let y = (v.clamp(0.0, 1.0) * self.height as f32 - 0.5).max(0.0);
+        let texel_x = (u.clamp(0.0, 1.0) * self.width as f32 - 0.5).max(0.0);
+        let texel_y = (v.clamp(0.0, 1.0) * self.height as f32 - 0.5).max(0.0);
         match self.filter {
-            UiTextureFilter::Nearest => texel(x as u32, y as u32),
+            UiTextureFilter::Nearest => texel(texel_x as u32, texel_y as u32),
             UiTextureFilter::Linear => {
-                let (x0, y0) = (x.floor() as u32, y.floor() as u32);
-                let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+                let (column, row) = (texel_x.floor() as u32, texel_y.floor() as u32);
+                let (column_fraction, row_fraction) =
+                    (texel_x - column as f32, texel_y - row as f32);
                 let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-                let top = texel(x0, y0);
-                let top_right = texel(x0 + 1, y0);
-                let bottom = texel(x0, y0 + 1);
-                let bottom_right = texel(x0 + 1, y0 + 1);
+                let top = texel(column, row);
+                let top_right = texel(column + 1, row);
+                let bottom = texel(column, row + 1);
+                let bottom_right = texel(column + 1, row + 1);
                 std::array::from_fn(|channel| {
                     mix(
-                        mix(top[channel], top_right[channel], fx),
-                        mix(bottom[channel], bottom_right[channel], fx),
-                        fy,
+                        mix(top[channel], top_right[channel], column_fraction),
+                        mix(bottom[channel], bottom_right[channel], column_fraction),
+                        row_fraction,
                     )
                 })
             }
@@ -117,10 +121,10 @@ impl UiRasterizer {
         Self::default()
     }
 
-    /// Applies the textures a frame carries: a texture at a new revision
+    /// Applies the textures a frame carries. A texture at a new revision
     /// replaces the one held, and a freed texture is dropped.
-    pub fn apply_textures(&mut self, set: &UiTextureSet) {
-        for texture in &set.textures {
+    pub fn apply_textures(&mut self, texture_set: &UiTextureSet) {
+        for texture in &texture_set.textures {
             match self
                 .textures
                 .iter_mut()
@@ -146,16 +150,18 @@ impl UiRasterizer {
                 }),
             }
         }
-        for freed in &set.frees {
-            self.textures.retain(|cached| cached.id != *freed);
+        for freed_texture_id in &texture_set.frees {
+            self.textures
+                .retain(|cached| cached.id != *freed_texture_id);
         }
     }
 
     /// Draws one surface's list into `framebuffer`.
     ///
     /// `window_size` is the surface's size in physical pixels, which is what
-    /// turns the list's logical pixels into panel pixels. Returns whether
-    /// anything reached the framebuffer.
+    /// turns the list's logical pixels into panel pixels; only its width is
+    /// read, since one scale is used on both axes. Returns whether any pixel
+    /// reached the framebuffer.
     pub fn render(
         &mut self,
         framebuffer: &mut Framebuffer,
@@ -177,47 +183,48 @@ impl UiRasterizer {
             (viewport.y + viewport.height) as f32,
         ]);
 
-        // Step 2: Run the command stream: clip changes move the stack, draws
-        // fill their index range.
+        // Step 2: Read the commands in order. A clip change moves the stack,
+        // and a draw fills the range of indices it names.
         let list: &DrawList = &draw.list;
         let mut drew = false;
         for command in &list.commands {
             match command {
                 DrawCommand::PushClip(rect) => {
-                    let current = self.clips.last().copied().unwrap_or([
+                    let current_clip = self.clips.last().copied().unwrap_or([
                         0.0,
                         0.0,
                         framebuffer.width() as f32,
                         framebuffer.height() as f32,
                     ]);
-                    let min_x = current[0].max(viewport.x as f32 + rect.min.x * scale);
-                    let min_y = current[1].max(viewport.y as f32 + rect.min.y * scale);
-                    let max_x = current[2].min(viewport.x as f32 + rect.max.x * scale);
-                    let max_y = current[3].min(viewport.y as f32 + rect.max.y * scale);
+                    let min_x = current_clip[0].max(viewport.x as f32 + rect.min.x * scale);
+                    let min_y = current_clip[1].max(viewport.y as f32 + rect.min.y * scale);
+                    let max_x = current_clip[2].min(viewport.x as f32 + rect.max.x * scale);
+                    let max_y = current_clip[3].min(viewport.y as f32 + rect.max.y * scale);
                     self.clips
                         .push([min_x, min_y, max_x.max(min_x), max_y.max(min_y)]);
                 }
                 DrawCommand::PopClip => {
-                    // The outermost clip is never popped: a list that emits an
-                    // extra pop keeps drawing inside the drawing area.
+                    // The outermost clip is never popped, so a list that has
+                    // one pop too many keeps drawing inside the drawing area.
                     if self.clips.len() > 1 {
                         self.clips.pop();
                     }
                 }
                 DrawCommand::Draw {
-                    texture,
+                    texture: texture_id,
                     first_index,
                     index_count,
                 } => {
-                    let Some(texture) = self.textures.iter().find(|cached| cached.id == *texture)
+                    let Some(texture) =
+                        self.textures.iter().find(|cached| cached.id == *texture_id)
                     else {
                         continue;
                     };
-                    let clip = self.clips.last().copied().unwrap_or([0.0; 4]);
-                    let start = *first_index as usize;
-                    let end = start.saturating_add(*index_count as usize);
+                    let clip_rect = self.clips.last().copied().unwrap_or([0.0; 4]);
+                    let index_start = *first_index as usize;
+                    let index_end = index_start.saturating_add(*index_count as usize);
                     for triangle in list.indices
-                        [start.min(list.indices.len())..end.min(list.indices.len())]
+                        [index_start.min(list.indices.len())..index_end.min(list.indices.len())]
                         .as_chunks::<3>()
                         .0
                     {
@@ -236,7 +243,7 @@ impl UiRasterizer {
                             v: vertex.uv.y,
                             color: vertex.color,
                         });
-                        drew |= rasterize_ui_triangle(framebuffer, clip, screen, texture);
+                        drew |= rasterize_ui_triangle(framebuffer, clip_rect, screen, texture);
                     }
                 }
             }
@@ -267,9 +274,9 @@ struct ScreenVertex {
     x: f32,
     /// Vertical position in panel pixels, growing down.
     y: f32,
-    /// Texture coordinate.
+    /// Texture coordinate across the image, 0 at the left edge.
     u: f32,
-    /// Texture coordinate.
+    /// Texture coordinate down the image, 0 at the top edge.
     v: f32,
     /// The vertex colour, multiplied into the sampled texel.
     color: Color,
@@ -279,56 +286,58 @@ struct ScreenVertex {
 // Rasterizing
 // =============================================================================
 
-/// Fills one UI triangle, blended over the framebuffer and cut to `clip`.
+/// Fills one UI triangle, blended over the framebuffer and cut to `clip_rect`.
 ///
-/// The clip is `[min_x, min_y, max_x, max_y]` in panel pixels. UI geometry is
-/// flat, so the vertex values interpolate in screen space with no perspective
-/// division. Returns whether any pixel was written.
+/// `clip_rect` is `[min_x, min_y, max_x, max_y]` in panel pixels. UI geometry
+/// is flat, so the vertex values interpolate in screen space with no
+/// perspective division. Returns whether any pixel was written.
 fn rasterize_ui_triangle(
     framebuffer: &mut Framebuffer,
-    clip: [f32; 4],
-    mut triangle: [ScreenVertex; 3],
+    clip_rect: [f32; 4],
+    mut screen_triangle: [ScreenVertex; 3],
     texture: &CachedUiTexture,
 ) -> bool {
-    // Step 1: One winding for all three edge tests.
-    let mut area = edge_function(triangle[0], triangle[1], triangle[2]);
+    // Step 1: Give the triangle one winding, so one sign test covers all
+    // three edges.
+    let mut area = edge_function(screen_triangle[0], screen_triangle[1], screen_triangle[2]);
     if !area.is_finite() || area == 0.0 {
         return false;
     }
     if area < 0.0 {
-        triangle.swap(1, 2);
+        screen_triangle.swap(1, 2);
         area = -area;
     }
-    let [first, second, third] = triangle;
+    let [first, second, third] = screen_triangle;
 
-    // Step 2: Walk the pixels inside the triangle, the clip and the panel.
+    // Step 2: Find the box of pixels the triangle, the clip and the panel all
+    // allow.
     let minimum_x = first
         .x
         .min(second.x)
         .min(third.x)
         .floor()
-        .max(clip[0])
+        .max(clip_rect[0])
         .max(0.0);
     let maximum_x = first
         .x
         .max(second.x)
         .max(third.x)
         .ceil()
-        .min(clip[2])
+        .min(clip_rect[2])
         .min(framebuffer.width() as f32);
     let minimum_y = first
         .y
         .min(second.y)
         .min(third.y)
         .floor()
-        .max(clip[1])
+        .max(clip_rect[1])
         .max(0.0);
     let maximum_y = first
         .y
         .max(second.y)
         .max(third.y)
         .ceil()
-        .min(clip[3])
+        .min(clip_rect[3])
         .min(framebuffer.height() as f32);
 
     let mut drew = false;
@@ -348,12 +357,12 @@ fn rasterize_ui_triangle(
             let u = weight_first * first.u + weight_second * second.u + weight_third * third.u;
             let v = weight_first * first.v + weight_second * second.v + weight_third * third.v;
             let mut texel = texture.sample(u, v);
-            let color = [first.color, second.color, third.color];
+            let corner_colors = [first.color, second.color, third.color];
             for (index, texel_channel) in texel.iter_mut().enumerate() {
-                let vertex: f32 = weight_first * channel(color[0], index)
-                    + weight_second * channel(color[1], index)
-                    + weight_third * channel(color[2], index);
-                *texel_channel *= vertex;
+                let vertex_channel: f32 = weight_first * channel(corner_colors[0], index)
+                    + weight_second * channel(corner_colors[1], index)
+                    + weight_third * channel(corner_colors[2], index);
+                *texel_channel *= vertex_channel;
             }
             if texel[3] > 0.0 {
                 framebuffer.blend_pixel(x, y, texel);
@@ -370,8 +379,10 @@ fn edge_function(first: ScreenVertex, second: ScreenVertex, third: ScreenVertex)
     edge_function_of(first, second, third.x, third.y)
 }
 
-/// The edge function `from`-`to` at a pixel, which the corner weights divide
-/// by the triangle's area.
+/// The edge function from `from` to `to` at pixel `(x, y)`.
+///
+/// The corner weights are three of these divided by the triangle's edge
+/// function, which is twice its area.
 #[inline]
 fn edge_function_of(from: ScreenVertex, to: ScreenVertex, x: f32, y: f32) -> f32 {
     (to.x - from.x) * (y - from.y) - (to.y - from.y) * (x - from.x)
@@ -400,8 +411,8 @@ mod tests {
 
     /// A white 1x1 texture, the texel a solid fill samples.
     fn white_texture() -> UiTextureSet {
-        let mut set = UiTextureSet::new();
-        set.push_full(
+        let mut texture_set = UiTextureSet::new();
+        texture_set.push_full(
             TextureId(1),
             1,
             1,
@@ -409,7 +420,7 @@ mod tests {
             UiTextureFilter::Nearest,
             Arc::from(vec![255u8, 255, 255, 255]),
         );
-        set
+        texture_set
     }
 
     /// A quad from `min` to `max` in logical pixels, sampling the whole
@@ -521,10 +532,11 @@ mod tests {
 
         rasterizer.render(&mut framebuffer, &draw, RenderViewport::full(8, 8), (8, 8));
 
-        // A pixel off the quad's diagonal, where its two triangles meet: on
-        // the diagonal both triangles would blend the same pixel twice. The
-        // blend runs in linear light, so half red over blue is half the light
-        // of each, stored as its sRGB encoding (about 0.735, not 0.5).
+        // The pixel read here is off the quad's diagonal, where its two
+        // triangles meet, because on the diagonal both triangles would blend
+        // into the same pixel twice. The blend happens in linear light, so
+        // half red over blue is half the light of each, stored as its sRGB
+        // encoding (about 0.735, not 0.5).
         let expected = pill_rendering::color_space::linear_to_srgb(0.5);
         let (red, green, blue) =
             crate::framebuffer::unpack_rgb565(framebuffer.pixel(2, 5).expect("inside"));
@@ -534,12 +546,12 @@ mod tests {
         );
     }
 
-    /// The texture the list samples is what lands on the panel: the left half
-    /// of a two-coloured image draws red, the right half green.
+    /// The texture the list samples decides the colour on the panel: the left
+    /// half of a two-coloured image draws red, the right half green.
     #[test]
     fn a_textured_quad_samples_the_cached_image() {
-        let mut set = UiTextureSet::new();
-        set.push_full(
+        let mut texture_set = UiTextureSet::new();
+        texture_set.push_full(
             TextureId(7),
             2,
             1,
@@ -548,7 +560,7 @@ mod tests {
             Arc::from(vec![255u8, 0, 0, 255, 0, 255, 0, 255]),
         );
         let mut rasterizer = UiRasterizer::new();
-        rasterizer.apply_textures(&set);
+        rasterizer.apply_textures(&texture_set);
         let mut framebuffer = Framebuffer::new(20, 8);
         let mut list = quad_list([0.0, 0.0], [20.0, 8.0], Color::WHITE);
         list.commands[0] = DrawCommand::Draw {
@@ -593,10 +605,10 @@ mod tests {
     #[test]
     fn a_texture_is_cached_once_per_revision() {
         let mut rasterizer = UiRasterizer::new();
-        let set = white_texture();
+        let texture_set = white_texture();
 
-        rasterizer.apply_textures(&set);
-        rasterizer.apply_textures(&set);
+        rasterizer.apply_textures(&texture_set);
+        rasterizer.apply_textures(&texture_set);
 
         assert_eq!(rasterizer.texture_count(), 1);
     }
@@ -606,16 +618,16 @@ mod tests {
     fn a_freed_texture_is_dropped() {
         let mut rasterizer = UiRasterizer::new();
         rasterizer.apply_textures(&white_texture());
-        let mut freed = UiTextureSet::new();
-        freed.push_free(TextureId(1));
+        let mut freed_textures = UiTextureSet::new();
+        freed_textures.push_free(TextureId(1));
 
-        rasterizer.apply_textures(&freed);
+        rasterizer.apply_textures(&freed_textures);
 
         assert_eq!(rasterizer.texture_count(), 0);
     }
 
-    /// The second frame of an unchanged list reuses the clip stack, so
-    /// drawing it allocates nothing.
+    /// A second frame of the same list reuses the room the clip stack already
+    /// has, so the stack is not allocated again.
     #[test]
     fn an_unchanged_second_frame_keeps_the_clip_stack() {
         let mut rasterizer = UiRasterizer::new();
@@ -634,9 +646,9 @@ mod tests {
         let viewport = RenderViewport::full(40, 40);
 
         rasterizer.render(&mut framebuffer, &draw, viewport, (40, 40));
-        let capacity = rasterizer.clip_capacity();
+        let clip_capacity = rasterizer.clip_capacity();
         rasterizer.render(&mut framebuffer, &draw, viewport, (40, 40));
 
-        assert_eq!(rasterizer.clip_capacity(), capacity);
+        assert_eq!(rasterizer.clip_capacity(), clip_capacity);
     }
 }

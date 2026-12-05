@@ -157,7 +157,7 @@ pub struct UiRenderer {
     globals_bind_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     /// The sampler used for textures that ask for [`UiTextureFilter::Linear`].
-    sampler: wgpu::Sampler,
+    linear_sampler: wgpu::Sampler,
     /// The sampler used for textures that ask for [`UiTextureFilter::Nearest`].
     nearest_sampler: wgpu::Sampler,
     /// Every texture the received sets carried and this renderer has not freed,
@@ -235,7 +235,7 @@ impl UiRenderer {
             }],
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("pill_ui_frame sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
@@ -315,7 +315,7 @@ impl UiRenderer {
             globals_buffer,
             globals_bind_group,
             texture_layout,
-            sampler,
+            linear_sampler,
             nearest_sampler,
             textures: HashMap::new(),
             vertices: StreamBuffer::new("pill_ui_frame vertices", wgpu::BufferUsages::VERTEX),
@@ -339,7 +339,10 @@ impl UiRenderer {
         texture_set: &UiTextureSet,
     ) {
         for texture in &texture_set.textures {
-            let applied_revision = self.textures.get(&texture.id).map(|entry| entry.revision);
+            let applied_revision = self
+                .textures
+                .get(&texture.id)
+                .map(|held_texture| held_texture.revision);
             if applied_revision != Some(texture.revision) {
                 self.apply_texture(device, queue, texture);
             }
@@ -354,13 +357,13 @@ impl UiRenderer {
     fn apply_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &UiTexture) {
         let texture_size = (texture.width, texture.height);
         let gpu_texture = match self.textures.remove(&texture.id) {
-            Some(entry) if entry.texture_size == texture_size => entry.texture,
+            Some(held_texture) if held_texture.texture_size == texture_size => held_texture.texture,
             _ => create_srgb_texture(device, "pill_ui_frame texture", texture_size),
         };
         upload_whole_texture(queue, &gpu_texture, texture_size, &texture.pixels);
         let sampler = match texture.filter {
             UiTextureFilter::Nearest => &self.nearest_sampler,
-            UiTextureFilter::Linear => &self.sampler,
+            UiTextureFilter::Linear => &self.linear_sampler,
         };
         let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -418,7 +421,7 @@ impl UiRenderer {
         // Step 2: Convert every list into one vertex run and one index run. A
         // list's vertices follow the previous list's, and its indices keep
         // their own values, so its first vertex is passed as the draw's base
-        // vertex. The two vectors belong to this renderer, so drawing on four
+        // vertex. The two vectors belong to this renderer, so drawing on several
         // surfaces reuses their allocation.
         let mut surface_vertices = std::mem::take(&mut self.scratch_vertices);
         surface_vertices.clear();
@@ -502,7 +505,7 @@ impl UiRenderer {
                     } => {
                         // A draw whose texture this renderer does not hold is
                         // skipped.
-                        let Some(entry) = self.textures.get(texture) else {
+                        let Some(held_texture) = self.textures.get(texture) else {
                             continue;
                         };
                         let Some(scissor) = physical_scissor(&clip, *scale_factor, target_size)
@@ -510,7 +513,7 @@ impl UiRenderer {
                             continue;
                         };
                         pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                        pass.set_bind_group(1, &entry.bind_group, &[]);
+                        pass.set_bind_group(1, &held_texture.bind_group, &[]);
                         let first = index_offset + first_index;
                         pass.draw_indexed(first..first + index_count, base_vertex, 0..1);
                     }
@@ -622,16 +625,16 @@ mod tests {
 
     #[test]
     fn physical_scissor_rounds_outward_and_clamps_to_the_target() {
-        let target = (100u32, 80u32);
+        let target_size = (100u32, 80u32);
         let clip = Rect::new(Vector2f::new(1.2, 2.7), Vector2f::new(30.5, 40.1));
         assert_eq!(
-            physical_scissor(&clip, 1.0, target),
+            physical_scissor(&clip, 1.0, target_size),
             Some([1, 2, 30, 39]),
             "min floors, max ceils"
         );
         let clip_at_scale_two = Rect::new(Vector2f::new(1.2, 2.7), Vector2f::new(30.5, 40.1));
         assert_eq!(
-            physical_scissor(&clip_at_scale_two, 2.0, target),
+            physical_scissor(&clip_at_scale_two, 2.0, target_size),
             Some([2, 5, 59, 75]),
             "the scale factor multiplies before rounding"
         );
@@ -639,21 +642,21 @@ mod tests {
         // The clip runs off the top-left and past the bottom-right.
         let outside = Rect::new(Vector2f::new(-10.0, -10.0), Vector2f::new(500.0, 500.0));
         assert_eq!(
-            physical_scissor(&outside, 1.0, target),
+            physical_scissor(&outside, 1.0, target_size),
             Some([0, 0, 100, 80])
         );
     }
 
     #[test]
     fn physical_scissor_is_none_for_empty_or_outside_clips() {
-        let target = (100u32, 80u32);
+        let target_size = (100u32, 80u32);
         let empty = Rect::from_min_size(Vector2f::ZERO, Vector2f::ZERO);
-        assert_eq!(physical_scissor(&empty, 1.0, target), None);
+        assert_eq!(physical_scissor(&empty, 1.0, target_size), None);
         let outside = Rect::new(Vector2f::new(200.0, 200.0), Vector2f::new(300.0, 300.0));
-        assert_eq!(physical_scissor(&outside, 1.0, target), None);
+        assert_eq!(physical_scissor(&outside, 1.0, target_size), None);
         let zero_width = Rect::new(Vector2f::new(10.0, 10.0), Vector2f::new(10.0, 20.0));
         assert_eq!(
-            physical_scissor(&zero_width, 1.0, target),
+            physical_scissor(&zero_width, 1.0, target_size),
             None,
             "a clip with no area draws nothing"
         );

@@ -1,9 +1,10 @@
-//! Snapshots: one generic off-screen render a renderer answers for the editor.
+//! Snapshots: one off-screen render a renderer draws for the editor, which is
+//! read back into an answer.
 //!
 //! # Responsibilities
 //!
-//! - Own the targets and the readback slots one snapshot at a time needs: a
-//!   colour target, an instance-id target, and each one's depth buffer
+//! - Own what one snapshot at a time needs: a colour target, an instance-id
+//!   target, a depth buffer for each, and the readback slots
 //!   ([`SnapshotRenderer`]).
 //! - Draw a snapshot's texture file as a fitted quad
 //!   ([`SnapshotRenderer::record_texture`]).
@@ -15,12 +16,12 @@
 //!
 //! # Design
 //!
-//! The editor decides what a snapshot shows; this module only draws it. A scene
-//! snapshot is drawn by the renderer's own chain, so the asset is shaded the way
-//! the game shades it - that half lives in `renderer.rs`, where the chain and
-//! the instance buffer are reachable. The instance-id output draws the same
-//! instances through `overlay/world.wgsl`'s `mesh_pick_vertex`, writing one
-//! more than the instance's position so zero stays "nothing".
+//! The editor decides what a snapshot shows, and this module only draws it. A
+//! scene snapshot is drawn by the renderer's own chain, so the asset is shaded
+//! the way the game shades it. That half lives in `renderer.rs`, where the
+//! chain and the instance buffer are reachable. The instance-id output draws
+//! the same instances through `overlay/world.wgsl`'s `mesh_pick_vertex`, which
+//! writes one more than the instance's position so zero stays "nothing".
 //!
 //! Every request is answered exactly once: a refusal goes straight onto the
 //! finished list, and a readback the GPU could not deliver is answered when the
@@ -41,22 +42,36 @@ use crate::resources::Vertex;
 
 /// How many GPU bytes the decoded texture files may hold.
 ///
-/// The cache is there so that scrolling back to a tile costs no decode. It is
-/// not a residency list, so it has a fixed limit instead of growing for the
-/// whole session. A 4K texture is 64 MB, so this limit holds one of those or a
-/// few dozen smaller ones.
+/// The cache saves decoding a file again when the editor scrolls back to its
+/// tile. It is not a list of files to keep loaded, so it has a fixed limit
+/// instead of growing for the whole session. A 4K texture is 64 MB, so the
+/// limit holds one of those or a few dozen smaller ones.
 const TEXTURE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Format of the instance-id target: one id per pixel.
 const ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
+/// The mesh vertex layout the id pipeline reads.
+///
+/// It declares only the position. The chain's own mesh pipeline reads more,
+/// but an id needs no normal and no texture coordinate.
+const MESH_POSITION_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: std::mem::size_of::<crate::assets::MeshVertex>() as u64,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &[wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    }],
+};
+
 // =============================================================================
-// Target
+// Render Target
 // =============================================================================
 
 /// One render target and its depth buffer, sized to the requests drawn into
 /// it.
-struct Target {
+struct RenderTarget {
     /// The square's edge length, in texels.
     size: u32,
     /// The texture the colour or the id is drawn into.
@@ -67,7 +82,7 @@ struct Target {
     depth_view: wgpu::TextureView,
 }
 
-impl Target {
+impl RenderTarget {
     /// Builds a target of `size` texels in `format`, with a depth buffer.
     fn new(device: &wgpu::Device, size: u32, format: wgpu::TextureFormat, label: &str) -> Self {
         let extent = wgpu::Extent3d {
@@ -111,13 +126,13 @@ impl Target {
 // Pending Readback
 // =============================================================================
 
-/// The copies one snapshot recorded, kept until their bytes can be read.
+/// The copy one snapshot recorded, kept until its bytes can be read.
 struct PendingReadback {
     readback: MappedReadback,
     /// The request this answers.
     id: u64,
     /// Which value the copied texels hold.
-    output: SnapshotOutput,
+    output_kind: SnapshotOutput,
     /// The target's edge length, so a colour image can be unpacked.
     size: u32,
 }
@@ -126,14 +141,16 @@ struct PendingReadback {
 // Snapshot Renderer
 // =============================================================================
 
-/// The GPU state one snapshot at a time needs: a colour target, an
-/// instance-id target, the texture pipeline that draws a file into the colour
-/// one, and one readback slot per recorded snapshot.
+/// The GPU state one snapshot at a time needs.
+///
+/// It holds a colour target and an instance-id target, the texture pipeline
+/// that draws a file into the colour one, and one readback slot per recorded
+/// snapshot.
 pub(super) struct SnapshotRenderer {
-    /// The texture snapshot's bind group layout and pipeline: a texture, its
-    /// sampler and the request's background.
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    /// The layout and pipeline of the pass that draws a texture file: they
+    /// read a texture, its sampler and the request's background.
+    texture_bind_group_layout: wgpu::BindGroupLayout,
+    texture_pipeline: wgpu::RenderPipeline,
     /// The sampler a texture snapshot reads through.
     sampler: wgpu::Sampler,
     /// The background of the request being drawn, rewritten before each
@@ -141,9 +158,9 @@ pub(super) struct SnapshotRenderer {
     background_buffer: wgpu::Buffer,
     /// The target the colours are drawn into, rebuilt when a request asks for
     /// another size.
-    colour: Option<Target>,
+    colour_target: Option<RenderTarget>,
     /// The target the instance ids are drawn into.
-    ids: Option<Target>,
+    id_target: Option<RenderTarget>,
     /// The pipeline that draws instance ids, built from the overlay's pick
     /// shader.
     id_pipeline: wgpu::RenderPipeline,
@@ -152,71 +169,75 @@ pub(super) struct SnapshotRenderer {
     /// Texture views by path, with the modified time each was decoded from.
     texture_sources: BudgetedCache<wgpu::TextureView>,
     /// Readbacks recorded, not answered yet.
-    pending: Vec<PendingReadback>,
+    pending_readbacks: Vec<PendingReadback>,
     /// Answers ready to hand out.
-    finished: Vec<SnapshotResult>,
+    finished_answers: Vec<SnapshotResult>,
 }
 
 impl SnapshotRenderer {
-    /// Builds the texture pipeline, the id pipeline and the two targets.
+    /// Builds the texture pipeline, the id pipeline, the sampler and the
+    /// background buffer. The two targets are built when a request first asks
+    /// for one.
     pub(super) fn new(
         device: &wgpu::Device,
         colour_format: wgpu::TextureFormat,
         camera_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> Self {
-        // Step 1: The texture pipeline - one fullscreen triangle with a
-        // texture, a sampler and the request's background.
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        // Step 1: The texture pipeline. Its triangle covers the whole target
+        // and reads the texture, the sampler and the request's background.
+        let texture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("snapshot_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("snapshot.wgsl").into()),
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("snapshot_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+        let texture_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("snapshot_bind_group_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
                     },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("snapshot_pipeline_layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let texture_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("snapshot_pipeline_layout"),
+                bind_group_layouts: &[Some(&texture_bind_group_layout)],
+                immediate_size: 0,
+            });
+        let texture_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("snapshot_pipeline"),
-            layout: Some(&pipeline_layout),
+            layout: Some(&texture_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &texture_shader,
                 entry_point: Some("snapshot_vertex"),
                 buffers: &[],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &texture_shader,
                 entry_point: Some("snapshot_fragment"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: colour_format,
@@ -231,9 +252,9 @@ impl SnapshotRenderer {
             multiview_mask: None,
             cache: None,
         });
-        // Step 2: The id pipeline, over the same world shader the overlay's
-        // pick buffer used. It culls nothing, so a two-sided mesh is hit from
-        // either side exactly as it is drawn.
+        // Step 2: The id pipeline, from the mesh pick entry points in
+        // `overlay/world.wgsl`. It culls nothing, so a mesh is hit from either
+        // side exactly as it is drawn.
         let id_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("snapshot_id_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("overlay/world.wgsl").into()),
@@ -296,33 +317,34 @@ impl SnapshotRenderer {
             mapped_at_creation: false,
         });
         Self {
-            layout,
-            pipeline,
+            texture_bind_group_layout,
+            texture_pipeline,
             sampler,
             background_buffer,
-            colour: None,
-            ids: None,
+            colour_target: None,
+            id_target: None,
             id_pipeline,
             colour_format,
             texture_sources: BudgetedCache::new(TEXTURE_BUDGET_BYTES),
-            pending: Vec::new(),
-            finished: Vec::new(),
+            pending_readbacks: Vec::new(),
+            finished_answers: Vec::new(),
         }
     }
 
-    /// Whether a colour request can be drawn this frame: no colour readback is
-    /// in flight and no colour answer is still waiting to be handed over.
+    /// Whether a colour request can be drawn this frame. It cannot while a
+    /// colour readback is in flight or a decoded colour answer is waiting to be
+    /// handed over.
     ///
-    /// An instance-id request is never held back: a pick is one pixel and its
+    /// An instance-id request is never held back: a pick is one pixel, and the
     /// caller is a person waiting for a selection.
     pub(super) fn ready_for_colour(&self) -> bool {
         !self
-            .pending
+            .pending_readbacks
             .iter()
-            .any(|pending| pending.output == SnapshotOutput::Colour)
-            && !self.finished.iter().any(|result| {
+            .any(|pending_readback| pending_readback.output_kind == SnapshotOutput::Colour)
+            && !self.finished_answers.iter().any(|snapshot_result| {
                 matches!(
-                    result.answer,
+                    snapshot_result.answer,
                     pill_renderer_api::editor::SnapshotAnswer::Colour(_)
                 )
             })
@@ -339,7 +361,7 @@ impl SnapshotRenderer {
                 pill_renderer_api::editor::SnapshotAnswer::InstanceIds(0)
             }
         };
-        self.finished.push(SnapshotResult {
+        self.finished_answers.push(SnapshotResult {
             id: request.id,
             answer,
         });
@@ -350,11 +372,11 @@ impl SnapshotRenderer {
     pub(super) fn ensure_colour_target(&mut self, device: &wgpu::Device, size: u32) {
         let size = size.max(1);
         if self
-            .colour
+            .colour_target
             .as_ref()
             .is_none_or(|target| target.size != size)
         {
-            self.colour = Some(Target::new(
+            self.colour_target = Some(RenderTarget::new(
                 device,
                 size,
                 self.colour_format,
@@ -367,20 +389,27 @@ impl SnapshotRenderer {
     /// a request asks for another size.
     pub(super) fn ensure_id_target(&mut self, device: &wgpu::Device, size: u32) {
         let size = size.max(1);
-        if self.ids.as_ref().is_none_or(|target| target.size != size) {
-            self.ids = Some(Target::new(device, size, ID_FORMAT, "snapshot_ids"));
+        if self
+            .id_target
+            .as_ref()
+            .is_none_or(|target| target.size != size)
+        {
+            self.id_target = Some(RenderTarget::new(device, size, ID_FORMAT, "snapshot_ids"));
         }
     }
 
     /// The colour target's view and depth buffer.
     pub(super) fn colour_views(&self) -> (&wgpu::TextureView, &wgpu::TextureView) {
-        let target = self.colour.as_ref().expect("the colour target exists");
+        let target = self
+            .colour_target
+            .as_ref()
+            .expect("the colour target exists");
         (&target.view, &target.depth_view)
     }
 
     /// The instance-id target's view and depth buffer.
     pub(super) fn id_views(&self) -> (&wgpu::TextureView, &wgpu::TextureView) {
-        let target = self.ids.as_ref().expect("the id target exists");
+        let target = self.id_target.as_ref().expect("the id target exists");
         (&target.view, &target.depth_view)
     }
 
@@ -389,11 +418,12 @@ impl SnapshotRenderer {
         &self.id_pipeline
     }
 
-    /// The view and sampler a texture snapshot samples.
+    /// Returns the decoded view of the texture file at `path`, with the sampler
+    /// that reads it.
     ///
-    /// The file is decoded and uploaded on first use. Its modified time is
-    /// remembered, and when the file changes it is decoded again, so a
-    /// re-imported texture snapshots its new pixels. Returns `None` when the
+    /// The file is decoded and uploaded the first time it is asked for. Its
+    /// modified time is remembered, so a file that changed is decoded again and
+    /// a re-imported texture snapshots its new pixels. Returns `None` when the
     /// file cannot be read or decoded.
     pub(super) fn texture(
         &mut self,
@@ -401,22 +431,25 @@ impl SnapshotRenderer {
         queue: &wgpu::Queue,
         path: &str,
     ) -> Option<(wgpu::TextureView, wgpu::Sampler)> {
+        // Step 1: Answer from the cache when the file has not changed since it
+        // was decoded.
         let modified = std::fs::metadata(path)
             .ok()
             .and_then(|metadata| metadata.modified().ok());
         if let Some(view) = self.texture_sources.fresh_value(path, modified) {
             return Some((view, self.sampler.clone()));
         }
+        // Step 2: Read and decode the file, then upload it as a texture.
         let source_bytes = std::fs::read(path).ok()?;
         let (pixels, width, height) = pill_rendering::decode_rgba8(&source_bytes).ok()?;
-        let size = wgpu::Extent3d {
+        let extent = wgpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("snapshot_source"),
-            size,
+            size: extent,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -437,10 +470,11 @@ impl SnapshotRenderer {
                 bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
             },
-            size,
+            extent,
         );
+        // Step 3: Cache the view and log the entries the budget dropped.
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bytes = u64::from(size.width) * u64::from(size.height) * 4;
+        let bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
         let dropped = self
             .texture_sources
             .insert(path, modified, view.clone(), bytes);
@@ -448,8 +482,7 @@ impl SnapshotRenderer {
         Some((view, self.sampler.clone()))
     }
 
-    /// Logs a trim of the decode cache: how many entries were dropped and how
-    /// many bytes it holds now.
+    /// Logs what the decode cache dropped and how many bytes it holds now.
     fn report_trimmed(&self, dropped: &[String]) {
         if dropped.is_empty() {
             return;
@@ -472,8 +505,8 @@ impl SnapshotRenderer {
         request: &SnapshotRequest,
         source: (wgpu::TextureView, wgpu::Sampler),
     ) {
-        // Step 1: Bind the texture the snapshot samples and the background it
-        // fills the rest of the square with.
+        // Step 1: Bind the texture the snapshot samples, its sampler, and the
+        // background that fills the rest of the square.
         queue.write_buffer(
             &self.background_buffer,
             0,
@@ -482,7 +515,7 @@ impl SnapshotRenderer {
         let (texture_view, sampler) = source;
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("snapshot_bind_group"),
-            layout: &self.layout,
+            layout: &self.texture_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -518,19 +551,18 @@ impl SnapshotRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.texture_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        // Step 3: Copy the square out and remember which request is on its
-        // way.
+        // Step 3: Record the copy of the square into a readback buffer.
         self.record_readback(device, encoder, request);
     }
 
-    /// Copies the target of `request`'s output into a readback buffer.
+    /// Records the copy of `request`'s target into a readback buffer.
     ///
-    /// Call this after the pass that opened the target closed, and before the
-    /// encoder is submitted.
+    /// Call this after the pass that drew into the target has ended, and
+    /// before the encoder is submitted.
     pub(super) fn begin_readback(
         &mut self,
         device: &wgpu::Device,
@@ -550,8 +582,8 @@ impl SnapshotRenderer {
     ) {
         let size = request.size.max(1);
         let target = match request.output {
-            SnapshotOutput::Colour => self.colour.as_ref(),
-            SnapshotOutput::InstanceIds => self.ids.as_ref(),
+            SnapshotOutput::Colour => self.colour_target.as_ref(),
+            SnapshotOutput::InstanceIds => self.id_target.as_ref(),
         };
         let Some(target) = target else {
             self.refuse(request);
@@ -585,10 +617,10 @@ impl SnapshotRenderer {
                 depth_or_array_layers: 1,
             },
         );
-        self.pending.push(PendingReadback {
+        self.pending_readbacks.push(PendingReadback {
             readback: MappedReadback::new(buffer),
             id: request.id,
-            output: request.output,
+            output_kind: request.output,
             size,
         });
     }
@@ -598,8 +630,8 @@ impl SnapshotRenderer {
     /// Call this after the submissions that recorded them: a buffer asked to
     /// map before its copy is submitted makes the submission fail.
     pub(super) fn after_submit(&mut self) {
-        for pending in &mut self.pending {
-            pending.readback.start();
+        for pending_readback in &mut self.pending_readbacks {
+            pending_readback.readback.start();
         }
     }
 
@@ -610,30 +642,30 @@ impl SnapshotRenderer {
     pub(super) fn collect(&mut self, device: &wgpu::Device) -> Vec<SnapshotResult> {
         // Step 1: Ask for progress without waiting. A readback that is not
         // done yet is answered on a later call.
-        if !self.pending.is_empty() {
+        if !self.pending_readbacks.is_empty() {
             let _ = device.poll(wgpu::PollType::Poll);
         }
         // Step 2: Poll every readback and decode what arrived.
-        let mut still_pending = Vec::with_capacity(self.pending.len());
+        let mut still_pending = Vec::with_capacity(self.pending_readbacks.len());
         for PendingReadback {
             mut readback,
             id,
-            output,
+            output_kind,
             size,
-        } in self.pending.drain(..)
+        } in self.pending_readbacks.drain(..)
         {
-            let outcome = readback.poll(|mapped_bytes| decode(mapped_bytes, id, output, size));
+            let outcome = readback.poll(|mapped_bytes| decode(mapped_bytes, id, output_kind, size));
             match outcome {
-                Readback::Done(answer) => self.finished.push(SnapshotResult { id, answer }),
+                Readback::Done(answer) => self.finished_answers.push(SnapshotResult { id, answer }),
                 Readback::Failed => {
                     pill_core::warn!(
                         target: telemetry_target::RENDERING,
                         request = id,
                         "snapshot readback failed; the request is refused"
                     );
-                    self.finished.push(SnapshotResult {
+                    self.finished_answers.push(SnapshotResult {
                         id,
-                        answer: match output {
+                        answer: match output_kind {
                             SnapshotOutput::Colour => {
                                 pill_renderer_api::editor::SnapshotAnswer::Colour(
                                     PreviewImage::refused(id),
@@ -648,14 +680,14 @@ impl SnapshotRenderer {
                 Readback::Pending => still_pending.push(PendingReadback {
                     readback,
                     id,
-                    output,
+                    output_kind,
                     size,
                 }),
             }
         }
-        self.pending = still_pending;
+        self.pending_readbacks = still_pending;
         // Step 3: Hand out what is ready.
-        std::mem::take(&mut self.finished)
+        std::mem::take(&mut self.finished_answers)
     }
 }
 
@@ -675,10 +707,10 @@ fn aligned_row_bytes(size: u32) -> u32 {
 fn decode(
     mapped_bytes: &[u8],
     id: u64,
-    output: SnapshotOutput,
+    output_kind: SnapshotOutput,
     size: u32,
 ) -> pill_renderer_api::editor::SnapshotAnswer {
-    match output {
+    match output_kind {
         SnapshotOutput::Colour => {
             let bytes_per_row = aligned_row_bytes(size) as usize;
             let row_bytes = size as usize * 4;
@@ -703,27 +735,13 @@ fn decode(
             })
         }
         SnapshotOutput::InstanceIds => {
-            let value = mapped_bytes.get(0..4).map_or(0, |bytes| {
+            let encoded_instance_id = mapped_bytes.get(0..4).map_or(0, |bytes| {
                 u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
             });
-            pill_renderer_api::editor::SnapshotAnswer::InstanceIds(value)
+            pill_renderer_api::editor::SnapshotAnswer::InstanceIds(encoded_instance_id)
         }
     }
 }
-
-/// The mesh vertex layout the id pipeline reads: a position and nothing else.
-///
-/// The chain's own mesh pipeline reads more, but an id needs no normal and no
-/// texture coordinate.
-const MESH_POSITION_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: std::mem::size_of::<crate::assets::MeshVertex>() as u64,
-    step_mode: wgpu::VertexStepMode::Vertex,
-    attributes: &[wgpu::VertexAttribute {
-        format: wgpu::VertexFormat::Float32x3,
-        offset: 0,
-        shader_location: 0,
-    }],
-};
 
 // =============================================================================
 // Tests

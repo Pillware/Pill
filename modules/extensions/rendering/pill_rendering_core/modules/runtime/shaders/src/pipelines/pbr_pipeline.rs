@@ -3,19 +3,20 @@
 //!
 //! # Responsibilities
 //!
-//! - Install the half of the frame that draws geometry ([`install`]): the lit
-//!   pass, the shader it draws through, the offscreen target it writes, and the
-//!   neutral material the chain ships as a file ([`DEFAULT_MATERIAL_PATH`]).
+//! - Install the half of the frame that draws geometry ([`install`]). That
+//!   half is the lit pass, the shader it draws through, the offscreen target it
+//!   writes, and the neutral material the chain imports as a file
+//!   ([`DEFAULT_MATERIAL_PATH`]).
 //! - Compose that pass with the post-processing half
-//!   ([`super::post_processing`]) into one pipeline asset, with a skybox pass
-//!   between them that a project turns on by giving it a sky material
+//!   ([`super::post_processing`]) into one pipeline asset. Between them sits a
+//!   skybox pass, which a project turns on by giving it a sky material
 //!   ([`set_skybox`]).
 //!
 //! # Design
 //!
-//! A frame written as data, exactly as a project would write it: the lit pass is
+//! A frame written as data, exactly as a project would write it. The lit pass is
 //! a `RenderPass` asset and the chain is a `RenderingPipeline` asset, so nothing
-//! here needs an API a project cannot reach. The crate adds only this: the
+//! here needs an API a project cannot reach. The crate adds only this. The
 //! assets exist without anyone declaring them, and the renderer's manager is
 //! pointed at the result.
 //!
@@ -26,15 +27,16 @@
 //! ```
 //!
 //! The shaders are cooked from HLSL to WGSL when `pill_rendering_shaders` is
-//! built and embedded, and installing the chain still imports each one from
-//! its `.hlsl` source through the store, the way a project's shader is
-//! imported. The geometry fragment stage is `pbr_fragment.hlsl`, under the
-//! shared crate's `res/shaders/pbr_pipeline/`, and includes the shared
-//! header. The vertex stage is the shared
-//! `shaders/common_shaders/default_vertex.wgsl`, named from the shared crate's
-//! `res` root by each shader's `.hlsl.meta`, because every lit pass in the
-//! crate starts from the same instance layout. The four post-processing stages
-//! are under the shared crate's `res/shaders/post_processing/`.
+//! built and embedded. Installing the chain still imports each one from its
+//! `.hlsl` source through the store, the way a project's shader is imported.
+//! The geometry fragment stage is `pbr_fragment.hlsl`, under the shared crate's
+//! `res/shaders/pbr_pipeline/`, and includes the shared header.
+//!
+//! The vertex stage is the shared `shaders/common_shaders/default_vertex.wgsl`.
+//! Each shader's `.hlsl.meta` names it from the shared crate's `res` root,
+//! because every lit pass in the crate starts from the same instance layout.
+//! The four post-processing stages are under the shared crate's
+//! `res/shaders/post_processing/`.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -65,8 +67,9 @@ pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[ShaderSourceRecord {
 /// Asset name the installed chain is stored under.
 pub const PIPELINE_NAME: &str = "pill.pbr.pipeline";
 
-/// The shader the geometry pass draws through: the path its `.hlsl` source is
-/// imported under. An imported asset is named by the path it came from.
+/// The shader the geometry pass draws through. This is the path its `.hlsl`
+/// source is imported under, and an imported asset is named by the path it came
+/// from.
 pub const SHADER_PATH: &str = "shaders/pbr_pipeline/pbr_fragment.hlsl";
 
 /// The guid the PBR shader is stored under, so a material file can name it.
@@ -74,12 +77,12 @@ pub const SHADER_GUID: AssetGuid = AssetGuid::from_name(SHADER_GUID_NAME);
 
 /// The material file the chain's default material is imported from.
 ///
-/// The chain's default material is content, not code: `pill_rendering` ships
-/// the file, and this chain points its lit pass at it. The editor lists it
-/// read-only under the `extensions` root, and it is imported like any other
-/// standalone `.material` - named by this path and keyed by the guid in its own
-/// header, so a reference to it survives the file being renamed. Its shader is
-/// unset, which is what lets any renderer draw it.
+/// `pill_rendering` ships the chain's default material as content, not code, and
+/// installing the chain imports it into the store so a project can ask for this
+/// path. The editor lists it read-only under the `extensions` root. The asset is
+/// named by this path and keyed by the guid in its own header, so a reference to
+/// it survives the file being renamed. Its shader is unset, so any renderer can
+/// draw it.
 pub const DEFAULT_MATERIAL_PATH: &str = pill_rendering::DEFAULT_MATERIAL_PATH;
 
 /// Asset name of the skybox pass, which [`set_skybox`] gives a material.
@@ -89,8 +92,7 @@ pub const SKYBOX_PASS: &str = "pill.pbr.pass.skybox";
 ///
 /// The guid comes from this string instead of being drawn at random, so every
 /// checkout and every run gives the shader the same one. The shader's
-/// `.hlsl.meta` carries that guid, and the shipped default material and the
-/// examples' materials name it.
+/// `.hlsl.meta` carries that guid, and the examples' materials name it.
 const SHADER_GUID_NAME: &str = "pill.pbr.shader";
 
 /// Asset name of the lit pass.
@@ -104,12 +106,14 @@ const OPAQUE_PASS: &str = "pill.pbr.pass.opaque";
 ///
 /// Each factor multiplies the map bound to its slot, so these values leave a
 /// bound map unchanged. A slot with no map bound falls back to the renderer's
-/// default texture for the slot's type. The values are `pill_rendering`'s
-/// neutral set, which the chain's default material uses so that any renderer can
-/// draw the same file; a material a person creates starts from
-/// [`new_material_parameters`](pill_rendering::new_material_parameters) instead,
-/// because with nothing bound the neutral set draws as a mirror giving off white
-/// light.
+/// default texture for the slot's type.
+///
+/// The values are `pill_rendering`'s neutral set, which the chain's default
+/// material carries so that any renderer can draw the same file. A material a
+/// person creates starts from
+/// [`new_material_parameters`](pill_rendering::new_material_parameters) instead.
+/// With nothing bound, the neutral set draws as a metallic white surface that
+/// gives off white light.
 pub fn neutral_parameters() -> BTreeMap<String, MaterialParameter> {
     pill_rendering::neutral_material_parameters()
 }
@@ -133,12 +137,13 @@ fn default_sky_pass() -> RenderPass {
 /// already holds.
 ///
 /// The source lives under this module's `res` root, which
-/// [`register`](crate::register) declares. The `.hlsl.meta` beside it carries
-/// the guid every material file names and the slots the pass reads.
+/// [`declare_crate_roots`](crate::declare_crate_roots) declares. The
+/// `.hlsl.meta` beside it carries the guid the materials that draw through it
+/// name and the slots the pass reads.
 ///
-/// [`register`](crate::register) imports it even when a project brought a chain
-/// of its own, so a material created in the editor names a shader the store can
-/// resolve.
+/// The renderer imports it on every registration, even when a project brought a
+/// chain of its own. A material created in the editor then names a shader the
+/// store can resolve.
 ///
 /// # Errors
 ///
@@ -158,18 +163,18 @@ pub fn install_pbr_shader(
 /// Installs the PBR chain, and returns the pipeline asset.
 ///
 /// The shader the geometry pass draws through is stored under [`SHADER_PATH`],
-/// which is how a caller that wants it finds it: the pass carries the same
+/// which is how a caller that wants it finds it. The pass carries the same
 /// handle, and the store is the index for the name.
 ///
 /// Idempotent: a store that already holds the chain gets the same handle back
-/// rather than a second copy of it, so this is safe to call once per generation,
-/// which is what [`register`](crate::register) does.
+/// rather than a second copy of it. This is safe to call once per generation,
+/// which is what the renderer's registration does.
 ///
 /// # Errors
 ///
 /// Returns an error when a name this chain owns is already taken by an asset of
-/// another type, when a shader's source or `.hlsl.meta` will not load, or when
-/// the default material's file will not parse.
+/// another type. It also fails when a shader's source or `.hlsl.meta` will not
+/// load, or when the default material's file will not parse.
 ///
 /// # Panics
 ///
@@ -187,9 +192,9 @@ pub fn install(
     }
 
     // Step 2: Import the pass's shader. It is the `.hlsl` this crate cooks,
-    // imported with the `.hlsl.meta` beside it; the meta declares the four maps
-    // the shader reads, the engine and camera groups it binds, and the guid every
-    // material file names.
+    // imported with the `.hlsl.meta` beside it. The meta declares the four maps
+    // the shader reads, the engine and camera groups it binds, and the guid the
+    // materials that draw through it name.
     let pbr_shader = install_pbr_shader(assets)?;
 
     // Step 3: Import the default material, the way every other `.material` is
@@ -213,7 +218,7 @@ pub fn install(
         .with_kind(PassKind::Geometry)
         .with_target(PassTarget::Offscreen(HDR_TARGET.to_owned()))
         .with_order(0);
-    let opaque_pass = assets.add_named_with_guid(
+    let opaque_pass_handle = assets.add_named_with_guid(
         OPAQUE_PASS,
         pill_engine::AssetGuid::from_name(OPAQUE_PASS),
         opaque_pass,
@@ -228,22 +233,23 @@ pub fn install(
     let post_processing_passes = post_processing::install(assets)?;
 
     let mut pipeline = RenderingPipeline::new()
-        .with_pass(opaque_pass)
+        .with_pass(opaque_pass_handle)
         .with_pass(sky_pass);
     for pass in post_processing_passes {
         pipeline.add(pass);
     }
-    let pipeline = assets.add_named(PIPELINE_NAME, pipeline)?;
+    let pipeline_handle = assets.add_named(PIPELINE_NAME, pipeline)?;
 
-    Ok(pipeline)
+    Ok(pipeline_handle)
 }
 
 /// Sets `material` as the sky drawn behind the PBR chain's lit surface, or turns
 /// the sky off with `None`, and returns the skybox pass.
 ///
-/// The material is a sky material: one of the [`skybox`] shaders with its `sky`
-/// slot bound. This installs the chain when the store does not hold it, and adds
-/// the skybox pass right after the lit pass when the chain does not hold it.
+/// The material is a sky material, which means one of the [`skybox`] shaders
+/// with its `sky` slot bound. This installs the chain when the store does not
+/// hold it, and adds the skybox pass right after the lit pass when the chain
+/// does not hold it.
 /// Only what differs is written, so calling this on every reload does not make
 /// the renderer rebuild an unchanged chain.
 ///
@@ -261,41 +267,44 @@ pub fn set_skybox(
     assets: &mut AssetManager,
     material: Option<Handle<Material>>,
 ) -> Result<Handle<RenderPass>, Box<dyn std::error::Error>> {
-    let pipeline = install(assets)?;
-    let material = material.unwrap_or(Handle::INVALID);
+    let pipeline_handle = install(assets)?;
+    let sky_material = material.unwrap_or(Handle::INVALID);
     let sky_pass = match assets.handle_by_name::<RenderPass>(SKYBOX_PASS) {
         Some(sky_pass) => sky_pass,
         None => assets.add_named(SKYBOX_PASS, default_sky_pass())?,
     };
     // A chain that does not hold the pass yet gets it right after the lit pass,
     // whose depth it tests against.
-    let in_chain = assets
-        .get(pipeline)
-        .is_some_and(|chain| chain.passes.iter().any(|entry| entry.pass == sky_pass));
-    if !in_chain {
+    let is_in_chain = assets.get(pipeline_handle).is_some_and(|chain| {
+        chain
+            .passes
+            .iter()
+            .any(|pass_entry| pass_entry.pass == sky_pass)
+    });
+    if !is_in_chain {
         let opaque_pass_handle = assets.handle_by_name::<RenderPass>(OPAQUE_PASS);
-        if let Some(chain) = assets.get_mut(pipeline) {
-            let index = opaque_pass_handle
-                .and_then(|opaque_pass| {
+        if let Some(chain) = assets.get_mut(pipeline_handle) {
+            let sky_pass_index = opaque_pass_handle
+                .and_then(|opaque_pass_handle| {
                     chain
                         .passes
                         .iter()
-                        .position(|entry| entry.pass == opaque_pass)
+                        .position(|pass_entry| pass_entry.pass == opaque_pass_handle)
                 })
                 .map_or(0, |position| position + 1);
             chain
                 .passes
-                .insert(index, pill_rendering::PipelinePass::new(sky_pass));
+                .insert(sky_pass_index, pill_rendering::PipelinePass::new(sky_pass));
         }
     }
 
-    let enabled = material != Handle::INVALID;
+    let enabled = sky_material != Handle::INVALID;
     let unchanged = assets
         .get(sky_pass)
-        .is_some_and(|sky| sky.material == material && sky.enabled == enabled);
+        .is_some_and(|sky| sky.material == sky_material && sky.enabled == enabled);
     if !unchanged {
         if let Some(sky) = assets.get_mut(sky_pass) {
-            sky.material = material;
+            sky.material = sky_material;
             sky.enabled = enabled;
         }
     }
@@ -312,11 +321,12 @@ mod tests {
     use pill_engine::Engine;
 
     /// The chain's default material is `pill_rendering`'s file, imported under
-    /// its path: neutral parameters, nothing bound, and no shader of its own.
+    /// its path. It carries the neutral parameters, binds nothing and names no
+    /// shader of its own.
     ///
-    /// The empty shader is what makes the file shareable: any renderer's chain
-    /// can draw it, and the renderer that installed this one substitutes its own
-    /// lit shader for the empty handle.
+    /// The empty shader is what makes the file shareable. Any renderer's chain
+    /// can draw it, because the renderer that installed this one substitutes its
+    /// own lit shader for the empty handle.
     #[test]
     fn the_default_material_is_the_data_crate_file_with_no_shader() {
         let mut assets = AssetManager::new();
@@ -347,10 +357,10 @@ mod tests {
             .expect("the engine inserts the store");
 
         let pipeline_handle = install(assets).expect("a free name");
-        let opaque = assets
+        let opaque_pass_handle = assets
             .handle_by_name::<RenderPass>(OPAQUE_PASS)
             .expect("the lit pass");
-        let sky = assets
+        let sky_pass_handle = assets
             .handle_by_name::<RenderPass>(SKYBOX_PASS)
             .expect("the skybox pass");
         let pipeline = assets
@@ -362,18 +372,24 @@ mod tests {
             6,
             "one lit pass, the sky, and four post passes"
         );
-        assert_eq!(pipeline.passes[0].pass, opaque, "the lit pass comes first");
-        assert_eq!(pipeline.passes[1].pass, sky, "the sky draws behind it");
+        assert_eq!(
+            pipeline.passes[0].pass, opaque_pass_handle,
+            "the lit pass comes first"
+        );
+        assert_eq!(
+            pipeline.passes[1].pass, sky_pass_handle,
+            "the sky draws behind it"
+        );
         assert!(
-            !assets.get(sky).unwrap().enabled,
+            !assets.get(sky_pass_handle).unwrap().enabled,
             "no sky until a project sets one"
         );
     }
 
-    /// The meta beside the shader source carries the guid every material file
-    /// names, so a material that names the shader resolves it.
+    /// The meta beside the shader source carries the guid the materials that
+    /// draw through it name, so a material that names the shader resolves it.
     #[test]
-    fn the_shader_file_carries_the_guid_every_material_names() {
+    fn the_shader_file_carries_the_guid_its_materials_name() {
         let source = std::fs::read_to_string(
             crate::resources_directory().join(format!("{SHADER_PATH}.meta")),
         )
@@ -401,13 +417,14 @@ mod tests {
             .add_named("sky", Material::builder("sky").build())
             .expect("a free name");
 
-        let pass = set_skybox(&mut assets, Some(material)).expect("the chain is installed");
-        let sky = assets.get(pass).unwrap();
-        assert_eq!(sky.material, material);
-        assert!(sky.enabled);
+        let sky_pass_handle =
+            set_skybox(&mut assets, Some(material)).expect("the chain is installed");
+        let sky_pass = assets.get(sky_pass_handle).unwrap();
+        assert_eq!(sky_pass.material, material);
+        assert!(sky_pass.enabled);
 
         set_skybox(&mut assets, None).expect("the chain is installed");
-        assert!(!assets.get(pass).unwrap().enabled);
+        assert!(!assets.get(sky_pass_handle).unwrap().enabled);
     }
 
     /// A chain that holds no skybox pass gains one right after the lit pass when
@@ -416,22 +433,23 @@ mod tests {
     fn setting_a_skybox_on_an_older_chain_inserts_the_pass() {
         let mut assets = AssetManager::new();
         crate::declare_crate_roots();
-        let pipeline = install(&mut assets).expect("a free name");
-        let sky = assets.handle_by_name::<RenderPass>(SKYBOX_PASS).unwrap();
+        let pipeline_handle = install(&mut assets).expect("a free name");
+        let sky_pass_handle = assets.handle_by_name::<RenderPass>(SKYBOX_PASS).unwrap();
         assets
-            .get_mut(pipeline)
+            .get_mut(pipeline_handle)
             .unwrap()
             .passes
-            .retain(|entry| entry.pass != sky);
+            .retain(|pass_entry| pass_entry.pass != sky_pass_handle);
         let material = assets
             .add_named("sky", Material::builder("sky").build())
             .expect("a free name");
 
-        let pass = set_skybox(&mut assets, Some(material)).expect("the chain is installed");
+        let sky_pass_handle =
+            set_skybox(&mut assets, Some(material)).expect("the chain is installed");
 
-        let chain = &assets.get(pipeline).unwrap().passes;
+        let chain = &assets.get(pipeline_handle).unwrap().passes;
         assert_eq!(chain.len(), 6);
-        assert_eq!(chain[1].pass, pass);
+        assert_eq!(chain[1].pass, sky_pass_handle);
     }
 
     /// The cooked fragment keeps the shading as a function of its own and its

@@ -2,18 +2,19 @@
 //!
 //! # Responsibilities
 //!
-//! - Provide [`desktop_reference`]: the widest profile the vocabulary allows, so
-//!   a test can exercise the renderer without a board's limits getting in the
-//!   way.
+//! - Provide one profile for each board shape the renderer must handle: a board
+//!   that can barely draw, one with a floating point unit, and one with PSRAM.
+//! - Provide [`desktop_reference`], a profile with every shading tier, every
+//!   pass kind and no measured budget, so a test can exercise the renderer
+//!   without a board's limits getting in the way.
 //!
 //! # Design
 //!
-//! A board's numbers live in that board's `pill_software_renderer.yaml`, because a
-//! board is what they describe. The desktop reference is nobody's board: no
-//! board folder carries it and no build ships it, so it exists here, beside the
-//! tests that need a target that refuses nothing. The numbers say the same
-//! thing they said when this profile lived in `pill_renderer_api`: every tier,
-//! every pass kind, an offscreen target in either format, and one thread.
+//! A board's numbers live in that board's `pill_software_renderer.yaml`, because
+//! a board is what they describe. The desktop reference belongs to no board: no
+//! board folder carries it and no build ships it, so it lives here beside the
+//! tests that need a target that refuses nothing. Its numbers allow every
+//! shading tier, every pass kind and an offscreen target in either format.
 
 // External crates
 use pill_software_renderer_profile::{
@@ -21,13 +22,16 @@ use pill_software_renderer_profile::{
     ShadingTier, SkyboxSupport,
 };
 
+// =============================================================================
+// Fixtures
+// =============================================================================
+
 /// A board with no floating point unit: flat and Gouraud shading, geometry
-/// passes only, no offscreen target and a budget measured on nobody's desk.
+/// passes only, no offscreen target, and budgets no board was measured for.
 ///
-/// These fixtures describe *shapes* the renderer must handle - a board that can
-/// barely draw, one with an FPU, one with PSRAM - and their numbers are round
-/// on purpose: the numbers a real board draws with live in its
-/// `pill_software_renderer.yaml`, not in a test.
+/// The narrow board describes one shape the renderer must handle, the one that
+/// can barely draw. Its numbers are round on purpose, because what a real board
+/// draws with lives in its own `pill_software_renderer.yaml`, not in a test.
 pub(crate) fn narrow_profile() -> RenderProfile {
     RenderProfile {
         name: "narrow".to_string(),
@@ -54,8 +58,9 @@ pub(crate) fn narrow_profile() -> RenderProfile {
     }
 }
 
-/// The narrow board with a floating point unit: every tier, bilinear filtering,
-/// a second frame sent in bands of internal RAM and no measured budget.
+/// The narrow board plus a floating point unit: every shading tier, bilinear
+/// filtering, a second framebuffer in horizontal strips of internal RAM, and no
+/// measured budget.
 pub(crate) fn floating_point_profile() -> RenderProfile {
     RenderProfile {
         name: "floating_point".to_string(),
@@ -71,7 +76,8 @@ pub(crate) fn floating_point_profile() -> RenderProfile {
 }
 
 /// A board with PSRAM: an RGBA8 offscreen target in PSRAM, a second framebuffer
-/// there, mipmaps, cubemaps and the three shader features.
+/// there, mipmaps, cubemaps, and the three shader features (derivatives, discard
+/// and storage buffers).
 pub(crate) fn psram_profile() -> RenderProfile {
     RenderProfile {
         name: "psram".to_string(),
@@ -96,12 +102,13 @@ pub(crate) fn psram_profile() -> RenderProfile {
     }
 }
 
-/// The desktop's processor renderer: every tier, every pass kind, an offscreen
-/// target in either format, and the widest surface the renderer targets.
+/// The desktop's processor renderer: every shading tier, every pass kind, an
+/// offscreen target in either format, and the widest surface the renderer
+/// targets.
 ///
-/// It draws on one thread and holds no ray tracing, so it is a device preview
-/// and a reference for image comparisons rather than a shippable desktop
-/// renderer.
+/// It draws on one thread and does no ray tracing, so it serves as a preview of
+/// the target device and as a reference for image comparisons, not as a desktop
+/// renderer to ship.
 pub(crate) fn desktop_reference() -> RenderProfile {
     RenderProfile {
         name: "desktop_reference".to_string(),

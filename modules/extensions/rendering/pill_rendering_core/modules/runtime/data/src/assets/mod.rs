@@ -6,8 +6,9 @@
 //!   [`Shader`], [`Material`], [`RenderPass`], [`RenderingPipeline`] - and
 //!   re-export them flat, so a game names them without their submodule.
 //! - Carry each type's builder and binding declarations: [`MaterialBuilder`],
-//!   [`ShaderBuilder`], the parameter and texture slot types, and the helpers
-//!   that key slot lists by the names they carry.
+//!   [`ShaderBuilder`], the parameter and texture slot types, and
+//!   [`slots_by_name`], which keys a list of slots by the name each one
+//!   carries.
 //! - Register every asset type behind `dyn Asset`, the bound every
 //!   `AssetManager` method asks for, so the store holds as many of each as a
 //!   game wants.
@@ -18,10 +19,10 @@
 //!
 //! Each asset type is plain data plus a declaration. A game builds it, the
 //! `AssetManager` owns it, and the renderer reads it while building a frame.
-//! The GPU side - caches, pipelines and bind groups - lives in the GPU module
-//! (`pill_renderer`), which links this crate. [`asset_key`] puts a
-//! handle's generation above its index, so one `u64` tells a cache which asset
-//! is meant and which version of it a resource was built from.
+//! The GPU side - caches, pipelines and bind groups - lives in `pill_renderer`,
+//! the renderer crate that links this one. [`asset_key`] puts a handle's
+//! generation above its index, so one `u64` tells a cache which asset is meant
+//! and which version of it a resource was built from.
 
 mod image_decode;
 mod material;
@@ -34,9 +35,9 @@ mod texture;
 // External crates
 use pill_engine::{Asset, Handle};
 // The pass vocabulary belongs to the renderer contract
-// (`pill_renderer_api::frame`), which also carries it on the frame's resolved
-// pass. It is re-exported here so `assets::` reaches it beside the types that
-// use it.
+// (`pill_renderer_api::frame`), which also puts it on the resolved pass the
+// frame carries. It is re-exported here so `assets::` reaches it beside the
+// types that use it.
 pub use pill_renderer_api::frame::{CullMode, MaterialParameter, PassKind, PassTarget};
 
 // Current crate
@@ -83,8 +84,8 @@ mod tests {
     use super::*;
 
     /// The shared names of the asset types are a fixed contract. They are what
-    /// lets this crate, the GPU module and a project reach the same column for
-    /// a type, so the exact strings are asserted here.
+    /// lets this crate, the renderer and a project share one piece of storage
+    /// for a type, so the exact strings are asserted here.
     #[test]
     fn the_asset_types_keep_their_pinned_shared_names() {
         let shared_names = [
@@ -108,12 +109,12 @@ mod tests {
         );
     }
 
-    /// Every rendering asset keeps the name it was published under before the
-    /// crate was renamed, so a `.meta` file or a standalone document written
-    /// then still loads as the same type.
+    /// Every rendering asset also declares the name it was stored under before
+    /// the crate was renamed, so a `.meta` file or a standalone document
+    /// written then still loads as the same type.
     #[test]
     fn the_asset_types_declare_the_names_they_were_stored_under() {
-        for (former_names, former_name) in [
+        for (declared_former_names, expected_former_name) in [
             (Mesh::former_shared_names(), "pill_master_renderer::Mesh"),
             (
                 Texture::former_shared_names(),
@@ -136,14 +137,14 @@ mod tests {
                 "pill_master_renderer::RenderingPipeline",
             ),
         ] {
-            assert_eq!(former_names, [former_name]);
+            assert_eq!(declared_former_names, [expected_former_name]);
         }
     }
 
     /// An asset type's identity is the hash of its pinned name, not the
-    /// `TypeId` that only means something inside one binary. That is what
-    /// makes each of the six columns one column in this crate, the GPU module
-    /// and a project.
+    /// `TypeId` that only means something inside one binary. That is what lets
+    /// this crate, the renderer and a project store the six types in shared
+    /// storage rather than in one private copy each.
     ///
     /// The attribute that declares the name also stores the hash in a `const`,
     /// so every call returns the same number and nothing is hashed at runtime.

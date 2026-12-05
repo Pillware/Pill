@@ -147,18 +147,17 @@ const MODULE_NAME: &str = env!("CARGO_PKG_NAME");
 /// The registration half: declares this renderer's own assets and installs its
 /// default pipeline, then returns zero.
 ///
-/// This is the half a reload repeats. The post-update `rendering` system needs
-/// no call of its own: [`frame::rendering_system`] declares itself, so the
-/// engine registers it under the module's own owner before this function runs,
-/// and the next generation registers its own after the reload removed the
+/// This is the half a reload repeats. The `rendering` system that fills each
+/// frame needs no call of its own: [`frame::rendering_system`] declares itself,
+/// so the engine registers it under the module's own owner before this function
+/// runs, and the next generation registers its own after the reload removed the
 /// previous one.
 ///
 /// It registers no components or asset types: `pill_rendering`'s own `register`
 /// declares them before this module loads, and doing it here would point the
-/// asset types' tables at this image, which reloads most often. What it declares
-/// is what belongs to drawing - the shaders its chain is built from - and the
-/// default chain that names them, so a project that never declares a frame still
-/// draws one.
+/// asset types' tables at this image, which reloads most often. What it does
+/// declare is the shaders its chain is built from, and the default chain that
+/// names them, so a project that never declares a frame still draws one.
 pub fn register(engine: &mut Engine) -> u32 {
     // Step 1: Declare this crate's own `res`, the shader sources the store
     // answers by path. A file that went missing stops the engine here rather
@@ -212,12 +211,12 @@ pub fn register(engine: &mut Engine) -> u32 {
 
 /// Names the shader a created file should start with.
 ///
-/// The value is the host's, inserted before any artifact loads, for the reason
-/// [`note_preview_generation`] gives: a renderer may register no data of its
-/// own. A world that arrived without the value (a test, a frontend that creates
-/// no files) is left alone rather than given one.
+/// The value belongs to the host, which inserts it before any artifact loads,
+/// for the reason [`note_preview_generation`] gives: a renderer may register no
+/// data of its own. A world that arrived without the value (a test, a frontend
+/// that creates no files) is left alone rather than given one.
 fn note_default_shader(world: &mut World) {
-    let Some(guid) = default_shader_guid(world) else {
+    let Some(shader_guid) = default_shader_guid(world) else {
         pill_core::info!(
             target: telemetry_target::RENDERING,
             "a created file names no default shader: the chain names none this store holds"
@@ -226,29 +225,28 @@ fn note_default_shader(world: &mut World) {
     };
     pill_core::info!(
         target: telemetry_target::RENDERING,
-        guid = %guid,
+        guid = %shader_guid,
         "a created material or pass names the chain's shader"
     );
     if let Some(default_shader) = world.get_resource_mut::<DefaultShader>() {
-        default_shader.guid = Some(guid);
+        default_shader.guid = Some(shader_guid);
     }
 }
 
 /// The shader a created material or pass should name: the first one the chain
 /// draws through.
 ///
-/// The chain is the project's rather than this renderer's - a project sets its
-/// pipeline from its own `init`, which runs before this module loads - so the
-/// answer comes from the passes: the first enabled one that names a shader, its
-/// own or the one its material carries. A chain that names none falls back to
-/// the shader this renderer ships for its own lit pass, and a store that holds
-/// neither leaves no answer, so no file names a shader nothing can resolve.
+/// The chain is the project's rather than this renderer's, so the answer comes
+/// from the passes: the first enabled one that names a shader, its own or the
+/// one its material carries. A chain that names none falls back to the shader
+/// this renderer ships for its own lit pass, and a store that holds neither
+/// leaves no answer, so no file names a shader nothing can resolve.
 fn default_shader_guid(world: &World) -> Option<AssetGuid> {
     let assets = world.get_resource::<AssetManager>()?;
     let chain_shader = world
         .get_resource::<RenderingManager>()
         .and_then(|manager| manager.pipeline())
-        .and_then(|pipeline| assets.get(pipeline))
+        .and_then(|pipeline_handle| assets.get(pipeline_handle))
         .and_then(|pipeline| {
             pipeline
                 .passes
@@ -284,11 +282,11 @@ fn default_shader_guid(world: &World) -> Option<AssetGuid> {
 /// Registration runs once per load and once more on every reload, which is
 /// exactly the set of moments the code that draws a preview changes.
 ///
-/// The value is the host's: it is inserted before any artifact loads, because a
-/// renderer module may register no data of its own - a failed load of it clears
-/// only its systems, which is sound only while it owns nothing. A world that
-/// arrived without the value (a test, a frontend that draws no previews) is
-/// left alone rather than given one.
+/// The value belongs to the host, which inserts it before any artifact loads,
+/// because a renderer module may register no data of its own: a failed load of
+/// the module clears only its systems, which is safe only while it owns no
+/// data. A world that arrived without the value (a test, a frontend that draws
+/// no previews) is left alone rather than given one.
 fn note_preview_generation(world: &mut World) {
     if let Some(generation) = world.get_resource_mut::<PreviewGeneration>() {
         generation.0 = generation.0.wrapping_add(1);
@@ -343,11 +341,17 @@ fn declare_crate_roots() {
 
 /// Installs [`config::pbr_pipeline`] and points the manager at it.
 ///
-/// A failure is logged and not returned: a renderer that could not install the
-/// default pipeline still runs through its own built-in chain, and the log says
-/// what went wrong. Three failures reach here: a name clash with an asset the
-/// project already owns, the default material's file failing to parse or load,
-/// and one of our shaders failing to build.
+/// A failure is logged and not returned: with no pipeline installed the frame
+/// still draws through the built-in pass, and the log says what went wrong.
+/// Three failures reach here: a name the chain owns already taken by an asset
+/// of another type, a shader source or its `.hlsl.meta` failing to load, and
+/// the default material's file failing to parse.
+///
+/// # Panics
+///
+/// Panics when one of the chain's shaders does not carry the guid its module
+/// declares, which happens when the shader's `.hlsl.meta` is missing or names
+/// another guid.
 fn install_default_pbr_pipeline(world: &mut World) {
     let pipeline_install = match world.get_resource_mut::<AssetManager>() {
         Some(assets) => config::pbr_pipeline::install(assets),
@@ -451,12 +455,15 @@ mod tests {
         );
         assert_eq!(register(&mut engine), 0);
 
-        let registered = engine
+        let rendering_system_count = engine
             .system_snapshots()
             .iter()
             .filter(|snapshot| snapshot.name == "rendering")
             .count();
-        assert_eq!(registered, 1, "the rendering system is registered once");
+        assert_eq!(
+            rendering_system_count, 1,
+            "the rendering system is registered once"
+        );
     }
 
     /// Registering installs the PBR chain and points the manager at it, so a
@@ -500,13 +507,13 @@ mod tests {
 
         register(&mut engine);
 
-        let named = engine
+        let named_shader_guid = engine
             .world()
             .get_resource::<pill_renderer_api::editor::DefaultShader>()
             .expect("the host inserted the value before the artifact loaded")
             .guid();
         assert_eq!(
-            named,
+            named_shader_guid,
             Some(config::pbr_pipeline::SHADER_GUID),
             "the renderer's own shader is the one a created material names"
         );

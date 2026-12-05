@@ -1,41 +1,43 @@
-//! The tiers finer than flat: a material's generated vertex and fragment
-//! stages, run on the processor.
+//! Runs a material's generated vertex and fragment stages on the processor,
+//! for the shading tiers that go beyond the flat one.
 //!
 //! # Responsibilities
 //!
-//! - Place a triangle's three corners with the shader's vertex stage and
-//!   interpolate the varyings it produced, perspective-correctly, across the
-//!   triangle's pixels ([`draw_triangle`]).
+//! - Place a triangle's three corners with the shader's vertex stage, then
+//!   interpolate the varyings it produced across the triangle's pixels, with
+//!   perspective correction ([`draw_triangle`]).
 //! - Call the shader's fragment stage once per covered pixel, or once per corner
-//!   when the tier interpolates colours instead, and write what it returns
+//!   when the tier blends corner colours instead, and write what it returns
 //!   behind the same depth test the flat tier uses.
 //! - Build the uniform blocks the generated code reads from the frame's own
-//!   data: the camera, the material's tint and the light rig ([`Draw`]).
+//!   data: the camera, the material's tint, the fog and the light rig
+//!   ([`Draw`]).
 //!
 //! # Design
 //!
-//! The flat tier shades a triangle once, from its face normal. These tiers shade
-//! it with the material's own shader: per pixel, which is what a normal map, a
-//! quantised ramp or a specular highlight needs, or per corner with the colours
-//! blended across the face, which is what the Gouraud tier did before every GPU
-//! shaded per pixel. The work the pixel loop repeats is the same work the flat
-//! tier already does for a textured triangle - three edge functions, one
-//! reciprocal for the perspective divide, and the interpolation that division
-//! corrects - so the cost is the fragment stage's own arithmetic on top of that.
+//! The flat tier shades a triangle once, from its face normal. These tiers use
+//! the material's own shader instead. They shade per pixel, which is what a
+//! normal map, a quantised ramp or a specular highlight needs, or per corner and
+//! blend the colours across the face, which is what the Gouraud tier did before
+//! every GPU shaded per pixel. The pixel loop repeats the work the flat tier
+//! already does for a textured triangle: three edge functions, one reciprocal
+//! for the perspective divide, and the interpolation that division corrects. The
+//! extra cost is the fragment stage's own arithmetic.
 //!
-//! A shader that reads derivatives cannot be shaded one pixel at a time: `dpdx`
-//! is a difference to the pixel beside it. [`draw_quads`] is that path: it walks
-//! the same triangle in 2x2 blocks and hands the fragment a [`QuadPixel`] holding
-//! its four pixels' inputs, so every lane of a block is shaded with its
-//! neighbours' values available. A lane outside the triangle repeats the
+//! A shader that reads derivatives cannot be shaded one pixel at a time, because
+//! `dpdx` is a difference to the pixel beside it. [`draw_quads`] is that path. It
+//! runs the same triangle in 2x2 blocks and hands the fragment a [`QuadPixel`]
+//! holding its four pixels' inputs, so every lane of a block is shaded with its
+//! neighbours' values available. A lane outside the triangle repeats its
 //! neighbour's inputs, which is the "helper" pixel a GPU shades and throws away.
 //!
-//! The fragment stage is reached through the shader's own generated module, so
-//! nothing here names a shader: [`draw_triangle`] takes a [`GeneratedShader`]
-//! and hands it to [`shade`], which is the one place that knows which uniforms
-//! each generated fragment takes. A shader the translator has not generated code
-//! for has no [`GeneratedShader`], and the caller falls back to the flat tier
-//! instead of reaching this module.
+//! The fragment stage is reached through the shader's own generated module.
+//! [`draw_triangle`] takes a [`Shading`] and hands it to [`shade`], which picks
+//! the generated stage of a built-in, the code a bundle generated for a project's
+//! shader, or the interpreter. [`shade_generated`] builds the uniform blocks each
+//! built-in's fragment takes. A shader the translator has not generated code for
+//! has no [`GeneratedShader`], and the caller falls back to the flat tier instead
+//! of reaching this module.
 
 // External crates
 use pill_core::math::Matrix4f;
@@ -55,6 +57,15 @@ use pill_software_renderer_profile::ShadingTier;
 // Current crate
 use crate::framebuffer::{pack_rgb565_linear, Framebuffer};
 use crate::rasterizer::{DEPTH_AT_FAR_PLANE, DEPTH_FRACTION_BITS, NEAR_CLIP_DEPTH};
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Where `depth` at the far plane sits in the depth buffer, so a pass can clear
+/// it to that value.
+pub const DEPTH_CLEARED: u16 = DEPTH_AT_FAR_PLANE;
+
 // =============================================================================
 // Placed
 // =============================================================================
@@ -63,8 +74,8 @@ use crate::rasterizer::{DEPTH_AT_FAR_PLANE, DEPTH_FRACTION_BITS, NEAR_CLIP_DEPTH
 /// it.
 ///
 /// Clipping happens before the perspective divide, so a corner keeps its clip
-/// position until the visible part of the triangle is known; [`project`] turns
-/// one into a [`Corner`] once it is.
+/// position until the visible part of the triangle is known. [`project`] turns
+/// one into a [`Corner`] after that.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Placed {
     /// The position before the perspective divide.
@@ -80,8 +91,9 @@ pub struct Placed {
 /// What the vertex stage hands the fragment stage, one set per corner.
 ///
 /// The four built-in shaders share one vertex stage, so one set of varyings
-/// serves all of them; a shader that declared different ones would carry its own
-/// type here the way its module already carries its own structs.
+/// serves all of them. A shader that declares other varyings would carry its own
+/// type in this module, the way its generated module already carries its own
+/// structs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Varyings {
     /// The corner's position in the world.
@@ -90,7 +102,7 @@ pub struct Varyings {
     pub tangent_space_position: Vec3,
     /// Its texture coordinate.
     pub texture_coords: Vec2,
-    /// The tangent frame's three axes in world space.
+    /// The tangent frame's tangent axis, in world space.
     pub tangent: Vec3,
     /// The tangent frame's bitangent.
     pub bitangent: Vec3,
@@ -98,8 +110,8 @@ pub struct Varyings {
     pub normal: Vec3,
 }
 
-/// How a corner lands on the panel, which is what the pixel loop interpolates
-/// its position and depth from.
+/// Where a corner sits on the panel. The pixel loop interpolates its position
+/// and depth from these values.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Screen {
     /// Horizontal position in panel pixels.
@@ -113,12 +125,14 @@ pub struct Screen {
     pub inv_w: f32,
 }
 
-/// One triangle corner: where it lands on the panel and what it carries.
+/// One triangle corner: where it sits on the panel and what varyings it
+/// carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Corner {
     /// The projected position and depth.
     pub screen: Screen,
-    /// The varyings the fragment stage reads, perspective-corrected per pixel.
+    /// The varyings the fragment stage reads at this corner, which
+    /// [`blend_varyings`] corrects per pixel.
     pub varyings: Varyings,
 }
 
@@ -184,7 +198,7 @@ pub fn place(
     model: &[[f32; 4]; 3],
     corner: &VertexIn,
 ) -> Placed {
-    let (clip, varyings) = place_with(shader, draw, model, corner);
+    let (clip, varyings) = run_vertex_stage(shader, draw, model, corner);
     Placed { clip, varyings }
 }
 
@@ -211,34 +225,34 @@ pub fn project(placed: Placed, viewport: RenderViewport) -> Corner {
 /// at the plane and the piece the camera can see is drawn. The varyings are
 /// mixed along the cut edge, in clip space, which is where they are linear.
 fn clip_to_near(corners: [Placed; 3]) -> (usize, [Placed; 4]) {
-    let mut clipped = [corners[0]; 4];
-    let mut count = 0;
+    let mut polygon = [corners[0]; 4];
+    let mut polygon_corner_count = 0;
     for index in 0..3 {
         let current = corners[index];
         let next = corners[(index + 1) % 3];
         let current_inside = current.clip[3] >= NEAR_CLIP_DEPTH;
         let next_inside = next.clip[3] >= NEAR_CLIP_DEPTH;
         if current_inside {
-            clipped[count] = current;
-            count += 1;
+            polygon[polygon_corner_count] = current;
+            polygon_corner_count += 1;
         }
         if current_inside != next_inside {
             let crossing = (NEAR_CLIP_DEPTH - current.clip[3]) / (next.clip[3] - current.clip[3]);
-            let mut cut = Placed {
+            let mut cut_corner = Placed {
                 clip: std::array::from_fn(|component| {
                     current.clip[component]
                         + (next.clip[component] - current.clip[component]) * crossing
                 }),
                 varyings: mix_varyings(current.varyings, next.varyings, crossing),
             };
-            // The crossing lies on the plane by construction; rounding can put
-            // its `w` a hair below, so it is written exactly.
-            cut.clip[3] = NEAR_CLIP_DEPTH;
-            clipped[count] = cut;
-            count += 1;
+            // The crossing always lies on the plane, but rounding can put its `w`
+            // a hair below, so it is written exactly.
+            cut_corner.clip[3] = NEAR_CLIP_DEPTH;
+            polygon[polygon_corner_count] = cut_corner;
+            polygon_corner_count += 1;
         }
     }
-    (count, clipped)
+    (polygon_corner_count, polygon)
 }
 
 /// One varying set mixed towards another, for a corner created on a cut edge.
@@ -278,7 +292,7 @@ fn mix_varyings(from: Varyings, to: Varyings, weight: f32) -> Varyings {
 }
 
 /// The clip position and the varyings one corner leaves the vertex stage with.
-fn place_with(
+fn run_vertex_stage(
     shader: GeneratedShader,
     draw: &Draw<'_>,
     model: &[[f32; 4]; 3],
@@ -310,7 +324,7 @@ fn place_with(
                 &camera(draw),
             );
             (
-                into_array(out.sv_position_0),
+                into_clip_position(out.sv_position_0),
                 Varyings {
                     world_position: out.world_position_0,
                     tangent_space_position: out.tangent_space_position_0,
@@ -336,7 +350,7 @@ fn place_with(
                 &camera_lambert(draw),
             );
             (
-                into_array(out.sv_position_0),
+                into_clip_position(out.sv_position_0),
                 Varyings {
                     world_position: out.world_position_0,
                     tangent_space_position: out.tangent_space_position_0,
@@ -362,7 +376,7 @@ fn place_with(
                 &camera_toon(draw),
             );
             (
-                into_array(out.sv_position_0),
+                into_clip_position(out.sv_position_0),
                 Varyings {
                     world_position: out.world_position_0,
                     tangent_space_position: out.tangent_space_position_0,
@@ -388,7 +402,7 @@ fn place_with(
                 &camera_simple_lit(draw),
             );
             (
-                into_array(out.sv_position_0),
+                into_clip_position(out.sv_position_0),
                 Varyings {
                     world_position: out.world_position_0,
                     tangent_space_position: out.tangent_space_position_0,
@@ -404,8 +418,8 @@ fn place_with(
 
 /// A vector as the four numbers the projection works in.
 #[inline]
-fn into_array(vector: Vec4) -> [f32; 4] {
-    [vector.x, vector.y, vector.z, vector.w]
+fn into_clip_position(clip_vector: Vec4) -> [f32; 4] {
+    [clip_vector.x, clip_vector.y, clip_vector.z, clip_vector.w]
 }
 
 /// A frame's view-projection matrix in the form the generated camera block
@@ -441,26 +455,26 @@ pub fn neutral_normal_texture() -> Texture2d<'static> {
 // Drawing
 // =============================================================================
 
-/// Draws one triangle through `shader`, returning how many pixels it wrote.
+/// Draws one triangle through `shading`, returning how many pixels it wrote.
 ///
 /// `corners` are the triangle's corners as the vertex stage placed them. A
-/// triangle crossing the camera's near plane is cut first and the piece the
-/// camera can see is drawn; one with no area, or one whose side the pass's
-/// `cull` drops, writes nothing.
+/// triangle that crosses the camera's near plane is cut first, and the piece the
+/// camera can see is drawn. A triangle with no area, or one whose side the
+/// pass's `cull` drops, writes nothing.
 ///
-/// `depth_write` says whether a pixel that passes the depth test also writes
-/// it: a pass that reads depth without writing it draws over what is there
+/// `depth_write` says whether a pixel that passes the depth test also writes its
+/// depth. A pass that reads depth without writing it draws over what is there
 /// without hiding what comes after it.
 ///
-/// `tier` is how often the fragment stage runs: [`ShadingTier::PerPixel`] calls
+/// `tier` is how often the fragment stage runs. [`ShadingTier::PerPixel`] calls
 /// it for every covered pixel, and [`ShadingTier::Gouraud`] calls it once per
-/// corner and interpolates the colours it returns. Any other tier reaches here
-/// only as the flat loop for a triangle whose corners carry the same inputs,
-/// which [`ShadingTier::Flat`] and the finer tiers share.
+/// corner and interpolates the colours it returns. Whichever tier, a triangle
+/// whose corners carry the same inputs takes the flat loop: one shade for the
+/// whole face, then the depth test for every pixel.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_triangle(
     framebuffer: &mut Framebuffer,
-    depth: &mut [u16],
+    depth_buffer: &mut [u16],
     viewport: RenderViewport,
     corners: [Placed; 3],
     cull: CullMode,
@@ -471,14 +485,14 @@ pub fn draw_triangle(
 ) -> u32 {
     // Step 1: Cut the triangle at the near plane, then draw the visible part as
     // a fan, which is what the flat tier does with its own clipped polygon.
-    let (count, clipped) = clip_to_near(corners);
-    let mut written = 0;
-    for index in 1..count.saturating_sub(1) {
-        let triangle = [clipped[0], clipped[index], clipped[index + 1]]
+    let (polygon_corner_count, polygon) = clip_to_near(corners);
+    let mut written_pixel_count = 0;
+    for index in 1..polygon_corner_count.saturating_sub(1) {
+        let triangle = [polygon[0], polygon[index], polygon[index + 1]]
             .map(|placed| project(placed, viewport));
-        written += fill(
+        written_pixel_count += fill_triangle(
             framebuffer,
-            depth,
+            depth_buffer,
             viewport,
             triangle,
             cull,
@@ -488,14 +502,14 @@ pub fn draw_triangle(
             draw,
         );
     }
-    written
+    written_pixel_count
 }
 
 /// Fills one projected triangle, one pixel at a time.
 #[allow(clippy::too_many_arguments)]
-fn fill(
+fn fill_triangle(
     framebuffer: &mut Framebuffer,
-    depth: &mut [u16],
+    depth_buffer: &mut [u16],
     viewport: RenderViewport,
     mut corners: [Corner; 3],
     cull: CullMode,
@@ -523,9 +537,9 @@ fn fill(
     let inverse_area = 1.0 / area;
 
     // Step 2: A triangle whose corners carry the same inputs has one colour, so
-    // the flat loop shades it once and the pixels only need the depth test. A
-    // shader that reads its own position is exempt: it would give every pixel a
-    // different colour whatever the varyings say.
+    // shade it once and let the pixels only take the depth test. A shader that
+    // reads its own position is left out: it would give every pixel a different
+    // colour whatever the varyings say.
     let flat_colour = (!shading.reads_position()
         && first.varyings == second.varyings
         && second.varyings == third.varyings)
@@ -550,7 +564,7 @@ fn fill(
         })
     });
 
-    // Step 2: The pixel box, clipped to the viewport and the framebuffer.
+    // Step 3: The pixel box, clipped to the viewport and the framebuffer.
     let right = (viewport.x + viewport.width).min(framebuffer.width());
     let bottom = (viewport.y + viewport.height).min(framebuffer.height());
     let first_x = triangle_min(first.screen.x, second.screen.x, third.screen.x)
@@ -571,14 +585,14 @@ fn fill(
         return 0;
     }
 
-    // Step 3: Walk the box, keep the nearer pixel, and shade the ones that pass.
+    // Step 4: Walk the box, keep the nearer pixel, and shade the ones that pass.
     let byte_order = framebuffer.byte_order();
     let width = framebuffer.width();
-    let mut written: u32 = 0;
+    let mut written_pixel_count: u32 = 0;
     for y in first_y..last_y {
         let row_start = y as usize * width as usize;
         let Some(depth_row) =
-            depth.get_mut(row_start + first_x as usize..row_start + last_x as usize)
+            depth_buffer.get_mut(row_start + first_x as usize..row_start + last_x as usize)
         else {
             continue;
         };
@@ -606,7 +620,7 @@ fn fill(
             if depth_write {
                 *stored_depth = pixel_depth;
             }
-            written += 1;
+            written_pixel_count += 1;
             // A uniform triangle writes the one colour its corners share; a
             // Gouraud triangle blends the colours its corners were shaded to;
             // any other interpolates the varyings and shades the pixel.
@@ -614,7 +628,7 @@ fn fill(
                 (Some(colour), _) => colour,
                 (None, Some(colours)) => mix_colours(weights, colours),
                 (None, None) => {
-                    let varyings = blend(weights, [first, second, third]);
+                    let varyings = blend_varyings(weights, [first, second, third]);
                     let position = Vec4::new(centre_x, centre_y, f32::from(pixel_depth), 1.0);
                     shade(shading, draw, &varyings, position)
                 }
@@ -622,19 +636,19 @@ fn fill(
             *pixel = byte_order.to_stored(pack_rgb565_linear(colour.x, colour.y, colour.z));
         }
     }
-    written
+    written_pixel_count
 }
 
 // =============================================================================
 // Quads
 // =============================================================================
 
-/// The 2x2 block a derivative-reading fragment is shaded in.
+/// The 2x2 block a fragment that reads derivatives is shaded in.
 ///
-/// A shader that calls `dpdx` or `dpdy` is asking what changed between this pixel
-/// and its neighbour, so it cannot be shaded a pixel at a time. This is what such
-/// a fragment is handed instead: the four pixels' inputs, the lane it is running
-/// for, and the two derivatives it can take of any number an input carries.
+/// A shader that calls `dpdx` or `dpdy` asks what changed between this pixel and
+/// its neighbour, so it cannot be shaded a pixel at a time. The fragment is
+/// handed this type instead. It holds the four pixels' inputs, the lane the call
+/// is for, and the two derivatives of any number an input carries.
 #[derive(Clone, Copy)]
 pub struct QuadPixel {
     /// Each lane's interpolated inputs. A lane outside the triangle repeats its
@@ -673,20 +687,19 @@ impl QuadPixel {
 /// Draws one triangle with `fragment` run over 2x2 quads, returning how many
 /// pixels it wrote.
 ///
-/// The fragment runs once for each of a quad's four lanes, so the block costs
-/// four calls whatever the triangle covers; only the lanes inside the triangle
-/// are written. That is the price of a derivative: the pixel beside an edge pixel
-/// has to be shaded for the difference to exist, even though its colour is thrown
-/// away.
+/// The fragment runs once for each of a quad's four lanes, so a block costs four
+/// calls whatever the triangle covers, and only the lanes inside the triangle are
+/// written. A derivative needs a neighbour, so the pixel beside an edge pixel has
+/// to be shaded too, even though its colour is thrown away.
 ///
-/// This path writes one pixel at a time rather than walking runs, because a quad
-/// is the unit of work here and a block straddling a triangle's edge covers
-/// pixels on both sides of it. It is used only by a shader that reads
-/// derivatives, so the tiers that do not read any keep the span loops.
+/// This path writes one pixel at a time rather than filling runs of pixels,
+/// because a quad is the unit of work here and a block across a triangle's edge
+/// covers pixels on both sides of it. It suits only a shader that reads
+/// derivatives, so the tiers that read none keep the run-filling loops.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_quads<F>(
     framebuffer: &mut Framebuffer,
-    depth: &mut [u16],
+    depth_buffer: &mut [u16],
     viewport: RenderViewport,
     corners: [Placed; 3],
     cull: CullMode,
@@ -698,14 +711,14 @@ where
 {
     // Step 1: Cut the triangle at the near plane, then draw the visible part as
     // a fan, as every other path here does.
-    let (count, clipped) = clip_to_near(corners);
-    let mut written = 0;
-    for index in 1..count.saturating_sub(1) {
-        let triangle = [clipped[0], clipped[index], clipped[index + 1]]
+    let (polygon_corner_count, polygon) = clip_to_near(corners);
+    let mut written_pixel_count = 0;
+    for index in 1..polygon_corner_count.saturating_sub(1) {
+        let triangle = [polygon[0], polygon[index], polygon[index + 1]]
             .map(|placed| project(placed, viewport));
-        written += fill_quads(
+        written_pixel_count += fill_quads(
             framebuffer,
-            depth,
+            depth_buffer,
             viewport,
             triangle,
             cull,
@@ -713,14 +726,14 @@ where
             &mut fragment,
         );
     }
-    written
+    written_pixel_count
 }
 
 /// Shades one projected triangle in 2x2 blocks.
 #[allow(clippy::too_many_arguments)]
 fn fill_quads<F>(
     framebuffer: &mut Framebuffer,
-    depth: &mut [u16],
+    depth_buffer: &mut [u16],
     viewport: RenderViewport,
     mut corners: [Corner; 3],
     cull: CullMode,
@@ -771,7 +784,7 @@ where
     }
     let width = framebuffer.width() as usize;
     let byte_order = framebuffer.byte_order();
-    let mut written: u32 = 0;
+    let mut written_pixel_count: u32 = 0;
 
     let mut top = first_y - first_y % 2;
     while top < last_y {
@@ -812,7 +825,7 @@ where
             for index in 0..4 {
                 let lane_weights = weights[index].or_else(|| neighbour_weights(index, &weights));
                 inputs[index] = lane_weights
-                    .map(|lane_weights| blend(lane_weights, corners))
+                    .map(|lane_weights| blend_varyings(lane_weights, corners))
                     .unwrap_or_default();
             }
             let quad = Quad {
@@ -839,7 +852,8 @@ where
                 if weights[index].is_none() {
                     continue;
                 }
-                let Some(stored_depth) = depth.get_mut(y as usize * width + x as usize) else {
+                let Some(stored_depth) = depth_buffer.get_mut(y as usize * width + x as usize)
+                else {
                     continue;
                 };
                 if depths[index] >= *stored_depth {
@@ -853,13 +867,13 @@ where
                     y,
                     byte_order.to_stored(pack_rgb565_linear(colour.x, colour.y, colour.z)),
                 );
-                written += 1;
+                written_pixel_count += 1;
             }
             left += 2;
         }
         top += 2;
     }
-    written
+    written_pixel_count
 }
 
 /// The pixel a lane names in the block whose top-left corner is `left`, `top`.
@@ -874,19 +888,19 @@ fn lane_position(lane: Lane, left: u32, top: u32) -> (u32, u32) {
 
 /// The weights a lane outside the triangle borrows: those of the nearest lane
 /// inside it, preferring the one across the edge the lane lies beyond.
-fn neighbour_weights(index: usize, weights: &[Option<[f32; 3]>; 4]) -> Option<[f32; 3]> {
+fn neighbour_weights(lane_index: usize, weights: &[Option<[f32; 3]>; 4]) -> Option<[f32; 3]> {
     // The order each lane looks in: across, then along, then diagonal.
     let order: [[usize; 3]; 4] = [[1, 2, 3], [0, 3, 2], [0, 3, 1], [2, 1, 0]];
-    order[index]
+    order[lane_index]
         .into_iter()
         .find_map(|neighbour| weights[neighbour])
 }
 
 /// The depth a pixel sits at, from the three corner weights.
-fn depth_of(weights: [f32; 3], corners: [Screen; 3]) -> u16 {
-    let depth = weights[0] * corners[0].depth
-        + weights[1] * corners[1].depth
-        + weights[2] * corners[2].depth;
+fn depth_of(weights: [f32; 3], corner_screens: [Screen; 3]) -> u16 {
+    let depth = weights[0] * corner_screens[0].depth
+        + weights[1] * corner_screens[1].depth
+        + weights[2] * corner_screens[2].depth;
     let fixed = (depth.clamp(0.0, 1.0) * f32::from(DEPTH_AT_FAR_PLANE) * 32768.0) as i64;
     (fixed >> DEPTH_FRACTION_BITS).clamp(0, i64::from(DEPTH_AT_FAR_PLANE)) as u16
 }
@@ -912,66 +926,107 @@ fn mix_colours(weights: [f32; 3], colours: [Vec4; 3]) -> Vec4 {
     )
 }
 
-/// The varyings at one pixel, perspective-corrected: each attribute is mixed as
-/// `attribute / w` and the mixed `1 / w` divides the perspective back in.
-fn blend(weights: [f32; 3], corners: [Corner; 3]) -> Varyings {
+/// Returns the varyings at one pixel, corrected for perspective. Each attribute
+/// is mixed as `attribute / w`, then the mixed `1 / w` divides the perspective
+/// back out.
+fn blend_varyings(weights: [f32; 3], corners: [Corner; 3]) -> Varyings {
     let inverse_ws = corners.map(|corner| corner.screen.inv_w);
-    let inverse_w = weighted(weights, inverse_ws);
-    let divide = if inverse_w == 0.0 { 1.0 } else { inverse_w };
-    let vectors = corners.map(|corner| corner.varyings);
+    let inverse_w = weighted_sum(weights, inverse_ws);
+    let divisor = if inverse_w == 0.0 { 1.0 } else { inverse_w };
+    let corner_varyings = corners.map(|corner| corner.varyings);
     Varyings {
-        world_position: correct(
+        world_position: correct_vector(
             weights,
             inverse_ws,
-            divide,
-            vectors.map(|v| v.world_position),
+            divisor,
+            corner_varyings.map(|varyings| varyings.world_position),
         ),
-        tangent_space_position: correct(
+        tangent_space_position: correct_vector(
             weights,
             inverse_ws,
-            divide,
-            vectors.map(|v| v.tangent_space_position),
+            divisor,
+            corner_varyings.map(|varyings| varyings.tangent_space_position),
         ),
         texture_coords: Vec2::new(
             correct_scalar(
                 weights,
                 inverse_ws,
-                divide,
-                vectors.map(|v| v.texture_coords.x),
+                divisor,
+                corner_varyings.map(|varyings| varyings.texture_coords.x),
             ),
             correct_scalar(
                 weights,
                 inverse_ws,
-                divide,
-                vectors.map(|v| v.texture_coords.y),
+                divisor,
+                corner_varyings.map(|varyings| varyings.texture_coords.y),
             ),
         ),
-        tangent: correct(weights, inverse_ws, divide, vectors.map(|v| v.tangent)),
-        bitangent: correct(weights, inverse_ws, divide, vectors.map(|v| v.bitangent)),
-        normal: correct(weights, inverse_ws, divide, vectors.map(|v| v.normal)),
+        tangent: correct_vector(
+            weights,
+            inverse_ws,
+            divisor,
+            corner_varyings.map(|varyings| varyings.tangent),
+        ),
+        bitangent: correct_vector(
+            weights,
+            inverse_ws,
+            divisor,
+            corner_varyings.map(|varyings| varyings.bitangent),
+        ),
+        normal: correct_vector(
+            weights,
+            inverse_ws,
+            divisor,
+            corner_varyings.map(|varyings| varyings.normal),
+        ),
     }
 }
 
 /// One vector attribute, mixed and corrected.
-fn correct(weights: [f32; 3], inverse_ws: [f32; 3], divide: f32, values: [Vec3; 3]) -> Vec3 {
+fn correct_vector(
+    weights: [f32; 3],
+    inverse_ws: [f32; 3],
+    divisor: f32,
+    corner_values: [Vec3; 3],
+) -> Vec3 {
     Vec3::new(
-        correct_scalar(weights, inverse_ws, divide, values.map(|value| value.x)),
-        correct_scalar(weights, inverse_ws, divide, values.map(|value| value.y)),
-        correct_scalar(weights, inverse_ws, divide, values.map(|value| value.z)),
+        correct_scalar(
+            weights,
+            inverse_ws,
+            divisor,
+            corner_values.map(|number| number.x),
+        ),
+        correct_scalar(
+            weights,
+            inverse_ws,
+            divisor,
+            corner_values.map(|number| number.y),
+        ),
+        correct_scalar(
+            weights,
+            inverse_ws,
+            divisor,
+            corner_values.map(|number| number.z),
+        ),
     )
 }
 
 /// One number of an attribute, mixed and corrected.
-fn correct_scalar(weights: [f32; 3], inverse_ws: [f32; 3], divide: f32, values: [f32; 3]) -> f32 {
-    (weights[0] * values[0] * inverse_ws[0]
-        + weights[1] * values[1] * inverse_ws[1]
-        + weights[2] * values[2] * inverse_ws[2])
-        / divide
+fn correct_scalar(
+    weights: [f32; 3],
+    inverse_ws: [f32; 3],
+    divisor: f32,
+    corner_values: [f32; 3],
+) -> f32 {
+    (weights[0] * corner_values[0] * inverse_ws[0]
+        + weights[1] * corner_values[1] * inverse_ws[1]
+        + weights[2] * corner_values[2] * inverse_ws[2])
+        / divisor
 }
 
-/// One attribute mixed across the triangle by the corner weights.
-fn weighted(weights: [f32; 3], values: [f32; 3]) -> f32 {
-    weights[0] * values[0] + weights[1] * values[1] + weights[2] * values[2]
+/// One number of an attribute, mixed across the triangle by the corner weights.
+fn weighted_sum(weights: [f32; 3], corner_values: [f32; 3]) -> f32 {
+    weights[0] * corner_values[0] + weights[1] * corner_values[1] + weights[2] * corner_values[2]
 }
 
 // =============================================================================
@@ -986,8 +1041,9 @@ pub enum Shading<'a> {
     Generated {
         /// The built-in whose generated stage draws the triangle.
         shader: GeneratedShader,
-        /// Nothing, so the lifetime the interpreted variant uses is one the type
-        /// carries in a build that cannot interpret anything.
+        /// Holds nothing. It carries the lifetime the interpreted variant needs,
+        /// so the type has the same parameter in a build that cannot interpret
+        /// anything.
         marker: std::marker::PhantomData<&'a ()>,
     },
     /// The shader's own text, interpreted.
@@ -1008,9 +1064,9 @@ impl<'a> Shading<'a> {
 
     /// Whether the fragment stage reads the pixel's own position.
     ///
-    /// An interpreted shader is taken to read it: the text is the person's, and
-    /// nothing here can prove it does not, so the tiers that would shade a
-    /// triangle once or per corner leave it per pixel.
+    /// An interpreted shader is assumed to read it. The text comes from the
+    /// person editing the shader and nothing here can prove otherwise, so the
+    /// tiers that would shade a triangle once or per corner leave it per pixel.
     fn reads_position(&self) -> bool {
         match self {
             Shading::Generated { shader, .. } => shader.reads_fragment_position(),
@@ -1028,7 +1084,7 @@ pub struct InterpretedDraw<'a> {
     /// The built-in whose uniform blocks the text declares, when what is
     /// interpreted is an edited built-in. A project's own shader declares its
     /// own blocks and has no generated code to fall back to, so it is `None`.
-    layout: Option<GeneratedShader>,
+    builtin: Option<GeneratedShader>,
     /// The program to run.
     program: &'a Program,
     /// The location each of the stage's inputs arrives at, in the order the
@@ -1038,28 +1094,28 @@ pub struct InterpretedDraw<'a> {
     blocks: Vec<(String, Value)>,
     /// What a draw shows when the program cannot run: the material's own
     /// colour, which is the flat tier's answer.
-    fallback: Vec4,
+    fallback_colour: Vec4,
 }
 
 // =============================================================================
 // Shading
 // =============================================================================
 
-/// Runs `shader`'s fragment stage for one pixel and returns its colour in linear
-/// light.
+/// Runs `shading`'s fragment stage for one pixel and returns its colour in
+/// linear light.
 fn shade(shading: Shading<'_>, draw: &Draw<'_>, varyings: &Varyings, position: Vec4) -> Vec4 {
     match shading {
         Shading::Generated { shader, .. } => shade_generated(shader, draw, varyings, position),
-        // A shader that asks for something the interpreter does not cover keeps
-        // the picture it drew before the person edited it: the generated stage
-        // for a built-in, and the material's own colour for a project's shader,
-        // which has no generated stage to keep.
+        // When the shader asks for something the interpreter does not cover,
+        // keep the picture it drew before the person edited it. A built-in falls
+        // back to its generated stage. A project's shader has no generated stage,
+        // so it falls back to the material's own colour.
         #[cfg(feature = "interpreter")]
         Shading::Interpreted(interpreted) => interpreted
             .colour(draw, varyings, position)
-            .unwrap_or_else(|| match interpreted.layout {
-                Some(layout) => shade_generated(layout, draw, varyings, position),
-                None => interpreted.fallback,
+            .unwrap_or_else(|| match interpreted.builtin {
+                Some(builtin) => shade_generated(builtin, draw, varyings, position),
+                None => interpreted.fallback_colour,
             }),
         Shading::GeneratedProject(shader) => shade_project(shader, draw, varyings, position),
     }
@@ -1093,10 +1149,10 @@ fn shade_project(
 
 #[cfg(feature = "interpreter")]
 impl<'a> InterpretedDraw<'a> {
-    /// The draw for `program`, whose text declares `layout`'s uniform blocks,
+    /// The draw for `program`, whose text declares `builtin`'s uniform blocks,
     /// with the uniforms filled from the frame's own data.
-    pub fn new(layout: GeneratedShader, program: &'a Program, draw: &Draw<'_>) -> Self {
-        let material = Value::Struct(match layout {
+    pub fn new(builtin: GeneratedShader, program: &'a Program, draw: &Draw<'_>) -> Self {
+        let material_block = Value::Struct(match builtin {
             GeneratedShader::SimpleLit => vec![
                 Value::Vector(vec![draw.tint.x, draw.tint.y, draw.tint.z, 1.0]),
                 Value::Vector(vec![draw.specularity, 0.0, 0.0, 0.0]),
@@ -1117,11 +1173,11 @@ impl<'a> InterpretedDraw<'a> {
         let blocks = vec![
             ("camera_0".to_string(), camera_struct(draw)),
             ("engine_0".to_string(), engine_struct(draw)),
-            ("material_0".to_string(), material),
+            ("material_0".to_string(), material_block),
             ("lights_0".to_string(), lights_value(draw.lights)),
         ];
         Self {
-            layout: Some(layout),
+            builtin: Some(builtin),
             ..Self::with_blocks(program, blocks, draw)
         }
     }
@@ -1130,7 +1186,7 @@ impl<'a> InterpretedDraw<'a> {
     /// blocks, so each is filled by the name the shader binds it under.
     ///
     /// Answers `None` when the shader asks for a block this renderer has no
-    /// value for, which leaves the material drawing flat.
+    /// value for, which leaves the triangle undrawn.
     pub fn project(program: &'a Program, draw: &Draw<'_>) -> Option<Self> {
         let blocks = project_blocks(program, draw)?;
         Some(Self::with_blocks(program, blocks, draw))
@@ -1139,11 +1195,11 @@ impl<'a> InterpretedDraw<'a> {
     /// The draw for `program`, reading `blocks` and the pixel's own inputs.
     fn with_blocks(program: &'a Program, blocks: Vec<(String, Value)>, draw: &Draw<'_>) -> Self {
         Self {
-            layout: None,
+            builtin: None,
             program,
             locations: program.input_locations(),
             blocks,
-            fallback: Vec4::new(draw.tint.x, draw.tint.y, draw.tint.z, 1.0),
+            fallback_colour: Vec4::new(draw.tint.x, draw.tint.y, draw.tint.z, 1.0),
         }
     }
 
@@ -1159,7 +1215,7 @@ impl<'a> InterpretedDraw<'a> {
             .with("normal_texture_0", Resource::Texture(draw.normal_texture))
             .with("color_sampler_0", Resource::Sampler)
             .with("normal_sampler_0", Resource::Sampler);
-        let inputs = if self.locations.is_empty() {
+        let program_inputs = if self.locations.is_empty() {
             Vec::new()
         } else {
             let mut members = Vec::with_capacity(self.locations.len());
@@ -1171,16 +1227,16 @@ impl<'a> InterpretedDraw<'a> {
                 Value::Vector(vec![position.x, position.y, position.z, position.w]),
             ]
         };
-        let output = self.program.run(&globals, &inputs).ok()?;
-        let Value::Struct(members) = &output else {
+        let program_output = self.program.run(&globals, &program_inputs).ok()?;
+        let Value::Struct(members) = &program_output else {
             return None;
         };
-        let numbers = members.first()?.numbers()?;
+        let colour_channels = members.first()?.numbers()?;
         Some(Vec4::new(
-            *numbers.first()?,
-            *numbers.get(1)?,
-            *numbers.get(2)?,
-            *numbers.get(3).unwrap_or(&1.0),
+            *colour_channels.first()?,
+            *colour_channels.get(1)?,
+            *colour_channels.get(2)?,
+            *colour_channels.get(3).unwrap_or(&1.0),
         ))
     }
 }
@@ -1193,17 +1249,19 @@ impl<'a> InterpretedDraw<'a> {
 /// position, in that order.
 #[cfg(feature = "interpreter")]
 fn varying_at(location: u32, varyings: &Varyings) -> Option<Value> {
-    let vector = |value: Vec3| Value::Vector(vec![value.x, value.y, value.z]);
+    let vector_value = |corner_vector: Vec3| {
+        Value::Vector(vec![corner_vector.x, corner_vector.y, corner_vector.z])
+    };
     match location {
-        0 => Some(vector(varyings.tangent_space_position)),
+        0 => Some(vector_value(varyings.tangent_space_position)),
         1 => Some(Value::Vector(vec![
             varyings.texture_coords.x,
             varyings.texture_coords.y,
         ])),
-        2 => Some(vector(varyings.tangent)),
-        3 => Some(vector(varyings.bitangent)),
-        4 => Some(vector(varyings.normal)),
-        5 => Some(vector(varyings.world_position)),
+        2 => Some(vector_value(varyings.tangent)),
+        3 => Some(vector_value(varyings.bitangent)),
+        4 => Some(vector_value(varyings.normal)),
+        5 => Some(vector_value(varyings.world_position)),
         _ => None,
     }
 }
@@ -1215,7 +1273,7 @@ fn project_blocks(program: &Program, draw: &Draw<'_>) -> Option<Vec<(String, Val
     let declared = program.uniform_blocks().ok()?;
     let mut blocks = Vec::with_capacity(declared.len());
     for block in &declared {
-        let value = if block.name.starts_with("camera") {
+        let block_value = if block.name.starts_with("camera") {
             camera_struct(draw)
         } else if block.name.starts_with("engine") {
             engine_struct(draw)
@@ -1231,7 +1289,7 @@ fn project_blocks(program: &Program, draw: &Draw<'_>) -> Option<Vec<(String, Val
         } else {
             return None;
         };
-        blocks.push((block.name.clone(), value));
+        blocks.push((block.name.clone(), block_value));
     }
     Some(blocks)
 }
@@ -1264,8 +1322,8 @@ fn slot_name(member: &str) -> &str {
     }
 }
 
-/// The camera block, as the shaders read it: where the camera is, in front of
-/// the view-projection matrix and its inverse.
+/// The camera block as the shaders read it: the camera position, then the
+/// view-projection matrix, then its inverse.
 #[cfg(feature = "interpreter")]
 fn camera_struct(draw: &Draw<'_>) -> Value {
     Value::Struct(vec![
@@ -1380,7 +1438,7 @@ fn shade_generated(
                 TBN_normal_0: varyings.normal,
                 world_position_1: varyings.world_position,
             };
-            let lights = lambert::LightParams_std140_0 {
+            let light_params = lambert::LightParams_std140_0 {
                 directional_0: lambert::_Array_std140_DirectionalLightData4_0 {
                     data_0: directional_lights(draw.lights, |light| {
                         lambert::DirectionalLightData_std140_0 {
@@ -1405,7 +1463,7 @@ fn shade_generated(
                 &lambert::MaterialParams_std140_0 {
                     base_color_0: Vec4::new(draw.tint.x, draw.tint.y, draw.tint.z, 1.0),
                 },
-                &lights,
+                &light_params,
                 &camera_lambert(draw),
                 &engine_lambert(draw),
             )
@@ -1420,7 +1478,7 @@ fn shade_generated(
                 TBN_normal_0: varyings.normal,
                 world_position_1: varyings.world_position,
             };
-            let lights = toon::LightParams_std140_0 {
+            let light_params = toon::LightParams_std140_0 {
                 directional_0: toon::_Array_std140_DirectionalLightData4_0 {
                     data_0: directional_lights(draw.lights, |light| {
                         toon::DirectionalLightData_std140_0 {
@@ -1445,7 +1503,7 @@ fn shade_generated(
                 &toon::MaterialParams_std140_0 {
                     base_color_0: Vec4::new(draw.tint.x, draw.tint.y, draw.tint.z, 1.0),
                 },
-                &lights,
+                &light_params,
                 &camera_toon(draw),
                 &engine_toon(draw),
             )
@@ -1460,7 +1518,7 @@ fn shade_generated(
                 TBN_normal_0: varyings.normal,
                 world_position_1: varyings.world_position,
             };
-            let lights = simple_lit::LightParams_std140_0 {
+            let light_params = simple_lit::LightParams_std140_0 {
                 directional_0: simple_lit::_Array_std140_DirectionalLightData4_0 {
                     data_1: directional_lights(draw.lights, |light| {
                         simple_lit::DirectionalLightData_std140_0 {
@@ -1484,7 +1542,7 @@ fn shade_generated(
                 &draw.texture,
                 &draw.normal_texture,
                 &camera_simple_lit(draw),
-                &lights,
+                &light_params,
                 &simple_lit::MaterialParams_std140_0 {
                     tint_0: Vec4::new(draw.tint.x, draw.tint.y, draw.tint.z, 1.0),
                     specularity_0: Vec4::new(draw.specularity, 0.0, 0.0, 0.0),
@@ -1499,13 +1557,13 @@ fn shade_generated(
 /// The light rig as the shaders' array of directional lights holds it.
 fn directional_lights<T>(
     lights: &LightBlock,
-    map: impl Fn(&pill_renderer_api::lights::DirectionalLightBlock) -> T,
+    light_to_block: impl Fn(&pill_renderer_api::lights::DirectionalLightBlock) -> T,
 ) -> [T; 4]
 where
     T: Default + Copy,
 {
     std::array::from_fn(|index| match lights.directional.get(index) {
-        Some(light) => map(light),
+        Some(light) => light_to_block(light),
         None => T::default(),
     })
 }
@@ -1575,8 +1633,9 @@ fn engine_simple_lit(draw: &Draw<'_>) -> simple_lit::EngineParams_std140_0 {
     engine_block!(simple_lit, draw)
 }
 
-/// The inverse of a matrix, which only the ray-traced builds read; the processor
-/// passes the identity's inverse rather than inverting a matrix per pixel.
+/// Returns the inverse of a matrix. Only the ray-traced builds read it, so this
+/// processor build always returns the identity instead of inverting a matrix per
+/// pixel.
 fn invert(matrix: Mat4) -> Mat4 {
     let _ = matrix;
     Mat4::identity()
@@ -1606,13 +1665,14 @@ fn edge_function_of(from: Screen, to: Screen, x: f32, y: f32) -> f32 {
 
 /// Twice the signed area of the triangle the three corners describe.
 #[inline]
-fn area_of(corners: [Screen; 3]) -> f32 {
-    edge_function_of(corners[0], corners[1], corners[2].x, corners[2].y)
+fn area_of(corner_screens: [Screen; 3]) -> f32 {
+    edge_function_of(
+        corner_screens[0],
+        corner_screens[1],
+        corner_screens[2].x,
+        corner_screens[2].y,
+    )
 }
-
-/// Where `depth` at the far plane sits in the depth buffer, so a pass can clear
-/// it to that value.
-pub const DEPTH_CLEARED: u16 = DEPTH_AT_FAR_PLANE;
 
 // =============================================================================
 // Tests
@@ -1631,7 +1691,7 @@ mod tests {
         (framebuffer, depth)
     }
 
-    /// A full-viewport projection for a panel of the same size.
+    /// A viewport covering a whole panel of the same size.
     fn viewport(width: u32, height: u32) -> RenderViewport {
         RenderViewport {
             x: 0,
@@ -1641,8 +1701,9 @@ mod tests {
         }
     }
 
-    /// A draw with a white texel, an unpainted tint, one white light and no fog.
-    fn draw<'a>(texture: &'a Texture2d<'a>, lights: &'a LightBlock) -> Draw<'a> {
+    /// A draw over `texture` with an unpainted white tint, the given light rig
+    /// and no fog.
+    fn default_draw<'a>(texture: &'a Texture2d<'a>, lights: &'a LightBlock) -> Draw<'a> {
         Draw {
             camera_position: Vec3::new(0.0, 0.0, 0.0),
             view_projection: Mat4::identity(),
@@ -1676,15 +1737,15 @@ mod tests {
     }
 
     /// A white texel comes out white through the unlit shader, and only the
-    /// triangle's own pixels are touched: the fill reaches the generated
-    /// fragment and the colour comes back out of it.
+    /// triangle's own pixels are touched. The fill reaches the generated fragment
+    /// and the colour comes back out of it.
     #[test]
     fn the_unlit_shader_paints_a_triangle_white() {
         let (mut framebuffer, mut depth) = target(16, 16);
         let texels = [0xFFFF_u16];
         let texture = Texture2d::new(1, 1, &texels);
         let lights = LightBlock::default();
-        let draw = draw(&texture, &lights);
+        let draw = default_draw(&texture, &lights);
         let corners = [
             placed_at(1.0, 1.0, 16.0, 16.0, Vec2::new(0.0, 0.0)),
             placed_at(15.0, 1.0, 16.0, 16.0, Vec2::new(1.0, 0.0)),
@@ -1724,7 +1785,7 @@ mod tests {
         let texels = [0xF800_u16, 0x07E0, 0x001F, 0xFFFF];
         let texture = Texture2d::new(2, 2, &texels);
         let lights = LightBlock::default();
-        let draw = draw(&texture, &lights);
+        let draw = default_draw(&texture, &lights);
         let corners = [
             placed_at(1.0, 1.0, 16.0, 16.0, Vec2::new(0.0, 0.0)),
             placed_at(15.0, 1.0, 16.0, 16.0, Vec2::new(1.0, 0.0)),
@@ -1763,7 +1824,7 @@ mod tests {
         let texels = [0xFFFF_u16];
         let texture = Texture2d::new(1, 1, &texels);
         let lights = LightBlock::default();
-        let draw = draw(&texture, &lights);
+        let draw = default_draw(&texture, &lights);
         let far = [
             placed_at(1.0, 1.0, 16.0, 16.0, Vec2::new(0.0, 0.0)),
             placed_at(15.0, 1.0, 16.0, 16.0, Vec2::new(1.0, 0.0)),
@@ -1808,15 +1869,16 @@ mod tests {
         );
     }
 
-    /// The vertex stage places a corner: with the view projection at the
-    /// identity, the middle of the panel's viewport is the clip-space origin and
-    /// a corner a quarter of the way in lands a quarter of the way across.
+    /// The vertex stage places a corner. With the view projection at the identity,
+    /// the middle of the viewport is the clip-space origin, a mesh x of 0.5 puts
+    /// the corner three quarters across the panel, and a mesh y of 0.5 puts it a
+    /// quarter down.
     #[test]
     fn the_vertex_stage_places_a_corner_on_the_panel() {
         let texels = [0xFFFF_u16];
         let texture = Texture2d::new(1, 1, &texels);
         let lights = LightBlock::default();
-        let draw = draw(&texture, &lights);
+        let draw = default_draw(&texture, &lights);
         let model = [
             [1.0, 0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0, 0.0],
@@ -1903,7 +1965,7 @@ mod tests {
         let texels = [0xFFFF_u16];
         let texture = Texture2d::new(1, 1, &texels);
         let lights = LightBlock::default();
-        let draw = draw(&texture, &lights);
+        let draw = default_draw(&texture, &lights);
         let varyings = Varyings {
             world_position: Vec3::new(0.0, 0.0, 0.0),
             tangent_space_position: Vec3::new(0.0, 0.0, 0.0),
@@ -1952,7 +2014,7 @@ mod tests {
         let texels = [0xFFFF_u16];
         let texture = Texture2d::new(1, 1, &texels);
         let lights = LightBlock::default();
-        let draw = draw(&texture, &lights);
+        let draw = default_draw(&texture, &lights);
         // Black tint: the flat colour is unmistakable from the background.
         let black = Draw {
             tint: Vec4::new(0.0, 0.0, 0.0, 1.0),
@@ -1990,9 +2052,9 @@ mod tests {
         );
     }
 
-    /// A shader that reads derivatives runs in 2x2 quads: the fragment is
-    /// called once for every lane of every block the triangle touches, in the
-    /// order a GPU runs them, and only the covered lanes are written.
+    /// A shader that reads derivatives runs in 2x2 quads. The fragment is called
+    /// once for every lane of every block the triangle touches, in the order a GPU
+    /// runs them, and only the covered lanes are written.
     #[test]
     fn a_derivative_reading_shader_runs_in_2x2_quads() {
         let (mut framebuffer, mut depth) = target(16, 16);
@@ -2039,7 +2101,7 @@ mod tests {
         );
     }
 
-    /// A derivative of a plane is the plane's slope: the uv the corner triangle
+    /// The derivative of a plane is the plane's slope. The uv the corner triangle
     /// carries changes by a fixed amount per pixel, and `dpdx` and `dpdy` answer
     /// that amount.
     #[test]
@@ -2061,8 +2123,8 @@ mod tests {
             true,
             |pixel| {
                 // Only blocks wholly inside the triangle have a neighbour to
-                // compare with at every lane; at the edge a helper lane repeats
-                // its neighbour, so its derivative is zero by construction.
+                // compare with at every lane. At the edge a helper lane repeats
+                // its neighbour, so its derivative is always zero.
                 let inside = pixel.position.x >= 3.0
                     && pixel.position.y >= 3.0
                     && pixel.position.x + pixel.position.y <= 13.0;
@@ -2118,7 +2180,7 @@ mod tests {
         let texels = [0xFFFF_u16];
         let texture = Texture2d::new(1, 1, &texels);
         let lights = LightBlock::default();
-        let draw = draw(&texture, &lights);
+        let draw = default_draw(&texture, &lights);
         let turned_away = [
             placed_at(1.0, 1.0, 16.0, 16.0, Vec2::new(0.0, 0.0)),
             placed_at(15.0, 1.0, 16.0, 16.0, Vec2::new(1.0, 0.0)),

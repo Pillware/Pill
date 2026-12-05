@@ -10,9 +10,10 @@
 //!
 //! WGSL defines integer overflow as wrapping, so generated code must not trap
 //! where a debug build of Rust would. These functions say so in their names, so
-//! a reader does not have to know the difference between `+` and a wrap. The
-//! same functions serve a signed and an unsigned value: the bit pattern is the
-//! one the operation produces, and the type says how to read it.
+//! a reader does not have to know the difference between `+` and a wrap. Each
+//! operation has a signed form and an unsigned one ([`wrapping_add_u32`],
+//! [`wrapping_sub_u32`], [`wrapping_mul_u32`]), and both are the same machine
+//! operation on the bits. The type says how to read the result.
 
 // =============================================================================
 // Signed

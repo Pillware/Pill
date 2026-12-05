@@ -5,22 +5,23 @@
 //!
 //! - Turn the bytes a draw binds into a [`Value`] of the type the shader
 //!   declares, member by member ([`read`]).
-//! - Honour the layout the shader's own text fixes: each member's offset, an
+//! - Follow the layout the shader's own text sets: each member's offset, an
 //!   array's stride and a matrix's column stride.
 //! - List the uniform buffers a stage declares and where each member of one
 //!   sits, so a caller can write the bytes the shader reads ([`uniform_blocks`]).
 //!
 //! # Design
 //!
-//! The offsets are naga's, not a guess: the WGSL says where each member is
-//! (`@align(16)` and the struct's own order), naga records it, and this module
-//! reads at exactly that offset. A box that has nothing at an offset reads as
-//! zero rather than as an error, because a truncated buffer is a draw that bound
-//! too little, not a shader that cannot run.
+//! The offsets come from naga, not from a guess. The WGSL text says where each
+//! member is (`@align(16)` and the order of the struct), naga records it, and
+//! this module reads at exactly that offset. A buffer that ends early reads the
+//! rest as zero instead of failing, because a short buffer means the draw bound
+//! too little, not that the shader cannot run.
 //!
-//! Every number is read as an `f32`, which is what a shader computes with; a
-//! `u32` counter that a light loop compares against arrives as the same value,
-//! exactly, for any count a shader can hold.
+//! Every number is read as an `f32`, which is what a shader computes with. A
+//! `u32` counter that a light loop compares against arrives as the same number
+//! for any count below 2^24, which is where an `f32` stops counting every
+//! integer.
 
 // External crates
 use naga::{Handle, TypeInner};
@@ -32,19 +33,19 @@ use crate::value::{vector_size, Value};
 // Read
 // =============================================================================
 
-/// Reads `bytes` as a value of `ty`.
+/// Reads `bytes` as a value of type `ty`.
 ///
 /// # Errors
 ///
-/// Returns the shape it cannot read from bytes - a pointer, an image, a
+/// Returns a description of the shape it cannot read: a pointer, an image, or a
 /// runtime-sized array.
 pub fn read(module: &naga::Module, ty: Handle<naga::Type>, bytes: &[u8]) -> Result<Value, String> {
     match module.types[ty].inner.clone() {
-        TypeInner::Scalar(scalar) => single(scalar, bytes),
+        TypeInner::Scalar(scalar) => read_scalar(scalar, bytes),
         TypeInner::Vector { size, scalar } => {
             let count = vector_size(size);
             let numbers = (0..count)
-                .map(|index| number(bytes.get(index * 4..).unwrap_or(&[])))
+                .map(|index| read_number(bytes.get(index * 4..).unwrap_or(&[])))
                 .collect::<Result<Vec<f32>, String>>()?;
             match scalar.kind {
                 naga::ScalarKind::Float | naga::ScalarKind::Sint | naga::ScalarKind::Uint => {
@@ -56,40 +57,43 @@ pub fn read(module: &naga::Module, ty: Handle<naga::Type>, bytes: &[u8]) -> Resu
         TypeInner::Matrix { columns, rows, .. } => {
             let column_count = vector_size(columns);
             let row_count = vector_size(rows);
-            // A std140 matrix is stored as one `vec4` per column, so each column
-            // starts 16 bytes after the one before it however long the column is.
-            let mut decoded = Vec::with_capacity(column_count);
+            // In the std140 layout a matrix is stored as one `vec4` per column,
+            // so every column starts 16 bytes after the one before it, even a
+            // column of three numbers.
+            let mut matrix_columns = Vec::with_capacity(column_count);
             for column in 0..column_count {
-                let start = column * 16;
-                let mut numbers = Vec::with_capacity(row_count);
+                let column_start = column * 16;
+                let mut column_numbers = Vec::with_capacity(row_count);
                 for row in 0..row_count {
-                    numbers.push(number(bytes.get(start + row * 4..).unwrap_or(&[]))?);
+                    column_numbers.push(read_number(
+                        bytes.get(column_start + row * 4..).unwrap_or(&[]),
+                    )?);
                 }
-                decoded.push(numbers);
+                matrix_columns.push(column_numbers);
             }
-            Ok(Value::Matrix(decoded))
+            Ok(Value::Matrix(matrix_columns))
         }
         TypeInner::Struct { members, .. } => {
-            let mut values = Vec::with_capacity(members.len());
+            let mut member_values = Vec::with_capacity(members.len());
             for member in &members {
-                let start = member.offset as usize;
-                let rest = bytes.get(start..).unwrap_or(&[]);
-                values.push(read(module, member.ty, rest)?);
+                let member_start = member.offset as usize;
+                let member_bytes = bytes.get(member_start..).unwrap_or(&[]);
+                member_values.push(read(module, member.ty, member_bytes)?);
             }
-            Ok(Value::Struct(values))
+            Ok(Value::Struct(member_values))
         }
         TypeInner::Array { base, size, stride } => {
-            let count = match size {
+            let element_count = match size {
                 naga::ArraySize::Constant(count) => count.get() as usize,
                 naga::ArraySize::Pending(_) | naga::ArraySize::Dynamic => {
                     return Err("a runtime-sized array".to_string())
                 }
             };
-            let mut elements = Vec::with_capacity(count);
-            for index in 0..count {
-                let start = index * stride as usize;
-                let rest = bytes.get(start..).unwrap_or(&[]);
-                elements.push(read(module, base, rest)?);
+            let mut elements = Vec::with_capacity(element_count);
+            for index in 0..element_count {
+                let element_start = index * stride as usize;
+                let element_bytes = bytes.get(element_start..).unwrap_or(&[]);
+                elements.push(read(module, base, element_bytes)?);
             }
             Ok(Value::Array(elements))
         }
@@ -97,27 +101,27 @@ pub fn read(module: &naga::Module, ty: Handle<naga::Type>, bytes: &[u8]) -> Resu
     }
 }
 
-/// One scalar of `scalar`'s kind, read from the first bytes.
-fn single(scalar: naga::Scalar, bytes: &[u8]) -> Result<Value, String> {
+/// Reads one scalar of `scalar`'s kind from the start of `bytes`.
+fn read_scalar(scalar: naga::Scalar, bytes: &[u8]) -> Result<Value, String> {
     match scalar.kind {
-        naga::ScalarKind::Float => Ok(Value::Float(number(bytes)?)),
-        naga::ScalarKind::Sint => Ok(Value::Int(number(bytes)? as i32)),
-        naga::ScalarKind::Uint => Ok(Value::Uint(number(bytes)? as u32)),
+        naga::ScalarKind::Float => Ok(Value::Float(read_number(bytes)?)),
+        naga::ScalarKind::Sint => Ok(Value::Int(read_number(bytes)? as i32)),
+        naga::ScalarKind::Uint => Ok(Value::Uint(read_number(bytes)? as u32)),
         naga::ScalarKind::Bool => Ok(Value::Bool(bytes.first().is_some_and(|byte| *byte != 0))),
         other => Err(format!("a {other:?} scalar")),
     }
 }
 
-/// One little-endian `f32` from the start of `bytes`, or zero when the buffer
-/// ends before it.
-fn number(bytes: &[u8]) -> Result<f32, String> {
-    let Some(four) = bytes.get(0..4) else {
+/// Reads one little-endian `f32` from the start of `bytes`. A buffer that ends
+/// too early reads as zero.
+fn read_number(bytes: &[u8]) -> Result<f32, String> {
+    let Some(four_bytes) = bytes.get(0..4) else {
         return Ok(0.0);
     };
-    let four: [u8; 4] = four
+    let four_byte_array: [u8; 4] = four_bytes
         .try_into()
         .map_err(|_| "four bytes that are not four".to_string())?;
-    Ok(f32::from_le_bytes(four))
+    Ok(f32::from_le_bytes(four_byte_array))
 }
 
 // =============================================================================
@@ -149,13 +153,13 @@ pub struct BlockMember {
     pub size: u32,
 }
 
-/// Every uniform buffer `module` declares, in declaration order.
+/// Lists every uniform buffer `module` declares, in declaration order.
 ///
 /// # Errors
 ///
-/// Returns what naga says about a type it cannot lay out.
+/// Returns naga's message about a type it cannot lay out.
 pub fn uniform_blocks(module: &naga::Module) -> Result<Vec<UniformBlock>, String> {
-    let layouter = layouter(module)?;
+    let layouter = build_layouter(module)?;
     let mut blocks = Vec::new();
     for (_, global) in module.global_variables.iter() {
         if global.space != naga::AddressSpace::Uniform {
@@ -186,9 +190,9 @@ pub fn uniform_blocks(module: &naga::Module) -> Result<Vec<UniformBlock>, String
     Ok(blocks)
 }
 
-/// A layouter that holds the size and the alignment of every type `module`
-/// names.
-fn layouter(module: &naga::Module) -> Result<naga::proc::Layouter, String> {
+/// Builds a layouter that holds the size and the alignment of every type
+/// `module` names.
+fn build_layouter(module: &naga::Module) -> Result<naga::proc::Layouter, String> {
     let mut layouter = naga::proc::Layouter::default();
     layouter
         .update(naga::proc::GlobalCtx {
@@ -209,8 +213,8 @@ fn layouter(module: &naga::Module) -> Result<naga::proc::Layouter, String> {
 mod tests {
     use super::*;
 
-    /// The bytes of a uniform are read as the members the shader declares, at
-    /// the offsets it declares them at.
+    /// Reads a uniform's bytes as the members the shader declares, at the
+    /// offsets it declares them at.
     #[test]
     fn a_struct_reads_its_members_at_the_offsets_the_shader_declares() {
         let source = "struct Uniforms
@@ -244,9 +248,9 @@ fn fs_main() -> @location(0) vec4<f32>
         write(16, 3.0);
         write(36, 7.0);
 
-        let value = read(&module, ty, &bytes).expect("the bytes are a uniform");
-        let Value::Struct(members) = value else {
-            panic!("a struct is not {:?}", value);
+        let uniform_value = read(&module, ty, &bytes).expect("the bytes are a uniform");
+        let Value::Struct(members) = uniform_value else {
+            panic!("a struct is not {:?}", uniform_value);
         };
         assert_eq!(members[0], Value::Vector(vec![1.0, 0.0, 0.5, 0.25]));
         assert_eq!(members[1], Value::Float(3.0));
@@ -280,15 +284,15 @@ fn fs_main() -> @location(0) vec4<f32>
             .1
             .ty;
         let mut bytes = vec![0u8; 32];
-        // The second light's direction and intensity, at twice the element
-        // stride the shader declares.
+        // The second light's direction and intensity, one element stride past
+        // the first.
         for (index, value) in [0.0f32, 1.0, 2.0, 0.75].iter().enumerate() {
             let offset = 16 + index * 4;
             bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
-        let value = read(&module, ty, &bytes).expect("the bytes are a uniform");
-        let Value::Struct(members) = value else {
-            panic!("a struct is not {:?}", value);
+        let lights_value = read(&module, ty, &bytes).expect("the bytes are a uniform");
+        let Value::Struct(members) = lights_value else {
+            panic!("a struct is not {:?}", lights_value);
         };
         let Value::Array(lights) = &members[0] else {
             panic!("an array is not {:?}", members[0]);
@@ -326,9 +330,9 @@ fn fs_main() -> @location(0) vec4<f32>
             .1
             .ty;
         let bytes = 1.0f32.to_le_bytes();
-        let value = read(&module, ty, &bytes).expect("a short buffer still reads");
+        let short_buffer_value = read(&module, ty, &bytes).expect("a short buffer still reads");
         assert_eq!(
-            value,
+            short_buffer_value,
             Value::Struct(vec![Value::Vector(vec![1.0, 0.0, 0.0, 0.0])])
         );
     }

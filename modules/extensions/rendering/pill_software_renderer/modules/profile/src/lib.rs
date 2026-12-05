@@ -1,5 +1,5 @@
-//! What a target can draw: the profile vocabulary, and the checker that decides
-//! what one target may run, for the processor renderer.
+//! The profile vocabulary the processor renderer draws under, and the checker
+//! that decides what one target may run.
 //!
 //! # Responsibilities
 //!
@@ -14,21 +14,21 @@
 //! # Design
 //!
 //! The profile belongs to the renderer that draws under it, not to the contract
-//! every renderer implements: the contract carries the frame and the frame's
-//! vocabulary, and this crate carries what the processor renderer may draw with.
-//! A renderer reads its profile inside its own image; the frontend never names
-//! one.
+//! every renderer implements. That contract carries the frame and the frame's
+//! vocabulary. This crate carries what the processor renderer may draw with. A
+//! renderer reads its profile inside its own image, and the frontend never
+//! names one.
 //!
-//! A profile is data and nothing else: no device is asked, no adapter is
-//! queried. The numbers themselves are not in this crate. A board folder holds
-//! its board's whole profile, out of that board's settings, the build and the
-//! host read it from there, and a bundle hands the resolved profile to the
-//! renderer it links - so no board's limits are written twice and no crate has
-//! to look a profile up by name.
+//! A profile is only data: no device is asked, no adapter is queried. The
+//! numbers are not in this crate. Each board folder holds the whole profile of
+//! its board, taken from that board's settings. The build and the host read it
+//! from there, and a bundle hands the resolved profile to the renderer it
+//! links. So no board's limits are written twice, and no crate has to look a
+//! profile up by name.
 //!
-//! A renderer loaded as a module builds these values inside its own image, which
-//! a reload unmaps, so every field is owned - a `String`, a `Vec`, a number -
-//! and never a `&'static str`.
+//! A renderer loaded as a module builds these values inside its own image, and
+//! a reload unmaps that image. So every field is owned - a `String`, a `Vec`, a
+//! number - and never a `&'static str`.
 
 // Standard library
 use core::fmt;
@@ -39,9 +39,9 @@ use core::fmt;
 
 /// How often the processor renderer evaluates a material's fragment shader.
 ///
-/// The variants are declared from the cheapest to the most expensive, so the
-/// derived ordering is the cost ordering and capping a request to a profile is
-/// a comparison rather than a table.
+/// The variants are declared from the cheapest to the most expensive, so their
+/// order is the cost order. That lets the check cap a request to a profile with
+/// a comparison instead of a table.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -63,7 +63,8 @@ impl ShadingTier {
         ShadingTier::PerPixel,
     ];
 
-    /// The name a material's `software_tier` field and the report use.
+    /// The name this tier answers to in a report and in a profile override's
+    /// `default_tier`.
     pub fn name(self) -> &'static str {
         match self {
             ShadingTier::Flat => "flat",
@@ -101,7 +102,7 @@ impl fmt::Display for ShadingTier {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Fallback {
-    /// A tier the profile does not allow becomes the highest one it does.
+    /// A tier the profile does not allow becomes the closest one it does.
     TierCapped,
     /// A skybox the profile cannot draw per pixel becomes a clear colour.
     SkyboxToClearColour,
@@ -122,7 +123,7 @@ pub enum Fallback {
 }
 
 impl Fallback {
-    /// Every fallback, in name order.
+    /// Every fallback, in declaration order.
     pub const ALL: [Fallback; 8] = [
         Fallback::TierCapped,
         Fallback::SkyboxToClearColour,
@@ -151,8 +152,9 @@ impl Fallback {
 
     /// Whether a target may take this fallback without opting in.
     ///
-    /// The opt-in ones are refused unless the target names them: they change
-    /// how the frame looks, not just how exactly it is filtered.
+    /// A fallback that needs an opt-in is refused unless the target names it.
+    /// Those fallbacks change how the frame looks, not just how closely it is
+    /// filtered.
     pub fn allowed_by_default(self) -> bool {
         match self {
             Fallback::TierCapped
@@ -177,15 +179,16 @@ impl Fallback {
     ///
     /// Returns a message naming the first unknown entry and listing the names
     /// that exist, so a typo in a project's settings says what to write.
-    pub fn parse_names(names: &[String]) -> Result<Vec<Fallback>, String> {
-        names
+    pub fn parse_names(accept_fallback_names: &[String]) -> Result<Vec<Fallback>, String> {
+        accept_fallback_names
             .iter()
             .map(|name| {
                 Fallback::from_name(name).ok_or_else(|| {
-                    let known: Vec<&str> = Fallback::ALL.iter().map(|item| item.name()).collect();
+                    let known_names: Vec<&str> =
+                        Fallback::ALL.iter().map(|item| item.name()).collect();
                     format!(
                         "unknown fallback '{name}'; known names are {}",
-                        known.join(", ")
+                        known_names.join(", ")
                     )
                 })
             })
@@ -207,8 +210,8 @@ impl fmt::Display for Fallback {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnsupportedPolicy {
-    /// Take every allowed fallback and print each one as a warning, which is
-    /// what a board being iterated on wants.
+    /// Take every allowed fallback and record each one as a degraded finding.
+    /// A board still being tuned wants that.
     #[default]
     Degrade,
     /// Refuse everything, for a target that must match the editor exactly.
@@ -216,7 +219,7 @@ pub enum UnsupportedPolicy {
 }
 
 impl UnsupportedPolicy {
-    /// The name a target's `on_unsupported` field and the startup log use.
+    /// The name a target's `on_unsupported` setting is written with.
     pub fn name(self) -> &'static str {
         match self {
             UnsupportedPolicy::Degrade => "degrade",
@@ -229,7 +232,7 @@ impl UnsupportedPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filtering {
-    /// The texel the sample lands in.
+    /// The one texel the sample point falls inside.
     #[default]
     Nearest,
     /// A blend of the four texels around the sample.
@@ -244,7 +247,7 @@ pub enum Filtering {
 pub enum OffscreenFormat {
     /// Eight bits per channel.
     Rgba8,
-    /// Eight bits per channel with a floating point range.
+    /// Sixteen bits per channel, as half floats.
     Rgba16f,
 }
 
@@ -268,8 +271,8 @@ pub enum DoubleBuffering {
     /// One framebuffer: the draw and the panel's transfer take turns.
     #[default]
     Unavailable,
-    /// A second framebuffer in PSRAM, used when the DMA that reads it keeps up
-    /// with the panel.
+    /// A second framebuffer in PSRAM. It is used when the DMA controller that
+    /// streams it to the panel is fast enough for the panel's refresh rate.
     PsramFramebuffer,
     /// Horizontal strips of a second buffer in internal RAM, sent to the panel
     /// while the next strip is drawn.
@@ -294,11 +297,12 @@ pub enum SkyboxSupport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShaderFeatures {
-    /// `dpdx` and `dpdy`, which a 2x2 quad provides and a single-threaded
-    /// column-by-column rasterizer does not.
+    /// `dpdx` and `dpdy` (how fast a value changes from one pixel to the next).
+    /// They need a 2x2 block of pixels shaded together, which the
+    /// single-threaded scanline rasterizer does not have.
     pub derivatives: bool,
-    /// `discard`, which breaks the depth-sorted pixel loop a flat tier relies
-    /// on.
+    /// `discard` (throwing a pixel away inside the shader), which the flat tier
+    /// cannot run: its loop drops pixels only when they fail the depth test.
     pub discard: bool,
     /// Read-only storage buffers a shader binds besides its uniforms.
     pub storage_buffers: bool,
@@ -308,7 +312,7 @@ pub struct ShaderFeatures {
 // ProfileOverride
 // =============================================================================
 
-/// The single limits a target may change on top of its profile.
+/// The individual limits a target may change on top of its profile.
 ///
 /// A board with more RAM than the profile assumes, or a panel of another size,
 /// says so here instead of needing a profile of its own.
@@ -335,24 +339,23 @@ pub struct ProfileOverride {
 }
 
 impl ProfileOverride {
-    /// The override these name-and-value pairs describe.
+    /// Builds the override these name-and-value pairs describe.
     ///
-    /// Each pair is a limit's name and its value as text, which is how a
-    /// shipping bundle carries the `profile_overrides` block of the target it
-    /// was generated for: the bundle holds the text the project's settings
-    /// wrote, and the renderer resolves it with the same types the capability
-    /// check used.
+    /// Each pair holds one of this type's limits and its value as text. The
+    /// name is the one the renderer's settings use for that limit. The value is
+    /// a tier's name, a byte count, `WxH` for a resolution, or a
+    /// double-buffering mode's name.
     ///
     /// # Errors
     ///
     /// Returns a message naming the limit when a name is not one of this
     /// type's, or when a value does not parse as the type it belongs to. An
-    /// unknown limit is refused rather than skipped: a limit the device never
-    /// applies would leave it drawing by numbers nobody chose.
+    /// unknown limit is refused rather than skipped: skipping it would leave
+    /// the device drawing by numbers nobody chose.
     pub fn from_pairs(pairs: &[(&str, &str)]) -> Result<Self, String> {
         let mut overrides = Self::default();
         for (name, value) in pairs {
-            let unparsed = || format!("`{value}` is not a value `{name}` can take");
+            let unparsable_value_error = || format!("`{value}` is not a value `{name}` can take");
             match *name {
                 "default_tier" => {
                     overrides.default_tier = Some(
@@ -361,30 +364,34 @@ impl ProfileOverride {
                     );
                 }
                 "ram_budget_bytes" => {
-                    overrides.ram_budget_bytes = Some(value.parse().map_err(|_| unparsed())?);
+                    overrides.ram_budget_bytes =
+                        Some(value.parse().map_err(|_| unparsable_value_error())?);
                 }
                 "texture_ram_budget_bytes" => {
                     overrides.texture_ram_budget_bytes =
-                        Some(value.parse().map_err(|_| unparsed())?);
+                        Some(value.parse().map_err(|_| unparsable_value_error())?);
                 }
                 "surface_budget_bytes" => {
-                    overrides.surface_budget_bytes = Some(value.parse().map_err(|_| unparsed())?);
+                    overrides.surface_budget_bytes =
+                        Some(value.parse().map_err(|_| unparsable_value_error())?);
                 }
                 "max_extra_outputs" => {
-                    overrides.max_extra_outputs = Some(value.parse().map_err(|_| unparsed())?);
+                    overrides.max_extra_outputs =
+                        Some(value.parse().map_err(|_| unparsable_value_error())?);
                 }
                 "depth_bits" => {
-                    overrides.depth_bits = Some(value.parse().map_err(|_| unparsed())?);
+                    overrides.depth_bits =
+                        Some(value.parse().map_err(|_| unparsable_value_error())?);
                 }
                 "max_resolution" => {
                     let (width, height) = value
                         .split_once('x')
                         .ok_or_else(|| format!("`{value}` is not a resolution like `240x280`"))?;
-                    let size = (
-                        width.parse().map_err(|_| unparsed())?,
-                        height.parse().map_err(|_| unparsed())?,
+                    let resolution = (
+                        width.parse().map_err(|_| unparsable_value_error())?,
+                        height.parse().map_err(|_| unparsable_value_error())?,
                     );
-                    overrides.max_resolution = Some(size);
+                    overrides.max_resolution = Some(resolution);
                 }
                 "double_buffering" => {
                     let buffering = match *value {
@@ -415,13 +422,14 @@ impl ProfileOverride {
 /// What one target can draw.
 ///
 /// A device build's profile is its board's renderer settings with the
-/// target's [`ProfileOverride`] applied; a target with no board keeps the
-/// renderer's own defaults. A renderer reads these values, reports them as its
-/// capabilities and follows them; it makes no capability decision of its own.
+/// target's [`ProfileOverride`] applied. A target with no board keeps the
+/// renderer's own defaults. The renderer reads these values, reports them as
+/// its capabilities and follows them. It makes no capability decision of its
+/// own.
 ///
-/// The serde form is the board file: every field is required and no other key
-/// is allowed, so a board's `pill_software_renderer.yaml` either states the whole
-/// profile or is refused with the field that is wrong.
+/// The serde form is the resolved profile the settings tool writes. Every
+/// field is required and no other key is allowed, so a profile that is missing
+/// a field, or that names an unknown one, fails to read.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderProfile {
@@ -433,8 +441,9 @@ pub struct RenderProfile {
     pub default_tier: ShadingTier,
     /// The kinds of pass the target can run.
     pub pass_kinds: Vec<pill_renderer_api::frame::PassKind>,
-    /// The smallest downscale a fullscreen pass may run at: 1 for any, 2 for
-    /// half resolution or less. Ignored when `pass_kinds` has no
+    /// How far a fullscreen pass may be downscaled, written as the divisor of
+    /// its scale: `1` allows every scale, `2` makes the scale half or less.
+    /// Ignored when `pass_kinds` has no
     /// [`pill_renderer_api::frame::PassKind::Fullscreen`].
     pub fullscreen_downscale_at_least: u8,
     /// The offscreen colour formats the target can render into, ascending by
@@ -448,15 +457,16 @@ pub struct RenderProfile {
     /// The part of the RAM budget textures may use, in bytes, once a board has
     /// been measured.
     pub texture_ram_budget_bytes: Option<u64>,
-    /// The largest run of free memory the renderer's own surface must fit in, in
-    /// bytes, once a board has been measured.
+    /// The largest single run of free memory the renderer's own surface must
+    /// fit in, in bytes, once a board has been measured.
     ///
-    /// The surface is two `u16` buffers of [`Self::max_resolution`] - the
-    /// framebuffer and the depth buffer - and the renderer takes both at
-    /// start-up, so both have to come out of one contiguous run. A capture at
-    /// panel readiness, before the renderer asks for either, is what measures
-    /// that run; a project that allocates before the renderer starts declares
-    /// its own number through [`ProfileOverride::surface_budget_bytes`].
+    /// The surface is two `u16` buffers of [`Self::max_resolution`], one for
+    /// colour and one for depth. The renderer asks for both at start-up, so
+    /// both must fit in one unbroken run of memory. That run is measured from a
+    /// memory capture taken when the panel is ready, before the renderer asks
+    /// for anything. A project that allocates memory before the renderer starts
+    /// declares its own number through
+    /// [`ProfileOverride::surface_budget_bytes`].
     pub surface_budget_bytes: Option<u64>,
     /// The share of the flash an image may take, in permille of the app
     /// partition: 900 for the 90% gate.
@@ -484,7 +494,7 @@ pub struct RenderProfile {
 }
 
 impl RenderProfile {
-    /// The highest tier this profile allows that is not above `requested`.
+    /// Returns the tier this profile allows that is nearest to `requested`.
     ///
     /// A request the profile meets is answered unchanged. A request above its
     /// limit becomes the limit, which is [`Fallback::TierCapped`]. A request
@@ -500,11 +510,11 @@ impl RenderProfile {
         chosen
     }
 
-    /// This profile with the target's single limits applied.
+    /// Returns this profile with the override's limits applied.
     ///
-    /// Only the limits the override names change, and `revision` keeps the
-    /// profile's own name: two targets on the same board are the same profile
-    /// with different numbers.
+    /// Only the limits the override names change. The copy keeps the profile's
+    /// own name, because two targets on one board are the same profile with
+    /// different numbers.
     pub fn with_override(&self, overrides: &ProfileOverride) -> RenderProfile {
         let mut profile = self.clone();
         if let Some(tier) = overrides.default_tier {
@@ -575,14 +585,14 @@ pub struct CapabilityFinding {
     pub outcome: CapabilityOutcome,
 }
 
-/// One target's findings, in the order the check walked the project.
+/// One target's findings, in the order the check reached each requirement.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CapabilityReport {
     /// The target's name, as the project's settings spell it.
     pub target: String,
     /// The profile that target resolved to.
     pub profile: String,
-    /// One finding per requirement.
+    /// One finding per requirement, and one for the surface.
     pub findings: Vec<CapabilityFinding>,
 }
 
@@ -620,9 +630,10 @@ impl CapabilityReport {
 }
 
 impl fmt::Display for CapabilityReport {
-    /// Prints the report as the editor and the build read it: the target and
-    /// its profile, one aligned line per finding, and, when something was
-    /// refused, the count and the fact that the build stopped.
+    /// Prints the report the way the editor and the build read it. The first
+    /// line names the target and its profile, each finding gets one aligned
+    /// line, and a target that refused something ends with the count and a
+    /// note that the build stopped.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             formatter,
@@ -645,9 +656,9 @@ impl fmt::Display for CapabilityReport {
                 width = asset_width + 2
             )?;
         }
-        let refused = self.refused_count();
-        if refused > 0 {
-            write!(formatter, "{refused} refused: build stopped")?;
+        let refused_count = self.refused_count();
+        if refused_count > 0 {
+            write!(formatter, "{refused_count} refused: build stopped")?;
         }
         Ok(())
     }
@@ -673,11 +684,11 @@ pub struct OffscreenTarget {
 impl OffscreenTarget {
     /// How many bytes the target holds.
     pub fn bytes(&self) -> u64 {
-        let per_pixel = match self.format {
+        let bytes_per_pixel = match self.format {
             OffscreenFormat::Rgba8 => 4,
             OffscreenFormat::Rgba16f => 8,
         };
-        u64::from(self.width) * u64::from(self.height) * per_pixel
+        u64::from(self.width) * u64::from(self.height) * bytes_per_pixel
     }
 }
 
@@ -761,7 +772,7 @@ pub struct SceneRequirement {
     pub traced_reflections: bool,
 }
 
-/// One thing a project uses, in the vocabulary the fallback table covers.
+/// One thing a project uses that the check can answer for.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Requirement {
     /// A pass one of its pipelines runs.
@@ -798,8 +809,8 @@ pub enum PassOutcome {
     Runs,
     /// It is skipped.
     Skipped,
-    /// It is replaced by a clear colour, which is what a sky the profile
-    /// cannot draw leaves.
+    /// It is replaced by a clear colour, which is all that is left of a sky the
+    /// profile cannot draw.
     SkyboxToClearColour,
 }
 
@@ -834,9 +845,10 @@ pub struct PlannedTexture {
     pub filtering: Filtering,
 }
 
-/// What the target draws, decided once and followed by everything: the tier of
-/// each material, what each pass does, how each texture is stored, and the
-/// shaders to generate code for.
+/// What the target draws, decided once and followed by everything downstream.
+///
+/// It records the tier of each material, what each pass does, how each texture
+/// is stored, and which shaders to generate code for.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedPlan {
     /// The target's name.
@@ -844,9 +856,9 @@ pub struct ResolvedPlan {
     /// The profile it resolved to, with the target's own limits already
     /// applied.
     ///
-    /// The profile travels as a value, not as a name, so a renderer that follows
-    /// the plan draws with the numbers the check agreed to: a target that
-    /// overrode a limit keeps that limit.
+    /// The profile is stored here as a value, not as a name. A renderer that
+    /// follows the plan therefore draws with the numbers the check agreed to,
+    /// and a target that overrode a limit keeps that limit.
     pub profile: RenderProfile,
     /// One entry per material.
     pub materials: Vec<PlannedMaterial>,
@@ -889,13 +901,14 @@ pub struct CheckResult {
 /// that goes with it. Both are taken at start-up, which is why they are weighed
 /// together against one contiguous run rather than as separate limits.
 fn surface_bytes(width: u32, height: u32) -> u64 {
-    let pixels = u64::from(width) * u64::from(height);
+    let pixel_count = u64::from(width) * u64::from(height);
     // Two buffers of one u16 per pixel.
-    pixels * 4
+    pixel_count * 4
 }
 
 impl TargetLimits {
-    /// A target that takes every fallback allowed by default and warns.
+    /// A target that takes every fallback allowed by default and records each
+    /// one as a degraded finding.
     pub fn new(profile: RenderProfile) -> Self {
         Self {
             profile,
@@ -916,7 +929,8 @@ impl TargetLimits {
         self
     }
 
-    /// Whether this target may take a fallback further than its default.
+    /// Whether this target accepts a fallback, by the default table or by an
+    /// opt-in.
     fn accepts(&self, fallback: Fallback) -> bool {
         fallback.allowed_by_default() || self.accept_fallbacks.contains(&fallback)
     }
@@ -935,8 +949,9 @@ impl TargetLimits {
 
     /// Compares what a project uses with what this target allows.
     ///
-    /// Answers every requirement, in the order they were given, and produces
-    /// the plan from the same walk so the two can never disagree.
+    /// Answers every requirement, in the order they were given. It builds the
+    /// plan during the same pass over them, so the report and the plan can
+    /// never disagree.
     pub fn check(&self, target: &str, requirements: &[Requirement]) -> CheckResult {
         let mut report = CapabilityReport::for_target(target, &self.profile);
         let mut plan = ResolvedPlan {
@@ -947,6 +962,7 @@ impl TargetLimits {
             textures: Vec::new(),
             shaders: Vec::new(),
         };
+        // Step 1: answer every requirement, filling the plan as we go.
         for requirement in requirements {
             match requirement {
                 Requirement::Pass(pass) => self.check_pass(pass, &mut report, &mut plan),
@@ -959,23 +975,23 @@ impl TargetLimits {
                 Requirement::Scene(scene) => self.check_scene(scene, &mut report),
             }
         }
+        // Step 2: check the surface the whole frame draws at.
         self.check_surface(&mut report);
         CheckResult { report, plan }
     }
 
-    /// The surface the target draws at: its two frame-sized buffers against the
-    /// profile's surface budget.
+    /// Checks the surface the target draws: its two frame-sized buffers against
+    /// the profile's surface budget.
     ///
-    /// The renderer takes a framebuffer and a depth buffer, one packed RGB565
-    /// `u16` and one depth `u16` per pixel, and both at start-up - so both have
-    /// to come out of one contiguous run of free memory. The budget is the
-    /// largest such run a board measured before the renderer asked for either,
-    /// and a profile nobody has measured carries none: the bytes are reported,
-    /// and nothing is refused.
+    /// The renderer needs one packed RGB565 `u16` and one depth `u16` per
+    /// pixel, and it allocates both at start-up. Both must therefore fit in one
+    /// unbroken run of free memory. The budget is the largest such run a board
+    /// measured before the renderer asked for anything. A profile nobody has
+    /// measured carries none: the bytes are reported and nothing is refused.
     ///
-    /// The rule is conservative on purpose. Two allocations can sometimes share
-    /// a fragmented heap that no single run could hold whole, so this refuses a
-    /// project that might have run; it never passes one that cannot.
+    /// The rule errs on the safe side. Two separate allocations can sometimes
+    /// fit in a fragmented heap that no single run could hold, so this can
+    /// refuse a project that would have run. It never passes one that cannot.
     fn check_surface(&self, report: &mut CapabilityReport) {
         let (width, height) = self.profile.max_resolution;
         let bytes = surface_bytes(width, height);
@@ -1017,10 +1033,11 @@ impl TargetLimits {
             && (self.profile.skybox != SkyboxSupport::PerPixel || !kind_allowed)
         {
             let outcome = self.outcome_for(Fallback::SkyboxToClearColour);
-            let passed = outcome == CapabilityOutcome::Degraded(Fallback::SkyboxToClearColour);
+            let fallback_taken =
+                outcome == CapabilityOutcome::Degraded(Fallback::SkyboxToClearColour);
             plan.passes.push(PlannedPass {
                 asset: pass.asset.clone(),
-                outcome: if passed {
+                outcome: if fallback_taken {
                     PassOutcome::SkyboxToClearColour
                 } else {
                     PassOutcome::Skipped
@@ -1141,15 +1158,15 @@ impl TargetLimits {
     /// against the target's RAM budget.
     fn check_offscreen(
         &self,
-        target: &OffscreenTarget,
+        offscreen_target: &OffscreenTarget,
     ) -> Result<CapabilityOutcome, (CapabilityOutcome, String)> {
         let detail = format!(
             "offscreen \"{}\" {} {}x{} = {} KB",
-            target.name,
-            format_name(target.format),
-            target.width,
-            target.height,
-            target.bytes() / 1024
+            offscreen_target.name,
+            format_name(offscreen_target.format),
+            offscreen_target.width,
+            offscreen_target.height,
+            offscreen_target.bytes() / 1024
         );
         if self.profile.offscreen_memory == OffscreenMemory::Unavailable {
             return Err((
@@ -1157,10 +1174,13 @@ impl TargetLimits {
                 format!("{detail}; the profile has no offscreen memory"),
             ));
         }
-        let format_allowed = self.profile.offscreen_formats.contains(&target.format);
+        let format_allowed = self
+            .profile
+            .offscreen_formats
+            .contains(&offscreen_target.format);
         let mut outcome = CapabilityOutcome::Supported;
         if !format_allowed {
-            if target.format == OffscreenFormat::Rgba16f
+            if offscreen_target.format == OffscreenFormat::Rgba16f
                 && self
                     .profile
                     .offscreen_formats
@@ -1184,7 +1204,7 @@ impl TargetLimits {
             }
         }
         if let Some(budget) = self.profile.ram_budget_bytes {
-            if target.bytes() > budget {
+            if offscreen_target.bytes() > budget {
                 return Err((
                     CapabilityOutcome::Refused,
                     format!("{detail}, budget {} KB", budget / 1024),
@@ -1204,6 +1224,8 @@ impl TargetLimits {
     ) {
         let mut degradations: Vec<Fallback> = Vec::new();
         let mut refused = false;
+
+        // Step 1: the tier the material asks for.
         let requested = material.tier.unwrap_or(self.profile.default_tier);
         let tier = self.profile.tier_within_limit(requested);
         if tier != requested {
@@ -1214,6 +1236,7 @@ impl TargetLimits {
                 refused = true;
             }
         }
+        // Step 2: whether the material keeps its own shader.
         let mut draws_with_default_shader = material.project_shader;
         if material.project_shader {
             let outcome = self.outcome_for(Fallback::ProjectShaderToDefault);
@@ -1223,10 +1246,12 @@ impl TargetLimits {
                 refused = true;
             }
         }
-        let features = &material.shader_features;
-        let lacks_feature = (features.derivatives && !self.profile.shader_features.derivatives)
-            || (features.discard && !self.profile.shader_features.discard)
-            || (features.storage_buffers && !self.profile.shader_features.storage_buffers);
+        // Step 3: the shader features the material needs.
+        let shader_features = &material.shader_features;
+        let lacks_feature = (shader_features.derivatives
+            && !self.profile.shader_features.derivatives)
+            || (shader_features.discard && !self.profile.shader_features.discard)
+            || (shader_features.storage_buffers && !self.profile.shader_features.storage_buffers);
         if lacks_feature {
             let outcome = self.outcome_for(Fallback::DefaultShader);
             if outcome == CapabilityOutcome::Degraded(Fallback::DefaultShader) {
@@ -1236,19 +1261,20 @@ impl TargetLimits {
                 refused = true;
             }
         }
+        // Step 4: report what the target will draw, and plan for it.
         let detail = if refused {
             format!("asks for {requested}, which this target cannot draw (profile limit {tier})")
         } else if degradations.is_empty() {
             format!("draws at {tier} as asked")
         } else {
-            let applied: Vec<&str> = degradations.iter().map(|item| item.name()).collect();
+            let applied_names: Vec<&str> = degradations.iter().map(|item| item.name()).collect();
             if degradations.contains(&Fallback::TierCapped) {
                 format!(
                     "asks for {requested}, capped to {tier} ({})",
-                    applied.join(", ")
+                    applied_names.join(", ")
                 )
             } else {
-                format!("draws at {tier} with {}", applied.join(", "))
+                format!("draws at {tier} with {}", applied_names.join(", "))
             }
         };
         let outcome = if refused {
@@ -1315,19 +1341,19 @@ impl TargetLimits {
         let outcome = if degradations.is_empty() {
             CapabilityOutcome::Supported
         } else {
-            // The first degradation names the finding; the others are in its
-            // detail, so one texture is one line.
+            // The first degradation is the finding's outcome. The others are
+            // listed in its detail, so one texture still gets one line.
             CapabilityOutcome::Degraded(degradations[0])
         };
         let detail = if degradations.is_empty() {
             format!(
                 "{} KB, {} as asked",
                 texture.bytes / 1024,
-                format_name_filtering(texture.filtering)
+                filtering_name(texture.filtering)
             )
         } else {
-            let applied: Vec<&str> = degradations.iter().map(|item| item.name()).collect();
-            format!("{} KB, {}", texture.bytes / 1024, applied.join(", "))
+            let applied_names: Vec<&str> = degradations.iter().map(|item| item.name()).collect();
+            format!("{} KB, {}", texture.bytes / 1024, applied_names.join(", "))
         };
         report.push(&texture.asset, outcome, detail);
     }
@@ -1392,7 +1418,7 @@ fn format_name(format: OffscreenFormat) -> &'static str {
 }
 
 /// A filtering mode's name, as a report spells it.
-fn format_name_filtering(filtering: Filtering) -> &'static str {
+fn filtering_name(filtering: Filtering) -> &'static str {
     match filtering {
         Filtering::Nearest => "nearest",
         Filtering::Bilinear => "bilinear",
@@ -1408,7 +1434,7 @@ mod tests {
     use super::*;
 
     /// A board with no floating point unit: flat and Gouraud shading, geometry
-    /// passes only, no offscreen target and no measured budgets.
+    /// passes only, no offscreen target and small measured budgets.
     fn limited_profile() -> RenderProfile {
         RenderProfile {
             name: "limited".to_string(),
@@ -1437,7 +1463,7 @@ mod tests {
 
     /// The limited board with a floating point unit: every tier, bilinear
     /// filtering, a second frame sent in bands of internal RAM and no measured
-    /// budget, which is a board nobody has captured yet.
+    /// budget. Nobody has captured this board yet.
     fn floating_point_profile() -> RenderProfile {
         RenderProfile {
             name: "floating_point".to_string(),
@@ -1478,12 +1504,13 @@ mod tests {
         }
     }
 
-    /// A profile that refuses nothing: every tier, every pass kind, both
-    /// offscreen formats, four extra outputs and a per-pixel sky.
+    /// A generous profile: every tier, every pass kind, both offscreen
+    /// formats, four extra outputs and a per-pixel sky.
     ///
-    /// The checker's tests need a target nothing is degraded by. No board folder
-    /// carries this one - a board is what a profile's numbers describe, and
-    /// nobody measured this machine - so the fixture lives beside the tests.
+    /// The checker's tests need a target that degrades nothing. No board folder
+    /// carries this profile: a board's numbers come from measuring a real
+    /// machine, and nobody measured this one. So the fixture lives here beside
+    /// the tests.
     fn permissive_profile() -> RenderProfile {
         RenderProfile {
             name: "permissive".to_string(),
@@ -1518,11 +1545,11 @@ mod tests {
         }
     }
 
-    /// A target's overrides are read from the pairs a bundle carries: a tier,
-    /// a resolution written `WxH`, and byte counts, with an unknown limit or a
-    /// value of the wrong shape refused by name.
+    /// A target's overrides are read from name-and-value pairs: a tier, a
+    /// resolution written `WxH`, and byte counts. An unknown limit, or a value
+    /// of the wrong shape, is refused by name.
     #[test]
-    fn a_targets_overrides_are_read_from_the_pairs_a_bundle_carries() {
+    fn a_targets_overrides_are_read_from_name_and_value_pairs() {
         let overrides = ProfileOverride::from_pairs(&[
             ("default_tier", "gouraud"),
             ("max_resolution", "240x280"),
@@ -1547,9 +1574,12 @@ mod tests {
         );
         assert_eq!(overrides.ram_budget_bytes, None, "unmentioned stays unset");
 
-        let unknown = ProfileOverride::from_pairs(&[("colour_depth", "8")])
+        let unknown_limit_error = ProfileOverride::from_pairs(&[("colour_depth", "8")])
             .expect_err("a limit nothing applies is refused");
-        assert!(unknown.contains("colour_depth"), "{unknown}");
+        assert!(
+            unknown_limit_error.contains("colour_depth"),
+            "{unknown_limit_error}"
+        );
         assert!(
             ProfileOverride::from_pairs(&[("default_tier", "sketchy")]).is_err(),
             "a tier that does not exist is refused"
@@ -1619,27 +1649,31 @@ mod tests {
         for fallback in Fallback::ALL {
             assert_eq!(Fallback::from_name(fallback.name()), Some(fallback));
         }
-        let accepted =
+        let accepted_fallbacks =
             Fallback::parse_names(&["hdr_to_ldr".to_string(), "default_shader".to_string()])
                 .expect("two known names");
-        assert_eq!(accepted, [Fallback::HdrToLdr, Fallback::DefaultShader]);
+        assert_eq!(
+            accepted_fallbacks,
+            [Fallback::HdrToLdr, Fallback::DefaultShader]
+        );
 
-        let refused = Fallback::parse_names(&["hdr_to_ldr".to_string(), "bloom".to_string()])
-            .expect_err("an unknown name");
-        assert!(refused.contains("bloom"), "{refused}");
-        assert!(refused.contains("hdr_to_ldr"), "{refused}");
+        let refusal_message =
+            Fallback::parse_names(&["hdr_to_ldr".to_string(), "bloom".to_string()])
+                .expect_err("an unknown name");
+        assert!(refusal_message.contains("bloom"), "{refusal_message}");
+        assert!(refusal_message.contains("hdr_to_ldr"), "{refusal_message}");
     }
 
     /// The opt-in fallbacks are the ones a target must name.
     #[test]
     fn the_fallbacks_that_change_the_picture_need_an_opt_in() {
-        let opt_in: Vec<&str> = Fallback::ALL
+        let opt_in_names: Vec<&str> = Fallback::ALL
             .iter()
             .filter(|fallback| !fallback.allowed_by_default())
             .map(|fallback| fallback.name())
             .collect();
         assert_eq!(
-            opt_in,
+            opt_in_names,
             ["hdr_to_ldr", "skip_fullscreen_pass", "default_shader"]
         );
     }
@@ -1647,18 +1681,21 @@ mod tests {
     /// An override replaces the limits it names and leaves the rest alone.
     #[test]
     fn an_override_replaces_only_the_limits_it_names() {
-        let c6 = limited_profile();
-        let overridden = c6.with_override(&ProfileOverride {
+        let limited_board = limited_profile();
+        let overridden = limited_board.with_override(&ProfileOverride {
             default_tier: Some(ShadingTier::Gouraud),
             ram_budget_bytes: Some(200 * 1024),
             ..ProfileOverride::default()
         });
         assert_eq!(overridden.default_tier, ShadingTier::Gouraud);
         assert_eq!(overridden.ram_budget_bytes, Some(200 * 1024));
-        assert_eq!(overridden.tiers, c6.tiers);
+        assert_eq!(overridden.tiers, limited_board.tiers);
         assert_eq!(overridden.name, "limited");
-        assert_eq!(overridden.depth_bits, c6.depth_bits);
-        assert_eq!(c6.with_override(&ProfileOverride::default()), c6);
+        assert_eq!(overridden.depth_bits, limited_board.depth_bits);
+        assert_eq!(
+            limited_board.with_override(&ProfileOverride::default()),
+            limited_board
+        );
     }
 
     /// The report prints the target, one aligned line per finding and the
@@ -1774,13 +1811,16 @@ mod tests {
             scale: 1.0,
             extra_outputs: 0,
         });
-        let c6 =
+        let board_c6 =
             TargetLimits::new(limited_profile()).check("board_c6", std::slice::from_ref(&pass));
         assert_eq!(
-            c6.report.findings[0].outcome,
+            board_c6.report.findings[0].outcome,
             CapabilityOutcome::Degraded(Fallback::SkyboxToClearColour)
         );
-        assert_eq!(c6.plan.passes[0].outcome, PassOutcome::SkyboxToClearColour);
+        assert_eq!(
+            board_c6.plan.passes[0].outcome,
+            PassOutcome::SkyboxToClearColour
+        );
 
         let desktop =
             TargetLimits::new(permissive_profile()).check("desktop", std::slice::from_ref(&pass));
@@ -1947,7 +1987,8 @@ mod tests {
         );
     }
 
-    /// A project's own shader falls back to the default shader with a warning.
+    /// A project's own shader falls back to the default shader, and the finding
+    /// names that fallback.
     #[test]
     fn a_project_shader_falls_back_with_a_warning() {
         let result = TargetLimits::new(limited_profile()).check(
@@ -2111,10 +2152,10 @@ mod tests {
         let plan = TargetLimits::new(profile).check("s3", &[]).plan;
 
         let json = serde_json::to_string(&plan).expect("a plan as JSON");
-        let back: ResolvedPlan = serde_json::from_str(&json).expect("the plan back");
+        let restored_plan: ResolvedPlan = serde_json::from_str(&json).expect("the plan back");
 
-        assert_eq!(back, plan);
-        assert_eq!(back.profile.name, "psram");
-        assert_eq!(back.profile.default_tier, ShadingTier::Flat);
+        assert_eq!(restored_plan, plan);
+        assert_eq!(restored_plan.profile.name, "psram");
+        assert_eq!(restored_plan.profile.default_tier, ShadingTier::Flat);
     }
 }

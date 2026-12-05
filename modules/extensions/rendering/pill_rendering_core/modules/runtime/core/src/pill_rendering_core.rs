@@ -2,11 +2,12 @@
 //!
 //! # Responsibilities
 //!
-//! - Build a frame from the world: the pass chain, the camera each surface
-//!   draws through, the instances to draw and the clocks and UI the shaders and
-//!   painter read ([`frame`]).
+//! - Build a frame from the world ([`frame`]): the pass chain, the camera each
+//!   surface draws through, the instances to draw, and the clocks and UI the
+//!   shaders and painter read.
 //! - Turn a camera and a transform into the matrices a shader reads, replacing
-//!   projection inputs no matrix can use ([`camera`]).
+//!   any projection input a matrix cannot use and reporting what it replaced
+//!   ([`camera`]).
 //! - Project debug geometry to the screen and clip it at the camera's near side
 //!   ([`projection`]).
 //! - Build an instance's model matrix ([`instance`]) and the one key a draw
@@ -15,13 +16,14 @@
 //!   ([`materials`]).
 //! - Answer a screen point with a world-space ray and test it against a mesh
 //!   ([`picking`]).
+//! - Hold the 5 by 7 bitmap font the debug labels are drawn in ([`debug_font`]).
 //!
 //! # Design
 //!
 //! This crate is the shared half of every renderer pair. It links the
 //! rendering data (`pill_rendering`) and the contract (`pill_renderer_api`),
-//! and it links no graphics stack: a renderer compiles it into its own image
-//! and calls it, so two renderers draw the same frame from the same code.
+//! and no graphics stack. A renderer compiles it into its own image and calls
+//! it, so two renderers draw the same frame from the same code.
 //!
 //! It registers nothing - no component, no resource, no system - and holds no
 //! graphics state. Everything here is a plain function of values a renderer

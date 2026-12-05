@@ -11,12 +11,12 @@
 //!
 //! # Design
 //!
-//! A sky is a material, not a special asset: an ordinary `.material` file whose
-//! shader is one of the two here and whose `sky` slot holds an
+//! A sky is a material, not a special asset. An ordinary `.material` file names
+//! one of the two shaders here in its shader field, and its `sky` slot holds an
 //! [`Equirect`](pill_rendering::TextureType::Equirect) or a
-//! [`Cubemap`](pill_rendering::TextureType::Cubemap) texture. The pass is an ordinary
-//! [`RenderPass`] of kind [`PassKind::Skybox`] that names the material. It
-//! draws one fullscreen triangle at the far plane and tests it against the
+//! [`Cubemap`](pill_rendering::TextureType::Cubemap) texture. The pass is an
+//! ordinary [`RenderPass`] of kind [`PassKind::Skybox`] that names the material.
+//! It draws one fullscreen triangle at the far plane and tests it against the
 //! depth the geometry pass wrote, so the sky shows only where no mesh drew.
 //!
 //! A sky material file names its shader by guid:
@@ -101,7 +101,7 @@ pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[
 // Free Functions
 // =============================================================================
 
-/// Install the equirect and the cubemap skybox shaders, and return them in
+/// Installs the equirect and the cubemap skybox shaders, and returns them in
 /// that order.
 ///
 /// Idempotent: a store that already holds them hands the same handles back, so
@@ -127,7 +127,7 @@ pub fn install_shaders(
     Ok((equirect, cubemap))
 }
 
-/// Return the neutral values of a sky material's parameters: white tint,
+/// Returns the neutral values of a sky material's parameters: a white tint,
 /// exposure 1, and no rotation (0 degrees).
 pub fn default_parameters() -> BTreeMap<String, MaterialParameter> {
     BTreeMap::from([
@@ -140,7 +140,7 @@ pub fn default_parameters() -> BTreeMap<String, MaterialParameter> {
     ])
 }
 
-/// Build a skybox pass named `name` that draws `material` into `target`.
+/// Builds a skybox pass named `name` that draws `material` into `target`.
 ///
 /// `order` places the pass among the geometry passes it sits behind. The pass
 /// reads the depth those passes wrote, so `target` has to be the target they

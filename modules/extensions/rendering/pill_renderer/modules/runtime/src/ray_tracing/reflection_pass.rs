@@ -5,24 +5,26 @@
 //!
 //! - Create the ray tracing pipeline, its descriptor set layout and the shader
 //!   binding table once, from the cooked SPIR-V stages ([`ReflectionPass::new`]).
-//! - Bind the frame's top-level structure, the surface's colour buffer and the
-//!   two tables the closest-hit reads - one entry per instance, and the pool
-//!   its vertices and indices live in - into a descriptor set, then record the
-//!   dispatch ([`ReflectionPass::record`]).
+//! - Fill a descriptor set with the frame's top-level structure, the surface's
+//!   colour buffer and the three tables the closest-hit reads: one entry per
+//!   instance, the pool holding every mesh's vertices, and the pool's indices.
+//!   Then record the dispatch ([`ReflectionPass::record`]).
 //! - Destroy every raw object it owns, before the device it was made on.
 //!
 //! # Design
 //!
-//! The shadow pass is the template: raw Vulkan recorded into a wgpu encoder the
-//! renderer already owns, one descriptor set per (frame slot, surface), and a
-//! shader binding table built from the group handles the device reports.
+//! The shadow pass is the template. This pass is also raw Vulkan, recorded into
+//! a wgpu command encoder that the renderer submits before its raster passes.
+//! It keeps one descriptor set per (frame slot, surface), and builds its shader
+//! binding table from the group handles the device reports.
 //!
-//! What differs is what the stages need. The shadow closest-hit writes a
-//! distance and nothing else, so its set is the structure and the mask. This
-//! one shades the hit, and a ray tracing built-in cannot reach a mesh's vertex
-//! buffer or a draw's material, so the frame uploads both: [`ReflectionInstance`]
-//! per draw and a pool holding every mesh's positions and normals. That is the
-//! cost of a closest-hit that can shade; shadows never needed it.
+//! What the stages need is what differs. The shadow closest-hit writes a
+//! distance and nothing else, so its set holds the structure and the mask. This
+//! pass shades the hit, and a ray tracing built-in cannot reach a mesh's vertex
+//! buffer or a draw's material, so the frame uploads both: one
+//! [`ReflectionInstance`] per draw, and a pool holding every mesh's positions
+//! and normals. That is the cost of a closest-hit that can shade; shadows never
+//! needed it.
 
 // Standard library
 use std::collections::HashMap;
@@ -51,7 +53,8 @@ const MISS_STAGE: &[u8] = include_bytes!("../../res/shaders/raytracing/reflectio
 const CLOSEST_HIT_STAGE: &[u8] =
     include_bytes!("../../res/shaders/raytracing/reflection_closesthit.spv");
 
-/// The entry point every stage's module carries, as the shadow pass names it.
+/// The entry point every stage's module carries, the same name the shadow pass
+/// uses.
 const STAGE_ENTRY: &CStr = c"main";
 
 /// How many shader groups the pipeline has: one ray generation, one miss and
@@ -60,8 +63,8 @@ const SHADER_GROUP_COUNT: usize = 3;
 
 /// How deep a ray may recurse.
 ///
-/// One: the ray generation stage traces the shadow ray itself rather than a
-/// closest-hit tracing it, so no stage ever starts a second ray from a hit.
+/// One: the ray generation stage traces the shadow ray itself, so no closest
+/// hit ever starts another ray.
 const MAXIMUM_RECURSION_DEPTH: u32 = 1;
 
 // =============================================================================
@@ -70,20 +73,21 @@ const MAXIMUM_RECURSION_DEPTH: u32 = 1;
 
 /// One instance's slice of the pools, and the material the hit shades with.
 ///
-/// The layout is the one `reflection_closesthit.hlsl` declares, and the
-/// instance index is the draw's index in the frame, which is what the top-level
+/// The layout is the one `reflection_closesthit.hlsl` declares. The instance
+/// index is the draw's index in the frame, which is the value the top-level
 /// structure puts in the record's custom index.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct ReflectionInstance {
-    /// Where this instance's vertices start, in `float4`s (eight per vertex).
+    /// Where this instance's vertices start, in `float4`s (two per vertex: the
+    /// position, then the normal).
     pub(crate) vertex_offset: u32,
     /// Where this instance's indices start, in indices.
     pub(crate) index_offset: u32,
-    /// Padding so the base colour starts at byte 16, which is where the shader
-    /// reads it: HLSL aligns a `float4` to 16 bytes and Rust would pack it at
-    /// byte 8, so the closest-hit would read metallic and roughness as the
-    /// colour.
+    /// Padding so the base colour starts at byte 16, where the shader reads it.
+    /// HLSL aligns a `float4` to 16 bytes, but Rust would pack it at byte 8, so
+    /// without this padding the closest-hit would read metallic and roughness
+    /// as the colour.
     pub(crate) padding: [u32; 2],
     /// The material's base colour.
     pub(crate) base_color: [f32; 4],
@@ -105,7 +109,8 @@ pub(crate) struct ReflectionPushConstants {
     pub(crate) width: u32,
     /// How many pixels tall the colour buffer is.
     pub(crate) height: u32,
-    /// Padding to the block's std140 size, which the shader declares too.
+    /// Padding so the light vectors start at byte 80, a 16-byte boundary, as
+    /// the shader declares them.
     pub(crate) reserved: [u32; 2],
     /// The light the reflected hits are shaded with, and the ambient fill.
     pub(crate) lights: super::shadow_pass::RayTracingLights,
@@ -145,7 +150,7 @@ pub(crate) struct ReflectionPass {
     pipeline: vk::Pipeline,
     /// The layout the dispatch binds: the set and the push constants.
     layout: vk::PipelineLayout,
-    /// The one set: the structure, the colour buffer and the two tables.
+    /// The one set: the structure, the colour buffer and the three tables.
     descriptor_layout: vk::DescriptorSetLayout,
     /// Where the sets above are allocated from.
     descriptor_pool: vk::DescriptorPool,
@@ -168,9 +173,11 @@ impl ReflectionPass {
     ///
     /// # Errors
     ///
-    /// Returns a message when a module, the layout, the pool, the pipeline or
-    /// the table cannot be created. The renderer then reports reflections as
-    /// unusable rather than retrying every frame.
+    /// Returns a message when a stage module, the descriptor set layout, the
+    /// pipeline layout, the pipeline, the group handles, the binding table or
+    /// the descriptor pool cannot be built, or when the table cannot be
+    /// written. The renderer warns once for that surface and draws it without
+    /// reflections; a later frame tries again.
     pub(crate) fn new(raw: &RawDevice) -> Result<Self, String> {
         // Step 1: The device's shader-group handle size and alignments, which
         // the binding table's layout follows.
@@ -207,9 +214,10 @@ impl ReflectionPass {
             .map(|stage| stage.module)
             .collect();
 
-        // Step 3: The layout of the set the dispatch binds. The structure and
-        // the colour buffer are the ray generation stage's; the three tables
-        // are the closest-hit's, which is why the stages differ per binding.
+        // Step 3: The layout of the set the dispatch binds. The structure is
+        // visible to the ray generation and the closest-hit stage, the colour
+        // buffer to the ray generation stage, and the three tables to the
+        // closest hit, which is why the stages differ per binding.
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -343,9 +351,10 @@ impl ReflectionPass {
         )?;
         let mut table = vec![0u8; table_size as usize];
         for (group, offset) in [(0usize, raygen_offset), (1, miss_offset), (2, hit_offset)] {
-            let start = offset as usize;
-            let handle = &handles[group * handle_size as usize..(group + 1) * handle_size as usize];
-            table[start..start + handle.len()].copy_from_slice(handle);
+            let record_start = offset as usize;
+            let group_handle =
+                &handles[group * handle_size as usize..(group + 1) * handle_size as usize];
+            table[record_start..record_start + group_handle.len()].copy_from_slice(group_handle);
         }
         binding_table.write(raw, &table)?;
         // SAFETY: the table was just written and stays alive with the pass.
@@ -368,9 +377,9 @@ impl ReflectionPass {
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(32),
         ];
+        // SAFETY: the pool sizes name live descriptor types, and the pool is
+        // created on this pass's own device.
         let descriptor_pool = unsafe {
-            // SAFETY: the pool sizes name live descriptor types, and the pool is
-            // created on this pass's own device.
             raw.device().create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
                     .max_sets(8)
@@ -399,8 +408,8 @@ impl ReflectionPass {
     ///
     /// # Errors
     ///
-    /// Returns a message when the set cannot be allocated or the table is
-    /// unusable.
+    /// Returns a message when the descriptor set for this dispatch cannot be
+    /// allocated.
     pub(crate) fn record(
         &mut self,
         raw: &RawDevice,
@@ -408,14 +417,14 @@ impl ReflectionPass {
         dispatch: ReflectionDispatch,
     ) -> Result<(), String> {
         let set = self.set_for(raw, &dispatch)?;
-        let push = ReflectionPushConstants {
+        let push_constants = ReflectionPushConstants {
             inverse_view_projection: dispatch.inverse_view_projection,
             width: dispatch.size.0.max(1),
             height: dispatch.size.1.max(1),
             reserved: [0, 0],
             lights: dispatch.lights,
         };
-        let push_bytes: &[u8] = bytemuck::bytes_of(&push);
+        let push_bytes: &[u8] = bytemuck::bytes_of(&push_constants);
         let device = raw.device();
         // SAFETY: every handle bound here was created by this pass on this
         // device, and the command buffer is recording.
@@ -447,8 +456,8 @@ impl ReflectionPass {
                 &self.miss_region,
                 &self.hit_region,
                 &empty,
-                push.width,
-                push.height,
+                push_constants.width,
+                push_constants.height,
                 1,
             );
         }
@@ -456,14 +465,14 @@ impl ReflectionPass {
     }
 
     /// Returns the set for this dispatch, pointing it at the frame's structure,
-    /// the surface's colour buffer and the two tables.
+    /// the surface's colour buffer and the three tables.
     fn set_for(
         &mut self,
         raw: &RawDevice,
         dispatch: &ReflectionDispatch,
     ) -> Result<vk::DescriptorSet, String> {
-        let key = (dispatch.slot, dispatch.surface);
-        let set = match self.sets.get(&key) {
+        let set_key = (dispatch.slot, dispatch.surface);
+        let set = match self.sets.get(&set_key) {
             Some(set) => *set,
             None => {
                 let layouts = [self.descriptor_layout];
@@ -479,7 +488,7 @@ impl ReflectionPass {
                 let Some(set) = allocated.first().copied() else {
                     return Err("reflection descriptor set: the pool returned none".to_string());
                 };
-                self.sets.insert(key, set);
+                self.sets.insert(set_key, set);
                 set
             }
         };
@@ -491,19 +500,20 @@ impl ReflectionPass {
             .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
             .descriptor_count(1)
             .push_next(&mut acceleration_structure);
-        let info = |buffer: vk::Buffer| {
+        let buffer_info = |buffer: vk::Buffer| {
             [vk::DescriptorBufferInfo::default()
                 .buffer(buffer)
                 .offset(0)
                 .range(vk::WHOLE_SIZE)]
         };
-        let colour_info = info(dispatch.colour);
-        let instance_info = info(dispatch.instances);
-        let pool_info = info(dispatch.pool);
-        let index_info = info(dispatch.pool_indices);
-        // Written out per binding rather than through a helper closure: a
-        // `WriteDescriptorSet` borrows the info it points at, and a closure
-        // returning one cannot name the life of its argument.
+        let colour_info = buffer_info(dispatch.colour);
+        let instance_info = buffer_info(dispatch.instances);
+        let pool_info = buffer_info(dispatch.pool);
+        let index_info = buffer_info(dispatch.pool_indices);
+        // Each write is spelled out instead of being built by a helper closure.
+        // A `WriteDescriptorSet` borrows the buffer info it points at, and a
+        // closure cannot tie the life of what it returns to the life of its
+        // argument.
         let colour_write = vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(1)
@@ -573,10 +583,10 @@ impl ReflectionPass {
 mod tests {
     use super::*;
 
-    /// The push block is the matrix, the buffer size and the lights: exactly
-    /// the 128-byte range every Vulkan device guarantees push constants can
-    /// hold, which is what makes them safe to carry the lights instead of a
-    /// bound buffer.
+    /// The push block is the matrix, the buffer size and the lights: 128 bytes,
+    /// exactly the range every Vulkan device guarantees for push constants.
+    /// That size is what lets the lights travel here instead of in a buffer the
+    /// pass would have to bind and keep alive.
     #[test]
     fn a_push_constant_block_holds_the_matrix_the_size_and_the_lights() {
         assert_eq!(mem::size_of::<ReflectionPushConstants>(), 128);

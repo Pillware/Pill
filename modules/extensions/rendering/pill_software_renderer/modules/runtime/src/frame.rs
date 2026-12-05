@@ -1,11 +1,11 @@
-//! The software renderer's frame system: it gathers what the world holds and
+//! The software renderer's frame system. It reads what the world holds and
 //! hands it to `pill_rendering_core`, which builds the frame.
 //!
 //! # Responsibilities
 //!
 //! - Declare the post-update `rendering` system, and register it under the
 //!   renderer's own owner.
-//! - Read every resource and query the frame needs, turn each into a plain
+//! - Read every resource and query the frame needs, turn each one into a plain
 //!   value, and call [`pill_rendering_core::frame::update_frame`].
 //! - Ask the UI producer for its textures again the first time this renderer
 //!   image finds a UI slot, because a rebuilt renderer starts empty while the
@@ -13,11 +13,11 @@
 //!
 //! # Design
 //!
-//! This is the software renderer's half of the same contract the GPU renderer
-//! implements: the frame building itself lives in `pill_rendering_core`, and
-//! this module only knows which resources exist in the world and how a query
-//! hands its rows over. Each renderer declares its own system, so no module
-//! loads the other renderer's code.
+//! The frame building itself lives in `pill_rendering_core`, shared with the
+//! other renderers. This module is the software renderer's half of that
+//! contract: it knows which resources exist in the world and how a query hands
+//! its rows over. Each renderer declares its own system, so no module loads the
+//! other renderer's code.
 
 // Standard library
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,8 +40,9 @@ use crate::components::{
 /// Whether this renderer image has already asked the UI producer to send its
 /// textures again.
 ///
-/// A reload gives the module a fresh image with fresh statics, so the flag
-/// answers "has this image asked yet?".
+/// A reload loads a new copy of this module, and its static values start from
+/// scratch. The flag therefore answers "has this copy asked yet?", and the
+/// first frame that finds a UI slot asks for every texture.
 static UI_TEXTURES_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 // =============================================================================
@@ -68,8 +69,8 @@ type RenderingExtras<'w> = (
 /// Fills the frame from the current world, once per update.
 ///
 /// It runs as the post-update `rendering` system, so gameplay has already
-/// written the components it reads. A world missing the frame resource or the
-/// asset store is not an error: the system returns and draws nothing.
+/// written the components it reads. If the world has no frame resource or no
+/// asset store, the system returns without drawing anything.
 #[system(
     name = "rendering",
     run_phase = "post_project",
@@ -78,7 +79,7 @@ type RenderingExtras<'w> = (
 pub fn rendering_system(
     mut frame: ResMut<RenderFrame>,
     assets: Res<AssetManager>,
-    manager: Res<RenderingManager>,
+    rendering_manager: Res<RenderingManager>,
     (
         time,
         surface_cameras,
@@ -101,10 +102,10 @@ pub fn rendering_system(
         return Ok(());
     };
 
-    // The debug geometry systems drew, with the timed items aged by this
-    // frame's step.
+    // The debug geometry the systems drew, with the timed items counted down
+    // by this frame's time step.
     let delta_seconds = time.get().map(|time| time.delta_seconds());
-    let debug = debug_draw
+    let debug_frame = debug_draw
         .get_mut()
         .map(|mut debug_draw| {
             debug_draw.collect_frame(delta_seconds.unwrap_or(frame.delta_seconds))
@@ -114,16 +115,17 @@ pub fn rendering_system(
         .get()
         .cloned()
         .unwrap_or_else(pill_renderer_api::editor::SelectionOutlines::default);
-    // Snapshot requests are taken too, and dropped with the rest: picking and
-    // previews belong to the editor, which always uses the GPU renderer.
-    let snapshot_requests = snapshot_requests
+    // Snapshot requests are taken off the resource and stored on the frame as
+    // well, but no pass in this renderer answers them: picking and previews
+    // belong to the editor, which always uses the GPU renderer.
+    let pending_snapshot_requests = snapshot_requests
         .get_mut()
         .map(|mut requests| std::mem::take(&mut requests.pending))
         .unwrap_or_default();
     // The frame's UI comes from the world's only producer. A rebuilt renderer
-    // starts with an empty texture map while the producer has already sent
-    // every image once: ask for all of them again the first time this image
-    // finds a slot.
+    // starts with an empty texture map, but the producer has already sent
+    // every image once. So the first time this image finds a slot, ask for all
+    // of them again.
     let ui = match ui_slot.get_mut() {
         Some(mut slot) => {
             if !UI_TEXTURES_REQUESTED.swap(true, Ordering::Relaxed) {
@@ -134,8 +136,9 @@ pub fn rendering_system(
         None => None,
     };
 
-    // The world's lights, in entity order: a query walks archetypes rather than
-    // entity ids, so the rows are sorted here to keep the first four stable.
+    // The world's lights, sorted by entity id. A query returns its rows in
+    // archetype order rather than entity order, and the light block keeps only
+    // the first four lights, so sorting here fixes which four those are.
     let mut directional_lights: Vec<(u64, TransformComponent, DirectionalLightComponent)> = lights
         .0
         .iter_mut()
@@ -154,11 +157,13 @@ pub fn rendering_system(
         pill_rendering_core::frame::FrameInput {
             assets,
             append_pipelines: &[],
-            pipeline: manager.get().and_then(|manager| manager.pipeline()),
+            pipeline: rendering_manager
+                .get()
+                .and_then(|rendering_manager| rendering_manager.pipeline()),
             delta_seconds,
-            debug,
+            debug: debug_frame,
             outlines,
-            snapshot_requests,
+            snapshot_requests: pending_snapshot_requests,
             surface_cameras: surface_cameras.get(),
             ui,
             directional_lights: &directional_lights,

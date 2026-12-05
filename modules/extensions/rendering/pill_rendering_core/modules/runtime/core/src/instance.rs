@@ -8,8 +8,8 @@
 //!
 //! The matrix is built once per instance on the processor, and a shader puts
 //! the rows back into a matrix. Building it per vertex instead would repeat the
-//! same work for every vertex of a mesh that is drawn many times, and sending
-//! the rotation as Euler angles would cost three inverse trigonometric calls
+//! same work for every vertex of a mesh that is drawn many times. Sending the
+//! rotation as Euler angles would also cost three inverse trigonometric calls
 //! per instance.
 //!
 //! Only the top three rows are produced. The fourth row of an affine matrix is
@@ -23,16 +23,16 @@ use pill_rendering::components::TransformComponent;
 // Free Functions
 // =============================================================================
 
-/// Builds one instance's model matrix from a transform component: the scale is
+/// Builds one instance's model matrix from a transform component. The scale is
 /// applied first, then the rotation, then the translation.
 ///
 /// Row `i` of the result holds the `i`th value of each of the three scaled
 /// rotation axes, then the `i`th value of the translation. That is the matrix
-/// laid out the way a vertex shader reads a matrix passed as vertex
-/// attributes, which is how both renderers hand it over.
+/// laid out the way a vertex shader reads a matrix passed as vertex attributes,
+/// which is how both renderers hand it over.
 ///
 /// A rotation that is not finite or has no length is ignored, so the instance
-/// draws unrotated rather than with a degenerate matrix.
+/// draws unrotated rather than with a matrix full of NaN values.
 pub fn model_rows(transform_component: &TransformComponent) -> [[f32; 4]; 3] {
     // Step 1: Read the rotation as a unit quaternion and build the whole
     // affine matrix from the component's scale, rotation and translation.
@@ -71,12 +71,12 @@ pub fn model_rows(transform_component: &TransformComponent) -> [[f32; 4]; 3] {
 mod tests {
     use super::*;
 
-    /// The world position a shader computes for a model-space `point`: each of
-    /// the three rows dotted with `(point, 1)`. That is what a shader's
-    /// `mul(model, v)` does once the fourth row is `0, 0, 0, 1`.
+    /// Returns the world position a shader computes for a model-space `point`.
+    /// It dots each of the three rows with `(point, 1)`, which is what a
+    /// shader's `mul(model, v)` does once the fourth row is `0, 0, 0, 1`.
     fn shader_transform(rows: [[f32; 4]; 3], point: Vec3) -> Vec3 {
-        let homogeneous = point.extend(1.0);
-        let row = |index: usize| glam::Vec4::from_array(rows[index]).dot(homogeneous);
+        let homogeneous_point = point.extend(1.0);
+        let row = |index: usize| glam::Vec4::from_array(rows[index]).dot(homogeneous_point);
         Vec3::new(row(0), row(1), row(2))
     }
 
@@ -100,7 +100,7 @@ mod tests {
             Quat::from_rotation_y(2.0),
             Quat::from_rotation_z(-1.2),
             Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.3),
-            // Past half a turn: the quaternion's scalar part is negative. The
+            // Past half a turn, the quaternion's scalar part is negative. The
             // matrix comes straight from the quaternion, never from an angle
             // wrapped into a shorter range.
             Quat::from_rotation_y(4.5),

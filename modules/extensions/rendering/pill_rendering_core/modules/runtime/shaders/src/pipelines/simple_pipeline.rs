@@ -2,17 +2,17 @@
 //!
 //! # Responsibilities
 //!
-//! - Install the smallest chain that draws something: one geometry pass that
-//!   draws through the renderer's own lit shader into the surface, and hand
-//!   back the pipeline asset ([`install`]).
+//! - Install the smallest chain that draws something. It is one geometry pass
+//!   that draws through the renderer's own lit shader into the surface, and the
+//!   function hands back the pipeline asset ([`install`]).
 //!
 //! # Design
 //!
 //! The pass names a shader, so it draws every instance whose material uses that
 //! shader. It writes only the surface, so it also draws the instances no pass
 //! in the chain claimed, each through its own material. The shader it installs
-//! is the same lit one the renderer falls back to, with the same declared
-//! slots, so a material written for the fallback works here without being
+//! is the same lit one the renderer falls back to, with the same declared slots.
+//! A material written for the fallback therefore works here without being
 //! rebuilt.
 //!
 //! The renderer's built-in chain is a geometry pass that names no shader and
@@ -27,19 +27,19 @@
 //! `.hlsl.meta` beside that source.
 //!
 //! The vertex stage it pairs with lives in `res/shaders/common_shaders/` of
-//! the same crate, because it is shared: the renderer's fallback material, the
+//! the same crate, because it is shared. The renderer's fallback material, the
 //! PBR geometry pass and this pipeline all build on it. Every lit pass in the
-//! crate starts
-//! from the same instance layout, so the crate keeps one copy of the stage.
+//! crate starts from the same instance layout, so the crate keeps one copy of
+//! the stage.
 //!
 //! The build script cooks the crate's whole `res/` tree in one call. Every
 //! directory that directly holds `.hlsl` files is a source directory, and every
 //! `include/` directory in the tree is on every source's include path.
 //!
-//! Every stage declared with `config_shader_file!` embeds its file's text, but
-//! only the fallback pair ([`DEFAULT_VERTEX`] and [`DEFAULT_LIT_FRAGMENT`]) is
-//! read back out of its constant: the GPU module builds its stand-in shader
-//! from it before any store exists, so the store cannot supply it.
+//! Every stage declared with `cooked_stage!` embeds its file's text, but only
+//! the fallback pair ([`DEFAULT_VERTEX`] and [`DEFAULT_LIT_FRAGMENT`]) is read
+//! back out of its constant. The GPU module builds its fallback shader from it
+//! before the store can supply one.
 
 // External crates
 use pill_engine::{AssetManager, Handle};
@@ -83,7 +83,7 @@ pub const PASS_NAME: &str = "pill.simple.pass";
 // Free Functions
 // =============================================================================
 
-/// Install the simple frame, and return the pipeline asset.
+/// Installs the simple frame and returns the pipeline asset.
 ///
 /// Idempotent: a store that already holds the pipeline gets that handle back
 /// rather than a second copy, so calling it again on a later reload generation
@@ -92,7 +92,7 @@ pub const PASS_NAME: &str = "pill.simple.pass";
 /// # Errors
 ///
 /// Returns the store's import error when the shader's source, its `.hlsl.meta`
-/// or the cooked `.wgsl` stages they name will not load. Returns
+/// or the cooked `.wgsl` stages the meta names will not load. Returns
 /// [`pill_engine::AssetBindingError::NameInUse`] when a name it stores under
 /// already belongs to a live asset of that type.
 ///
@@ -118,13 +118,16 @@ pub fn install(
         .with_shader(shader)
         .with_kind(PassKind::Geometry)
         .with_target(PassTarget::Surface);
-    let pass = assets.add_named_with_guid(
+    let pass_handle = assets.add_named_with_guid(
         PASS_NAME,
         pill_engine::AssetGuid::from_name(PASS_NAME),
         pass,
     )?;
 
-    let pipeline = assets.add_named(PIPELINE_NAME, RenderingPipeline::new().with_pass(pass))?;
+    let pipeline_handle = assets.add_named(
+        PIPELINE_NAME,
+        RenderingPipeline::new().with_pass(pass_handle),
+    )?;
 
-    Ok(pipeline)
+    Ok(pipeline_handle)
 }

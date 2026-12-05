@@ -1,34 +1,33 @@
-//! What a shader does, read from its WGSL: its bindings and how often each
-//! expression runs.
+//! What a shader does, read from its WGSL: the resources it binds and how
+//! often each of its expressions runs.
 //!
 //! # Responsibilities
 //!
-//! - Parse a shader's vertex and fragment stages with naga and refuse one that
+//! - Parse a shader's vertex and fragment stages with naga and reject one that
 //!   does not validate.
-//! - Report the bindings each stage declares: the group, the binding and what
-//!   kind of resource it is.
-//! - Report the frequency of every expression: constant, per draw, per
-//!   instance, per vertex or per pixel, which is what decides where a generated
-//!   program evaluates it.
+//! - Report the bindings each stage declares: the group, the binding and the
+//!   kind of resource.
+//! - Report how often every expression runs: once per translation, per draw,
+//!   per instance, per vertex or per pixel.
 //!
 //! # Design
 //!
-//! This is the front end the two execution paths share: the translator emits
-//! Rust from it and the development host's interpreter evaluates it. Both need
-//! the same answer to "how often does this run", so it is computed once here
-//! and never guessed at the call site.
+//! The translator writes Rust from what this crate reports. The development
+//! host's interpreter parses the same WGSL with naga itself, so the two
+//! execution paths share the parser but not this analysis. The frequency is
+//! computed here, once, from what each expression reads.
 //!
-//! The frequency comes from what an expression depends on. A literal is
-//! constant. A uniform buffer belongs to the draw. A vertex attribute the
-//! instance buffer carries - the model matrix rows - belongs to the instance,
-//! and every other vertex attribute to the vertex. A varying the fragment stage
-//! reads was interpolated per pixel, so it belongs to the pixel, and so does
-//! anything computed from it. Where an expression depends on several, the most
-//! frequent wins: a value that needs a pixel cannot be computed per vertex.
+//! An expression's frequency is the highest one among the values it reads. A
+//! literal is constant. A uniform buffer belongs to the draw. The instance
+//! buffer carries the model matrix rows, so a vertex attribute it carries
+//! belongs to the instance, and every other attribute to the vertex. A varying
+//! (a value the vertex stage writes and the fragment stage reads) arrives
+//! interpolated, so it belongs to the pixel, and so does anything computed from
+//! it. A value that needs a pixel cannot be computed once per vertex.
 //!
-//! naga's IR is internal to the GPU stack and moves with it, so this crate is
-//! the only place that reads it: the rest of the engine sees the small
-//! vocabulary below. It is a host-side tool and no device build links it.
+//! naga's IR is internal to the GPU stack and changes with it. Only the
+//! host-side tools that read a shader use it: this crate and the development
+//! host's interpreter. No device build links either of them.
 
 // Module tree
 /// The project scan: what a project's files ask of one target.
@@ -74,7 +73,7 @@ impl Level {
         .find(|level| level.name() == name)
     }
 
-    /// The name a report and a generated module use.
+    /// The name of this level: `constant`, `per_draw` and so on.
     pub fn name(self) -> &'static str {
         match self {
             Level::Constant => "constant",
@@ -131,7 +130,7 @@ pub struct StructLayout {
     pub members: Vec<(String, String)>,
 }
 
-/// One shader, read.
+/// One shader's contents, read from its WGSL.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     /// Every binding the two stages declare, in source order.
@@ -150,8 +149,9 @@ impl Program {
     ///
     /// # Errors
     ///
-    /// Returns the parser's or the validator's message, which names the line
-    /// that is wrong, so a broken shader is reported where it was written.
+    /// Returns the parser's error, which names the line that is wrong, or the
+    /// validator's error. When a stage has no entry point, the message is the
+    /// stage's name and `no entry point`.
     pub fn parse(vertex_wgsl: &str, fragment_wgsl: &str) -> Result<Program, String> {
         let vertex = parse_stage(vertex_wgsl, "vertex")?;
         let fragment = parse_stage(fragment_wgsl, "fragment")?;
@@ -160,8 +160,11 @@ impl Program {
         program.bindings.extend(fragment.bindings);
         program.structs = struct_layouts(&vertex.module);
         for layout in struct_layouts(&fragment.module) {
-            let declared = program.structs.iter().any(|kept| kept.name == layout.name);
-            if !declared {
+            let already_declared = program
+                .structs
+                .iter()
+                .any(|existing_layout| existing_layout.name == layout.name);
+            if !already_declared {
                 program.structs.push(layout);
             }
         }
@@ -170,11 +173,12 @@ impl Program {
         Ok(program)
     }
 
-    /// How often the fragments' expressions run at `level` or above.
+    /// Counts the fragment stage's expressions that run at `level` or more
+    /// often.
     pub fn fragment_expressions_at_least(&self, level: Level) -> usize {
         self.fragment_levels
             .iter()
-            .filter(|expression| **expression >= level)
+            .filter(|expression_level| **expression_level >= level)
             .count()
     }
 }
@@ -192,9 +196,9 @@ struct Stage {
 
 /// Which vertex-input `@location`s the instance buffer carries.
 ///
-/// The engine's instance layout puts the model matrix's rows at locations 1-3
-/// and the vertex's own data everywhere else, so an expression that reads one
-/// of these runs once per instance rather than once per vertex.
+/// The engine's instance layout puts the model matrix rows at locations 1 to
+/// 3 and the vertex's own data at every other location. An expression that
+/// reads one of these runs once per instance instead of once per vertex.
 const INSTANCE_LOCATIONS: [u32; 3] = [1, 2, 3];
 
 /// Parses and validates one stage and walks its entry point.
@@ -219,9 +223,10 @@ fn parse_stage(source: &str, stage_name: &str) -> Result<Stage, String> {
 
 /// What each of a module's structs becomes in Rust.
 ///
-/// A std140 matrix arrives as an array of four `vec4`s; it becomes a `Mat4`,
-/// because that is what the shader's arithmetic means and what the runtime
-/// library multiplies. A struct member that is itself a struct keeps its name.
+/// A matrix arrives in std140 layout (the rules WGSL uses to pack values in a
+/// buffer) as an array of four `vec4`s. It becomes a `Mat4`, because that is
+/// what the shader's arithmetic means and what the runtime library multiplies.
+/// A struct member that is itself a struct keeps its name.
 fn struct_layouts(module: &naga::Module) -> Vec<StructLayout> {
     let mut layouts = Vec::new();
     for (_, ty) in module.types.iter() {
@@ -239,25 +244,25 @@ fn struct_layouts(module: &naga::Module) -> Vec<StructLayout> {
                 continue;
             }
         }
-        let mut kept = Vec::new();
-        let mut mapped = true;
+        let mut mapped_members = Vec::new();
+        let mut all_members_mapped = true;
         for member in members {
             let Some(member_name) = &member.name else {
-                mapped = false;
+                all_members_mapped = false;
                 break;
             };
             match rust_type(module, member.ty) {
-                Some(rust) => kept.push((member_name.clone(), rust)),
+                Some(rust_type_name) => mapped_members.push((member_name.clone(), rust_type_name)),
                 None => {
-                    mapped = false;
+                    all_members_mapped = false;
                     break;
                 }
             }
         }
-        if mapped {
+        if all_members_mapped {
             layouts.push(StructLayout {
                 name: name.clone(),
-                members: kept,
+                members: mapped_members,
             });
         }
     }
@@ -268,20 +273,20 @@ fn struct_layouts(module: &naga::Module) -> Vec<StructLayout> {
 /// covered yet.
 fn rust_type(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Option<String> {
     match &module.types[ty].inner {
-        naga::TypeInner::Scalar(scalar) => scalar_name(*scalar).map(str::to_string),
+        naga::TypeInner::Scalar(scalar) => scalar_type_name(*scalar).map(str::to_string),
         naga::TypeInner::Vector { size, scalar } => {
-            let name = scalar_name(*scalar)?;
-            let prefix = match size {
+            let scalar_type = scalar_type_name(*scalar)?;
+            let vector_type = match size {
                 naga::VectorSize::Bi => "Vec2",
                 naga::VectorSize::Tri => "Vec3",
                 naga::VectorSize::Quad => "Vec4",
             };
             // The runtime's vectors hold floats; a vector of integers is a short
             // array of them, which is what the shader's arithmetic on it becomes.
-            if name == "f32" {
-                Some(prefix.to_string())
+            if scalar_type == "f32" {
+                Some(vector_type.to_string())
             } else {
-                Some(format!("[{name}; {}]", size_count(*size)))
+                Some(format!("[{scalar_type}; {}]", component_count(*size)))
             }
         }
         naga::TypeInner::Matrix {
@@ -289,13 +294,13 @@ fn rust_type(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Option<Stri
             rows,
             scalar,
         } => {
-            let name = scalar_name(*scalar)?;
-            let sides = match (columns, rows) {
+            let scalar_type = scalar_type_name(*scalar)?;
+            let matrix_type = match (columns, rows) {
                 (naga::VectorSize::Quad, naga::VectorSize::Quad) => "Mat4",
                 (naga::VectorSize::Tri, naga::VectorSize::Tri) => "Mat3",
                 _ => return None,
             };
-            (name == "f32").then(|| sides.to_string())
+            (scalar_type == "f32").then(|| matrix_type.to_string())
         }
         naga::TypeInner::Array {
             base,
@@ -308,7 +313,7 @@ fn rust_type(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Option<Stri
                 scalar,
             } = &module.types[*base].inner
             {
-                if count.get() == 4 && scalar_name(*scalar) == Some("f32") {
+                if count.get() == 4 && scalar_type_name(*scalar) == Some("f32") {
                     return Some("Mat4".to_string());
                 }
             }
@@ -333,7 +338,7 @@ fn rust_type(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Option<Stri
 }
 
 /// The Rust name of a scalar type, or `None` for one the runtime lacks.
-fn scalar_name(scalar: naga::Scalar) -> Option<&'static str> {
+fn scalar_type_name(scalar: naga::Scalar) -> Option<&'static str> {
     match scalar {
         naga::Scalar {
             kind: naga::ScalarKind::Float,
@@ -351,7 +356,7 @@ fn scalar_name(scalar: naga::Scalar) -> Option<&'static str> {
     }
 }
 
-/// Every global the stage's bindings reach, in declaration order.
+/// Every global variable that carries a binding, in declaration order.
 fn collect_bindings(module: &naga::Module, stage_name: &str) -> Vec<Binding> {
     module
         .global_variables
@@ -383,13 +388,13 @@ fn collect_bindings(module: &naga::Module, stage_name: &str) -> Vec<Binding> {
 fn expression_levels(module: &naga::Module, entry: &naga::EntryPoint) -> Vec<Level> {
     let function = &entry.function;
     let mut levels: Vec<Level> = vec![Level::Constant; function.expressions.len()];
-    // Step 1: what the entry's own arguments are worth. A vertex entry takes
-    // the vertex input struct, whose members the instance buffer feeds in part;
-    // a fragment entry takes interpolated varyings, which are per pixel.
+    // Step 1: give each entry argument its level. A vertex entry takes the
+    // vertex input struct, and the instance buffer feeds some of its members. A
+    // fragment entry takes interpolated varyings, which are per pixel.
     let argument_levels = argument_levels(module, entry);
     let members = vertex_member_levels(module, entry);
-    // Step 2: walk the arena in order. naga allocates an expression after the
-    // ones it reads, so one pass resolves every dependency.
+    // Step 2: walk the expressions in order. naga adds an expression only after
+    // the expressions it reads, so one pass finds every level.
     for (handle, expression) in function.expressions.iter() {
         if let naga::Expression::AccessIndex { base, index } = expression {
             if matches!(
@@ -411,10 +416,10 @@ fn expression_levels(module: &naga::Module, entry: &naga::EntryPoint) -> Vec<Lev
 
 /// The level of each member of the vertex input struct.
 ///
-/// The engine's instance layout gives the model matrix's rows locations of
-/// their own, so a member bound to one of those runs once per instance and
-/// every other member once per vertex. A fragment entry has no such struct, so
-/// its list is empty.
+/// The engine's instance layout gives the model matrix rows locations of their
+/// own. A member bound to one of those runs once per instance; every other
+/// member runs once per vertex. A fragment entry has no such struct, so its
+/// list is empty.
 fn vertex_member_levels(module: &naga::Module, entry: &naga::EntryPoint) -> Vec<Level> {
     if entry.stage != naga::ShaderStage::Vertex {
         return Vec::new();
@@ -440,11 +445,11 @@ fn vertex_member_levels(module: &naga::Module, entry: &naga::EntryPoint) -> Vec<
 
 /// The level of each of the entry point's arguments.
 ///
-/// A fragment entry takes the varyings the previous stage wrote, which the
-/// rasterizer interpolates per pixel, so all of them are per pixel. A vertex
-/// entry takes the vertex input struct, which mixes per-vertex attributes with
-/// the instance buffer's rows; the struct as a whole is per vertex and the rows
-/// are resolved by location when an expression reads one.
+/// A fragment entry takes the varyings the previous stage wrote. The rasterizer
+/// interpolates them per pixel, so all of them are per pixel. A vertex entry
+/// takes the vertex input struct, which mixes per-vertex attributes with the
+/// instance buffer's rows. The struct as a whole counts as per vertex, and a
+/// row gets its own level when an expression reads one.
 fn argument_levels(_module: &naga::Module, entry: &naga::EntryPoint) -> Vec<Level> {
     let function = &entry.function;
     function
@@ -504,8 +509,9 @@ fn level_of(
         E::As { expr, .. } => of(expr),
         E::ArrayLength(handle) => of(handle),
         // Everything else - a call, a texture sample, a derivative - depends on
-        // data a helper function or the fragment stage reads, so it is taken as
-        // the most frequent level until the walk covers it.
+        // data that a helper function or the fragment stage reads. It is
+        // counted as per pixel, the most frequent level, until the walk handles
+        // it.
         _ => Level::PerPixel,
     }
 }
@@ -549,7 +555,7 @@ fn shader_info_lines(
     lines
 }
 
-/// The lines one struct's declaration is written as.
+/// The lines that declare one struct.
 fn struct_lines(layout: &StructLayout) -> Vec<String> {
     let mut lines = vec![
         format!("/// The `{}` struct.", layout.name),
@@ -558,9 +564,9 @@ fn struct_lines(layout: &StructLayout) -> Vec<String> {
         "#[derive(Clone, Copy, Debug, Default, PartialEq)]".to_string(),
         format!("pub struct {} {{", layout.name),
     ];
-    for (member, rust) in &layout.members {
+    for (member, rust_type_name) in &layout.members {
         lines.push(format!("    /// The `{member}` member."));
-        lines.push(format!("    pub {member}: {rust},"));
+        lines.push(format!("    pub {member}: {rust_type_name},"));
     }
     lines.push("}".to_string());
     lines
@@ -570,16 +576,17 @@ fn struct_lines(layout: &StructLayout) -> Vec<String> {
 // Emitting the functions
 // =============================================================================
 
-/// Emits one shader as a single Rust module: the structs it declares, then the
-/// functions of its vertex stage and of its fragment stage, and the
+/// Writes one shader as a single Rust module: the structs it declares, then
+/// the functions of its vertex stage and its fragment stage, then the
 /// `ShaderInfo` that names the two entry points.
 ///
-/// `shader_name` is what the registry keys the shader by.
+/// `shader_name` is the name the module carries, in its header line and in the
+/// `ShaderInfo` constant.
 ///
 /// # Errors
 ///
-/// Returns the name of the first construct the walk does not cover, so a shader
-/// that outgrows it fails here instead of generating code that computes the
+/// Returns the name of the first construct the walk does not handle. A shader
+/// that outgrows the walk fails here instead of producing code that draws the
 /// wrong picture.
 pub fn emit_shader_module(
     shader_name: &str,
@@ -595,9 +602,9 @@ pub fn emit_shader_module(
         "ShaderInfo".to_string(),
     ];
     for layout in &program.structs {
-        for (_, rust) in &layout.members {
-            if is_runtime_type(rust) && !imports.contains(rust) {
-                imports.push(rust.clone());
+        for (_, rust_type_name) in &layout.members {
+            if is_runtime_type(rust_type_name) && !imports.contains(rust_type_name) {
+                imports.push(rust_type_name.clone());
             }
         }
     }
@@ -628,16 +635,15 @@ pub fn emit_shader_module(
     Ok(lines.join("\n") + "\n")
 }
 
-/// Emits one stage of a shader as a Rust module of its own: the structs it
+/// Writes one stage of a shader as a Rust module of its own: the structs it
 /// declares, then the helper functions and the entry point that compute with
 /// them.
 ///
-/// `entry_name` is what the entry point is called in the generated code, which
-/// is the name the shader's `ShaderInfo` gives it.
+/// `entry_name` is the name the entry point gets in the generated code.
 ///
 /// # Errors
 ///
-/// Returns the name of the first construct the walk does not cover.
+/// Returns the name of the first construct the walk does not handle.
 pub fn emit_stage_module(
     source: &str,
     stage_name: &str,
@@ -715,9 +721,9 @@ fn stage_functions(
     // The struct members are held in the runtime's own types, which the file
     // has to import as well as the functions it calls.
     for layout in struct_layouts(&stage.module) {
-        for (_, rust) in &layout.members {
-            if is_runtime_type(rust) && !imports.contains(rust) {
-                imports.push(rust.clone());
+        for (_, rust_type_name) in &layout.members {
+            if is_runtime_type(rust_type_name) && !imports.contains(rust_type_name) {
+                imports.push(rust_type_name.clone());
             }
         }
     }
@@ -754,14 +760,14 @@ fn emit_function(
     stage: &str,
     imports: &mut Vec<String>,
     function: &naga::Function,
-    name: &str,
+    function_name: &str,
     is_entry: bool,
 ) -> Result<(String, bool), String> {
     let mut walk = Walk::new(module, stage, imports, function);
     let mut parameters = Vec::new();
     for (index, argument) in function.arguments.iter().enumerate() {
         let argument_name = match &argument.name {
-            Some(wgsl) => rust_name(wgsl),
+            Some(wgsl) => to_rust_name(wgsl),
             None => format!("argument_{index}"),
         };
         let argument_type = match &module.types[argument.ty].inner {
@@ -789,8 +795,8 @@ fn emit_function(
             format!("{argument_name}: {argument_type}")
         });
     }
-    // An entry point hands every helper the globals it reads, so it takes its
-    // own and theirs.
+    // A helper reads its globals from parameters, so an entry point takes its
+    // own globals and the globals of every helper it may call.
     let mut globals = used_globals(module, function);
     if is_entry {
         for (_, helper) in module.functions.iter() {
@@ -807,7 +813,7 @@ fn emit_function(
         let global_name = walk.global_name(global);
         let global_type = match &module.types[variable.ty].inner {
             naga::TypeInner::Image { .. } => {
-                walk.call("Texture2d");
+                walk.import_runtime_name("Texture2d");
                 "&Texture2d<'_>".to_string()
             }
             _ => {
@@ -825,12 +831,12 @@ fn emit_function(
         None => "()".to_string(),
     };
     let mut lines = vec![
-        format!("/// The {name} function."),
-        // Generated source keeps its brackets and its early returns, and a
-        // shader value the source does not read arrives as an unused parameter:
-        // the lints that dislike all three are about hand-written code.
+        format!("/// The {function_name} function."),
+        // Generated code keeps its brackets and early returns, and a shader
+        // value the source never reads turns into an unused parameter. The
+        // lints that dislike these three things are about hand-written code.
         "#[allow(clippy::all, unused)]".to_string(),
-        format!("pub fn {name}("),
+        format!("pub fn {function_name}("),
     ];
     for parameter in &parameters {
         lines.push(format!("    {parameter},"));
@@ -852,9 +858,9 @@ struct Walk<'a, 'i> {
     function: &'a naga::Function,
     arguments: Vec<String>,
     locals: Vec<String>,
-    referenced: Vec<bool>,
-    declared: Vec<bool>,
-    cache: Vec<Option<String>>,
+    local_is_referenced: Vec<bool>,
+    local_is_declared: Vec<bool>,
+    expression_text_cache: Vec<Option<String>>,
     /// Whether the walk emitted a read of an argument the stage supplies, such
     /// as the fragment's own position.
     reads_builtin: bool,
@@ -871,22 +877,22 @@ impl<'a, 'i> Walk<'a, 'i> {
             .local_variables
             .iter()
             .map(|(handle, variable)| match &variable.name {
-                Some(name) => rust_name(name),
+                Some(name) => to_rust_name(name),
                 None => format!("local_{}", handle.index()),
             })
             .collect();
         // A local only matters when something loads it; a store nobody reads is
         // the compiler's own scaffolding.
-        let mut referenced = vec![false; function.local_variables.len()];
+        let mut local_is_referenced = vec![false; function.local_variables.len()];
         for (_, expression) in function.expressions.iter() {
             if let naga::Expression::Load { pointer } = expression {
                 if let Some(local) = root_local(function, *pointer) {
-                    referenced[local.index()] = true;
+                    local_is_referenced[local.index()] = true;
                 }
             }
         }
-        let cache = vec![None; function.expressions.len()];
-        let declared = vec![false; function.local_variables.len()];
+        let expression_text_cache = vec![None; function.expressions.len()];
+        let local_is_declared = vec![false; function.local_variables.len()];
         Self {
             module,
             stage,
@@ -894,23 +900,27 @@ impl<'a, 'i> Walk<'a, 'i> {
             function,
             arguments: Vec::new(),
             locals,
-            referenced,
-            declared,
-            cache,
+            local_is_referenced,
+            local_is_declared,
+            expression_text_cache,
             reads_builtin: false,
         }
     }
 
-    fn call(&mut self, name: &'static str) {
-        if !self.imports.iter().any(|imported| imported == name) {
-            self.imports.push(name.to_string());
+    fn import_runtime_name(&mut self, runtime_name: &'static str) {
+        if !self
+            .imports
+            .iter()
+            .any(|imported_name| imported_name == runtime_name)
+        {
+            self.imports.push(runtime_name.to_string());
             self.imports.sort_unstable();
         }
     }
 
     fn global_name(&self, handle: naga::Handle<naga::GlobalVariable>) -> String {
         match &self.module.global_variables[handle].name {
-            Some(name) => rust_name(name),
+            Some(name) => to_rust_name(name),
             None => format!("global_{}", handle.index()),
         }
     }
@@ -918,41 +928,41 @@ impl<'a, 'i> Walk<'a, 'i> {
     fn body(&mut self) -> Result<Vec<String>, String> {
         let statements: Vec<naga::Statement> = self.function.body.iter().cloned().collect();
         let mut lines = Vec::new();
-        // A local that a branch writes, or that is written field by field, is
-        // declared before the statements: a `let` inside a branch would go out
-        // of scope before the code that reads it. The rest become `let`s where
-        // they are first stored.
+        // Some locals are declared before the statements. A branch writes one
+        // of them, or the code writes it field by field, and a `let` inside a
+        // branch would go out of scope before the code that reads it. The rest
+        // become `let`s where they are first stored.
         for (index, variable) in self.function.local_variables.iter() {
-            if !self.referenced[index.index()] {
+            if !self.local_is_referenced[index.index()] {
                 continue;
             }
             let needs_declaration = variable.init.is_some()
-                || written_by_field(self.function, &statements, index)
-                || written_in_a_branch(self.function, &statements, index);
+                || is_written_by_field(self.function, &statements, index)
+                || is_written_in_a_branch(self.function, &statements, index);
             if !needs_declaration {
                 continue;
             }
-            let Some(rust) = rust_type(self.module, variable.ty) else {
+            let Some(rust_type_name) = rust_type(self.module, variable.ty) else {
                 return Err(format!(
                     "{} shader: a local of a type the runtime lacks",
                     self.stage
                 ));
             };
-            let initial = match variable.init {
+            let initial_text = match variable.init {
                 Some(init) => Some(self.expression(init)?),
                 None => None,
             };
             if needs_declaration {
-                let value = match initial {
+                let initializer_text = match initial_text {
                     Some(init) => init,
                     None => "Default::default()".to_string(),
                 };
                 lines.push(format!(
-                    "let mut {}: {} = {value};",
+                    "let mut {}: {} = {initializer_text};",
                     self.locals[index.index()],
-                    rust
+                    rust_type_name
                 ));
-                self.declared[index.index()] = true;
+                self.local_is_declared[index.index()] = true;
             }
         }
         self.statements(&statements, &mut lines)?;
@@ -965,9 +975,9 @@ impl<'a, 'i> Walk<'a, 'i> {
         statements: &[naga::Statement],
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
-        let mut position = 0;
-        while position < statements.len() {
-            let statement = statements[position].clone();
+        let mut statement_index = 0;
+        while statement_index < statements.len() {
+            let statement = statements[statement_index].clone();
             match statement {
                 naga::Statement::Emit(_) => {}
                 naga::Statement::Store { pointer, value } => {
@@ -979,8 +989,8 @@ impl<'a, 'i> Walk<'a, 'i> {
                     result,
                 } => {
                     let call = self.call_text(function, &arguments)?;
-                    let next = statements.get(position + 1).cloned();
-                    let target = match (next, result) {
+                    let next_statement = statements.get(statement_index + 1).cloned();
+                    let store_target = match (next_statement, result) {
                         (Some(naga::Statement::Store { pointer, value }), Some(_result))
                             if matches!(
                                 self.function.expressions[value],
@@ -991,12 +1001,12 @@ impl<'a, 'i> Walk<'a, 'i> {
                         }
                         _ => None,
                     };
-                    match target {
-                        Some(local) if self.referenced[local.index()] => {
-                            let mut line = Vec::new();
-                            self.assign(local, &call, &mut line);
-                            lines.extend(line);
-                            position += 1;
+                    match store_target {
+                        Some(local) if self.local_is_referenced[local.index()] => {
+                            let mut assignment_lines = Vec::new();
+                            self.assign(local, &call, &mut assignment_lines);
+                            lines.extend(assignment_lines);
+                            statement_index += 1;
                         }
                         _ => lines.push(format!("{call};")),
                     }
@@ -1041,11 +1051,11 @@ impl<'a, 'i> Walk<'a, 'i> {
                     return Err(format!(
                         "{} shader: the emitter does not cover the {} statement",
                         self.stage,
-                        case_name(&format!("{other:?}"))
+                        variant_name(&format!("{other:?}"))
                     ))
                 }
             }
-            position += 1;
+            statement_index += 1;
         }
         Ok(())
     }
@@ -1053,9 +1063,9 @@ impl<'a, 'i> Walk<'a, 'i> {
     /// A block, indented one level deeper than the statement that opens it.
     fn block(&mut self, block: &naga::Block, lines: &mut Vec<String>) -> Result<(), String> {
         let statements: Vec<naga::Statement> = block.iter().cloned().collect();
-        let mut inner = Vec::new();
-        self.statements(&statements, &mut inner)?;
-        for line in inner {
+        let mut block_lines = Vec::new();
+        self.statements(&statements, &mut block_lines)?;
+        for line in block_lines {
             lines.push(format!("    {line}"));
         }
         Ok(())
@@ -1070,11 +1080,11 @@ impl<'a, 'i> Walk<'a, 'i> {
         lines: &mut Vec<String>,
     ) {
         let name = self.locals[local.index()].clone();
-        if self.declared[local.index()] {
+        if self.local_is_declared[local.index()] {
             lines.push(format!("{name} = {value_text};"));
         } else {
             lines.push(format!("let {name} = {value_text};"));
-            self.declared[local.index()] = true;
+            self.local_is_declared[local.index()] = true;
         }
     }
 
@@ -1088,26 +1098,26 @@ impl<'a, 'i> Walk<'a, 'i> {
         // A store nothing reads is dropped before its value is walked, so what
         // the value reads - the fragment's own position, say - does not count as
         // read by the function either.
-        let target = self.function.expressions[pointer].clone();
-        let local = match &target {
+        let pointer_expression = self.function.expressions[pointer].clone();
+        let local = match &pointer_expression {
             naga::Expression::LocalVariable(local) => Some(*local),
             _ => root_local(self.function, pointer),
         };
         if let Some(local) = local {
-            if !self.referenced[local.index()] {
+            if !self.local_is_referenced[local.index()] {
                 return Ok(Vec::new());
             }
         }
         let value_text = self.expression(value)?;
-        match target {
+        match pointer_expression {
             naga::Expression::LocalVariable(local) => {
                 let mut lines = Vec::new();
                 self.assign(local, &value_text, &mut lines);
                 Ok(lines)
             }
-            // Anything else names a place inside a value: the same walk that
-            // reads a member, a channel or a matrix column names the place it
-            // is stored into.
+            // Anything else points inside a value: a member, a channel or a
+            // matrix column. The same walk that reads such a place also names
+            // it for the store.
             _ => {
                 if local.is_none() {
                     return Err(format!(
@@ -1115,8 +1125,8 @@ impl<'a, 'i> Walk<'a, 'i> {
                         self.stage
                     ));
                 }
-                let place = self.expression(pointer)?;
-                Ok(vec![format!("{place} = {value_text};")])
+                let place_text = self.expression(pointer)?;
+                Ok(vec![format!("{place_text} = {value_text};")])
             }
         }
     }
@@ -1127,25 +1137,25 @@ impl<'a, 'i> Walk<'a, 'i> {
         arguments: &[naga::Handle<naga::Expression>],
     ) -> Result<String, String> {
         let callee = &self.module.functions[function];
-        let Some(name) = callee.name.clone() else {
+        let Some(callee_name) = callee.name.clone() else {
             return Err(format!(
                 "{} shader: a call to an unnamed function",
                 self.stage
             ));
         };
         let callee_globals = used_globals(self.module, callee);
-        let mut texts = Vec::new();
+        let mut argument_texts = Vec::new();
         for argument in arguments {
-            texts.push(self.expression(*argument)?);
+            argument_texts.push(self.expression(*argument)?);
         }
         for global in callee_globals {
-            texts.push(self.global_name(global));
+            argument_texts.push(self.global_name(global));
         }
-        Ok(format!("{name}({})", texts.join(", ")))
+        Ok(format!("{callee_name}({})", argument_texts.join(", ")))
     }
 
     fn expression(&mut self, handle: naga::Handle<naga::Expression>) -> Result<String, String> {
-        if let Some(text) = &self.cache[handle.index()] {
+        if let Some(text) = &self.expression_text_cache[handle.index()] {
             return Ok(text.clone());
         }
         let expression = self.function.expressions[handle].clone();
@@ -1156,8 +1166,8 @@ impl<'a, 'i> Walk<'a, 'i> {
             }
             naga::Expression::ZeroValue(_) => "Default::default()".to_string(),
             naga::Expression::FunctionArgument(index) => {
-                // A builtin argument is passed in by the stage, not by the mesh:
-                // the fragment's own position is the one the pixel loop would
+                // The stage supplies a builtin argument, not the mesh. The
+                // fragment's own position is the one value the pixel loop would
                 // otherwise be free to compute once per triangle.
                 if let Some(argument) = self.function.arguments.get(index as usize) {
                     if matches!(argument.binding, Some(naga::Binding::BuiltIn(_))) {
@@ -1210,7 +1220,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                     Shape::Vector(_) => {
                         // A vector of floats names its channels; a vector of
                         // integers is an array and is indexed.
-                        let float = match self.type_of(base) {
+                        let has_float_channels = match self.type_of(base) {
                             Ok(ty) => matches!(
                                 &self.module.types[ty].inner,
                                 naga::TypeInner::Vector { scalar, .. }
@@ -1218,7 +1228,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                             ),
                             Err(_) => true,
                         };
-                        if float {
+                        if has_float_channels {
                             let axis = axis_name(index).ok_or_else(|| {
                                 format!("{} shader: a vector index past its end", self.stage)
                             })?;
@@ -1262,10 +1272,10 @@ impl<'a, 'i> Walk<'a, 'i> {
                 pattern,
             } => {
                 let vector_text = self.expression(vector)?;
-                let name = vec_name(size);
-                self.call(name);
+                let vector_type = vector_type_name(size);
+                self.import_runtime_name(vector_type);
                 let mut components = Vec::new();
-                for component in pattern.iter().take(size_count(size)) {
+                for component in pattern.iter().take(component_count(size)) {
                     let axis = match component {
                         naga::SwizzleComponent::X => "x",
                         naga::SwizzleComponent::Y => "y",
@@ -1274,63 +1284,69 @@ impl<'a, 'i> Walk<'a, 'i> {
                     };
                     components.push(format!("{vector_text}.{axis}"));
                 }
-                format!("{name}::new({})", components.join(", "))
+                format!("{vector_type}::new({})", components.join(", "))
             }
             naga::Expression::Splat { size, value } => {
                 let value_text = self.expression(value)?;
-                let name = vec_name(size);
-                self.call(name);
-                let components = vec![value_text; size_count(size)];
-                format!("{name}::new({})", components.join(", "))
+                let vector_type = vector_type_name(size);
+                self.import_runtime_name(vector_type);
+                let components = vec![value_text; component_count(size)];
+                format!("{vector_type}::new({})", components.join(", "))
             }
             naga::Expression::Compose { ty, components } => {
-                let mut texts = Vec::new();
+                let mut component_texts = Vec::new();
                 for component in &components {
-                    texts.push(self.expression(*component)?);
+                    component_texts.push(self.expression(*component)?);
                 }
                 match &self.module.types[ty].inner {
-                    naga::TypeInner::Array { .. } => format!("[{}]", texts.join(", ")),
+                    naga::TypeInner::Array { .. } => format!("[{}]", component_texts.join(", ")),
                     naga::TypeInner::Vector { size, .. } => {
-                        let name = vec_name(*size);
-                        self.call(name);
+                        let vector_type = vector_type_name(*size);
+                        self.import_runtime_name(vector_type);
                         // A component that is itself a vector is spelled out one
                         // channel at a time, which is how a vec4 is built from a
                         // vec3 and an alpha.
-                        let mut parts = Vec::new();
-                        for (component, text) in components.iter().zip(texts) {
-                            let width = self
+                        let mut channel_texts = Vec::new();
+                        for (component, text) in components.iter().zip(component_texts) {
+                            let component_width = self
                                 .type_of(*component)
                                 .ok()
                                 .and_then(|ty| match self.module.types[ty].inner {
-                                    naga::TypeInner::Vector { size, .. } => Some(size_count(size)),
+                                    naga::TypeInner::Vector { size, .. } => {
+                                        Some(component_count(size))
+                                    }
                                     _ => None,
                                 })
                                 .unwrap_or(1);
-                            if width > 1 {
-                                for axis in ["x", "y", "z", "w"].iter().take(width) {
-                                    parts.push(format!("{text}.{axis}"));
+                            if component_width > 1 {
+                                for axis in ["x", "y", "z", "w"].iter().take(component_width) {
+                                    channel_texts.push(format!("{text}.{axis}"));
                                 }
                             } else {
-                                parts.push(text);
+                                channel_texts.push(text);
                             }
                         }
-                        format!("{name}::new({})", parts.join(", "))
+                        format!("{vector_type}::new({})", channel_texts.join(", "))
                     }
                     naga::TypeInner::Matrix { columns, rows, .. } => {
                         // A matrix is built either from one vector per column or,
                         // as std140 gives it, from every number column by column.
-                        let name = matrix_name(*columns);
-                        self.call(name);
-                        if components.len() == size_count(*columns) {
-                            format!("{name}::from_columns([{}])", texts.join(", "))
+                        let matrix_type = matrix_type_name(*columns);
+                        self.import_runtime_name(matrix_type);
+                        if components.len() == component_count(*columns) {
+                            format!(
+                                "{matrix_type}::from_columns([{}])",
+                                component_texts.join(", ")
+                            )
                         } else {
-                            let column = vec_name(*rows);
-                            self.call(column);
-                            let mut parts = Vec::new();
-                            for group in texts.chunks(size_count(*rows)) {
-                                parts.push(format!("{column}::new({})", group.join(", ")));
+                            let column_type = vector_type_name(*rows);
+                            self.import_runtime_name(column_type);
+                            let mut column_texts = Vec::new();
+                            for group in component_texts.chunks(component_count(*rows)) {
+                                column_texts
+                                    .push(format!("{column_type}::new({})", group.join(", ")));
                             }
-                            format!("{name}::from_columns([{}])", parts.join(", "))
+                            format!("{matrix_type}::from_columns([{}])", column_texts.join(", "))
                         }
                     }
                     naga::TypeInner::Struct { members, .. } => {
@@ -1341,7 +1357,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                             ));
                         };
                         let mut fields = Vec::new();
-                        for (member, text) in members.iter().zip(texts) {
+                        for (member, text) in members.iter().zip(component_texts) {
                             let Some(member_name) = &member.name else {
                                 return Err(format!(
                                     "{} shader: an unnamed struct member",
@@ -1363,7 +1379,7 @@ impl<'a, 'i> Walk<'a, 'i> {
             naga::Expression::ImageSample {
                 image, coordinate, ..
             } => {
-                self.call("Texture2d");
+                self.import_runtime_name("Texture2d");
                 let image_text = self.expression(image)?;
                 let coordinate_text = self.expression(coordinate)?;
                 format!("{image_text}.sample_nearest({coordinate_text})")
@@ -1374,7 +1390,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 arg1,
                 arg2,
                 ..
-            } => self.math(handle, fun, arg, arg1, arg2)?,
+            } => self.math_text(handle, fun, arg, arg1, arg2)?,
             naga::Expression::Unary { op, expr } => {
                 let expr_text = self.expression(expr)?;
                 match op {
@@ -1421,24 +1437,24 @@ impl<'a, 'i> Walk<'a, 'i> {
                 let condition_text = self.expression(condition)?;
                 let accept_text = self.expression(accept)?;
                 let reject_text = self.expression(reject)?;
-                self.call("select");
+                self.import_runtime_name("select");
                 format!("select({condition_text}, {accept_text}, {reject_text})")
             }
             other => {
                 return Err(format!(
                     "{} shader: the emitter does not cover the {} expression",
                     self.stage,
-                    case_name(&format!("{other:?}"))
+                    variant_name(&format!("{other:?}"))
                 ))
             }
         };
-        self.cache[handle.index()] = Some(text.clone());
+        self.expression_text_cache[handle.index()] = Some(text.clone());
         Ok(text)
     }
 
-    /// The text of an expression from the module's own arena, which is where a
-    /// `const` keeps its value; the walk's own cache is per function, so these
-    /// are rendered separately.
+    /// The text of an expression from the module's constant expressions, which
+    /// is where a `const` keeps its value. The walk's cache is per function, so
+    /// these are rendered separately.
     fn global_expression(
         &mut self,
         handle: naga::Handle<naga::Expression>,
@@ -1447,16 +1463,21 @@ impl<'a, 'i> Walk<'a, 'i> {
             naga::Expression::Literal(literal) => literal_text(literal),
             naga::Expression::ZeroValue(_) => Ok("Default::default()".to_string()),
             naga::Expression::Compose { ty, components } => {
-                let mut texts = Vec::new();
+                let mut component_texts = Vec::new();
                 for component in &components {
-                    texts.push(self.global_expression(*component)?);
+                    component_texts.push(self.global_expression(*component)?);
                 }
                 match &self.module.types[ty].inner {
-                    naga::TypeInner::Array { .. } => Ok(format!("[{}]", texts.join(", "))),
+                    naga::TypeInner::Array { .. } => {
+                        Ok(format!("[{}]", component_texts.join(", ")))
+                    }
                     naga::TypeInner::Vector { size, .. } => {
-                        let name = vec_name(*size);
-                        self.call(name);
-                        Ok(format!("{name}::new({})", texts.join(", ")))
+                        let vector_type = vector_type_name(*size);
+                        self.import_runtime_name(vector_type);
+                        Ok(format!(
+                            "{vector_type}::new({})",
+                            component_texts.join(", ")
+                        ))
                     }
                     _ => Err(format!(
                         "{} shader: the emitter does not cover a constant of this shape",
@@ -1467,12 +1488,12 @@ impl<'a, 'i> Walk<'a, 'i> {
             other => Err(format!(
                 "{} shader: the emitter does not cover the {} constant",
                 self.stage,
-                case_name(&format!("{other:?}"))
+                variant_name(&format!("{other:?}"))
             )),
         }
     }
 
-    fn math(
+    fn math_text(
         &mut self,
         _handle: naga::Handle<naga::Expression>,
         fun: naga::MathFunction,
@@ -1485,8 +1506,8 @@ impl<'a, 'i> Walk<'a, 'i> {
             Some(handle) => Some(self.expression(handle)?),
             None => None,
         };
-        let scalar = self.is_scalar(arg)?;
-        let name = match fun {
+        let is_scalar = self.is_scalar(arg)?;
+        let runtime_name = match fun {
             naga::MathFunction::Dot => "dot",
             naga::MathFunction::Cross => "cross",
             naga::MathFunction::Distance => "distance",
@@ -1495,8 +1516,8 @@ impl<'a, 'i> Walk<'a, 'i> {
             naga::MathFunction::Exp => "exp",
             naga::MathFunction::Sqrt => "sqrt",
             naga::MathFunction::Saturate => {
-                if scalar {
-                    self.call("clamp_scalar");
+                if is_scalar {
+                    self.import_runtime_name("clamp_scalar");
                     return Ok(format!("clamp_scalar({first}, 0.0_f32, 1.0_f32)"));
                 }
                 "saturate"
@@ -1505,7 +1526,7 @@ impl<'a, 'i> Walk<'a, 'i> {
             naga::MathFunction::Step => "step",
             naga::MathFunction::SmoothStep => "smoothstep",
             // A transpose is a method on the matrix, not a free function: the
-            // runtime holds the columns and swaps them in place.
+            // runtime holds the columns and swaps rows for columns.
             naga::MathFunction::Transpose => {
                 return Ok(format!("{first}.transpose()"));
             }
@@ -1513,19 +1534,19 @@ impl<'a, 'i> Walk<'a, 'i> {
             naga::MathFunction::Abs => {
                 return Ok(format!("{first}.abs()"));
             }
-            naga::MathFunction::Min | naga::MathFunction::Max if scalar => {
-                let name = if fun == naga::MathFunction::Min {
+            naga::MathFunction::Min | naga::MathFunction::Max if is_scalar => {
+                let method_name = if fun == naga::MathFunction::Min {
                     "min"
                 } else {
                     "max"
                 };
                 let Some(second) = second else {
                     return Err(format!(
-                        "{} shader: a {name} without its other side",
+                        "{} shader: a {method_name} without its other side",
                         self.stage
                     ));
                 };
-                return Ok(format!("{first}.{name}({second})"));
+                return Ok(format!("{first}.{method_name}({second})"));
             }
             naga::MathFunction::Clamp => {
                 let third = match arg2 {
@@ -1543,9 +1564,9 @@ impl<'a, 'i> Walk<'a, 'i> {
                         self.stage
                     ));
                 };
-                let name = if scalar { "clamp_scalar" } else { "clamp" };
-                self.call(name);
-                return Ok(format!("{name}({first}, {second}, {third})"));
+                let method_name = if is_scalar { "clamp_scalar" } else { "clamp" };
+                self.import_runtime_name(method_name);
+                return Ok(format!("{method_name}({first}, {second}, {third})"));
             }
             naga::MathFunction::Mix => {
                 let third = match arg2 {
@@ -1561,7 +1582,7 @@ impl<'a, 'i> Walk<'a, 'i> {
                 let Some(second) = second else {
                     return Err(format!("{} shader: a mix without its target", self.stage));
                 };
-                self.call("mix");
+                self.import_runtime_name("mix");
                 return Ok(format!("mix({first}, {second}, {weight})"));
             }
             other => {
@@ -1571,10 +1592,10 @@ impl<'a, 'i> Walk<'a, 'i> {
                 ))
             }
         };
-        self.call(name);
+        self.import_runtime_name(runtime_name);
         match second {
-            Some(second) => Ok(format!("{name}({first}, {second})")),
-            None => Ok(format!("{name}({first})")),
+            Some(second) => Ok(format!("{runtime_name}({first}, {second})")),
+            None => Ok(format!("{runtime_name}({first})")),
         }
     }
 
@@ -1619,13 +1640,13 @@ impl<'a, 'i> Walk<'a, 'i> {
             other => Err(format!(
                 "{} shader: the type of {} is not known here",
                 self.stage,
-                case_name(&format!("{other:?}"))
+                variant_name(&format!("{other:?}"))
             )),
         }
     }
 
     /// Whether an expression is a single number rather than a vector or a
-    /// struct, which decides whether a clamp or a mix is the scalar one.
+    /// struct, which decides whether a saturate or a clamp is the scalar one.
     fn is_scalar(&self, handle: naga::Handle<naga::Expression>) -> Result<bool, String> {
         Ok(self.shape(handle) == Shape::Scalar)
     }
@@ -1636,7 +1657,7 @@ impl<'a, 'i> Walk<'a, 'i> {
         match &self.function.expressions[handle] {
             naga::Expression::Literal(_) => Shape::Scalar,
             naga::Expression::Splat { size, .. } | naga::Expression::Swizzle { size, .. } => {
-                Shape::Vector(size_count(*size))
+                Shape::Vector(component_count(*size))
             }
             naga::Expression::ImageSample { .. } => Shape::Vector(4),
             naga::Expression::Binary { left, .. } => self.shape(*left),
@@ -1707,7 +1728,7 @@ fn store_local(
 
 /// Whether `pointer` is a store into some value's member, channel or column
 /// rather than into the local itself: the local is written field by field.
-fn written_by_field(
+fn is_written_by_field(
     function: &naga::Function,
     statements: &[naga::Statement],
     local: naga::Handle<naga::LocalVariable>,
@@ -1727,7 +1748,7 @@ fn written_by_field(
 
 /// Whether any branch writes the local, which means it cannot be bound with a
 /// `let` inside that branch.
-fn written_in_a_branch(
+fn is_written_in_a_branch(
     function: &naga::Function,
     statements: &[naga::Statement],
     local: naga::Handle<naga::LocalVariable>,
@@ -1762,8 +1783,8 @@ fn branch_writes(
             (!accept.is_empty() && branch_writes(function, &accept, local))
                 || (!reject.is_empty() && branch_writes(function, &reject, local))
         }
-        naga::Statement::Block(inner) => {
-            !inner.is_empty() && branch_writes(function, &inner, local)
+        naga::Statement::Block(inner_block) => {
+            !inner_block.is_empty() && branch_writes(function, &inner_block, local)
         }
         naga::Statement::Loop { body, .. } => {
             !body.is_empty() && branch_writes(function, &body, local)
@@ -1815,8 +1836,8 @@ impl Shape {
 fn shape_of_type(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Shape {
     match &module.types[ty].inner {
         naga::TypeInner::Scalar(_) => Shape::Scalar,
-        naga::TypeInner::Vector { size, .. } => Shape::Vector(size_count(*size)),
-        naga::TypeInner::Matrix { rows, .. } => Shape::Matrix(size_count(*rows)),
+        naga::TypeInner::Vector { size, .. } => Shape::Vector(component_count(*size)),
+        naga::TypeInner::Matrix { rows, .. } => Shape::Matrix(component_count(*rows)),
         _ => Shape::Other,
     }
 }
@@ -1844,7 +1865,7 @@ fn is_runtime_type(name: &str) -> bool {
 }
 
 /// The runtime type a matrix size is held in.
-fn matrix_name(columns: naga::VectorSize) -> &'static str {
+fn matrix_type_name(columns: naga::VectorSize) -> &'static str {
     match columns {
         naga::VectorSize::Quad => "Mat4",
         _ => "Mat3",
@@ -1853,13 +1874,13 @@ fn matrix_name(columns: naga::VectorSize) -> &'static str {
 
 /// The name a WGSL identifier has in Rust: generated code keeps the source's
 /// names, but a local is written in the language's own case.
-fn rust_name(name: &str) -> String {
+fn to_rust_name(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
 /// The first word of a `Debug` rendering, which is what an unsupported
 /// construct is named after in the message.
-fn case_name(text: &str) -> String {
+fn variant_name(text: &str) -> String {
     text.split(['{', '(', ' '])
         .next()
         .unwrap_or_default()
@@ -1875,7 +1896,7 @@ fn literal_text(literal: naga::Literal) -> Result<String, String> {
         naga::Literal::U32(value) => format!("{value}_u32"),
         naga::Literal::I32(value) => format!("{value}_i32"),
         naga::Literal::Bool(value) => format!("{value}"),
-        other => format!("the {} literal", case_name(&format!("{other:?}"))),
+        other => format!("the {} literal", variant_name(&format!("{other:?}"))),
     };
     if text.starts_with("the ") {
         return Err(format!("the emitter does not cover {text}"));
@@ -1909,7 +1930,7 @@ fn binary_operator(operator: naga::BinaryOperator) -> Result<&'static str, Strin
 }
 
 /// How many components a vector size has.
-fn size_count(size: naga::VectorSize) -> usize {
+fn component_count(size: naga::VectorSize) -> usize {
     match size {
         naga::VectorSize::Bi => 2,
         naga::VectorSize::Tri => 3,
@@ -1918,7 +1939,7 @@ fn size_count(size: naga::VectorSize) -> usize {
 }
 
 /// The runtime type a vector size is held in.
-fn vec_name(size: naga::VectorSize) -> &'static str {
+fn vector_type_name(size: naga::VectorSize) -> &'static str {
     match size {
         naga::VectorSize::Bi => "Vec2",
         naga::VectorSize::Tri => "Vec3",
@@ -1988,7 +2009,7 @@ mod tests {
     }
 
     /// The fragment stage reads interpolated varyings, so part of it runs per
-    /// pixel and nothing in it runs less often than a draw.
+    /// pixel and none of it runs per vertex.
     #[test]
     fn the_fragment_stage_runs_per_pixel() {
         let program = Program::parse(
@@ -2055,21 +2076,21 @@ mod tests {
             &read("builtin_shaders/unlit_fragment.wgsl"),
         )
         .expect("the default vertex stage");
-        let camera = program
+        let camera_block = program
             .structs
             .iter()
             .find(|layout| layout.name == "CameraParams_std140_0")
             .expect("the camera block");
         assert!(
-            camera
+            camera_block
                 .members
                 .iter()
                 .any(|(name, rust)| name == "camera_view_projection_0" && rust == "Mat4"),
-            "the view-projection member is not a matrix: {camera:?}"
+            "the view-projection member is not a matrix: {camera_block:?}"
         );
         assert!(
-            camera.members.iter().any(|(_, rust)| rust == "Vec3"),
-            "the camera block holds no vector: {camera:?}"
+            camera_block.members.iter().any(|(_, rust)| rust == "Vec3"),
+            "the camera block holds no vector: {camera_block:?}"
         );
     }
 
@@ -2227,7 +2248,7 @@ mod tests {
         );
     }
 
-    /// The fragment stage the walk writes, included so it must compile.
+    /// The lit shader's module, included so it must compile.
     #[allow(dead_code)]
     mod generated_lit {
         include!("../../shader_generated/generated/lambert.rs");
@@ -2265,9 +2286,9 @@ fn fs_main(@builtin(position) position_0 : vec4<f32>) -> PixelOutput_0 {
         );
     }
 
-    /// The generated fragment computes a picture: a white texel, an unpainted
-    /// tint and no fog comes back white and opaque, which only holds if the
-    /// walk placed every statement right.
+    /// The generated fragment computes a picture. A white texel, an unpainted
+    /// tint and no fog come back white and opaque, which only holds if the walk
+    /// placed every statement right.
     #[test]
     fn the_generated_fragment_computes() {
         use pill_shader_runtime::{Mat4, Texture2d, Vec2, Vec3, Vec4};
@@ -2310,9 +2331,9 @@ fn fs_main(@builtin(position) position_0 : vec4<f32>) -> PixelOutput_0 {
         assert_eq!(output.output_0.w, 1.0);
     }
 
-    /// The generated vertex stage places a vertex: with the model and the view
-    /// projection at the identity, a position arrives as itself and as its own
-    /// clip position, and the varyings carry the attributes through.
+    /// The generated vertex stage places a vertex. With the model matrix and
+    /// the view projection at the identity, a position arrives as itself and as
+    /// its own clip position, and the varyings carry the attributes through.
     #[test]
     fn the_generated_vertex_places_a_vertex() {
         use pill_shader_runtime::{Mat4, Vec2, Vec3, Vec4};

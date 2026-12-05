@@ -13,13 +13,13 @@
 //!
 //! # Design
 //!
-//! One type serves uploaded assets, offscreen passes, and depth because every
+//! One type serves uploaded assets, offscreen passes, and depth, because every
 //! consumer needs the same three handles. The three constructors differ only
-//! in how they describe the texture and its sampler; uploading an asset's
-//! texels is the one extra step. The calls wgpu validates - creating the
-//! texture, the upload and creating the sampler - go through
-//! `capturing_validation`, so a refusal it can wait for comes back as an error
-//! the caller reports against this resource, instead of a log line from the
+//! in how they describe the texture and its sampler. Uploading an asset's
+//! texels is the one extra step. The calls wgpu validates are creating the
+//! texture, the upload and creating the sampler, and all three go through
+//! `capturing_validation`. So a refusal the device reports comes back as an
+//! error the caller can name this resource in, instead of a log line from the
 //! device's uncaptured-error handler.
 
 // Current crate
@@ -52,8 +52,8 @@ pub struct RendererTexture {
     /// The shape the view was created with: a 2D image, or a cube.
     ///
     /// A texture slot declares the same shape. Binding a texture to a slot
-    /// that wants the other shape is refused with both names, instead of
-    /// failing later in wgpu's own validation message.
+    /// that wants the other shape is refused with the owner and the slot
+    /// named, instead of failing later in wgpu's own validation message.
     pub view_dimension: wgpu::TextureViewDimension,
 }
 
@@ -169,8 +169,8 @@ impl RendererTexture {
         // Step 5: Create the sampler. Magnification and minification both
         // filter linearly, so a texel is blended in either direction. The
         // texture has no mip levels, so the mipmap filter never applies.
-        // Images tile in both directions; a panorama repeats around its seam
-        // and stops at its poles; a cube's faces stop at their own edges,
+        // Images tile in both directions. A panorama repeats around its seam
+        // and stops at its poles. A cube's faces stop at their own edges,
         // where the hardware crosses to the next face.
         let (address_u, address_v) = match texture_type {
             TextureType::Equirect => (wgpu::AddressMode::Repeat, wgpu::AddressMode::ClampToEdge),
@@ -188,8 +188,8 @@ impl RendererTexture {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                // Both clamps are required by wgpu's validation even when the
-                // texture has a single mip level.
+                // Both level-of-detail clamps sit far past the single mip
+                // level, so they never limit a lookup.
                 lod_min_clamp: 0.0,
                 lod_max_clamp: 100.0,
                 ..Default::default()
@@ -207,10 +207,9 @@ impl RendererTexture {
 
     /// An offscreen colour target: written by one pass, read by the next.
     ///
-    /// The caller picks the format because a chain that ends in tonemapping
-    /// has to carry the range the scene produced until its last step. A
-    /// format that cannot hold that range clips the picture on the way
-    /// through.
+    /// The caller picks the format because the chain has to carry the range
+    /// the scene produced until its tonemapping step. A format that cannot
+    /// hold that range clips the picture on the way through.
     ///
     /// # Errors
     ///
@@ -361,10 +360,14 @@ impl RendererTexture {
 
 /// Turns a captured wgpu failure into an error naming the texture and the
 /// stage of its creation that failed.
-fn texture_failure(name: Option<&str>, stage: &str, detail: String) -> crate::error::RendererError {
+fn texture_failure(
+    name: Option<&str>,
+    creation_stage: &str,
+    detail: String,
+) -> crate::error::RendererError {
     crate::error::RendererError::Other {
         detail: format!(
-            "texture `{}` failed at {stage}: {detail}",
+            "texture `{}` failed at {creation_stage}: {detail}",
             name.unwrap_or("<unnamed>")
         ),
     }

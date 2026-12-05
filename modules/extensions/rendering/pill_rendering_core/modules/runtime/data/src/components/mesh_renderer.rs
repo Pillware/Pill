@@ -8,9 +8,10 @@
 //!
 //! # Design
 //!
-//! Shared and persistable: the managed mirror binds the same two handles, and
-//! the reload migration keeps their values. The shared name is pinned rather
-//! than derived from the module path; see [`crate::components`].
+//! The component is shared and persistable: the C# mirror binds the same two
+//! handles, and the reload migration keeps their values. The shared name is
+//! pinned rather than left to the derive, which builds it from the crate's
+//! name; see [`crate::components`].
 
 // External crates
 use pill_engine::{component, Handle, World};
@@ -55,8 +56,8 @@ impl MeshRendererComponentBuilder {
 
 /// What an entity draws: a mesh paired with the material that shades it.
 ///
-/// The renderer's post-update `rendering` system collects every entity
-/// carrying this component and emits one instance for each pair whose handles
+/// The renderer's post-update `rendering` system collects every entity that
+/// carries this component, then adds one instance for each whose two handles
 /// still resolve in the asset manager. A dangling handle therefore draws
 /// nothing instead of failing the frame.
 #[component(
@@ -67,9 +68,9 @@ impl MeshRendererComponentBuilder {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeshRendererComponent {
-    /// Mesh this entity draws.
+    /// The mesh this entity draws with.
     pub mesh: Handle<Mesh>,
-    /// Material its instances are shaded with; each batch takes its pipeline
+    /// The material that shades those instances. Each batch takes its pipeline
     /// from this material's shader.
     pub material: Handle<Material>,
 }

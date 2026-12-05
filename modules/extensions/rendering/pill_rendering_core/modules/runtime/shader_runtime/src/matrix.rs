@@ -11,15 +11,15 @@
 //!
 //! WGSL's `mul(m, v)` is the linear combination of the matrix's columns,
 //! weighted by the vector's components: `m[0] * v.x + m[1] * v.y + ...`. The
-//! order matters both for the result and for the bits - the terms are added
-//! left to right - so the loops here walk the columns in order rather than
+//! order matters for the result and for the bits, because the terms are added
+//! left to right, so each product below adds the columns in order instead of
 //! pairing them.
 //!
-//! A transpose is not stored: a shader that wants `mul(v, m)` writes the same
-//! loop over rows, which is why the function that does it is documented next to
-//! the column one. A shader that asks for `transpose` or `inverse` outright - the
-//! built-in vertex stage builds its normal matrix that way - gets them as
-//! functions, since there is no other way to say it.
+//! A transpose is not stored: a shader that wants `mul(v, m)` gets the same sum
+//! over rows, which is why that function sits next to the column one. When a
+//! shader asks for `transpose` or `inverse` outright, it gets a function for it.
+//! The built-in vertex stage builds its normal matrix that way: it inverts the
+//! model matrix's 3x3 part and transposes the result.
 
 // Current crate
 use crate::vec::{Vec3, Vec4};
@@ -57,9 +57,9 @@ impl Mat3 {
         self.columns[0] * vector.x + self.columns[1] * vector.y + self.columns[2] * vector.z
     }
 
-    /// `v * m`, as a shader writes a vertex by a matrix: component `j` of the
-    /// result is column `j` of `m` dotted with the vector, which is
-    /// `transpose(m) * v`. A shader that wrote `mul(v, m)` gets this.
+    /// `v * m`, the order a shader uses to transform a vertex by a matrix:
+    /// component `j` of the result is column `j` of `m` dotted with the vector,
+    /// which is `transpose(m) * v`. A shader that wrote `mul(v, m)` gets this.
     pub fn mul_row_vec(&self, vector: Vec3) -> Vec3 {
         let [first, second, third] = self.columns;
         Vec3::new(
@@ -91,12 +91,12 @@ impl Mat3 {
     /// The matrix that undoes this one, or the identity when it has none.
     ///
     /// The built-in vertex stage inverts the model matrix's rotation to carry
-    /// normals into world space, and does the same thing: a matrix whose
-    /// determinant is too close to zero is not invertible, so a shader that asks
-    /// anyway gets the identity rather than a matrix of infinities.
+    /// normals into world space, and falls back the same way: a matrix whose
+    /// determinant is too close to zero has no inverse, so a shader that asks for
+    /// one gets the identity instead of a matrix of infinities.
     pub fn inverse(&self) -> Self {
         let [first, second, third] = self.columns;
-        // The elements by row and column, which is how the adjugate below reads.
+        // The nine elements by row, then by column, for the determinant and cofactors below.
         let (a, b, c) = (first.x, second.x, third.x);
         let (d, e, f) = (first.y, second.y, third.y);
         let (g, h, i) = (first.z, second.z, third.z);
@@ -252,8 +252,9 @@ mod tests {
         assert_eq!(Mat4::identity().mul_mat(&matrix), matrix);
     }
 
-    /// Transposing swaps the rows for the columns, so `v * m` becomes `m * v`
-    /// and doing it twice gives the matrix back.
+    /// Transposing swaps the rows for the columns, so a product with a row
+    /// vector becomes one with a column vector, and doing it twice gives the
+    /// matrix back.
     #[test]
     fn transpose_swaps_rows_and_columns() {
         let matrix = Mat3::from_columns([
@@ -270,8 +271,9 @@ mod tests {
         assert_eq!(transposed.mul_vec(vector), matrix.mul_row_vec(vector));
     }
 
-    /// A rotation and a scale are undone by their inverse, which is what the
-    /// vertex stage uses it for; a matrix with no inverse gives the identity.
+    /// A rotation and a scale are undone by their inverse, which is why the
+    /// vertex stage inverts matrices at all. A matrix with no inverse gives the
+    /// identity.
     #[test]
     fn the_inverse_undoes_the_matrix() {
         let rotation = Mat3::from_columns([

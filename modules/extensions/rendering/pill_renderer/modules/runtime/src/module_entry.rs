@@ -2,9 +2,11 @@
 //!
 //! # Responsibilities
 //!
-//! - Export `pill_renderer_attach`, which builds a renderer on a window that
-//!   the host describes as [`RawWindowData`], and `pill_renderer_detach`,
-//!   which drops that renderer inside this image.
+//! - Provide `attach_to_window`, which builds a renderer on the window the
+//!   host describes as [`RawWindowData`], and `detach_backend`, which drops
+//!   that renderer inside this image. The exported `pill_renderer_attach` and
+//!   `pill_renderer_detach` come from `__pill_renderer_entry_points!`, which
+//!   calls these two.
 //! - Keep panics and failures from crossing the C boundary: both exports catch
 //!   unwinds, and an attach that fails is logged here and returns null.
 //!
@@ -70,12 +72,12 @@ pub unsafe extern "C" fn attach_to_window(
     // SAFETY: the pointer is not null and the contract above says it points at
     // a valid `RawWindowData`. The value is `Copy`, so the read copies plain
     // handle numbers and allocates nothing.
-    let window = unsafe { *window };
+    let window_data = unsafe { *window };
     let attach_attempt = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: the contract above has the caller keep the window alive
         // until detach, which happens after the renderer built here is
         // dropped.
-        unsafe { Renderer::new(window, width, height) }
+        unsafe { Renderer::new(window_data, width, height) }
     }));
     // Step 3: Hand the renderer back as an opaque pointer, or log the failure
     // and return null.

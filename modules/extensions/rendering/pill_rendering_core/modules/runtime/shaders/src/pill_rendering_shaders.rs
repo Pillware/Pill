@@ -1,9 +1,11 @@
-//! The shader sources both renderers draw with.
+//! The HLSL shader sources the engine's shaders are built from, and the cooked
+//! WGSL the GPU renderer embeds.
 //!
 //! # Responsibilities
 //!
-//! - Own the shader tree under `res/shaders/`: the shared headers, the simple
-//!   and PBR lit stages, the post-processing stages and the skybox stages.
+//! - Own the shader tree under `res/shaders/`: the shared headers, the built-in
+//!   material stages, the simple and PBR lit stages, the post-processing stages
+//!   and the skybox stages.
 //! - Declare that root with the asset store, so a built-in shader is imported
 //!   by the path it lives at exactly as a project's shader is.
 //! - Expose the cooked WGSL the GPU renderer embeds, behind the `wgsl` feature.
@@ -16,10 +18,11 @@
 //! find its shaders, and the data crate stays free of them: it ships no
 //! shaders and never links wgpu.
 //!
-//! A device build links this crate without the `wgsl` feature. It then embeds
-//! nothing and needs no `slangc`: the shaders it draws are generated code
-//! committed elsewhere. The GPU renderer and the development host turn the
-//! feature on.
+//! The `wgsl` feature decides whether the tree is cooked and the stages
+//! embedded: the GPU renderer turns it on, and the development host with it.
+//! Without the feature the crate embeds no shader text and needs no `slangc`.
+//! The software renderer, which draws the generated Rust shaders from
+//! `pill_shader_generated`, does not link this crate at all.
 //!
 //! The root is declared rather than guessed: `declare_crate_roots` names it
 //! and every file this crate promises to ship, so a file that went missing
@@ -89,14 +92,17 @@ const COOKED_STAGE_EXTENSION: &str = "wgsl";
 
 /// One cooked WGSL stage: where it lives relative to `res/`, and its text.
 ///
-/// The path lets a runtime reload find the file again; the text is what a
-/// renderer embeds when it builds a stand-in shader before a store exists.
+/// The path is what the shader hot reload matches an edited file against; the
+/// text is the copy this crate's build embedded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CookedStage {
     /// Path relative to this crate's `res/`, which is also the stage's asset
     /// path, e.g. `shaders/pbr_pipeline/pbr_fragment.wgsl`.
     pub relative_path: &'static str,
     /// The file's text as `include_str!` embedded it when the crate was built.
+    ///
+    /// The test at the bottom of this file compares it with the file on disk,
+    /// so a stale embed does not go unnoticed.
     pub source: &'static str,
 }
 
@@ -153,7 +159,7 @@ cooked_stage!(
 
 #[cfg(feature = "wgsl")]
 cooked_stage!(
-    /// The lens (vignette and chromatic aberration) fragment stage.
+    /// The lens (distortion, chromatic aberration and vignette) fragment stage.
     pub LENS_FRAGMENT, "shaders/post_processing/lens_fragment.wgsl"
 );
 
@@ -207,7 +213,8 @@ cooked_stage!(
 #[cfg(feature = "wgsl")]
 pub mod pipelines;
 
-/// The uniform-block layouts the shaders read, shared by both renderers.
+/// The uniform-block layouts the shaders read, mirrored from their HLSL
+/// headers.
 pub mod layouts;
 
 // =============================================================================
@@ -217,14 +224,13 @@ pub mod layouts;
 /// The `res` directory of this crate, where the sources and the cooked stages
 /// live.
 ///
-/// A test reads the same files a running module reads, and a caller that has
-/// to resolve a path the store answers by name uses this instead of repeating
-/// the layout.
+/// A program or a test that needs a file under `res/` joins it here, so the
+/// directory's layout is written once.
 pub fn resources_directory() -> PathBuf {
     Path::new(RESOURCES_DIRECTORY).to_path_buf()
 }
 
-/// Declares the read-only root this crate's shaders live under, then returns.
+/// Declares the read-only asset root this crate's shaders live under.
 ///
 /// A renderer calls this while it registers, beside the data crate's own
 /// `declare_crate_roots`, so the store answers `shaders/...` by path for the
@@ -239,7 +245,9 @@ pub fn resources_directory() -> PathBuf {
 /// # Panics
 ///
 /// Panics when `res` exists but one of the files this crate promises to ship
-/// is missing; the message names the module and the path.
+/// is missing; the message names the module and the path. It passes on the same
+/// panic from `pill_rendering::declare_crate_roots` when a file in the data
+/// crate's tree is missing.
 pub fn declare_crate_roots() {
     let resources_directory = Path::new(RESOURCES_DIRECTORY);
     if resources_directory.is_dir() {

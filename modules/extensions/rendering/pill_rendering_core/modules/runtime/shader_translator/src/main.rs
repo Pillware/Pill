@@ -1,5 +1,5 @@
-//! The translator's commands: what one project asks of one target, and the Rust
-//! one of its shaders generates.
+//! The translator's two commands: one says what a project asks of a build
+//! target, the other writes the Rust that one shader generates.
 //!
 //! # Responsibilities
 //!
@@ -14,26 +14,26 @@
 //!
 //! # Design
 //!
-//! One binary, three callers: the shipping build runs the check before it
-//! compiles and stops on a non-zero exit, the editor runs the same check on
-//! save, and the bundle build runs `emit` for each shader the plan keeps. There
-//! is no second implementation of the answer, which is what keeps the build,
-//! the editor and the device from disagreeing.
+//! The shipping build runs the check before it compiles and stops on a non-zero
+//! exit, then runs `emit` for each shader the plan keeps. Both steps call this
+//! one binary, so the answer is worked out in one place and the build, the
+//! editor and the device have nothing else to disagree with.
 //!
-//! The exit codes are the contract: 0 when everything runs as written or is
-//! degraded, 1 when the target refuses something, 2 when the command itself
-//! cannot run (a missing target, an unreadable file) - which a build must also
-//! treat as a failure, because a check that could not run is not a pass.
+//! The exit codes are the contract. 0 means everything runs as written or is
+//! degraded. 1 means the target refuses something. 2 means the command itself
+//! could not run, because the target was missing or a file would not read. A
+//! build must treat 2 as a failure too, because a check that could not run is
+//! not a pass.
 
 // Standard library
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Exit code for a project the target refuses.
-const REFUSED: u8 = 1;
+const REFUSED_EXIT_CODE: u8 = 1;
 
 /// Exit code for a command that could not do its work.
-const FAILED: u8 = 2;
+const FAILED_EXIT_CODE: u8 = 2;
 
 /// The usage text, printed for `--help` and for a command it cannot read.
 const USAGE: &str = "\
@@ -60,7 +60,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(message) => {
             eprintln!("{message}");
-            ExitCode::from(FAILED)
+            ExitCode::from(FAILED_EXIT_CODE)
         }
     }
 }
@@ -69,38 +69,43 @@ fn main() -> ExitCode {
 ///
 /// # Errors
 ///
-/// Returns a message when the command cannot do its work: the arguments do not
-/// name a command, the project has no such target, or a file does not read.
+/// Returns a message when the command cannot do its work. That happens when the
+/// arguments name no command, when the project has no such target, or when a
+/// file does not read.
 fn run(arguments: &[String]) -> Result<u8, String> {
     if arguments.is_empty() || arguments.iter().any(|argument| argument == "--help") {
         print!("{USAGE}");
-        return Ok(if arguments.is_empty() { FAILED } else { 0 });
+        return Ok(if arguments.is_empty() {
+            FAILED_EXIT_CODE
+        } else {
+            0
+        });
     }
     let Some(command) = arguments.first() else {
         print!("{USAGE}");
-        return Ok(FAILED);
+        return Ok(FAILED_EXIT_CODE);
     };
     match command.as_str() {
         "check" => {}
         "emit" => return emit(arguments),
         other => return Err(format!("`{other}` is not a command\n\n{USAGE}")),
     }
-    let project = value_of(arguments, "--project").ok_or("`check` needs --project <dir>")?;
+    let project_root = flag_value(arguments, "--project").ok_or("`check` needs --project <dir>")?;
     let target_name =
-        value_of(arguments, "--target").ok_or("`check` needs --target <frontend>[.<name>]")?;
-    let plan = value_of(arguments, "--plan").map(PathBuf::from);
-    check(Path::new(&project), &target_name, plan.as_deref())
+        flag_value(arguments, "--target").ok_or("`check` needs --target <frontend>[.<name>]")?;
+    let plan_path = flag_value(arguments, "--plan").map(PathBuf::from);
+    check(Path::new(&project_root), &target_name, plan_path.as_deref())
 }
 
-/// The value of `--flag value` or `--flag=value` in `arguments`.
-fn value_of(arguments: &[String], flag: &str) -> Option<String> {
-    let mut values = arguments.iter();
-    while let Some(argument) = values.next() {
-        if let Some(value) = argument.strip_prefix(&format!("{flag}=")) {
+/// Returns the value of `--flag value` or `--flag=value` in `arguments`.
+fn flag_value(arguments: &[String], flag_name: &str) -> Option<String> {
+    let mut remaining_arguments = arguments.iter();
+    while let Some(argument) = remaining_arguments.next() {
+        if let Some(value) = argument.strip_prefix(&format!("{flag_name}=")) {
             return Some(value.to_string());
         }
-        if argument == flag {
-            return values.next().cloned();
+        if argument == flag_name {
+            return remaining_arguments.next().cloned();
         }
     }
     None
@@ -113,42 +118,48 @@ fn value_of(arguments: &[String], flag: &str) -> Option<String> {
 /// Returns a message when a stage does not read, when the walk does not cover
 /// the shader, or when the module does not write.
 fn emit(arguments: &[String]) -> Result<u8, String> {
-    let name = value_of(arguments, "--name").ok_or("`emit` needs --name <shader>")?;
-    let vertex_path = value_of(arguments, "--vertex").ok_or("`emit` needs --vertex <file>")?;
+    let shader_name = flag_value(arguments, "--name").ok_or("`emit` needs --name <shader>")?;
+    let vertex_path = flag_value(arguments, "--vertex").ok_or("`emit` needs --vertex <file>")?;
     let fragment_path =
-        value_of(arguments, "--fragment").ok_or("`emit` needs --fragment <file>")?;
-    let vertex =
+        flag_value(arguments, "--fragment").ok_or("`emit` needs --fragment <file>")?;
+    let vertex_wgsl =
         std::fs::read_to_string(&vertex_path).map_err(|error| format!("{vertex_path}: {error}"))?;
-    let fragment = std::fs::read_to_string(&fragment_path)
+    let fragment_wgsl = std::fs::read_to_string(&fragment_path)
         .map_err(|error| format!("{fragment_path}: {error}"))?;
-    let module = pill_shader_translator::emit_shader_module(&name, &vertex, &fragment)?;
-    match value_of(arguments, "--out") {
+    let module_source =
+        pill_shader_translator::emit_shader_module(&shader_name, &vertex_wgsl, &fragment_wgsl)?;
+    match flag_value(arguments, "--out") {
         Some(path) => {
-            std::fs::write(&path, module).map_err(|error| format!("{path}: {error}"))?;
+            std::fs::write(&path, module_source).map_err(|error| format!("{path}: {error}"))?;
         }
-        None => print!("{module}"),
+        None => print!("{module_source}"),
     }
     Ok(0)
 }
 
 /// Runs the check for one project and target, printing its report.
-fn check(project: &Path, target_name: &str, plan_path: Option<&Path>) -> Result<u8, String> {
-    let target = pill_shader_translator::check::target_limits(project, target_name)?;
+///
+/// # Errors
+///
+/// Returns a message when the target's settings do not resolve, when the project
+/// cannot be scanned, or when the resolved plan cannot be serialized or written.
+fn check(project_root: &Path, target_name: &str, plan_path: Option<&Path>) -> Result<u8, String> {
+    let target = pill_shader_translator::check::target_limits(project_root, target_name)?;
     let resolution = target.profile.max_resolution;
-    let scan = pill_shader_translator::check::scan(project, resolution)?;
+    let scan = pill_shader_translator::check::scan(project_root, resolution)?;
     for note in &scan.notes {
         println!("note: {note}");
     }
-    let result = target.limits().check(target_name, &scan.requirements);
-    print!("{}", result.report);
+    let check_result = target.limits().check(target_name, &scan.requirements);
+    print!("{}", check_result.report);
     if let Some(path) = plan_path {
-        let json = serde_json::to_string_pretty(&result.plan)
+        let plan_json = serde_json::to_string_pretty(&check_result.plan)
             .map_err(|error| format!("the resolved plan does not serialize: {error}"))?;
-        std::fs::write(path, json)
+        std::fs::write(path, plan_json)
             .map_err(|error| format!("{} does not write: {error}", path.display()))?;
     }
-    Ok(if result.report.is_refused() {
-        REFUSED
+    Ok(if check_result.report.is_refused() {
+        REFUSED_EXIT_CODE
     } else {
         0
     })
