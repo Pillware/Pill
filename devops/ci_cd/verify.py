@@ -474,6 +474,7 @@ STEPS: List[Step] = [
         "Theme pipeline suite (the game UI's theme, end to end)",
         [[PYTHON, "devops/tests/run_all.py", "--only", "test_ui_theme.py"]],
         working_directory=REPOSITORY_ROOT,
+        quick=True,
     ),
     # The example's committed render chain: the windowed host runs
     # `devops/tests/projects/native`, whose `init` loads `res/pipelines/main.pipeline`
@@ -485,6 +486,7 @@ STEPS: List[Step] = [
         "Render chain suite (a committed .pipeline runs the frame)",
         [[PYTHON, "devops/tests/run_all.py", "--only", "test_render_chains.py"]],
         working_directory=REPOSITORY_ROOT,
+        quick=True,
     ),
     # The project's own shader: the windowed host cooks a source that has no
     # cooked output, then re-cooks, reimports and rebuilds it after an edit.
@@ -496,6 +498,7 @@ STEPS: List[Step] = [
         "Project shader recompile suite (an edited .hlsl reaches the GPU)",
         [[PYTHON, "devops/tests/run_all.py", "--only", "test_shader_recompile.py"]],
         working_directory=REPOSITORY_ROOT,
+        quick=True,
     ),
     # A resource that declares its layout: kept across an edit to a file it does
     # not declare, dropped through the retiring image and rebuilt when the file
@@ -507,6 +510,7 @@ STEPS: List[Step] = [
         "Resource layout fingerprint suite (kept, dropped and rebuilt across a reload)",
         [[PYTHON, "devops/tests/run_all.py", "--only", "test_resource_layout_fingerprint.py"]],
         working_directory=REPOSITORY_ROOT,
+        quick=True,
     ),
     # A manager's settings file: created from the manager's own defaults, applied
     # at startup, re-applied live when edited, and refused when the document does
@@ -516,6 +520,7 @@ STEPS: List[Step] = [
         "Manager settings suite (created, applied live, kept across a reload)",
         [[PYTHON, "devops/tests/run_all.py", "--only", "test_manager_settings.py"]],
         working_directory=REPOSITORY_ROOT,
+        quick=True,
     ),
     # The three startup switches: each one is read once, so the suite starts
     # the host four times - all on, then with reloading, patching and asset
@@ -527,6 +532,7 @@ STEPS: List[Step] = [
         "Host switches suite (each switch stops what it names)",
         [[PYTHON, "devops/tests/run_all.py", "--only", "test_host_switches.py"]],
         working_directory=REPOSITORY_ROOT,
+        quick=True,
     ),
     # The end-to-end editor lane: the real executable, driven through its
     # scripted channel. Order is the whole point. The host-tier revision suite
@@ -553,6 +559,7 @@ STEPS: List[Step] = [
             # into an unmapped generation breaks.
             [PYTHON, "../devops/tests/run_all.py", "--only", "test_editor_reload_eviction.py"],
         ],
+        quick=True,
     ),
 ]
 
