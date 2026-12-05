@@ -1,37 +1,40 @@
-//! Development shader reload, host half: watch a shader source tree, re-cook
-//! edits, and queue the results.
+//! Development shader reload, host half. Watches a shader source tree, cooks
+//! it again when a file changes, and queues the results for the main thread.
 //!
 //! # Responsibilities
 //!
-//! - Watch one tree for HLSL edits, wait for a burst of events to stop
-//!   (debounce), and then cook the whole tree with
-//!   [`pill_assets::cook_shader_tree`]. That is the same routine the data
-//!   crate's build script runs, so both produce the same outputs.
+//! - Watch one tree for HLSL edits, wait until a burst of events stops
+//!   (debounce), then cook the whole tree with
+//!   [`pill_assets::cook_shader_tree_with_include_directories`]. The renderer's
+//!   shader crate runs [`pill_assets::cook_shader_tree`] in its build script,
+//!   the same cook without the caller's extra header directories, so both
+//!   produce the same outputs for that tree.
 //! - Queue every output whose text changed as a [`CookedShader`] for the main
-//!   thread, with both the output's and its source's path.
+//!   thread, with the path of the output and the path of its source.
 //!
 //! # Design
 //!
-//! Two trees are watched with this worker: the renderer data crate's `res/`,
-//! whose outputs the data crate's own export applies to the shaders built
-//! from that tree, and the project's `res`, whose outputs are
-//! read by the shader asset's import and therefore only need the asset to be
-//! reimported.
+//! This worker watches two trees. The first is the `res/` of the crate that
+//! holds the renderer's shader sources: the renderer module's export writes
+//! its outputs into the shader assets built from that tree. The second is the
+//! project's `res`, whose outputs are read by the shader asset's import, so
+//! only the asset has to be reimported.
 //!
-//! The worker thread runs only host code and `slangc`, never inside a module
-//! image, so a data crate reload can swap the image at any time. The main
-//! thread hands the queue over at the frame boundary, after the reloads, using
-//! the export of the data generation that is current at that moment.
+//! The worker thread runs only host code and `slangc`. It never runs inside a
+//! module image, so a data crate reload can swap the image at any time. The
+//! main thread takes the queue at the frame boundary, after the reloads, and
+//! looks the export up in the renderer generation that is current at that
+//! moment.
 //!
 //! Cooking writes only stale outputs, so editing a header makes every source
-//! stale again. A cook that fails is logged and queues nothing, so the shaders
-//! already loaded keep drawing. What gets queued is every output whose text
-//! differs from the last text the worker saw for it, not only the outputs this
-//! cook rebuilt. The renderer's build script runs the same cook, so it can
-//! reach an edited source first; the worker then finds nothing stale, yet the
-//! edit still has to reach the running world. Only `.hlsl` events count. The
-//! cooked `.wgsl` files sit beside the sources and would otherwise feed back
-//! in as edits.
+//! stale again. A failed cook is logged and queues nothing, so the shaders
+//! that are already loaded keep drawing. The worker queues every output whose
+//! text differs from the last text it saw for that output, not only the
+//! outputs this cook rebuilt. The renderer's build script runs the same cook
+//! and can therefore reach an edited source first. The worker then finds
+//! nothing stale, but the edit still has to reach the running world. Only
+//! `.hlsl` events count, because the cooked `.wgsl` files sit beside the
+//! sources and would otherwise feed back in as edits.
 
 // Standard library
 use std::collections::HashMap;
@@ -51,8 +54,8 @@ use super::shared::{is_relevant_event, spawn_settled_watcher, WatcherLabels};
 // Constants
 // =============================================================================
 
-/// Extension of the source files whose edits start a cook.
-const SOURCE_EXTENSION: &str = "hlsl";
+/// Extension of the shader source files whose edits start a cook.
+const SHADER_SOURCE_EXTENSION: &str = "hlsl";
 
 // =============================================================================
 // Types
@@ -66,9 +69,10 @@ pub(crate) struct CookedShader {
     /// The shader asset's import reads the file beside this one, so a project
     /// shader is reimported by this path.
     pub(crate) source_relative_path: String,
-    /// The file relative to the watched tree, using `/` as the separator.
+    /// The cooked file's path relative to the watched tree, using `/` as the
+    /// separator.
     pub(crate) relative_path: String,
-    /// The file's new text.
+    /// The cooked file's new text.
     pub(crate) wgsl: String,
 }
 
@@ -81,14 +85,17 @@ pub(crate) struct ShaderWatcher {
 
 impl ShaderWatcher {
     /// Starts a worker thread that watches `shaders_directory` and cooks the
-    /// tree when an edit settles. `tree_label` names the tree in the log line
-    /// that announces the watch - the data crate's name, or the project.
-    /// `extra_include_directories` join every source's include path after the
-    /// tree's own: the project's watcher passes the loaded modules' header
-    /// directories, so a project shader can include a header a module ships.
+    /// tree once a burst of edits stops.
     ///
-    /// Returns `Ok(None)` when the directory does not exist: a tree with no
-    /// shaders has nothing to reload.
+    /// `tree_label` names the tree in the log line that announces the watch:
+    /// the renderer module's name, or the project's.
+    /// `extra_include_directories` are added to every source's include path
+    /// after the tree's own directories. The project's watcher passes the
+    /// header directories of the loaded modules, so a project shader can
+    /// include a header that a module ships.
+    ///
+    /// Returns `Ok(None)` when the directory does not exist, because a tree
+    /// with no shaders has nothing to reload.
     ///
     /// # Errors
     ///
@@ -104,9 +111,9 @@ impl ShaderWatcher {
             return Ok(None);
         }
 
-        // Step 1: Open the queue that carries cooked files to the main
-        // thread. It starts with the text the outputs have on disk now, so a
-        // file is queued only once its text differs from that.
+        // Step 1: Open the queue that carries cooked files to the main thread,
+        // and record the text each output has on disk now. A file is queued
+        // only once its text differs from that record.
         let (cooked_sender, cooked_shaders) = channel::<CookedShader>();
         info!(
             target: telemetry_target::HOT_RELOAD,
@@ -114,11 +121,11 @@ impl ShaderWatcher {
             directory = %shaders_directory.display(),
             "watching shader sources for edits"
         );
-        let mut known_outputs = read_output_texts(&shaders_directory);
+        let mut known_output_texts_by_path = read_output_texts(&shaders_directory);
 
         // Step 2: Start the shared watcher on the tree. It accepts only
-        // `.hlsl` files, and the last closure cooks the tree once per batch of
-        // edits and queues the outputs whose text changed.
+        // `.hlsl` files. Its callback cooks the tree once per batch of edits
+        // and queues the outputs whose text changed.
         spawn_settled_watcher(
             shaders_directory,
             WatcherLabels {
@@ -128,10 +135,10 @@ impl ShaderWatcher {
             is_relevant_event,
             is_shader_source,
             move |root, edited_paths| {
-                for shader in cook_edited_shaders(
+                for shader in cook_shader_tree_for_changed_outputs(
                     root,
                     &edited_paths,
-                    &mut known_outputs,
+                    &mut known_output_texts_by_path,
                     &extra_include_directories,
                 ) {
                     if cooked_sender.send(shader).is_err() {
@@ -158,17 +165,18 @@ impl ShaderWatcher {
 
 /// Whether an edited file is one a cook reads.
 ///
-/// Headers count as sources here: a header under an `include/` directory
-/// changes what every source that includes it cooks to, so an edit to one has
-/// to start a cook just as a stage source's edit does. The cooked `.wgsl`
-/// files are excluded, or the cook's own output would feed back in as an edit.
+/// Headers count as sources here. A header in an `include/` directory changes
+/// what every source that includes it cooks to, so an edit to a header has to
+/// start a cook just as an edit to a stage source does. The cooked `.wgsl`
+/// files are not accepted, or the cook's own output would start another cook.
 fn is_shader_source(path: &Path) -> bool {
     path.extension()
-        .is_some_and(|extension| extension == SOURCE_EXTENSION)
+        .is_some_and(|extension| extension == SHADER_SOURCE_EXTENSION)
 }
 
 /// Returns the text of every cooked `.wgsl` file under `shaders_directory`,
-/// keyed by path.///
+/// keyed by its path.
+///
 /// An output that cannot be read is left out, so the next cook queues it as
 /// changed.
 fn read_output_texts(shaders_directory: &Path) -> HashMap<PathBuf, String> {
@@ -195,35 +203,35 @@ fn read_output_texts(shaders_directory: &Path) -> HashMap<PathBuf, String> {
     output_texts_by_path
 }
 
-/// Cooks the tree after the edits in `edited_paths` settled, and returns every
-/// output whose text differs from `known_outputs`.
+/// Cooks the tree after a burst of edits, and returns every output whose text
+/// differs from `known_output_texts_by_path`.
 ///
-/// The texts that are returned are also recorded in `known_outputs`, so the
-/// same text is not queued twice. `edited_paths` is the batch of files whose
-/// events started the cook; it is only used for the count in the log line.
+/// The returned texts are also recorded in `known_output_texts_by_path`, so
+/// the same text is not queued twice. `edited_paths` holds the files whose
+/// events started the cook; it is used only for the count in the log line.
 /// `extra_include_directories` are the caller's header directories, which the
 /// cook searches after the tree's own.
 ///
-/// Every discovered source is compared, not only the outputs this cook
-/// rebuilt. The renderer's build script cooks the same tree, so it can reach
-/// an edited source first; the edit still has to reach the running world.
+/// Every discovered source is compared, not only the outputs this cook rebuilt.
+/// The renderer's build script cooks the same tree and can therefore reach an
+/// edited source first; the edit still has to reach the running world.
 ///
-/// A cook that fails is logged and returns nothing, so the running shaders
-/// keep the text they have.
-fn cook_edited_shaders(
+/// A failed cook is logged and returns nothing, so the running shaders keep the
+/// text they have.
+fn cook_shader_tree_for_changed_outputs(
     shaders_directory: &Path,
     edited_paths: &[PathBuf],
-    known_outputs: &mut HashMap<PathBuf, String>,
+    known_output_texts_by_path: &mut HashMap<PathBuf, String>,
     extra_include_directories: &[PathBuf],
 ) -> Vec<CookedShader> {
     // Step 1: Cook the tree. A failed cook queues nothing, so the shaders
     // already loaded keep drawing.
     let cook_started_at = Instant::now();
-    let report = match pill_assets::cook_shader_tree_with_include_directories(
+    let cook_report = match pill_assets::cook_shader_tree_with_include_directories(
         shaders_directory,
         extra_include_directories,
     ) {
-        Ok(report) => report,
+        Ok(cook_report) => cook_report,
         Err(error) => {
             warn!(
                 target: telemetry_target::HOT_RELOAD,
@@ -235,11 +243,12 @@ fn cook_edited_shaders(
 
     // Step 2: Queue every output whose text changed, in discovery order.
     let mut changed_shaders = Vec::new();
-    for source in &report.discovered_sources {
+    for source in &cook_report.discovered_sources {
         let output_path = source.with_extension("wgsl");
-        // A source a rule other than the WGSL one compiled - a ray tracing
-        // stage - has no WGSL to hand over: the module embeds its SPIR-V when
-        // it is built, so the watcher says so at debug and moves on.
+        // A source that the SPIR-V rule compiled instead of the WGSL rule (a
+        // ray tracing or compute stage) has no WGSL to hand over. The module
+        // embeds its SPIR-V at build time, so the watcher logs this at debug
+        // and moves on.
         if !output_path.is_file() && source.with_extension("spv").is_file() {
             debug!(
                 target: telemetry_target::HOT_RELOAD,
@@ -265,10 +274,10 @@ fn cook_edited_shaders(
                 continue;
             }
         };
-        if known_outputs.get(&output_path) == Some(&wgsl_text) {
+        if known_output_texts_by_path.get(&output_path) == Some(&wgsl_text) {
             continue;
         }
-        known_outputs.insert(output_path, wgsl_text.clone());
+        known_output_texts_by_path.insert(output_path, wgsl_text.clone());
         changed_shaders.push(CookedShader {
             source_relative_path,
             relative_path,
@@ -278,7 +287,7 @@ fn cook_edited_shaders(
     info!(
         target: telemetry_target::HOT_RELOAD,
         edited = edited_paths.len(),
-        recooked = report.rebuilt_outputs.len(),
+        recooked = cook_report.rebuilt_outputs.len(),
         changed = changed_shaders.len(),
         cook_ms = cook_started_at.elapsed().as_millis() as u64,
         "shader sources re-cooked"
@@ -310,13 +319,13 @@ mod tests {
     #[test]
     fn a_relative_path_uses_forward_slashes() {
         let root = Path::new("crate").join("res");
-        let output = root
+        let output_path = root
             .join("shaders")
             .join("pbr_pipeline")
             .join("pbr_fragment.wgsl");
 
         assert_eq!(
-            relative_path_from_root(&root, &output).as_deref(),
+            relative_path_from_root(&root, &output_path).as_deref(),
             Some("shaders/pbr_pipeline/pbr_fragment.wgsl")
         );
         assert_eq!(
@@ -337,9 +346,11 @@ mod tests {
 
     #[test]
     fn a_missing_directory_starts_no_watcher() {
-        let missing = std::env::temp_dir().join("pill_host_shader_watcher_missing_directory");
+        let missing_directory =
+            std::env::temp_dir().join("pill_host_shader_watcher_missing_directory");
 
-        let watcher = ShaderWatcher::spawn("test", missing, Vec::new()).expect("not an error");
+        let watcher =
+            ShaderWatcher::spawn("test", missing_directory, Vec::new()).expect("not an error");
 
         assert!(watcher.is_none());
     }

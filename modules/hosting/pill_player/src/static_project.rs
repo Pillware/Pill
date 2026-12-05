@@ -14,11 +14,11 @@
 //!
 //! # Design
 //!
-//! The dependency direction forces this shape. This crate cannot name the
-//! project crate, or every game would need its own player, so the crate that
-//! links both - the generated shipping bundle - passes the functions in. That
-//! also makes the set of linked modules visible at the call site. A shipping
-//! build wants exactly that: the bundle generator reads
+//! The dependency direction decides this shape. This crate cannot name the
+//! project crate, because then every game would need its own player, so the
+//! crate that links both - the generated shipping bundle - passes the functions
+//! in. That also makes the set of linked modules visible at the call site. A
+//! shipping build wants exactly that. The bundle generator reads
 //! `project_settings.yaml` while the binary is built, and the released binary
 //! holds what the generator baked in instead of reading a settings file.
 //!
@@ -27,11 +27,12 @@
 //! build that runs no C# links none of it.
 //!
 //! A linked entry point runs the same transaction as the macro-generated
-//! `pill_module_init` wrapper. `register_all_components` drains this artifact's
-//! `inventory` registry into the world first; skipping it fails as "my
-//! components do not exist" rather than as a link error. The wrapper also
-//! catches panics. Here there is no C ABI to unwind across, so a panic stays an
-//! ordinary Rust panic instead of becoming a status that hides the backtrace.
+//! `pill_module_init` wrapper. `register_all_components` registers this
+//! artifact's declared components in the world before the artifact's own code
+//! runs; without it, the build fails later, when a type cannot be found, instead
+//! of failing at link time. The wrapper also catches panics. Here there is no C
+//! ABI to unwind across, so a panic stays an ordinary Rust panic instead of
+//! becoming a status that hides the backtrace.
 
 // Standard library
 use std::any::Any;
@@ -75,13 +76,13 @@ pub struct StaticModule {
 /// This crate calls it once, after every extension has registered, and keeps
 /// what it returns until the engine is gone.
 pub trait ProjectBackend {
-    /// Register the project's systems and data with `engine`.
+    /// Registers the project's systems and data with `engine`.
     ///
     /// `exposed_component_names` are the components the extensions registered,
     /// in registration order, for a backend that binds them (the C# bridge
     /// gives managed code byte-level access to them). The returned guard holds
-    /// whatever must stay alive as long as the systems it registered - for C#,
-    /// the .NET runtime itself. Dropping it earlier would unload their code.
+    /// whatever must stay alive as long as the systems it registered live - for
+    /// C#, the .NET runtime itself. Dropping it earlier would unload their code.
     ///
     /// # Errors
     ///
@@ -101,11 +102,11 @@ pub enum StaticProjectBackend {
     Native {
         /// The `register` half of `#[pill_project(register = ...)]`.
         ///
-        /// A linked project runs it once, before [`Self::Native::init`] and
-        /// after its declarations, which is the same order a reloading host
-        /// uses on its first load. A project that keeps state only a
-        /// registration half can refresh therefore behaves in a shipped build
-        /// as it does in the development host.
+        /// A linked project runs it once, after its declarations and before
+        /// [`Self::Native::init`], which is the same order a reloading host uses
+        /// on its first load. A project whose `register` function refreshes
+        /// some state therefore behaves in a shipped build as it does in the
+        /// development host.
         register: fn(&mut Engine) -> u32,
         /// The function `#[pill_project]` was written on.
         init: fn(&mut Engine) -> u32,
@@ -127,8 +128,10 @@ pub enum StaticProjectBackend {
 /// renderer, fills this in.
 #[derive(Clone)]
 pub struct StaticRenderer {
-    /// The renderer's registration (`pill_renderer::register`), which adds the
-    /// `rendering` system.
+    /// The renderer's registration (`pill_renderer::register`), which declares
+    /// the renderer's `res`, its shaders and the default pipeline. The
+    /// `rendering` system needs no call of its own: it registers itself through
+    /// its own declaration.
     pub init: fn(&mut Engine) -> u32,
     /// Builds a backend on a window (`pill_renderer::attach`), as a future: a
     /// native frontend blocks on it once, a web frontend awaits it.
@@ -141,7 +144,8 @@ pub struct StaticRenderer {
     pub attach: StaticRendererAttachFn,
 }
 
-/// `attach(window, width, height)`: a renderer backend being built on `window`.
+/// `attach(window, width, height)`: starts building a renderer backend on
+/// `window` and returns the future that finishes it.
 pub type StaticRendererAttachFn =
     unsafe fn(pill_renderer_api::RawWindowData, u32, u32) -> pill_renderer_api::AttachFuture;
 
@@ -182,7 +186,7 @@ pub struct StaticProject {
     /// pack instead and leaves this `None`, and this crate ignores it: fetching
     /// is a browser's job.
     pub asset_pack_url: Option<&'static str>,
-    /// The `logging:` section of the project's settings, as the bundle
+    /// The `host.logging` section of the project's settings, as the bundle
     /// generator validated it; [`StaticLogging::NONE`] for none.
     pub logging: StaticLogging,
     /// The settings this build resolved, as JSON, or `None` for a build that
@@ -212,13 +216,13 @@ pub struct StaticProject {
 }
 
 impl StaticProject {
-    /// Initialize every extension, then the project.
+    /// Initializes every extension, then the project.
     ///
     /// Owners come from [`crate::registration`], as they do in the reloading
-    /// host, so a statically linked module's systems are attributed to the same
+    /// host, so a statically linked module's systems are recorded under the same
     /// owner they would have had there. Nothing here can be cleared or
-    /// re-registered, but the attribution still decides which systems a pause
-    /// suspends and how a system list labels them.
+    /// re-registered, but the owner still decides which systems a pause suspends
+    /// and how a system list labels them.
     ///
     /// On success it returns an external backend's guard, which the caller must
     /// keep alive for as long as the engine lives (see [`ProjectBackend::start`]).
@@ -238,17 +242,17 @@ impl StaticProject {
         &self,
         engine: &mut Engine,
     ) -> Result<Option<Box<dyn Any>>, HostError> {
-        // Step 1: Register every extension under the owner its load index
-        // gives it, and collect the components it adds as we go, so an
-        // external backend is handed those names instead of rebuilding them
-        // afterwards. The renderer's data crate is the first module, as in the
-        // reloading host (the bundle generator puts it there), so modules and
-        // the project find its components registered.
+        // Step 1: Register every extension under the owner its load index gives
+        // it. Collect the components each one adds as we go, so an external
+        // backend is handed those names instead of rebuilding them afterwards.
+        // The renderer's data crate is the first module, as in the reloading
+        // host (the bundle generator puts it there), so modules and the project
+        // find its components registered.
         let mut exposed_component_names: Vec<String> = Vec::new();
 
         for (index, module) in self.modules.iter().enumerate() {
             let system_owner = extension_owner(index);
-            let registration_sequence = engine.world().component_registration_sequence();
+            let component_registration_baseline = engine.world().component_registration_sequence();
             run_linked_entry_point(
                 engine,
                 pill_engine::component_registry::no_registration,
@@ -256,14 +260,14 @@ impl StaticProject {
                 Some(system_owner),
                 None,
             )
-            .map_err(|status| ModuleError::InitializationFailed {
+            .map_err(|module_status| ModuleError::InitializationFailed {
                 module: module.name.to_string(),
-                status,
+                status: module_status,
             })?;
             exposed_component_names.extend(
                 engine
                     .world()
-                    .registered_component_names_since(registration_sequence),
+                    .registered_component_names_since(component_registration_baseline),
             );
             info!(
                 target: telemetry_target::LINK,
@@ -278,22 +282,25 @@ impl StaticProject {
         let project_guard = match &self.backend {
             StaticProjectBackend::Native { register, init } => {
                 run_linked_entry_point(engine, *register, *init, PROJECT_SCOPE, self.startup_scene)
-                    .map_err(|status| LibraryError::InitializationFailed { status })?;
+                    .map_err(|library_status| LibraryError::InitializationFailed {
+                        status: library_status,
+                    })?;
                 None
             }
-            // No build, no codegen, no watcher: whatever the backend loads was
-            // produced when this binary was built.
+            // Nothing here builds, generates code or watches files: whatever
+            // the backend loads was produced when this binary was built.
             //
             // A managed project registers its components inside `start`, so its
-            // startup scene goes in once that returns - the earliest point at
-            // which its types exist. A native project's scene goes in between
+            // startup scene is applied once that returns - the earliest point at
+            // which its types exist. A native project's scene is applied between
             // its registration and its `init`; see `run_linked_entry_point`.
             StaticProjectBackend::External(project_backend) => {
-                let project_guard = project_backend.start(engine, &exposed_component_names)?;
+                let backend_lifetime_guard =
+                    project_backend.start(engine, &exposed_component_names)?;
                 if let Some(path) = self.startup_scene {
                     apply_project_startup_scene(engine, path);
                 }
-                Some(project_guard)
+                Some(backend_lifetime_guard)
             }
         };
 
@@ -304,7 +311,7 @@ impl StaticProject {
             external = project_guard.is_some(),
             "project linked"
         );
-        // Step 3: The modules are up, so their settings are known: the
+        // Step 3: The modules are up, so their settings are known. The
         // resolution the build baked is applied now, through the same
         // registration the development host uses. A module's manager then runs
         // with the project's values rather than its declared defaults.
@@ -360,7 +367,7 @@ impl StaticLogging {
 // Free Functions
 // =============================================================================
 
-/// Queue and load a project's startup scene, warning when it cannot be read.
+/// Queues and loads a project's startup scene, warning when it cannot be read.
 ///
 /// A failure is a warning rather than an error, because a missing or unreadable
 /// scene must not stop a project from starting.
@@ -383,37 +390,38 @@ fn apply_project_startup_scene(engine: &mut Engine, scene_path: &str) {
 /// Logs what the image registered before its project starts, and returns it.
 ///
 /// `inventory`'s constructors run before `main` on a static build, so the
-/// counts are already there when a frontend asks. A caller compares them when it
-/// needs to refuse an image that registered nothing.
+/// counts are already there when a frontend asks. A caller that has to refuse an
+/// image which registered nothing checks the counts, as [`require_declarations`]
+/// does.
 pub fn report_declarations() -> DeclarationBaseline {
-    let declarations = DeclarationBaseline::current();
+    let declaration_baseline = DeclarationBaseline::current();
     info!(
         target: telemetry_target::ENGINE,
-        components = declarations.components,
-        systems = declarations.systems,
-        resources = declarations.resources,
-        assets = declarations.assets,
-        scripts = declarations.scripts,
-        value_types = declarations.value_types,
+        components = declaration_baseline.components,
+        systems = declaration_baseline.systems,
+        resources = declaration_baseline.resources,
+        assets = declaration_baseline.assets,
+        scripts = declaration_baseline.scripts,
+        value_types = declaration_baseline.value_types,
         "declarations registered before the project starts"
     );
-    declarations
+    declaration_baseline
 }
 
 /// Logs the declaration baseline, then refuses an image that registered
 /// nothing.
 ///
 /// An image with no components or no systems means `inventory`'s constructors
-/// were never emitted into `.init_array`; its project then fails at the first
-/// system spawn with no hint of why. The refusal names the cause instead, and
-/// the `inventory` fork that fixes it.
+/// were never emitted into `.init_array`. Without this check, its project fails
+/// at the first system spawn with no hint of why. The refusal names the cause
+/// instead, and points at the `inventory` fork that fixes it.
 ///
 /// # Errors
 ///
 /// Returns a report when the image registered no components or no systems.
 pub fn require_declarations() -> miette::Result<()> {
-    let declarations = report_declarations();
-    if declarations.components == 0 || declarations.systems == 0 {
+    let declaration_baseline = report_declarations();
+    if declaration_baseline.components == 0 || declaration_baseline.systems == 0 {
         return Err(miette::miette!(
             "the embedded image registered no components or systems: \
              inventory's .init_array constructors did not run \
@@ -432,7 +440,7 @@ pub fn no_project_registration(_engine: &mut Engine) -> u32 {
     0
 }
 
-/// Run one linked entry point the way its generated ABI wrapper would.
+/// Runs one linked entry point the way its generated ABI wrapper would.
 ///
 /// `scope` sets the owner the registrations are recorded under when present.
 /// An extension needs that; the project must not have it. `startup_scene` is
@@ -443,7 +451,9 @@ pub fn no_project_registration(_engine: &mut Engine) -> u32 {
 /// # Errors
 ///
 /// Returns the non-zero status the entry point reported, from the artifact's
-/// registration or from `init`. The caller names the subject, because only it
+/// registration or from `init`. It also returns `u32::MAX` when the engine
+/// refused the artifact before running it: a type name it declares twice, or an
+/// error a registration recorded. The caller names the subject, because only it
 /// knows whether the failure is a module's or the project's.
 pub(crate) fn run_linked_entry_point(
     engine: &mut Engine,
@@ -455,10 +465,10 @@ pub(crate) fn run_linked_entry_point(
     // The same transaction the generated wrappers run, in the same order: both
     // paths end in `run_artifact_entry`, so the order lives in one place rather
     // than in two copies that have to stay identical.
-    let status = pill_engine::component_registry::run_artifact_entry(
+    let entry_point_status = pill_engine::component_registry::run_artifact_entry(
         engine,
         |engine| {
-            // A project's startup scene goes in here: the component types
+            // A project's startup scene is applied here: the component types
             // exist, and the project has not yet seeded its own entities over
             // them.
             if let Some(path) = startup_scene {
@@ -469,10 +479,10 @@ pub(crate) fn run_linked_entry_point(
         |engine| register_module(engine, scope, init),
     );
 
-    if status == 0 {
+    if entry_point_status == 0 {
         Ok(())
     } else {
-        Err(status)
+        Err(entry_point_status)
     }
 }
 
@@ -483,12 +493,12 @@ pub(crate) fn run_linked_entry_point(
 /// A project with nothing set but `backend`: what a test starts from.
 ///
 /// Every other field holds one plain value, so a test names only the field it
-/// is about: `StaticProject { modules: MODULES, ..test_project(backend) }`.
+/// is about: `StaticProject { modules: MODULES, ..test_project(project_backend) }`.
 #[cfg(test)]
-pub(crate) fn test_project(backend: StaticProjectBackend) -> StaticProject {
+pub(crate) fn test_project(project_backend: StaticProjectBackend) -> StaticProject {
     StaticProject {
         name: "project",
-        backend,
+        backend: project_backend,
         modules: &[],
         renderer: None,
         asset_pack: None,
@@ -541,14 +551,14 @@ mod tests {
     /// types a module defines.
     #[test]
     fn modules_initialize_before_the_project() {
-        static ORDER: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+        static CALL_ORDER: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
 
         fn module_init(_engine: &mut Engine) -> u32 {
-            ORDER.lock().unwrap().push("module");
+            CALL_ORDER.lock().unwrap().push("module");
             0
         }
-        fn project_module_init(_engine: &mut Engine) -> u32 {
-            ORDER.lock().unwrap().push("project");
+        fn project_init(_engine: &mut Engine) -> u32 {
+            CALL_ORDER.lock().unwrap().push("project");
             0
         }
         static MODULES: &[StaticModule] = &[StaticModule {
@@ -561,12 +571,12 @@ mod tests {
             modules: MODULES,
             ..test_project(StaticProjectBackend::Native {
                 register: no_op,
-                init: project_module_init,
+                init: project_init,
             })
         };
         project.initialize(&mut engine).expect("both succeed");
 
-        assert_eq!(*ORDER.lock().unwrap(), vec!["module", "project"]);
+        assert_eq!(*CALL_ORDER.lock().unwrap(), vec!["module", "project"]);
     }
 
     /// A linked project runs its own registration half first, then its init,
@@ -574,14 +584,14 @@ mod tests {
     /// as it does in the development host.
     #[test]
     fn a_linked_project_registers_before_it_initializes() {
-        static ORDER: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+        static CALL_ORDER: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
 
         fn project_register(_engine: &mut Engine) -> u32 {
-            ORDER.lock().unwrap().push("register");
+            CALL_ORDER.lock().unwrap().push("register");
             0
         }
         fn project_init(_engine: &mut Engine) -> u32 {
-            ORDER.lock().unwrap().push("init");
+            CALL_ORDER.lock().unwrap().push("init");
             0
         }
 
@@ -592,7 +602,7 @@ mod tests {
         });
         project.initialize(&mut engine).expect("both succeed");
 
-        assert_eq!(*ORDER.lock().unwrap(), vec!["register", "init"]);
+        assert_eq!(*CALL_ORDER.lock().unwrap(), vec!["register", "init"]);
     }
 
     /// A failing module stops initialization and names itself, rather than
@@ -628,8 +638,8 @@ mod tests {
         );
     }
 
-    /// A native project returns no guard, so nothing is kept alive that does
-    /// not need to be.
+    /// A native project returns no guard, because nothing has to be kept alive
+    /// for it.
     #[test]
     fn a_native_project_returns_no_guard() {
         let mut engine = Engine::new();
@@ -637,8 +647,8 @@ mod tests {
             register: no_op,
             init: no_op,
         });
-        let guard = project.initialize(&mut engine).expect("it succeeds");
-        assert!(guard.is_none());
+        let project_guard = project.initialize(&mut engine).expect("it succeeds");
+        assert!(project_guard.is_none());
     }
 
     /// An external backend starts after the modules, is handed the components
@@ -654,81 +664,86 @@ mod tests {
             init: registers_common_components,
         }];
 
-        let backend = Arc::new(RecordingBackend {
+        let recording_backend = Arc::new(RecordingBackend {
             recorded_component_names: std::sync::Mutex::new(Vec::new()),
         });
         let mut engine = Engine::new();
         let project = StaticProject {
             modules: MODULES,
-            ..test_project(StaticProjectBackend::External(backend.clone()))
+            ..test_project(StaticProjectBackend::External(recording_backend.clone()))
         };
-        let guard = project.initialize(&mut engine).expect("it succeeds");
+        let project_guard = project.initialize(&mut engine).expect("it succeeds");
 
-        let guard = guard.expect("an external backend's guard is returned");
-        assert_eq!(guard.downcast_ref::<u32>(), Some(&42));
+        let backend_lifetime_guard =
+            project_guard.expect("an external backend's guard is returned");
+        assert_eq!(backend_lifetime_guard.downcast_ref::<u32>(), Some(&42));
         assert!(
-            !backend.recorded_component_names.lock().unwrap().is_empty(),
+            !recording_backend
+                .recorded_component_names
+                .lock()
+                .unwrap()
+                .is_empty(),
             "the backend must see what the module registered"
         );
     }
 
-    /// Write a one-entity scene below a fresh temporary asset directory and
-    /// mount it, returning that directory and the id the entity carries.
+    /// Writes a one-entity scene below a fresh temporary asset directory and
+    /// mounts it, returning that directory and the id the entity carries.
     fn one_entity_scene() -> (std::path::PathBuf, EntityId) {
         // Step 1: A fresh directory below the system temp path, cleared first
         // so a repeated run in this process never reads a previous scene.
-        let root =
+        let asset_root =
             std::env::temp_dir().join(format!("pill-player-startup-scene-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        let _ = std::fs::remove_dir_all(&asset_root);
+        std::fs::create_dir_all(asset_root.join("scenes")).unwrap();
 
         // Step 2: A world holding one entity, saved as a scene document.
         let id = EntityId::from_name("seeded");
-        let mut writer = Engine::new();
-        writer
+        let mut scene_engine = Engine::new();
+        scene_engine
             .world_mut()
             .register_standalone_asset::<pill_engine::Scene>();
-        writer
+        scene_engine
             .world_mut()
             .create_entity()
             .with_id(id)
             .build()
             .unwrap();
-        let registry = writer
+        let import_registry = scene_engine
             .world()
             .get_resource::<pill_engine::ImportRegistry>()
             .cloned()
             .expect("the engine registers its import registry");
-        let (document, report) = {
-            let world = writer.world();
-            let assets = world
+        let (document, scene_save_report) = {
+            let world = scene_engine.world();
+            let asset_manager = world
                 .get_resource::<pill_engine::asset::AssetManager>()
                 .expect("the engine owns an asset manager");
-            save_scene(world, assets, &registry, None)
+            save_scene(world, asset_manager, &import_registry, None)
         };
         assert!(
-            report.skipped_fields.is_empty(),
+            scene_save_report.skipped_fields.is_empty(),
             "{:?}",
-            report.skipped_fields
+            scene_save_report.skipped_fields
         );
         // Step 3: Render the document as a standalone scene asset and write it
         // into that directory, then mount the directory. The project's startup
         // scene then resolves through the store like any other asset.
-        let bytes = render_standalone::<pill_engine::Scene>(
+        let scene_bytes = render_standalone::<pill_engine::Scene>(
             AssetGuid::random().expect("a fresh guid"),
             &document,
         )
         .expect("the scene renders");
-        std::fs::write(root.join("scenes/one.scene"), bytes).unwrap();
-        pill_engine::asset_store::mount_directory(root.clone());
-        (root, id)
+        std::fs::write(asset_root.join("scenes/one.scene"), scene_bytes).unwrap();
+        pill_engine::asset_store::mount_directory(asset_root.clone());
+        (asset_root, id)
     }
 
     /// A project's startup scene is loaded for a managed project too, not only
     /// for a natively linked one.
     #[test]
     fn an_external_backend_starts_with_the_projects_startup_scene() {
-        let (_root, seeded) = one_entity_scene();
+        let (_asset_root, seeded_entity_id) = one_entity_scene();
 
         // A module registers the scene import, as a renderer's data crate does
         // in a real project.
@@ -743,19 +758,19 @@ mod tests {
             init: registers_the_scene_import,
         }];
 
-        let backend = Arc::new(RecordingBackend {
+        let recording_backend = Arc::new(RecordingBackend {
             recorded_component_names: std::sync::Mutex::new(Vec::new()),
         });
         let mut engine = Engine::new();
         let project = StaticProject {
             modules: MODULES,
             startup_scene: Some("scenes/one.scene"),
-            ..test_project(StaticProjectBackend::External(backend))
+            ..test_project(StaticProjectBackend::External(recording_backend))
         };
         project.initialize(&mut engine).expect("it succeeds");
 
         assert!(
-            engine.world().entity_by_id(seeded).is_some(),
+            engine.world().entity_by_id(seeded_entity_id).is_some(),
             "a managed project must start with the scene its settings name"
         );
     }

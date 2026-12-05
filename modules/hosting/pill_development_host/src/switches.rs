@@ -1,24 +1,21 @@
 //! The development host's runtime switches: the settings that decide which
-//! file watchers a run starts.
+//! file watchers a run starts and which renderer it loads.
 //!
 //! # Responsibilities
 //!
 //! - Reads `host.hot_reloading`, `host.function_hot_patching`,
 //!   `host.assets_hot_reloading` and `host.renderer` from the project's
-//!   resolved settings once, at startup, and holds the four answers.
-//! - Writes the startup line that says which posture the run is in.
+//!   resolved settings once, at startup, and holds the four values.
+//! - Writes the startup log line that lists them.
 //!
-//! The switches only stop watchers. Nothing about the host is compiled out by
-//! them: a run with every switch off still builds the project at startup, still
-//! loads it as a module, and still answers an explicit reload.
+//! The three on/off switches only stop a watcher or the patch path. Nothing
+//! about the host is compiled out by them. A run with every switch off still
+//! builds the project at startup, still loads it as a module, and still
+//! answers an explicit reload.
 
 // =============================================================================
 // Imports
 // =============================================================================
-
-// Standard library
-
-// External crates
 
 // Current crate
 use crate::project_settings::ProjectSettings;
@@ -31,8 +28,8 @@ use pill_core::telemetry::telemetry_target;
 
 /// The setting that turns the source watchers on or off.
 ///
-/// Off means no edit is ever noticed: no reload, no patch, no rebuild
-/// trigger.
+/// Off means no source edit is noticed, so an edit never triggers a reload, a
+/// patch or a rebuild.
 pub const HOT_RELOADING_SETTING: &str = "host.hot_reloading";
 
 /// The setting that turns the per-function patch fast path on or off.
@@ -43,17 +40,18 @@ pub const FUNCTION_HOT_PATCHING_SETTING: &str = "host.function_hot_patching";
 
 /// The setting that turns the asset and shader watchers on or off.
 ///
-/// One setting covers the project's `res` folder and both shader trees, so a
-/// run that wants a quiet filesystem switches them off together.
+/// One setting covers the project's `res` folder and the renderer module's
+/// shader tree, so turning it off stops both.
 pub const ASSETS_HOT_RELOADING_SETTING: &str = "host.assets_hot_reloading";
 
 /// The setting that names the renderer a standalone run loads.
 ///
-/// Empty follows the project's enabled modules. The editor follows them too
-/// and says that it ignored this setting.
+/// Empty follows the project's enabled modules. The editor ignores the
+/// setting and follows the enabled modules too. It logs when the project had
+/// named a renderer.
 pub const RENDERER_SETTING: &str = "host.renderer";
 
-/// The settings as one line, for the startup log.
+/// The four setting keys as one line, for the startup log.
 pub const SWITCH_SETTINGS: &str = "host.hot_reloading, host.function_hot_patching, \
      host.assets_hot_reloading, host.renderer";
 
@@ -61,15 +59,19 @@ pub const SWITCH_SETTINGS: &str = "host.hot_reloading, host.function_hot_patchin
 // The switches
 // =============================================================================
 
-/// Which watchers this run starts, and which renderer it was asked to load,
-/// read once when the host starts.
+/// Which watchers this run starts, and which renderer it was asked to load.
+///
+/// The values are read once, when the host starts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HostSwitches {
-    /// Whether the project's and the extensions' source trees are watched.
+    /// Whether source edits are watched for the project, its editor crate and
+    /// every extension.
     pub(crate) hot_reloading: bool,
-    /// Whether an edit that arrives may be compiled into the running module.
+    /// Whether an edit may be compiled into the running module instead of
+    /// rebuilding it.
     pub(crate) function_hot_patching: bool,
-    /// Whether the project's assets and both shader trees are watched.
+    /// Whether the project's assets and both shader trees (the project's and
+    /// the renderer module's) are watched.
     pub(crate) assets_hot_reloading: bool,
     /// The renderer the settings name, or `None` when the enabled modules
     /// decide.
@@ -87,10 +89,10 @@ impl HostSwitches {
         }
     }
 
-    /// Writes the one line that says which posture this run is in.
+    /// Writes the startup line that lists the switches and the renderer.
     ///
-    /// The values are log fields, so a test can read the boolean it switched
-    /// off without matching the whole sentence.
+    /// The values are log fields, so a test can read one without matching the
+    /// whole sentence.
     pub(crate) fn log(&self) {
         info!(
             target: telemetry_target::ENGINE,
@@ -113,7 +115,7 @@ mod tests {
     use super::*;
 
     /// The startup line names every setting, so a person reading a log knows
-    /// what to change to get the other posture.
+    /// which key to change to get the other behaviour.
     #[test]
     fn the_setting_list_names_all_four() {
         assert!(SWITCH_SETTINGS.contains(HOT_RELOADING_SETTING));

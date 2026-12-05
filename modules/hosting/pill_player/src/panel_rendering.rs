@@ -14,25 +14,27 @@
 //! A board has no window, so the windowed runtime and its window bookkeeping do
 //! not apply. What is left is a renderer that draws into its own pixel buffer,
 //! built with no surface ([`RawWindowData::panel`]), and the hand-over a
-//! windowed preview already does through [`PillRenderer::panel_frame`]: here
-//! the pixels go to the project's output instead of a window.
+//! windowed frontend already does through [`PillRenderer::panel_frame`]: here
+//! the pixels go to the project's output instead of to a window.
 //!
 //! The project owns the output because it chose the display and wired it, so
-//! this module names no display, no bus and no SDK. What differs between
-//! displays the output declares itself: the byte order its panel reads, which
-//! the renderer is set to at attach, and whether a frame is still being sent
-//! after [`PanelOutput::begin_present`] returns. Either way the runtime does
-//! the same three things a frame: it waits until the panel has the previous
-//! frame - only now, because the draw is about to write the same pixels - then
-//! draws, then begins sending the new frame. The engine's next frame runs while
-//! an output that queues its transfers is still sending.
+//! this module names no display, no bus and no SDK. The output declares what
+//! differs between displays: the byte order its panel reads pixels in, and
+//! whether a frame is still being sent after
+//! [`PanelOutput::begin_present`] returns. The renderer is set to that byte
+//! order at attach.
 //!
-//! It times those steps and adds them to the frame breakdown as its own
-//! sections, because on a board they set the frame rate: the wait, the draw and
-//! the hand-over. The parts the renderer timed inside its draw follow the
-//! draw's row, so the breakdown says what the draw spent its time on without
-//! anyone rebuilding the renderer, and every so often it reports the pixels the
-//! draw visited, covered and wrote.
+//! Each frame the runtime does the same three things. It waits until the panel
+//! is done with the previous frame, but only where the draw is about to write
+//! the same pixels. It draws. It starts sending the new frame. The engine's
+//! next frame runs while an output that queues its transfers is still sending.
+//!
+//! It times those steps and adds them to the frame breakdown as sections of its
+//! own. On a board they set the frame rate: the wait, the draw and the
+//! hand-over. The parts the renderer timed inside its draw are reported under
+//! the draw's section, so the breakdown says what the draw spent its time on
+//! without the frontend knowing the renderer's internals. Every so often it
+//! also reports the pixels the draw visited, covered and wrote.
 //!
 //! [`PanelOutput::begin_present`]: pill_renderer_api::PanelOutput::begin_present
 
@@ -61,25 +63,28 @@ use crate::{FrameDriver, Runtime};
 const PANEL_DRAW_SECTION: &str = "panel draw";
 
 /// The breakdown section the hand-over of the finished pixels is reported
-/// under: all of the transfer for an output that sends a frame before it
-/// returns, only the start of it for one that queues the transfer.
+/// under. For an output that sends a frame before it returns, it holds the
+/// whole transfer. For one that queues the transfer, it holds only the start.
 const PANEL_PRESENT_SECTION: &str = "panel hand-over";
 
-/// The breakdown section the wait for the previous frame's transfer is
-/// reported under: the part of a queued transfer the engine's frame did not
-/// cover, and nothing for an output that sends a frame before it returns.
+/// The breakdown section for the wait until the panel has finished reading the
+/// previous frame. It holds the part of a queued transfer that the engine's
+/// frame did not cover, and is about zero for an output that sends a frame
+/// before it returns.
 const PANEL_TRANSFER_WAIT_SECTION: &str = "panel transfer wait";
 
-/// What an attach reports when the build links no renderer for its target.
-const NO_LINKED_RENDERER: &str =
+/// The error detail an attach reports when the build links no renderer for its
+/// target.
+const NO_LINKED_RENDERER_DETAIL: &str =
     "the project registered a panel output, but this build links no renderer for its target";
 
-/// Drawn frames between two reports of what the rasterizer looked at.
+/// Frames that counted triangles between two reports of the rasterizer's pixel
+/// counts.
 ///
-/// The pixel counts answer a question the section times cannot - how much of
-/// the pixel loop's work reached the screen - and they change every frame, so
-/// they are reported on a slow beat rather than with the draw.
-const STATS_REPORT_FRAMES: u32 = 60;
+/// The pixel counts answer a question the section times cannot: how much of the
+/// pixel loop's work reached the screen. They change every frame, so they are
+/// reported only once in a while, not with every draw.
+const FRAMES_PER_STATS_REPORT: u32 = 60;
 
 // =============================================================================
 // PanelAttachment
@@ -87,7 +92,7 @@ const STATS_REPORT_FRAMES: u32 = 60;
 
 /// What [`attach_panel_renderer`] found.
 pub enum PanelAttachment {
-    /// The project registered an output: its renderer is attached and every
+    /// The project registered an output. Its renderer is attached, and every
     /// frame reaches the output.
     Attached(PanelRuntime),
     /// The project registered no output, so there is nothing to draw for. The
@@ -109,14 +114,15 @@ pub struct PanelRuntime {
     /// Whether a frame with draws has been handed over yet, so the first one is
     /// reported once.
     has_presented_scene: bool,
-    /// Frames drawn since the last report of the rasterizer's pixel counts.
-    frames_since_stats: u32,
-    /// Whether the renderer draws into a second framebuffer, so the frame loop
-    /// need not wait for the previous transfer before drawing.
-    overlapped: bool,
-    /// The banded handover this runtime sends frames through, when the target
-    /// has no second framebuffer but its panel takes bands.
-    handover: Option<StripHandover>,
+    /// Frames that counted triangles since the last report of the rasterizer's
+    /// pixel counts.
+    frames_since_stats_report: u32,
+    /// Whether the renderer keeps a second framebuffer, so the next frame can be
+    /// drawn while the previous one is still being sent.
+    frames_overlap: bool,
+    /// The banded handover this runtime sends frames through, when the renderer
+    /// draws in bands and the panel takes them.
+    strip_handover: Option<StripHandover>,
 }
 
 impl PanelRuntime {
@@ -128,42 +134,46 @@ impl PanelRuntime {
     /// Draws the frame the `rendering` system left in the world and hands the
     /// pixels to the project's output.
     ///
-    /// A world with no frame or no asset store draws nothing, and a frame the
-    /// renderer skipped - no camera yet - is not handed over. Neither is an
-    /// error. The steps it runs are added to the frame breakdown, so a board's
-    /// report explains frame rate the engine alone cannot.
+    /// A world with no frame, no asset store or no panel output draws nothing,
+    /// and no pixels are handed over. A frame the renderer skipped, for example
+    /// because there is no camera yet, is not handed over either, and neither is
+    /// a frame with no pixel buffer. None of these cases is an error. The steps
+    /// it runs are added to the frame breakdown, so the report explains a
+    /// board's frame rate in a way the engine's own steps cannot.
     ///
     /// # Errors
     ///
     /// Returns whatever the renderer's `render` returns.
     fn draw_and_present(&mut self) -> Result<(), RendererError> {
-        // Step 1: the frame, the store it was built from and the output, all
-        // borrowed from the world for the whole draw so none of them changes
-        // while it runs.
-        let (wait_time, draw_time, present_time, drawn_instance_count) = {
+        // Step 1: borrow the frame, the asset store it was built from and the
+        // panel output from the world, and keep them for the whole draw. The
+        // borrow keeps the world unchanged until the block ends, after which
+        // the engine can be borrowed mutably below.
+        let (wait_duration, draw_duration, present_duration, drawn_instance_count) = {
             let world = self.runtime.engine().world();
-            let (Some(frame), Some(assets), Some(output)) = (
+            let (Some(frame), Some(assets), Some(panel_output_slot)) = (
                 world.get_resource::<RenderFrame>(),
                 world.get_resource::<AssetManager>(),
                 world.get_resource::<PanelOutputSlot>(),
             ) else {
                 return Ok(());
             };
-            // Step 2: the panel may still be reading the previous frame out of
-            // the renderer's buffer, and the draw is about to overwrite it. An
-            // output that sent the frame before returning has nothing to wait
-            // for; neither has a renderer that draws into a second buffer, nor
-            // one whose frames leave through staging bands, because the panel
-            // is reading the staging and not the framebuffer.
+            // Step 2: wait for the panel to finish with the previous frame.
+            // The draw is about to overwrite the pixels it is reading. Three
+            // cases skip the wait: an output that sent the frame already, a
+            // renderer with a second framebuffer, and one that draws in bands.
+            // In the last case the panel reads the staging buffers, not the
+            // framebuffer.
             let wait_started = Instant::now();
-            if !self.overlapped && self.handover.is_none() {
-                output.finish_present();
+            if !self.frames_overlap && self.strip_handover.is_none() {
+                panel_output_slot.finish_present();
             }
-            let wait_time = wait_started.elapsed();
-            // Step 3: draw.
+            let wait_duration = wait_started.elapsed();
+            // Step 3: draw the frame. A frame the renderer skipped is not
+            // presented.
             let draw_started = Instant::now();
             let outcome = self.renderer.render(frame, assets)?;
-            let draw_time = draw_started.elapsed();
+            let draw_duration = draw_started.elapsed();
             if !matches!(outcome, FrameOutcome::Presented) {
                 return Ok(());
             }
@@ -173,72 +183,77 @@ impl PanelRuntime {
                 return Ok(());
             };
             let present_started = Instant::now();
-            match self.handover.as_mut() {
+            match self.strip_handover.as_mut() {
                 // SAFETY: a band is copied into the hand-over's own buffer, and
                 // that buffer is refilled only after the output has finished
                 // reading it.
-                Some(handover) => unsafe { handover.present(output, panel_frame) },
+                Some(strip_handover) => unsafe {
+                    strip_handover.present(panel_output_slot, panel_frame)
+                },
                 // SAFETY: the pixels are the renderer's own buffer, and this
-                // runtime owns the renderer. Nothing draws into, resizes or frees
-                // that buffer before `finish_present` returns: the next call of
-                // this function waits for it (step 2) before it renders, and
-                // `Drop` waits for it before the renderer goes.
-                None => unsafe { output.begin_present(panel_frame) },
+                // runtime owns the renderer: the next call waits (step 2)
+                // before it renders, and `Drop` waits before the renderer goes.
+                None => unsafe { panel_output_slot.begin_present(panel_frame) },
             }
-            let present_time = present_started.elapsed();
-            (wait_time, draw_time, present_time, frame.instances.len())
+            let present_duration = present_started.elapsed();
+            (
+                wait_duration,
+                draw_duration,
+                present_duration,
+                frame.instances.len(),
+            )
         };
 
-        // Step 5: the steps are this frontend's share of the frame, and the
-        // parts the renderer timed inside the draw follow the draw in the order
-        // it drew them.
-        let metrics = self.renderer.metrics();
+        // Step 5: add this frontend's own steps to the frame breakdown. The
+        // parts the renderer timed inside the draw go under the draw, in the
+        // order it drew them.
+        let render_metrics = self.renderer.metrics();
         let engine = self.runtime.engine_mut();
-        engine.record_frame_section(PANEL_TRANSFER_WAIT_SECTION, wait_time);
-        engine.record_frame_section(PANEL_DRAW_SECTION, draw_time);
-        for (section, micros) in metrics.sections.into_iter().flatten() {
+        engine.record_frame_section(PANEL_TRANSFER_WAIT_SECTION, wait_duration);
+        engine.record_frame_section(PANEL_DRAW_SECTION, draw_duration);
+        for (section, section_micros) in render_metrics.sections.into_iter().flatten() {
             engine.record_frame_subsection(
                 PANEL_DRAW_SECTION,
                 section,
-                Duration::from_micros(micros),
+                Duration::from_micros(section_micros),
             );
         }
-        engine.record_frame_section(PANEL_PRESENT_SECTION, present_time);
+        engine.record_frame_section(PANEL_PRESENT_SECTION, present_duration);
 
         // Step 6: report the first frame that drew something.
-        if !self.has_presented_scene && metrics.passes_with_draws > 0 {
+        if !self.has_presented_scene && render_metrics.passes_with_draws > 0 {
             self.has_presented_scene = true;
             info!(
                 target: telemetry_target::RENDERING,
                 instances = drawn_instance_count,
-                draw_micros = draw_time.as_micros() as u64,
-                present_micros = present_time.as_micros() as u64,
+                draw_micros = draw_duration.as_micros() as u64,
+                present_micros = present_duration.as_micros() as u64,
                 "[panel] first frame presented"
             );
         }
 
-        // Step 7: every so often, while the frame breakdown is recording, report
-        // what the pixel loop looked at and what it cost. A renderer that visits
-        // many times the pixels it writes is spending the draw on bounding
-        // boxes, back faces and overdraw; one that counts nothing reports zero
-        // and says nothing. The per-pixel figures divide this frame's draw by
-        // its own counts, so they need no model of what a pixel loop does.
-        if !engine.frame_breakdown_enabled() || metrics.triangles == 0 {
+        // Step 7: every so often, while the frame breakdown is recording,
+        // report what the pixel loop looked at and what it cost. A renderer
+        // that visits many times the pixels it writes usually spends the draw
+        // on bounding boxes, back faces and overdraw. One that counts nothing
+        // has nothing to report. The per-pixel figures divide this frame's draw
+        // by its own counts, so the frontend needs no model of the pixel loop.
+        if !engine.frame_breakdown_enabled() || render_metrics.triangles == 0 {
             return Ok(());
         }
-        self.frames_since_stats += 1;
-        if self.frames_since_stats >= STATS_REPORT_FRAMES {
-            self.frames_since_stats = 0;
-            let draw_micros = draw_time.as_micros() as u64;
+        self.frames_since_stats_report += 1;
+        if self.frames_since_stats_report >= FRAMES_PER_STATS_REPORT {
+            self.frames_since_stats_report = 0;
+            let draw_micros = draw_duration.as_micros() as u64;
             info!(
                 target: telemetry_target::RENDERING,
-                triangles = metrics.triangles,
-                pixels_visited = metrics.pixels_visited,
-                pixels_covered = metrics.pixels_covered,
-                pixels_written = metrics.pixels_written,
+                triangles = render_metrics.triangles,
+                pixels_visited = render_metrics.pixels_visited,
+                pixels_covered = render_metrics.pixels_covered,
+                pixels_written = render_metrics.pixels_written,
                 draw_micros,
-                nanos_per_visited_pixel = nanos_per_pixel(draw_micros, metrics.pixels_visited),
-                nanos_per_written_pixel = nanos_per_pixel(draw_micros, metrics.pixels_written),
+                nanos_per_visited_pixel = nanos_per_pixel(draw_micros, render_metrics.pixels_visited),
+                nanos_per_written_pixel = nanos_per_pixel(draw_micros, render_metrics.pixels_written),
                 "[panel] draw stats"
             );
         }
@@ -246,27 +261,29 @@ impl PanelRuntime {
     }
 }
 
-/// The nanoseconds per pixel a draw of `pixels` pixels took `micros` to finish.
+/// Returns the nanoseconds per pixel for a draw that took `elapsed_micros` and
+/// counted `pixel_count` pixels.
 ///
-/// A draw that counted no pixels has no per-pixel cost to report.
-fn nanos_per_pixel(micros: u64, pixels: u32) -> u64 {
-    if pixels == 0 {
+/// A draw that counted no pixels has no per-pixel cost to report, so it returns
+/// zero.
+fn nanos_per_pixel(elapsed_micros: u64, pixel_count: u32) -> u64 {
+    if pixel_count == 0 {
         return 0;
     }
-    micros.saturating_mul(1_000) / u64::from(pixels)
+    elapsed_micros.saturating_mul(1_000) / u64::from(pixel_count)
 }
 
 impl Drop for PanelRuntime {
     fn drop(&mut self) {
         // The panel may still be reading the last frame out of the
         // renderer's buffer, and the renderer goes with this runtime.
-        if let Some(output) = self
+        if let Some(panel_output_slot) = self
             .runtime
             .engine()
             .world()
             .get_resource::<PanelOutputSlot>()
         {
-            output.finish_present();
+            panel_output_slot.finish_present();
         }
     }
 }
@@ -301,10 +318,11 @@ impl FrameDriver for PanelRuntime {
 ///
 /// # Errors
 ///
-/// Returns a [`RendererError`] when the project registered an output but the
-/// build links no renderer for its target, when the renderer's registration
-/// reports a non-zero status, or when the renderer cannot be built with no
-/// window - which a renderer that needs a GPU surface refuses.
+/// Returns [`RendererError::Other`] when the project registered an output but
+/// the build links no renderer for its target, or when the renderer's
+/// registration reports a non-zero status. It also passes on whatever the
+/// renderer's attach reports, which is how a renderer that needs a GPU surface
+/// refuses to be built with no window.
 pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, RendererError> {
     // Step 1: no output means nothing to draw for. One that is there says
     // how big its panel is and which byte order it reads.
@@ -312,55 +330,55 @@ pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, Re
         .engine()
         .world()
         .get_resource::<PanelOutputSlot>()
-        .map(|output| (output.size(), output.byte_order()))
+        .map(|panel_output_slot| (panel_output_slot.size(), panel_output_slot.byte_order()))
     else {
         return Ok(PanelAttachment::NoOutput(runtime));
     };
-    let Some((linked_renderer, owner)) = runtime.static_renderer() else {
+    let Some((linked_renderer, system_owner)) = runtime.static_renderer() else {
         return Err(RendererError::Other {
-            detail: NO_LINKED_RENDERER.to_owned(),
+            detail: NO_LINKED_RENDERER_DETAIL.to_owned(),
         });
     };
-    // Step 2: run the renderer's registration under the owner the engine
-    // reserves for it. Only that half: in a statically linked image the first
-    // entry point already registered every declaration the image holds - the
-    // renderer's `rendering` system with them - and a second walk would add a
-    // second copy of every system.
-    let status = crate::registration::register_module(
+    // Step 2: run the renderer's registration under the owner the engine keeps
+    // for it. Only the renderer's `init` half runs. The project's own entry
+    // point already registered every declaration the image holds, the
+    // renderer's `rendering` system among them. Walking them a second time
+    // would add a second copy of every system.
+    let registration_status = crate::registration::register_module(
         runtime.engine_mut(),
-        Some(owner),
+        Some(system_owner),
         linked_renderer.init,
     );
-    if status != 0 {
+    if registration_status != 0 {
         return Err(RendererError::Other {
-            detail: format!("the renderer failed to initialize with status {status}"),
+            detail: format!("the renderer failed to initialize with status {registration_status}"),
         });
     }
     // Step 3: build it with no window, at the output's size, storing its
     // pixels in the order the output's panel reads them.
     // SAFETY: the attach contract asks that the window the renderer draws on
     // outlives it. A panel attach names no window, so there is none to outlive.
-    let attach = unsafe { (linked_renderer.attach)(RawWindowData::panel(), width, height) };
-    let mut renderer = pill_core::platform::futures::block_on(attach)?;
+    let attach_future = unsafe { (linked_renderer.attach)(RawWindowData::panel(), width, height) };
+    let mut renderer = pill_core::platform::futures::block_on(attach_future)?;
     renderer.resize_surface(SurfaceId::PRIMARY, width, height);
     renderer.set_panel_byte_order(byte_order);
-    // Step 4: how this renderer hands its frames over is its own answer - the
-    // profile its build resolved stays inside the renderer - so the panel only
-    // asks. A second framebuffer needs nothing else; bands need an output that
-    // takes them, and an output that does not gets the whole-frame path it can
-    // serve.
+    // Step 4: ask the renderer how it hands frames over. The profile its build
+    // resolved stays inside the renderer, so this module only asks. A renderer
+    // with a second framebuffer needs nothing more. One that draws in bands
+    // needs an output that takes bands; an output that does not gets whole
+    // frames, which every output can take.
     let panel_handover = renderer.panel_handover();
-    let band_rows = if panel_handover.strips {
+    let band_row_count = if panel_handover.strips {
         runtime
             .engine()
             .world()
             .get_resource::<PanelOutputSlot>()
-            .and_then(|output| output.strip_rows())
+            .and_then(|panel_output_slot| panel_output_slot.strip_rows())
     } else {
         None
     };
-    let overlapped = panel_handover.overlaps;
-    let handover = band_rows.map(StripHandover::new);
+    let frames_overlap = panel_handover.overlaps;
+    let strip_handover = band_row_count.map(StripHandover::new);
     info!(
         target: telemetry_target::RENDERING,
         width,
@@ -372,9 +390,9 @@ pub fn attach_panel_renderer(mut runtime: Runtime) -> Result<PanelAttachment, Re
         runtime,
         renderer,
         has_presented_scene: false,
-        frames_since_stats: 0,
-        overlapped,
-        handover,
+        frames_since_stats_report: 0,
+        frames_overlap,
+        strip_handover,
     }))
 }
 
@@ -393,8 +411,8 @@ mod tests {
         assert!(matches!(attachment, Ok(PanelAttachment::NoOutput(_))));
     }
 
-    /// A per-pixel cost is the draw's time shared over the pixels it counted,
-    /// and a draw that counted none costs nothing per pixel.
+    /// The per-pixel cost is the draw's time divided by the pixels it counted,
+    /// and a draw that counted no pixels costs nothing per pixel.
     #[test]
     fn the_per_pixel_cost_divides_the_draw_by_the_pixels_it_counted() {
         assert_eq!(nanos_per_pixel(2_000, 500), 4_000);

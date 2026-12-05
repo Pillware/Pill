@@ -1,9 +1,9 @@
-//! Reading Rust source the way a declaration scan needs it.
+//! Reading Rust source without compiling it, for the settings index.
 //!
 //! # Responsibilities
 //!
-//! - Loads every source file a settings index reads, skipping the folders that
-//!   hold build output, generated wrappers, tests and example projects.
+//! - Loads every source file a settings index reads, skipping build output,
+//!   generated wrappers, and test, example and benchmark projects.
 //! - Finds a declaration (`struct Name`, `enum Name`, `fn name`) and an
 //!   `impl Type` method without compiling anything.
 //! - Reads a declaration's members, its doc comment and its `#[...]`
@@ -13,17 +13,20 @@
 //!
 //! # Design
 //!
-//! The scan never parses Rust. It walks the text once to build a *code view*,
+//! The scan never parses Rust. It reads the text once to build a *code view*,
 //! which is the file with its comments and its `#[cfg(test)]` modules blanked
-//! out, and searches that: a declaration's position in the view is its
-//! position in the file, so the doc comment above it can still be read from the
-//! text. Everything else - the bracket matcher, the top-level splitter, the
-//! string reader - works on both.
+//! out, and searches that instead. A position in the code view is the same
+//! position in the file, so a declaration found in the code view can still have
+//! the doc comment above it read from the text. The bracket matcher, the
+//! top-level splitter and the string reader work on both.
 //!
-//! This is the same reader that used to live in Python behind
-//! `devops/tools/pill.py settings`; it moved here so the schema index and the
-//! resolution are one program: a file needs no interpreter, and the editor and
-//! the build read the same index the tool prints.
+//! The scan works in byte offsets into the text it is given. An offset handed
+//! in from outside has to sit on a character boundary and inside the text, or
+//! the function that takes it panics.
+//!
+//! The schema index and the resolution are one program, so reading a project's
+//! settings needs no interpreter, and the editor and the build read the same
+//! index the tool prints.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -37,8 +40,9 @@ use std::path::{Path, PathBuf};
 // Constants
 // =============================================================================
 
-/// Folders a source scan skips: build output, host-generated wrappers, test and
-/// example projects, which declare nothing a project's settings file reads.
+/// Folders a source scan skips. Build output, host-generated wrappers, and
+/// test, example and benchmark projects declare nothing a project's settings
+/// file reads.
 pub const SKIPPED_DIRECTORIES: [&str; 5] = ["target", "generated", "tests", "examples", "benches"];
 
 /// The folder the workspace's crates live in, below the repository root.
@@ -48,10 +52,10 @@ pub const WORKSPACE_DIRECTORY: &str = "modules";
 // ScanError
 // =============================================================================
 
-/// Why a piece of source could not be read.
+/// Why scanning a piece of source failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanError {
-    /// What is wrong, with the text that caused it.
+    /// What is wrong; some messages quote the text that caused the failure.
     pub message: String,
 }
 
@@ -124,12 +128,13 @@ impl fmt::Debug for RustSource {
 ///
 /// # Errors
 ///
-/// Returns an error when the workspace folder cannot be read, or when a file
-/// in it cannot.
+/// Returns an error when a folder in the workspace cannot be listed, or when a
+/// file in it cannot be read. A workspace folder that is not there at all is
+/// not an error; it gives an empty list.
 pub fn load_sources(repository_root: &Path) -> io::Result<Vec<RustSource>> {
     let mut paths = Vec::new();
-    let workspace = repository_root.join(WORKSPACE_DIRECTORY);
-    collect_rust_files(&workspace, &mut paths)?;
+    let workspace_directory = repository_root.join(WORKSPACE_DIRECTORY);
+    collect_rust_files(&workspace_directory, &mut paths)?;
     paths.sort();
     paths.iter().map(|path| RustSource::read(path)).collect()
 }
@@ -140,22 +145,22 @@ fn collect_rust_files(directory: &Path, paths: &mut Vec<PathBuf>) -> io::Result<
     if !directory.is_dir() {
         return Ok(());
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(directory)?
+    let mut entry_paths: Vec<PathBuf> = fs::read_dir(directory)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .collect();
-    entries.sort();
-    for entry in entries {
-        let name = entry
+    entry_paths.sort();
+    for entry_path in entry_paths {
+        let entry_name = entry_path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("");
-        if entry.is_dir() {
-            if SKIPPED_DIRECTORIES.contains(&name) || name.starts_with('.') {
+        if entry_path.is_dir() {
+            if SKIPPED_DIRECTORIES.contains(&entry_name) || entry_name.starts_with('.') {
                 continue;
             }
-            collect_rust_files(&entry, paths)?;
-        } else if name.ends_with(".rs") {
-            paths.push(entry);
+            collect_rust_files(&entry_path, paths)?;
+        } else if entry_name.ends_with(".rs") {
+            paths.push(entry_path);
         }
     }
     Ok(())
@@ -165,87 +170,92 @@ fn collect_rust_files(directory: &Path, paths: &mut Vec<PathBuf>) -> io::Result<
 // The code view
 // =============================================================================
 
-/// `text` with its comments blanked and its `#[cfg(test)]` modules hollowed
-/// out, keeping its length and its line breaks.
+/// Returns `text` with its comments replaced by spaces and its `#[cfg(test)]`
+/// modules blanked out. The result has the same length as `text` and the same
+/// line breaks.
 ///
-/// A position in the result is the same position in `text`, which is what lets
-/// a declaration be found here and its doc comment be read from there.
+/// Because the length is unchanged, a position in the result is the same
+/// position in `text`: a declaration can be found here and the doc comment
+/// above it read from there.
 pub fn code_view(text: &str) -> String {
-    let mut view = String::with_capacity(text.len());
+    // Step 1: Copy the text, blanking every comment and keeping literals.
+    let mut code = String::with_capacity(text.len());
     let mut index = 0;
     while index < text.len() {
         if let Some(end) = comment_end(text, index) {
-            push_blanks(&mut view, &text[index..end]);
+            push_blanks(&mut code, &text[index..end]);
             index = end;
             continue;
         }
         if let Some(end) = literal_end(text, index) {
-            view.push_str(&text[index..end]);
+            code.push_str(&text[index..end]);
             index = end;
             continue;
         }
         let character = text[index..].chars().next().expect("a char boundary");
-        view.push(character);
+        code.push(character);
         index += character.len_utf8();
     }
-    blank_test_modules(&view)
+    // Step 2: Blank the test modules of the copy.
+    blank_test_modules(&code)
 }
 
-/// Pushes `piece` with every character but a line break turned into a space.
-fn push_blanks(output: &mut String, piece: &str) {
+/// Pushes `piece` onto `blanked_text` with every character except a line break
+/// turned into a space.
+fn push_blanks(blanked_text: &mut String, piece: &str) {
     for character in piece.chars() {
-        output.push(if character == '\n' { '\n' } else { ' ' });
+        blanked_text.push(if character == '\n' { '\n' } else { ' ' });
     }
 }
 
-/// Blanks each `#[cfg(test)] mod ... { }` block, whose fixtures are not
-/// declarations.
-fn blank_test_modules(view: &str) -> String {
-    let mut result = view.to_string();
+/// Blanks every `#[cfg(test)] mod ... { }` block, so the test code inside it is
+/// not read as declarations.
+fn blank_test_modules(code: &str) -> String {
+    let mut blanked_code = code.to_string();
     let mut search_from = 0;
-    while let Some(attribute) = find_text(&result, search_from, "#[cfg(test)]") {
-        let Some(open) = test_module_body(&result, attribute + "#[cfg(test)]".len()) else {
+    while let Some(attribute) = find_text(&blanked_code, search_from, "#[cfg(test)]") {
+        let Some(open) = test_module_body(&blanked_code, attribute + "#[cfg(test)]".len()) else {
             search_from = attribute + 1;
             continue;
         };
-        let Ok(close) = matching_close(&result, open) else {
+        let Ok(close) = matching_close(&blanked_code, open) else {
             break;
         };
-        let blanked: String = result[attribute..=close]
+        let blanked_span: String = blanked_code[attribute..=close]
             .chars()
             .map(|character| if character == '\n' { '\n' } else { ' ' })
             .collect();
-        result.replace_range(attribute..=close, &blanked);
+        blanked_code.replace_range(attribute..=close, &blanked_span);
         search_from = close + 1;
     }
-    result
+    blanked_code
 }
 
 /// The opening brace of the module a `#[cfg(test)]` attribute introduces, when
 /// what follows is `mod ... {`.
-fn test_module_body(view: &str, index: usize) -> Option<usize> {
-    let mut index = index;
+fn test_module_body(code: &str, search_from: usize) -> Option<usize> {
+    let mut position = search_from;
     loop {
-        let trimmed = view[index..].trim_start();
-        index = view.len() - trimmed.len();
+        let trimmed = code[position..].trim_start();
+        position = code.len() - trimmed.len();
         if trimmed.starts_with("#[") {
-            index = matching_close(view, index + 1).ok()? + 1;
+            position = matching_close(code, position + 1).ok()? + 1;
             continue;
         }
         if let Some(after_pub) = trimmed.strip_prefix("pub") {
-            index = view.len() - after_pub.len();
+            position = code.len() - after_pub.len();
             if after_pub.starts_with('(') {
-                index = matching_close(view, index).ok()? + 1;
+                position = matching_close(code, position).ok()? + 1;
             }
             continue;
         }
         break;
     }
-    let rest = &view[index..];
+    let rest = &code[position..];
     let after_mod = rest.strip_prefix("mod")?;
-    let name = after_mod.trim_start();
-    let name_start = view.len() - name.len();
-    let name_length: usize = name
+    let text_from_name = after_mod.trim_start();
+    let name_start = code.len() - text_from_name.len();
+    let name_length: usize = text_from_name
         .chars()
         .take_while(|character| is_name_character(*character))
         .map(char::len_utf8)
@@ -253,7 +263,7 @@ fn test_module_body(view: &str, index: usize) -> Option<usize> {
     if name_length == 0 {
         return None;
     }
-    let after_name = &name[name_length..];
+    let after_name = &text_from_name[name_length..];
     let brace = after_name.find('{')?;
     Some(name_start + name_length + brace)
 }
@@ -262,7 +272,8 @@ fn test_module_body(view: &str, index: usize) -> Option<usize> {
 // Literals and comments
 // =============================================================================
 
-/// The end of the comment that starts at `index`, or `None` when none does.
+/// The end of the comment that starts at `index`, or `None` when no comment
+/// starts there.
 pub fn comment_end(text: &str, index: usize) -> Option<usize> {
     let rest = &text[index..];
     if rest.starts_with("//") {
@@ -298,7 +309,7 @@ pub fn comment_end(text: &str, index: usize) -> Option<usize> {
 }
 
 /// The end of the string or character literal that starts at `index`, or
-/// `None` when none does.
+/// `None` when no literal starts there.
 pub fn literal_end(text: &str, index: usize) -> Option<usize> {
     let rest = &text[index..];
     if rest.starts_with("r\"") || rest.starts_with("r#") {
@@ -316,7 +327,8 @@ pub fn literal_end(text: &str, index: usize) -> Option<usize> {
     None
 }
 
-/// The end of the character literal at `index`; a lifetime (`'a`) is not one.
+/// The end of the character literal at `index`, or `None` when it is a
+/// lifetime such as `'a`.
 fn char_literal_end(text: &str, index: usize) -> Option<usize> {
     let mut characters = text[index + 1..].char_indices();
     let (_, first) = characters.next()?;
@@ -335,12 +347,13 @@ fn char_literal_end(text: &str, index: usize) -> Option<usize> {
     (second == '\'').then_some(index + 1 + offset + 1)
 }
 
-/// Reads the string literal that starts at `index`: its value and the index
-/// just past it.
+/// Reads the string literal that starts at `index` and returns its value with
+/// the index just past its end.
 ///
 /// # Errors
 ///
-/// Returns an error when no literal starts there or it is not closed.
+/// Returns an error when no literal starts at `index`, or when the literal is
+/// not closed.
 pub fn read_string_literal(text: &str, index: usize) -> Result<(String, usize), ScanError> {
     let rest = &text[index..];
     if let Some(stripped) = rest.strip_prefix('r') {
@@ -348,16 +361,16 @@ pub fn read_string_literal(text: &str, index: usize) -> Result<(String, usize), 
             .chars()
             .take_while(|character| *character == '#')
             .count();
-        let quote = 1 + hashes;
-        if rest.as_bytes().get(quote) == Some(&b'"') {
-            let start = index + quote + 1;
+        let quote_offset = 1 + hashes;
+        if rest.as_bytes().get(quote_offset) == Some(&b'"') {
+            let value_start = index + quote_offset + 1;
             let closing = format!("\"{}", "#".repeat(hashes));
-            let Some(offset) = text[start..].find(&closing) else {
+            let Some(offset) = text[value_start..].find(&closing) else {
                 return Err(ScanError::new("a raw string literal is not closed"));
             };
             return Ok((
-                text[start..start + offset].to_string(),
-                start + offset + closing.len(),
+                text[value_start..value_start + offset].to_string(),
+                value_start + offset + closing.len(),
             ));
         }
     }
@@ -367,15 +380,15 @@ pub fn read_string_literal(text: &str, index: usize) -> Result<(String, usize), 
             text[index..].chars().take(40).collect::<String>()
         )));
     }
-    let mut value = String::new();
+    let mut literal_text = String::new();
     let mut position = index + 1;
     while position < text.len() {
         let character = text[position..].chars().next().expect("a char boundary");
         if character == '"' {
-            return Ok((value, position + 1));
+            return Ok((literal_text, position + 1));
         }
         if character != '\\' {
-            value.push(character);
+            literal_text.push(character);
             position += character.len_utf8();
             continue;
         }
@@ -392,7 +405,7 @@ pub fn read_string_literal(text: &str, index: usize) -> Result<(String, usize), 
             }
             continue;
         }
-        value.push(match escaped {
+        literal_text.push(match escaped {
             'n' => '\n',
             't' => '\t',
             'r' => '\r',
@@ -411,13 +424,13 @@ pub fn read_string_literal(text: &str, index: usize) -> Result<(String, usize), 
 /// Returns an error when the expression is not exactly one literal.
 pub fn string_value(expression: &str) -> Result<String, ScanError> {
     let trimmed = expression.trim();
-    let (value, end) = read_string_literal(trimmed, 0)?;
+    let (literal_value, end) = read_string_literal(trimmed, 0)?;
     if !trimmed[end..].trim().is_empty() {
         return Err(ScanError::new(format!(
             "expected one string literal, found {trimmed:?}"
         )));
     }
-    Ok(value)
+    Ok(literal_value)
 }
 
 // =============================================================================
@@ -459,6 +472,9 @@ pub fn matching_close(text: &str, open: usize) -> Result<usize, ScanError> {
 
 /// The spans of `text[start..end]` between the commas that are not inside a
 /// bracket, a string or a comment, without the empty ones.
+///
+/// When `angle_brackets` is true, `<` and `>` count as brackets too, so the
+/// comma inside a type such as `HashMap<K, V>` does not split the member.
 pub fn split_top_level_spans(
     text: &str,
     start: usize,
@@ -522,9 +538,9 @@ pub fn find_text(text: &str, from: usize, needle: &str) -> Option<usize> {
 /// The first `needle` at or after `from` that is code, not the inside of a
 /// string or a comment.
 ///
-/// A needle such as `SettingSpec::new(` is also written in a string this crate
-/// or a test holds, so a search that matched one would read a declaration that
-/// is not there.
+/// The needle `SettingSpec::new(` also appears inside string literals in this
+/// crate's own source, so a plain search would report a declaration that is not
+/// there.
 pub fn find_code_text(text: &str, from: usize, needle: &str) -> Option<usize> {
     let mut position = from;
     while position < text.len() {
@@ -558,8 +574,8 @@ pub fn find_word(text: &str, from: usize, word: &str) -> Option<usize> {
             .chars()
             .next_back()
             .is_some_and(is_name_character);
-        let after = text[found + word.len()..].chars().next();
-        if !before_is_name && !after.is_some_and(is_name_character) {
+        let following_character = text[found + word.len()..].chars().next();
+        if !before_is_name && !following_character.is_some_and(is_name_character) {
             return Some(found);
         }
         position = found + word.len();
@@ -581,8 +597,8 @@ pub fn find_keyword_name(
         let trimmed = rest.trim_start();
         let name_start = after_keyword + (rest.len() - trimmed.len());
         if let Some(after_name) = trimmed.strip_prefix(name) {
-            let boundary = after_name.chars().next();
-            if !boundary.is_some_and(is_name_character) {
+            let following_character = after_name.chars().next();
+            if !following_character.is_some_and(is_name_character) {
                 return Some((found, name_start + name.len()));
             }
         }
@@ -591,8 +607,8 @@ pub fn find_keyword_name(
     None
 }
 
-/// The span inside the first brace block after `header_end`: a struct's fields,
-/// an enum's variants or a function's body.
+/// The text inside the first brace block after `header_end`. For a struct that
+/// is its field list, for an enum its variants, and for a function its body.
 ///
 /// # Errors
 ///
@@ -604,17 +620,17 @@ pub fn body_span(code: &str, header_end: usize) -> Result<(usize, usize), ScanEr
     Ok((open + 1, matching_close(code, open)?))
 }
 
-/// The text between the previous item and `start`: the doc comment and the
-/// attributes written above a declaration.
+/// The text between the previous item and `start`, which holds the doc comment
+/// and the attributes written above a declaration.
 pub fn item_preamble(source: &RustSource, start: usize) -> &str {
     let code = source.code();
-    let boundary = [";", "{", "}"]
+    let preamble_start = [";", "{", "}"]
         .iter()
         .filter_map(|character| code[..start].rfind(character))
         .max()
         .map(|last| last + 1)
         .unwrap_or(0);
-    &source.text()[boundary..start]
+    &source.text()[preamble_start..start]
 }
 
 /// The `///` lines of `text`, without the marker and one space after it.
@@ -631,8 +647,8 @@ pub fn documentation_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The summary of a doc comment: its first paragraph on one line, with code
-/// links written as plain code.
+/// The first paragraph of a doc comment on one line, with every link replaced
+/// by plain code: ``[`a::b`]`` becomes `` `b` ``.
 pub fn documentation_summary(lines: &[String]) -> String {
     let mut paragraph = Vec::new();
     for line in lines {
@@ -645,20 +661,20 @@ pub fn documentation_summary(lines: &[String]) -> String {
         paragraph.push(line.trim());
     }
     let summary = paragraph.join(" ");
-    let mut result = String::with_capacity(summary.len());
+    let mut plain_summary = String::with_capacity(summary.len());
     let mut rest = summary.as_str();
     while let Some(open) = rest.find("[`") {
-        result.push_str(&rest[..open]);
+        plain_summary.push_str(&rest[..open]);
         let after = &rest[open + 2..];
         let Some(close) = after.find("`]") else {
-            result.push_str(&rest[open..]);
-            return result;
+            plain_summary.push_str(&rest[open..]);
+            return plain_summary;
         };
         let link = &after[..close];
-        let last = link.rsplit("::").next().unwrap_or(link);
-        result.push('`');
-        result.push_str(last);
-        result.push('`');
+        let last_segment = link.rsplit("::").next().unwrap_or(link);
+        plain_summary.push('`');
+        plain_summary.push_str(last_segment);
+        plain_summary.push('`');
         rest = &after[close + 2..];
         if let Some(after_parenthesis) = rest.strip_prefix('(') {
             if let Some(end) = after_parenthesis.find(')') {
@@ -666,11 +682,12 @@ pub fn documentation_summary(lines: &[String]) -> String {
             }
         }
     }
-    result.push_str(rest);
-    result
+    plain_summary.push_str(rest);
+    plain_summary
 }
 
-/// The item names a doc comment links to, last path segment only.
+/// The item names a doc comment links to, each with only the last segment of
+/// its path.
 pub fn documentation_links(lines: &[String]) -> Vec<String> {
     let joined = lines.join("\n");
     let mut links = Vec::new();
@@ -712,8 +729,9 @@ pub fn read_members(source: &RustSource, body: (usize, usize)) -> Vec<Member> {
     let mut members = Vec::new();
     for (start, end) in split_top_level_spans(code, body.0, body.1, true) {
         let piece = &code[start..end];
+        // Step 1: Take the attributes off the front and keep the declaration.
         let mut attributes = Vec::new();
-        let mut declaration = String::new();
+        let mut declaration_text = String::new();
         let mut position = 0;
         while position < piece.len() {
             let rest = &piece[position..];
@@ -728,11 +746,12 @@ pub fn read_members(source: &RustSource, body: (usize, usize)) -> Vec<Member> {
                 }
             }
             let character = rest.chars().next().expect("a char boundary");
-            declaration.push(character);
+            declaration_text.push(character);
             position += character.len_utf8();
         }
-        let declaration = declaration.trim();
+        let declaration = declaration_text.trim();
         let documentation = documentation_lines(&source.text()[start..end]);
+        // Step 2: Record it as a struct field or as an enum variant.
         if let Some((name, type_text)) = field_declaration(declaration) {
             members.push(Member {
                 name,
@@ -758,9 +777,9 @@ pub fn read_members(source: &RustSource, body: (usize, usize)) -> Vec<Member> {
 
 /// The name and type of a struct field declaration.
 fn field_declaration(declaration: &str) -> Option<(String, String)> {
-    let declaration = declaration.strip_prefix("pub ").unwrap_or(declaration);
-    let (name, type_text) = declaration.split_once(':')?;
-    let name = name.trim();
+    let without_visibility = declaration.strip_prefix("pub ").unwrap_or(declaration);
+    let (declared_name, type_text) = without_visibility.split_once(':')?;
+    let name = declared_name.trim();
     if name.is_empty() || !name.chars().all(is_name_character) {
         return None;
     }
@@ -814,7 +833,7 @@ pub type Attributes = BTreeMap<String, AttributeValue>;
 
 /// The arguments of every `#[name(...)]` among `attributes`.
 pub fn attribute_arguments(attributes: &[String], name: &str) -> Attributes {
-    let mut values = Attributes::new();
+    let mut arguments_by_name = Attributes::new();
     for attribute in attributes {
         let Some(rest) = attribute.trim().strip_prefix(name) else {
             continue;
@@ -825,22 +844,22 @@ pub fn attribute_arguments(attributes: &[String], name: &str) -> Attributes {
         };
         let arguments = arguments.strip_suffix(')').unwrap_or(arguments);
         for argument in split_top_level(arguments, false) {
-            let (key, value) = match argument.split_once('=') {
-                Some((key, value)) => (key.trim(), Some(value.trim())),
+            let (key, written_value) = match argument.split_once('=') {
+                Some((key, written)) => (key.trim(), Some(written.trim())),
                 None => (argument.trim(), None),
             };
-            let value = match value {
-                Some(value) if value.starts_with('"') => match string_value(value) {
+            let attribute_value = match written_value {
+                Some(written) if written.starts_with('"') => match string_value(written) {
                     Ok(text) => AttributeValue::Text(text),
-                    Err(_) => AttributeValue::Text(value.to_string()),
+                    Err(_) => AttributeValue::Text(written.to_string()),
                 },
-                Some(value) => AttributeValue::Text(value.to_string()),
+                Some(written) => AttributeValue::Text(written.to_string()),
                 None => AttributeValue::Flag,
             };
-            values.insert(key.to_string(), value);
+            arguments_by_name.insert(key.to_string(), attribute_value);
         }
     }
-    values
+    arguments_by_name
 }
 
 /// The text of an attribute's `key = "..."`, when it has one.
@@ -870,46 +889,47 @@ pub fn renamed(name: &str, rule: Option<&str>) -> String {
         Some("lowercase") => name.to_lowercase(),
         Some("UPPERCASE") => name.to_uppercase(),
         Some("camelCase") => {
-            let mut spelled = String::new();
+            let mut spelled_name = String::new();
             for (index, word) in words.iter().enumerate() {
                 if index == 0 {
-                    spelled.push_str(&word.to_lowercase());
+                    spelled_name.push_str(&word.to_lowercase());
                 } else {
                     let mut characters = word.chars();
                     if let Some(first) = characters.next() {
-                        spelled.extend(first.to_uppercase());
-                        spelled.push_str(&characters.as_str().to_lowercase());
+                        spelled_name.extend(first.to_uppercase());
+                        spelled_name.push_str(&characters.as_str().to_lowercase());
                     }
                 }
             }
-            spelled
+            spelled_name
         }
         _ => name.to_string(),
     }
 }
 
-/// The words a case name is built from: `HandedBuffer` is `Handed` and
-/// `Buffer`, and an acronym run followed by a word splits before that word, so
-/// `HTTPServer` is `HTTP` and `Server`.
+/// The words a name is built from. A capital letter starts a new word after a
+/// lowercase letter, and before the last capital of an acronym, so
+/// `HandedBuffer` gives `Handed` and `Buffer`, and `HTTPServer` gives `HTTP`
+/// and `Server`.
 fn split_name_words(name: &str) -> Vec<String> {
     let characters: Vec<char> = name.chars().collect();
     let mut words = Vec::new();
-    let mut current = String::new();
+    let mut current_word = String::new();
     for (index, character) in characters.iter().enumerate() {
         let previous = index.checked_sub(1).map(|previous| characters[previous]);
         let next = characters.get(index + 1).copied();
-        let starts_word = !current.is_empty()
+        let starts_word = !current_word.is_empty()
             && character.is_uppercase()
             && (previous.is_some_and(|previous| previous.is_lowercase())
                 || (previous.is_some_and(|previous| previous.is_uppercase())
                     && next.is_some_and(|next| next.is_lowercase())));
         if starts_word {
-            words.push(std::mem::take(&mut current));
+            words.push(std::mem::take(&mut current_word));
         }
-        current.push(*character);
+        current_word.push(*character);
     }
-    if !current.is_empty() {
-        words.push(current);
+    if !current_word.is_empty() {
+        words.push(current_word);
     }
     words
 }
@@ -918,7 +938,8 @@ fn split_name_words(name: &str) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// Returns an error when the constant has no initializer.
+/// Returns an error when the constant has no `=`, or when no `;` closes it
+/// before the end of `code`.
 pub fn const_initializer(code: &str, after_name: usize) -> Result<String, ScanError> {
     let Some(equals) = find_text(code, after_name, "=") else {
         return Err(ScanError::new("a constant has no initializer"));
@@ -947,8 +968,8 @@ pub fn parse_struct_literal(expression: &str) -> BTreeMap<String, String> {
         return fields;
     };
     for piece in split_top_level(&expression[open + 1..close], false) {
-        if let Some((name, value)) = piece.split_once(':') {
-            fields.insert(name.trim().to_string(), value.trim().to_string());
+        if let Some((name, written_value)) = piece.split_once(':') {
+            fields.insert(name.trim().to_string(), written_value.trim().to_string());
         }
     }
     fields

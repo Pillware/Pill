@@ -4,13 +4,13 @@
 //!
 //! - Owns the [`pill_engine::Engine`] and runs frames ([`Runtime`]).
 //! - Defines the static-link contract ([`StaticProject`], [`StaticModule`],
-//!   [`StaticRenderer`], [`StaticProjectBackend`], [`ProjectBackend`]) and
-//!   registers a linked project in the same order, and under the same owners,
-//!   as the hot-reloading host.
-//! - Gives every registering part (a module, the renderer or the project) the
-//!   owner its ECS systems are recorded under, and runs an entry point with
-//!   that owner in effect ([`registration`]). The development host uses the
-//!   same owners.
+//!   [`StaticRenderer`], [`StaticProjectBackend`], [`ProjectBackend`]). A
+//!   linked project registers in the same order, and under the same owners,
+//!   as in the hot-reloading host.
+//! - Records the ECS systems of each part that registers - a module, the
+//!   renderer, the project - under that part's owner, and runs an entry point
+//!   with the owner in effect ([`registration`]). The development host uses
+//!   the same owners.
 //! - With `rendering`: attaches a renderer to a window passed as raw handles
 //!   ([`RendererWindow`], [`attach_renderer`]) and draws frames
 //!   ([`AttachedRenderer`], [`RenderingRuntime`]).
@@ -42,8 +42,8 @@ mod panel_blit;
 /// the project's panel output.
 #[cfg(feature = "panel")]
 mod panel_rendering;
-/// Which owner a module, the renderer or the project registers its ECS
-/// systems under.
+/// The owner a module, the renderer or the project registers its ECS systems
+/// under.
 pub mod registration;
 /// Attaching a renderer to a frontend's window, through its handles as data.
 #[cfg(feature = "rendering")]

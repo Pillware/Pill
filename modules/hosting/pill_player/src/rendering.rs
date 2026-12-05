@@ -12,10 +12,10 @@
 //!
 //! # Design
 //!
-//! The development host has its own windowed host because its renderer is a
-//! reloadable module, but it keeps the same [`AttachedRenderer`]. The two
-//! differ only in where a backend comes from, never in how it is kept or
-//! drawn with.
+//! The development host has its own windowed runtime, because its renderer is
+//! a reloadable module, but it uses the same [`AttachedRenderer`]. The two
+//! runtimes differ only in where a backend comes from, never in how it is
+//! kept or drawn with.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -45,9 +45,9 @@ use crate::{FrameDriver, RenderingError, Runtime, StaticProject, WindowedFrameDr
 ///
 /// Both ways to reach this are build decisions rather than runtime failures: a
 /// project whose settings select no `renderer:`, and a shipping bundle
-/// generated without the rendering feature. The message names those two, not
-/// the feature, because the code that reports it is only compiled when that
-/// feature is on.
+/// generated without the `rendering` feature. The message names those two and
+/// not the feature, because the code that reports it is only compiled when
+/// that feature is on.
 const NO_LINKED_RENDERER: &str = "this build links no renderer: the project selects no `renderer:`, or its shipping bundle was generated without the rendering feature";
 
 // =============================================================================
@@ -57,9 +57,10 @@ const NO_LINKED_RENDERER: &str = "this build links no renderer: the project sele
 /// The window one surface draws on, plus what is needed to attach it to
 /// another backend.
 ///
-/// The primary window and every extra surface are kept in the same record, so
-/// a resize, a viewport change or a pacing change needs one lookup instead of
-/// a branch, and a backend swap repeats the same steps for all of them.
+/// The primary window and every extra surface use the same record, so a
+/// resize, a viewport change or a change to whether the surface may present
+/// needs one lookup instead of a branch. A backend swap repeats the same
+/// steps for all of them.
 struct SurfaceRecord {
     /// The frontend window, held only to keep it alive while the backend draws
     /// on it.
@@ -68,13 +69,13 @@ struct SurfaceRecord {
     /// The window's handles as data, for re-attaching to another backend.
     window_data: RawWindowData,
     /// The surface size last handed to the backend.
-    size: (u32, u32),
+    surface_size: (u32, u32),
     /// The region drawn to, or `None` for the whole surface.
     viewport: Option<RenderViewport>,
     /// How the surface presents; `None` for the primary, which takes the
     /// backend's default.
     surface_options: Option<SurfaceOptions>,
-    /// Whether the surface may present (the frontend's pacing).
+    /// Whether the surface may present, as the frontend last asked.
     ready: bool,
 }
 
@@ -87,16 +88,16 @@ struct SurfaceRecord {
 /// Fields drop in declaration order. The backend's surface is built on the
 /// window's raw handles, so the backend must not outlive the window.
 pub struct AttachedRenderer {
-    /// The backend drawing on the primary window; declared first so it drops
-    /// first.
+    /// The backend that draws on the primary window and any extra surface.
+    /// Declared first, so it drops before the windows it draws on.
     renderer: Box<dyn PillRenderer>,
-    /// The window a processor renderer's pixels are shown in, once the backend
-    /// answers [`PillRenderer::panel_frame`].
+    /// The blit that shows a processor renderer's pixels in the window,
+    /// created once the backend answers [`PillRenderer::panel_frame`].
     #[cfg(not(target_arch = "wasm32"))]
     panel_blit: Option<crate::panel_blit::PanelBlit>,
     /// The primary window, kept in the same record as every extra surface. A
     /// per-surface operation is then one lookup instead of a branch, and a
-    /// backend swap repeats the same steps for both. Declared after
+    /// backend swap repeats the same steps for all of them. Declared after
     /// `renderer`, so the backend drops before the window it draws on.
     primary_surface: SurfaceRecord,
     /// Whether a frame with draw calls has been presented, for the one-time
@@ -115,19 +116,19 @@ pub struct AttachedRenderer {
 }
 
 impl AttachedRenderer {
-    /// Attach a backend built by `attach` to `window`.
+    /// Attach a backend to `window`, built by the `attach_renderer` closure.
     ///
     /// # Errors
     ///
     /// Returns a [`RendererError`] when the window cannot give its handles or
-    /// `attach` fails.
+    /// `attach_renderer` fails.
     pub fn attach<W: RendererWindow>(
         window: W,
         width: u32,
         height: u32,
-        attach: impl FnOnce(RawWindowData) -> Result<Box<dyn PillRenderer>, RendererError>,
+        attach_renderer: impl FnOnce(RawWindowData) -> Result<Box<dyn PillRenderer>, RendererError>,
     ) -> Result<Self, RendererError> {
-        let (renderer, window, window_data) = attach_renderer_to_window(window, attach)?;
+        let (renderer, window, window_data) = attach_renderer_to_window(window, attach_renderer)?;
         Ok(Self::from_parts(
             renderer,
             window,
@@ -137,8 +138,8 @@ impl AttachedRenderer {
         ))
     }
 
-    /// Like [`Self::attach`], but the backend is built asynchronously: `attach`
-    /// returns a future that produces it.
+    /// Like [`Self::attach`], but the backend is built asynchronously:
+    /// `attach_renderer` returns a future that produces it.
     ///
     /// # Errors
     ///
@@ -148,14 +149,14 @@ impl AttachedRenderer {
         window: W,
         width: u32,
         height: u32,
-        attach: impl FnOnce(RawWindowData) -> F,
+        attach_renderer: impl FnOnce(RawWindowData) -> F,
     ) -> Result<Self, RendererError>
     where
         W: RendererWindow,
         F: Future<Output = Result<Box<dyn PillRenderer>, RendererError>>,
     {
         let (renderer, window, window_data) =
-            attach_renderer_to_window_async(window, attach).await?;
+            attach_renderer_to_window_async(window, attach_renderer).await?;
         Ok(Self::from_parts(
             renderer,
             window,
@@ -183,7 +184,7 @@ impl AttachedRenderer {
             primary_surface: SurfaceRecord {
                 window,
                 window_data,
-                size: (width, height),
+                surface_size: (width, height),
                 viewport: None,
                 surface_options: None,
                 ready: true,
@@ -204,7 +205,8 @@ impl AttachedRenderer {
         }
     }
 
-    /// Move rendering to a new window, with a backend built by `attach`.
+    /// Move rendering to a new window, with a backend built by
+    /// `attach_renderer`.
     ///
     /// The replacement is built before the current backend is dropped, so a
     /// failure leaves the current window drawn.
@@ -212,21 +214,21 @@ impl AttachedRenderer {
     /// # Errors
     ///
     /// Returns a [`RendererError`] when the new window cannot give its handles
-    /// or `attach` fails.
+    /// or `attach_renderer` fails.
     pub fn retarget<W: RendererWindow>(
         &mut self,
         window: W,
         width: u32,
         height: u32,
-        attach: impl FnOnce(RawWindowData) -> Result<Box<dyn PillRenderer>, RendererError>,
+        attach_renderer: impl FnOnce(RawWindowData) -> Result<Box<dyn PillRenderer>, RendererError>,
     ) -> Result<(), RendererError> {
-        let attachment = attach_renderer_to_window(window, attach)?;
+        let attachment = attach_renderer_to_window(window, attach_renderer)?;
         self.install_attachment(attachment, width, height);
         Ok(())
     }
 
     /// Like [`Self::retarget`], but the backend is built asynchronously:
-    /// `attach` returns a future that produces it.
+    /// `attach_renderer` returns a future that produces it.
     ///
     /// # Errors
     ///
@@ -237,13 +239,13 @@ impl AttachedRenderer {
         window: W,
         width: u32,
         height: u32,
-        attach: impl FnOnce(RawWindowData) -> F,
+        attach_renderer: impl FnOnce(RawWindowData) -> F,
     ) -> Result<(), RendererError>
     where
         W: RendererWindow,
         F: Future<Output = Result<Box<dyn PillRenderer>, RendererError>>,
     {
-        let attachment = attach_renderer_to_window_async(window, attach).await?;
+        let attachment = attach_renderer_to_window_async(window, attach_renderer).await?;
         self.install_attachment(attachment, width, height);
         Ok(())
     }
@@ -255,15 +257,16 @@ impl AttachedRenderer {
         width: u32,
         height: u32,
     ) {
-        // Step 1: Swap in the new backend and window. The renderer is assigned
-        // first, so the old renderer drops while its window is still alive and
-        // that window is released only afterwards. The viewport and pacing the
-        // old window was given survive the swap, because they belong to the
-        // surface, not to the backend.
+        // Step 1: Replace the backend and the window. The renderer is assigned
+        // first, so the old renderer drops while its window is still alive, and
+        // the window is released after it. The viewport and whether the surface
+        // may present survive the swap, because they belong to the surface, not
+        // to the backend.
         let viewport = self.primary_surface.viewport;
         let ready = self.primary_surface.ready;
         self.renderer = renderer;
-        // A new window means the old blit belongs to a window that is going.
+        // The old blit draws into the old window, which is about to be
+        // released, so it cannot be kept.
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.panel_blit = None;
@@ -272,22 +275,23 @@ impl AttachedRenderer {
         self.primary_surface = SurfaceRecord {
             window,
             window_data,
-            size: (width, height),
+            surface_size: (width, height),
             viewport,
             surface_options: None,
             ready,
         };
-        // Step 2: Tell the new backend what the old one was told.
+        // Step 2: Give the new backend the same surface state the old one had.
         self.replay_surfaces();
     }
 
-    /// Replace the backend on the same window, keeping the viewport, the pacing
-    /// and every extra surface.
+    /// Replace the backend on the same window, keeping the viewport, whether
+    /// each surface may present, and every extra surface.
     ///
     /// The current backend must be detached first ([`Self::detach_backend`]).
     /// Assigning over a live backend drops it, and a backend that lives in a
     /// module the host is about to unload must be gone before that unload.
-    /// Every caller detaches first, and this asserts it in debug builds.
+    /// The development host detaches first, and this asserts it in debug
+    /// builds.
     ///
     /// # Panics
     ///
@@ -298,8 +302,8 @@ impl AttachedRenderer {
             "replace_backend over a live backend drops it while its module may be gone; call detach_backend first"
         );
         self.renderer = renderer;
-        // The window did not change, so a blit of the old backend's pixels
-        // must not survive into the new one: it holds that backend's frame.
+        // The window did not change, but the blit holds the old backend's
+        // frame, so it must not carry that frame into the new backend.
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.panel_blit = None;
@@ -309,12 +313,13 @@ impl AttachedRenderer {
     }
 
     /// Tell a new backend what the one it replaced was told: the primary
-    /// surface's viewport and pacing first, then every extra surface.
+    /// surface's viewport and whether it may present first, then every extra
+    /// surface.
     ///
-    /// The pacing is easy to forget. Without it, a window the frontend asked to
-    /// hold would start presenting again on the first frame after a renderer
-    /// reload. The primary keeps it in its surface record for the same reason
-    /// the extra surfaces do.
+    /// Whether a surface may present is easy to forget. Without it, a window
+    /// the frontend asked to hold would start presenting again on the first
+    /// frame after a renderer reload. The primary keeps it in its surface
+    /// record for the same reason the extra surfaces do.
     fn replay_surfaces(&mut self) {
         let viewport = self.primary_surface.viewport;
         let ready = self.primary_surface.ready;
@@ -325,27 +330,27 @@ impl AttachedRenderer {
     }
 
     /// Attach every extra surface to the current backend again, with its size,
-    /// viewport and pacing, after the backend was replaced (a renderer reload)
-    /// or moved to another window.
+    /// viewport and whether it may present, after the backend was replaced (a
+    /// renderer reload) or moved to another window.
     ///
-    /// A surface the new backend refuses stays in the map and its refusal is
-    /// logged: its window is still open, and the next replacement tries again.
+    /// A surface the new backend refuses stays in the map, and the refusal is
+    /// logged. Its window is still open, and the next replacement tries again.
     fn reattach_extra_surfaces(&mut self) {
         for (id, surface) in &self.extra_surfaces {
             let surface_options = surface.surface_options.unwrap_or_default();
             // SAFETY: `extra_surfaces` keeps the surface's window alive until
             // the surface is detached or this renderer is dropped. The backend
             // is declared before that map, so it drops first either way.
-            let attach_result = unsafe {
+            let attach_attempt = unsafe {
                 self.renderer.attach_surface(
                     SurfaceId(*id),
                     surface.window_data,
-                    surface.size.0,
-                    surface.size.1,
+                    surface.surface_size.0,
+                    surface.surface_size.1,
                     surface_options,
                 )
             };
-            match attach_result {
+            match attach_attempt {
                 Ok(()) => {
                     self.renderer
                         .set_surface_viewport(SurfaceId(*id), surface.viewport);
@@ -368,7 +373,7 @@ impl AttachedRenderer {
     /// physical pixels. The window stays alive until [`Self::detach_surface`].
     ///
     /// The world's [`pill_renderer_api::SurfaceCameras`] decides which camera
-    /// draws into the surface; a surface with no binding stays empty.
+    /// draws into the surface. An extra surface with no binding stays empty.
     ///
     /// A backend that draws only one surface - the placeholder a development
     /// host holds while its renderer module builds or reloads - leaves the
@@ -387,19 +392,19 @@ impl AttachedRenderer {
         height: u32,
         surface_options: SurfaceOptions,
     ) -> Result<(), RendererError> {
-        // Step 1: Take the window's handles as data; the surface is built on
-        // them.
+        // Step 1: Take the window's handles as data. The backend builds its
+        // surface on them.
         let window_data = RawWindowData::from_window(&window)?;
         // SAFETY: the window is stored in `extra_surfaces` below and kept until
         // the surface is detached or this renderer is dropped; the backend,
         // declared first, drops before it.
-        let attach_result = unsafe {
+        let attach_attempt = unsafe {
             self.renderer
                 .attach_surface(id, window_data, width, height, surface_options)
         };
-        // Step 2: A backend that draws one surface leaves the surface pending;
-        // anything else it refuses is an error.
-        match attach_result {
+        // Step 2: A backend that draws one surface leaves the surface pending.
+        // Any other refusal is an error.
+        match attach_attempt {
             Ok(()) => {}
             Err(RendererError::UnsupportedSurface { detail }) => info!(
                 target: telemetry_target::RENDERING,
@@ -407,13 +412,13 @@ impl AttachedRenderer {
             ),
             Err(error) => return Err(error),
         }
-        // Step 3: Keep the window, and what re-attaching the surface needs.
+        // Step 3: Keep the window, and everything a later re-attach needs.
         self.extra_surfaces.insert(
             id.0,
             SurfaceRecord {
                 window: Box::new(window),
                 window_data,
-                size: (width, height),
+                surface_size: (width, height),
                 viewport: None,
                 surface_options: Some(surface_options),
                 ready: true,
@@ -435,21 +440,21 @@ impl AttachedRenderer {
     /// own record, so the caller does not need to know whether it resizes the
     /// primary window or an extra surface.
     pub fn resize_surface(&mut self, id: SurfaceId, width: u32, height: u32) {
-        let Some(record) = self.surface_record_mut(id) else {
+        let Some(surface_record) = self.surface_record_mut(id) else {
             return;
         };
-        record.size = (width, height);
-        let viewport = record.viewport;
+        surface_record.surface_size = (width, height);
+        let viewport = surface_record.viewport;
         self.renderer.resize_surface(id, width, height);
         self.renderer.set_surface_viewport(id, viewport);
     }
 
     /// Restrict drawing to a region of surface `id`; `None` draws all of it.
     pub fn set_surface_viewport(&mut self, id: SurfaceId, viewport: Option<RenderViewport>) {
-        let Some(record) = self.surface_record_mut(id) else {
+        let Some(surface_record) = self.surface_record_mut(id) else {
             return;
         };
-        record.viewport = viewport;
+        surface_record.viewport = viewport;
         self.renderer.set_surface_viewport(id, viewport);
     }
 
@@ -457,8 +462,8 @@ impl AttachedRenderer {
     /// [`PillRenderer::set_surface_ready`]. Applies to the primary surface too,
     /// which keeps it in its record so a backend swap cannot lose it.
     pub fn set_surface_ready(&mut self, id: SurfaceId, ready: bool) {
-        if let Some(record) = self.surface_record_mut(id) {
-            record.ready = ready;
+        if let Some(surface_record) = self.surface_record_mut(id) {
+            surface_record.ready = ready;
         }
         self.renderer.set_surface_ready(id, ready);
     }
@@ -492,7 +497,7 @@ impl AttachedRenderer {
 
     /// The surface size last handed to the backend.
     pub fn surface_size(&self) -> (u32, u32) {
-        self.primary_surface.size
+        self.primary_surface.surface_size
     }
 
     /// The region drawn to, or `None` for the whole window.
@@ -524,10 +529,11 @@ impl AttachedRenderer {
         };
         let outcome = self.renderer.render(frame, assets)?;
         let metrics = self.renderer.metrics();
-        // Step 2: Report a frame whose drawn-pass count changed. This line
+        // Step 2: Report a frame whose drawn-pass count changed. The line
         // shows, in a run's log, that a pass stopped drawing (a material no
-        // pass names, a shader that failed to load). It also lets a test check
-        // what a settled frame drew without anyone watching the window.
+        // pass names, a shader that failed to load). It also leaves, in the
+        // log, what a frame drew, so a headless run can be checked without
+        // anyone watching the window.
         if metrics.passes_with_draws != self.last_reported_pass_count {
             self.last_reported_pass_count = metrics.passes_with_draws;
             info!(
@@ -546,16 +552,16 @@ impl AttachedRenderer {
             && self.renderer.metrics().passes_with_draws > 0
         {
             self.has_presented_scene = true;
-            // Through the log rather than stdout, because a browser has no
-            // stdout. The terminal lane prints the same line on native.
-            let metrics = self.renderer.metrics();
+            // Go through the log rather than stdout, because a browser has no
+            // stdout. On native builds the terminal layer prints the same line.
+            let first_frame_metrics = self.renderer.metrics();
             info!(
                 target: telemetry_target::RENDERING,
-                passes = metrics.passes,
-                passes_with_draws = metrics.passes_with_draws,
-                instance_bytes = metrics.instance_bytes,
-                prepare_micros = metrics.prepare_micros,
-                submit_micros = metrics.submit_micros,
+                passes = first_frame_metrics.passes,
+                passes_with_draws = first_frame_metrics.passes_with_draws,
+                instance_bytes = first_frame_metrics.instance_bytes,
+                prepare_micros = first_frame_metrics.prepare_micros,
+                submit_micros = first_frame_metrics.submit_micros,
                 "First frame: {outcome:?}; camera={}; instances={}",
                 frame
                     .surface_views
@@ -594,8 +600,8 @@ impl AttachedRenderer {
     ///
     /// A renderer that presents through a graphics device answers no panel
     /// frame, and nothing happens. The frame keeps the panel's resolution and
-    /// is stretched over the window, so a preview shows what a device panel
-    /// will.
+    /// is stretched to fill the window, so the window shows an enlarged copy
+    /// of what a device panel would show.
     #[cfg(not(target_arch = "wasm32"))]
     fn show_panel_frame(&mut self) {
         let Some(frame) = self.renderer.panel_frame() else {
@@ -608,14 +614,13 @@ impl AttachedRenderer {
         let Some(panel_blit) = &mut self.panel_blit else {
             return;
         };
-        panel_blit.present(frame, self.primary_surface.size);
+        panel_blit.present(frame, self.primary_surface.surface_size);
     }
 
     /// Move the snapshot answers the renderer has read back since the last
-    /// call into the world's
-    /// [`pill_renderer_api::editor::SnapshotResults`].
+    /// call into the world's [`pill_renderer_api::editor::SnapshotResults`].
     ///
-    /// The editor crate turns them into previews and picks; a world without the
+    /// The editor crate turns them into previews and picks. A world without the
     /// resource drops them.
     fn deliver_snapshot_results(&mut self, world: &mut World) {
         let snapshot_results = self.renderer.take_snapshot_results();
@@ -673,9 +678,10 @@ impl RenderingRuntime {
 
     /// Execute one ECS frame and present its resulting world to the surface.
     ///
-    /// The draw and the present run after the frame the runtime measured, so
-    /// they are reported as their own metric (`engine.present_time_ms`) and, while
-    /// the breakdown is recording, as one section of it.
+    /// The draw and the present run after the frame the runtime measured. They
+    /// are therefore timed on their own and reported as one metric
+    /// (`engine.present_time_ms`), and as one section of the frame breakdown
+    /// while that is recording.
     ///
     /// # Errors
     ///
@@ -683,11 +689,11 @@ impl RenderingRuntime {
     pub fn run_frame(&mut self) -> Result<(), RendererError> {
         // Step 1: Run the engine's frame, which fills the frame resource.
         self.runtime.run_frame_from(Instant::now());
-        // Step 2: Draw what it left and hand back the answers the GPU finished.
-        // The draw and the present run after the frame `run_frame_from`
-        // measured, so they are timed here whenever something reads the span:
-        // the `metrics` export, which reports it as `engine.present_time_ms`,
-        // and the frame breakdown, which lists it as one section.
+        // Step 2: Draw what the frame left, and hand back the answers the GPU
+        // finished. The draw and the present run after the frame
+        // `run_frame_from` measured, so they are timed here whenever something
+        // reads the span: the `metrics` export (as `engine.present_time_ms`) or
+        // the frame breakdown (as one section).
         let breakdown_enabled = self.runtime.engine().frame_breakdown_enabled();
         let present_started_at =
             (breakdown_enabled || cfg!(feature = "metrics")).then(Instant::now);
@@ -746,8 +752,9 @@ impl WindowedFrameDriver for RenderingRuntime {
 /// Register the linked renderer and attach it to `window`.
 ///
 /// A frontend calls this after project setup succeeds, so a slow start never
-/// shows a blank surface. Asynchronous because building the renderer is: a
-/// native frontend blocks on it once, a web frontend awaits it.
+/// shows a blank surface. The function is asynchronous because building the
+/// renderer is: a native frontend blocks on it once, and a web frontend awaits
+/// it.
 ///
 /// # Errors
 ///
@@ -770,19 +777,20 @@ pub async fn attach_renderer<W: RendererWindow>(
     // Step 1: A build with no linked renderer stops here, before any window is
     // bound. Registering nothing and failing the attach later would report the
     // same fact one step further in, as a renderer error.
-    let Some((renderer, owner)) = runtime.static_renderer() else {
+    let Some((renderer, system_owner)) = runtime.static_renderer() else {
         return Err(RenderingError::Renderer(RendererError::Other {
             detail: NO_LINKED_RENDERER.to_owned(),
         }));
     };
-    // Step 2: Register its system the way its module entry point would. The
-    // renderer crate exposes one function, so its registration half is the
-    // whole entry point.
+    // Step 2: Register the renderer's system the way a module entry point
+    // would. The renderer exposes one function that registers its system, so
+    // the entry point passes it as `init` and leaves the registration half
+    // empty.
     crate::static_project::run_linked_entry_point(
         runtime.engine_mut(),
         pill_engine::component_registry::no_registration,
         renderer.init,
-        Some(owner),
+        Some(system_owner),
         None,
     )
     .map_err(|status| RendererError::Other {
@@ -793,10 +801,10 @@ pub async fn attach_renderer<W: RendererWindow>(
         attach_linked_renderer(renderer, window_data, width, height)
     })
     .await?;
-    // Step 4: the renderer drains the world's debug drawing once a frame, so
-    // the drawings a system made before it attached reach the frame. A build
-    // that never gets here - a headless one - keeps them switched off, which is
-    // what stops them piling up.
+    // Step 4: Let the renderer drain the world's debug drawing, which it does
+    // once a frame, so drawings a system made before the renderer attached
+    // still reach the frame. A build that never gets here, such as a headless
+    // one, keeps debug drawing switched off, so nothing piles up.
     if let Some(debug_draw) = runtime
         .engine_mut()
         .world_mut()
@@ -836,9 +844,9 @@ fn attach_linked_renderer(
     width: u32,
     height: u32,
 ) -> AttachFuture {
-    // SAFETY: every caller stores the backend in an `AttachedRenderer`, whose
-    // `renderer` field is declared before `window`: the backend drops while
-    // the window it was built on is alive.
+    // SAFETY: every caller stores the backend in an `AttachedRenderer`, where
+    // `renderer` is declared before the records that keep the window, so the
+    // backend drops while the window it was built on is still alive.
     unsafe { (renderer.attach)(window_data, width, height) }
 }
 
@@ -860,18 +868,18 @@ mod tests {
     /// A backend that records what it is told, so a test can see what a
     /// replacement replays.
     struct RecordingRenderer {
-        calls: RecordedCalls,
+        recorded_calls: RecordedCalls,
     }
 
     impl RecordingRenderer {
-        /// A backend recording into `calls`.
-        fn new(calls: RecordedCalls) -> Self {
-            Self { calls }
+        /// A backend recording into `recorded_calls`.
+        fn new(recorded_calls: RecordedCalls) -> Self {
+            Self { recorded_calls }
         }
 
         /// Append one line to the record.
         fn record(&self, line: String) {
-            self.calls
+            self.recorded_calls
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(line);
@@ -903,7 +911,7 @@ mod tests {
     }
 
     /// A renderer over `renderer` and a synthetic primary window, for the tests
-    /// that check what a replacement replays.
+    /// that build one without a real window.
     fn attached_renderer_over(renderer: Box<dyn PillRenderer>) -> AttachedRenderer {
         AttachedRenderer::from_parts(
             renderer,
@@ -920,7 +928,8 @@ mod tests {
         )
     }
 
-    /// A backend replacement replays the primary surface's pacing.
+    /// A backend replacement replays the primary surface's pacing: whether the
+    /// surface may present.
     ///
     /// Without the replay, a window the frontend asked to hold would start
     /// presenting again on the first frame after a renderer reload.

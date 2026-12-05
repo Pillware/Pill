@@ -1,5 +1,5 @@
-//! The development host: it builds a project and its extensions as loadable
-//! modules and reloads them while the project runs.
+//! The development host: builds a project and its extensions as loadable
+//! modules, and reloads them while the project runs.
 //!
 //! # Responsibilities
 //!
@@ -12,37 +12,37 @@
 //!
 //! # Design
 //!
-//! The configuration types ([`ProjectModuleConfig`], [`HostConfig`]) keep
-//! backend selection out of executable crates. Running the game is
-//! `pill_player`'s job: the engine, the frame, the statically linked project
-//! and the renderer's window. A shipping build links that crate without this
-//! one. Everything this crate does is development work, so nothing here is
-//! behind a feature: what a run watches is decided at startup by the switches
-//! in [`switches`].
+//! [`ProjectModuleConfig`] and [`HostConfig`] carry the backend choice, so an
+//! executable crate never has to pick one. Running the game is `pill_player`'s
+//! job. It owns the engine, the frame, the statically linked project and the
+//! renderer's window, and a shipping build links it without this crate.
+//! Everything this crate does is development work, and the switches in
+//! [`switches`] decide at startup what a run watches.
 
 // =============================================================================
 // Module Declarations
 // =============================================================================
 
-/// Collects build, load and reload measurements and prints them as console
-/// reports.
+/// Times the build, staging, load, init and migration steps of every module
+/// and prints the measurements to the console.
 ///
-/// Its measurements come from the build, load and reload pipeline, so a
-/// statically linked build has nothing to report.
+/// Only the development pipeline records them, so a statically linked build
+/// has nothing to report.
 mod analytics;
-/// The startup build plan: logs the modules a start will build, then counts
-/// each build as it begins.
-/// Build commands for the project and its extensions, artifact staging and
-/// output-path resolution.
+/// Runs each module's build command, copies the built artifact into a private
+/// folder, and works out where that build writes its output.
+///
+/// The project build and each extension build announce their start to the
+/// startup progress, so a frontend can show how far a start has got.
 mod build_runner;
 /// Project and extension configuration shared by every host frontend.
 mod config;
-/// C# development tooling on top of `pill_csharp_bridge`: generates the C#
-/// mirrors, runs the in-process compiler, and re-exports the bridge items the
-/// host names.
+/// C# development tooling that sits on top of `pill_csharp_bridge`.
 ///
-/// A shipped C# project needs none of it: it starts through the bridge's
-/// `CSharpBackend`, run by the bridge's runtime.
+/// It generates the C# mirrors, runs the in-process compiler, and re-exports
+/// the bridge items the rest of the host names. A shipped C# project needs
+/// none of it: it starts through the bridge's `CSharpBackend`, which the
+/// bridge's runtime drives.
 mod csharp;
 /// Builds, loads and reloads the extension modules.
 mod extension;
@@ -52,8 +52,8 @@ mod generated_members;
 /// Per-function hot patching: decides which edits can be patched, then
 /// generates, compiles and activates the patch.
 mod hot_patch;
-/// What a module's resources declared their layouts are made of, and whether
-/// that changed since the last load.
+/// What each resource a module declares says its layout is made of, and
+/// whether that changed since the last load.
 mod layout_record;
 /// Reads a native image's dependencies, imports and exports from its bytes, so
 /// a failed load can name the symbol and the dylib behind it.
@@ -67,15 +67,16 @@ mod notices;
 /// The loaded project module: its startup build and load, and each reload
 /// after that.
 mod project_module;
-/// The project's settings: its declarations, its file pair and the resolution
-/// every consumer asks.
+/// The project's settings: the declarations the host owns, the two files it
+/// reads, and the values it hands to every consumer.
 mod project_settings;
 /// The steps every reload runs once its replacement image is loaded.
 mod reload;
-/// The start-up and quit progress a frontend polls: one entry per module and
-/// how far its build, load or release has got.
+/// The start-up and quit progress a frontend polls. It holds one entry per
+/// module and says how far that module's build, load or release has got.
 pub mod startup_progress;
-/// What this run's watchers are allowed to do, read from the `PILL_*` switches.
+/// Which watchers this run starts, and which renderer it was asked to load.
+/// Both come from the project's `host.*` settings.
 mod switches;
 
 /// The GPU renderer as a loaded module: builds and attaches it, then drives
@@ -101,8 +102,8 @@ mod scratch;
 // Re-exports
 // =============================================================================
 
-/// The editor's project layer and its reader, used by the editor executable
-/// and never by a game build.
+/// The theme path the project layer adds for the editor, used by the editor
+/// executable and never by a game build.
 pub use config::resolve_editor_theme;
 /// The host's configuration: the project, the extensions to load and the
 /// selected renderer.
@@ -148,7 +149,7 @@ pub use runtime::{run_frame, setup, DevHost};
 /// frontends use it too.
 pub use pill_engine::EngineError;
 
-// These come through the host so a frontend never names a renderer crate and
+// These are re-exported here so a frontend never names a renderer crate and
 // needs no wgpu dependency of its own. A headless build has no renderer, so it
 // also has no viewport to describe.
 

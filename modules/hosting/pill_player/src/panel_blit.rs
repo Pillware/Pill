@@ -4,26 +4,29 @@
 //!
 //! - Widen one RGB565 panel frame into 32-bit colour pixels and stretch them
 //!   over the window ([`PanelBlit::present`]).
-//! - Keep the widened pixels between frames, so showing one allocates nothing.
+//! - Keep the widened pixels between frames, so showing a frame of the same
+//!   panel size allocates nothing.
 //!
 //! # Design
 //!
 //! A renderer with no graphics device draws into its own pixel buffer and hands
-//! it over through [`PillRenderer::panel_frame`]. Putting those pixels on screen
-//! belongs to the frontend: it owns the window, and a windowing or graphics
-//! *crate* inside a renderer module - or anywhere the host's graph gains it -
-//! changes the dependency graph that module builds resolve against. The engine's
-//! shared dylibs then differ between the host and the modules, and a module
-//! cannot load.
+//! it over through [`PillRenderer::panel_frame`]. Showing those pixels is the
+//! frontend's job, because the frontend owns the window. A windowing or graphics
+//! *crate* added to a renderer module - or anywhere else the host's dependency
+//! graph gains it - changes the dependencies that every module build resolves.
+//! The engine's shared dylibs then differ between the host and the modules, and
+//! a module can no longer load.
 //!
-//! The blit therefore calls the platform directly, through declarations written
-//! here: GDI's `StretchDIBits` on Windows. That adds no crate to any graph, only
-//! a link to system libraries every Windows build already has. The panel keeps
-//! its resolution; the stretch fills the window, so a 240x240 frame appears as a
-//! crisp enlargement of what a device panel would show.
+//! So the blit calls the platform directly, through declarations written in this
+//! file: GDI's `StretchDIBits` on Windows. That adds no crate to any dependency
+//! graph, only a link to system libraries every Windows build already has. The
+//! panel keeps its resolution and the stretch fills the window, so a 240x240
+//! frame appears as a crisp enlargement of what a device panel would show.
 //!
-//! On a platform this module has no blit for, `new` answers `None`: the frames
-//! are still drawn and reported as presented, and the window stays blank.
+//! On a platform this module has no blit for, `new` returns `None`. The frames
+//! are still drawn and logged as presented, but the window stays blank.
+//!
+//! [`PillRenderer::panel_frame`]: pill_renderer_api::PillRenderer::panel_frame
 
 // External crates
 use pill_renderer_api::PanelFrame;
@@ -32,9 +35,9 @@ use pill_renderer_api::PanelFrame;
 // Platform declarations
 // =============================================================================
 
-/// The Windows calls the blit makes, declared here rather than taken from a
-/// crate: a crate would join the host's dependency graph, which every module
-/// build has to match.
+/// The Windows calls the blit makes, declared here instead of taken from a
+/// crate. A crate would join the host's dependency graph, and every module build
+/// has to match that graph.
 #[cfg(windows)]
 mod platform {
     use std::ffi::c_void;
@@ -118,32 +121,35 @@ mod platform {
 // PanelBlit
 // =============================================================================
 
-/// The window a processor renderer's frames are shown in.
+/// Shows a processor renderer's frames in the frontend's window.
+///
+/// It keeps the window handle and the widened pixels, so the next frame writes
+/// into the same buffer instead of allocating another one.
 pub(crate) struct PanelBlit {
     /// The window's platform handle, as the frontend handed it over: an `HWND`
     /// on Windows.
     #[cfg(windows)]
-    window: u64,
+    window_handle: u64,
     /// The panel frame widened to 32-bit colour, kept between frames.
     #[cfg(windows)]
     pixels: Vec<u32>,
-    /// The panel's size the widened pixels were built for.
+    /// The panel size the widened pixels were built for.
     panel_size: (u32, u32),
 }
 
 impl PanelBlit {
-    /// Builds a blit for the window whose platform handle is `window`.
+    /// Builds a blit for the window whose platform handle is `window_handle`.
     ///
-    /// Returns `None` on a platform this module has no blit for, where the
-    /// window stays blank.
-    pub(crate) fn new(window: u64) -> Option<Self> {
-        if window == 0 {
+    /// Returns `None` when the handle is zero, and on a platform this module has
+    /// no blit for. In both cases the window stays blank.
+    pub(crate) fn new(window_handle: u64) -> Option<Self> {
+        if window_handle == 0 {
             return None;
         }
         #[cfg(windows)]
         {
             Some(Self {
-                window,
+                window_handle,
                 pixels: Vec::new(),
                 panel_size: (0, 0),
             })
@@ -154,27 +160,30 @@ impl PanelBlit {
         }
     }
 
-    /// Shows `frame` stretched over the window, sized `size` physical pixels.
-    pub(crate) fn present(&mut self, frame: PanelFrame<'_>, size: (u32, u32)) {
-        if size.0 == 0 || size.1 == 0 || frame.width == 0 || frame.height == 0 {
+    /// Shows `frame` stretched over the window, whose drawing area is
+    /// `window_size` physical pixels.
+    ///
+    /// A zero-sized window or frame is skipped, so nothing is drawn.
+    pub(crate) fn present(&mut self, frame: PanelFrame<'_>, window_size: (u32, u32)) {
+        if window_size.0 == 0 || window_size.1 == 0 || frame.width == 0 || frame.height == 0 {
             return;
         }
         self.widen(frame);
         #[cfg(windows)]
-        // SAFETY: `window` is the live window handle the frontend attached the
-        // renderer with and keeps alive while this blit exists; the pixel
-        // buffer and the bitmap description outlive the call.
+        // SAFETY: `self.window_handle` is the live window handle the frontend
+        // attached the renderer with. It keeps that window alive while this blit
+        // exists, and the pixel buffer and bitmap description outlive the call.
         unsafe {
-            self.stretch_to_window(size);
+            self.stretch_to_window(window_size);
         }
     }
 
     /// Widens the panel's RGB565 pixels into the 32-bit buffer, reusing it when
     /// the panel's size did not change.
     ///
-    /// Each pixel is read back through the frame's byte order first, so a
-    /// renderer storing pixels for a display that reads them high byte first
-    /// previews the same picture.
+    /// Each pixel is converted from the frame's byte order first, so a frame
+    /// stored for a display that reads the high byte first shows the same
+    /// colours in the window.
     fn widen(&mut self, frame: PanelFrame<'_>) {
         let panel_size = (frame.width, frame.height);
         #[cfg(windows)]
@@ -198,22 +207,22 @@ impl PanelBlit {
     ///
     /// # Safety
     ///
-    /// `self.window` must be a live window handle, which the caller keeps
-    /// alive.
+    /// `self.window_handle` must be a live window handle, which the caller
+    /// keeps alive.
     #[cfg(windows)]
-    unsafe fn stretch_to_window(&self, size: (u32, u32)) {
+    unsafe fn stretch_to_window(&self, window_size: (u32, u32)) {
         use platform::{
             BitmapInfo, BitmapInfoHeader, BI_RGB, COLORONCOLOR, DIB_RGB_COLORS, SRCCOPY,
         };
 
-        let (width, height) = self.panel_size;
-        if self.pixels.len() != width as usize * height as usize {
+        let (panel_width, panel_height) = self.panel_size;
+        if self.pixels.len() != panel_width as usize * panel_height as usize {
             return;
         }
-        let window = self.window as platform::WindowHandle;
-        // SAFETY: the caller's contract. `GetDC` only borrows the window's
-        // device context, which is released below.
-        let device_context = unsafe { platform::GetDC(window) };
+        let window_handle = self.window_handle as platform::WindowHandle;
+        // SAFETY: the caller promises a live handle, as `# Safety` says. `GetDC`
+        // only borrows the window's device context, and it is released below.
+        let device_context = unsafe { platform::GetDC(window_handle) };
         if device_context.is_null() {
             return;
         }
@@ -221,8 +230,8 @@ impl PanelBlit {
         let bitmap_info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                width: width as i32,
-                height: -(height as i32),
+                width: panel_width as i32,
+                height: -(panel_height as i32),
                 planes: 1,
                 bit_count: 32,
                 compression: BI_RGB,
@@ -234,26 +243,26 @@ impl PanelBlit {
             },
             colours: [0; 3],
         };
-        // SAFETY: the buffer holds `width * height` pixels, the description
-        // matches that image exactly, and both outlive the call.
+        // SAFETY: the buffer holds `panel_width * panel_height` pixels, the
+        // description matches that image exactly, and both outlive the call.
         unsafe {
             platform::SetStretchBltMode(device_context, COLORONCOLOR);
             platform::StretchDIBits(
                 device_context,
                 0,
                 0,
-                size.0 as i32,
-                size.1 as i32,
+                window_size.0 as i32,
+                window_size.1 as i32,
                 0,
                 0,
-                width as i32,
-                height as i32,
+                panel_width as i32,
+                panel_height as i32,
                 self.pixels.as_ptr().cast(),
                 &bitmap_info,
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
-            platform::ReleaseDC(window, device_context);
+            platform::ReleaseDC(window_handle, device_context);
         }
     }
 }
@@ -276,7 +285,7 @@ fn widen_pixel(pixel: u16) -> u32 {
 mod tests {
     use super::*;
 
-    /// A packed pixel widens to the window's channel order.
+    /// A packed RGB565 pixel widens to a 32-bit pixel in 0x00RRGGBB order.
     #[test]
     fn a_packed_pixel_widens_into_the_window_pixel() {
         assert_eq!(widen_pixel(0x0000), 0x00_00_00);
@@ -286,9 +295,9 @@ mod tests {
         assert_eq!(widen_pixel(0xFFFF), 0x00_FF_FF_FF);
     }
 
-    /// Widening keeps the buffer's length and reuses it across frames.
+    /// Widening fills the blit's buffer and records the panel's size.
     #[test]
-    fn widening_reuses_the_buffer_between_frames() {
+    fn widening_fills_the_buffer_at_the_panel_size() {
         let pixels = [0xF800u16, 0x001F];
         let frame = PanelFrame {
             width: 2,
@@ -297,33 +306,33 @@ mod tests {
             byte_order: pill_renderer_api::PixelByteOrder::native(),
             first_row: 0,
         };
-        let mut blit = PanelBlit {
-            window: 0,
+        let mut panel_blit = PanelBlit {
+            window_handle: 0,
             pixels: Vec::new(),
             panel_size: (0, 0),
         };
 
-        blit.widen(frame);
+        panel_blit.widen(frame);
 
-        assert_eq!(blit.pixels, [0x00_FF_00_00, 0x00_00_00_FF]);
-        assert_eq!(blit.panel_size, (2, 1));
+        assert_eq!(panel_blit.pixels, [0x00_FF_00_00, 0x00_00_00_FF]);
+        assert_eq!(panel_blit.panel_size, (2, 1));
     }
 
-    /// A frame stored high byte first previews the same colours as one stored
-    /// in the processor's own order.
+    /// A frame stored high byte first shows the same colours as one stored in
+    /// the processor's own order.
     #[test]
-    fn a_high_byte_first_frame_previews_the_same_colours() {
+    fn a_high_byte_first_frame_shows_the_same_colours() {
         use pill_renderer_api::PixelByteOrder;
 
         let byte_order = PixelByteOrder::HighByteFirst;
         let pixels = [byte_order.to_stored(0xF800), byte_order.to_stored(0x001F)];
-        let mut blit = PanelBlit {
-            window: 0,
+        let mut panel_blit = PanelBlit {
+            window_handle: 0,
             pixels: Vec::new(),
             panel_size: (0, 0),
         };
 
-        blit.widen(PanelFrame {
+        panel_blit.widen(PanelFrame {
             width: 2,
             height: 1,
             pixels: &pixels,
@@ -331,6 +340,6 @@ mod tests {
             first_row: 0,
         });
 
-        assert_eq!(blit.pixels, [0x00_FF_00_00, 0x00_00_00_FF]);
+        assert_eq!(panel_blit.pixels, [0x00_FF_00_00, 0x00_00_00_FF]);
     }
 }

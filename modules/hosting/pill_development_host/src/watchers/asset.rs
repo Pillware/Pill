@@ -1,34 +1,33 @@
-//! Development asset reload: watch the project's `res` folder and report which
-//! source assets an edit affects.
+//! Watches the project's `res` folder and reports which source assets an edit
+//! affects.
 //!
 //! # Responsibilities
 //!
-//! - Watch the project's asset directory recursively and group a burst of
+//! - Watch the project's asset directory, recursively, and group a burst of
 //!   events into one batch (debounce), the same way source edits are grouped.
 //!   Each edited file maps to the source asset it belongs to: an asset file is
 //!   its own source, and a metadata file (`a.png.meta`) belongs to the source
 //!   named before `.meta`.
-//! - Queue each change as an [`AssetChange`] for the main thread, which
-//!   imports or reimports it through the world's
+//! - Queue each change as an [`AssetChange`] for the main thread. The main
+//!   thread imports or reimports it through the world's
 //!   [`ImportRegistry`](pill_engine::ImportRegistry).
 //!
 //! # Design
 //!
 //! The worker thread runs only host code and never calls into a module. A
-//! reload can therefore unload a module at any moment and never leave a thread
-//! running inside code that is going away. The main thread applies the queue
-//! at the frame boundary, after the reloads, using the import registrations
-//! that are current at that moment. The shader watcher splits the work the
-//! same way.
+//! reload can therefore unload a module at any moment without leaving a thread
+//! running inside code that is about to go away. The main thread applies the
+//! queue at the frame boundary, after the reloads, using the import
+//! registrations that are current at that moment. The shader watcher splits
+//! the work the same way.
 //!
-//! The watcher reports paths, not decisions. Whether a changed path is an
-//! asset at all, whether it is loaded, and what to do about a deleted source
-//! are all decided on the main thread, where the registry and the asset store
-//! live.
+//! The watcher reports which sources changed, not what to do about them. It
+//! does not know which changed paths are registered asset types or which of
+//! them are loaded; the main thread decides that, where the registry and the
+//! loaded assets live.
 //!
-//! Dot-files are ignored. A metadata write goes through a temporary sibling
-//! named `.<file name>.<pid>-<n>.tmp`, and the file it produces is what
-//! counts.
+//! Dot-files are ignored. The metadata writer saves through a temporary
+//! sibling, `.<file name>.<pid>-<n>.tmp`, and only the finished file counts.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -58,8 +57,8 @@ const METADATA_SUFFIX: &str = ".meta";
 /// One source asset's change, worked out from the files on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AssetChange {
-    /// The source or its metadata file was created or edited: import it, or
-    /// reimport it when it is loaded.
+    /// The source or its metadata file was created or edited. The main thread
+    /// imports it, or reimports it when it is loaded.
     Edited {
         /// The source, relative to the asset directory, `/`-separated.
         source: String,
@@ -88,8 +87,8 @@ pub(crate) struct AssetWatcher {
 impl AssetWatcher {
     /// Watches `asset_directory` and queues every change in it.
     ///
-    /// Returns `Ok(None)` when the directory does not exist: a project without
-    /// `res` has nothing to reload.
+    /// Returns `Ok(None)` when the directory does not exist, because a project
+    /// without `res` has nothing to reload.
     ///
     /// # Errors
     ///
@@ -100,29 +99,30 @@ impl AssetWatcher {
             return Ok(None);
         }
 
-        // Step 1: Open the queue the worker fills and the main thread drains.
-        let (change_sender, changes) = channel::<AssetChange>();
+        // Step 1: Create the queue that the worker fills and the main thread
+        // drains.
+        let (change_sender, change_receiver) = channel::<AssetChange>();
         info!(
             target: telemetry_target::HOT_RELOAD,
             directory = %asset_directory.display(),
             "[assets] watching the project's assets for edits"
         );
 
-        // Step 2: Start the shared watcher worker. It accepts every relevant
-        // event and any rename event: some backends report a rename as a name
-        // change rather than as a create and a remove. All paths pass
-        // through, because deciding which of them are assets is the main
-        // thread's job.
+        // Step 2: Start the shared watcher worker. It accepts every create,
+        // modify and remove event, which covers the rename events some backends
+        // report as a name change instead of as a create and a remove. All
+        // paths pass through, because deciding which of them are assets is the
+        // main thread's job.
         spawn_settled_watcher(
             asset_directory,
             WatcherLabels {
                 thread_name: "pill asset watcher",
                 callback_error_message: "asset watcher error",
             },
-            |kind: &EventKind| is_relevant_event(kind) || is_rename(kind),
+            |kind: &EventKind| is_relevant_event(kind) || is_rename_event(kind),
             |_path: &Path| true,
-            move |root, touched| {
-                for change in classify_touched_paths(root, &touched) {
+            move |root, touched_paths| {
+                for change in classify_touched_paths(root, &touched_paths) {
                     if change_sender.send(change).is_err() {
                         // The host dropped the watcher: stop.
                         return false;
@@ -132,7 +132,9 @@ impl AssetWatcher {
             },
         )?;
 
-        Ok(Some(Self { changes }))
+        Ok(Some(Self {
+            changes: change_receiver,
+        }))
     }
 
     /// Every change queued since the last call, oldest first.
@@ -147,7 +149,7 @@ impl AssetWatcher {
 
 /// Returns whether the event is one side of a rename. Some backends report a
 /// rename this way instead of as a create and a remove.
-fn is_rename(kind: &EventKind) -> bool {
+fn is_rename_event(kind: &EventKind) -> bool {
     matches!(
         kind,
         EventKind::Modify(ModifyKind::Name(
@@ -156,18 +158,19 @@ fn is_rename(kind: &EventKind) -> bool {
     )
 }
 
-/// Turns the paths of one batch into one change per source, based on what is
-/// on disk now.
+/// Turns the paths of one batch into one change per source, using what is on
+/// disk now.
 ///
-/// What exists after the debounce is what counts, not the event kinds. When an
-/// editor saves through a temporary file, one save shows up as a remove and a
-/// create; the source file still being there is what makes it an edit.
-fn classify_touched_paths(asset_directory: &Path, touched: &[PathBuf]) -> Vec<AssetChange> {
+/// The event kinds do not matter, only which files exist once the debounce
+/// (the short wait that groups a burst of events into one batch) is over. When
+/// an editor saves through a temporary file, one save arrives as a remove and
+/// a create; the source file still being there is what makes it an edit.
+fn classify_touched_paths(asset_directory: &Path, touched_paths: &[PathBuf]) -> Vec<AssetChange> {
     // One entry per source, so several events for the same asset in one batch
-    // (the source and its metadata, or one save reported three times) collapse
-    // into a single change.
+    // collapse into one change: the source and its metadata, or a single save
+    // reported three times.
     let mut changes_by_source: BTreeMap<String, AssetChange> = BTreeMap::new();
-    for path in touched {
+    for path in touched_paths {
         let Some(relative_path) = relative_to(asset_directory, path) else {
             continue;
         };
@@ -232,9 +235,9 @@ mod tests {
     use super::*;
 
     /// A scratch asset directory, removed afterwards.
-    struct Scratch(PathBuf);
+    struct ScratchAssetDirectory(PathBuf);
 
-    impl Scratch {
+    impl ScratchAssetDirectory {
         fn new(label: &str) -> Self {
             let root = std::env::temp_dir()
                 .join(format!("pill-asset-watcher-{label}-{}", std::process::id()));
@@ -250,7 +253,7 @@ mod tests {
         }
     }
 
-    impl Drop for Scratch {
+    impl Drop for ScratchAssetDirectory {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -258,7 +261,7 @@ mod tests {
 
     #[test]
     fn a_metadata_edit_is_a_change_to_its_source() {
-        let scratch = Scratch::new("metadata-edit");
+        let scratch = ScratchAssetDirectory::new("metadata-edit");
         scratch.write("textures/a.png");
         let metadata = scratch.write("textures/a.png.meta");
 
@@ -273,7 +276,7 @@ mod tests {
 
     #[test]
     fn several_events_for_one_asset_become_one_change() {
-        let scratch = Scratch::new("coalesce");
+        let scratch = ScratchAssetDirectory::new("coalesce");
         let source = scratch.write("textures/a.png");
         let metadata = scratch.write("textures/a.png.meta");
 
@@ -288,7 +291,7 @@ mod tests {
 
     #[test]
     fn removed_sources_and_metadata_are_told_apart() {
-        let scratch = Scratch::new("removed");
+        let scratch = ScratchAssetDirectory::new("removed");
         scratch.write("textures/kept.png");
 
         let changes = classify_touched_paths(
@@ -314,13 +317,13 @@ mod tests {
 
     #[test]
     fn dot_files_directories_and_outside_paths_are_ignored() {
-        let scratch = Scratch::new("ignored");
-        let temporary = scratch.write("textures/.a.png.meta.12-0.tmp");
+        let scratch = ScratchAssetDirectory::new("ignored");
+        let temporary_metadata_path = scratch.write("textures/.a.png.meta.12-0.tmp");
 
         let changes = classify_touched_paths(
             &scratch.0,
             &[
-                temporary,
+                temporary_metadata_path,
                 scratch.0.join("textures"),
                 std::env::temp_dir().join("x.png"),
             ],
@@ -331,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_missing_directory_starts_no_watcher() {
-        let missing = std::env::temp_dir().join("pill-asset-watcher-definitely-missing");
-        assert!(AssetWatcher::spawn(missing).unwrap().is_none());
+        let missing_directory = std::env::temp_dir().join("pill-asset-watcher-definitely-missing");
+        assert!(AssetWatcher::spawn(missing_directory).unwrap().is_none());
     }
 }

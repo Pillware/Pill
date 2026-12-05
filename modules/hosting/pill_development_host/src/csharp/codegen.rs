@@ -141,9 +141,9 @@ const CSHARP_RESERVED_KEYWORDS: &[&str] = &[
 /// One nested C# struct to write out, keyed by the Rust path it came from.
 struct EmittedStruct {
     /// Rust path (written with `::`) the definition was generated from.
-    qualified: String,
+    qualified_type_name: String,
     /// Full C# struct text, without the namespace wrapper.
-    definition: String,
+    struct_text: String,
 }
 
 // =============================================================================
@@ -169,24 +169,24 @@ fn alignment_primitive(align: usize) -> Option<&'static str> {
 /// Splits a C# name such as `pill_spline.Spline` into its namespace and its
 /// type name.
 fn split_csharp_name(csharp_name: &str) -> Option<(&str, &str)> {
-    let dot = csharp_name.rfind('.')?;
-    Some((&csharp_name[..dot], &csharp_name[dot + 1..]))
+    let dot_index = csharp_name.rfind('.')?;
+    Some((&csharp_name[..dot_index], &csharp_name[dot_index + 1..]))
 }
 
 /// Returns the C# namespace of a Rust path: every segment before the last,
 /// joined with dots (`pill_test::Tint` gives `pill_test`).
 ///
 /// Returns `None` when the path has no `::` separator.
-fn path_namespace(qualified: &str) -> Option<String> {
-    qualified
+fn path_namespace(qualified_type_name: &str) -> Option<String> {
+    qualified_type_name
         .rfind("::")
-        .map(|separator| qualified[..separator].replace("::", "."))
+        .map(|separator_index| qualified_type_name[..separator_index].replace("::", "."))
 }
 
 /// Generates `<module>_Components.g.cs` in the extension's `generated`
-/// directory, covering the surface the module exposes to managed code: its
-/// exposed components, its `#[derive(PillMirror)]` value types, the types its
-/// type rows declare, and its `#[pill_mirror_fn]` free functions.
+/// directory for everything the module exposes to managed code: its exposed
+/// components, its `#[derive(PillMirror)]` value types, the types its type rows
+/// declare, and its `#[pill_mirror_fn]` free functions.
 ///
 /// Returns `Ok(true)` when the mirror file was written or removed, and
 /// `Ok(false)` when the file on disk already matched what this call would
@@ -195,28 +195,32 @@ fn path_namespace(qualified: &str) -> Option<String> {
 ///
 /// # Errors
 ///
-/// Returns a message when an exposed component's derived name has no
-/// namespace; a field layout cannot be expressed in C# (an alignment above 8,
-/// a field outside the type, overlapping siblings, an array whose count does
-/// not divide its size, an unsupported type tag); a container field has no
-/// published accessor or trampoline; two mirrored types collide on one C#
-/// name; a declared value type disagrees with the field using it; a declared
-/// type or mirrored member cannot be emitted; or a file operation fails.
+/// Returns a message when:
+///
+/// - an exposed component's derived name has no namespace;
+/// - a field layout cannot be expressed in C#: an alignment above 8, a field
+///   outside the type, overlapping siblings, an array that reports no elements
+///   or whose count does not divide its size, or an unsupported type tag;
+/// - a container field has no published accessor or trampoline;
+/// - two mirrored types collide on one C# name;
+/// - a declared value type disagrees with the field using it;
+/// - a declared type or mirrored member cannot be emitted;
+/// - a file operation fails.
 pub(crate) fn generate_module_components_csharp(
     workspace_root: &Path,
     module_name: &str,
-    exposed: &[ModuleExposedComponent],
+    exposed_components: &[ModuleExposedComponent],
     value_types: &[PillValueTypeDescriptor],
-    methods: &[ResolvedMirrorMethod],
-    accessors: &[ResolvedFieldAccessor],
+    mirrored_methods: &[ResolvedMirrorMethod],
+    field_accessors: &[ResolvedFieldAccessor],
 ) -> Result<bool, String> {
     generate_components_csharp(
         &crate::config::extension_crate_directory(workspace_root, module_name),
         module_name,
-        exposed,
+        exposed_components,
         value_types,
-        methods,
-        accessors,
+        mirrored_methods,
+        field_accessors,
     )
 }
 
@@ -231,10 +235,10 @@ pub(crate) fn generate_module_components_csharp(
 pub(crate) fn generate_components_csharp(
     crate_root: &Path,
     module_name: &str,
-    exposed: &[ModuleExposedComponent],
+    exposed_components: &[ModuleExposedComponent],
     value_types: &[PillValueTypeDescriptor],
-    methods: &[ResolvedMirrorMethod],
-    accessors: &[ResolvedFieldAccessor],
+    mirrored_methods: &[ResolvedMirrorMethod],
+    field_accessors: &[ResolvedFieldAccessor],
 ) -> Result<bool, String> {
     let generated_dir = crate_root.join("generated");
     let output_path = generated_dir.join(format!("{module_name}_Components.g.cs"));
@@ -243,11 +247,17 @@ pub(crate) fn generate_components_csharp(
     // no value types, no free functions and no declared types - delete the
     // mirror file. A surface that went away must not stay in the C# project,
     // where it would compile against a binding that no longer exists.
-    let has_free_functions = methods.iter().any(|method| method.is_free_function);
-    let has_declared_types = methods
+    let has_free_functions = mirrored_methods
+        .iter()
+        .any(|method| method.is_free_function);
+    let has_declared_types = mirrored_methods
         .iter()
         .any(|method| method.method_name == pill_engine::component_registry::MIRROR_TYPE_ROW);
-    if exposed.is_empty() && value_types.is_empty() && !has_free_functions && !has_declared_types {
+    if exposed_components.is_empty()
+        && value_types.is_empty()
+        && !has_free_functions
+        && !has_declared_types
+    {
         if output_path.exists() {
             std::fs::remove_file(&output_path).map_err(|error| {
                 format!("cannot remove stale {}: {error}", output_path.display())
@@ -283,8 +293,8 @@ pub(crate) fn generate_components_csharp(
     // The namespace each value type is written into. It is decided up front so
     // that any generated signature can name a value type in full, from any
     // namespace - an object class taking a `MeshVertex` span, for example.
-    let value_namespaces = value_type_namespaces(module_name, exposed, value_types);
-    let scope = mirror_codegen::MirrorScope::new(methods, value_types, &|type_name| {
+    let value_namespaces = value_type_namespaces(module_name, exposed_components, value_types);
+    let scope = mirror_codegen::MirrorScope::new(mirrored_methods, value_types, &|type_name| {
         value_namespaces.get(type_name).cloned()
     })?;
 
@@ -294,24 +304,25 @@ pub(crate) fn generate_components_csharp(
     let mut nested_definitions: Vec<EmittedStruct> = Vec::new();
     let mut component_blocks: Vec<(String, String)> = Vec::new();
 
-    for component in exposed {
-        let (namespace, name) = split_csharp_name(&component.csharp_name).ok_or_else(|| {
-            format!(
-                "derived C# name {} has no namespace separator",
-                component.csharp_name
-            )
-        })?;
+    for component in exposed_components {
+        let (namespace, csharp_type_name) =
+            split_csharp_name(&component.csharp_name).ok_or_else(|| {
+                format!(
+                    "derived C# name {} has no namespace separator",
+                    component.csharp_name
+                )
+            })?;
         // Components registered by the derive carry a typed field layout; all
         // others get the opaque ABI blob.
         let component_struct_text = if component.fields.is_empty() {
-            emit_blob_component(name, component.size, component.align)?
+            emit_blob_component(csharp_type_name, component.size, component.align)?
         } else {
             // The C# name is the Rust path with `::` turned into `.`, so
             // turning the dots back recovers the name the accessor rows use and
             // the path that mirrored methods resolve against.
             let rust_type_name = component.csharp_name.replace('.', "::");
             emit_typed_struct(
-                name,
+                csharp_type_name,
                 &component.fields,
                 component.size,
                 component.align,
@@ -320,8 +331,8 @@ pub(crate) fn generate_components_csharp(
                 &mut StructEmitContext {
                     value_types,
                     emitted_structs: &mut nested_definitions,
-                    methods,
-                    accessors,
+                    mirrored_methods,
+                    field_accessors,
                     scope: &scope,
                 },
             )?
@@ -335,21 +346,21 @@ pub(crate) fn generate_components_csharp(
     for value_type in value_types {
         if nested_definitions
             .iter()
-            .any(|entry| entry.qualified == value_type.type_name)
+            .any(|entry| entry.qualified_type_name == value_type.type_name)
         {
             continue;
         }
         let cs_name = last_path_segment(value_type.type_name);
         if let Some(existing) = nested_definitions
             .iter()
-            .find(|entry| last_path_segment(&entry.qualified) == cs_name)
+            .find(|entry| last_path_segment(&entry.qualified_type_name) == cs_name)
         {
             return Err(format!(
                 "value types `{}` and `{}` both map to C# name `{cs_name}`",
-                existing.qualified, value_type.type_name
+                existing.qualified_type_name, value_type.type_name
             ));
         }
-        let definition = emit_typed_struct(
+        let struct_text = emit_typed_struct(
             &cs_name,
             value_type.fields,
             value_type.size,
@@ -359,35 +370,37 @@ pub(crate) fn generate_components_csharp(
             &mut StructEmitContext {
                 value_types,
                 emitted_structs: &mut nested_definitions,
-                methods,
-                accessors: &[],
+                mirrored_methods,
+                field_accessors: &[],
                 scope: &scope,
             },
         )?;
         nested_definitions.push(EmittedStruct {
-            qualified: value_type.type_name.to_string(),
-            definition,
+            qualified_type_name: value_type.type_name.to_string(),
+            struct_text,
         });
     }
 
     // Each nested definition goes to the namespace chosen for it above. An
     // opaque stand-in - a type no descriptor declares - goes beside the
     // component that uses it.
-    let default_namespace = default_value_namespace(module_name, exposed);
+    let default_namespace = default_value_namespace(module_name, exposed_components);
     let nested_namespaces: Vec<String> = nested_definitions
         .iter()
-        .map(|definition| {
+        .map(|emitted_struct| {
             value_namespaces
-                .get(&definition.qualified)
+                .get(&emitted_struct.qualified_type_name)
                 .cloned()
-                .or_else(|| opaque_namespaces(exposed, &definition.qualified))
+                .or_else(|| {
+                    opaque_namespaces(exposed_components, &emitted_struct.qualified_type_name)
+                })
                 .unwrap_or_else(|| default_namespace.clone())
         })
         .collect();
     for (nested, namespace) in nested_definitions.iter().zip(&nested_namespaces) {
         generated_file_text.push_str(&format!(
             "namespace {namespace} {{\n\n{}\n\n}}\n\n",
-            nested.definition
+            nested.struct_text
         ));
     }
     // A component in another namespace sees those types through `using`, so a
@@ -401,13 +414,13 @@ pub(crate) fn generate_components_csharp(
             .filter(|nested| **nested != namespace)
             .map(|nested| format!("using {nested};\n"))
             .collect();
-        let usings = if usings.is_empty() {
+        let usings_block = if usings.is_empty() {
             usings
         } else {
             format!("{usings}\n")
         };
         generated_file_text.push_str(&format!(
-            "namespace {namespace} {{\n\n{usings}{body}\n\n}}\n\n",
+            "namespace {namespace} {{\n\n{usings_block}{body}\n\n}}\n\n",
             body = component_struct_text
         ));
     }
@@ -416,15 +429,17 @@ pub(crate) fn generate_components_csharp(
     // type rows, each in its crate's root namespace.
     for declared in &scope.declared {
         generated_file_text.push_str(&mirror_codegen::emit_declared_type(
-            declared, methods, &scope,
+            declared,
+            mirrored_methods,
+            &scope,
         )?);
     }
 
     // `#[pill_mirror_fn]` free functions become one static class per declaring
-    // module, written after the struct mirrors. Upstream code sorts the methods
-    // by module path and then name, so one scan groups them.
+    // module, written after the struct mirrors. The methods arrive sorted by
+    // module path and then by name, so one scan groups them.
     if has_free_functions {
-        let free_functions: Vec<&ResolvedMirrorMethod> = methods
+        let free_functions: Vec<&ResolvedMirrorMethod> = mirrored_methods
             .iter()
             .filter(|method| method.is_free_function)
             .collect();
@@ -465,12 +480,17 @@ pub(crate) fn generate_components_csharp(
 /// # Errors
 ///
 /// Returns a message when `align` has no matching C# primitive.
-fn emit_blob_component(name: &str, size: usize, align: usize) -> Result<String, String> {
-    let pad_primitive = alignment_primitive(align)
-        .ok_or_else(|| format!("unsupported alignment {align} for exposed component {name}"))?;
+fn emit_blob_component(
+    csharp_type_name: &str,
+    size: usize,
+    align: usize,
+) -> Result<String, String> {
+    let pad_primitive = alignment_primitive(align).ok_or_else(|| {
+        format!("unsupported alignment {align} for exposed component {csharp_type_name}")
+    })?;
     Ok(format!(
         "[StructLayout(LayoutKind.Sequential, Size = {size})]\n\
-         public partial struct {name}\n\
+         public partial struct {csharp_type_name}\n\
          {{\n\
          \x20\x20\x20\x20/// {size}-byte, {align}-byte-aligned ABI mirror of a component\n\
          \x20\x20\x20\x20/// registered by this extension.\n\
@@ -486,6 +506,25 @@ fn emit_blob_component(name: &str, size: usize, align: usize) -> Result<String, 
     ))
 }
 
+/// The values every level of the mirror's recursion shares.
+///
+/// A `struct:` field is emitted by calling [`emit_typed_struct`] again, so each
+/// level needs the same five values. Carrying them in one value means a
+/// recursive call cannot pass them out of order.
+struct StructEmitContext<'a> {
+    /// The module's registered value types, which a `struct:` field resolves
+    /// against.
+    value_types: &'a [PillValueTypeDescriptor],
+    /// Definitions emitted so far, in dependency order.
+    emitted_structs: &'a mut Vec<EmittedStruct>,
+    /// The module's mirrored methods, which attach to the type they name.
+    mirrored_methods: &'a [ResolvedMirrorMethod],
+    /// The module's heap-field accessor trampolines.
+    field_accessors: &'a [ResolvedFieldAccessor],
+    /// What a declared Rust path resolves to in C#.
+    scope: &'a mirror_codegen::MirrorScope,
+}
+
 /// Writes a typed C# struct from a compile-time field layout.
 ///
 /// `size` and `align` come from the Rust type. An alignment above 8 is
@@ -495,54 +534,39 @@ fn emit_blob_component(name: &str, size: usize, align: usize) -> Result<String, 
 /// instead. Nested definitions are added to `emitted_structs` in dependency
 /// order.
 ///
-/// The values every level of the mirror's recursion shares.
-///
-/// A `struct:` field is emitted by calling [`emit_typed_struct`] again, so each
-/// level needs the same five values; carrying them as one means a recursive
-/// call cannot pass them out of order.
-struct StructEmitContext<'a> {
-    /// The module's registered value types, which a `struct:` field resolves
-    /// against.
-    value_types: &'a [PillValueTypeDescriptor],
-    /// Definitions emitted so far, in dependency order.
-    emitted_structs: &'a mut Vec<EmittedStruct>,
-    /// The module's mirrored methods, which attach to the type they name.
-    methods: &'a [ResolvedMirrorMethod],
-    /// The module's heap-field accessor trampolines.
-    accessors: &'a [ResolvedFieldAccessor],
-    /// What a declared Rust path resolves to in C#.
-    scope: &'a mirror_codegen::MirrorScope,
-}
-
+/// `qualified_type_name` is the Rust path that mirrored methods resolve
+/// against. A component row passes its own name, so `#[pill_mirror_impl]`
+/// methods attach to it just as they attach to a `PillMirror` value type.
 /// `owner_type_name` is the component's Rust type name when the struct mirrors
-/// a component row, which turns on the heap-field accessor members. It is
-/// `None` for a `PillMirror` value type. `qualified` is the Rust path that
-/// mirrored methods resolve against; a component row passes its own name, so
-/// `#[pill_mirror_impl]` methods attach to it just as they attach to a
-/// `PillMirror` value type. The five values every level of the recursion shares
-/// travel in one [`StructEmitContext`].
+/// a component row, which turns on the heap-field accessor members; it is
+/// `None` for a `PillMirror` value type. `struct_emit_context` carries the
+/// values every level of the recursion needs.
 ///
 /// # Errors
 ///
-/// Returns a message when a field has no size or runs past the type's bytes;
-/// an array reports zero elements or a size its count does not divide; two
-/// emitted fields overlap; a type tag or element alignment has no C# mirror; a
-/// container field has no published accessor or trampoline; a nested value
-/// type collides on its C# name or disagrees with the field using it; a
-/// mirrored member cannot be lowered; or no free range is left for the
-/// alignment pad.
+/// Returns a message when:
+///
+/// - a field has no size or runs past the type's bytes;
+/// - an array reports zero elements, or a size its count does not divide;
+/// - two emitted fields overlap;
+/// - a type tag or element alignment has no C# mirror;
+/// - a container field has no published accessor or trampoline;
+/// - a nested value type collides on its C# name or disagrees with the field
+///   using it;
+/// - a mirrored member cannot be turned into C#;
+/// - no free range is left for the alignment pad.
 fn emit_typed_struct(
-    name: &str,
+    csharp_type_name: &str,
     fields: &[ComponentFieldDescriptor],
     size: usize,
     align: usize,
-    qualified: &str,
+    qualified_type_name: &str,
     owner_type_name: Option<&str>,
-    context: &mut StructEmitContext<'_>,
+    struct_emit_context: &mut StructEmitContext<'_>,
 ) -> Result<String, String> {
     if align > 8 {
         return Err(format!(
-            "type `{name}` has alignment {align} > 8; C# mirrors cannot express over-aligned layouts"
+            "type `{csharp_type_name}` has alignment {align} > 8; C# mirrors cannot express over-aligned layouts"
         ));
     }
 
@@ -563,21 +587,21 @@ fn emit_typed_struct(
         }
         if field.size == 0 || field.offset + field.size > size {
             return Err(format!(
-                "field `{}` of `{name}` spans bytes {}..{} outside the {size}-byte type",
+                "field `{}` of `{csharp_type_name}` spans bytes {}..{} outside the {size}-byte type",
                 field.name,
                 field.offset,
                 field.offset + field.size
             ));
         }
         // An engine-owned native buffer is mirrored as its three raw words
-        // instead of being skipped: `#[repr(C)]` fixes the handle at `(ptr,
+        // instead of being skipped. `#[repr(C)]` fixes the handle at `(ptr,
         // len, cap)`, so managed code reads the live buffer out of the row and
         // iterates it without calling across the boundary.
         if field.type_tag.starts_with("dynbuf:") {
             let word_bytes = std::mem::size_of::<usize>();
             if field.size != 3 * word_bytes || field.align != word_bytes {
                 return Err(format!(
-                    "`DynamicBuffer` field `{}` of `{name}` is {}-byte/{}-aligned; the mirror \
+                    "`DynamicBuffer` field `{}` of `{csharp_type_name}` is {}-byte/{}-aligned; the mirror \
                      needs the {}-byte `(ptr, len, cap)` handle of a 64-bit target",
                     field.name,
                     field.size,
@@ -608,13 +632,13 @@ fn emit_typed_struct(
         let (element_size, element_align) = if is_array {
             if field.element_count == 0 {
                 return Err(format!(
-                    "array field `{}` of `{name}` reports zero elements",
+                    "array field `{}` of `{csharp_type_name}` reports zero elements",
                     field.name
                 ));
             }
             if field.size % field.element_count != 0 {
                 return Err(format!(
-                    "array field `{}` of `{name}` has size {} not divisible by {} elements",
+                    "array field `{}` of `{csharp_type_name}` has size {} not divisible by {} elements",
                     field.name, field.size, field.element_count
                 ));
             }
@@ -624,16 +648,16 @@ fn emit_typed_struct(
         };
         if element_align > 8 {
             return Err(format!(
-                "field `{}` of `{name}` has element alignment {element_align} > 8; not expressible in a C# mirror",
+                "field `{}` of `{csharp_type_name}` has element alignment {element_align} > 8; not expressible in a C# mirror",
                 field.name
             ));
         }
         emitted_alignment = emitted_alignment.max(element_align);
         let typed_handle = base_tag
             .strip_prefix("struct:Handle<")
-            .and_then(|asset| asset.strip_suffix('>'))
+            .and_then(|asset_type_name| asset_type_name.strip_suffix('>'))
             .filter(|_| element_size == 8)
-            .and_then(|asset| context.scope.typed_handle(asset));
+            .and_then(|asset_type_name| struct_emit_context.scope.typed_handle(asset_type_name));
         let cs_type = if let Some((cs, _, _)) = cs_primitive(base_tag) {
             cs.to_string()
         } else if base_tag == "entity" && element_size == std::mem::size_of::<pill_engine::Entity>()
@@ -647,26 +671,26 @@ fn emit_typed_struct(
             // asset's type, so a C# field holds the `Handle<Mesh>` a mirrored
             // call returned.
             typed_handle
-        } else if let Some(qualified) = base_tag.strip_prefix("struct:") {
+        } else if let Some(struct_field_type_path) = base_tag.strip_prefix("struct:") {
             // An asset handle whose asset nobody mirrors stays the opaque
             // `Handle`.
-            let qualified = if qualified.starts_with("Handle<") {
+            let nested_type_name = if struct_field_type_path.starts_with("Handle<") {
                 "Handle"
             } else {
-                qualified
+                struct_field_type_path
             };
             emit_nested_struct(
-                qualified,
+                nested_type_name,
                 element_size,
                 element_align,
-                context.value_types,
-                context.emitted_structs,
-                context.methods,
-                context.scope,
+                struct_emit_context.value_types,
+                struct_emit_context.emitted_structs,
+                struct_emit_context.mirrored_methods,
+                struct_emit_context.scope,
             )?
         } else {
             return Err(format!(
-                "unsupported type tag `{}` for field `{}` of `{name}`",
+                "unsupported type tag `{}` for field `{}` of `{csharp_type_name}`",
                 field.type_tag, field.name
             ));
         };
@@ -698,29 +722,31 @@ fn emit_typed_struct(
         let (_, right_offset, _) = &pair[1];
         if *left_offset + *left_size > *right_offset {
             return Err(format!(
-                "fields of `{name}` overlap at byte {}; the derive produced an invalid layout",
+                "fields of `{csharp_type_name}` overlap at byte {}; the derive produced an invalid layout",
                 right_offset
             ));
         }
     }
 
-    // Step 3: raise the struct's alignment when the fields cannot. C# takes a
+    // Step 3: give the struct the alignment its fields cannot. C# takes a
     // struct's alignment from its fields, and a container field adds none, so
-    // the mirror can fall short of the alignment the module registered - the
+    // the mirror can end up below the alignment the module registered - the
     // value the manifest registration checks. A pad field of the matching
-    // primitive goes over bytes no field uses (a container's header area or
-    // trailing padding), just as the opaque blob mirror pads its layout.
+    // primitive covers bytes no field uses (a container's header area or
+    // trailing padding), the same way the opaque blob mirror pads its layout.
     let mut alignment_pad: Option<(usize, &'static str)> = None;
     if emitted_alignment < align {
         let pad_primitive = alignment_primitive(align).ok_or_else(|| {
-            format!("type `{name}` has alignment {align} that no C# primitive can drive")
+            format!(
+                "type `{csharp_type_name}` has alignment {align} that no C# primitive can drive"
+            )
         })?;
         let mut pad_offset = 0;
         'search: loop {
             let pad_end = pad_offset + align;
             if pad_end > size {
                 return Err(format!(
-                    "type `{name}` needs an {align}-byte alignment pad but has no free range inside its {size} bytes"
+                    "type `{csharp_type_name}` needs an {align}-byte alignment pad but has no free range inside its {size} bytes"
                 ));
             }
             for (_, offset, field_size) in &resolved_fields {
@@ -738,7 +764,7 @@ fn emit_typed_struct(
     // with trailing padding; `Raw` keeps the escape hatch to the live bytes.
     let mut struct_text = String::new();
     struct_text.push_str(&format!(
-        "[StructLayout(LayoutKind.Explicit, Size = {size})]\npublic partial struct {name}\n{{\n"
+        "[StructLayout(LayoutKind.Explicit, Size = {size})]\npublic partial struct {csharp_type_name}\n{{\n"
     ));
     for (declaration, offset, _) in &resolved_fields {
         struct_text.push_str(&format!("    [FieldOffset({offset})] {declaration};\n"));
@@ -756,18 +782,21 @@ fn emit_typed_struct(
     // Mirrored methods (from `#[pill_mirror_impl]`) become typed C# members
     // that call the Rust implementation through its trampoline: instance
     // methods when they take a receiver, static ones when they do not.
-    if !qualified.is_empty() {
+    if !qualified_type_name.is_empty() {
         struct_text.push_str(&emit_value_type_methods(
-            qualified,
-            context.methods,
-            context.scope,
+            qualified_type_name,
+            struct_emit_context.mirrored_methods,
+            struct_emit_context.scope,
         )?);
     }
     // Heap-field accessors, for components only: a value type never carries a
     // container field, so no owner type means there is nothing to write.
     if let Some(owner_name) = owner_type_name {
         struct_text.push_str(&emit_heap_field_accessors(
-            name, owner_name, fields, context,
+            csharp_type_name,
+            owner_name,
+            fields,
+            struct_emit_context,
         )?);
     }
     struct_text.push_str("}\n");
@@ -788,36 +817,36 @@ fn emit_typed_struct(
 /// value type's size or alignment disagrees with the field using it; or when a
 /// recursive definition or the opaque fallback cannot be written.
 fn emit_nested_struct(
-    qualified: &str,
+    nested_type_name: &str,
     size: usize,
     align: usize,
     value_types: &[PillValueTypeDescriptor],
     emitted_structs: &mut Vec<EmittedStruct>,
-    methods: &[ResolvedMirrorMethod],
+    mirrored_methods: &[ResolvedMirrorMethod],
     scope: &mirror_codegen::MirrorScope,
 ) -> Result<String, String> {
-    let cs_name = last_path_segment(qualified);
+    let cs_name = last_path_segment(nested_type_name);
     if let Some(existing) = emitted_structs
         .iter()
-        .find(|entry| entry.qualified == qualified)
+        .find(|entry| entry.qualified_type_name == nested_type_name)
     {
         // Already written for an earlier field, so reuse that C# name.
-        return Ok(last_path_segment(&existing.qualified));
+        return Ok(last_path_segment(&existing.qualified_type_name));
     }
     if let Some(existing) = emitted_structs
         .iter()
-        .find(|entry| last_path_segment(&entry.qualified) == cs_name)
+        .find(|entry| last_path_segment(&entry.qualified_type_name) == cs_name)
     {
         return Err(format!(
             "nested value types `{}` and `{}` both map to C# name `{cs_name}`; rename one",
-            existing.qualified, qualified
+            existing.qualified_type_name, nested_type_name
         ));
     }
-    let definition = match declared_value_type(value_types, qualified) {
+    let struct_text = match declared_value_type(value_types, nested_type_name) {
         Some(descriptor) => {
             if descriptor.size != size || descriptor.align != align {
                 return Err(format!(
-                    "value type `{qualified}` is {}-byte/{}-aligned but the field using it is {size}-byte/{align}-aligned; rebuild the module so the mirror matches",
+                    "value type `{nested_type_name}` is {}-byte/{}-aligned but the field using it is {size}-byte/{align}-aligned; rebuild the module so the mirror matches",
                     descriptor.size, descriptor.align
                 ));
             }
@@ -831,8 +860,8 @@ fn emit_nested_struct(
                 &mut StructEmitContext {
                     value_types,
                     emitted_structs: &mut *emitted_structs,
-                    methods,
-                    accessors: &[],
+                    mirrored_methods,
+                    field_accessors: &[],
                     scope,
                 },
             )?
@@ -840,8 +869,8 @@ fn emit_nested_struct(
         None => emit_opaque_struct(&cs_name, size, align)?,
     };
     emitted_structs.push(EmittedStruct {
-        qualified: qualified.to_string(),
-        definition,
+        qualified_type_name: nested_type_name.to_string(),
+        struct_text,
     });
     Ok(cs_name)
 }
@@ -852,12 +881,13 @@ fn emit_nested_struct(
 /// # Errors
 ///
 /// Returns a message when `align` has no matching C# primitive.
-fn emit_opaque_struct(name: &str, size: usize, align: usize) -> Result<String, String> {
-    let pad_primitive = alignment_primitive(align)
-        .ok_or_else(|| format!("unsupported alignment {align} for nested value type `{name}`"))?;
+fn emit_opaque_struct(csharp_type_name: &str, size: usize, align: usize) -> Result<String, String> {
+    let pad_primitive = alignment_primitive(align).ok_or_else(|| {
+        format!("unsupported alignment {align} for nested value type `{csharp_type_name}`")
+    })?;
     Ok(format!(
         "[StructLayout(LayoutKind.Sequential, Size = {size})]\n\
-         public partial struct {name}\n\
+         public partial struct {csharp_type_name}\n\
          {{\n\
          \x20\x20\x20\x20private readonly {align_primitive} _alignmentPad;\n\
          \n\
@@ -898,19 +928,19 @@ pub(super) fn csharp_parameter_name(argument_index: usize, rust_name: &str) -> S
 ///
 /// # Errors
 ///
-/// Returns a message when one of the type's members cannot be lowered to C#.
+/// Returns a message when one of the type's members cannot be turned into C#.
 fn emit_value_type_methods(
-    qualified: &str,
-    methods: &[ResolvedMirrorMethod],
+    qualified_type_name: &str,
+    mirrored_methods: &[ResolvedMirrorMethod],
     scope: &mirror_codegen::MirrorScope,
 ) -> Result<String, String> {
     let mut members = String::new();
-    if scope.declared_kind(qualified).is_some() {
+    if scope.declared_kind(qualified_type_name).is_some() {
         // An object's, enum's or resource's functions are written on its own
         // declaration, never on a struct mirror.
         return Ok(members);
     }
-    for method in mirror_codegen::members_of(methods, qualified) {
+    for method in mirror_codegen::members_of(mirrored_methods, qualified_type_name) {
         members.push_str(&mirror_codegen::emit_member(
             method,
             &mirror_codegen::MemberHost::ValueStruct,
@@ -923,19 +953,26 @@ fn emit_value_type_methods(
 /// Returns the namespace for a value type that no component references: the
 /// first exposed component's namespace, or `pill_<module_name>` when the module
 /// exposes no components.
-fn default_value_namespace(module_name: &str, exposed: &[ModuleExposedComponent]) -> String {
-    exposed
+fn default_value_namespace(
+    module_name: &str,
+    exposed_components: &[ModuleExposedComponent],
+) -> String {
+    exposed_components
         .first()
         .and_then(|component| split_csharp_name(&component.csharp_name))
         .map(|(namespace, _)| namespace.to_string())
         .unwrap_or_else(|| format!("pill_{module_name}"))
 }
 
-/// Returns the namespace of the first component whose fields name `qualified`.
+/// Returns the namespace of the first component whose fields name the Rust path
+/// `qualified_type_name`.
 ///
 /// Used to place an opaque stand-in that no descriptor declares.
-fn opaque_namespaces(exposed: &[ModuleExposedComponent], qualified: &str) -> Option<String> {
-    exposed
+fn opaque_namespaces(
+    exposed_components: &[ModuleExposedComponent],
+    qualified_type_name: &str,
+) -> Option<String> {
+    exposed_components
         .iter()
         .find(|component| {
             component.fields.iter().any(|field| {
@@ -943,7 +980,8 @@ fn opaque_namespaces(exposed: &[ModuleExposedComponent], qualified: &str) -> Opt
                     .ok()
                     .and_then(|(base, _)| base.strip_prefix("struct:"))
                     .is_some_and(|path| {
-                        path == qualified || (qualified == "Handle" && path.starts_with("Handle<"))
+                        path == qualified_type_name
+                            || (qualified_type_name == "Handle" && path.starts_with("Handle<"))
                     })
             })
         })
@@ -957,19 +995,19 @@ fn opaque_namespaces(exposed: &[ModuleExposedComponent], qualified: &str) -> Opt
 /// The tag is the path as written at the field site: a full path, or a short
 /// name an imported `#[derive(PillMirror)]` type brought into scope. The lookup
 /// goes through `resolve_unique_name`, the same rule the world uses to expand
-/// the field, so a tag that still carries a module path a type used to have
-/// finds the type too.
+/// the field, so a tag that still names an older module path for a type finds
+/// that type too.
 fn declared_value_type<'a>(
     value_types: &'a [PillValueTypeDescriptor],
     path: &str,
 ) -> Option<&'a PillValueTypeDescriptor> {
-    let resolved = pill_engine::component_registry::resolve_unique_name(
+    let resolved_type_name = pill_engine::component_registry::resolve_unique_name(
         path,
         value_types.iter().map(|descriptor| descriptor.type_name),
     )?;
     value_types
         .iter()
-        .find(|descriptor| descriptor.type_name == resolved)
+        .find(|descriptor| descriptor.type_name == resolved_type_name)
 }
 
 /// Works out the namespace of every value type before anything is written.
@@ -982,7 +1020,7 @@ fn declared_value_type<'a>(
 /// `#[derive(PillMirror)]` alone exposes it where a C# project can `using` it.
 fn value_type_namespaces(
     module_name: &str,
-    exposed: &[ModuleExposedComponent],
+    exposed_components: &[ModuleExposedComponent],
     value_types: &[PillValueTypeDescriptor],
 ) -> std::collections::HashMap<String, String> {
     fn visit(
@@ -1010,7 +1048,7 @@ fn value_type_namespaces(
     }
 
     let mut namespaces_by_type_name = std::collections::HashMap::new();
-    for component in exposed {
+    for component in exposed_components {
         if let Some((namespace, _)) = split_csharp_name(&component.csharp_name) {
             visit(
                 &component.fields,
@@ -1020,17 +1058,17 @@ fn value_type_namespaces(
             );
         }
     }
-    let default_namespace = default_value_namespace(module_name, exposed);
+    let default_namespace = default_value_namespace(module_name, exposed_components);
     for value_type in value_types {
         if namespaces_by_type_name.contains_key(value_type.type_name) {
             continue;
         }
-        let namespace = if exposed.is_empty() {
+        let value_type_namespace = if exposed_components.is_empty() {
             path_namespace(value_type.type_name).unwrap_or_else(|| default_namespace.clone())
         } else {
             default_namespace.clone()
         };
-        namespaces_by_type_name.insert(value_type.type_name.to_string(), namespace);
+        namespaces_by_type_name.insert(value_type.type_name.to_string(), value_type_namespace);
         visit(
             value_type.fields,
             &namespaces_by_type_name[value_type.type_name].clone(),
@@ -1073,13 +1111,13 @@ struct ContainerField<'a> {
 
 impl ContainerField<'_> {
     /// The static slot that holds one operation's trampoline address.
-    fn slot(&self, operation: &str) -> String {
-        format!("_{}{}Address", self.camel, snake_to_pascal(operation))
+    fn slot(&self, operation_name: &str) -> String {
+        format!("_{}{}Address", self.camel, snake_to_pascal(operation_name))
     }
 
     /// The name the module published one operation under.
-    fn operation(&self, operation: &str) -> String {
-        crate::csharp::accessor_operation_name(&self.accessor.field_name, operation)
+    fn published_operation_name(&self, operation_name: &str) -> String {
+        crate::csharp::accessor_operation_name(&self.accessor.field_name, operation_name)
     }
 
     /// The declaration of one slot, as it appears in the struct body.
@@ -1088,9 +1126,9 @@ impl ContainerField<'_> {
     }
 
     /// The assignment of one slot inside `EnsureAccessorsBound`.
-    fn slot_assignment(&self, slot: &str, operation: &str) -> String {
+    fn slot_assignment(&self, slot: &str, operation_name: &str) -> String {
         format!(
-            "        {slot} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{operation}\");",
+            "        {slot} = global::TracyLive.MirrorMethods.Address(\"{type_name}\", \"{operation_name}\");",
             type_name = self.type_name
         )
     }
@@ -1104,14 +1142,14 @@ impl ContainerField<'_> {
 fn require_trampoline(
     cs_name: &str,
     field_name: &str,
-    operation: &str,
+    operation_name: &str,
     present: bool,
 ) -> Result<(), String> {
     if present {
         return Ok(());
     }
     Err(format!(
-        "field `{field_name}` of `{cs_name}` needs a `{operation}` trampoline but its module \
+        "field `{field_name}` of `{cs_name}` needs a `{operation_name}` trampoline but its module \
          published none; rebuild the module so the derive's accessors are exported"
     ))
 }
@@ -1186,7 +1224,8 @@ fn emit_vec_string_members(container: &ContainerField<'_>) -> Result<ContainerMe
         (&resize_address, "resize"),
     ] {
         bound_declarations.push(container.slot_declaration(slot));
-        bound_assignments.push(container.slot_assignment(slot, &container.operation(operation)));
+        bound_assignments
+            .push(container.slot_assignment(slot, &container.published_operation_name(operation)));
     }
     let members = format!(
         r#"
@@ -1268,7 +1307,7 @@ fn emit_vec_string_members(container: &ContainerField<'_>) -> Result<ContainerMe
 /// the element type cannot be resolved.
 fn emit_dynamic_buffer_members(
     container: &ContainerField<'_>,
-    context: &mut StructEmitContext<'_>,
+    struct_emit_context: &mut StructEmitContext<'_>,
 ) -> Result<ContainerMembers, String> {
     let cs_name = container.cs_name;
     let field = container.field;
@@ -1298,10 +1337,10 @@ fn emit_dynamic_buffer_members(
         element_tag,
         cs_name,
         field.name,
-        context.value_types,
-        context.emitted_structs,
-        context.methods,
-        context.scope,
+        struct_emit_context.value_types,
+        struct_emit_context.emitted_structs,
+        struct_emit_context.mirrored_methods,
+        struct_emit_context.scope,
     )?;
     let resize_address = container.slot("resize");
     let members = format!(
@@ -1335,9 +1374,10 @@ fn emit_dynamic_buffer_members(
         members,
         mutators,
         bound_declarations: vec![container.slot_declaration(&resize_address)],
-        bound_assignments: vec![
-            container.slot_assignment(&resize_address, &container.operation("resize"))
-        ],
+        bound_assignments: vec![container.slot_assignment(
+            &resize_address,
+            &container.published_operation_name("resize"),
+        )],
     })
 }
 
@@ -1350,7 +1390,7 @@ fn emit_dynamic_buffer_members(
 /// when the element type cannot be resolved.
 fn emit_vec_members(
     container: &ContainerField<'_>,
-    context: &mut StructEmitContext<'_>,
+    struct_emit_context: &mut StructEmitContext<'_>,
 ) -> Result<ContainerMembers, String> {
     let cs_name = container.cs_name;
     let field = container.field;
@@ -1387,10 +1427,10 @@ fn emit_vec_members(
         element_tag,
         cs_name,
         field.name,
-        context.value_types,
-        context.emitted_structs,
-        context.methods,
-        context.scope,
+        struct_emit_context.value_types,
+        struct_emit_context.emitted_structs,
+        struct_emit_context.mirrored_methods,
+        struct_emit_context.scope,
     )?;
     let view_address = container.slot("view");
     let resize_address = container.slot("resize");
@@ -1451,8 +1491,11 @@ fn emit_vec_members(
             container.slot_declaration(&resize_address),
         ],
         bound_assignments: vec![
-            container.slot_assignment(&view_address, &container.operation("view")),
-            container.slot_assignment(&resize_address, &container.operation("resize")),
+            container.slot_assignment(&view_address, &container.published_operation_name("view")),
+            container.slot_assignment(
+                &resize_address,
+                &container.published_operation_name("resize"),
+            ),
         ],
     })
 }
@@ -1515,8 +1558,8 @@ fn emit_string_members(container: &ContainerField<'_>) -> Result<ContainerMember
             container.slot_declaration(&set_address),
         ],
         bound_assignments: vec![
-            container.slot_assignment(&view_address, &container.operation("view")),
-            container.slot_assignment(&set_address, &container.operation("set")),
+            container.slot_assignment(&view_address, &container.published_operation_name("view")),
+            container.slot_assignment(&set_address, &container.published_operation_name("set")),
         ],
     })
 }
@@ -1525,31 +1568,35 @@ fn emit_string_members(container: &ContainerField<'_>) -> Result<ContainerMember
 ///
 /// A Rust-owned container (`Vec`, `String`) gets no C# field: its header is
 /// private to the Rust type, and its elements are reached through the
-/// trampolines the derive exports. Read-only members live on the row type;
-/// members that change the container's header live on the row-ref type, because
-/// a mutating member on the value type would reallocate through the copy and
-/// leave the live row pointing at the freed block. On the row-ref type that call
-/// does not compile, and copying the handle copies only a pointer.
+/// trampolines the derive exports. Read-only members live on the row type.
+/// Members that change the container's header live on the row-ref type,
+/// because a mutating member on the value type would reallocate through the
+/// copy and leave the live row pointing at the freed block. Those members
+/// exist only on the row-ref type, so calling one on a copy does not compile,
+/// and copying the handle copies only a pointer.
 ///
-/// Every span is a loan, not ownership: resizing or replacing the container
-/// makes it invalid, as growing a Rust `Vec` makes its earlier slices invalid.
+/// Every span borrows the container's memory instead of owning it. Resizing or
+/// replacing the container makes the span invalid, just as growing a Rust
+/// `Vec` makes its earlier slices invalid.
 ///
-/// Each container kind contributes its members through one function of its own,
-/// so a reader can read a `Vec` without reading the `String` case, and the three
-/// kinds that resize share one `Resize` member.
+/// Each container kind writes its members in a function of its own, so a
+/// reader can follow the `Vec` case without reading the `String` case, and the
+/// three kinds that resize share one `Resize` member.
 ///
 /// # Errors
 ///
-/// Returns a message when a container field has no published accessor; when the
-/// accessor's kind or element tag disagrees with the field; when a trampoline
-/// the generated members call was not published; when the field's tag is
-/// heap-owned but has no members to write; or when a span's element type cannot
-/// be resolved.
+/// Returns a message when:
+///
+/// - a container field has no published accessor;
+/// - the accessor's kind or element tag disagrees with the field;
+/// - a trampoline the generated members call was not published;
+/// - the field's tag is heap-owned but has no members to write;
+/// - a span's element type cannot be resolved.
 fn emit_heap_field_accessors(
     cs_name: &str,
     type_name: &str,
     fields: &[ComponentFieldDescriptor],
-    context: &mut StructEmitContext<'_>,
+    struct_emit_context: &mut StructEmitContext<'_>,
 ) -> Result<String, String> {
     // Step 1: collect the heap-owning fields, in layout order like the typed
     // fields, so a regenerated mirror keeps the same member order.
@@ -1570,8 +1617,8 @@ fn emit_heap_field_accessors(
     // they call.
     let mut contributions: Vec<ContainerMembers> = Vec::new();
     for field in containers {
-        let Some(accessor) = context
-            .accessors
+        let Some(accessor) = struct_emit_context
+            .field_accessors
             .iter()
             .find(|accessor| accessor.type_name == type_name && accessor.field_name == field.name)
             .cloned()
@@ -1595,9 +1642,11 @@ fn emit_heap_field_accessors(
             "vec:string" => emit_vec_string_members(&container)?,
             "string" => emit_string_members(&container)?,
             tag if tag.starts_with("dynbuf:") => {
-                emit_dynamic_buffer_members(&container, &mut *context)?
+                emit_dynamic_buffer_members(&container, &mut *struct_emit_context)?
             }
-            tag if tag.starts_with("vec:") => emit_vec_members(&container, &mut *context)?,
+            tag if tag.starts_with("vec:") => {
+                emit_vec_members(&container, &mut *struct_emit_context)?
+            }
             other => {
                 return Err(format!(
                     "component `{cs_name}` declares heap-owned field `{}` tagged `{other}`, which the mirror cannot write members for",
@@ -1704,27 +1753,28 @@ fn resolve_span_element_type(
     cs_name: &str,
     field_name: &str,
     value_types: &[PillValueTypeDescriptor],
-    emitted: &mut Vec<EmittedStruct>,
-    methods: &[ResolvedMirrorMethod],
+    emitted_structs: &mut Vec<EmittedStruct>,
+    mirrored_methods: &[ResolvedMirrorMethod],
     scope: &mirror_codegen::MirrorScope,
 ) -> Result<String, String> {
     if let Some((cs_type, _, _)) = cs_primitive(element_tag) {
         return Ok(cs_type.to_string());
     }
-    if let Some(qualified) = element_tag.strip_prefix("struct:") {
-        let descriptor = declared_value_type(value_types, qualified).ok_or_else(|| {
-            format!(
-                "container field `{field_name}` of `{cs_name}` has element type `{qualified}`, \
-                 which must derive `PillMirror` so the generated span has a sized C# struct"
-            )
-        })?;
+    if let Some(element_type_name) = element_tag.strip_prefix("struct:") {
+        let descriptor =
+            declared_value_type(value_types, element_type_name).ok_or_else(|| {
+                format!(
+                    "container field `{field_name}` of `{cs_name}` has element type `{element_type_name}`, \
+                     which must derive `PillMirror` so the generated span has a sized C# struct"
+                )
+            })?;
         return emit_nested_struct(
-            qualified,
+            element_type_name,
             descriptor.size,
             descriptor.align,
             value_types,
-            emitted,
-            methods,
+            emitted_structs,
+            mirrored_methods,
             scope,
         );
     }
@@ -1767,7 +1817,7 @@ fn last_path_segment(qualified_type_name: &str) -> String {
 ///
 /// Each test runs [`generate_module_components_csharp`] against a fresh
 /// temporary workspace shaped like the real repository
-/// (`<root>/extensions/<module>/<module>/generated/`). They cover the
+/// (`<root>/extensions/<module>/modules/runtime/generated/`). They cover the
 /// generated text and its namespaces, the alignment pads, mirrored methods
 /// and heap-field accessors, the rewrite and removal conditions, per-module
 /// file isolation, deterministic output, and the error paths.
@@ -1831,10 +1881,10 @@ mod tests {
     /// Creates a fresh temporary workspace and the module's runtime crate
     /// directory inside it, with the manifest the extension index reads.
     fn temp_workspace(test_name: &str, module_name: &str) -> PathBuf {
-        let root =
+        let workspace_root =
             std::env::temp_dir().join(format!("pill_codegen_{}_{}", test_name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let crate_directory = root
+        let _ = std::fs::remove_dir_all(&workspace_root);
+        let crate_directory = workspace_root
             .join("extensions")
             .join(module_name)
             .join("modules")
@@ -1845,7 +1895,7 @@ mod tests {
             format!("[package]\nname = \"{module_name}\"\n"),
         )
         .expect("write temp module manifest");
-        root
+        workspace_root
     }
 
     /// One exposed component with a synthetic stable identity.
@@ -2579,7 +2629,7 @@ mod tests {
     #[test]
     fn free_functions_emit_a_static_class_in_the_module_namespace() {
         let workspace = temp_workspace("free_fn", "pill_test");
-        let methods = [
+        let mirrored_methods = [
             mirrored_free_function("pill_test", "tint_alpha", "f32", &[], &[]),
             mirrored_free_function(
                 "pill_test",
@@ -2590,8 +2640,15 @@ mod tests {
             ),
         ];
 
-        generate_module_components_csharp(&workspace, "pill_test", &[], &[], &methods, &[])
-            .unwrap();
+        generate_module_components_csharp(
+            &workspace,
+            "pill_test",
+            &[],
+            &[],
+            &mirrored_methods,
+            &[],
+        )
+        .unwrap();
 
         let content = read_generated(&workspace, "pill_test");
         assert!(content.contains("namespace pill_test {"));
@@ -2613,7 +2670,7 @@ mod tests {
     #[test]
     fn a_submodule_free_function_names_its_class_after_the_submodule() {
         let workspace = temp_workspace("free_fn_nested", "pill_test");
-        let methods = [mirrored_free_function(
+        let mirrored_methods = [mirrored_free_function(
             "pill_test::utils",
             "grade",
             "u8",
@@ -2621,8 +2678,15 @@ mod tests {
             &[],
         )];
 
-        generate_module_components_csharp(&workspace, "pill_test", &[], &[], &methods, &[])
-            .unwrap();
+        generate_module_components_csharp(
+            &workspace,
+            "pill_test",
+            &[],
+            &[],
+            &mirrored_methods,
+            &[],
+        )
+        .unwrap();
 
         let content = read_generated(&workspace, "pill_test");
         assert!(content.contains("namespace pill_test {"));
@@ -2664,7 +2728,7 @@ mod tests {
             align: 8,
             fields: FIELDS,
         }];
-        let methods = [
+        let mirrored_methods = [
             mirrored_method("pill_spline::OmoMO", "get_sum", "u64", &[], &[]),
             mirrored_method(
                 "pill_spline::OmoMO",
@@ -2680,7 +2744,7 @@ mod tests {
             "pill_spline",
             &[exposed("pill_spline.Spline", 200, 4)],
             &value_types,
-            &methods,
+            &mirrored_methods,
             &[],
         )
         .unwrap();
@@ -2712,7 +2776,7 @@ mod tests {
     #[test]
     fn mirrored_methods_are_emitted_on_component_rows() {
         let workspace = temp_workspace("mirror_component", "pill_spline");
-        let methods = [mirrored_method(
+        let mirrored_methods = [mirrored_method(
             "pill_spline::Spline",
             "get_location_x",
             "f32",
@@ -2729,7 +2793,7 @@ mod tests {
                 vec![field("elo", "f32", 0, 4, 4)],
             )],
             &[],
-            &methods,
+            &mirrored_methods,
             &[],
         )
         .unwrap();
@@ -2762,7 +2826,7 @@ mod tests {
             align: 8,
             fields: FIELDS,
         }];
-        let methods = [mirrored_method(
+        let mirrored_methods = [mirrored_method(
             "pill_spline::OmoMO",
             "reset",
             "",
@@ -2774,7 +2838,7 @@ mod tests {
             "pill_spline",
             &[exposed("pill_spline.Spline", 200, 4)],
             &value_types,
-            &methods,
+            &mirrored_methods,
             &[],
         )
         .unwrap();
@@ -2903,7 +2967,7 @@ mod tests {
                 field("kind", "u32", 24, 4, 4),
             ],
         );
-        let accessors = [resolved_accessor(
+        let field_accessors = [resolved_accessor(
             "pill_spline::Trail",
             "points",
             "vec",
@@ -2915,7 +2979,7 @@ mod tests {
             &[component],
             &[],
             &[],
-            &accessors,
+            &field_accessors,
         )
         .unwrap();
 
@@ -2982,7 +3046,7 @@ mod tests {
                 field("weight", "f32", 48, 4, 4),
             ],
         );
-        let accessors = [
+        let field_accessors = [
             resolved_accessor("pill_spline::Loadout", "points", "vec", "f32"),
             resolved_accessor("pill_spline::Loadout", "name", "string", ""),
         ];
@@ -2992,7 +3056,7 @@ mod tests {
             &[component],
             &[],
             &[],
-            &accessors,
+            &field_accessors,
         )
         .unwrap();
 
@@ -3039,7 +3103,7 @@ mod tests {
                 field("weight", "f32", 24, 4, 4),
             ],
         );
-        let accessors = [resolved_accessor(
+        let field_accessors = [resolved_accessor(
             "pill_spline::Label",
             "name",
             "string",
@@ -3051,7 +3115,7 @@ mod tests {
             &[component],
             &[],
             &[],
-            &accessors,
+            &field_accessors,
         )
         .unwrap();
 
@@ -3090,9 +3154,9 @@ mod tests {
     /// Header-mutating members exist only on the row-ref handle, and the
     /// handle binds to a live row with `Bind(ref ...)`.
     ///
-    /// A mutator on the value type would reallocate through whatever struct
-    /// the caller holds - `var copy = row.Write<Trail>(); copy.ResizePoints(8);`
-    /// and leave the live row pointing at the freed block. `Bind` takes a
+    /// A mutator on the value type would reallocate through whatever copy the
+    /// caller holds - as in `var copy = row.Write<Trail>(); copy.ResizePoints(8);`
+    /// - and leave the live row pointing at the freed block. `Bind` takes a
     /// `ref`, so the compiler refuses a copy, and copying the handle copies
     /// only a pointer.
     #[test]
@@ -3107,7 +3171,7 @@ mod tests {
                 field("kind", "u32", 24, 4, 4),
             ],
         );
-        let accessors = [resolved_accessor(
+        let field_accessors = [resolved_accessor(
             "pill_spline::Trail",
             "points",
             "vec",
@@ -3119,7 +3183,7 @@ mod tests {
             &[component],
             &[],
             &[],
-            &accessors,
+            &field_accessors,
         )
         .unwrap();
 
@@ -3155,7 +3219,7 @@ mod tests {
                 field("kind", "u32", 24, 4, 4),
             ],
         );
-        let accessors = [resolved_accessor(
+        let field_accessors = [resolved_accessor(
             "pill_spline::NameList",
             "names",
             "vecstring",
@@ -3167,7 +3231,7 @@ mod tests {
             &[component],
             &[],
             &[],
-            &accessors,
+            &field_accessors,
         )
         .unwrap();
 
@@ -3253,7 +3317,7 @@ mod tests {
                 field("kind", "u32", 24, 4, 4),
             ],
         );
-        let accessors = [resolved_accessor(
+        let field_accessors = [resolved_accessor(
             "pill_spline::Path",
             "nodes",
             "vec",
@@ -3265,7 +3329,7 @@ mod tests {
             std::slice::from_ref(&component),
             &[],
             &[],
-            &accessors,
+            &field_accessors,
         );
         let error = codegen_result.expect_err("an undeclared element type must be refused");
         assert!(error.contains("PillMirror"));
@@ -3283,7 +3347,7 @@ mod tests {
             &[component],
             &value_types,
             &[],
-            &accessors,
+            &field_accessors,
         )
         .unwrap();
 
@@ -3339,7 +3403,7 @@ mod tests {
                 field("kind", "u32", 24, 4, 4),
             ],
         );
-        let accessors = [resolved_accessor(
+        let field_accessors = [resolved_accessor(
             "pill_spline::Trail",
             "points",
             "dynbuf",
@@ -3351,7 +3415,7 @@ mod tests {
             &[component],
             &[],
             &[],
-            &accessors,
+            &field_accessors,
         )
         .unwrap();
 

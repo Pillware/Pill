@@ -4,18 +4,19 @@
 //!
 //! - Reads a project's `project_settings.yaml`, its local override and the
 //!   board folder of the build being resolved.
-//! - Assembles the layers the build resolves - the board, the two files' base
-//!   documents and their overlays - and resolves them against the settings
-//!   index.
+//! - Builds the layer list the build resolves: the board, the base documents of
+//!   the project file and of the local override, and their overlays. It then
+//!   resolves that list against the settings index.
 //! - Names the project and board documents a build reads, so a caller does not
 //!   keep a reader of its own.
 //!
 //! # Design
 //!
-//! Nothing here decides a value: the layering and the resolution are the
-//! engine's (`pill_engine_core::settings`), and this module only feeds them the
-//! documents the project wrote and the index read from source. That is the
-//! point of the tool - a build, an editor and a script all see one answer.
+//! The setting values are not decided here: the layering and the resolution
+//! belong to the engine (`pill_engine_core::settings`), and this module only
+//! hands it the documents the project wrote and the index read from source.
+//! That is the point of the tool: a build, an editor and a script all see one
+//! answer.
 
 // Standard library
 use std::fs;
@@ -40,17 +41,20 @@ use crate::list;
 /// The settings file a project must have.
 pub const PROJECT_SETTINGS_FILE: &str = "project_settings.yaml";
 
-/// The local override beside it.
+/// The local override file, read from the same folder.
 pub const PROJECT_SETTINGS_LOCAL_FILE: &str = "project_settings.local.yaml";
 
 /// The board folder's document for the software renderer.
 pub const BOARD_SETTINGS_FILE: &str = "pill_software_renderer.yaml";
 
-/// The board folder's own identity: its triple and its chip.
+/// The board folder's manifest, stating the board's triple and chip.
 pub const BOARD_MANIFEST_FILE: &str = "board.yaml";
 
 /// The module a board folder's document configures.
 pub const SOFTWARE_RENDERER_MODULE: &str = "pill_software_renderer";
+
+/// The folder, below the checkout, that holds one folder per board.
+const BOARD_CONFIGS_DIRECTORY: &str = "modules/frontends/pill_embedded/res/board_configs";
 
 // =============================================================================
 // BoardIdentity
@@ -69,46 +73,50 @@ pub struct BoardIdentity {
 ///
 /// # Errors
 ///
-/// Returns a message naming the file when it cannot be read or is not a mapping.
-pub fn read_board_identity(repository_root: &Path, board: &str) -> Result<BoardIdentity, String> {
-    let path = repository_root
+/// Returns a message naming the file when it cannot be read, when it is not a
+/// mapping, when a key or a value is not text, or when it holds a key other
+/// than `triple` and `chip`.
+pub fn read_board_identity(
+    repository_root: &Path,
+    board_name: &str,
+) -> Result<BoardIdentity, String> {
+    let manifest_path = repository_root
         .join(BOARD_CONFIGS_DIRECTORY)
-        .join(board)
+        .join(board_name)
         .join(BOARD_MANIFEST_FILE);
-    let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let value: serde_norway::Value =
-        serde_norway::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-    let serde_norway::Value::Mapping(mapping) = value else {
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+    let manifest_document: serde_norway::Value = serde_norway::from_str(&text)
+        .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+    let serde_norway::Value::Mapping(mapping) = manifest_document else {
         return Err(format!(
             "{}: a board's identity is a mapping",
-            path.display()
+            manifest_path.display()
         ));
     };
     let mut identity = BoardIdentity::default();
-    for (key, item) in mapping {
-        let (serde_norway::Value::String(key), serde_norway::Value::String(item)) = (key, item)
+    for (manifest_key, manifest_item) in mapping {
+        let (serde_norway::Value::String(field_name), serde_norway::Value::String(field_text)) =
+            (manifest_key, manifest_item)
         else {
             return Err(format!(
                 "{}: every key of a board's identity is text",
-                path.display()
+                manifest_path.display()
             ));
         };
-        match key.as_str() {
-            "triple" => identity.triple = Some(item),
-            "chip" => identity.chip = Some(item),
+        match field_name.as_str() {
+            "triple" => identity.triple = Some(field_text),
+            "chip" => identity.chip = Some(field_text),
             other => {
                 return Err(format!(
                     "{}: `{other}` is not a key of a board's identity; it holds `triple` and `chip`",
-                    path.display()
+                    manifest_path.display()
                 ));
             }
         }
     }
     Ok(identity)
 }
-
-/// The folder the boards sit in, below the checkout.
-const BOARD_CONFIGS_DIRECTORY: &str = "modules/frontends/pill_embedded/res/board_configs";
 
 // =============================================================================
 // ResolveRequest
@@ -119,11 +127,11 @@ const BOARD_CONFIGS_DIRECTORY: &str = "modules/frontends/pill_embedded/res/board
 pub struct ResolveRequest {
     /// The project folder holding its settings file.
     pub project_directory: PathBuf,
-    /// The build being resolved; `None` reads the base documents alone, which
+    /// The build being resolved. `None` reads the base documents alone, which
     /// is what a development run sees.
     pub build_target: Option<BuildTargetId>,
-    /// Whether the local override is read. A shipping build reads it only when
-    /// it is asked to; a development run always does.
+    /// Whether the local override is read. A shipping build sets this only when
+    /// it is asked to; a development run always reads the override.
     pub read_local: bool,
 }
 
@@ -152,40 +160,42 @@ pub struct Resolution {
 ///
 /// # Errors
 ///
-/// Returns a message naming the file when the project's settings or its board's
-/// document cannot be read, and the resolution's own reports stay on the
-/// result.
+/// Returns a message naming the file when the project's settings, the local
+/// override or the board's document cannot be read. It also fails when the
+/// build names a target the project does not declare, and when the entries do
+/// not resolve, where the message is the resolution's own report. Warnings the
+/// resolution records stay on the returned settings.
 pub fn resolve_project(
     repository_root: &Path,
-    index: &SettingsIndex,
+    settings_index: &SettingsIndex,
     request: &ResolveRequest,
 ) -> Result<Resolution, String> {
     // Step 1: the project's own file, which every project must have.
     let project_path = request.project_directory.join(PROJECT_SETTINGS_FILE);
     let project_text = fs::read_to_string(&project_path)
         .map_err(|error| format!("{}: {error}", project_path.display()))?;
-    let project = ProjectSettingsDocument::from_yaml_text(&project_text)
+    let project_document = ProjectSettingsDocument::from_yaml_text(&project_text)
         .map_err(|error| format!("{}: {error}", project_path.display()))?;
 
     // Step 2: the local override, when the caller reads one.
     let local_path = request.project_directory.join(PROJECT_SETTINGS_LOCAL_FILE);
-    let local = if request.read_local && local_path.is_file() {
-        let text = fs::read_to_string(&local_path)
+    let local_document = if request.read_local && local_path.is_file() {
+        let local_text = fs::read_to_string(&local_path)
             .map_err(|error| format!("{}: {error}", local_path.display()))?;
         Some(
-            ProjectSettingsDocument::from_yaml_text(&text)
+            ProjectSettingsDocument::from_yaml_text(&local_text)
                 .map_err(|error| format!("{}: {error}", local_path.display()))?,
         )
     } else {
         None
     };
 
-    // Step 2b: a named build has to be one the project declares. A name nobody
-    // wrote would resolve to the frontend's shared settings, which is a build
-    // the project does not have.
+    // Step 2b: a named build must be one the project declares. An unknown name
+    // would fall back to the frontend's shared settings, which is a build the
+    // project does not have.
     if let Some(target) = &request.build_target {
         if let Some(name) = target.name() {
-            let declared = [Some(&project), local.as_ref()]
+            let is_declared = [Some(&project_document), local_document.as_ref()]
                 .into_iter()
                 .flatten()
                 .any(|document| {
@@ -195,7 +205,7 @@ pub fn resolve_project(
                         .and_then(|overrides| overrides.target(name))
                         .is_some()
                 });
-            if !declared {
+            if !is_declared {
                 return Err(format!(
                     "{}: `build_target_overrides` declares no target `{name}` under `{}`",
                     project_path.display(),
@@ -211,60 +221,64 @@ pub fn resolve_project(
     let board_name = request
         .build_target
         .as_ref()
-        .and_then(|target| project.overrides().board(target))
+        .and_then(|target| project_document.overrides().board(target))
         .map(str::to_string);
     let board_document = match &board_name {
-        Some(board) => Some((board.clone(), read_board_document(repository_root, board)?)),
+        Some(name) => Some((name.clone(), read_board_document(repository_root, name)?)),
         None => None,
     };
     let identity = match &board_name {
-        Some(board) => read_board_identity(repository_root, board)?,
+        Some(name) => read_board_identity(repository_root, name)?,
         None => BoardIdentity::default(),
     };
     let board_layer = board_document
         .as_ref()
-        .map(|(board, document)| (board.as_str(), document));
+        .map(|(name, document)| (name.as_str(), document));
 
     // Step 4: the layers, lowest priority first.
     let layers = build_layers(BuildLayers {
-        project: Some(&project),
-        local: local.as_ref(),
+        project: Some(&project_document),
+        local: local_document.as_ref(),
         target: request.build_target.as_ref(),
         board: board_layer,
     });
 
     // Step 5: the resolution itself, over every entry the index declares.
-    let schemas: Vec<pill_engine_core::OwnedSettingsSchema> = index.schemas();
-    let declared: Vec<DeclaredSchema<'_>> = schemas.iter().map(DeclaredSchema::Scanned).collect();
-    let loaded: Vec<&str> = index.entries().map(|entry| entry.name.as_str()).collect();
-    let disabled: Vec<&str> = index
+    let schemas: Vec<pill_engine_core::OwnedSettingsSchema> = settings_index.schemas();
+    let declared_schemas: Vec<DeclaredSchema<'_>> =
+        schemas.iter().map(DeclaredSchema::Scanned).collect();
+    let loaded_entries: Vec<&str> = settings_index
+        .entries()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    let disabled_entries: Vec<&str> = settings_index
         .entries()
         .filter(|entry| {
             !entry.name.is_empty() && module_switch(&layers, &entry.name) == Some(false)
         })
         .map(|entry| entry.name.as_str())
         .collect();
-    // A module the project lists that declares no settings of its own - the
-    // renderer's data crate is one - is deferred rather than refused: a run
-    // loads it, and it has nothing to resolve.
-    let mut listed: Vec<&str> = project.base().module_names().collect();
-    if let Some(document) = &local {
+    // A module the project lists but that declares no settings of its own - the
+    // renderer's data crate is one - is deferred instead of refused. A run
+    // still loads the module; it just has nothing to resolve.
+    let mut listed_module_names: Vec<&str> = project_document.base().module_names().collect();
+    if let Some(document) = &local_document {
         for name in document.base().module_names() {
-            if !listed.contains(&name) {
-                listed.push(name);
+            if !listed_module_names.contains(&name) {
+                listed_module_names.push(name);
             }
         }
     }
-    let deferred: Vec<&str> = listed
+    let deferred_entries: Vec<&str> = listed_module_names
         .into_iter()
-        .filter(|name| !loaded.contains(name))
+        .filter(|name| !loaded_entries.contains(name))
         .collect();
     let environment = SettingsEnvironment::from_process();
-    let settings = resolve_layers(LayeredResolutionInput {
-        schemas: &declared,
-        loaded_entries: &loaded,
-        disabled_entries: &disabled,
-        deferred_entries: &deferred,
+    let resolved_settings = resolve_layers(LayeredResolutionInput {
+        schemas: &declared_schemas,
+        loaded_entries: &loaded_entries,
+        disabled_entries: &disabled_entries,
+        deferred_entries: &deferred_entries,
         layers: &layers,
         environment: &environment,
         strict: false,
@@ -273,13 +287,13 @@ pub fn resolve_project(
     // Step 6: the renderer the build links. `host.renderer` names one outright;
     // otherwise it is the first enabled module whose manifest names the data
     // crate a renderer draws with.
-    let renderer = chosen_renderer(index, &settings);
+    let renderer = chosen_renderer(settings_index, &resolved_settings);
     let flash_use_limit_percent = match &request.build_target {
-        Some(target) => project.overrides().flash_use_limit_percent(target),
+        Some(target) => project_document.overrides().flash_use_limit_percent(target),
         None => pill_engine_core::DeviceSettings::DEFAULT_FLASH_USE_LIMIT_PERCENT,
     };
     Ok(Resolution {
-        settings,
+        settings: resolved_settings,
         board: board_name,
         triple: identity.triple,
         chip: identity.chip,
@@ -288,116 +302,127 @@ pub fn resolve_project(
     })
 }
 
-/// The renderer an enabled module is, by the manifest tag that says so, or the
-/// one `host.renderer` names.
+/// Returns the renderer the build draws with. That is the one `host.renderer`
+/// names, or else the first enabled module whose manifest is tagged as a
+/// renderer.
 ///
-/// An embedded build needs a renderer tagged for `espidf`, which the caller
-/// checks with [`renderer_for_embedded`].
-pub fn chosen_renderer(index: &SettingsIndex, settings: &ResolvedSettings) -> Option<String> {
-    let named = settings.text("host", "renderer", "").trim().to_string();
-    if !named.is_empty() {
-        return Some(named);
+/// An embedded build needs a renderer tagged for `espidf`; the caller checks
+/// that with [`renderer_serves_embedded`].
+pub fn chosen_renderer(
+    settings_index: &SettingsIndex,
+    resolved_settings: &ResolvedSettings,
+) -> Option<String> {
+    let named_renderer = resolved_settings
+        .text("host", "renderer", "")
+        .trim()
+        .to_string();
+    if !named_renderer.is_empty() {
+        return Some(named_renderer);
     }
-    index
+    settings_index
         .entries()
-        .filter(|entry| settings.is_enabled(&entry.name))
+        .filter(|entry| resolved_settings.is_enabled(&entry.name))
         .find(|entry| entry.renderer_data.is_some())
         .map(|entry| entry.name.clone())
 }
 
-/// Whether a renderer serves an embedded build, by the cfg its manifest tags it
-/// with.
-pub fn renderer_serves_embedded(index: &SettingsIndex, renderer: &str) -> bool {
-    index
+/// Whether a renderer serves an embedded build.
+///
+/// A renderer declares the builds it serves as a cfg expression in its
+/// manifest, and this checks that expression for `espidf`.
+pub fn renderer_serves_embedded(settings_index: &SettingsIndex, renderer_name: &str) -> bool {
+    settings_index
         .entries()
-        .find(|entry| entry.name == renderer)
+        .find(|entry| entry.name == renderer_name)
         .and_then(|entry| entry.renderer_target.as_deref())
         .is_some_and(|target| target.contains("espidf"))
 }
 
-/// The profile one embedded build draws with, as JSON in the shape the bundle's
-/// literal and the capability check read.
+/// Returns the render profile of one embedded build, as JSON.
 ///
-/// The keys are the profile's own, so nothing has to translate a setting name
-/// into a profile field twice: the resolver has already applied the board, the
-/// target's own limits and the project, and this reports the result.
+/// The JSON uses the profile's own field names, so no setting name has to be
+/// translated into a profile field a second time. The resolver has already
+/// applied the board, the target's own limits and the project, so this function
+/// only reports the result. The shape is the one the shipping bundle's profile
+/// literal and the capability check read.
 ///
 /// # Errors
 ///
-/// Returns a message when the build names no board - a host build has no
-/// profile - or when the board states no surface size, because the profile
-/// needs one and a board that leaves it out has not been written down.
+/// Returns a message when the build names no board (a host build has no
+/// profile), or when the resolved `pill_software_renderer.max_resolution` does
+/// not hold exactly two whole numbers.
 pub fn profile_json(resolution: &Resolution) -> Result<String, String> {
-    let Some(board) = &resolution.board else {
+    let Some(board_name) = &resolution.board else {
         return Err("this build names no board, so it has no render profile".to_string());
     };
-    let settings = &resolution.settings;
+    let resolved_settings = &resolution.settings;
     let module = SOFTWARE_RENDERER_MODULE;
-    let size = settings.list(module, "max_resolution");
+    let max_resolution = resolved_settings.list(module, "max_resolution");
     let [width, height] = <[i64; 2]>::try_from(
-        size.iter()
+        max_resolution
+            .iter()
             .filter_map(|value| value.as_integer())
             .collect::<Vec<i64>>(),
     )
-    .map_err(|_| format!("{board}: `{module}.max_resolution` must be `[width, height]`"))?;
-    let features = settings
+    .map_err(|_| format!("{board_name}: `{module}.max_resolution` must be `[width, height]`"))?;
+    let features = resolved_settings
         .table(module, "shader_features")
         .cloned()
         .unwrap_or_default();
-    let feature = |key: &str| {
+    let has_feature = |key: &str| {
         features
             .get(key)
             .and_then(|value| value.as_bool())
             .unwrap_or(false)
     };
-    let document = serde_json::json!({
-        "name": board,
-        "tiers": texts(settings, module, "tiers"),
-        "default_tier": text(settings, module, "default_tier"),
-        "pass_kinds": texts(settings, module, "pass_kinds"),
-        "fullscreen_downscale_at_least": integer(settings, module, "fullscreen_downscale_at_least"),
-        "offscreen_formats": texts(settings, module, "offscreen_formats"),
-        "offscreen_memory": text(settings, module, "offscreen_memory"),
-        "ram_budget_bytes": budget(settings, module, "ram_budget_bytes"),
-        "texture_ram_budget_bytes": budget(settings, module, "texture_ram_budget_bytes"),
-        "surface_budget_bytes": budget(settings, module, "surface_budget_bytes"),
+    let profile_document = serde_json::json!({
+        "name": board_name,
+        "tiers": texts(resolved_settings, module, "tiers"),
+        "default_tier": text(resolved_settings, module, "default_tier"),
+        "pass_kinds": texts(resolved_settings, module, "pass_kinds"),
+        "fullscreen_downscale_at_least": integer(resolved_settings, module, "fullscreen_downscale_at_least"),
+        "offscreen_formats": texts(resolved_settings, module, "offscreen_formats"),
+        "offscreen_memory": text(resolved_settings, module, "offscreen_memory"),
+        "ram_budget_bytes": budget(resolved_settings, module, "ram_budget_bytes"),
+        "texture_ram_budget_bytes": budget(resolved_settings, module, "texture_ram_budget_bytes"),
+        "surface_budget_bytes": budget(resolved_settings, module, "surface_budget_bytes"),
         "flash_use_limit_permille": i64::from(resolution.flash_use_limit_percent) * 10,
-        "double_buffering": text(settings, module, "double_buffering"),
-        "max_extra_outputs": integer(settings, module, "max_extra_outputs"),
-        "skybox": text(settings, module, "skybox"),
-        "filtering": text(settings, module, "filtering"),
-        "mipmaps": boolean(settings, module, "mipmaps"),
-        "cubemaps": boolean(settings, module, "cubemaps"),
-        "depth_bits": integer(settings, module, "depth_bits"),
+        "double_buffering": text(resolved_settings, module, "double_buffering"),
+        "max_extra_outputs": integer(resolved_settings, module, "max_extra_outputs"),
+        "skybox": text(resolved_settings, module, "skybox"),
+        "filtering": text(resolved_settings, module, "filtering"),
+        "mipmaps": boolean(resolved_settings, module, "mipmaps"),
+        "cubemaps": boolean(resolved_settings, module, "cubemaps"),
+        "depth_bits": integer(resolved_settings, module, "depth_bits"),
         "shader_features": {
-            "derivatives": feature("derivatives"),
-            "discard": feature("discard"),
-            "storage_buffers": feature("storage_buffers"),
+            "derivatives": has_feature("derivatives"),
+            "discard": has_feature("discard"),
+            "storage_buffers": has_feature("storage_buffers"),
         },
         "max_resolution": [width, height],
-        "ray_tracing": boolean(settings, module, "ray_tracing"),
+        "ray_tracing": boolean(resolved_settings, module, "ray_tracing"),
     });
-    serde_json::to_string_pretty(&document).map_err(|error| error.to_string())
+    serde_json::to_string_pretty(&profile_document).map_err(|error| error.to_string())
 }
 
 /// A text setting's value.
-fn text(settings: &ResolvedSettings, module: &str, path: &str) -> String {
-    settings.text(module, path, "").to_string()
+fn text(resolved_settings: &ResolvedSettings, module: &str, path: &str) -> String {
+    resolved_settings.text(module, path, "").to_string()
 }
 
 /// A whole-number setting's value.
-fn integer(settings: &ResolvedSettings, module: &str, path: &str) -> i64 {
-    settings.integer(module, path, 0)
+fn integer(resolved_settings: &ResolvedSettings, module: &str, path: &str) -> i64 {
+    resolved_settings.integer(module, path, 0)
 }
 
 /// A flag setting's value.
-fn boolean(settings: &ResolvedSettings, module: &str, path: &str) -> bool {
-    settings.boolean(module, path, false)
+fn boolean(resolved_settings: &ResolvedSettings, module: &str, path: &str) -> bool {
+    resolved_settings.boolean(module, path, false)
 }
 
 /// A list setting's items, each as the text a profile spells it with.
-fn texts(settings: &ResolvedSettings, module: &str, path: &str) -> Vec<String> {
-    settings
+fn texts(resolved_settings: &ResolvedSettings, module: &str, path: &str) -> Vec<String> {
+    resolved_settings
         .list(module, path)
         .iter()
         .map(|value| match value {
@@ -408,8 +433,8 @@ fn texts(settings: &ResolvedSettings, module: &str, path: &str) -> Vec<String> {
 }
 
 /// A budget in bytes, with `0` reported as no measurement at all.
-fn budget(settings: &ResolvedSettings, module: &str, path: &str) -> serde_json::Value {
-    match settings.integer(module, path, 0) {
+fn budget(resolved_settings: &ResolvedSettings, module: &str, path: &str) -> serde_json::Value {
+    match resolved_settings.integer(module, path, 0) {
         0 => serde_json::Value::Null,
         bytes => serde_json::Value::from(bytes),
     }
@@ -423,20 +448,23 @@ fn budget(settings: &ResolvedSettings, module: &str, path: &str) -> serde_json::
 /// read or is not a mapping of settings.
 pub fn read_board_document(
     repository_root: &Path,
-    board: &str,
+    board_name: &str,
 ) -> Result<SettingsDocument, String> {
-    let path = repository_root
+    let board_settings_path = repository_root
         .join("modules/frontends/pill_embedded/res/board_configs")
-        .join(board)
+        .join(board_name)
         .join(BOARD_SETTINGS_FILE);
-    let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let value: serde_norway::Value =
-        serde_norway::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-    SettingsDocument::module_body(SOFTWARE_RENDERER_MODULE, value)
-        .map_err(|error| format!("{}: {error}", path.display()))
+    let text = fs::read_to_string(&board_settings_path)
+        .map_err(|error| format!("{}: {error}", board_settings_path.display()))?;
+    let module_body_value: serde_norway::Value = serde_norway::from_str(&text)
+        .map_err(|error| format!("{}: {error}", board_settings_path.display()))?;
+    SettingsDocument::module_body(SOFTWARE_RENDERER_MODULE, module_body_value)
+        .map_err(|error| format!("{}: {error}", board_settings_path.display()))
 }
 
-/// Whether the layers turn an entry off, from the highest layer that says.
+/// The `enabled` switch of an entry, from the highest layer that states one.
+///
+/// Returns `None` when no layer says anything about it.
 fn module_switch(layers: &[SettingsLayer<'_>], module: &str) -> Option<bool> {
     for layer in layers.iter().rev() {
         if let Some(value) = layer
@@ -449,25 +477,29 @@ fn module_switch(layers: &[SettingsLayer<'_>], module: &str) -> Option<bool> {
     None
 }
 
-/// The value's source, as the tools report it.
+/// The source of one setting's value, as the tools report it.
 pub fn source_text(source: &SettingSource) -> String {
     source.describe()
 }
 
-/// Reads a folder as the project it holds, failing when it has no settings
-/// file.
+/// Checks that a folder holds a project's settings file, and returns the
+/// folder.
 ///
 /// # Errors
 ///
-/// Returns the file's path when the folder has no settings file.
-pub fn require_project(directory: &Path) -> io::Result<PathBuf> {
-    let file = directory.join(PROJECT_SETTINGS_FILE);
-    if file.is_file() {
-        Ok(directory.to_path_buf())
+/// Returns a `NotFound` error naming the folder when the settings file is
+/// missing.
+pub fn require_project(project_directory: &Path) -> io::Result<PathBuf> {
+    let project_settings_path = project_directory.join(PROJECT_SETTINGS_FILE);
+    if project_settings_path.is_file() {
+        Ok(project_directory.to_path_buf())
     } else {
         Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("{}: no {PROJECT_SETTINGS_FILE}", directory.display()),
+            format!(
+                "{}: no {PROJECT_SETTINGS_FILE}",
+                project_directory.display()
+            ),
         ))
     }
 }
@@ -487,40 +519,48 @@ mod tests {
 
     #[test]
     fn a_board_states_its_triple_and_chip() {
-        let c6 = read_board_identity(&root(), "esp32_c6_devkitc_1_n8").expect("the C6 board reads");
-        assert_eq!(c6.triple.as_deref(), Some("riscv32imac-esp-espidf"));
-        assert_eq!(c6.chip.as_deref(), Some("esp32c6"));
-        let s3 = read_board_identity(&root(), "xiao_esp32s3_psram").expect("the S3 board reads");
-        assert_eq!(s3.triple.as_deref(), Some("xtensa-esp32s3-espidf"));
-        assert_eq!(s3.chip.as_deref(), Some("esp32s3"));
+        let c6_identity =
+            read_board_identity(&root(), "esp32_c6_devkitc_1_n8").expect("the C6 board reads");
+        assert_eq!(
+            c6_identity.triple.as_deref(),
+            Some("riscv32imac-esp-espidf")
+        );
+        assert_eq!(c6_identity.chip.as_deref(), Some("esp32c6"));
+        let s3_identity =
+            read_board_identity(&root(), "xiao_esp32s3_psram").expect("the S3 board reads");
+        assert_eq!(s3_identity.triple.as_deref(), Some("xtensa-esp32s3-espidf"));
+        assert_eq!(s3_identity.chip.as_deref(), Some("esp32s3"));
     }
 
     #[test]
     fn a_board_identity_refuses_a_key_it_does_not_hold() {
-        let temporary =
+        let temporary_directory =
             std::env::temp_dir().join(format!("pill-settings-board-{}", std::process::id()));
-        let folder = temporary.join("modules/frontends/pill_embedded/res/board_configs/test_board");
-        std::fs::create_dir_all(&folder).expect("the temporary folder");
+        let board_directory = temporary_directory
+            .join("modules/frontends/pill_embedded/res/board_configs/test_board");
+        std::fs::create_dir_all(&board_directory).expect("the temporary folder");
         std::fs::write(
-            folder.join(BOARD_MANIFEST_FILE),
+            board_directory.join(BOARD_MANIFEST_FILE),
             "triple: riscv32imac-esp-espidf\nchip: esp32c6\nclock: fast\n",
         )
         .expect("the temporary board");
-        let error = read_board_identity(&temporary, "test_board").expect_err("an unknown key");
-        std::fs::remove_dir_all(&temporary).ok();
+        let error =
+            read_board_identity(&temporary_directory, "test_board").expect_err("an unknown key");
+        std::fs::remove_dir_all(&temporary_directory).ok();
         assert!(error.contains("clock"), "{error}");
     }
 
     #[test]
     fn the_profile_is_the_shape_the_bundle_and_the_check_read() {
-        let root = root();
-        let index = crate::index::SettingsIndex::read(&root).expect("the checkout reads");
-        let project =
+        let repository_root = root();
+        let settings_index =
+            crate::index::SettingsIndex::read(&repository_root).expect("the checkout reads");
+        let project_directory =
             std::env::temp_dir().join(format!("pill-settings-profile-{}", std::process::id()));
         let target = BuildTargetId::parse("embedded.c6_gouraud").expect("a spelling");
-        std::fs::create_dir_all(&project).expect("the temporary project");
+        std::fs::create_dir_all(&project_directory).expect("the temporary project");
         std::fs::write(
-            project.join(PROJECT_SETTINGS_FILE),
+            project_directory.join(PROJECT_SETTINGS_FILE),
             "name: \"Profile probe\"\n\nmodules:\n  pill_software_renderer:\n    enabled: true\n\n\
              build_target_overrides:\n  embedded:\n    general:\n      device:\n        \
              board: esp32_c6_devkitc_1_n8\n    targets:\n      c6_gouraud:\n        modules:\n          \
@@ -529,25 +569,38 @@ mod tests {
         )
         .expect("the temporary project settings");
         let resolution = resolve_project(
-            &root,
-            &index,
+            &repository_root,
+            &settings_index,
             &ResolveRequest {
-                project_directory: project.clone(),
+                project_directory: project_directory.clone(),
                 build_target: Some(target),
                 read_local: false,
             },
         )
         .expect("the probe resolves");
         let profile = profile_json(&resolution).expect("the build has a profile");
-        std::fs::remove_dir_all(&project).ok();
-        let value: serde_json::Value = serde_json::from_str(&profile).expect("the profile is JSON");
-        let object = value.as_object().expect("the profile is one object");
-        assert_eq!(object.len(), 21, "every profile field is written out");
-        assert_eq!(value["name"], "esp32_c6_devkitc_1_n8");
-        assert_eq!(value["default_tier"], "gouraud");
-        assert_eq!(value["max_resolution"], serde_json::json!([240, 280]));
-        assert_eq!(value["flash_use_limit_permille"], 900);
-        assert_eq!(value["ram_budget_bytes"], 16544);
-        assert_eq!(value["tiers"], serde_json::json!(["flat", "gouraud"]));
+        std::fs::remove_dir_all(&project_directory).ok();
+        let profile_value: serde_json::Value =
+            serde_json::from_str(&profile).expect("the profile is JSON");
+        let profile_object = profile_value
+            .as_object()
+            .expect("the profile is one object");
+        assert_eq!(
+            profile_object.len(),
+            21,
+            "every profile field is written out"
+        );
+        assert_eq!(profile_value["name"], "esp32_c6_devkitc_1_n8");
+        assert_eq!(profile_value["default_tier"], "gouraud");
+        assert_eq!(
+            profile_value["max_resolution"],
+            serde_json::json!([240, 280])
+        );
+        assert_eq!(profile_value["flash_use_limit_permille"], 900);
+        assert_eq!(profile_value["ram_budget_bytes"], 16544);
+        assert_eq!(
+            profile_value["tiers"],
+            serde_json::json!(["flat", "gouraud"])
+        );
     }
 }

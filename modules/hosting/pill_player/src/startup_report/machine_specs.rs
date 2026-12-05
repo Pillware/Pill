@@ -7,13 +7,14 @@
 //! # Design
 //!
 //! The report lives in the player, which is linked into executables, and not
-//! in the engine core. `sysinfo` reaches the system through the `windows`
-//! crate, whose functions are `raw-dylib` imports naming about seventy system
-//! DLLs (rustc creates the import library for each DLL when it links). A
-//! shared `pill_engine_core.dll` that carried those imports would make every
-//! hot patch generate an import library for each DLL.
+//! in the engine core. `sysinfo` reads the machine through the `windows`
+//! crate, whose system functions are `raw-dylib` imports naming their DLLs -
+//! about seventy in all. When rustc links, it creates an import library for
+//! each named DLL. A shared `pill_engine_core.dll` that carried these imports
+//! would make every hot patch create an import library for each DLL.
 //!
-//! Only compiled off the embedded target, which has no desktop system to read.
+//! Compiled only for targets other than the embedded one, which has no desktop
+//! system to read.
 
 // External crates
 use pill_core::info;
@@ -25,7 +26,8 @@ use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
 // Constants
 // =============================================================================
 
-/// Bytes in one gibibyte, the unit every memory and storage figure is in.
+/// Bytes in one gibibyte, the unit the report's memory and storage sizes are
+/// in.
 const BYTES_PER_GIBIBYTE: f64 = 1024.0 * 1024.0 * 1024.0;
 
 // =============================================================================
@@ -34,26 +36,27 @@ const BYTES_PER_GIBIBYTE: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Reports the detected hardware through the telemetry stack.
 ///
-/// The report has the CPU brand and its physical core and logical thread
-/// counts, RAM and swap in GiB, one line per disk, the OS name and version
-/// with the build architecture, and the system uptime. It ends with a line
-/// that leaves the GPU to external tools.
+/// The report shows the CPU brand and its physical core and logical thread
+/// counts, plus RAM and swap in GiB. It has one line per disk, the OS name and
+/// version with the build architecture, and the system uptime. It ends with a
+/// line that leaves the GPU to external tools.
 ///
-/// It goes out as one multi-line event under `telemetry_target::SYSTEM`, so
-/// it can be filtered or redirected like any other engine output, and its
-/// box-drawing layout stays in one block.
+/// It is logged as one multi-line event under `telemetry_target::SYSTEM`, so
+/// it can be filtered or redirected like any other engine output. Its
+/// box-drawing layout also stays in one block.
 ///
 /// [`report_host_startup`](super::report_host_startup) calls it before the
 /// engine is built.
 pub(super) fn report_machine_specs() {
     // Step 1: Read memory, swap and CPU identity into a fresh snapshot.
     //
-    // Refresh only what the report reads. `System::new_all()` would also
-    // list every process on the machine, which nothing here uses, and that
-    // work would run in the middle of start-up. `CpuRefreshKind::nothing()`
-    // still lists the CPUs, so the brand and the counts are filled in, but it
-    // skips the usage and frequency refreshes; on Windows the usage refresh is
-    // the one that opens the performance-data query.
+    // Refresh only what the report reads. `System::new_all()` would also list
+    // every process on the machine, and nothing here uses that list, so the
+    // extra work would only slow start-up down. `CpuRefreshKind::nothing()`
+    // still lists the CPUs, which fills in the brand and the counts, but it
+    // skips the usage and frequency refreshes. On Windows, the usage refresh
+    // is the one that opens the performance-counter query, which is slow the
+    // first time.
     let system = System::new_with_specifics(
         RefreshKind::nothing()
             .with_memory(MemoryRefreshKind::everything())
@@ -82,7 +85,7 @@ pub(super) fn report_machine_specs() {
     let uptime_seconds = System::uptime();
     let uptime_text = format_uptime(uptime_seconds);
 
-    // Step 2: Emit the hardware report as one multi-line event.
+    // Step 2: Build and log the hardware report as one multi-line event.
     let mut lines = vec![
         format!("├─ CPU: {cpu_brand}"),
         format!(
@@ -101,7 +104,7 @@ pub(super) fn report_machine_specs() {
         lines.push("│  └─ Swap: none".to_string());
     }
     lines.extend(storage_report_lines(&disks));
-    lines.push(format!("├─ OS: {}", os_pretty_name()));
+    lines.push(format!("├─ OS: {}", formatted_os_name()));
     lines.push(format!("│  └─ Uptime: {uptime_text}"));
     lines.push("└─ GPU: use external tools (dxdiag / lspci)".to_string());
     info!(
@@ -111,23 +114,24 @@ pub(super) fn report_machine_specs() {
     );
 }
 
-/// `used` as a percentage of `total`, or `0.0` when there is nothing to divide
-/// by: a machine that reports no swap, and a disk that reports no size.
-fn percent(used: f64, total: f64) -> f64 {
-    if total > 0.0 {
-        (used / total) * 100.0
+/// `used_amount` as a percentage of `total_amount`, or `0.0` when there is
+/// nothing to divide by: a machine that reports no swap, and a disk that
+/// reports no size.
+fn percent(used_amount: f64, total_amount: f64) -> f64 {
+    if total_amount > 0.0 {
+        (used_amount / total_amount) * 100.0
     } else {
         0.0
     }
 }
 
-/// Builds the `Storage` branch of the system report: one line per detected
-/// storage device, or a single "no disks detected" line when the list is
-/// empty.
+/// Builds the `Storage` branch of the system report. It has one line per
+/// detected storage device, or a single "no disks detected" line when there
+/// are none.
 ///
 /// Each device line shows the mount point, used and total space in GiB, the
-/// usage percentage, and the disk kind: SSD, HDD, or `?` when the platform
-/// does not say.
+/// usage percentage, and the disk kind (SSD, HDD, or `?` when the platform
+/// does not say).
 fn storage_report_lines(disks: &sysinfo::Disks) -> Vec<String> {
     if disks.is_empty() {
         return vec!["├─ Storage: no disks detected".to_string()];
@@ -138,7 +142,7 @@ fn storage_report_lines(disks: &sysinfo::Disks) -> Vec<String> {
         let total_space_gib = disk.total_space() as f64 / BYTES_PER_GIBIBYTE;
         let available_space_gib = disk.available_space() as f64 / BYTES_PER_GIBIBYTE;
         let used_space_gib = total_space_gib - available_space_gib;
-        let used_percent = percent(used_space_gib, total_space_gib);
+        let used_space_percent = percent(used_space_gib, total_space_gib);
         let disk_kind = match disk.kind() {
             sysinfo::DiskKind::SSD => "SSD",
             sysinfo::DiskKind::HDD => "HDD",
@@ -152,7 +156,7 @@ fn storage_report_lines(disks: &sysinfo::Disks) -> Vec<String> {
             "├─"
         };
         lines.push(format!(
-            "│  {branch_glyph} {mount_point}  {used_space_gib:.0} / {total_space_gib:.0} GiB used ({used_percent:.0}%)  [{disk_kind}]"
+            "│  {branch_glyph} {mount_point}  {used_space_gib:.0} / {total_space_gib:.0} GiB used ({used_space_percent:.0}%)  [{disk_kind}]"
         ));
     }
     lines
@@ -160,9 +164,9 @@ fn storage_report_lines(disks: &sysinfo::Disks) -> Vec<String> {
 
 /// Formats a duration in whole seconds as a compact `Nd Nh Nm` string.
 ///
-/// The days part is dropped when it is zero, and the hours part when both
-/// days and hours are zero. Zero seconds reads `"unknown"`, which is what a
-/// platform that cannot report uptime returns.
+/// The days part is left out when it is zero, and the hours part is left out
+/// only when days and hours are both zero. Zero seconds reads `"unknown"`,
+/// which is what a platform that cannot report uptime returns.
 fn format_uptime(seconds: u64) -> String {
     if seconds == 0 {
         return "unknown".to_string();
@@ -183,13 +187,13 @@ fn format_uptime(seconds: u64) -> String {
 ///
 /// A platform that reports no name gives `unknown`; one that reports no
 /// version just leaves it out.
-fn os_pretty_name() -> String {
-    let name = sysinfo::System::name().unwrap_or_else(|| "unknown".to_string());
-    let version = sysinfo::System::os_version().unwrap_or_default();
+fn formatted_os_name() -> String {
+    let os_name = sysinfo::System::name().unwrap_or_else(|| "unknown".to_string());
+    let os_version = sysinfo::System::os_version().unwrap_or_default();
     let architecture = std::env::consts::ARCH;
-    if version.is_empty() {
-        format!("{name} ({architecture})")
+    if os_version.is_empty() {
+        format!("{os_name} ({architecture})")
     } else {
-        format!("{name} {version} ({architecture})")
+        format!("{os_name} {os_version} ({architecture})")
     }
 }

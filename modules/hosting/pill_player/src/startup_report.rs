@@ -9,15 +9,16 @@
 //!
 //! # Design
 //!
-//! This is the only module in this crate that differs per target. A desktop
-//! has a machine to report, a pool to warm and a terminal to print to; the
-//! embedded target builds its own single-worker pool before the engine exists
-//! and has none of the rest, so [`report_host_startup`] does nothing there.
+//! This is the only module in this crate with a separate version for each
+//! target. A desktop has a machine to report, a pool to warm and parallel
+//! options to print; the embedded target builds its own single-worker pool
+//! before the engine exists and has no machine to report, so
+//! [`report_host_startup`] does nothing there.
 //!
 //! The order inside the desktop body matters: printing the parallel options
-//! reads Rayon's thread count, and reading it builds the default pool when
-//! none exists. The pool is therefore warmed first, so the count that gets
-//! printed is the one the engine actually runs on.
+//! reads Rayon's thread count, and reading the count builds the default pool
+//! when none exists. The pool is therefore warmed first, so the count printed
+//! is the one the engine runs on.
 
 /// Reports the machine, warms the Rayon pool and prints the parallel options.
 ///
@@ -25,18 +26,18 @@
 #[cfg(not(target_os = "espidf"))]
 pub fn report_host_startup() {
     machine_specs::report_machine_specs();
-    // Empty work, run once per worker: this is the cheapest call that starts
-    // every thread of the pool.
+    // Empty work, run once on every worker. This is the cheapest call that
+    // starts every thread of the pool.
     pill_core::rayon::broadcast(|_worker| {});
     pill_engine::config::print_parallel_config();
 }
 
 /// Reports nothing and warms nothing.
 ///
-/// The embedded target builds its own one-worker pool in its frontend, before
-/// the engine exists, so a warm-up here would only start the default pool
-/// first; and it has no desktop machine to read and no terminal to print the
-/// parallel options to.
+/// The embedded target builds its own one-worker pool in its frontend before
+/// the engine exists. A warm-up here would start the default pool first, and
+/// then the frontend's pool could not be installed. The target also has no
+/// desktop machine to report.
 #[cfg(target_os = "espidf")]
 pub fn report_host_startup() {}
 

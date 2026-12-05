@@ -13,13 +13,14 @@
 //!
 //! # Design
 //!
-//! [`run_build_command`] treats a build as an opaque process: it does not read
-//! the compiler's output and decides success from the child's exit status
-//! alone. Cancellation works by agreement: a newer source save increases a
-//! generation counter, and the watchdog loop stops the child - and the
+//! [`run_build_command`] treats a build as an opaque process. It decides
+//! success from the child's exit status alone; the compiler's output is copied
+//! through and scanned for the module's `rustc` command, but it never decides
+//! the result. Cancellation works by agreement: a newer source save adds one to
+//! a generation counter, and the watchdog loop stops the child - and the
 //! [`BuildProcessTree`] it started - when it sees the counter change. The
-//! startup batch ([`build_extension_batch`]) builds every module with one cargo
-//! command, and each module then takes its share through
+//! startup batch ([`build_extension_batch`]) builds every module with one
+//! cargo command, and each module then takes its share through
 //! [`take_batch_validation`].
 
 // Standard library
@@ -48,10 +49,10 @@ use crate::{ExtensionConfig, ProjectModuleBackend, ProjectModuleConfig};
 /// The last lines the most recent build wrote to stderr, for the editor's
 /// Problems panel.
 ///
-/// It is process-global because `pill_development_host.dll` exists once per
-/// process. Builds run one at a time - an in-flight patch defers reloads and
-/// managed builds - so this ring buffer still holds that build's output when a
-/// failure reads it.
+/// There is one buffer for the whole process, because this crate is linked
+/// once into the host binary. Only one build runs at a time: a patch in flight
+/// holds back reloads and managed builds. So when a failed build reads the
+/// buffer, it still holds that build's own output.
 static BUILD_OUTPUT: std::sync::Mutex<std::collections::VecDeque<String>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
@@ -60,22 +61,22 @@ const BUILD_OUTPUT_LINES: usize = 400;
 
 /// Resets the ring buffer for one build and writes its name as the first line.
 fn begin_build_output(build_name: &str) {
-    let mut ring = BUILD_OUTPUT
+    let mut build_output_ring = BUILD_OUTPUT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ring.clear();
-    ring.push_back(format!("--- build: {build_name}"));
+    build_output_ring.clear();
+    build_output_ring.push_back(format!("--- build: {build_name}"));
 }
 
 /// Adds one stderr line to the ring buffer, dropping the oldest line once the
 /// cap is reached.
 fn push_build_output(line: &str) {
-    let mut ring = BUILD_OUTPUT
+    let mut build_output_ring = BUILD_OUTPUT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ring.push_back(line.to_string());
-    while ring.len() > BUILD_OUTPUT_LINES {
-        ring.pop_front();
+    build_output_ring.push_back(line.to_string());
+    while build_output_ring.len() > BUILD_OUTPUT_LINES {
+        build_output_ring.pop_front();
     }
 }
 
@@ -85,10 +86,14 @@ fn push_build_output(line: &str) {
 /// A failed build's notice carries this text, and the editor turns it into the
 /// rows of the Problems panel.
 pub(crate) fn recent_build_output() -> String {
-    let ring = BUILD_OUTPUT
+    let build_output_ring = BUILD_OUTPUT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ring.iter().cloned().collect::<Vec<String>>().join("\n")
+    build_output_ring
+        .iter()
+        .cloned()
+        .collect::<Vec<String>>()
+        .join("\n")
 }
 
 /// Reads `child`'s piped stderr on its own thread and copies every line to the
@@ -103,13 +108,13 @@ fn tee_stderr(child: &mut Child) -> Option<std::thread::JoinHandle<()>> {
         .spawn(move || {
             use std::io::{BufRead, BufReader, Write};
             let mut reader = BufReader::new(stderr);
-            let mut line = Vec::new();
+            let mut line_bytes = Vec::new();
             // Read bytes instead of using `lines()`, because compiler output
             // is not always valid UTF-8.
-            while reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-                let _ = std::io::stderr().write_all(&line);
-                push_build_output(String::from_utf8_lossy(&line).trim_end());
-                line.clear();
+            while reader.read_until(b'\n', &mut line_bytes).unwrap_or(0) > 0 {
+                let _ = std::io::stderr().write_all(&line_bytes);
+                push_build_output(String::from_utf8_lossy(&line_bytes).trim_end());
+                line_bytes.clear();
             }
             let _ = std::io::stderr().flush();
         })
@@ -137,40 +142,56 @@ const STARTUP_BATCH_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How often the watchdog looks for build completion or cancellation.
 ///
-/// Ten milliseconds: a module that needs no work finishes in a few hundred
-/// milliseconds, and this interval is added once per module build, so a coarse
+/// Ten milliseconds. A module that needs no work finishes in a few hundred
+/// milliseconds, and this interval is added once per module build. A coarser
 /// value would add dead time to every load and delay a cancellation during a
-/// reload by the same amount. One check is a `try_wait` plus one memory sample,
-/// which is cheap enough to run this often.
+/// reload by the same amount. One check is a `try_wait` plus one memory
+/// sample, which is cheap enough to run this often.
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Private directory the host copies the project's loadable artifacts into.
 /// It is also the output directory an extension's configuration defaults to.
 ///
 /// This gives a project the same protection an extension's output has. Cargo
-/// writes `project.dll` into a shared per-crate slot that any other
-/// `cargo build` of the same package overwrites, possibly with a different
-/// feature set and therefore a differently configured `pill_engine` compiled
-/// into it. Loading such a DLL crashes with an access violation inside
-/// `LoadLibrary`, before any of the host's own diagnostics can run.
+/// writes `project.dll` into a shared per-crate slot. Any other `cargo build`
+/// of the same package overwrites that slot, possibly with a different feature
+/// set and therefore a differently configured `pill_engine` compiled into it.
+/// Loading such a DLL crashes with an access violation inside `LoadLibrary`,
+/// before any of the host's own diagnostics can run.
 pub(crate) const PROJECT_HOT_OUTPUT_SUBDIRECTORY: &str = "target/hot";
+
+/// The directory where the shared per-crate dependency rlibs are staged for
+/// patch linking.
+///
+/// It is a subdirectory of the hot-load directory, private to the host for the
+/// same reason the staged artifacts are.
+pub(crate) const STAGED_DEPENDENCY_SUBDIRECTORY: &str = "target/hot/deps";
 
 /// Directory holding one stamp per module, recording what the host built.
 const ARTIFACT_STAMP_DIRECTORY: &str = "pill_standalone_temp/artifact_stamps";
 
+/// How many directory levels below the workspace root a member manifest can
+/// sit.
+///
+/// Five reaches
+/// `extensions/rendering/pill_rendering_core/modules/runtime`. The crates
+/// grouped below it under `modules/runtime` sit one level deeper and are found
+/// through [`crate::config::extension_crate_directory`] instead.
+const MEMBER_SEARCH_DEPTH: usize = 5;
+
 /// The host's module-level feature set, as it appears in the artifact stamp.
 ///
 /// This const is read once, by [`host_build_identity`]; no build receives it.
-/// Its job is to make a cached module artifact invalid when the host is rebuilt
-/// with a different module-side feature set, so the identity changes and the
-/// next load rebuilds. The list a build is actually given is
+/// Its job is to make a cached module artifact invalid when the host is
+/// rebuilt with a different module-side feature set. The identity then
+/// changes, and the next load rebuilds. The list a build is actually given is
 /// [`host_engine_features`].
 ///
 /// `development` is passed into every module and project build, so it changes
 /// the engine each module links. `rendering` does not change the module's own
 /// engine - the renderer lives outside `pill_engine` - but it still belongs
-/// here: a windowed host loads the wgpu renderer beside its engine dylibs, and
-/// a cached artifact is only trusted for the posture it was built for.
+/// here. A windowed host loads the wgpu renderer beside its engine dylibs, and
+/// a cached artifact is only trusted for the features it was built with.
 const HOST_MODULE_FEATURE_SET: &str = if cfg!(feature = "rendering") {
     "rendering+development"
 } else {
@@ -179,12 +200,13 @@ const HOST_MODULE_FEATURE_SET: &str = if cfg!(feature = "rendering") {
 
 /// The host's profiling level, as it appears in the artifact stamp.
 ///
-/// Also identity-only: like [`HOST_MODULE_FEATURE_SET`] it is read by
+/// This is identity-only too: like [`HOST_MODULE_FEATURE_SET`] it is read by
 /// [`host_build_identity`] and never passed to a build. What a build receives
-/// is [`host_engine_features`], and that is why it has `profiling-verify` while
-/// this const and the anchored [`host_posture_features`] list do not: the
-/// anchored list may only name features the anchor package declares, and a
-/// frontend has no `profiling-verify` feature of its own.
+/// is [`host_engine_features`], and that is why that list has
+/// `profiling-verify` while this const and the anchored
+/// [`host_posture_features`] list do not. The anchored list may only name
+/// features the anchor package declares, and no frontend declares
+/// `profiling-verify`.
 const HOST_PROFILING_FEATURE_SET: &str = if cfg!(feature = "profiling-fine") {
     "profiling-fine"
 } else if cfg!(feature = "profiling") {
@@ -199,7 +221,7 @@ const HOST_PROFILING_FEATURE_SET: &str = if cfg!(feature = "profiling-fine") {
 /// Every cargo build the host spawns uses a `CARGO_TARGET_DIR` inside the
 /// private module build tree ([`crate::config::MODULE_BUILD_TARGET_DIRECTORY`]).
 /// It never writes to the shared `target/<profile>` that the running binary
-/// maps its engine dylibs from: a GUI frontend's module build needs a
+/// maps its engine dylibs from. A GUI frontend's module build needs a
 /// different engine variant than the host runs, and rewriting that shared slot
 /// would make cargo delete a DLL the host has loaded. The artifacts are then
 /// copied into the module's private hot-load directory.
@@ -211,24 +233,24 @@ fn cargo_module_output_subdirectory() -> String {
 /// environment every spawned build runs with.
 ///
 /// The profile and the target belong here for the same reason as the feature
-/// set: both change the crate-metadata hash on both sides of the DLL boundary,
-/// so an artifact built under one and loaded under the other cannot resolve its
-/// exports. The environment decides whether module builds drop
+/// set. Both change the crate-metadata hash on both sides of the DLL boundary,
+/// so an artifact built under one and loaded under the other cannot resolve
+/// its exports. The environment decides whether module builds drop
 /// `-C prefer-dynamic` and whether they mirror the dioxus CLI's
-/// `RUSTC_WORKSPACE_WRAPPER`, and each of those changes every member crate's
-/// metadata hash. Any mismatch shows up as `LoadLibrary` error 127, which names
-/// no cause.
+/// `RUSTC_WORKSPACE_WRAPPER`. Each of those changes every member crate's
+/// metadata hash too. Any mismatch shows up as `LoadLibrary` error 127, which
+/// names no cause.
 fn host_build_identity() -> String {
     let mut spawned_environment = crate::config::spawned_build_environment();
     // The pairs are compared as a set, so ordering never matters.
     spawned_environment.sort();
-    let spawned_environment = spawned_environment
+    let spawned_environment_text = spawned_environment
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{HOST_MODULE_FEATURE_SET}\n{HOST_PROFILING_FEATURE_SET}\nprofile={}\ntarget={}\nbuild_tree={}\nengine_features={}\nspawned_env={spawned_environment}",
+        "{HOST_MODULE_FEATURE_SET}\n{HOST_PROFILING_FEATURE_SET}\nprofile={}\ntarget={}\nbuild_tree={}\nengine_features={}\nspawned_env={spawned_environment_text}",
         crate::config::host_profile_name(),
         crate::config::host_target_triple().unwrap_or("native"),
         crate::config::MODULE_BUILD_TARGET_DIRECTORY,
@@ -240,7 +262,7 @@ fn host_build_identity() -> String {
 /// host.
 ///
 /// This is the list a build receives through `--features`, and the detailed
-/// half of [`host_build_identity`]. An anchored build, which lets the anchor
+/// part of [`host_build_identity`]. An anchored build, which lets the anchor
 /// package's dependency graph pick the engine features, uses
 /// [`host_posture_features`] instead; the two lists are deliberately not equal.
 /// Neither is derived from the identity-only constants
@@ -252,24 +274,24 @@ fn host_build_identity() -> String {
 /// names the loaded copies do not export, and loading fails with
 /// "The specified procedure could not be found" (os error 127). Every `cfg!`
 /// name checked here is a declared `pill_development_host` feature, so each one
-/// reports exactly the posture the running binary was built with.
+/// reports exactly the features the running binary was built with.
 fn host_engine_features() -> Vec<&'static str> {
-    let mut features = Vec::new();
-    features.push("pill_engine/development");
+    let mut engine_feature_names = Vec::new();
+    engine_feature_names.push("pill_engine/development");
     if cfg!(feature = "profiling-fine") {
-        features.push("pill_engine/profiling-fine");
+        engine_feature_names.push("pill_engine/profiling-fine");
     } else if cfg!(feature = "profiling-verify") {
-        features.push("pill_engine/profiling-verify");
+        engine_feature_names.push("pill_engine/profiling-verify");
     } else if cfg!(feature = "profiling") {
-        features.push("pill_engine/profiling");
+        engine_feature_names.push("pill_engine/profiling");
     }
     if cfg!(feature = "metrics") {
-        features.push("pill_engine/metrics");
+        engine_feature_names.push("pill_engine/metrics");
     }
     if cfg!(feature = "dev-logs") {
-        features.push("pill_core/dev-logs");
+        engine_feature_names.push("pill_core/dev-logs");
     }
-    features
+    engine_feature_names
 }
 
 // =============================================================================
@@ -294,8 +316,8 @@ fn current_build_info() -> String {
                 .arg("-vV")
                 .output()
                 .ok()
-                .filter(|output| output.status.success())
-                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .filter(|command_output| command_output.status.success())
+                .and_then(|command_output| String::from_utf8(command_output.stdout).ok())
                 .and_then(|stdout| stdout.lines().next().map(str::to_string))
                 .unwrap_or_default();
             format!("{rustc_version_line}\n{}", host_build_identity())
@@ -424,20 +446,20 @@ fn confirm_staged_artifacts(
     module_name: &str,
     watch_directory: &str,
     build_command: &[String],
-    produced: &[PathBuf],
+    produced_artifacts: &[PathBuf],
 ) -> Result<(), BuildError> {
     if artifacts_are_host_built(
         workspace_root,
         module_name,
         watch_directory,
         build_command,
-        produced,
+        produced_artifacts,
     ) {
         return Ok(());
     }
     Err(BuildError::StagedArtifactChanged {
         name: module_name.to_string(),
-        path: produced
+        path: produced_artifacts
             .first()
             .map(|path| path.display().to_string())
             .unwrap_or_default(),
@@ -447,13 +469,6 @@ fn confirm_staged_artifacts(
 // =============================================================================
 // Free Functions
 // =============================================================================
-
-/// How many directory levels below the workspace root a member manifest can
-/// sit. Five reaches
-/// `extensions/rendering/pill_rendering_core/modules/runtime`; the crates
-/// grouped below it under `modules/runtime` sit one level deeper and are found
-/// through [`crate::config::extension_crate_directory`] instead.
-const MEMBER_SEARCH_DEPTH: usize = 5;
 
 /// Applies the environment and argument overrides that every host-spawned
 /// cargo build needs, whichever path starts it.
@@ -466,11 +481,11 @@ const MEMBER_SEARCH_DEPTH: usize = 5;
 ///   never has to delete a DLL the host has mapped (see
 ///   [`crate::config::MODULE_BUILD_TARGET_DIRECTORY`]).
 /// - The engine features ([`host_engine_features`]) are passed explicitly. When
-///   the host was started by the dioxus CLI, or is an editor, they are instead
-///   reproduced by anchoring the build to the running host's own package: the
-///   shared dylibs' exported names hash their dependency trees' features, so a
-///   module built with different features cannot resolve its imports against
-///   them.
+///   the host was started by the dioxus CLI, is an editor, or is the windowed
+///   standalone, they are instead reproduced by anchoring the build to the
+///   running host's own package. The shared dylibs' exported names hash the
+///   features their dependency trees resolved, so a module built with
+///   different features cannot resolve its imports against them.
 /// - A profile injected by the launcher (the dioxus CLI's `desktop-dev`) is not
 ///   declared in the module workspaces, so the spawned build defines it as a
 ///   profile that inherits `dev`. The profile name is part of cargo's metadata
@@ -493,14 +508,14 @@ pub(crate) fn apply_cargo_host_overrides(command: &mut Command, workspace_root: 
         // the dioxus CLI. For an editor, the renderer dependencies change the
         // shared engine dylibs even though the project itself depends only on
         // renderer data. A reload builds one module while the startup batch
-        // builds them all; without the anchor the two produce different feature
-        // unions on `pill_core.dll`, and the reloaded artifact cannot import
-        // against the running host. The anchor also reproduces the editor's
-        // macro graph, whose proc-macro feature unions (`proc-macro2`, `quote`,
-        // `syn`, the derive crates) reach the exported symbol hashes of
-        // `pill_core` and `pill_engine_core`. Selecting the editor package is
-        // the only way to reproduce that graph exactly; its unions cannot be
-        // listed one by one.
+        // builds them all. Without the anchor the two produce different
+        // feature unions on `pill_core.dll`, and the reloaded artifact cannot
+        // import against the running host. The anchor also reproduces the
+        // editor's macro graph: the feature unions of its proc macros
+        // (`proc-macro2`, `quote`, `syn`, the derive crates) reach the exported
+        // symbol hashes of `pill_core` and `pill_engine_core`. Selecting the
+        // editor package is the only way to reproduce that graph exactly,
+        // because its unions cannot be listed one by one.
         if let Some(anchor_package) = anchor_package {
             command.arg("--package").arg(&anchor_package);
             // Select the anchor with the same features the running host was
@@ -539,40 +554,40 @@ pub(crate) fn apply_cargo_host_overrides(command: &mut Command, workspace_root: 
         }
     }
     // Mirror the host's own `--target` when a launcher (the dioxus CLI) built
-    // it with one. Cargo folds the target into every crate's metadata hash,
-    // so a module built natively against a `--target` host cannot resolve its
-    // dynamic imports against the host's loaded engine dylibs (os error 127
-    // at `LoadLibrary`). Cargo writes the mirrored build under
+    // it with one. Cargo folds the target into every crate's metadata hash, so
+    // a module built natively cannot resolve its dynamic imports against a host
+    // that was built with a target. That fails as os error 127 at
+    // `LoadLibrary`. Cargo writes the mirrored build under
     // `<CARGO_TARGET_DIR>/<triple>/<profile>`, which
     // [`crate::config::module_build_artifact_directory`] already accounts for.
     if let Some(triple) = crate::config::host_target_triple() {
         command.arg("--target").arg(triple);
     }
-    let profile = crate::config::host_profile_name();
-    if !matches!(profile, "dev" | "release" | "test" | "bench") {
+    let profile_name = crate::config::host_profile_name();
+    if !matches!(profile_name, "dev" | "release" | "test" | "bench") {
         command
             .arg("--config")
-            .arg(format!("profile.{profile}.inherits=\"dev\""));
+            .arg(format!("profile.{profile_name}.inherits=\"dev\""));
     }
 }
 
 /// Returns the running host's workspace package name, which an anchored build
 /// selects with `-p`.
 ///
-/// Cargo unifies features across every selected package, so an anchored module
-/// build selects the host's own package (`-p editor` or `-p pill_editor` for an
-/// editor) and forces the shared engine crates onto that host's exact feature
-/// set. The package name is normally the executable's file stem, but the Dioxus
-/// CLI (`dx`) stores the built binary under a name with a cargo metadata hash,
-/// such as `editor-d6d95e94.exe`. The trailing `-<hex>` part is trimmed so the
-/// anchor still names the real package.
+/// Cargo unifies features across every selected package. Selecting the host's
+/// own package (`-p editor` or `-p pill_editor` for an editor) therefore forces
+/// the shared engine crates onto that host's exact feature set. The package name
+/// is normally the executable's file stem, but the Dioxus CLI (`dx`) stores the
+/// built binary under a name with a cargo metadata hash, such as
+/// `editor-d6d95e94.exe`. The trailing `-<hex>` part is trimmed so the anchor
+/// still names the real package.
 fn host_anchor_package() -> Option<String> {
-    let stem = std::env::current_exe()
+    let executable_stem = std::env::current_exe()
         .ok()?
         .file_stem()?
         .to_str()?
         .to_owned();
-    if let Some((package_name, hash_suffix)) = stem.rsplit_once('-') {
+    if let Some((package_name, hash_suffix)) = executable_stem.rsplit_once('-') {
         let is_metadata_hash = !hash_suffix.is_empty()
             && hash_suffix.len() <= 16
             && hash_suffix
@@ -582,11 +597,11 @@ fn host_anchor_package() -> Option<String> {
             return Some(package_name.to_owned());
         }
     }
-    Some(stem)
+    Some(executable_stem)
 }
 
-/// Checks whether an executable's package is an editor anchor: the Dioxus
-/// frontend (`editor`) or the egui editor (`pill_editor`).
+/// Checks whether an executable's package is an editor anchor: the egui editor
+/// (`pill_editor`) or a frontend whose package is named `editor`.
 ///
 /// Their dependency graphs carry the renderer and UI unions a reload build must
 /// reproduce; a plain game host needs only the explicit engine features.
@@ -596,33 +611,34 @@ fn is_editor_anchor(package_name: &str) -> bool {
 
 /// Returns the frontend features the running host was built with.
 ///
-/// An anchored build asks the anchor package for these - an editor host, a
-/// windowed standalone host, or a host started by the dioxus CLI - and the
+/// An anchored build asks the anchor package for these, whether the host is an
+/// editor, a windowed standalone, or one started by the dioxus CLI. The
 /// anchor's dependency graph then picks the engine features. That is why the
-/// list is spelled in the frontend's vocabulary (`dev`, `rendering`,
-/// `profiling`, `metrics`) rather than in cargo's (`pill_engine/development`,
-/// ...). Every feature that reaches the engine dylibs belongs here - `metrics`
-/// included, which turns on `pill_engine/metrics` - or the anchored module
-/// build resolves an engine the host does not run and the module cannot load.
+/// list uses the frontend's feature names (`dev`, `rendering`, `profiling`,
+/// `metrics`) rather than cargo's (`pill_engine/development`, ...). Every
+/// feature that reaches the engine dylibs belongs here, `metrics` included
+/// (it turns on `pill_engine/metrics`). A missing one makes the anchored
+/// module build resolve an engine the host does not run, and the module cannot
+/// load.
 ///
 /// The explicit-feature path uses [`host_engine_features`] instead, and the two
 /// lists are not meant to be equal: this one may name only features the anchor
 /// declares, and no frontend declares `profiling-verify`, so it has none. The
 /// caller passes only such names.
 fn host_posture_features() -> Vec<&'static str> {
-    let mut features = vec!["dev", "development"];
+    let mut frontend_feature_names = vec!["dev", "development"];
     if cfg!(feature = "rendering") {
-        features.push("rendering");
+        frontend_feature_names.push("rendering");
     }
     if cfg!(feature = "profiling-fine") {
-        features.push("profiling-fine");
+        frontend_feature_names.push("profiling-fine");
     } else if cfg!(feature = "profiling") {
-        features.push("profiling");
+        frontend_feature_names.push("profiling");
     }
     if cfg!(feature = "metrics") {
-        features.push("metrics");
+        frontend_feature_names.push("metrics");
     }
-    features
+    frontend_feature_names
 }
 
 /// Returns the feature names the package declares, read from its manifest among
@@ -633,10 +649,10 @@ fn host_posture_features() -> Vec<&'static str> {
 /// host runs. The host's wrapper generation uses it to copy the extension's
 /// declared features onto the wrapper's dependency edge.
 pub(crate) fn declared_features(workspace_root: &Path, package_name: &str) -> Option<Vec<String>> {
-    static DECLARED: OnceLock<
+    static DECLARED_FEATURES_CACHE: OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, Option<Vec<String>>>>,
     > = OnceLock::new();
-    let mut cache = DECLARED
+    let mut cache = DECLARED_FEATURES_CACHE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -651,13 +667,13 @@ pub(crate) fn declared_features(workspace_root: &Path, package_name: &str) -> Op
 ///
 /// See [`read_package_manifest`] for how the manifest is found.
 fn read_declared_features(workspace_root: &Path, package_name: &str) -> Option<Vec<String>> {
-    let document = read_package_manifest(workspace_root, package_name)?;
-    let features = document
+    let manifest_document = read_package_manifest(workspace_root, package_name)?;
+    let feature_names = manifest_document
         .get("features")
         .and_then(|item| item.as_table_like())
         .map(|table| table.iter().map(|(key, _)| key.to_string()).collect())
         .unwrap_or_default();
-    Some(features)
+    Some(feature_names)
 }
 
 /// One build option a module's manifest declares: a cargo feature a project may
@@ -681,15 +697,15 @@ pub(crate) fn declared_build_options(
     workspace_root: &Path,
     package_name: &str,
 ) -> Option<Vec<BuildOption>> {
-    let document = read_package_manifest(workspace_root, package_name)?;
-    let rows = document
+    let manifest_document = read_package_manifest(workspace_root, package_name)?;
+    let build_settings_table = manifest_document
         .get("package")
         .and_then(|item| item.get("metadata"))
         .and_then(|item| item.get("pill"))
         .and_then(|item| item.get("settings"))
         .and_then(|item| item.get("build"))
         .and_then(|item| item.as_table_like())?;
-    let options = rows
+    let build_options = build_settings_table
         .iter()
         .map(|(name, row)| BuildOption {
             name: name.to_string(),
@@ -699,7 +715,7 @@ pub(crate) fn declared_build_options(
                 .unwrap_or(false),
         })
         .collect();
-    Some(options)
+    Some(build_options)
 }
 
 /// Reads the manifest of the package that names itself `package_name`, out of
@@ -714,21 +730,28 @@ fn read_package_manifest(
     workspace_root: &Path,
     package_name: &str,
 ) -> Option<toml_edit::DocumentMut> {
-    let mut manifests =
+    let mut candidate_manifest_paths =
         vec![
             crate::config::extension_crate_directory(workspace_root, package_name)
                 .join("Cargo.toml"),
         ];
+    // Give up when the workspace root cannot be listed at all. The listing
+    // itself is not used here: `collect_member_manifests` reads every directory
+    // it descends into, and skips the ones it cannot read.
     std::fs::read_dir(workspace_root).ok()?;
-    collect_member_manifests(workspace_root, MEMBER_SEARCH_DEPTH, &mut manifests);
-    manifests.into_iter().find_map(|manifest| {
-        let text = std::fs::read_to_string(&manifest).ok()?;
-        let document = text.parse::<toml_edit::DocumentMut>().ok()?;
-        let declared_package_name = document.get("package")?.get("name")?.as_str()?;
+    collect_member_manifests(
+        workspace_root,
+        MEMBER_SEARCH_DEPTH,
+        &mut candidate_manifest_paths,
+    );
+    candidate_manifest_paths.into_iter().find_map(|manifest| {
+        let manifest_text = std::fs::read_to_string(&manifest).ok()?;
+        let manifest_document = manifest_text.parse::<toml_edit::DocumentMut>().ok()?;
+        let declared_package_name = manifest_document.get("package")?.get("name")?.as_str()?;
         if declared_package_name != package_name {
             return None;
         }
-        Some(document)
+        Some(manifest_document)
     })
 }
 
@@ -739,25 +762,25 @@ fn read_package_manifest(
 /// Cargo's `target` directory and hidden directories are skipped: neither holds
 /// a workspace member, and `target` alone holds thousands of entries.
 fn collect_member_manifests(directory: &Path, depth: usize, manifests: &mut Vec<PathBuf>) {
-    let mut level = vec![directory.to_path_buf()];
+    let mut directories_at_depth = vec![directory.to_path_buf()];
     for _ in 0..depth {
-        let mut next_level = Vec::new();
-        for parent in &level {
-            let Ok(entries) = std::fs::read_dir(parent) else {
+        let mut directories_at_next_depth = Vec::new();
+        for parent_directory in &directories_at_depth {
+            let Ok(entries) = std::fs::read_dir(parent_directory) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if !path.is_dir() || name == "target" || name.starts_with('.') {
+                let file_name = entry.file_name();
+                let file_name_text = file_name.to_string_lossy();
+                if !path.is_dir() || file_name_text == "target" || file_name_text.starts_with('.') {
                     continue;
                 }
                 manifests.push(path.join("Cargo.toml"));
-                next_level.push(path);
+                directories_at_next_depth.push(path);
             }
         }
-        level = next_level;
+        directories_at_depth = directories_at_next_depth;
     }
 }
 
@@ -765,16 +788,16 @@ fn collect_member_manifests(directory: &Path, depth: usize, manifests: &mut Vec<
 // Piggybacked flag capture
 // =============================================================================
 
-/// Harvests the module crate's `rustc` invocation out of a build the host was
-/// going to run anyway.
+/// Takes the module crate's `rustc` command out of a build the host was going
+/// to run anyway.
 ///
-/// A fast patch replays the exact compiler line cargo uses for the module, so
-/// the patch links the identical dependency closure. Discovering that line
-/// costs a `cargo build -v`, and cargo prints the invocation only when it
-/// actually compiles - so an on-demand probe would have to touch the crate to
-/// force a rebuild, once per reload, because a reload is what makes the cached
-/// line stale. Taking the line from the build the host just ran makes the
-/// discovery free.
+/// A fast patch repeats the exact compiler command cargo uses for the module,
+/// so the patch links the same dependencies. Finding that command costs a
+/// `cargo build -v`, and cargo prints it only when it really compiles
+/// something. Asking for it separately would mean touching the crate to force
+/// a rebuild, once per reload, because a reload is what makes the cached
+/// command out of date. Reading it out of the build the host already runs
+/// costs nothing extra.
 ///
 /// `-v` is appended at spawn time only, never to the configured build command:
 /// that command is part of the cache key and of the artifact stamp. Stderr is
@@ -785,11 +808,11 @@ fn collect_member_manifests(directory: &Path, depth: usize, manifests: &mut Vec<
 struct VerboseCapture {
     /// The crate names to look for: the modules that one invocation builds.
     crate_names: Vec<String>,
-    /// The workspace the build runs in. The flags cache lands under that
-    /// workspace, not in a shared temporary directory.
+    /// The workspace the build runs in. The flags cache is written into that
+    /// workspace, not into a shared temporary directory.
     workspace_root: PathBuf,
     /// The reader thread and the lines it found, available once joined.
-    reader: Option<std::thread::JoinHandle<Vec<(String, crate::hot_patch::CargoRustcLine)>>>,
+    reader_thread: Option<std::thread::JoinHandle<Vec<(String, crate::hot_patch::CargoRustcLine)>>>,
 }
 
 impl VerboseCapture {
@@ -797,8 +820,9 @@ impl VerboseCapture {
     /// cargo only.
     ///
     /// Returns `None` for a build that is not cargo (the managed backend's
-    /// `dotnet`): it has no rustc line to harvest and must keep its inherited
-    /// streams. It also returns `None` when nothing asked for a capture.
+    /// `dotnet`): it has no rustc command to record and must keep its
+    /// inherited streams. It also returns `None` when nothing asked for a
+    /// capture.
     fn arm(
         command: &mut Command,
         program: &str,
@@ -816,7 +840,7 @@ impl VerboseCapture {
         Some(Self {
             crate_names: crate_names.iter().map(|name| (*name).to_string()).collect(),
             workspace_root: workspace_root.to_path_buf(),
-            reader: None,
+            reader_thread: None,
         })
     }
 
@@ -826,35 +850,35 @@ impl VerboseCapture {
             return self;
         };
         let crate_names = self.crate_names.clone();
-        self.reader = std::thread::Builder::new()
+        self.reader_thread = std::thread::Builder::new()
             .name("pill-build-capture".to_string())
             .spawn(move || {
                 use std::io::{BufRead, BufReader, Write};
                 let mut found: Vec<(String, crate::hot_patch::CargoRustcLine)> = Vec::new();
                 let mut reader = BufReader::new(stderr);
-                let mut line = Vec::new();
+                let mut line_bytes = Vec::new();
                 // Read bytes instead of using `lines()`: compiler output is not
                 // always valid UTF-8, and a decode error must not cut the build
                 // log short.
-                while reader.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-                    let text = String::from_utf8_lossy(&line);
+                while reader.read_until(b'\n', &mut line_bytes).unwrap_or(0) > 0 {
+                    let line_text = String::from_utf8_lossy(&line_bytes);
                     if found.len() < crate_names.len() {
                         for name in &crate_names {
                             if found.iter().any(|(found_name, _)| found_name == name) {
                                 continue;
                             }
                             if let Some(found_line) =
-                                crate::hot_patch::parse_rustc_line(&text, name)
+                                crate::hot_patch::parse_rustc_line(&line_text, name)
                             {
                                 found.push((name.clone(), found_line));
                             }
                         }
                     }
-                    if !is_verbose_only_line(&text) {
-                        let _ = std::io::stderr().write_all(&line);
-                        push_build_output(text.trim_end());
+                    if !is_verbose_only_line(&line_text) {
+                        let _ = std::io::stderr().write_all(&line_bytes);
+                        push_build_output(line_text.trim_end());
                     }
-                    line.clear();
+                    line_bytes.clear();
                 }
                 let _ = std::io::stderr().flush();
                 found
@@ -871,10 +895,10 @@ impl VerboseCapture {
     /// whether that line still holds. `commands` pairs each requested name with
     /// the build command its flags cache records.
     fn finish(self, commands: &[(&str, &[String])]) {
-        let Some(reader) = self.reader else {
+        let Some(reader_thread) = self.reader_thread else {
             return;
         };
-        let Ok(found) = reader.join() else {
+        let Ok(found) = reader_thread.join() else {
             return;
         };
         for (name, line) in found {
@@ -904,13 +928,13 @@ impl VerboseCapture {
 
     /// Joins the reader without caching anything.
     ///
-    /// A failed build's stderr still has to finish draining before the ring
+    /// A failed build's stderr still has to be read to the end before the ring
     /// buffer ([`recent_build_output`]) is read for the failure notice. The
-    /// harvested rustc lines are dropped because no artifact appeared to
-    /// describe.
+    /// captured rustc lines are dropped, because no artifact appeared that
+    /// they describe.
     fn abandon(self) {
-        if let Some(reader) = self.reader {
-            let _ = reader.join();
+        if let Some(reader_thread) = self.reader_thread {
+            let _ = reader_thread.join();
         }
     }
 }
@@ -925,11 +949,13 @@ impl VerboseCapture {
 /// would silently stop filtering in exactly the case a person is watching, and
 /// dump every multi-kilobyte `rustc` command line into the console.
 fn is_verbose_only_line(line: &str) -> bool {
-    let plain = without_ansi(line);
-    let label = plain.trim_start();
+    let line_without_ansi = without_ansi(line);
+    let trimmed_line = line_without_ansi.trim_start();
     // The three status words `-v` adds: the invocation itself, the crates cargo
     // skipped, and the reason it did not skip the others.
-    label.starts_with("Running `") || label.starts_with("Fresh ") || label.starts_with("Dirty ")
+    trimmed_line.starts_with("Running `")
+        || trimmed_line.starts_with("Fresh ")
+        || trimmed_line.starts_with("Dirty ")
 }
 
 /// Returns the line with every ANSI escape sequence removed.
@@ -938,26 +964,26 @@ fn is_verbose_only_line(line: &str) -> bool {
 /// immediately after the word being matched. Dropping only the leading ones
 /// still leaves `Running<ESC>[0m `, which matches nothing.
 fn without_ansi(line: &str) -> String {
-    let mut plain = String::with_capacity(line.len());
-    let mut rest = line;
-    while let Some(escape_index) = rest.find('\u{1b}') {
-        plain.push_str(&rest[..escape_index]);
-        let after = &rest[escape_index..];
+    let mut line_without_escapes = String::with_capacity(line.len());
+    let mut remaining_line = line;
+    while let Some(escape_index) = remaining_line.find('\u{1b}') {
+        line_without_escapes.push_str(&remaining_line[..escape_index]);
+        let line_from_escape = &remaining_line[escape_index..];
         // A CSI sequence: ESC '[' <parameters> <final byte in @..~>. A lone ESC
         // that does not start one is kept verbatim, so unusual compiler output
         // survives; a sequence cut off before its final byte ends the scan.
-        let Some(parameters) = after.strip_prefix("\u{1b}[") else {
-            plain.push('\u{1b}');
-            rest = &after[1..];
+        let Some(escape_parameters) = line_from_escape.strip_prefix("\u{1b}[") else {
+            line_without_escapes.push('\u{1b}');
+            remaining_line = &line_from_escape[1..];
             continue;
         };
-        match parameters.find(|character: char| ('@'..='~').contains(&character)) {
-            Some(end) => rest = &parameters[end + 1..],
-            None => return plain,
+        match escape_parameters.find(|character: char| ('@'..='~').contains(&character)) {
+            Some(end) => remaining_line = &escape_parameters[end + 1..],
+            None => return line_without_escapes,
         }
     }
-    plain.push_str(rest);
-    plain
+    line_without_escapes.push_str(remaining_line);
+    line_without_escapes
 }
 
 // =============================================================================
@@ -1000,7 +1026,7 @@ const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
 #[cfg(windows)]
 pub(crate) struct BuildProcessTree {
     /// The job object's handle, closed on drop.
-    job: isize,
+    job_handle: isize,
 }
 
 /// A build's whole process tree, where the platform has no job object.
@@ -1011,9 +1037,9 @@ pub(crate) struct BuildProcessTree {
 #[cfg(not(windows))]
 pub(crate) struct BuildProcessTree;
 
-// The one libc entry point that stops a whole process group. It is declared by
-// hand for the same reason as the `kernel32` calls below: a `libc` dependency
-// would join the modules' dependency graph.
+// The one libc entry point that stops a whole process group. It is declared
+// here directly, for the same reason as the `kernel32` calls below: a `libc`
+// dependency would join the modules' dependency graph.
 #[cfg(unix)]
 extern "C" {
     fn kill(process_id: i32, signal: i32) -> i32;
@@ -1025,9 +1051,10 @@ const SIGKILL: i32 = 9;
 
 // The `kernel32` entry points that make a job object the unit of build
 // cancellation. They are declared here rather than taken from a crate such as
-// `windows-sys`, whose features would join the modules' dependency graph and
-// split the shared engine crates into differently featured variants. That is
-// the same reason the process-memory calls are declared by hand in `analytics`.
+// `windows-sys`. That crate's features would join the modules' dependency
+// graph and split the shared engine crates into differently featured variants.
+// The process-memory calls in `analytics` are declared directly for the same
+// reason.
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
@@ -1109,8 +1136,8 @@ impl BuildProcessTree {
     fn create() -> Option<Self> {
         // SAFETY: a null security descriptor and an unnamed job are both
         // valid; the call returns a handle this code owns on success.
-        let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
-        if job == 0 {
+        let job_handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if job_handle == 0 {
             return None;
         }
         let limits = JobObjectExtendedLimitInformation {
@@ -1135,7 +1162,7 @@ impl BuildProcessTree {
         // named information class, and that structure's own size.
         let configured = unsafe {
             SetInformationJobObject(
-                job,
+                job_handle,
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 std::ptr::addr_of!(limits).cast(),
                 std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
@@ -1146,10 +1173,10 @@ impl BuildProcessTree {
             // the caller would stop using `Child::kill` for no benefit, so the
             // handle is closed and the job treated as unavailable.
             // SAFETY: the handle is live and owned by this function.
-            unsafe { CloseHandle(job) };
+            unsafe { CloseHandle(job_handle) };
             return None;
         }
-        Some(Self { job })
+        Some(Self { job_handle })
     }
 
     /// Adds a freshly spawned process to the job, so the compiler and linker
@@ -1170,7 +1197,7 @@ impl BuildProcessTree {
         }
         // SAFETY: both handles are live; the job handle is owned by `self` and
         // the job keeps its own reference to the process.
-        let assigned = unsafe { AssignProcessToJobObject(self.job, process_handle) } != 0;
+        let assigned = unsafe { AssignProcessToJobObject(self.job_handle, process_handle) } != 0;
         // SAFETY: the process handle is owned by this function.
         unsafe { CloseHandle(process_handle) };
         assigned
@@ -1181,7 +1208,7 @@ impl BuildProcessTree {
         // SAFETY: a live job handle, and a non-zero exit code because zero
         // would read as a successful exit to anything that reaps one of these
         // processes.
-        unsafe { TerminateJobObject(self.job, 1) };
+        unsafe { TerminateJobObject(self.job_handle, 1) };
     }
 
     /// Returns how many processes the job still holds.
@@ -1201,7 +1228,7 @@ impl BuildProcessTree {
         // returned-length pointer is null.
         let queried = unsafe {
             QueryInformationJobObject(
-                self.job,
+                self.job_handle,
                 JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
                 std::ptr::addr_of_mut!(accounting).cast(),
                 std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
@@ -1237,11 +1264,10 @@ impl BuildProcessTree {
 #[cfg(windows)]
 impl Drop for BuildProcessTree {
     fn drop(&mut self) {
-        // SAFETY: the handle came from `CreateJobObjectW` and is closed
-        // exactly once, here. Closing the last handle is what
-        // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` makes lethal to anything still
-        // in the job.
-        unsafe { CloseHandle(self.job) };
+        // SAFETY: the handle came from `CreateJobObjectW` and is closed here,
+        // exactly once. Closing the last handle kills whatever is still in the
+        // job, which is what `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` asks for.
+        unsafe { CloseHandle(self.job_handle) };
     }
 }
 
@@ -1268,8 +1294,8 @@ pub(crate) fn create_process_tree() -> Option<BuildProcessTree> {
 /// and linker children running, holding cargo's package lock and the write end
 /// of any stderr pipe the host is draining.
 ///
-/// The group no longer receives the terminal's Ctrl+C; the host stops it
-/// through [`stop_process_tree`].
+/// The group does not receive the terminal's Ctrl+C; the host stops it through
+/// [`stop_process_tree`].
 #[cfg(unix)]
 pub(crate) fn prepare_process_tree(command: &mut Command) {
     std::os::unix::process::CommandExt::process_group(command, 0);
@@ -1361,9 +1387,9 @@ pub(crate) fn stop_process_tree(_tree: Option<&BuildProcessTree>, child: &mut Ch
 /// produced artifact is left to the caller. `timeout` is the caller's limit:
 /// [`BUILD_TIMEOUT`] for one module, [`STARTUP_BATCH_TIMEOUT`] for the batch.
 ///
-/// With the `development` feature this also takes the compiler flags the fast
-/// patch pipeline needs out of the build it runs anyway (see
-/// [`VerboseCapture`]); `capture_entries` names the crates to harvest.
+/// It also takes the compiler flags the fast patch pipeline needs out of the
+/// build it runs anyway (see [`VerboseCapture`]); `capture_entries` names the
+/// crates whose commands to capture.
 ///
 /// # Errors
 ///
@@ -1492,10 +1518,10 @@ pub(crate) fn run_build_command(
     //
     // The ring buffer behind `recent_build_output` is read straight after a
     // failure and cleared by the next build, so its writers are joined on every
-    // exit rather than only on the two that report something later.
-    // `stop_process_tree` reaps the child before this point, which closes its
-    // end of the pipe; a surviving grandchild would hold it open, and that is
-    // exactly what the tree kill exists to prevent.
+    // exit, not only on the two endings that report something later. A
+    // cancelled or timed-out build had its tree stopped above, which closes the
+    // child's end of the pipe. A grandchild that survived would keep it open,
+    // and preventing that is what the tree kill is for.
     if let Some(stderr_reader) = stderr_reader {
         let _ = stderr_reader.join();
     }
@@ -1585,7 +1611,7 @@ fn with_compiler_argument_capture(
 /// it. Roslyn is large and does not suit NativeAOT, so keeping it out of each
 /// project's reference graph is what keeps it out of a shipping bundle.
 /// MSBuild's own incremental check makes an unchanged compiler project cheap to
-/// "build", and the host does not second-guess it.
+/// "build", and the host trusts that answer instead of checking again.
 ///
 /// # Errors
 ///
@@ -1645,9 +1671,9 @@ struct BuildSubject<'a> {
     name: &'a str,
     /// The command the build runs and the stamp records.
     build_command: &'a [String],
-    /// Features, profile and environment overrides this subject's build runs
-    /// with. It is passed through unchanged: it is what makes the artifact
-    /// match the engine the host has loaded.
+    /// The features, profile and environment overrides this subject's build
+    /// runs with. They are passed through unchanged, because they make the
+    /// artifact match the engine the host has loaded.
     build_environment: &'a [(String, String)],
     /// Directory whose saves invalidate the startup batch token.
     watch_directory: &'a str,
@@ -1663,25 +1689,25 @@ struct BuildSubject<'a> {
     hot_output: Option<&'a Path>,
     /// The crate's rlib and the path it is staged to, when the patch path needs
     /// one.
-    rlib: Option<(&'a Path, &'a Path)>,
+    rlib_paths: Option<(&'a Path, &'a Path)>,
     /// Whether a missing rlib is an error rather than a crate that produces
     /// none.
     require_rlib: bool,
     /// Whether the startup batch may already have built this subject, which
     /// makes the build of a fresh first load a no-op.
     batch_validated: bool,
-    kind: ModuleKind,
+    module_kind: ModuleKind,
     cancel_flag: Option<(&'a AtomicU64, u64)>,
 }
 
 /// Builds one subject and reports the artifact the host may load.
 ///
-/// The steps run in this order, and the order is the contract: check the
-/// generated manifest, take the batch token, build, stage into the private
-/// hot-load paths, stamp the copies, confirm the stamp still describes them,
-/// check the artifact exists, record the phase. Both the project and every
-/// extension go through here, so a step added for one cannot be missing from
-/// the other.
+/// The steps run in this order, and the order matters:
+/// check the generated manifest, take the batch token, build, stage into the
+/// private hot-load paths, stamp the copies, confirm the stamp still describes
+/// them, check the artifact exists, then record the phase. Both the project
+/// and every extension go through here, so a step added for one cannot be
+/// missing from the other.
 ///
 /// # Errors
 ///
@@ -1709,9 +1735,9 @@ fn build_and_stage(
     // flags (see [`build_extension_batch`]). The token covers that first load
     // only: a later reload always builds, and a save newer than the batch
     // invalidates it.
-    let batch_validated = subject.batch_validated
+    let is_batch_validated = subject.batch_validated
         && take_batch_validation(subject.name, &workspace_root.join(subject.watch_directory));
-    if !batch_validated {
+    if !is_batch_validated {
         run_build_command(
             workspace_root,
             subject.name,
@@ -1729,7 +1755,7 @@ fn build_and_stage(
             let staged_artifacts = stage_build_outputs(
                 workspace_root,
                 (subject.build_output, hot_output),
-                subject.rlib,
+                subject.rlib_paths,
                 subject.require_rlib,
             )?;
             // Stamp the staged copies so a later run can tell them apart from
@@ -1772,7 +1798,7 @@ fn build_and_stage(
 
     analytics::record_module_artifact(
         subject.name,
-        subject.kind,
+        subject.module_kind,
         stage_milliseconds,
         workspace_root,
         loaded_path,
@@ -1823,7 +1849,7 @@ pub(crate) fn build_project_module(
     // differently configured `pill_engine`, which crashes inside `LoadLibrary`.
     // The managed backend has no such collision and loads from where its build
     // wrote.
-    let (build_output, output_path) = match &project_config.backend {
+    let (build_output, load_output_path) = match &project_config.backend {
         ProjectModuleBackend::NativeLibrary {
             library_name,
             output_subdirectory,
@@ -1876,7 +1902,7 @@ pub(crate) fn build_project_module(
             crate::config::HOST_PROJECT_MEMBER_PREFIX,
             project_config.name
         ));
-    let member_path = member_directory.display().to_string();
+    let member_directory_text = member_directory.display().to_string();
     let member_manifest = member_directory.join("Cargo.toml");
 
     // Step 3 and 4: Build, stage into the private hot-load directory, stamp and
@@ -1889,15 +1915,15 @@ pub(crate) fn build_project_module(
             build_environment: &project_config.build_environment,
             watch_directory: &project_config.watch_directory,
             wrapper_manifest: Some(&member_manifest),
-            wrapper_path: &member_path,
+            wrapper_path: &member_directory_text,
             build_output: &build_output,
-            hot_output: Some(&output_path),
+            hot_output: Some(&load_output_path),
             // The project always produces an rlib, so a missing one is an error
             // rather than a crate that simply has none.
-            rlib: Some((&rlib_build_output, &rlib_output)),
+            rlib_paths: Some((&rlib_build_output, &rlib_output)),
             require_rlib: true,
             batch_validated: true,
-            kind: ModuleKind::Project,
+            module_kind: ModuleKind::Project,
             cancel_flag,
         },
         ProjectModuleBackend::CSharp(_) => BuildSubject {
@@ -1906,13 +1932,13 @@ pub(crate) fn build_project_module(
             build_environment: &project_config.build_environment,
             watch_directory: &project_config.watch_directory,
             wrapper_manifest: None,
-            wrapper_path: &member_path,
-            build_output: &output_path,
+            wrapper_path: &member_directory_text,
+            build_output: &load_output_path,
             hot_output: None,
-            rlib: None,
+            rlib_paths: None,
             require_rlib: false,
             batch_validated: false,
-            kind: ModuleKind::Project,
+            module_kind: ModuleKind::Project,
             cancel_flag,
         },
     };
@@ -1932,15 +1958,17 @@ fn stage_artifact(build_output: &Path, hot_output: &Path) -> Result<(), BuildErr
             path: build_output.display().to_string(),
         });
     }
-    let Some(hot_directory) = hot_output.parent() else {
+    let Some(hot_load_directory) = hot_output.parent() else {
         return Err(BuildError::OutputMissing {
             path: hot_output.display().to_string(),
         });
     };
-    std::fs::create_dir_all(hot_directory).map_err(|source| BuildError::HotArtifactCopyFailed {
-        source_path: build_output.display().to_string(),
-        target_path: hot_output.display().to_string(),
-        source,
+    std::fs::create_dir_all(hot_load_directory).map_err(|source| {
+        BuildError::HotArtifactCopyFailed {
+            source_path: build_output.display().to_string(),
+            target_path: hot_output.display().to_string(),
+            source,
+        }
     })?;
     // Skip the copy when the destination already holds this build's output.
     // Copying again renews the destination's timestamp, and on Windows opening
@@ -1954,16 +1982,16 @@ fn stage_artifact(build_output: &Path, hot_output: &Path) -> Result<(), BuildErr
     // generation may still have the destination mapped, and a load copy shares
     // its file. Windows refuses to open a mapped image for writing, while a
     // rename replaces the directory entry and leaves the mapped file intact.
-    let staged_output = hot_output.with_extension("staged");
-    std::fs::copy(build_output, &staged_output).map_err(|source| {
+    let staged_copy_path = hot_output.with_extension("staged");
+    std::fs::copy(build_output, &staged_copy_path).map_err(|source| {
         BuildError::HotArtifactCopyFailed {
             source_path: build_output.display().to_string(),
             target_path: hot_output.display().to_string(),
             source,
         }
     })?;
-    std::fs::rename(&staged_output, hot_output).map_err(|source| {
-        let _ = std::fs::remove_file(&staged_output);
+    std::fs::rename(&staged_copy_path, hot_output).map_err(|source| {
+        let _ = std::fs::remove_file(&staged_copy_path);
         BuildError::HotArtifactCopyFailed {
             source_path: build_output.display().to_string(),
             target_path: hot_output.display().to_string(),
@@ -2021,10 +2049,10 @@ fn stage_engine_dylib(workspace_root: &Path) {
 /// differently-featured artifact, and it copies the dependency rlibs a later
 /// patch links before another build can overwrite them.
 ///
-/// `rlib` is `None` for a crate that produces none. `require_rlib` says whether a
-/// missing one is an error. The project always produces an rlib, so a missing one
-/// means something is wrong. An extension that declares only a `cdylib`
-/// legitimately has none, which leaves the fast path idle.
+/// `rlib_paths` is `None` for a crate that produces none. `require_rlib` says
+/// whether a missing one is an error. The project always produces an rlib, so a
+/// missing one means something is wrong. An extension that declares only a
+/// `cdylib` legitimately has none, which leaves the fast path idle.
 ///
 /// Returns the staged paths in the order a stamp should record them.
 ///
@@ -2036,7 +2064,7 @@ fn stage_engine_dylib(workspace_root: &Path) {
 fn stage_build_outputs(
     workspace_root: &Path,
     library_paths: (&Path, &Path),
-    rlib: Option<(&Path, &Path)>,
+    rlib_paths: Option<(&Path, &Path)>,
     require_rlib: bool,
 ) -> Result<Vec<PathBuf>, BuildError> {
     let (build_output, hot_output) = library_paths;
@@ -2048,7 +2076,7 @@ fn stage_build_outputs(
 
     let mut staged_artifacts = vec![hot_output.to_path_buf()];
 
-    if let Some((rlib_build_output, rlib_output)) = rlib {
+    if let Some((rlib_build_output, rlib_output)) = rlib_paths {
         if require_rlib || rlib_build_output.is_file() {
             stage_artifact(rlib_build_output, rlib_output)?;
             staged_artifacts.push(rlib_output.to_path_buf());
@@ -2067,15 +2095,17 @@ fn stage_build_outputs(
 /// Returns the newest rlib cargo wrote for `package_name` into
 /// `build_directory`.
 ///
-/// A wrapper build compiles the extension as a dependency, so its rlib sits under
-/// the build's `deps` directory. It is either metadata-hashed or in the unhashed
-/// workspace-member slot, whichever this cargo version uses, and some
-/// configurations also leave a copy in the profile root. A crate the host builds
-/// with its own `--out-dir` — every reloadable module crate, the editor shell
-/// among them — writes its rlib into `build/<crate>/<hash>/out/` instead, and
-/// its `deps` entries are then whatever an older build left behind. Both places
-/// are searched: staging the leftover is invisible until a patch compile rejects
-/// it, and `error[E0514]` names the crate rather than the artifact.
+/// A wrapper build compiles the extension as a dependency, so its rlib sits
+/// under the build's `deps` directory. It is either metadata-hashed or in the
+/// unhashed workspace-member slot, whichever this cargo version uses, and some
+/// configurations also leave a copy in the profile root.
+///
+/// A crate the host builds with its own `--out-dir` behaves differently. That
+/// is every reloadable module crate, the editor shell among them. It writes
+/// its rlib into `build/<crate>/<hash>/out/`, and its `deps` entries are then
+/// whatever an older build left behind. Both places are searched, because
+/// staging the leftover only shows up when a patch compile rejects it, and
+/// `error[E0514]` names the crate rather than the artifact.
 ///
 /// The host stages the newest one, which the last build that compiled the crate
 /// produced; a patch links it to reach the module's types. Returns `None` when
@@ -2137,7 +2167,7 @@ pub(crate) fn newest_extension_rlib(build_directory: &Path, package_name: &str) 
 /// other fails as `error[E0463]` naming the module rather than the artifact.
 pub(crate) fn extension_rlib_in(directory: &Path, package_name: &str) -> Option<PathBuf> {
     let library_name = package_name.replace('-', "_");
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut newest_rlib: Option<(std::time::SystemTime, PathBuf)> = None;
     let entries = std::fs::read_dir(directory).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -2155,11 +2185,14 @@ pub(crate) fn extension_rlib_in(directory: &Path, package_name: &str) -> Option<
         let Ok(modified) = std::fs::metadata(&path).and_then(|metadata| metadata.modified()) else {
             continue;
         };
-        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
-            newest = Some((modified, path));
+        if newest_rlib
+            .as_ref()
+            .is_none_or(|(time, _)| modified > *time)
+        {
+            newest_rlib = Some((modified, path));
         }
     }
-    newest.map(|(_, path)| path)
+    newest_rlib.map(|(_, path)| path)
 }
 
 /// Reads the `--out-dir` the cached compiler line for `package` names.
@@ -2189,13 +2222,6 @@ pub(crate) fn cached_patch_out_dir(workspace_root: &Path, package: &str) -> Opti
     None
 }
 
-/// The directory where the shared per-crate dependency rlibs are staged for
-/// patch linking.
-///
-/// It is a subdirectory of the hot-load directory, private to the host for the
-/// same reason the staged artifacts are.
-pub(crate) const STAGED_DEPENDENCY_SUBDIRECTORY: &str = "target/hot/deps";
-
 /// Copies every shared per-crate rlib out of cargo's `deps` directory.
 ///
 /// Cargo gives a workspace crate's rlib an unhashed, per-crate path such as
@@ -2205,8 +2231,8 @@ pub(crate) const STAGED_DEPENDENCY_SUBDIRECTORY: &str = "target/hot/deps";
 /// modules with `--features pill_engine/development`, while a plain `cargo build`
 /// writes a differently-featured artifact to the same path. A generated patch
 /// then links a module rlib built against one variant while its dependency's
-/// `--extern` names the other, which fails as `error[E0463]: can't find crate`
-/// and names the module rather than the dependency.
+/// `--extern` names the other. That fails as `error[E0463]: can't find crate`,
+/// and the message names the module rather than the dependency.
 ///
 /// Copying them right after a host build produced a consistent set makes the
 /// patch link closure immune to anything written afterwards. It is the protection
@@ -2288,10 +2314,10 @@ pub(crate) fn is_shared_slot_rlib(file_name: &str) -> bool {
 /// wrapper or of a generated project member, so the dependency staging skips them
 /// instead of copying files no patch can use.
 fn is_generated_member_rlib(file_name: &str) -> bool {
-    let stem = file_name.strip_suffix(".rlib").unwrap_or(file_name);
-    let stem = stem.strip_prefix("lib").unwrap_or(stem);
-    stem.starts_with(crate::config::HOST_PROJECT_MEMBER_PREFIX)
-        || stem.starts_with(crate::config::HOST_MODULE_MEMBER_PREFIX)
+    let file_stem = file_name.strip_suffix(".rlib").unwrap_or(file_name);
+    let crate_name = file_stem.strip_prefix("lib").unwrap_or(file_stem);
+    crate_name.starts_with(crate::config::HOST_PROJECT_MEMBER_PREFIX)
+        || crate_name.starts_with(crate::config::HOST_MODULE_MEMBER_PREFIX)
 }
 
 /// Checks whether a staged copy already matches its source.
@@ -2326,7 +2352,7 @@ struct BatchValidation {
     /// saw, so a save after it must rebuild.
     completed_at: SystemTime,
     /// Module names whose artifacts the batch built or confirmed.
-    names: std::collections::HashSet<String>,
+    module_names: std::collections::HashSet<String>,
 }
 
 /// One startup batch invocation's validation, consumed per module.
@@ -2335,9 +2361,12 @@ struct BatchValidation {
 /// by its startup load, so a later reload always builds on its own.
 static BATCH_VALIDATION: OnceLock<std::sync::Mutex<Option<BatchValidation>>> = OnceLock::new();
 
-/// Runs `callback` with exclusive access to the batch validation state.
-fn with_batch_validation<T>(callback: impl FnOnce(&mut Option<BatchValidation>) -> T) -> T {
-    callback(
+/// Runs `mutate_validation_state` with exclusive access to the batch validation
+/// state.
+fn with_batch_validation<T>(
+    mutate_validation_state: impl FnOnce(&mut Option<BatchValidation>) -> T,
+) -> T {
+    mutate_validation_state(
         &mut BATCH_VALIDATION
             .get_or_init(Default::default)
             .lock()
@@ -2349,7 +2378,7 @@ fn with_batch_validation<T>(callback: impl FnOnce(&mut Option<BatchValidation>) 
 ///
 /// Every module build otherwise pays cargo's fixed cost once: process start,
 /// workspace resolve and fingerprint scan. The extensions' wrappers, the native
-/// project's member and the renderer's wrapper (windowed postures only) differ
+/// project's member and the renderer's wrapper (windowed hosts only) differ
 /// only in `--package`, so one invocation selects them all with flags that match
 /// a single module's build. That keeps every unit's fingerprint identical to a
 /// per-module build's. The modules it validated skip their own build when they
@@ -2391,32 +2420,32 @@ pub(crate) fn build_extension_batch(
         ExtensionConfig::located_workspace_member(workspace_root, renderer_name)
     });
 
-    // Every member the batch builds, in cargo's own order. `package` is what
-    // cargo selects with `-p`; `name` is what the capture, the log and the
+    // Every member the batch builds, in cargo's own order. `package_name` is
+    // what cargo selects with `-p`; `name` is what the capture, the log and the
     // batch token use. One list keeps those three from drifting apart.
     struct BatchMember<'a> {
-        package: String,
+        package_name: String,
         name: &'a str,
         build_command: &'a [String],
     }
     let mut members: Vec<BatchMember<'_>> = configs
         .iter()
         .map(|extension_config| BatchMember {
-            package: extension_config.wrapper_library_name.clone(),
+            package_name: extension_config.wrapper_library_name.clone(),
             name: extension_config.name.as_str(),
             build_command: extension_config.build_command.as_slice(),
         })
         .collect();
-    if let (Some(project), Some(package)) = (project, project_package.as_ref()) {
+    if let (Some(project), Some(package_name)) = (project, project_package.as_ref()) {
         members.push(BatchMember {
-            package: package.clone(),
+            package_name: package_name.clone(),
             name: project.name.as_str(),
             build_command: project.build_command.as_slice(),
         });
     }
     if let Some(renderer_extension_config) = &renderer_config {
         members.push(BatchMember {
-            package: renderer_extension_config.wrapper_library_name.clone(),
+            package_name: renderer_extension_config.wrapper_library_name.clone(),
             name: renderer_extension_config.name.as_str(),
             build_command: renderer_extension_config.build_command.as_slice(),
         });
@@ -2426,7 +2455,7 @@ pub(crate) fn build_extension_batch(
     // cargo's fixed cost a second time.
     if let Some(project_editor_config) = project_editor {
         members.push(BatchMember {
-            package: project_editor_config.wrapper_library_name.clone(),
+            package_name: project_editor_config.wrapper_library_name.clone(),
             name: project_editor_config.name.as_str(),
             build_command: project_editor_config.build_command.as_slice(),
         });
@@ -2437,12 +2466,12 @@ pub(crate) fn build_extension_batch(
     }
 
     let package_count = members.len();
-    let packages: Vec<String> = members
+    let package_names: Vec<String> = members
         .iter()
-        .map(|member| member.package.clone())
+        .map(|member| member.package_name.clone())
         .collect();
-    let command = crate::config::host_cargo_command(&packages);
-    // One capture entry per selected package, so the patch pipeline harvests
+    let command = crate::config::host_cargo_command(&package_names);
+    // One capture entry per selected package, so the patch pipeline collects
     // every module's `rustc` line from this single invocation.
     let capture_entries: Vec<(&str, &[String])> = members
         .iter()
@@ -2476,10 +2505,10 @@ pub(crate) fn build_extension_batch(
         Ok(()) => {
             let mut validation = BatchValidation {
                 completed_at: SystemTime::now(),
-                names: Default::default(),
+                module_names: Default::default(),
             };
             for member in &members {
-                validation.names.insert(member.name.to_owned());
+                validation.module_names.insert(member.name.to_owned());
             }
             with_batch_validation(|validation_slot| *validation_slot = Some(validation));
             true
@@ -2508,7 +2537,7 @@ fn take_batch_validation(module_name: &str, watch_directory: &Path) -> bool {
         let Some(validation) = validation_slot.as_mut() else {
             return false;
         };
-        if !validation.names.remove(module_name) {
+        if !validation.module_names.remove(module_name) {
             return false;
         }
         if source_newer_than(watch_directory, validation.completed_at) {
@@ -2532,7 +2561,7 @@ fn take_batch_validation(module_name: &str, watch_directory: &Path) -> bool {
 pub(crate) fn forget_batch_validation(module_name: &str) {
     with_batch_validation(|validation_slot| {
         if let Some(validation) = validation_slot.as_mut() {
-            validation.names.remove(module_name);
+            validation.module_names.remove(module_name);
         }
     });
 }
@@ -2540,9 +2569,9 @@ pub(crate) fn forget_batch_validation(module_name: &str) {
 /// Checks whether any entry under `directory` was modified after
 /// `reference_time`.
 ///
-/// Watch directories hold module sources and are small, so the walk is cheap per
-/// load. Anything unreadable counts as newer, which costs one build and can never
-/// load stale code.
+/// Watch directories hold module sources and are small, so the directory scan
+/// is cheap per load. Anything unreadable counts as newer, which costs one
+/// build and can never load stale code.
 fn source_newer_than(directory: &Path, reference_time: SystemTime) -> bool {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return true;
@@ -2619,16 +2648,17 @@ pub(crate) fn build_extension(
     // The extension's `rlib`, staged for the same reason the project's is: a
     // generated patch links it to reach the module's types. The wrapper build
     // compiles the extension as a dependency, so its rlib sits in the build's
-    // `deps` directory under its metadata hash or, for a workspace member, its
-    // plain name. The newest one comes from the build that just ran.
+    // `deps` directory, under its metadata hash or - for a workspace member -
+    // its plain name. The newest one comes from the build that just ran.
     //
-    // The cached compiler line names the `--out-dir` the patch will replay, and
-    // that is the directory whose rlib the patch is compiled against. Taking the
-    // newest rlib anywhere can pick a different configuration - a different
-    // `build/<crate>/<hash>/out` - whose metadata hashes do not match the
-    // replayed `--extern` set, which fails as `error[E0463]` naming the module.
-    // So that directory wins when it holds one, and the newest-rlib search is
-    // the fallback for a module whose flags were never captured.
+    // The cached compiler line names the `--out-dir` the patch will repeat,
+    // and that is the directory whose rlib the patch is compiled against.
+    // Taking the newest rlib anywhere can pick a different configuration, a
+    // different `build/<crate>/<hash>/out`, whose metadata hashes do not match
+    // the repeated `--extern` set. That fails as `error[E0463]` naming the
+    // module. So the captured directory wins when it holds an rlib, and the
+    // newest-rlib search is the fallback for a module whose flags were never
+    // captured.
     let rlib_build_output = cached_patch_out_dir(workspace_root, &extension_config.name)
         .and_then(|out_dir| extension_rlib_in(&out_dir, &extension_config.name))
         .or_else(|| {
@@ -2665,12 +2695,12 @@ pub(crate) fn build_extension(
             hot_output: Some(&hot_output),
             // A build that produced no rlib is not an error; it only leaves the
             // fast path idle for that module.
-            rlib: rlib_build_output
+            rlib_paths: rlib_build_output
                 .as_deref()
-                .map(|built| (built, rlib_output.as_path())),
+                .map(|built_rlib| (built_rlib, rlib_output.as_path())),
             require_rlib: false,
             batch_validated: true,
-            kind: ModuleKind::Extension,
+            module_kind: ModuleKind::Extension,
             cancel_flag,
         },
     )
@@ -2706,8 +2736,8 @@ mod tests {
     fn source_newer_than_watches_file_times() {
         let directory = ScratchDirectory::new("batch_guard");
         let batch_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        // The walk also compares a subdirectory's own time, so the fixture stays
-        // flat. Only the file then carries a dated time.
+        // The scan also compares a subdirectory's own time, so the fixture
+        // stays flat. Only the file then carries a dated time.
         let edited = directory.join("edited.rs");
         std::fs::write(&edited, "// edited").expect("write the test file");
         date_file(&edited, batch_time + Duration::from_secs(1));
@@ -2715,13 +2745,13 @@ mod tests {
             source_newer_than(&directory, batch_time),
             "a file dated after the batch must invalidate the token"
         );
-        let after_write = batch_time + Duration::from_secs(2);
+        let after_write_time = batch_time + Duration::from_secs(2);
         assert!(
-            !source_newer_than(&directory, after_write),
+            !source_newer_than(&directory, after_write_time),
             "files dated before the batch keep the token valid"
         );
         assert!(
-            source_newer_than(&directory.join("missing"), after_write),
+            source_newer_than(&directory.join("missing"), after_write_time),
             "a missing watch directory counts as changed"
         );
     }
@@ -2737,7 +2767,7 @@ mod tests {
         with_batch_validation(|validation_slot| {
             *validation_slot = Some(BatchValidation {
                 completed_at: stale_moment,
-                names: ["batch_guard_expiring".to_string()].into_iter().collect(),
+                module_names: ["batch_guard_expiring".to_string()].into_iter().collect(),
             });
         });
         assert!(
@@ -2747,7 +2777,7 @@ mod tests {
         with_batch_validation(|validation_slot| {
             *validation_slot = Some(BatchValidation {
                 completed_at: SystemTime::now(),
-                names: ["batch_guard_once".to_string()].into_iter().collect(),
+                module_names: ["batch_guard_once".to_string()].into_iter().collect(),
             });
         });
         assert!(take_batch_validation("batch_guard_once", &directory));
@@ -2793,7 +2823,7 @@ mod tests {
     #[test]
     fn an_artifact_another_build_overwrote_is_not_host_built() {
         let (root, _) = test_workspace();
-        let output = root.join("target/debug/module.dll");
+        let output_path = root.join("target/debug/module.dll");
         let command = vec![
             "cargo".to_string(),
             "build".to_string(),
@@ -2806,7 +2836,7 @@ mod tests {
             "module",
             "module/src",
             &command,
-            std::slice::from_ref(&output),
+            std::slice::from_ref(&output_path),
         );
         assert!(
             artifacts_are_host_built(
@@ -2814,7 +2844,7 @@ mod tests {
                 "module",
                 "module/src",
                 &command,
-                std::slice::from_ref(&output)
+                std::slice::from_ref(&output_path)
             ),
             "the host's own artifact must be recognized"
         );
@@ -2822,15 +2852,15 @@ mod tests {
         // Another build writes a different library to the same path. It is
         // dated ahead of every source, so the modification-time check alone
         // would accept it.
-        date_file(&output, SystemTime::now() + Duration::from_secs(3600));
-        fs_write(&output, "a differently configured native library");
+        date_file(&output_path, SystemTime::now() + Duration::from_secs(3600));
+        fs_write(&output_path, "a differently configured native library");
         assert!(
             !artifacts_are_host_built(
                 &root,
                 "module",
                 "module/src",
                 &command,
-                std::slice::from_ref(&output)
+                std::slice::from_ref(&output_path)
             ),
             "an artifact the host did not write must be rebuilt, not loaded"
         );
@@ -2849,9 +2879,9 @@ mod tests {
     #[test]
     fn a_different_host_identity_is_a_different_stamp() {
         let (root, _) = test_workspace();
-        let output = root.join("target/debug/module.dll");
+        let output_path = root.join("target/debug/module.dll");
         let command = vec!["cargo".to_string(), "build".to_string()];
-        let artifacts = std::slice::from_ref(&output);
+        let artifacts = std::slice::from_ref(&output_path);
 
         let windowed = artifact_stamp(
             "rustc 1.95.0
@@ -2883,28 +2913,28 @@ no-rendering+development",
     #[test]
     fn a_different_build_command_is_not_host_built() {
         let (root, _) = test_workspace();
-        let output = root.join("target/debug/module.dll");
-        let with_feature = vec![
+        let output_path = root.join("target/debug/module.dll");
+        let with_feature_command = vec![
             "cargo".to_string(),
             "build".to_string(),
             "--features".to_string(),
             "pill_engine/development".to_string(),
         ];
-        let without_feature = vec!["cargo".to_string(), "build".to_string()];
+        let without_feature_command = vec!["cargo".to_string(), "build".to_string()];
 
         record_artifact_stamp(
             &root,
             "module",
             "module/src",
-            &with_feature,
-            std::slice::from_ref(&output),
+            &with_feature_command,
+            std::slice::from_ref(&output_path),
         );
         assert!(!artifacts_are_host_built(
             &root,
             "module",
             "module/src",
-            &without_feature,
-            std::slice::from_ref(&output)
+            &without_feature_command,
+            std::slice::from_ref(&output_path)
         ));
 
         std::fs::remove_dir_all(&root).unwrap();
@@ -2919,8 +2949,8 @@ no-rendering+development",
     #[test]
     fn a_different_project_with_the_same_package_name_is_not_host_built() {
         let root = ScratchDirectory::new("stamp_other_project");
-        let output = root.join("project.dll");
-        std::fs::write(&output, b"artifact").unwrap();
+        let output_path = root.join("project.dll");
+        std::fs::write(&output_path, b"artifact").unwrap();
         let command = vec![
             "cargo".to_string(),
             "build".to_string(),
@@ -2933,7 +2963,7 @@ no-rendering+development",
             "project",
             "../examples/project_rs/src",
             &command,
-            std::slice::from_ref(&output),
+            std::slice::from_ref(&output_path),
         );
 
         assert!(
@@ -2942,7 +2972,7 @@ no-rendering+development",
                 "project",
                 "../examples/project_rs/src",
                 &command,
-                std::slice::from_ref(&output)
+                std::slice::from_ref(&output_path)
             ),
             "the project that produced the artifact must still recognise it"
         );
@@ -2952,7 +2982,7 @@ no-rendering+development",
                 "project",
                 "../devops/tests/project/src",
                 &command,
-                std::slice::from_ref(&output)
+                std::slice::from_ref(&output_path)
             ),
             "a different project must not adopt an artifact it did not build"
         );
@@ -2965,7 +2995,7 @@ no-rendering+development",
     #[test]
     fn a_missing_stamp_or_artifact_is_not_host_built() {
         let (root, _) = test_workspace();
-        let output = root.join("target/debug/module.dll");
+        let output_path = root.join("target/debug/module.dll");
         let command = vec!["cargo".to_string(), "build".to_string()];
 
         assert!(
@@ -2974,7 +3004,7 @@ no-rendering+development",
                 "module",
                 "module/src",
                 &command,
-                std::slice::from_ref(&output)
+                std::slice::from_ref(&output_path)
             ),
             "no stamp has been recorded yet"
         );
@@ -2984,16 +3014,16 @@ no-rendering+development",
             "module",
             "module/src",
             &command,
-            std::slice::from_ref(&output),
+            std::slice::from_ref(&output_path),
         );
-        std::fs::remove_file(&output).unwrap();
+        std::fs::remove_file(&output_path).unwrap();
         assert!(
             !artifacts_are_host_built(
                 &root,
                 "module",
                 "module/src",
                 &command,
-                std::slice::from_ref(&output)
+                std::slice::from_ref(&output_path)
             ),
             "a stamped artifact that no longer exists must be rebuilt"
         );
@@ -3008,11 +3038,11 @@ no-rendering+development",
     #[test]
     fn every_recorded_artifact_is_checked() {
         let (root, _) = test_workspace();
-        let library = root.join("target/debug/module.dll");
-        let rlib = root.join("target/debug/libmodule.rlib");
-        fs_write(&rlib, "fake rlib");
+        let library_path = root.join("target/debug/module.dll");
+        let rlib_path = root.join("target/debug/libmodule.rlib");
+        fs_write(&rlib_path, "fake rlib");
         let command = vec!["cargo".to_string(), "build".to_string()];
-        let artifacts = vec![library.clone(), rlib.clone()];
+        let artifacts = vec![library_path.clone(), rlib_path.clone()];
 
         record_artifact_stamp(&root, "module", "module/src", &command, &artifacts);
         assert!(artifacts_are_host_built(
@@ -3024,8 +3054,8 @@ no-rendering+development",
         ));
 
         // Only the second artifact moves, dated ahead of the stamp.
-        fs_write(&rlib, "a differently configured rlib");
-        date_file(&rlib, SystemTime::now() + Duration::from_secs(3600));
+        fs_write(&rlib_path, "a differently configured rlib");
+        date_file(&rlib_path, SystemTime::now() + Duration::from_secs(3600));
         assert!(
             !artifacts_are_host_built(&root, "module", "module/src", &command, &artifacts),
             "a replaced rlib must invalidate the build as surely as a replaced library"
@@ -3113,9 +3143,9 @@ no-rendering+development",
         );
 
         // The artifact is produced last and dated ahead of every input.
-        let output = root.join("target/debug/module.dll");
-        fs_write(&output, "fake native library");
-        date_file(&output, SystemTime::now() + Duration::from_secs(3600));
+        let output_path = root.join("target/debug/module.dll");
+        fs_write(&output_path, "fake native library");
+        date_file(&output_path, SystemTime::now() + Duration::from_secs(3600));
 
         let module_manifest = root.join("module/Cargo.toml");
         (root, module_manifest)
@@ -3140,9 +3170,9 @@ edition = "2021"
 dependency = { path = "../dependency" }
 "#;
 
-    // =========================================================================
+    // =============================================================================
     // Flag capture tests
-    // =========================================================================
+    // =============================================================================
 
     /// The three status lines `-v` adds are recognised with and without colour.
     ///
@@ -3182,13 +3212,15 @@ dependency = { path = "../dependency" }
     /// recompiled.
     #[test]
     fn the_harvest_picks_only_the_module_crate() {
-        let other = r"     Running `C:\rustc.exe --crate-name pill_core --edition=2021 x.rs`";
-        let wanted = r"     Running `C:\rustc.exe --crate-name project --edition=2021 y.rs`";
-        assert!(crate::hot_patch::parse_rustc_line(other, "project").is_none());
+        let other_crate_line =
+            r"     Running `C:\rustc.exe --crate-name pill_core --edition=2021 x.rs`";
+        let module_crate_line =
+            r"     Running `C:\rustc.exe --crate-name project --edition=2021 y.rs`";
+        assert!(crate::hot_patch::parse_rustc_line(other_crate_line, "project").is_none());
         assert!(
             crate::hot_patch::parse_rustc_line("   Compiling project v0.1.0", "project").is_none()
         );
-        let line = crate::hot_patch::parse_rustc_line(wanted, "project")
+        let line = crate::hot_patch::parse_rustc_line(module_crate_line, "project")
             .expect("the module crate's invocation");
         assert_eq!(line.program, r"C:\rustc.exe");
         assert!(line.args.contains(&"--edition=2021".to_string()));
@@ -3202,65 +3234,65 @@ dependency = { path = "../dependency" }
     fn an_out_dir_rlib_wins_over_an_older_deps_leftover() {
         let root = std::env::temp_dir().join(format!("pill-extension-rlib-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let deps = root.join("deps");
-        let out = root
+        let deps_directory = root.join("deps");
+        let out_directory = root
             .join("build")
             .join("pill_editor_shell")
             .join("94d70")
             .join("out");
-        std::fs::create_dir_all(&deps).expect("the deps directory is creatable");
-        std::fs::create_dir_all(&out).expect("the out directory is creatable");
-        let leftover = deps.join("libpill_editor_shell-3ee991cd191da859.rlib");
-        let fresh = out.join("libpill_editor_shell-94d7025345637f11.rlib");
-        std::fs::write(&leftover, b"old").expect("the leftover is writable");
-        std::fs::write(&fresh, b"new").expect("the fresh rlib is writable");
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::create_dir_all(&deps_directory).expect("the deps directory is creatable");
+        std::fs::create_dir_all(&out_directory).expect("the out directory is creatable");
+        let leftover_rlib = deps_directory.join("libpill_editor_shell-3ee991cd191da859.rlib");
+        let fresh_rlib = out_directory.join("libpill_editor_shell-94d7025345637f11.rlib");
+        std::fs::write(&leftover_rlib, b"old").expect("the leftover is writable");
+        std::fs::write(&fresh_rlib, b"new").expect("the fresh rlib is writable");
+        let later_time = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         std::fs::File::options()
             .write(true)
-            .open(&fresh)
+            .open(&fresh_rlib)
             .expect("the fresh rlib opens")
-            .set_modified(later)
+            .set_modified(later_time)
             .expect("the modification time is settable");
 
-        let found = newest_extension_rlib(&root, "pill_editor_shell");
+        let found_rlib = newest_extension_rlib(&root, "pill_editor_shell");
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(
-            found.as_deref(),
-            Some(fresh.as_path()),
+            found_rlib.as_deref(),
+            Some(fresh_rlib.as_path()),
             "the rlib a build wrote into its out directory has to win over an older deps leftover"
         );
     }
-    /// The rlib has to come from the `--out-dir` the cached compiler line names,
-    /// not merely from the newest one: two `build/<crate>/<hash>/out` directories
-    /// are two configurations whose metadata hashes do not mix, and linking the
-    /// wrong one fails as `error[E0463]` naming the module.
+    /// The rlib has to come from the `--out-dir` the cached compiler line
+    /// names, not merely from the newest one. Two `build/<crate>/<hash>/out`
+    /// directories hold two configurations whose metadata hashes do not mix,
+    /// and linking the wrong one fails as `error[E0463]` naming the module.
     #[test]
     fn the_cached_out_dir_decides_which_rlib_is_staged() {
         let root = std::env::temp_dir().join(format!("pill-cached-outdir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let wanted = root
+        let wanted_directory = root
             .join("build")
             .join("pill_test")
             .join("aaaa")
             .join("out");
-        let newer = root
+        let newer_directory = root
             .join("build")
             .join("pill_test")
             .join("bbbb")
             .join("out");
-        std::fs::create_dir_all(&wanted).expect("the wanted out directory is creatable");
-        std::fs::create_dir_all(&newer).expect("the newer out directory is creatable");
-        let captured = wanted.join("libpill_test-aaaa1111aaaa1111.rlib");
-        let other = newer.join("libpill_test-bbbb2222bbbb2222.rlib");
-        std::fs::write(&captured, b"captured").expect("the captured rlib is writable");
-        std::fs::write(&other, b"other").expect("the other rlib is writable");
+        std::fs::create_dir_all(&wanted_directory).expect("the wanted out directory is creatable");
+        std::fs::create_dir_all(&newer_directory).expect("the newer out directory is creatable");
+        let captured_rlib = wanted_directory.join("libpill_test-aaaa1111aaaa1111.rlib");
+        let other_rlib = newer_directory.join("libpill_test-bbbb2222bbbb2222.rlib");
+        std::fs::write(&captured_rlib, b"captured").expect("the captured rlib is writable");
+        std::fs::write(&other_rlib, b"other").expect("the other rlib is writable");
         // The other directory is newer, so only the cache can prefer the first.
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let later_time = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         std::fs::File::options()
             .write(true)
-            .open(&other)
+            .open(&other_rlib)
             .expect("the other rlib opens")
-            .set_modified(later)
+            .set_modified(later_time)
             .expect("the modification time is settable");
 
         let flags_directory = root
@@ -3270,18 +3302,19 @@ dependency = { path = "../dependency" }
         let flags = format!(
             "{}\ncargo build --package host_module_pill_test\nrustc.exe\n--crate-name\npill_test\n--out-dir\n{}\n",
             crate::hot_patch::compile::CACHE_FORMAT_VERSION,
-            wanted.display()
+            wanted_directory.display()
         );
         std::fs::write(flags_directory.join("pill_test.flags"), flags)
             .expect("the flags cache is writable");
 
         let out_dir = cached_patch_out_dir(&root, "pill_test");
-        let found = extension_rlib_in(&out_dir.expect("the cache names an out dir"), "pill_test");
+        let found_rlib =
+            extension_rlib_in(&out_dir.expect("the cache names an out dir"), "pill_test");
         let _ = std::fs::remove_dir_all(&root);
 
         assert_eq!(
-            found.as_deref(),
-            Some(captured.as_path()),
+            found_rlib.as_deref(),
+            Some(captured_rlib.as_path()),
             "the rlib beside the captured --out-dir has to be the one staged"
         );
     }
@@ -3294,7 +3327,7 @@ dependency = { path = "../dependency" }
     }
 
     /// Every workspace member can be found by its package name, so a feature
-    /// list is never empty because the member sits outside the walk's reach.
+    /// list is never empty because the member sits outside the scan's reach.
     #[test]
     fn every_workspace_member_manifest_is_found_by_package_name() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -3307,10 +3340,10 @@ dependency = { path = "../dependency" }
             .as_array()
             .expect("the workspace manifest lists its members");
 
-        let mut checked = 0;
+        let mut checked_member_count = 0;
         for member in members {
-            let pattern = member.as_str().expect("a member path");
-            for directory in member_directories(&workspace_root, pattern) {
+            let member_pattern = member.as_str().expect("a member path");
+            for directory in member_directories(&workspace_root, member_pattern) {
                 let Some(package_name) = crate::config::declared_package_name(&directory) else {
                     continue;
                 };
@@ -3318,12 +3351,12 @@ dependency = { path = "../dependency" }
                     read_package_manifest(&workspace_root, &package_name).is_some(),
                     "`{package_name}` is a workspace member its own manifest search cannot find"
                 );
-                checked += 1;
+                checked_member_count += 1;
             }
         }
         assert!(
-            checked >= 20,
-            "the walk should cover the workspace and found {checked} members"
+            checked_member_count >= 20,
+            "the walk should cover the workspace and found {checked_member_count} members"
         );
     }
 

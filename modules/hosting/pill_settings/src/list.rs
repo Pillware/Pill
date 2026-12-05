@@ -3,25 +3,25 @@
 //!
 //! # Responsibilities
 //!
-//! - Prints the settings index as the documented YAML list: the project
+//! - Renders the settings index as the documented YAML list: the project
 //!   metadata, the entries the host declares, every module, and the per-build
-//!   overrides a build target is written under.
-//! - Says, above every key, when a change takes effect and what the key does,
-//!   read from the declaration.
+//!   overrides that hold a build target's settings.
+//! - Writes, above every key, when a change takes effect and what the key
+//!   does, both read from the declaration.
 //!
 //! # Design
 //!
-//! The list is documentation, not a file anything parses: comments carry the
-//! explanations and every key is written with the default it takes. It is
-//! generated rather than written by hand so it cannot drift from the
-//! declarations, which is why it lives beside the index that reads them.
+//! The list is documentation. Nothing uses it to configure a project. The
+//! `devops` suite reads it only to check that it is valid YAML holding the
+//! expected keys. Comments carry the explanations, and every key is written
+//! with the default it takes. The list is generated from the declarations
+//! rather than typed out, so it cannot drift from them. That is why this file
+//! sits beside [`SettingsIndex`], the reader of those declarations.
 
-// Standard library
-// (none beyond what the module already uses)
-
-// Current crate
+// External crates
 use pill_engine_core::{OwnedSettingSpec, SettingsValue};
 
+// Current crate
 use crate::index::SettingsIndex;
 
 // =============================================================================
@@ -36,122 +36,142 @@ pub const COMMENT_WIDTH: usize = 100;
 // =============================================================================
 
 /// The whole list, as one YAML document.
-pub fn render(index: &SettingsIndex) -> String {
-    let mut lines = header_lines(index);
+pub fn render(settings_index: &SettingsIndex) -> String {
+    // Step 1: the comment that opens the list, and the project metadata keys.
+    let mut lines = opening_comment_lines(settings_index);
     lines.push(String::new());
-    lines.extend(comment_lines(&index.metadata_description, ""));
-    for (key, description) in &index.metadata {
+    lines.extend(comment_lines(&settings_index.metadata_description, ""));
+    for (key, description) in &settings_index.metadata {
         lines.extend(comment_lines(description, ""));
         lines.push(format!("{key}: null"));
     }
-    for entry in &index.schemas {
+    // Step 2: the entries the host declares.
+    for schema_entry in &settings_index.schemas {
         lines.push(String::new());
-        lines.extend(comment_lines(&entry.description, ""));
-        lines.push(format!("{}:", entry.name));
-        lines.extend(entry_lines(&entry.settings, "  "));
+        lines.extend(comment_lines(&schema_entry.description, ""));
+        lines.push(format!("{}:", schema_entry.name));
+        lines.extend(entry_lines(&schema_entry.settings, "  "));
     }
+    // Step 3: every module, below a note naming the modules whose only
+    // setting is `enabled`.
     lines.push(String::new());
     lines.push("modules:".to_string());
     lines.extend(comment_lines(
         &format!(
             "Modules that declare only `{}`: {}.",
-            index.facts.enabled.key,
-            index.enabled_only_modules.join(", ")
+            settings_index.facts.enabled.key,
+            settings_index.enabled_only_modules.join(", ")
         ),
         "  ",
     ));
-    for entry in &index.modules {
-        lines.extend(comment_lines(&entry.description, "  "));
-        lines.push(format!("  {}:", entry.name));
-        lines.extend(entry_lines(&entry.settings, "    "));
+    for module_entry in &settings_index.modules {
+        lines.extend(comment_lines(&module_entry.description, "  "));
+        lines.push(format!("  {}:", module_entry.name));
+        lines.extend(entry_lines(&module_entry.settings, "    "));
     }
-    lines.extend(build_target_lines());
+    // Step 4: the per-build overrides.
+    lines.extend(build_target_override_lines());
     let mut document = lines.join("\n");
     document.push('\n');
     document
 }
 
-/// The comment that opens the list: the two files, the environment form and
-/// each timing, as the code names and explains them.
-fn header_lines(index: &SettingsIndex) -> Vec<String> {
+/// Builds the comment block that opens the list. It names the two settings
+/// files, says how an environment variable names a setting, and explains what
+/// each timing means.
+fn opening_comment_lines(settings_index: &SettingsIndex) -> Vec<String> {
     let mut lines = comment_lines(
         &format!(
             "Every setting {} accepts, with its default value, read from the declarations in \
              this checkout.",
-            index.settings_file
+            settings_index.settings_file
         ),
         "",
     );
     lines.extend(comment_lines(
         &format!(
             "{}: {}",
-            index.local_settings_file, index.local_settings_description
+            settings_index.local_settings_file, settings_index.local_settings_description
         ),
         "",
     ));
-    lines.extend(comment_lines(&index.environment_variable_description, ""));
-    for (timing, description) in &index.facts.timing_descriptions {
+    lines.extend(comment_lines(
+        &settings_index.environment_variable_description,
+        "",
+    ));
+    for (timing, description) in &settings_index.facts.timing_descriptions {
         lines.extend(comment_lines(&format!("[{timing}] {description}"), ""));
     }
     lines
 }
 
-/// One entry's settings: the keys with no group first, then each group as a
-/// nested mapping, in the order the groups first appear.
-fn entry_lines(settings: &[OwnedSettingSpec], indent: &str) -> Vec<String> {
+/// Builds one entry's settings. Keys without a group come first. Each group
+/// follows as a nested mapping, in the order the groups first appear.
+fn entry_lines(entry_settings: &[OwnedSettingSpec], indent: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    for setting in settings.iter().filter(|setting| setting.group.is_empty()) {
-        lines.extend(comment_lines(&setting_note(setting), indent));
+    // Step 1: the keys that sit directly under the entry.
+    for ungrouped_setting in entry_settings
+        .iter()
+        .filter(|setting| setting.group.is_empty())
+    {
+        lines.extend(comment_lines(&setting_note(ungrouped_setting), indent));
         lines.push(format!(
             "{indent}{}: {}",
-            setting.key,
-            yaml(&setting.default)
+            ungrouped_setting.key,
+            yaml(&ungrouped_setting.default)
         ));
     }
+    // Step 2: collect the grouped settings, in the order their groups first
+    // appear.
     let mut groups: Vec<(&str, Vec<&OwnedSettingSpec>)> = Vec::new();
-    for setting in settings.iter().filter(|setting| !setting.group.is_empty()) {
+    for grouped_setting in entry_settings
+        .iter()
+        .filter(|setting| !setting.group.is_empty())
+    {
         match groups
             .iter_mut()
-            .find(|(group, _)| *group == setting.group.as_str())
+            .find(|(group, _)| *group == grouped_setting.group.as_str())
         {
-            Some((_, grouped)) => grouped.push(setting),
-            None => groups.push((setting.group.as_str(), vec![setting])),
+            Some((_, group_settings)) => group_settings.push(grouped_setting),
+            None => groups.push((grouped_setting.group.as_str(), vec![grouped_setting])),
         }
     }
-    for (group, grouped) in groups {
+    // Step 3: each group as a nested mapping.
+    for (group, group_settings) in groups {
         lines.push(format!("{indent}{group}:"));
-        for setting in grouped {
+        for setting_in_group in group_settings {
             lines.extend(comment_lines(
-                &setting_note(setting),
+                &setting_note(setting_in_group),
                 &format!("{indent}  "),
             ));
             lines.push(format!(
                 "{indent}  {}: {}",
-                setting.key,
-                yaml(&setting.default)
+                setting_in_group.key,
+                yaml(&setting_in_group.default)
             ));
         }
     }
     lines
 }
 
-/// The comment above one key: when it takes effect, its range, and what it
-/// does.
+/// Builds the comment written above one key. It says when the setting takes
+/// effect, its allowed range when the declaration gives one, and what the
+/// setting does.
 fn setting_note(setting: &OwnedSettingSpec) -> String {
-    let mut details = vec![setting.timing.as_str().to_string()];
+    let mut note_parts = vec![setting.timing.as_str().to_string()];
     match (setting.minimum, setting.maximum) {
         (Some(minimum), Some(maximum)) => {
-            details.push(format!(
+            note_parts.push(format!(
                 "{} to {}",
                 bound_text(minimum),
                 bound_text(maximum)
             ));
         }
-        (Some(minimum), None) => details.push(format!("at least {}", bound_text(minimum))),
-        (None, Some(maximum)) => details.push(format!("at most {}", bound_text(maximum))),
+        (Some(minimum), None) => note_parts.push(format!("at least {}", bound_text(minimum))),
+        (None, Some(maximum)) => note_parts.push(format!("at most {}", bound_text(maximum))),
         (None, None) => {}
     }
-    let note = format!("[{}]", details.join(", "));
+    let note = format!("[{}]", note_parts.join(", "));
     if setting.description.is_empty() {
         note
     } else {
@@ -159,21 +179,21 @@ fn setting_note(setting: &OwnedSettingSpec) -> String {
     }
 }
 
-/// A declared bound as the declaration writes it: `1`, never `1.0`.
-fn bound_text(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
+/// Writes a declared bound the way the declaration writes it: `1`, never
+/// `1.0`.
+fn bound_text(bound: f64) -> String {
+    if bound.fract() == 0.0 && bound.abs() < 1e15 {
+        format!("{}", bound as i64)
     } else {
-        format!("{value}")
+        format!("{bound}")
     }
 }
 
-/// The per-build overrides a build target is written under.
+/// The per-build overrides: one section per frontend.
 ///
-/// This section is the shape the file uses now: `targets:` at the top level was
-/// replaced by one section per frontend, and each holds the settings every build
-/// of it shares plus one document per named target.
-fn build_target_lines() -> Vec<String> {
+/// Each frontend holds the settings every build of it shares (`general:`) and
+/// one document per named target (`targets:`).
+fn build_target_override_lines() -> Vec<String> {
     let mut lines = vec![String::new()];
     lines.extend(comment_lines(
         "The per-build overrides: one section per frontend, holding the settings every build of \
@@ -212,34 +232,35 @@ fn build_target_lines() -> Vec<String> {
 // Text
 // =============================================================================
 
-/// `text` as YAML comment lines at `indent`, wrapped to the comment width.
+/// Writes `text` as YAML comment lines at `indent`, wrapped to the comment
+/// width.
 fn comment_lines(text: &str, indent: &str) -> Vec<String> {
     if text.trim().is_empty() {
         return Vec::new();
     }
     let width = COMMENT_WIDTH.saturating_sub(indent.len() + 2).max(40);
     let mut lines = Vec::new();
-    for wrapped in wrap(text, width) {
-        lines.push(format!("{indent}# {wrapped}"));
+    for wrapped_line in wrap_text(text, width) {
+        lines.push(format!("{indent}# {wrapped_line}"));
     }
     lines
 }
 
-/// `text`'s words wrapped to `width` characters.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+/// Wraps `text`'s words to `width` characters.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut current = String::new();
+    let mut current_line = String::new();
     for word in text.split_whitespace() {
-        if !current.is_empty() && current.len() + 1 + word.len() > width {
-            lines.push(std::mem::take(&mut current));
+        if !current_line.is_empty() && current_line.len() + 1 + word.len() > width {
+            lines.push(std::mem::take(&mut current_line));
         }
-        if !current.is_empty() {
-            current.push(' ');
+        if !current_line.is_empty() {
+            current_line.push(' ');
         }
-        current.push_str(word);
+        current_line.push_str(word);
     }
-    if !current.is_empty() {
-        lines.push(current);
+    if !current_line.is_empty() {
+        lines.push(current_line);
     }
     if lines.is_empty() {
         lines.push(String::new());
@@ -247,9 +268,10 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// A float as the declaration writes it: an integral value keeps its `.0`.
-fn float_text(value: f64) -> String {
-    let text = format!("{value}");
+/// Writes a float so it still reads as a float in YAML: a whole number keeps
+/// its `.0`.
+fn float_text(float: f64) -> String {
+    let text = format!("{float}");
     if text.contains('.') || text.contains('e') || text.contains("inf") || text.contains("NaN") {
         text
     } else {
@@ -257,18 +279,18 @@ fn float_text(value: f64) -> String {
     }
 }
 
-/// A default value as YAML.
-pub fn yaml(value: &SettingsValue) -> String {
-    match value {
-        SettingsValue::Bool(flag) => flag.to_string(),
+/// Writes a setting value as YAML text.
+pub fn yaml(setting_value: &SettingsValue) -> String {
+    match setting_value {
+        SettingsValue::Bool(boolean) => boolean.to_string(),
         SettingsValue::Integer(integer) => integer.to_string(),
         SettingsValue::Float(float) => float_text(*float),
         SettingsValue::Text(text) => {
             format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
         }
         SettingsValue::List(items) => {
-            let items: Vec<String> = items.iter().map(yaml).collect();
-            format!("[{}]", items.join(", "))
+            let item_texts: Vec<String> = items.iter().map(yaml).collect();
+            format!("[{}]", item_texts.join(", "))
         }
         SettingsValue::Table(_) => "{}".to_string(),
     }
@@ -284,12 +306,12 @@ mod tests {
     use std::path::Path;
 
     fn index() -> SettingsIndex {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        SettingsIndex::read(&root).expect("the checkout reads")
+        let checkout_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        SettingsIndex::read(&checkout_root).expect("the checkout reads")
     }
 
     #[test]
-    fn the_list_names_every_entry_and_the_new_build_section() {
+    fn the_list_names_every_entry_and_the_build_target_overrides_section() {
         let document = render(&index());
         assert!(document.contains("\nhost:\n"), "{document}");
         assert!(document.contains("\nengine:\n"));

@@ -8,20 +8,21 @@
 //!   valid.
 //! - Leaves managed reload polling to the C# bridge's runtime, through
 //!   `crate::csharp`.
-//! - Keeps a record of each generation's registrations - persistable type
-//!   names, schema hashes, resource ids and every component name - so the next
-//!   reload can tell what changed and what another module still declares.
+//! - Keeps a record of each generation's registrations, so the next reload can
+//!   tell what changed and what another module still declares. The record holds
+//!   persistable type names, schema hashes, resource ids and every component
+//!   name.
 //!
 //! # Design
 //!
 //! The host keeps exactly one [`LoadedProject`] alive at a time. A native
-//! reload runs through [`reload_native`], which hands the build, the private
-//! copy and the swap to `crate::reload`. The replaced DLL moves into a bounded
-//! graveyard and stays mapped until no column needs its tables, so
-//! engine-owned pointers into the old image stay valid while changed persist
-//! schemas are migrated. A managed backend leaves assembly discovery and
-//! validation to the C# bridge's runtime, which reports success or rejection
-//! through `poll_reload`.
+//! reload runs through [`loaded::reload_native`], which hands the build, the
+//! private copy and the swap to `crate::reload`. The replaced DLL moves into the
+//! graveyard and is never unmapped: it stays loaded for the rest of the
+//! process, so engine-owned pointers into the old image stay valid while
+//! changed persist schemas are migrated. A managed backend leaves assembly
+//! discovery and validation to the C# bridge's runtime, which reports success
+//! or rejection through `poll_reload`.
 
 // This module covers the whole loaded-project lifecycle: build, load,
 // initialize, reload and retire.
@@ -91,13 +92,14 @@ mod loaded {
             old_libraries: Vec<NativeLibrary>,
             /// What the generation this project is running declared.
             ///
-            /// A module reload treats the project as a peer: a shared type the
-            /// project also declares is not the module's to retire, so before a
-            /// module drops a forgotten type it checks this set.
+            /// A module reload treats the project as a peer. When a module
+            /// stops declaring a type, it checks this set first, because a
+            /// shared type the project also declares is not the module's to
+            /// retire.
             registrations: crate::reload::GenerationRegistrations,
         },
         /// A collectible managed runtime hosting the C# project assembly,
-        /// with the in-process compiler that rebuilds it.
+        /// with the in-process compiler that rebuilds it when one is loaded.
         CSharp(CSharpProject),
     }
 
@@ -140,7 +142,7 @@ mod loaded {
             }
         }
 
-        /// Build and initialize the configured project backend.
+        /// Builds and initializes the configured project backend.
         ///
         /// # Errors
         ///
@@ -152,39 +154,38 @@ mod loaded {
             engine: &mut Engine,
             engine_api: &EngineApi,
             workspace_root: &Path,
-            config: &ProjectModuleConfig,
+            project_module_config: &ProjectModuleConfig,
             module_exposed_components: &[crate::csharp::ModuleExposedComponent],
             mirror_methods: &[crate::csharp::ResolvedMirrorMethod],
         ) -> Result<Self, HostError> {
-            // Step 1: Build the module through the shared command runner.
-            // Build before choosing a backend, so both use the same command
-            // runner, diagnostics, output validation and failure handling. The
-            // build is another thread's work, waited on here, so the splash
-            // keeps drawing while it runs.
+            // Step 1: Build the module before choosing a backend, so both
+            // backends use the same command runner, diagnostics, output
+            // validation and failure handling. The build runs on another
+            // thread, waited on here, so the splash keeps drawing while it
+            // runs.
             let output_path = {
                 let workspace_root = workspace_root.to_path_buf();
-                let config = config.clone();
+                let project_module_config = project_module_config.clone();
                 crate::startup_progress::run_while_ticking(move || {
-                    build_project_module(&workspace_root, &config, None)
+                    build_project_module(&workspace_root, &project_module_config, None)
                 })?
             };
 
             // Step 2: Initialize the backend-specific runtime.
-            match &config.backend {
+            match &project_module_config.backend {
                 ProjectModuleBackend::NativeLibrary { .. } => {
                     // Native build outputs cannot be loaded in place on Windows:
                     // the OS locks a mapped DLL. Load a uniquely named copy so the
                     // next compilation remains free to replace the original.
-                    let library = {
+                    let native_library = {
                         let workspace_root = workspace_root.to_path_buf();
-                        let module_name = config.name.clone();
+                        let module_name = project_module_config.name.clone();
                         crate::startup_progress::run_while_ticking(move || {
                             NativeLibrary::load_copy(&output_path, &workspace_root, &module_name)
                         })?
                     };
-                    // The copy and the mapping block the thread that draws the
-                    // splash, so it gets a frame before the project's
-                    // registration runs.
+                    // Registration runs on the thread that draws the splash
+                    // and blocks it, so draw one frame before it starts.
                     crate::startup_progress::tick();
 
                     // Native modules register their components and systems
@@ -194,10 +195,10 @@ mod loaded {
                     let generation_init = crate::reload::initialize_generation(
                         engine,
                         engine_api,
-                        &config.name,
+                        &project_module_config.name,
                         None,
                         SystemOwner::PROJECT,
-                        &library,
+                        &native_library,
                         crate::reload::FirstLoadFailure::ClearWorld,
                     );
                     if generation_init.status != 0 {
@@ -206,22 +207,23 @@ mod loaded {
                         }
                         .into());
                     }
-                    // What this generation declared its resources' layouts are
-                    // made of, so the first reload can tell a kept value from one
+                    // Write down what each claimed resource's layout is built
+                    // from, so the next reload can tell a kept value from one
                     // the edit invalidated.
-                    let watch_directory = workspace_root.join(&config.watch_directory);
-                    let layout_record = crate::layout_record::LayoutRecordTarget::new(
+                    let watch_directory =
+                        workspace_root.join(&project_module_config.watch_directory);
+                    let layout_record_target = crate::layout_record::LayoutRecordTarget::new(
                         workspace_root,
                         &watch_directory,
-                        &config.name,
+                        &project_module_config.name,
                     );
                     crate::layout_record::write_record(
                         engine.world(),
-                        &layout_record,
+                        &layout_record_target,
                         &generation_init.registered_resource_ids,
                     );
                     Ok(Self::Native {
-                        current: library,
+                        current: native_library,
                         old_libraries: Vec::new(),
                         registrations: crate::reload::GenerationRegistrations::from_init(
                             generation_init,
@@ -230,13 +232,15 @@ mod loaded {
                 }
                 // The managed runtime performs assembly discovery, component
                 // registration, startup commands, and system registration itself.
-                ProjectModuleBackend::CSharp(config) => Ok(Self::CSharp(CSharpProject::start(
-                    engine,
-                    workspace_root,
-                    config,
-                    module_exposed_components,
-                    mirror_methods,
-                )?)),
+                ProjectModuleBackend::CSharp(csharp_module_config) => {
+                    Ok(Self::CSharp(CSharpProject::start(
+                        engine,
+                        workspace_root,
+                        csharp_module_config,
+                        module_exposed_components,
+                        mirror_methods,
+                    )?))
+                }
             }
         }
 
@@ -248,9 +252,9 @@ mod loaded {
         /// (a build error, a load refusal, a rolled-back init) keeps the
         /// current image and returns `false`. The caller uses that answer to
         /// gate bookkeeping that only a replacement invalidates, such as patch
-        /// records pointing into an image the graveyard will unmap.
+        /// records that point into the image this reload retires.
         ///
-        /// `cancel_flag` is the watcher's reload signal: a newer save during
+        /// `cancel_flag` is the watcher's reload signal. A newer save during
         /// the build cancels the compilation in flight, and the next frame
         /// tries again.
         pub(crate) fn reload(
@@ -258,7 +262,7 @@ mod loaded {
             engine: &mut Engine,
             engine_api: &EngineApi,
             workspace_root: &Path,
-            config: &ProjectModuleConfig,
+            project_module_config: &ProjectModuleConfig,
             cancel_flag: Option<(&AtomicU64, u64)>,
             peer_component_names: &[String],
         ) -> bool {
@@ -277,15 +281,15 @@ mod loaded {
                     engine,
                     engine_api,
                     workspace_root,
-                    config,
+                    project_module_config,
                     cancel_flag,
                 ),
                 // Managed reloads never come through here. A C# reload
-                // produces a [`BuildReport`] - from the build worker, or from
-                // [`Self::build_now`] when the worker could not start - and
-                // the host's single `finish_managed_build` handler consumes
-                // every outcome, owning the record, notify and poll steps and
-                // their log lines. Reaching this arm would mean a caller
+                // produces a [`BuildReport`], either from the build worker or
+                // from [`Self::build_now`] when the worker could not start.
+                // The host's single `finish_managed_build` handler consumes
+                // every outcome and owns the record, notify and poll steps
+                // and their log lines. Reaching this arm would mean a caller
                 // bypassed that handler.
                 Self::CSharp(_) => {
                     debug_assert!(false, "managed reload bypassed finish_managed_build");
@@ -294,23 +298,21 @@ mod loaded {
             }
         }
 
-        /// Polls the managed loader after its assembly debounce (the short
-        /// wait that groups a burst of file changes into one batch).
+        /// Polls the managed loader after its wait between assembly checks.
         ///
         /// Returns whether this poll swapped in a new assembly. A managed
         /// reload completes in one of two ways. An in-process compile calls
-        /// `NotifyAssemblyReplaced`, which ends the loader's debounce. A
-        /// rebuild through the `dotnet build` fallback leaves no completion
-        /// signal of its own, so the host polls the loader every frame to give
-        /// it a chance to notice the settled assembly. The debounce can last
-        /// past the frame that started the build, which is why the swap - and
-        /// the bookkeeping it invalidates - is checked here as well as when
-        /// the build completes.
+        /// `NotifyAssemblyReplaced`, and the next poll then skips the wait. A
+        /// rebuild through the `dotnet build` fallback has no completion signal
+        /// of its own, so the host polls the loader every frame to give it a
+        /// chance to notice the finished assembly. That wait can outlast the
+        /// frame that started the build, so the swap, and the bookkeeping it
+        /// invalidates, is checked here as well as when the build completes.
         pub(crate) fn poll_managed_reload(&mut self, engine: &mut Engine) -> bool {
-            // Source and assembly watchers have independent debounce windows.
-            // Poll every frame so a successful build is eventually observed,
-            // even when the assembly was not ready during the source-triggered
-            // reload call.
+            // The source watcher and the assembly loader wait on separate
+            // timers. Poll every frame so a successful build is eventually
+            // observed, even when the assembly was not ready during the
+            // source-triggered reload call.
             if let Self::CSharp(project) = self {
                 return poll_managed_assembly_swap(project, engine);
             }
@@ -347,16 +349,20 @@ mod loaded {
             None
         }
 
-        /// Records a managed assembly rebuild that finished at `finished_at`,
-        /// and what produced it.
+        /// Records that a managed assembly rebuild finished at `finished_at`.
+        ///
+        /// The build worker reports its own finish time, so a build that ran
+        /// between two frames still times the swap from its own end rather
+        /// than from the frame that collected it.
         pub(crate) fn record_assembly_rebuilt_at(&mut self, finished_at: Instant) {
             if let Self::CSharp(project) = self {
                 project.record_assembly_rebuilt_at(finished_at);
             }
         }
 
-        /// Collapses the managed loader's debounce after the in-process
-        /// compiler wrote a settled assembly.
+        /// Tells the managed loader that the in-process compiler already wrote
+        /// a complete assembly, so the next poll skips the wait between
+        /// checks.
         pub(crate) fn notify_assembly_replaced(&mut self) {
             if let Self::CSharp(project) = self {
                 project.notify_assembly_replaced();
@@ -369,13 +375,16 @@ mod loaded {
         pub(crate) fn start_managed_reload(
             &mut self,
             workspace_root: &Path,
-            config: &ProjectModuleConfig,
+            project_module_config: &ProjectModuleConfig,
             cancel_flag: Option<(Arc<AtomicU64>, u64)>,
         ) -> ManagedReloadStart {
             match self {
-                Self::CSharp(project) => {
-                    start_csharp_assembly_build(project, workspace_root, config, cancel_flag)
-                }
+                Self::CSharp(project) => start_csharp_assembly_build(
+                    project,
+                    workspace_root,
+                    project_module_config,
+                    cancel_flag,
+                ),
                 Self::Native { .. } => ManagedReloadStart::NotManaged,
             }
         }
@@ -393,16 +402,16 @@ mod loaded {
         /// Builds the managed assembly on the frame thread and returns the
         /// report.
         ///
-        /// The synchronous twin of the build worker: the same compiler/MSBuild
-        /// selection, wrapped as a [`BuildReport`] so the caller consumes it
-        /// through the one outcome handler the worker's reports also go
-        /// through. Used when the worker could not start, or when one stopped
-        /// without reporting. `None` for a native project, which has no
-        /// assembly to build.
+        /// This is the synchronous twin of the build worker. It makes the same
+        /// choice between the in-process compiler and MSBuild, and wraps the
+        /// result in a [`BuildReport`], so the caller feeds it to the one
+        /// outcome handler that also handles the worker's reports. Used when
+        /// the worker could not start, or when one stopped without reporting.
+        /// `None` for a native project, which has no assembly to build.
         pub(crate) fn build_now(
             &mut self,
             workspace_root: &Path,
-            config: &ProjectModuleConfig,
+            project_module_config: &ProjectModuleConfig,
             cancel_flag: Option<(Arc<AtomicU64>, u64)>,
         ) -> Option<BuildReport> {
             match self {
@@ -410,7 +419,7 @@ mod loaded {
                     outcome: build_csharp_outcome(
                         project.compiler_handle(),
                         workspace_root,
-                        config,
+                        project_module_config,
                         cancel_flag,
                     ),
                     finished_at: Instant::now(),
@@ -435,17 +444,17 @@ mod loaded {
     /// Polls the managed loader and returns whether it swapped the assembly.
     ///
     /// The function exists so a poll error is reported instead of dropped.
-    /// `poll_reload` logs the statuses it understands, but a `CSharpError`
-    /// returned through `?` reaches the caller as a plain `Err`, which its
-    /// callers would otherwise discard. The one that matters is
-    /// re-registration refusing the arriving assembly's systems: a project
-    /// left with no systems and nothing on the console is the worst outcome
-    /// available here, so the error is logged loudly.
+    /// `poll_reload` logs the statuses it understands, but an error it passes
+    /// back with `?` would reach the caller as a plain `Err`, which the caller
+    /// would otherwise discard. The error that matters is re-registration
+    /// refusing the arriving assembly's systems: a project left with no
+    /// systems and nothing on the console is the worst outcome available, so
+    /// the error is logged loudly.
     fn poll_managed_assembly_swap(project: &mut CSharpProject, engine: &mut Engine) -> bool {
         match project.poll_reload(engine) {
-            // A swap is reported by `note_managed_swap`, which is the one place
-            // that finishes the timing and records the reload in the shared
-            // report, whichever site saw the swap.
+            // A swap is not reported here. Both managed sites report it through
+            // `note_managed_swap`, which finishes the reload timing and records
+            // the reload once, whichever site saw the swap.
             Ok(status) if status == POLL_RELOADED => true,
             Ok(status) => {
                 if status == POLL_REJECTED {
@@ -466,24 +475,26 @@ mod loaded {
         }
     }
 
-    /// Produces one managed build outcome, using the compiler choice the build
-    /// worker and the synchronous fallback share.
+    /// Produces the outcome of one managed build, choosing between the
+    /// in-process compiler and a full build.
     ///
     /// The in-process compiler replays the compiler command line captured by
     /// the project's last full build. That takes tens of milliseconds, where a
     /// `dotnet build` of the same edit takes seconds. It cannot answer every
-    /// reload - adding or removing a source file changes the command line
-    /// itself - and it may not be loaded at all, so both cases fall back to
+    /// reload, because adding or removing a source file changes the command
+    /// line itself, and it may not be loaded at all. Both cases fall back to
     /// the full `dotnet build`. That build also refreshes the captured command
     /// line, which is what makes the reload after it fast again.
     fn build_csharp_outcome(
-        compiler: Option<Arc<FastCompiler>>,
+        in_process_compiler: Option<Arc<FastCompiler>>,
         workspace_root: &Path,
-        config: &ProjectModuleConfig,
+        project_module_config: &ProjectModuleConfig,
         cancel_flag: Option<(Arc<AtomicU64>, u64)>,
     ) -> BuildOutcome {
-        match compiler {
-            Some(compiler) => match compiler.compile(workspace_root, &config.watch_directory) {
+        match in_process_compiler {
+            Some(in_process_compiler) => match in_process_compiler
+                .compile(workspace_root, &project_module_config.watch_directory)
+            {
                 FastCompileOutcome::Compiled { milliseconds } => {
                     BuildOutcome::Compiled { milliseconds }
                 }
@@ -494,7 +505,11 @@ mod loaded {
                         reason = reason.as_str(),
                         "falling back to a full C# build"
                     );
-                    BuildOutcome::Full(run_full_project_build(workspace_root, config, cancel_flag))
+                    BuildOutcome::Full(run_full_project_build(
+                        workspace_root,
+                        project_module_config,
+                        cancel_flag,
+                    ))
                 }
             },
             None => {
@@ -503,7 +518,11 @@ mod loaded {
                     reason = "no in-process compiler is loaded",
                     "falling back to a full C# build"
                 );
-                BuildOutcome::Full(run_full_project_build(workspace_root, config, cancel_flag))
+                BuildOutcome::Full(run_full_project_build(
+                    workspace_root,
+                    project_module_config,
+                    cancel_flag,
+                ))
             }
         }
     }
@@ -513,34 +532,38 @@ mod loaded {
     /// The worker owns everything the build needs and touches nothing that
     /// belongs to the frame boundary. It runs the in-process compiler, or the
     /// full `dotnet build` fallback when the captured command line cannot
-    /// answer the reload, and reports what it produced. Compiling the project
-    /// costs hundreds of milliseconds, so it happens here: the frame keeps
-    /// rendering and the report is collected at a later boundary.
+    /// answer the reload, and reports what it produced. A build takes far
+    /// longer than a frame, so it runs here while the frame keeps rendering,
+    /// and the report is collected at a later boundary.
     fn start_csharp_assembly_build(
         project: &mut CSharpProject,
         workspace_root: &Path,
-        config: &ProjectModuleConfig,
+        project_module_config: &ProjectModuleConfig,
         cancel_flag: Option<(Arc<AtomicU64>, u64)>,
     ) -> ManagedReloadStart {
-        let compiler = project.compiler_handle();
-        let workspace = workspace_root.to_path_buf();
-        let build_config = config.clone();
-        let (sender, receiver) = mpsc::channel();
-        let thread = thread::Builder::new()
+        let in_process_compiler = project.compiler_handle();
+        let workspace_root = workspace_root.to_path_buf();
+        let project_module_config = project_module_config.clone();
+        let (report_sender, report_receiver) = mpsc::channel();
+        let thread_spawn = thread::Builder::new()
             .name("pill-csharp-build".to_string())
             .spawn(move || {
-                let outcome =
-                    build_csharp_outcome(compiler, &workspace, &build_config, cancel_flag);
+                let outcome = build_csharp_outcome(
+                    in_process_compiler,
+                    &workspace_root,
+                    &project_module_config,
+                    cancel_flag,
+                );
                 // A receiver that has gone away means the host is shutting
                 // down; the report's job is then nobody's.
-                let _ = sender.send(BuildReport {
+                let _ = report_sender.send(BuildReport {
                     outcome,
                     finished_at: Instant::now(),
                 });
             });
-        match thread {
-            Ok(thread) => {
-                project.track_build(receiver, thread);
+        match thread_spawn {
+            Ok(thread_handle) => {
+                project.track_build(report_receiver, thread_handle);
                 ManagedReloadStart::Building
             }
             Err(_) => {
@@ -557,29 +580,29 @@ mod loaded {
     /// # Errors
     ///
     /// Returns the build's error rendered as text when the build fails or its
-    /// output artifact is missing; the caller logs it and keeps the running
+    /// output artifact is missing. The caller logs it and keeps the running
     /// assembly.
     fn run_full_project_build(
         workspace_root: &Path,
-        config: &ProjectModuleConfig,
+        project_module_config: &ProjectModuleConfig,
         cancel_flag: Option<(Arc<AtomicU64>, u64)>,
     ) -> Result<(), String> {
         let borrowed_cancel_flag = cancel_flag
             .as_ref()
             .map(|(generation, baseline)| (generation.as_ref(), *baseline));
-        build_project_module(workspace_root, config, borrowed_cancel_flag)
+        build_project_module(workspace_root, project_module_config, borrowed_cancel_flag)
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
 
-    /// Reload one native generation and migrate components whose persisted schema
-    /// changed across the module boundary.
-    // Twelve parameters, and they are twelve distinct collaborators rather than
-    // fields of an implicit struct: the six pieces of generation state this
+    /// Reloads one native generation and migrates components whose persisted
+    /// schema changed across the module boundary.
+    // Nine parameters, and they are nine distinct collaborators rather than
+    // fields of an implicit struct: the three pieces of generation state this
     // mutates, the engine and its API table, where to build, what to build, the
-    // cancellation signal, and the set of names the live modules declare.
-    // Grouping them would name a type that exists only to satisfy the lint, and
-    // would hide which of them this function mutates.
+    // cancellation signal, and the names the live modules declare. Grouping
+    // them would name a type that exists only to satisfy the lint, and would
+    // hide which of them this function mutates.
     #[allow(clippy::too_many_arguments)]
     fn reload_native(
         current: &mut NativeLibrary,
@@ -589,20 +612,20 @@ mod loaded {
         engine: &mut Engine,
         engine_api: &EngineApi,
         workspace_root: &Path,
-        config: &ProjectModuleConfig,
+        project_module_config: &ProjectModuleConfig,
         cancel_flag: Option<(&AtomicU64, u64)>,
     ) -> bool {
         // Step 1: Build, load and commit through the shared transaction. The
-        // extension path runs the same three steps in the same order, and the
-        // order matters: nothing touches engine state before the compile
-        // succeeds. A refused step returns `None`, which for the project means
+        // extension path runs the same three steps in the same order. Nothing
+        // touches engine state before the compile succeeds, so the order
+        // matters. A refused step returns `None`, which for the project means
         // nothing was replaced.
         // The record this transaction reads and rewrites is keyed by the
         // project and resolves declared paths against its crate root.
-        let watch_directory = workspace_root.join(&config.watch_directory);
+        let watch_directory = workspace_root.join(&project_module_config.watch_directory);
         let transaction = crate::reload::ReloadTransaction {
             kind: crate::reload::ReloadSubjectKind::Project,
-            subject: &config.name,
+            subject: &project_module_config.name,
             owner: SystemOwner::PROJECT,
             current,
             old_libraries,
@@ -611,14 +634,14 @@ mod loaded {
             layout_record: crate::layout_record::LayoutRecordTarget::new(
                 workspace_root,
                 &watch_directory,
-                &config.name,
+                &project_module_config.name,
             ),
         };
         let Some(commit) = crate::reload::build_load_and_commit(
             engine,
             engine_api,
             workspace_root,
-            |cancel_flag| build_project_module(workspace_root, config, cancel_flag),
+            |cancel_flag| build_project_module(workspace_root, project_module_config, cancel_flag),
             cancel_flag,
             crate::reload::LoadValidation::None,
             &mut || {},

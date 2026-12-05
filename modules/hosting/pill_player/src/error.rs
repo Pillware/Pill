@@ -7,12 +7,12 @@
 //!
 //! # Design
 //!
-//! The engine cannot name a renderer error: the renderer contract already
-//! depends on the engine, so the engine cannot also depend on the contract.
-//! This crate depends on both and defines the one error that names both
-//! failure sources. Window and event-loop failures stay with the frontend
-//! that owns the event loop; a frontend that reports a whole run as one
-//! error composes this type with its own.
+//! The engine cannot name a renderer error: the renderer contract
+//! (`pill_renderer_api`) already depends on the engine, so the engine cannot
+//! depend on the contract in return. This crate depends on both and defines
+//! the one error that names both failure sources. Window and event-loop
+//! failures stay with the frontend that owns the event loop; a frontend that
+//! reports a whole run as one error composes this type with its own.
 
 // External crates
 use pill_core_macros::engine_error;

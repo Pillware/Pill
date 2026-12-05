@@ -1,23 +1,23 @@
-//! Reading a crate's manifest: its package name, its build options and the
-//! tags that say what kind of module it is.
+//! Reads a crate's `Cargo.toml`: the package name, the build options and the
+//! tags that say what kind of module the crate is.
 //!
 //! # Responsibilities
 //!
 //! - Reads the package name from a crate's `Cargo.toml`.
-//! - Reads the build options table, `[package.metadata.pill.settings.build]`,
-//!   which is the one place a module says which cargo features a project may
-//!   turn on.
+//! - Reads the build options table, `[package.metadata.pill.settings.build]`.
+//!   This is the one place where a module lists the cargo features a project
+//!   may turn on.
 //! - Reads the `[package.metadata.pill]` tags: the data crate a renderer draws
 //!   with (`renderer_data`) and the build a renderer serves
 //!   (`renderer_target`).
 //!
 //! # Design
 //!
-//! Only three tables are needed, so this is a table reader rather than a TOML
-//! parser: it tracks the current table header and reads the lines under the
-//! ones it cares about. A line it does not understand is skipped, never
-//! guessed at, and the option rows are the inline tables the manifests write
-//! (`key = { default = false, description = "..." }`).
+//! Only three tables matter, so this file reads tables instead of parsing
+//! TOML. It remembers the table header it is under and reads the lines of the
+//! tables it cares about. A line it does not understand is skipped, never
+//! guessed at. Option rows are inline tables, written as
+//! `key = { default = false, description = "..." }`.
 
 // Standard library
 use std::fs;
@@ -34,7 +34,7 @@ pub const MANIFEST_FILE_NAME: &str = "Cargo.toml";
 /// The table a module declares its build options in.
 pub const BUILD_OPTIONS_TABLE: &str = "[package.metadata.pill.settings.build]";
 
-/// The table a module says what kind it is in.
+/// The table a module uses to say what kind of module it is.
 pub const PILL_METADATA_TABLE: &str = "[package.metadata.pill]";
 
 /// The table the package's own name sits in.
@@ -49,7 +49,7 @@ const PACKAGE_TABLE: &str = "[package]";
 pub struct BuildOption {
     /// The feature's name, which is also the setting's key.
     pub name: String,
-    /// What the feature is when the project says nothing.
+    /// Whether the feature is on when the project does not set it.
     pub default: bool,
     /// One line saying what the feature does.
     pub description: String,
@@ -59,7 +59,7 @@ pub struct BuildOption {
 // Manifest
 // =============================================================================
 
-/// What a crate's manifest says that a settings index reads.
+/// The parts of a crate's manifest that the settings index reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Manifest {
     /// The package name, when the manifest declares one.
@@ -72,62 +72,79 @@ pub struct Manifest {
     pub renderer_target: Option<String>,
 }
 
-/// Reads a crate folder's manifest.
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Reads the manifest of the crate in `crate_directory`.
 ///
 /// # Errors
 ///
-/// Returns an error when the manifest cannot be read. A folder with no manifest
-/// has no package name and no build options, which is what a caller that walks
-/// folders wants.
+/// Returns an error when the manifest exists but cannot be read.
+///
+/// A folder with no manifest is not an error: the result is empty, because a
+/// caller that walks crate folders meets folders without one.
 pub fn read_manifest(crate_directory: &Path) -> io::Result<Manifest> {
-    let path = crate_directory.join(MANIFEST_FILE_NAME);
-    if !path.is_file() {
+    let manifest_path = crate_directory.join(MANIFEST_FILE_NAME);
+    if !manifest_path.is_file() {
         return Ok(Manifest::default());
     }
-    let text = fs::read_to_string(&path)?;
-    Ok(parse_manifest(&text))
+    let manifest_text = fs::read_to_string(&manifest_path)?;
+    Ok(parse_manifest(&manifest_text))
 }
 
-/// Reads the package name and the build options out of manifest text.
-pub fn parse_manifest(text: &str) -> Manifest {
+/// Reads the package name, the build options and the renderer tags out of
+/// manifest text.
+///
+/// # Panics
+///
+/// Panics when a build option line has its closing brace before its opening
+/// brace, as in `interpreter = }{`. The text between the two braces is used as
+/// a range, and that range is invalid when the closing brace comes first.
+pub fn parse_manifest(manifest_text: &str) -> Manifest {
     let mut manifest = Manifest::default();
-    let mut table = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    let mut current_table = String::new();
+    for line in manifest_text.lines() {
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
             continue;
         }
-        if line.starts_with('[') {
-            table = line.to_string();
+        if trimmed_line.starts_with('[') {
+            current_table = trimmed_line.to_string();
             continue;
         }
-        if table == PACKAGE_TABLE {
-            if let Some(value) = line.strip_prefix("name") {
-                if let Some(name) = inline_string(value) {
+        if current_table == PACKAGE_TABLE {
+            if let Some(name_assignment) = trimmed_line.strip_prefix("name") {
+                if let Some(name) = parse_quoted_name_value(name_assignment) {
                     manifest.package_name = Some(name);
                 }
             }
             continue;
         }
-        if table == BUILD_OPTIONS_TABLE {
-            if let Some((name, value)) = line.split_once('=') {
-                let name = name.trim();
-                if name.is_empty() {
+        if current_table == BUILD_OPTIONS_TABLE {
+            if let Some((option_name, option_assignment)) = trimmed_line.split_once('=') {
+                let option_name = option_name.trim();
+                if option_name.is_empty() {
                     continue;
                 }
                 manifest.build_options.push(BuildOption {
-                    name: name.to_string(),
-                    default: inline_bool(value, "default").unwrap_or(false),
-                    description: inline_string_field(value, "description").unwrap_or_default(),
+                    name: option_name.to_string(),
+                    default: parse_inline_bool_field(option_assignment, "default").unwrap_or(false),
+                    description: parse_inline_string_field(option_assignment, "description")
+                        .unwrap_or_default(),
                 });
             }
             continue;
         }
-        if table == PILL_METADATA_TABLE {
-            if let Some((name, value)) = line.split_once('=') {
-                match name.trim() {
-                    "renderer_data" => manifest.renderer_data = manifest_string(value),
-                    "renderer_target" => manifest.renderer_target = manifest_string(value),
+        if current_table == PILL_METADATA_TABLE {
+            if let Some((tag_name, tag_assignment)) = trimmed_line.split_once('=') {
+                match tag_name.trim() {
+                    "renderer_data" => {
+                        manifest.renderer_data = parse_quoted_tag_value(tag_assignment)
+                    }
+                    "renderer_target" => {
+                        manifest.renderer_target = parse_quoted_tag_value(tag_assignment)
+                    }
                     _ => {}
                 }
             }
@@ -136,54 +153,63 @@ pub fn parse_manifest(text: &str) -> Manifest {
     manifest
 }
 
-/// The string a metadata line holds, written with either quote.
-fn manifest_string(value: &str) -> Option<String> {
-    let value = value.trim();
-    let value = value.strip_prefix('=').map(str::trim).unwrap_or(value);
-    let quote = value
+/// Returns the quoted value after a metadata tag's `=`, written with either
+/// quote.
+fn parse_quoted_tag_value(tag_assignment: &str) -> Option<String> {
+    let assignment_text = tag_assignment.trim();
+    let quoted_text = assignment_text
+        .strip_prefix('=')
+        .map(str::trim)
+        .unwrap_or(assignment_text);
+    let quote_character = quoted_text
         .chars()
         .next()
-        .filter(|quote| *quote == '"' || *quote == '\'')?;
-    let rest = &value[quote.len_utf8()..];
-    let end = rest.find(quote)?;
-    Some(rest[..end].to_string())
+        .filter(|candidate_quote| *candidate_quote == '"' || *candidate_quote == '\'')?;
+    let text_after_quote = &quoted_text[quote_character.len_utf8()..];
+    let closing_quote_offset = text_after_quote.find(quote_character)?;
+    Some(text_after_quote[..closing_quote_offset].to_string())
 }
 
-/// The text a `key = "value"` line holds.
-fn inline_string(value: &str) -> Option<String> {
-    let value = value.trim();
-    let value = value.strip_prefix('=').map(str::trim).unwrap_or(value);
-    let value = value.strip_prefix('"')?;
-    let end = value.find('"')?;
-    Some(value[..end].to_string())
+/// Returns the quoted value after the `=` on a `key = "value"` line.
+fn parse_quoted_name_value(name_assignment: &str) -> Option<String> {
+    let assignment_text = name_assignment.trim();
+    let quoted_text = assignment_text
+        .strip_prefix('=')
+        .map(str::trim)
+        .unwrap_or(assignment_text);
+    let text_after_quote = quoted_text.strip_prefix('"')?;
+    let closing_quote_offset = text_after_quote.find('"')?;
+    Some(text_after_quote[..closing_quote_offset].to_string())
 }
 
-/// The string of `key = "text"` inside an inline table.
-fn inline_string_field(value: &str, key: &str) -> Option<String> {
-    let open = value.find('{')?;
-    let close = value.rfind('}')?;
-    for field in value[open + 1..close].split(',') {
-        let (field_key, field_value) = field.split_once('=')?;
-        if field_key.trim() != key {
+/// Returns the quoted text of `key = "text"` inside an inline table, or `None`
+/// when the table has no such key.
+fn parse_inline_string_field(inline_table: &str, wanted_field_name: &str) -> Option<String> {
+    let open_brace_offset = inline_table.find('{')?;
+    let close_brace_offset = inline_table.rfind('}')?;
+    for entry in inline_table[open_brace_offset + 1..close_brace_offset].split(',') {
+        let (entry_name, entry_assignment) = entry.split_once('=')?;
+        if entry_name.trim() != wanted_field_name {
             continue;
         }
-        let field_value = field_value.trim().strip_prefix('"')?;
-        let end = field_value.find('"')?;
-        return Some(field_value[..end].to_string());
+        let text_after_quote = entry_assignment.trim().strip_prefix('"')?;
+        let closing_quote_offset = text_after_quote.find('"')?;
+        return Some(text_after_quote[..closing_quote_offset].to_string());
     }
     None
 }
 
-/// The flag of `key = true` inside an inline table.
-fn inline_bool(value: &str, key: &str) -> Option<bool> {
-    let open = value.find('{')?;
-    let close = value.rfind('}')?;
-    for field in value[open + 1..close].split(',') {
-        let (field_key, field_value) = field.split_once('=')?;
-        if field_key.trim() != key {
+/// Returns the boolean written for `key` inside an inline table, or `None` when
+/// it is absent or not `true`/`false`.
+fn parse_inline_bool_field(inline_table: &str, wanted_field_name: &str) -> Option<bool> {
+    let open_brace_offset = inline_table.find('{')?;
+    let close_brace_offset = inline_table.rfind('}')?;
+    for entry in inline_table[open_brace_offset + 1..close_brace_offset].split(',') {
+        let (entry_name, entry_assignment) = entry.split_once('=')?;
+        if entry_name.trim() != wanted_field_name {
             continue;
         }
-        return match field_value.trim() {
+        return match entry_assignment.trim() {
             "true" => Some(true),
             "false" => Some(false),
             _ => None,

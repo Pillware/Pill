@@ -5,21 +5,22 @@
 //! - Reads the settings model's own vocabulary: the three timings, their
 //!   explanations, and the `enabled` switch every entry starts with.
 //! - Reads each entry a project's settings file can name: the entries the host
-//!   declares with [`ModuleSettingsSchema`], the modules that declare a
-//!   `#[derive(PillSettings)]` struct, and the build options a module's manifest
-//!   lists.
+//!   declares with
+//!   [`ModuleSettingsSchema`](pill_engine_core::ModuleSettingsSchema), the
+//!   modules that declare a `#[derive(PillSettings)]` struct, and the build
+//!   options a module's manifest lists.
 //! - Reads the project metadata keys and the two settings file names, which the
 //!   settings dump's header quotes.
 //!
 //! # Design
 //!
-//! An index is read the same way the `--list-settings` dump was always read:
-//! from the declarations, without compiling anything. A schema that a module
-//! compiles into its own artifact and a schema read here therefore describe one
-//! thing, and a test compares them for every module that does build.
+//! The index is read from the declarations themselves, without compiling
+//! anything. A module's schema is compiled into its own artifact from those
+//! same declarations, so the compiled schema and the index describe the same
+//! settings.
 //!
-//! Every setting is stored as an owned [`OwnedSettingSpec`] - the text the
-//! declaration wrote, parsed once - so the model's resolution can read the
+//! Every setting is stored as an owned [`OwnedSettingSpec`]: the text the
+//! declaration wrote, parsed once. The model's resolution can then read the
 //! index exactly as it reads a compiled schema.
 
 // Standard library
@@ -28,11 +29,9 @@ use std::io;
 use std::path::Path;
 
 // External crates
-// (none)
-
-// Current crate
 use pill_engine_core::{ApplyTiming, OwnedSettingSpec, OwnedSettingsSchema, SettingsValue};
 
+// Current crate
 use crate::manifest;
 use crate::source::{
     self, attribute_arguments, attribute_has, attribute_text, body_span, const_initializer,
@@ -76,8 +75,8 @@ pub const LOCAL_SETTINGS_FILE_CONSTANT: &str = "PROJECT_SETTINGS_LOCAL_FILE";
 /// setting.
 pub const ENVIRONMENT_VARIABLE_METHOD: &str = "environment_variable";
 
-/// The suffix every editor crate's package name carries; an editor crate is
-/// never listed under `modules:`.
+/// The suffix an editor crate's package name ends with. Editor crates are left
+/// out of the module list.
 pub const EDITOR_CRATE_SUFFIX: &str = "_editor";
 
 /// The extensions folder, below the workspace root.
@@ -86,10 +85,10 @@ const EXTENSIONS_DIRECTORY: &str = "extensions";
 /// The folder holding one extension's crates.
 const EXTENSION_MODULES_DIRECTORY: &str = "modules";
 
-/// The crate that is an extension itself.
+/// The folder holding an extension's runtime crate or crates.
 const EXTENSION_RUNTIME_DIRECTORY: &str = "runtime";
 
-/// The crate that holds an extension's editor part.
+/// The folder holding an extension's editor crate.
 const EXTENSION_EDITOR_DIRECTORY: &str = "editor";
 
 /// The names a Rust integer field can have.
@@ -110,7 +109,7 @@ const TEXT_TYPES: [&str; 4] = ["String", "str", "PathBuf", "Path"];
 /// What every setting declaration shares, read from the settings model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
-    /// Each timing's name by its variant, such as `Live` -> `live`.
+    /// The name each timing variant writes, such as `Live` -> `live`.
     pub timing_names: BTreeMap<String, String>,
     /// Each timing's explanation, in the order the enum declares the timings.
     pub timing_descriptions: Vec<(String, String)>,
@@ -208,36 +207,44 @@ impl SettingsIndex {
     /// Returns an error when a declaration the index starts from is missing or
     /// ambiguous.
     pub fn from_sources(repository_root: &Path, sources: &[RustSource]) -> Result<Self, ScanError> {
+        // Step 1: Read every part of the index from the sources.
         let facts = read_facts(sources)?;
         let mut schemas = read_schema_entries(sources, &facts)?;
         let (metadata_description, metadata) = read_metadata_keys(sources)?;
         let settings_file = text_constant(sources, SETTINGS_FILE_CONSTANT)?.0;
-        let local = text_constant(sources, LOCAL_SETTINGS_FILE_CONSTANT)?;
-        let local_settings_description =
-            documentation_summary(&documentation_lines(item_preamble(local.1, local.2)));
-        let environment = find_method(sources, SETTING_SPEC_TYPE, ENVIRONMENT_VARIABLE_METHOD)?;
+        let (local_settings_text, local_settings_source, local_settings_start) =
+            text_constant(sources, LOCAL_SETTINGS_FILE_CONSTANT)?;
+        let local_settings_description = documentation_summary(&documentation_lines(
+            item_preamble(local_settings_source, local_settings_start),
+        ));
+        let (environment_method_source, environment_method_start, _) =
+            find_method(sources, SETTING_SPEC_TYPE, ENVIRONMENT_VARIABLE_METHOD)?;
         let environment_variable_description = documentation_summary(&documentation_lines(
-            item_preamble(environment.0, environment.1),
+            item_preamble(environment_method_source, environment_method_start),
         ));
         let (mut modules, enabled_only_modules) =
             read_module_entries(repository_root, sources, &facts)?;
-        // A module may declare its schema as a constant instead of deriving it -
-        // the software renderer's profile settings are lists and tables the
-        // derive cannot spell. Such a schema is that module's entry, not a
-        // fourth host entry: merge it with the crate's own contribution (its
-        // manifest build options) and list the entry once.
-        for entry in std::mem::take(&mut schemas) {
-            match modules.iter_mut().find(|module| module.name == entry.name) {
+        // Step 2: A module may declare its schema as a constant instead of
+        // deriving it, because the derive writes one scalar per field and the
+        // software renderer's profile has lists and a table. That schema is the
+        // module's entry, not a host entry. Merge it with what the crate already
+        // contributes (derived settings and manifest build options) and list the
+        // entry once.
+        for schema_entry in std::mem::take(&mut schemas) {
+            match modules
+                .iter_mut()
+                .find(|module| module.name == schema_entry.name)
+            {
                 Some(module) => {
-                    let contributed: Vec<OwnedSettingSpec> =
+                    let contributed_settings: Vec<OwnedSettingSpec> =
                         module.settings.drain(..).skip(1).collect();
-                    module.settings = entry.settings;
-                    module.settings.extend(contributed);
-                    if !entry.description.is_empty() {
-                        module.description = entry.description;
+                    module.settings = schema_entry.settings;
+                    module.settings.extend(contributed_settings);
+                    if !schema_entry.description.is_empty() {
+                        module.description = schema_entry.description;
                     }
                 }
-                None => schemas.push(entry),
+                None => schemas.push(schema_entry),
             }
         }
         Ok(Self {
@@ -248,7 +255,7 @@ impl SettingsIndex {
             modules,
             enabled_only_modules,
             settings_file,
-            local_settings_file: local.0,
+            local_settings_file: local_settings_text,
             local_settings_description,
             environment_variable_description,
         })
@@ -269,13 +276,13 @@ impl SettingsIndex {
     }
 }
 
-/// An index failure as the error a caller reads.
+/// Turns a scan failure into the invalid-data error that `read` returns.
 fn declaration_error(error: ScanError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.message)
 }
 
 // =============================================================================
-// Facts
+// Reading the facts
 // =============================================================================
 
 /// Reads the timings and the `enabled` switch from the settings model.
@@ -309,16 +316,16 @@ pub fn read_facts(sources: &[RustSource]) -> Result<Facts, ScanError> {
         default_timing,
         enabled: OwnedSettingSpec::new("", "enabled", SettingsValue::Bool(false), ""),
     };
-    let enabled = read_specs(
+    let enabled_specs = read_specs(
         &enabled_source.code()[body.0..body.1],
         SpecConstructor::SelfNew,
         &facts,
         sources,
     )?;
-    let [enabled] = <[OwnedSettingSpec; 1]>::try_from(enabled).map_err(|specs| {
+    let [enabled] = <[OwnedSettingSpec; 1]>::try_from(enabled_specs).map_err(|built_settings| {
         ScanError::new(format!(
             "`SettingSpec::enabled` builds {} settings",
-            specs.len()
+            built_settings.len()
         ))
     })?;
     facts.enabled = enabled;
@@ -330,10 +337,10 @@ fn read_timing_names(sources: &[RustSource]) -> Result<BTreeMap<String, String>,
     let (method_source, _, method_end) = find_method(sources, TIMING_ENUM, "as_str")?;
     let body = body_span(method_source.code(), method_end)?;
     let text = &method_source.code()[body.0..body.1];
-    let mut names = BTreeMap::new();
+    let mut timing_names_by_variant = BTreeMap::new();
     let mut position = 0;
-    while let Some(found) = find_text(text, position, "ApplyTiming::") {
-        let after = &text[found + "ApplyTiming::".len()..];
+    while let Some(found_at) = find_text(text, position, "ApplyTiming::") {
+        let after = &text[found_at + "ApplyTiming::".len()..];
         let variant_length: usize = after
             .chars()
             .take_while(|character| source::is_name_character(*character))
@@ -341,24 +348,24 @@ fn read_timing_names(sources: &[RustSource]) -> Result<BTreeMap<String, String>,
             .sum();
         let variant = after[..variant_length].to_string();
         let rest = &after[variant_length..];
-        let Some(arrow) = rest.find("=>") else {
+        let Some(arrow_offset) = rest.find("=>") else {
             break;
         };
-        let value_start = found + "ApplyTiming::".len() + variant_length + arrow + 2;
+        let value_start = found_at + "ApplyTiming::".len() + variant_length + arrow_offset + 2;
         let trimmed = text[value_start..].trim_start();
         let value_length = trimmed.find(',').unwrap_or(trimmed.len());
         match string_value(&trimmed[..value_length]) {
             Ok(name) => {
-                names.insert(variant, name);
+                timing_names_by_variant.insert(variant, name);
             }
             Err(_) => break,
         }
         position = value_start + 1;
     }
-    if names.is_empty() {
+    if timing_names_by_variant.is_empty() {
         return Err(ScanError::new("`ApplyTiming::as_str` names no timing"));
     }
-    Ok(names)
+    Ok(timing_names_by_variant)
 }
 
 /// The timing variant `SettingSpec::new` gives a plain declaration.
@@ -366,26 +373,27 @@ fn default_timing_variant(sources: &[RustSource]) -> Result<String, ScanError> {
     let (constructor, _, end) = find_method(sources, SETTING_SPEC_TYPE, "new")?;
     let body = body_span(constructor.code(), end)?;
     let text = &constructor.code()[body.0..body.1];
-    let Some(timing) = find_word(text, 0, "timing") else {
+    let Some(timing_word_start) = find_word(text, 0, "timing") else {
         return Err(ScanError::new("`SettingSpec::new` sets no timing"));
     };
-    let Some(value) = find_text(text, timing, "ApplyTiming::") else {
+    let Some(timing_start) = find_text(text, timing_word_start, "ApplyTiming::") else {
         return Err(ScanError::new("`SettingSpec::new` sets no timing"));
     };
-    let after = &text[value + "ApplyTiming::".len()..];
-    let length: usize = after
+    let after = &text[timing_start + "ApplyTiming::".len()..];
+    let variant_length: usize = after
         .chars()
         .take_while(|character| source::is_name_character(*character))
         .map(char::len_utf8)
         .sum();
-    Ok(after[..length].to_string())
+    Ok(after[..variant_length].to_string())
 }
 
 // =============================================================================
 // Declarations
 // =============================================================================
 
-/// A Rust declaration: the file it is in and where its name ends.
+/// A Rust declaration: the file it is in, where it starts and where its name
+/// ends.
 type Declaration<'a> = (&'a RustSource, usize, usize);
 
 /// The one definition of `keyword name`.
@@ -395,10 +403,10 @@ fn unique_definition<'a>(
     name: &str,
 ) -> Result<Declaration<'a>, ScanError> {
     let definitions = definitions(sources, keyword, name);
-    let [definition] = <[Declaration; 1]>::try_from(definitions).map_err(|found| {
+    let [definition] = <[Declaration; 1]>::try_from(definitions).map_err(|found_definitions| {
         ScanError::new(format!(
             "expected one `{keyword} {name}` in the Rust sources, found {}",
-            found.len()
+            found_definitions.len()
         ))
     })?;
     Ok(definition)
@@ -406,16 +414,16 @@ fn unique_definition<'a>(
 
 /// Every definition of `keyword name`, in source order.
 fn definitions<'a>(sources: &'a [RustSource], keyword: &str, name: &str) -> Vec<Declaration<'a>> {
-    let mut found = Vec::new();
+    let mut found_definitions = Vec::new();
     for source in sources {
         let code = source.code();
         let mut position = 0;
         while let Some((start, end)) = find_keyword_name(code, position, keyword, name) {
-            found.push((source, start, end));
+            found_definitions.push((source, start, end));
             position = end;
         }
     }
-    found
+    found_definitions
 }
 
 /// The one `impl Type { fn name }` block's method.
@@ -424,7 +432,7 @@ fn find_method<'a>(
     type_name: &str,
     method_name: &str,
 ) -> Result<Declaration<'a>, ScanError> {
-    let mut found = Vec::new();
+    let mut found_methods = Vec::new();
     for source in sources {
         let code = source.code();
         let mut position = 0;
@@ -436,15 +444,15 @@ fn find_method<'a>(
             if let Some((start, end)) =
                 find_keyword_name(&code[..body.1], body.0, "fn", method_name)
             {
-                found.push((source, start, end));
+                found_methods.push((source, start, end));
             }
             position = body.1;
         }
     }
-    let [method] = <[Declaration; 1]>::try_from(found).map_err(|found| {
+    let [method] = <[Declaration; 1]>::try_from(found_methods).map_err(|found_methods| {
         ScanError::new(format!(
             "expected one `{type_name}::{method_name}`, found {}",
-            found.len()
+            found_methods.len()
         ))
     })?;
     Ok(method)
@@ -467,23 +475,23 @@ fn read_specs(
     facts: &Facts,
     sources: &[RustSource],
 ) -> Result<Vec<OwnedSettingSpec>, ScanError> {
-    let mut specs = Vec::new();
+    let mut setting_specs = Vec::new();
     let mut position = 0;
-    while let Some((open, enabled)) = next_constructor(text, position, constructor) {
+    while let Some((open, is_enabled)) = next_constructor(text, position, constructor) {
         let close = source::matching_close(text, open)?;
-        let mut spec = if enabled {
+        let mut setting_spec = if is_enabled {
             facts.enabled.clone()
         } else {
             read_spec_arguments(&text[open + 1..close], facts, sources)?
         };
-        position = apply_builders(text, close + 1, &mut spec, facts)?;
-        specs.push(spec);
+        position = apply_setting_builders(text, close + 1, &mut setting_spec, facts)?;
+        setting_specs.push(setting_spec);
     }
-    Ok(specs)
+    Ok(setting_specs)
 }
 
-/// The next setting constructor in `text`: its opening parenthesis and whether
-/// it is the `enabled` switch.
+/// The next setting constructor in `text`, with the position of its opening
+/// parenthesis and whether it is the `enabled` switch.
 fn next_constructor(
     text: &str,
     from: usize,
@@ -491,21 +499,22 @@ fn next_constructor(
 ) -> Option<(usize, bool)> {
     match constructor {
         SpecConstructor::SettingSpec => {
-            let new = source::find_code_text(text, from, "SettingSpec::new(").map(|at| (at, false));
-            let enabled =
+            let new_call =
+                source::find_code_text(text, from, "SettingSpec::new(").map(|at| (at, false));
+            let enabled_call =
                 source::find_code_text(text, from, "SettingSpec::enabled(").map(|at| (at, true));
-            [new, enabled]
+            [new_call, enabled_call]
                 .into_iter()
                 .flatten()
                 .min_by_key(|(at, _)| *at)
-                .map(|(at, enabled)| {
-                    let open = at
-                        + if enabled {
+                .map(|(at, is_enabled)| {
+                    let open_paren = at
+                        + if is_enabled {
                             "SettingSpec::enabled".len()
                         } else {
                             "SettingSpec::new".len()
                         };
-                    (open, enabled)
+                    (open_paren, is_enabled)
                 })
         }
         SpecConstructor::SelfNew => source::find_code_text(text, from, "Self::new(")
@@ -522,10 +531,10 @@ fn read_spec_arguments(
 ) -> Result<OwnedSettingSpec, ScanError> {
     let arguments = split_top_level(arguments_text, false);
     let [group, key, default, description] =
-        <[String; 4]>::try_from(arguments).map_err(|found| {
+        <[String; 4]>::try_from(arguments).map_err(|found_arguments| {
             ScanError::new(format!(
                 "a setting constructor takes four arguments, found {}",
-                found.len()
+                found_arguments.len()
             ))
         })?;
     Ok(OwnedSettingSpec {
@@ -540,12 +549,12 @@ fn read_spec_arguments(
     })
 }
 
-/// Applies the builder calls chained after a constructor, and returns the
-/// position after them.
-fn apply_builders(
+/// Applies the builder calls chained after a setting constructor, and returns
+/// the position after them.
+fn apply_setting_builders(
     text: &str,
     from: usize,
-    spec: &mut OwnedSettingSpec,
+    setting_spec: &mut OwnedSettingSpec,
     facts: &Facts,
 ) -> Result<usize, ScanError> {
     let mut cursor = from;
@@ -568,20 +577,20 @@ fn apply_builders(
         }
         let open = text.len() - after_name.len();
         let close = source::matching_close(text, open)?;
-        let arguments = &text[open + 1..close];
+        let arguments_text = &text[open + 1..close];
         match name {
             "with_timing" => {
-                let variant = arguments.rsplit("::").next().unwrap_or(arguments);
-                spec.timing = facts.timing(variant);
+                let variant = arguments_text.rsplit("::").next().unwrap_or(arguments_text);
+                setting_spec.timing = facts.timing(variant);
             }
             "with_range" => {
-                let bounds = split_top_level(arguments, false);
-                spec.minimum = bounds.first().and_then(|bound| number(bound));
-                spec.maximum = bounds.get(1).and_then(|bound| number(bound));
+                let bounds = split_top_level(arguments_text, false);
+                setting_spec.minimum = bounds.first().and_then(|bound| number(bound));
+                setting_spec.maximum = bounds.get(1).and_then(|bound| number(bound));
             }
-            "with_minimum" => spec.minimum = number(arguments),
-            "with_maximum" => spec.maximum = number(arguments),
-            "with_board_only" => spec.board_only = true,
+            "with_minimum" => setting_spec.minimum = number(arguments_text),
+            "with_maximum" => setting_spec.maximum = number(arguments_text),
+            "with_board_only" => setting_spec.board_only = true,
             _ => {}
         }
         cursor = close + 1;
@@ -614,27 +623,30 @@ fn setting_default(expression: &str, sources: &[RustSource]) -> Result<SettingsV
         .take_while(|character| source::is_name_character(*character))
         .collect();
     let arguments = rest[variant.len()..].trim();
-    let arguments = arguments
+    let variant_arguments = arguments
         .strip_prefix('(')
         .and_then(|arguments| arguments.strip_suffix(')'))
         .unwrap_or("")
         .trim();
     match variant.as_str() {
-        "Bool" => Ok(SettingsValue::Bool(arguments == "true")),
-        "Integer" => integer_value(arguments, sources),
-        "Float" => float_value(arguments, sources),
-        "Text" => Ok(SettingsValue::Text(text_value(arguments, sources)?)),
+        "Bool" => Ok(SettingsValue::Bool(variant_arguments == "true")),
+        "Integer" => integer_value(variant_arguments, sources),
+        "Float" => float_value(variant_arguments, sources),
+        "Text" => Ok(SettingsValue::Text(text_value(variant_arguments, sources)?)),
         "List" => {
-            let items = arguments.strip_prefix('&').unwrap_or(arguments).trim();
-            let items = items
+            let list_text = variant_arguments
+                .strip_prefix('&')
+                .unwrap_or(variant_arguments)
+                .trim();
+            let list_contents = list_text
                 .strip_prefix('[')
-                .and_then(|items| items.strip_suffix(']'))
-                .unwrap_or(items);
-            let mut values = Vec::new();
-            for item in split_top_level(items, false) {
-                values.push(SettingsValue::Text(text_value(&item, sources)?));
+                .and_then(|inside_brackets| inside_brackets.strip_suffix(']'))
+                .unwrap_or(list_text);
+            let mut list_values = Vec::new();
+            for item in split_top_level(list_contents, false) {
+                list_values.push(SettingsValue::Text(text_value(&item, sources)?));
             }
-            Ok(SettingsValue::List(values))
+            Ok(SettingsValue::List(list_values))
         }
         "EmptyTable" => Ok(SettingsValue::Table(BTreeMap::new())),
         other => Err(ScanError::new(format!(
@@ -671,13 +683,13 @@ fn float_value(expression: &str, sources: &[RustSource]) -> Result<SettingsValue
         .map_err(|_| ScanError::new(format!("`{constant:?}` is not a number")))
 }
 
-/// The last segment of a path such as `crate::constants::ENABLED_KEY`.
+/// The last segment of a path such as `pill_engine_core::ENABLED_KEY`.
 fn last_segment(expression: &str) -> &str {
     expression.rsplit("::").next().unwrap_or(expression).trim()
 }
 
-/// The text an expression stands for: a string literal, or the name of a text
-/// constant the sources declare.
+/// The text an expression stands for. It is either a string literal or the
+/// name of a text constant the sources declare.
 fn text_value(expression: &str, sources: &[RustSource]) -> Result<String, ScanError> {
     let expression = expression.trim();
     let is_path = !expression.is_empty()
@@ -696,30 +708,34 @@ fn text_constant<'a>(
     name: &str,
 ) -> Result<(String, &'a RustSource, usize), ScanError> {
     let definitions = definitions(sources, "const", name);
-    let mut values = Vec::new();
+    let mut constant_values = Vec::new();
     for (source, _, end) in &definitions {
         let initializer = const_initializer(source.code(), *end)?;
-        values.push(string_value(&initializer)?);
+        constant_values.push(string_value(&initializer)?);
     }
-    let Some(first) = values.first().cloned() else {
+    let Some(first_constant_value) = constant_values.first().cloned() else {
         return Err(ScanError::new(format!(
             "`const {name}` is declared nowhere"
         )));
     };
-    if values.iter().any(|value| *value != first) {
+    if constant_values
+        .iter()
+        .any(|constant_value| *constant_value != first_constant_value)
+    {
         return Err(ScanError::new(format!(
-            "`const {name}` holds more than one text: {values:?}"
+            "`const {name}` holds more than one text: {constant_values:?}"
         )));
     }
     let (source, start, _) = definitions[0];
-    Ok((first, source, start))
+    Ok((first_constant_value, source, start))
 }
 
 // =============================================================================
 // Entries
 // =============================================================================
 
-/// Every entry a `ModuleSettingsSchema::new("...", &[...])` declares.
+/// Reads the entries that `ModuleSettingsSchema::new("...", &[...])` calls
+/// declare.
 ///
 /// # Errors
 ///
@@ -728,43 +744,50 @@ pub fn read_schema_entries(
     sources: &[RustSource],
     facts: &Facts,
 ) -> Result<Vec<IndexEntry>, ScanError> {
-    let mut entries = Vec::new();
+    let mut schema_entries = Vec::new();
     for source in sources {
         let code = source.code();
         let mut position = 0;
-        while let Some(found) = source::find_code_text(code, position, SCHEMA_CONSTRUCTOR) {
-            position = found + SCHEMA_CONSTRUCTOR.len();
-            // Only a literal first argument declares an entry; the derive's
-            // macro body names a placeholder there.
+        while let Some(found_at) = source::find_code_text(code, position, SCHEMA_CONSTRUCTOR) {
+            position = found_at + SCHEMA_CONSTRUCTOR.len();
+            // Only a string literal as the first argument declares an entry.
+            // The derive's own body passes a macro variable there, so a derived
+            // struct is read from its declaration instead.
             if !code[position..].trim_start().starts_with('"') {
                 continue;
             }
             let open = position - 1;
             let close = source::matching_close(code, open)?;
             let arguments = split_top_level(&code[open + 1..close], false);
-            let [name, settings] = <[String; 2]>::try_from(arguments).map_err(|found| {
-                ScanError::new(format!(
-                    "{}: a schema takes a name and its settings, found {} arguments",
-                    source.path.display(),
-                    found.len()
-                ))
-            })?;
-            let declared = read_specs(&settings, SpecConstructor::SettingSpec, facts, sources)?;
-            entries.push(IndexEntry {
+            let [name, settings_arguments] =
+                <[String; 2]>::try_from(arguments).map_err(|found_arguments| {
+                    ScanError::new(format!(
+                        "{}: a schema takes a name and its settings, found {} arguments",
+                        source.path.display(),
+                        found_arguments.len()
+                    ))
+                })?;
+            let declared_settings = read_specs(
+                &settings_arguments,
+                SpecConstructor::SettingSpec,
+                facts,
+                sources,
+            )?;
+            schema_entries.push(IndexEntry {
                 name: string_value(&name)?,
                 description: documentation_summary(&documentation_lines(item_preamble(
-                    source, found,
+                    source, found_at,
                 ))),
-                settings: declared,
+                settings: declared_settings,
                 renderer_data: None,
                 renderer_target: None,
             });
         }
     }
-    Ok(entries)
+    Ok(schema_entries)
 }
 
-/// Every `#[derive(PillSettings)]` struct: its module, its summary and its
+/// Reads every `#[derive(PillSettings)]` struct: its module, its summary and its
 /// settings, `enabled` first and one per field after it.
 ///
 /// # Errors
@@ -775,19 +798,19 @@ pub fn read_derived_entries(
     sources: &[RustSource],
     facts: &Facts,
 ) -> Result<Vec<IndexEntry>, ScanError> {
-    let mut entries = Vec::new();
+    let mut derived_entries = Vec::new();
     for source in sources {
         let code = source.code();
         let mut position = 0;
-        while let Some(derive) = source::find_code_text(code, position, "#[derive(") {
-            let Ok(derive_close) = source::matching_close(code, derive + 1) else {
-                position = derive + 1;
+        while let Some(derive_start) = source::find_code_text(code, position, "#[derive(") {
+            let Ok(derive_close) = source::matching_close(code, derive_start + 1) else {
+                position = derive_start + 1;
                 continue;
             };
             position = derive_close + 1;
-            let derive_body = code[derive + "#[derive(".len()..derive_close].trim_end();
-            let derive_body = derive_body.strip_suffix(')').unwrap_or(derive_body);
-            let derives = split_top_level(derive_body, false);
+            let derive_body = code[derive_start + "#[derive(".len()..derive_close].trim_end();
+            let derive_names_text = derive_body.strip_suffix(')').unwrap_or(derive_body);
+            let derives = split_top_level(derive_names_text, false);
             if !derives.iter().any(|name| name == SETTINGS_DERIVE) {
                 continue;
             }
@@ -820,59 +843,60 @@ pub fn read_derived_entries(
             };
             let struct_group = attribute_text(&struct_attributes, "group").unwrap_or("");
             let body = body_span(code, name_end)?;
-            let mut settings = vec![facts.enabled.clone()];
+            let mut declared_settings = vec![facts.enabled.clone()];
             for member in read_members(source, body) {
-                let values = attribute_arguments(&member.attributes, SETTINGS_ATTRIBUTE);
-                settings.push(field_setting(
+                let field_attributes = attribute_arguments(&member.attributes, SETTINGS_ATTRIBUTE);
+                declared_settings.push(field_setting(
                     &member,
-                    &values,
+                    &field_attributes,
                     struct_group,
                     facts,
                     sources,
                 )?);
             }
-            entries.push(IndexEntry {
+            derived_entries.push(IndexEntry {
                 name: module.to_string(),
                 description: documentation_summary(&documentation_lines(item_preamble(
-                    source, derive,
+                    source,
+                    derive_start,
                 ))),
-                settings,
+                settings: declared_settings,
                 renderer_data: None,
                 renderer_target: None,
             });
         }
     }
-    Ok(entries)
+    Ok(derived_entries)
 }
 
 /// One field of a settings struct as the setting it declares.
 fn field_setting(
     member: &source::Member,
-    values: &Attributes,
+    field_attributes: &Attributes,
     struct_group: &str,
     facts: &Facts,
     sources: &[RustSource],
 ) -> Result<OwnedSettingSpec, ScanError> {
-    let timing = attribute_text(values, "timing")
+    let timing = attribute_text(field_attributes, "timing")
         .and_then(ApplyTiming::parse)
         .unwrap_or(facts.default_timing);
     Ok(OwnedSettingSpec {
-        group: attribute_text(values, "group")
+        group: attribute_text(field_attributes, "group")
             .unwrap_or(struct_group)
             .to_string(),
         key: member.name.clone(),
         default: field_default(
             &member.type_text,
-            attribute_text(values, "default"),
+            attribute_text(field_attributes, "default"),
             sources,
         )?,
-        description: attribute_text(values, "description")
+        description: attribute_text(field_attributes, "description")
             .unwrap_or("")
             .to_string(),
-        minimum: attribute_text(values, "min").and_then(number),
-        maximum: attribute_text(values, "max").and_then(number),
+        minimum: attribute_text(field_attributes, "min").and_then(number),
+        maximum: attribute_text(field_attributes, "max").and_then(number),
         timing,
-        board_only: attribute_has(values, "capability"),
+        board_only: attribute_has(field_attributes, "capability"),
     })
 }
 
@@ -880,24 +904,26 @@ fn field_setting(
 /// writes, or the zero value of its type.
 fn field_default(
     field_type: &str,
-    written: Option<&str>,
+    written_default: Option<&str>,
     sources: &[RustSource],
 ) -> Result<SettingsValue, ScanError> {
     let type_name = last_segment(field_type);
     if TEXT_TYPES.contains(&type_name) {
-        return Ok(SettingsValue::Text(written.unwrap_or("").to_string()));
+        return Ok(SettingsValue::Text(
+            written_default.unwrap_or("").to_string(),
+        ));
     }
     match type_name {
-        "bool" => Ok(SettingsValue::Bool(match written {
-            Some(written) => written.trim() == "true",
+        "bool" => Ok(SettingsValue::Bool(match written_default {
+            Some(written_text) => written_text.trim() == "true",
             None => false,
         })),
-        _ if INTEGER_TYPES.contains(&type_name) => match written {
-            Some(written) => integer_value(written, sources),
+        _ if INTEGER_TYPES.contains(&type_name) => match written_default {
+            Some(written_text) => integer_value(written_text, sources),
             None => Ok(SettingsValue::Integer(0)),
         },
-        _ if FLOAT_TYPES.contains(&type_name) => match written {
-            Some(written) => float_value(written, sources),
+        _ if FLOAT_TYPES.contains(&type_name) => match written_default {
+            Some(written_text) => float_value(written_text, sources),
             None => Ok(SettingsValue::Float(0.0)),
         },
         other => Err(ScanError::new(format!(
@@ -906,8 +932,8 @@ fn field_default(
     }
 }
 
-/// The project metadata keys with the descriptions their constant holds, and
-/// the constant's own summary.
+/// Reads the project metadata keys with the descriptions their constant holds,
+/// and the constant's own summary.
 ///
 /// # Errors
 ///
@@ -918,12 +944,12 @@ pub fn read_metadata_keys(
     let (source, start, end) = unique_definition(sources, "const", METADATA_CONSTANT)?;
     let description = documentation_summary(&documentation_lines(item_preamble(source, start)));
     let initializer = const_initializer(source.code(), end)?;
-    let items = initializer
+    let key_list_text = initializer
         .strip_prefix('[')
-        .and_then(|items| items.strip_suffix(']'))
+        .and_then(|inside_brackets| inside_brackets.strip_suffix(']'))
         .unwrap_or(&initializer);
     let mut keys = Vec::new();
-    for item in split_top_level(items, false) {
+    for item in split_top_level(key_list_text, false) {
         if !item.starts_with("ProjectMetadataKey") {
             continue;
         }
@@ -931,10 +957,10 @@ pub fn read_metadata_keys(
         let key = fields
             .get("key")
             .ok_or_else(|| ScanError::new("a project metadata key has no `key`"))?;
-        let description = fields
+        let key_description = fields
             .get("description")
             .ok_or_else(|| ScanError::new("a project metadata key has no `description`"))?;
-        keys.push((string_value(key)?, string_value(description)?));
+        keys.push((string_value(key)?, string_value(key_description)?));
     }
     Ok((description, keys))
 }
@@ -943,11 +969,13 @@ pub fn read_metadata_keys(
 // Modules
 // =============================================================================
 
-/// The modules a project can list, and the ones that declare only `enabled`.
+/// Reads every module a project can list, and the ones that declare only
+/// `enabled`.
 ///
-/// A module is any runtime or editor crate of any extension; the settings it
-/// declares come from its `PillSettings` struct and from its manifest's build
-/// options.
+/// A module is a runtime crate of an extension, with the settings its
+/// `PillSettings` struct declares and the build options its manifest lists. An
+/// extension's editor crate is not a module, because its package name ends with
+/// `_editor`.
 ///
 /// # Errors
 ///
@@ -958,12 +986,14 @@ pub fn read_module_entries(
     sources: &[RustSource],
     facts: &Facts,
 ) -> Result<(Vec<IndexEntry>, Vec<String>), ScanError> {
-    let crates = extension_crates(&repository_root.join(source::WORKSPACE_DIRECTORY))
+    // Step 1: List every crate of every extension, each with the switch every
+    // entry starts with.
+    let crate_folders = extension_crates(&repository_root.join(source::WORKSPACE_DIRECTORY))
         .map_err(|error| ScanError::new(format!("reading the extensions: {error}")))?;
     let mut modules: Vec<(String, IndexEntry)> = Vec::new();
-    for (name, directory) in &crates {
-        let manifest = manifest::read_manifest(directory)
-            .map_err(|error| ScanError::new(format!("reading {directory:?}: {error}")))?;
+    for (name, crate_directory) in &crate_folders {
+        let manifest = manifest::read_manifest(crate_directory)
+            .map_err(|error| ScanError::new(format!("reading {crate_directory:?}: {error}")))?;
         modules.push((
             name.clone(),
             IndexEntry {
@@ -975,40 +1005,53 @@ pub fn read_module_entries(
             },
         ));
     }
-    for derived in read_derived_entries(sources, facts)? {
-        match modules.iter_mut().find(|(name, _)| *name == derived.name) {
-            Some((_, entry)) => {
-                if entry.description.is_empty() {
-                    entry.description = derived.description;
+    // Step 2: Add the settings each module's `PillSettings` struct declares.
+    for derived_entry in read_derived_entries(sources, facts)? {
+        match modules
+            .iter_mut()
+            .find(|(crate_name, _)| *crate_name == derived_entry.name)
+        {
+            Some((_, module_entry)) => {
+                if module_entry.description.is_empty() {
+                    module_entry.description = derived_entry.description;
                 }
-                entry.settings.extend(derived.settings.into_iter().skip(1));
+                module_entry
+                    .settings
+                    .extend(derived_entry.settings.into_iter().skip(1));
             }
-            None => modules.push((derived.name.clone(), derived)),
+            None => modules.push((derived_entry.name.clone(), derived_entry)),
         }
     }
-    for (name, directory) in &crates {
-        let manifest = manifest::read_manifest(directory)
-            .map_err(|error| ScanError::new(format!("reading {directory:?}: {error}")))?;
-        if manifest.build_options.is_empty() {
+    // Step 3: Add the build options each manifest declares.
+    for (name, crate_directory) in &crate_folders {
+        let build_manifest = manifest::read_manifest(crate_directory)
+            .map_err(|error| ScanError::new(format!("reading {crate_directory:?}: {error}")))?;
+        if build_manifest.build_options.is_empty() {
             continue;
         }
-        if let Some((_, entry)) = modules.iter_mut().find(|(module, _)| module == name) {
-            for option in manifest.build_options {
-                entry.settings.push(build_option_setting(option, facts));
+        if let Some((_, module_entry)) = modules
+            .iter_mut()
+            .find(|(crate_name, _)| crate_name == name)
+        {
+            for build_option in build_manifest.build_options {
+                module_entry
+                    .settings
+                    .push(build_option_setting(build_option, facts));
             }
         }
     }
-    let mut with_settings = Vec::new();
-    let mut enabled_only = Vec::new();
-    for (name, entry) in modules {
-        if entry.settings.len() > 1 {
-            with_settings.push(entry);
+    // Step 4: Split out the modules whose only setting is the switch.
+    let mut modules_with_settings = Vec::new();
+    let mut enabled_only_modules = Vec::new();
+    for (name, module_entry) in modules {
+        if module_entry.settings.len() > 1 {
+            modules_with_settings.push(module_entry);
         } else {
-            enabled_only.push(name);
+            enabled_only_modules.push(name);
         }
     }
-    enabled_only.sort();
-    Ok((with_settings, enabled_only))
+    enabled_only_modules.sort();
+    Ok((modules_with_settings, enabled_only_modules))
 }
 
 /// One manifest build option as the setting it declares.
@@ -1025,72 +1068,73 @@ fn build_option_setting(option: manifest::BuildOption, facts: &Facts) -> OwnedSe
     }
 }
 
-/// Every runtime and editor crate of every extension, with its folder, in path
-/// order.
+/// Every crate of every extension that the index can list, with its folder, in
+/// path order.
 fn extension_crates(workspace_root: &Path) -> io::Result<Vec<(String, std::path::PathBuf)>> {
-    let extensions = workspace_root.join(EXTENSIONS_DIRECTORY);
-    let mut crates = Vec::new();
-    for folder in sorted_directories(&extensions)? {
-        let modules = folder.join(EXTENSION_MODULES_DIRECTORY);
-        if !modules.is_dir() {
+    let extensions_directory = workspace_root.join(EXTENSIONS_DIRECTORY);
+    let mut crate_folders = Vec::new();
+    for folder in sorted_directories(&extensions_directory)? {
+        let modules_directory = folder.join(EXTENSION_MODULES_DIRECTORY);
+        if !modules_directory.is_dir() {
             // A group folder: its children are extension folders.
             for child in sorted_directories(&folder)? {
-                add_extension_crates(&child, &mut crates)?;
+                add_extension_crates(&child, &mut crate_folders)?;
             }
             continue;
         }
-        add_extension_crates(&folder, &mut crates)?;
+        add_extension_crates(&folder, &mut crate_folders)?;
     }
-    Ok(crates)
+    Ok(crate_folders)
 }
 
-/// Adds one extension's runtime and editor crates, skipping the ones an editor
-/// frontend names and the ones that are not crates at all.
+/// Adds one extension's runtime crates and its editor crate to `crate_folders`,
+/// skipping folders that hold no crate and editor crates, whose package names
+/// end with `_editor`.
 fn add_extension_crates(
-    extension: &Path,
-    crates: &mut Vec<(String, std::path::PathBuf)>,
+    extension_directory: &Path,
+    crate_folders: &mut Vec<(String, std::path::PathBuf)>,
 ) -> io::Result<()> {
-    let modules = extension.join(EXTENSION_MODULES_DIRECTORY);
-    let runtime = modules.join(EXTENSION_RUNTIME_DIRECTORY);
-    let mut runtime_crates = Vec::new();
-    if package_name(&runtime)?.is_some() {
-        runtime_crates.push(runtime.clone());
+    let modules_directory = extension_directory.join(EXTENSION_MODULES_DIRECTORY);
+    let runtime_directory = modules_directory.join(EXTENSION_RUNTIME_DIRECTORY);
+    let mut extension_crate_folders = Vec::new();
+    if package_name(&runtime_directory)?.is_some() {
+        extension_crate_folders.push(runtime_directory.clone());
     } else {
-        for child in sorted_directories(&runtime)? {
+        for child in sorted_directories(&runtime_directory)? {
             if package_name(&child)?.is_some() {
-                runtime_crates.push(child);
+                extension_crate_folders.push(child);
             }
         }
     }
-    let editor = modules.join(EXTENSION_EDITOR_DIRECTORY);
-    if package_name(&editor)?.is_some() {
-        runtime_crates.push(editor);
+    let editor_directory = modules_directory.join(EXTENSION_EDITOR_DIRECTORY);
+    if package_name(&editor_directory)?.is_some() {
+        extension_crate_folders.push(editor_directory);
     }
-    for directory in runtime_crates {
-        let Some(name) = package_name(&directory)? else {
+    for crate_directory in extension_crate_folders {
+        let Some(name) = package_name(&crate_directory)? else {
             continue;
         };
         if name.ends_with(EDITOR_CRATE_SUFFIX) {
             continue;
         }
-        crates.push((name, directory));
+        crate_folders.push((name, crate_directory));
     }
     Ok(())
 }
 
 /// A crate folder's package name, when its manifest declares one.
-fn package_name(directory: &Path) -> io::Result<Option<String>> {
-    Ok(manifest::read_manifest(directory)?.package_name)
+fn package_name(crate_directory: &Path) -> io::Result<Option<String>> {
+    Ok(manifest::read_manifest(crate_directory)?.package_name)
 }
 
-/// The subdirectories of `directory`, in path order, skipping the ones a
-/// workspace keeps for itself.
-fn sorted_directories(directory: &Path) -> io::Result<Vec<std::path::PathBuf>> {
-    if !directory.is_dir() {
+/// The subdirectories of `parent_directory`, in path order, skipping names that
+/// start with `_` or `.`.
+fn sorted_directories(parent_directory: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    if !parent_directory.is_dir() {
         return Ok(Vec::new());
     }
-    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(directory)?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+    let mut directories: Vec<std::path::PathBuf> = std::fs::read_dir(parent_directory)?
+        .filter_map(|directory_entry| directory_entry.ok().map(|entry| entry.path()))
         .filter(|path| path.is_dir())
         .filter(|path| {
             !path
@@ -1099,8 +1143,8 @@ fn sorted_directories(directory: &Path) -> io::Result<Vec<std::path::PathBuf>> {
                 .is_some_and(|name| name.starts_with('_') || name.starts_with('.'))
         })
         .collect();
-    entries.sort();
-    Ok(entries)
+    directories.sort();
+    Ok(directories)
 }
 
 // =============================================================================
@@ -1140,12 +1184,12 @@ mod tests {
     #[test]
     fn the_host_entries_are_read_in_source_order() {
         let index = checkout();
-        let names: Vec<&str> = index
+        let entry_names: Vec<&str> = index
             .schemas
             .iter()
             .map(|entry| entry.name.as_str())
             .collect();
-        assert_eq!(names, ["host", "engine", "editor"]);
+        assert_eq!(entry_names, ["host", "engine", "editor"]);
         let engine = &index.schemas[1];
         let scene = engine
             .settings
@@ -1275,8 +1319,8 @@ mod tag_tests {
 
     #[test]
     fn a_renderer_is_known_by_its_manifest_tags() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let index = SettingsIndex::read(&root).expect("the checkout reads");
+        let repository_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let index = SettingsIndex::read(&repository_root).expect("the checkout reads");
         let renderer = index
             .modules
             .iter()

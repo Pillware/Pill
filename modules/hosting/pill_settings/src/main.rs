@@ -1,4 +1,5 @@
-//! `pill_settings`: the settings index, and one project's settings resolved.
+//! The `pill_settings` command line: the settings index, and one project's
+//! settings resolved.
 //!
 //! # Responsibilities
 //!
@@ -7,14 +8,15 @@
 //! - `resolve` prints one project's resolved values with the source each came
 //!   from, as text or as JSON.
 //! - `baked` prints that resolution as the JSON a shipping bundle carries.
-//! - Finds the checkout it reads from, so the tools can run it from any folder.
+//! - `profile` prints the render profile one build draws with, as JSON.
+//! - Finds the checkout it reads from, so the tool runs from any folder.
 //!
 //! # Design
 //!
-//! The tool is a thin command line over the library: `list` renders the index
+//! The tool is a thin command line over the library: `list` renders the index,
 //! and `resolve` hands the engine's own resolution the documents a project
 //! wrote. A caller that needs a value in its own code links the library
-//! instead of starting this binary, which is why the CLI keeps no logic of its
+//! instead of starting this binary, so the tool holds no settings logic of its
 //! own.
 
 // Standard library
@@ -35,7 +37,8 @@ use pill_settings::resolve::{
 // Usage
 // =============================================================================
 
-/// What the command line says, when it cannot be run.
+/// The help text: the commands the tool takes, the options each one accepts,
+/// and what each one prints.
 const USAGE: &str = "\
 usage:
   pill_settings list
@@ -56,60 +59,78 @@ literal and the capability check read; a build that names no board has none.";
 // Arguments
 // =============================================================================
 
-/// One command line, read.
+/// The command and the options one command line named.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Arguments {
     command: String,
-    project: Option<PathBuf>,
+    project_directory: Option<PathBuf>,
     build_target: Option<String>,
-    local: bool,
-    json: bool,
+    read_local: bool,
+    as_json: bool,
 }
 
 impl Arguments {
-    /// Reads the command line, refusing what it cannot run.
+    /// Reads the options out of a command line, then checks them against its
+    /// command.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the command line holds no command; when
+    /// `--project` or `--build-target` has no value after it; when an option
+    /// the tool does not take appears; when `list` is given a project, a build
+    /// target or `--local`; when `resolve`, `baked` or `profile` has no
+    /// `--project`; or when the first word is not a command.
     fn parse(arguments: &[String]) -> Result<Self, String> {
         let Some(command) = arguments.first() else {
             return Err("no command".to_string());
         };
-        let mut parsed = Self {
+        let mut parsed_arguments = Self {
             command: command.clone(),
             ..Self::default()
         };
-        let mut rest = arguments[1..].iter();
-        while let Some(argument) = rest.next() {
+        // Step 1: the options, each of which may take a value.
+        let mut remaining_arguments = arguments[1..].iter();
+        while let Some(argument) = remaining_arguments.next() {
             match argument.as_str() {
                 "--project" => {
-                    let value = rest
+                    let project_directory_text = remaining_arguments
                         .next()
                         .ok_or_else(|| "`--project` needs a folder".to_string())?;
-                    parsed.project = Some(PathBuf::from(value));
+                    parsed_arguments.project_directory =
+                        Some(PathBuf::from(project_directory_text));
                 }
                 "--build-target" => {
-                    let value = rest
+                    let build_target_text = remaining_arguments
                         .next()
                         .ok_or_else(|| "`--build-target` needs a target".to_string())?;
-                    parsed.build_target = Some(value.clone());
+                    parsed_arguments.build_target = Some(build_target_text.clone());
                 }
-                "--local" => parsed.local = true,
-                "--json" => parsed.json = true,
+                "--local" => parsed_arguments.read_local = true,
+                "--json" => parsed_arguments.as_json = true,
                 other => return Err(format!("`{other}` is not an option this tool takes")),
             }
         }
-        match parsed.command.as_str() {
+        // Step 2: the command decides which options it needs.
+        match parsed_arguments.command.as_str() {
             "list" => {
-                if parsed.project.is_some() || parsed.build_target.is_some() || parsed.local {
+                if parsed_arguments.project_directory.is_some()
+                    || parsed_arguments.build_target.is_some()
+                    || parsed_arguments.read_local
+                {
                     return Err("`list` takes no project and no build target".to_string());
                 }
             }
             "resolve" | "baked" | "profile" => {
-                if parsed.project.is_none() {
-                    return Err(format!("`{}` needs `--project <dir>`", parsed.command));
+                if parsed_arguments.project_directory.is_none() {
+                    return Err(format!(
+                        "`{}` needs `--project <dir>`",
+                        parsed_arguments.command
+                    ));
                 }
             }
             other => return Err(format!("`{other}` is not a command")),
         }
-        Ok(parsed)
+        Ok(parsed_arguments)
     }
 }
 
@@ -128,8 +149,16 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs one command.
+/// Runs the command line: `--help` prints the help text, and every other
+/// command line is parsed and run.
+///
+/// # Errors
+///
+/// Returns the refusal from `Arguments::parse`, with the help text appended,
+/// the message from finding the repository root or reading the settings index,
+/// or whatever the chosen command reports.
 fn run(arguments: &[String]) -> Result<(), String> {
+    // Step 1: the help request, which needs no command.
     if arguments
         .iter()
         .any(|argument| argument == "--help" || argument == "-h")
@@ -137,30 +166,39 @@ fn run(arguments: &[String]) -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     }
-    let arguments = Arguments::parse(arguments).map_err(|message| format!("{message}\n{USAGE}"))?;
-    let root = pill_settings::repository_root()?;
-    let index = SettingsIndex::read(&root).map_err(|error| error.to_string())?;
-    match arguments.command.as_str() {
+    // Step 2: the command line, read into a command and its options.
+    let parsed_arguments =
+        Arguments::parse(arguments).map_err(|message| format!("{message}\n{USAGE}"))?;
+    // Step 3: the index every command reads, then the command itself.
+    let repository_root = pill_settings::repository_root()?;
+    let settings_index =
+        SettingsIndex::read(&repository_root).map_err(|error| error.to_string())?;
+    match parsed_arguments.command.as_str() {
         "list" => {
-            print!("{}", list::render(&index));
+            print!("{}", list::render(&settings_index));
             Ok(())
         }
-        "resolve" => resolve(&root, &index, &arguments),
-        "baked" => baked(&root, &index, &arguments),
-        "profile" => profile(&root, &index, &arguments),
+        "resolve" => print_resolution(&repository_root, &settings_index, &parsed_arguments),
+        "baked" => print_baked_settings(&repository_root, &settings_index, &parsed_arguments),
+        "profile" => print_profile(&repository_root, &settings_index, &parsed_arguments),
         other => Err(format!("`{other}` is not a command")),
     }
 }
 
-/// Resolves the project the command line names.
-fn resolved(
-    root: &Path,
-    index: &SettingsIndex,
+/// Builds the request the command line describes and resolves it.
+///
+/// # Errors
+///
+/// Returns a message when the project folder holds no settings file, when the
+/// `--build-target` text does not parse, or when the resolution fails.
+fn resolve_from_arguments(
+    repository_root: &Path,
+    settings_index: &SettingsIndex,
     arguments: &Arguments,
 ) -> Result<Resolution, String> {
-    let project = require_project(
+    let project_directory = require_project(
         arguments
-            .project
+            .project_directory
             .as_deref()
             .ok_or_else(|| format!("`{}` needs `--project <dir>`", arguments.command))?,
     )
@@ -170,19 +208,29 @@ fn resolved(
         None => None,
     };
     resolve_project(
-        root,
-        index,
+        repository_root,
+        settings_index,
         &ResolveRequest {
-            project_directory: project,
+            project_directory,
             build_target,
-            read_local: arguments.local,
+            read_local: arguments.read_local,
         },
     )
 }
 
-/// Prints the profile the build draws with, as JSON.
-fn profile(root: &Path, index: &SettingsIndex, arguments: &Arguments) -> Result<(), String> {
-    let resolution = resolved(root, index, arguments)?;
+/// Prints one build's render profile as JSON, and its warnings on stderr.
+///
+/// # Errors
+///
+/// Returns a message when the resolution fails; when the build names no board,
+/// because a build without a board has no render profile; or when its
+/// `max_resolution` is not a `[width, height]` pair.
+fn print_profile(
+    repository_root: &Path,
+    settings_index: &SettingsIndex,
+    arguments: &Arguments,
+) -> Result<(), String> {
+    let resolution = resolve_from_arguments(repository_root, settings_index, arguments)?;
     println!("{}", profile_json(&resolution)?);
     for diagnostic in resolution.settings.diagnostics() {
         eprintln!("warning: {diagnostic}");
@@ -192,12 +240,23 @@ fn profile(root: &Path, index: &SettingsIndex, arguments: &Arguments) -> Result<
 
 /// Prints the resolution a shipping bundle carries, as JSON.
 ///
-/// A shipped build has no settings files, so this is the only place a project's
-/// values reach it. Anything the resolution reported stops the build here rather
-/// than shipping a value nobody used: a shipped artifact with a key it ignored
-/// is a bug its owner would find on the device instead.
-fn baked(root: &Path, index: &SettingsIndex, arguments: &Arguments) -> Result<(), String> {
-    let resolution = resolved(root, index, arguments)?;
+/// A shipped build has no settings file, so this is the only way a project's
+/// values reach it. Any diagnostic stops the run before the JSON is printed, so
+/// a shipped artifact never carries a value that nothing used. A key a shipped
+/// build ignored would be a bug that only shows up on the device.
+///
+/// # Errors
+///
+/// Returns a message when the resolution fails, when it reported any
+/// diagnostic, or when the settings cannot be written as JSON.
+fn print_baked_settings(
+    repository_root: &Path,
+    settings_index: &SettingsIndex,
+    arguments: &Arguments,
+) -> Result<(), String> {
+    // Step 1: resolve, so the diagnostics are known before anything is printed.
+    let resolution = resolve_from_arguments(repository_root, settings_index, arguments)?;
+    // Step 2: refuse the build when the resolution reported anything.
     let diagnostics = resolution.settings.diagnostics();
     if !diagnostics.is_empty() {
         for diagnostic in diagnostics {
@@ -208,18 +267,30 @@ fn baked(root: &Path, index: &SettingsIndex, arguments: &Arguments) -> Result<()
             diagnostics.len()
         ));
     }
-    let settings =
+    // Step 3: the settings the bundle carries, as JSON.
+    let baked_settings =
         BakedSettings::from_resolved(&resolution.settings, arguments.build_target.as_deref());
-    let json = settings.to_json()?;
-    println!("{json}");
+    let json_text = baked_settings.to_json()?;
+    println!("{json_text}");
     Ok(())
 }
 
-/// Resolves the project the command line names and prints the result.
-fn resolve(root: &Path, index: &SettingsIndex, arguments: &Arguments) -> Result<(), String> {
-    let resolution = resolved(root, index, arguments)?;
-    if arguments.json {
-        println!("{}", json(&resolution));
+/// Prints one project's values and the source of each, as text or as JSON.
+///
+/// # Errors
+///
+/// Returns a message when the resolution fails, and prints nothing in that
+/// case.
+fn print_resolution(
+    repository_root: &Path,
+    settings_index: &SettingsIndex,
+    arguments: &Arguments,
+) -> Result<(), String> {
+    // Step 1: resolve the project before printing anything.
+    let resolution = resolve_from_arguments(repository_root, settings_index, arguments)?;
+    // Step 2: the report, as JSON when the command asked for it.
+    if arguments.as_json {
+        println!("{}", to_json_text(&resolution));
         return Ok(());
     }
     if let Some(board) = &resolution.board {
@@ -241,20 +312,24 @@ fn resolve(root: &Path, index: &SettingsIndex, arguments: &Arguments) -> Result<
             pill_settings::resolve::source_text(&value.source)
         );
     }
+    // Step 3: the warnings, on stderr, so the report on stdout stays clean.
     for diagnostic in resolution.settings.diagnostics() {
         eprintln!("warning: {diagnostic}");
     }
     Ok(())
 }
 
-/// The resolution as JSON, which is what a script reads.
-fn json(resolution: &pill_settings::resolve::Resolution) -> String {
-    let mut values = serde_json::Map::new();
+/// Builds the JSON report a script reads.
+///
+/// The report holds the build's board, triple, chip and renderer, every setting
+/// with the source it came from, and the diagnostics.
+fn to_json_text(resolution: &pill_settings::resolve::Resolution) -> String {
+    let mut settings_by_path = serde_json::Map::new();
     for (path, resolved) in resolution.settings.all_values() {
-        values.insert(
+        settings_by_path.insert(
             path,
             serde_json::json!({
-                "value": json_value(&resolved.value),
+                "value": to_json_value(&resolved.value),
                 "source": resolved.source.describe(),
             }),
         );
@@ -270,28 +345,28 @@ fn json(resolution: &pill_settings::resolve::Resolution) -> String {
         "triple": resolution.triple,
         "chip": resolution.chip,
         "renderer": resolution.renderer,
-        "settings": values,
+        "settings": settings_by_path,
         "diagnostics": diagnostics,
     });
     serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// One resolved value as JSON.
-fn json_value(value: &SettingsValue) -> serde_json::Value {
-    match value {
-        SettingsValue::Bool(flag) => serde_json::Value::Bool(*flag),
+/// Converts one settings value into JSON.
+fn to_json_value(settings_value: &SettingsValue) -> serde_json::Value {
+    match settings_value {
+        SettingsValue::Bool(boolean) => serde_json::Value::Bool(*boolean),
         SettingsValue::Integer(integer) => serde_json::Value::from(*integer),
         SettingsValue::Float(float) => serde_json::Value::from(*float),
         SettingsValue::Text(text) => serde_json::Value::String(text.clone()),
         SettingsValue::List(items) => {
-            serde_json::Value::Array(items.iter().map(json_value).collect())
+            serde_json::Value::Array(items.iter().map(to_json_value).collect())
         }
         SettingsValue::Table(table) => {
-            let mut object = serde_json::Map::new();
+            let mut table_json = serde_json::Map::new();
             for (key, value) in table {
-                object.insert(key.clone(), json_value(value));
+                table_json.insert(key.clone(), to_json_value(value));
             }
-            serde_json::Value::Object(object)
+            serde_json::Value::Object(table_json)
         }
     }
 }
