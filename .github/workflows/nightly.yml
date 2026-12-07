@@ -3,7 +3,7 @@
 # per-commit checks. Every run's log is uploaded so the comparison scripts in
 # devops/benchmarks/ have durable output to read.
 #
-# Requirements on the runner: Rust stable (cargo), Python 3, and the .NET 8
+# Requirements on the runner: Rust stable (cargo), Python 3, and the .NET 10
 # SDK that the C# runtime compiles against.
 name: Nightly hot reload + benchmarks
 
@@ -33,7 +33,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
       - name: Build the standalone host
         working-directory: modules
         run: cargo build -p pill_standalone --features rendering
@@ -57,4 +57,81 @@ jobs:
         with:
           name: hot-reload-logs
           path: "*.log"
+          if-no-files-found: ignore
+
+  mac-smoke:
+    # Builds the editor and both host postures on macOS, then starts the
+    # headless example and waits for a heartbeat with its 256 tickers.
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      SLANG_VERSION: v2025.24
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: modules
+
+      - name: Install slangc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          download="$RUNNER_TEMP/slang-download"
+          dest="$RUNNER_TOOL_CACHE/slang"
+          gh release download "$SLANG_VERSION" --repo shader-slang/slang \
+            --pattern '*-macos-aarch64.zip' --dir "$download"
+          unzip -q "$(ls "$download"/*.zip | head -n 1)" -d "$dest"
+          echo "$dest/bin" >> "$GITHUB_PATH"
+
+      - name: Verify slangc
+        run: slangc -v
+
+      - name: Build editor
+        working-directory: modules
+        run: cargo build -p pill_editor
+
+      - name: Build standalone (rendering)
+        working-directory: modules
+        run: cargo build -p pill_standalone --features rendering
+
+      - name: Build standalone (headless)
+        # Built last so target/debug/pill_standalone is the headless binary.
+        working-directory: modules
+        run: cargo build -p pill_standalone
+
+      - name: Smoke run headless_rust
+        working-directory: modules
+        run: |
+          # The host links libstd dynamically; a direct run (unlike `cargo run`)
+          # must point the loader at the toolchain's libstd folder.
+          DYLD_LIBRARY_PATH="$(rustc --print target-libdir)" \
+            PROJECT_PATH="$GITHUB_WORKSPACE/examples/headless/headless_rust" \
+            ./target/debug/pill_standalone > headless.log 2>&1 &
+          pid=$!
+          status=1
+          for _ in $(seq 1 180); do
+            if grep -q 'Heartbeat .*entity_count=256' headless.log; then
+              status=0
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "host exited before reporting"
+              break
+            fi
+            sleep 1
+          done
+          kill "$pid" 2>/dev/null || true
+          tail -n 40 headless.log
+          exit "$status"
+
+      - name: Upload headless log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-smoke-headless-log
+          path: modules/headless.log
           if-no-files-found: ignore

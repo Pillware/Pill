@@ -44,7 +44,9 @@ use crate::generated_members::{
     materialize_host_project_member, prune_stale_host_module_wrappers,
     prune_stale_project_editor_wrappers, resolve_project_editor_crate, WrapperTarget,
 };
-use crate::project_settings::{EditorSettings, ProjectSettings, PROJECT_SETTINGS_FILE};
+use crate::project_settings::{
+    EditorSettings, ProjectSettings, ScopeProfilingSettings, PROJECT_SETTINGS_FILE,
+};
 
 // =============================================================================
 // Constants
@@ -72,7 +74,7 @@ const CSHARP_RUNTIME_ASSEMBLY_NAME: &str = "csharp_runtime";
 const CSHARP_RUNTIME_PROJECT_SUBDIRECTORY: &str = "csharp/pill_csharp_runtime";
 
 /// Target framework the managed project and the runtime are built for.
-const CSHARP_TARGET_FRAMEWORK: &str = "net8.0";
+const CSHARP_TARGET_FRAMEWORK: &str = "net10.0";
 
 /// Opt-in variable selecting the MSBuild configuration of the managed project
 /// build: `Release` (the default) or `Debug`.
@@ -101,12 +103,12 @@ pub(crate) const CSHARP_COMPILER_ASSEMBLY_NAME: &str = "pill_csharp_compiler";
 
 /// Workspace-relative output directory of the in-process C# compiler.
 pub(crate) const CSHARP_COMPILER_OUTPUT_SUBDIRECTORY: &str =
-    "csharp/pill_csharp_compiler/bin/Release/net8.0";
+    "csharp/pill_csharp_compiler/bin/Release/net10.0";
 
 /// Workspace-relative MSBuild file that captures a project's compiler command
 /// line, injected into a managed project's build.
 pub(crate) const CSHARP_COMPILER_ARGUMENTS_TARGETS: &str =
-    "csharp/pill_csharp_compiler/build/PillCaptureCompilerArgs.targets";
+    "csharp/pill_csharp_compiler/PillCaptureCompilerArgs.targets";
 
 /// File the capture target writes inside a managed project's `obj` directory.
 ///
@@ -114,6 +116,13 @@ pub(crate) const CSHARP_COMPILER_ARGUMENTS_TARGETS: &str =
 /// MSBuild derives the directory from the project it builds, and the host
 /// derives the same path from the project's output directory.
 pub(crate) const CSHARP_COMPILER_ARGUMENTS_FILE: &str = "pill_compiler_args.rsp";
+
+/// Workspace-relative directory holding the in-process compiler's sources.
+pub(crate) const CSHARP_COMPILER_SOURCE_DIRECTORY: &str = "csharp/pill_csharp_compiler/src";
+
+/// Workspace-relative file holding the one Roslyn version the compiler and the
+/// components it loads are built against.
+pub(crate) const CSHARP_ROSLYN_PROPS: &str = "csharp/Roslyn.props";
 
 /// Workspace-relative directory holding one folder per extension.
 ///
@@ -622,6 +631,11 @@ pub struct HostConfig {
     /// `None` for `renderer: none`. It is the first module that loads.
     pub renderer_data: Option<String>,
 
+    /// The settings' `engine.scope_profiling:` table: the level scope
+    /// profiling records for every zone, and the per-module targets applied
+    /// after it. `None` leaves the recorder off and Tracy's own gate alone.
+    pub scope_profiling: Option<ScopeProfilingSettings>,
+
     /// The project's `res` directory, which asset paths are relative to;
     /// `None` when the configuration was not read from a project directory.
     pub asset_directory: Option<PathBuf>,
@@ -882,6 +896,8 @@ impl HostConfig {
         }
         prune_stale_host_module_wrappers(&workspace_root, &kept_wrappers);
 
+        let scope_profiling = settings.scope_profiling().validate(&settings_path)?;
+
         Ok(Self {
             name: project_name,
             project_directory: Some(project_directory),
@@ -896,6 +912,7 @@ impl HostConfig {
             renderer_data: renderer
                 .as_ref()
                 .map(|selection| selection.data_crate.clone()),
+            scope_profiling,
             asset_directory: Some(project_root.join(PROJECT_ASSET_DIRECTORY)),
             project_editor,
             settings,
@@ -1272,6 +1289,7 @@ impl From<ProjectModuleConfig> for HostConfig {
             first_load_optional: Vec::new(),
             renderer: None,
             renderer_data: None,
+            scope_profiling: None,
             asset_directory: None,
             project_editor: None,
             settings: ProjectSettings::default(),
@@ -1954,6 +1972,7 @@ fn declares_dependency(table: &Table, crate_name: &str) -> bool {
 /// path dependency needs no host change. `skip_packages` names crates the host
 /// already watches as modules of their own, so their sources must not also
 /// trigger a reload of a second module.
+#[cfg(feature = "rendering")]
 pub(crate) fn linked_crate_source_directories(
     workspace_root: &Path,
     crate_directory: &str,
@@ -2012,6 +2031,7 @@ pub(crate) fn linked_crate_source_directories(
 ///
 /// A path dependency may be a table, an inline table, renamed through
 /// `package = "..."`, or a plain version string that links nothing.
+#[cfg(feature = "rendering")]
 fn path_dependency(dependency_key: &str, dependency_item: &Item) -> Option<(String, String)> {
     let (package, dependency_path) = match dependency_item {
         Item::Value(Value::InlineTable(inline_table)) => (
@@ -2420,9 +2440,9 @@ serde = { version = "1", features = ["derive"] }
             build_environment: Vec::new(),
             backend: ProjectModuleBackend::CSharp(CSharpModuleConfig::new(
                 "csharp_runtime",
-                "csharp/pill_csharp_runtime/bin/Release/net8.0",
+                "csharp/pill_csharp_runtime/bin/Release/net10.0",
                 "project_cs",
-                "project_cs/bin/Release/net8.0",
+                "project_cs/bin/Release/net10.0",
             )),
         }
     }

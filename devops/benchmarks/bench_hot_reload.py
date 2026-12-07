@@ -7,12 +7,13 @@ REQUIREMENTS
   - The Rust toolchain on PATH (the host is built before it is measured)
 
 DESCRIPTION
-    Starts the development host on the native test project and applies real,
-    reversible source edits - the same edit points the hot reload suites use -
-    timing each one from the moment the file is written:
+    Starts the development host on the minimal scene benchmark project and
+    applies real, reversible source edits, timing each one from the moment the
+    file is written:
 
-      project_reload   a constant in the project's `src/lib.rs` (alternating
-                       200 and 150), timed to the reload's total line
+      project_reload   the cube's spin rate in the project's `src/lib.rs`
+                       (alternating 0.6 and 0.5), timed to the reload's total
+                       line
       module_reload    `pill_spline`'s sample offset, timed to the module's
                        "extension hot reload complete" line
       cascade          the same module edit, timed to the cascaded project
@@ -81,7 +82,8 @@ BUILD_STARTED_PATTERN = re.compile(r"building (extension|project module)")
 MODULE_COMPLETE_TOKEN = "extension hot reload complete"
 # A module edit's transaction ends with the cascaded project reload's total.
 CASCADE_TOTAL_PATTERN = re.compile(r"Total cascaded reload duration")
-# The extension whose edit the module case times; the native project embeds it.
+# The extension whose edit the module case times; the minimal scene project
+# loads it and depends on its crate, so the edit cascades into a project reload.
 SPLINE_MODULE = "pill_spline"
 CASE_NAMES = ("project_reload", "module_reload")
 
@@ -163,13 +165,25 @@ class EditPoint:
             self.path.write_bytes(self.original)
 
 
-def _toggle_threshold(content: str) -> str:
-    """Flips the native project's `THRESHOLD` between 200 and 150."""
-    if "const THRESHOLD: u64 = 200;" in content:
-        return content.replace("const THRESHOLD: u64 = 200;", "const THRESHOLD: u64 = 150;", 1)
-    if "const THRESHOLD: u64 = 150;" in content:
-        return content.replace("const THRESHOLD: u64 = 150;", "const THRESHOLD: u64 = 200;", 1)
-    raise BenchmarkFailure("the native project's `const THRESHOLD: u64` line is not 200 or 150")
+# The project's edit point: the spin rate line, in its two alternating forms.
+SPIN_RATES_LINES = (
+    "pub const SPIN_RATES_RADIANS_PER_SECOND: [f32; 3] = [0.6, 1.0, 0.3];",
+    "pub const SPIN_RATES_RADIANS_PER_SECOND: [f32; 3] = [0.5, 1.0, 0.3];",
+)
+
+
+def _toggle_spin_rate(content: str) -> str:
+    """Moves the minimal scene's X spin rate between 0.6 and 0.5.
+
+    The edit changes behaviour only, never a component's shape, so the reload
+    takes the ordinary path rather than a schema migration.
+    """
+    first_line, second_line = SPIN_RATES_LINES
+    if first_line in content:
+        return content.replace(first_line, second_line, 1)
+    if second_line in content:
+        return content.replace(second_line, first_line, 1)
+    raise BenchmarkFailure("the minimal scene project's `SPIN_RATES_RADIANS_PER_SECOND` line is not in either form")
 
 
 def _bump_spline_offset(content: str) -> str:
@@ -391,7 +405,7 @@ def _run_module_reload(
 
 def run(context: runner.BenchmarkContext) -> None:
     """Starts the host once and runs each requested case `repetitions` times."""
-    from core.projects import NATIVE_PROJECT_LIB_RS, NATIVE_PROJECT_ROOT
+    from core.projects import MINIMAL_SCENE_PROJECT_LIB_RS, MINIMAL_SCENE_PROJECT_ROOT
 
     arguments = context.arguments
     recorder = context.recorder
@@ -399,21 +413,21 @@ def run(context: runner.BenchmarkContext) -> None:
     unknown = [name for name in cases if name not in CASE_NAMES]
     if unknown:
         raise BenchmarkFailure(f"unknown case(s) {', '.join(unknown)}; known: {', '.join(CASE_NAMES)}")
-    project_package = NATIVE_PROJECT_ROOT.name
+    project_package = MINIMAL_SCENE_PROJECT_ROOT.name
     spline_source = MODULES_ROOT / "extensions" / "pill_spline" / "modules" / "runtime" / "src" / "component.rs"
     edit_points = {
-        "project_reload": EditPoint(NATIVE_PROJECT_LIB_RS, _toggle_threshold),
+        "project_reload": EditPoint(MINIMAL_SCENE_PROJECT_LIB_RS, _toggle_spin_rate),
         "module_reload": EditPoint(spline_source, _bump_spline_offset),
     }
     case_runners = {"project_reload": _run_project_reload, "module_reload": _run_module_reload}
-    recorder.parameter("project", repository_relative(NATIVE_PROJECT_ROOT))
+    recorder.parameter("project", repository_relative(MINIMAL_SCENE_PROJECT_ROOT))
     recorder.parameter("cases", cases)
     recorder.parameter("settle_seconds", arguments.settle_seconds)
     recorder.parameter("function_hot_patching", False)
     recorder.note("Wall times run from the edited file's write, so they include the file watcher's latency.")
 
     environment = host_environment(
-        NATIVE_PROJECT_ROOT,
+        MINIMAL_SCENE_PROJECT_ROOT,
         extra={"PILL__HOST__FUNCTION_HOT_PATCHING": "0", "PILL_CARGO_TIMINGS": "1"},
     )
     for edit_point in edit_points.values():
@@ -429,7 +443,7 @@ def run(context: runner.BenchmarkContext) -> None:
             else:
                 context.step("building the host")
                 binary = build_package("pill_standalone", echo=context.verbose)
-            context.step("starting the host on the native test project")
+            context.step("starting the host on the minimal scene project")
             with TimedProcess([str(binary)], MODULES_ROOT, environment, echo=context.verbose) as process:
                 process.wait_for(STARTUP_TOKEN, context.timeout(STARTUP_TIMEOUT_SECONDS), description="the project loop")
                 # The settle lets the startup's watchers come up before the first edit.

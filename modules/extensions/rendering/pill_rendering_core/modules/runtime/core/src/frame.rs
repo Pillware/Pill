@@ -476,6 +476,7 @@ pub fn update_frame(
             .collect(),
     };
     if frame.chain_source.as_ref() != Some(&chain_source) {
+        let _passes_zone = pill_core::profile_scope!("frame: resolve passes");
         frame.passes = resolve_passes(assets, input.pipeline);
         frame.append_passes = resolve_append_passes(assets, input.append_pipelines);
         frame.chain_source = Some(chain_source);
@@ -496,8 +497,11 @@ pub fn update_frame(
     frame.outlines = input.outlines;
     frame.snapshot_requests = input.snapshot_requests;
 
+    let instances_zone = pill_core::profile_scope!("frame: collect instances");
     frame.instances.clear();
     collect_instances(assets, drawables, &mut frame.instances);
+    instances_zone.text(format_args!("{} instances", frame.instances.len()));
+    drop(instances_zone);
 
     if fill_light_block(
         &mut frame.lights,
@@ -510,6 +514,7 @@ pub fn update_frame(
 
     // Step 3: Choose a camera for each surface, and the surfaces the editor
     // draws on.
+    let cameras_zone = pill_core::profile_scope!("frame: cameras");
     let world_cameras: Vec<(Entity, CameraComponent, TransformComponent)> =
         cameras.into_iter().collect();
     // A binding for the primary surface chooses its camera outright. Without
@@ -567,6 +572,7 @@ pub fn update_frame(
         .surface_cameras
         .map(pill_renderer_api::editor::editor_view_surfaces)
         .unwrap_or_default();
+    drop(cameras_zone);
 
     // Step 4: Publish the frame's UI.
     // The frame's UI comes from the world's only producer. When a producer did

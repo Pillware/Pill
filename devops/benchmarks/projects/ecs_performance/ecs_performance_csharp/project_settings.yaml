@@ -1,0 +1,25 @@
+# The benchmarks' ECS load, managed: one hundred thousand pills drifting through
+# a curl noise field, watched through a free flying camera.
+#
+# The managed twin of `ecs_performance_rust`: the same field and the same
+# camera, written against the C# scripting surface. Its `res` holds the same
+# cube model, drawn with the same default material.
+
+name: "ECS Performance (C#)"
+build_binary_name: "EcsPerformanceCsharp"
+version: "0.1.0"
+description: "The benchmarks' ECS load: a curl noise field of one hundred thousand pills, in C#."
+
+modules:
+  pill_rendering:
+    enabled: true
+  pill_renderer:
+    enabled: true
+
+host:
+  logging:
+    targets:
+      engine::rendering: info
+
+engine:
+  debug_draw: true

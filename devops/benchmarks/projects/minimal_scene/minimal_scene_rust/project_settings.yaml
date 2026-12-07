@@ -1,0 +1,26 @@
+# The benchmarks' minimal drawn scene: one cube whose mesh and material are
+# files under `res`, one camera, one light, spinning.
+#
+# The startup, build and hot reload benchmarks run here, so a measurement is the
+# engine's own cost rather than a scene's. Its sibling `minimal_scene_csharp`
+# draws the same scene from the same files.
+#
+# The rendering data crate and the GPU renderer are two entries: the data crate
+# carries the components the scene names, and the renderer draws them. An
+# entry nobody lists is off, so both are listed.
+
+name: "Minimal Scene"
+build_binary_name: "MinimalSceneRust"
+version: "0.1.0"
+description: "The benchmarks' minimal scene: a spinning cube whose mesh and material are files under res."
+
+modules:
+  pill_rendering:
+    enabled: true
+  pill_renderer:
+    enabled: true
+  # Nothing in the scene uses it. The hot reload benchmark edits this module,
+  # and the project also depends on the crate in `Cargo.toml`, so the edit
+  # reloads the module and then cascades into a project reload.
+  pill_spline:
+    enabled: true

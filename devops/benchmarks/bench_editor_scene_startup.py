@@ -43,7 +43,7 @@ USAGE
 
 EXAMPLE USAGE
     python devops/benchmarks/bench_editor_scene_startup.py
-    python devops/benchmarks/bench_editor_scene_startup.py --project examples/cube/cube_rust
+    python devops/benchmarks/bench_editor_scene_startup.py --project devops/benchmarks/projects/minimal_scene/minimal_scene_csharp
     python devops/benchmarks/pill_lab.py run editor_scene_startup --compare-to previous
 
 --- SCRIPT ---
@@ -95,7 +95,10 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
     startup_log_tokens,
 )
 
-DEFAULT_PROJECT = "devops/tests/projects/native"
+# Shared devops code: the project catalogue the suites read too.
+from core.projects import MINIMAL_SCENE_PROJECT_ROOT  # noqa: E402
+
+DEFAULT_PROJECT = repository_relative(MINIMAL_SCENE_PROJECT_ROOT)
 
 # The editor's first scene view logs its renderer surface id when it attaches.
 SCENE_SURFACE_ATTACHED_PATTERN = re.compile(r"\[editor\] scene surface attached.*surface=(\d+)")
@@ -501,7 +504,7 @@ DEFINITION = runner.BenchmarkDefinition(
     default_repetitions=5,
     example_usage=(
         "python devops/benchmarks/bench_editor_scene_startup.py",
-        "python devops/benchmarks/bench_editor_scene_startup.py --project examples/cube/cube_rust",
+        "python devops/benchmarks/bench_editor_scene_startup.py --project devops/benchmarks/projects/minimal_scene/minimal_scene_csharp",
     ),
 )
 

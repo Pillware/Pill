@@ -110,3 +110,41 @@ jobs:
         # failing check, not only the first.
         run: python devops/ci_cd/verify.py --keep-going --quick
 
+
+  web-size:
+    # Builds the headless example for the browser and fails when its wasm
+    # outgrows the budget.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: build/pill_web_app
+          cache-directories: build/build_meta/web_target
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python dependencies
+        run: python -m pip install pyyaml
+
+      - name: Build headless_rust for the web and check its size
+        # Measured 855.3 KB on 2026-12-02; the budget is that plus 10%.
+        run: >-
+          python devops/tools/wasm_size_report.py --build --top 0 --crates 0
+          --max-size-kb 941 examples/headless/headless_rust
+
+      - name: Upload the wasm module
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-size-headless-wasm
+          path: examples/headless/headless_rust/build/web/pkg/pill_web_app_bg.wasm
+          if-no-files-found: ignore

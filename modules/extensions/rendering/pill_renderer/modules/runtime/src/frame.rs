@@ -127,8 +127,10 @@ pub fn rendering_system(
         return Ok(());
     };
 
-    // Step 2: Gather this frame's inputs.
-    //
+    // Step 2: Gather this frame's inputs from the world's resources into
+    // plain values before the builder runs.
+    let inputs_zone = pill_core::profile_scope!("frame: gather inputs");
+
     // The debug geometry the systems drew. Items with a timed lifetime are aged
     // by this frame's step, so a world with no clock keeps the step the frame
     // already carries. Empty while debug drawing is off, and in a world with no
@@ -177,6 +179,7 @@ pub fn rendering_system(
         .get()
         .map(|rendering_manager| rendering_manager.append_pipelines().cloned().collect())
         .unwrap_or_default();
+    drop(inputs_zone);
 
     // The world's lights, in entity order. A query returns components
     // archetype by archetype rather than by entity id, so the rows are sorted

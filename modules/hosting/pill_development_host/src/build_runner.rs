@@ -1610,8 +1610,9 @@ fn with_compiler_argument_capture(
 /// It is built separately from every managed project because nothing references
 /// it. Roslyn is large and does not suit NativeAOT, so keeping it out of each
 /// project's reference graph is what keeps it out of a shipping bundle.
-/// MSBuild's own incremental check makes an unchanged compiler project cheap to
-/// "build", and the host trusts that answer instead of checking again.
+///
+/// An up-to-date compiler is skipped by [`compiler_assembly_is_current`]:
+/// asking MSBuild costs most of a second even when it builds nothing.
 ///
 /// # Errors
 ///
@@ -1630,6 +1631,13 @@ pub(crate) fn build_csharp_compiler(workspace_root: &Path) -> Result<PathBuf, Bu
             "{}.dll",
             crate::config::CSHARP_COMPILER_ASSEMBLY_NAME
         ));
+    if compiler_assembly_is_current(workspace_root, &output_path) {
+        debug!(
+            target: telemetry_target::HOT_RELOAD,
+            "in-process C# compiler is up to date"
+        );
+        return Ok(output_path);
+    }
     info!(
         target: telemetry_target::HOT_RELOAD,
         "building the in-process C# compiler"
@@ -1804,6 +1812,35 @@ fn build_and_stage(
         loaded_path,
     );
     Ok(loaded_path.to_path_buf())
+}
+
+/// Checks whether the built compiler assembly is newer than every file its
+/// build reads: its manifest, its sources and the shared Roslyn version. An
+/// unreadable timestamp answers "not current", which costs one build.
+fn compiler_assembly_is_current(workspace_root: &Path, output_path: &Path) -> bool {
+    let Ok(built_at) = output_path
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+    else {
+        return false;
+    };
+    let was_modified_since = |path: &Path| {
+        path.metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .is_none_or(|modified| modified > built_at)
+    };
+    let inputs = [
+        workspace_root.join(crate::config::CSHARP_COMPILER_MANIFEST),
+        workspace_root.join(crate::config::CSHARP_ROSLYN_PROPS),
+    ];
+    if inputs.iter().any(|input| was_modified_since(input)) {
+        return false;
+    }
+    !source_newer_than(
+        &workspace_root.join(crate::config::CSHARP_COMPILER_SOURCE_DIRECTORY),
+        built_at,
+    )
 }
 
 /// Builds the selected project module and returns the artifact the host loads.

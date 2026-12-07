@@ -227,8 +227,8 @@ WEB_CANVAS_ID = "pill-canvas"
 # host derives the same four values in `csharp_from_manifest`; a shipping build
 # has no project path to read, so the generator states them instead.
 CSHARP_RUNTIME_ASSEMBLY_NAME = "csharp_runtime"
-CSHARP_RUNTIME_OUTPUT_SUBDIRECTORY = "csharp/pill_csharp_runtime/bin/Release/net8.0"
-CSHARP_TARGET_FRAMEWORK = "net8.0"
+CSHARP_RUNTIME_OUTPUT_SUBDIRECTORY = "csharp/pill_csharp_runtime/bin/Release/net10.0"
+CSHARP_TARGET_FRAMEWORK = "net10.0"
 # The engine workspace root, against which the managed config's output
 # subdirectories are resolved (the workspace manifest globs `modules/*`).
 WORKSPACE_DIRECTORY = Path("modules")
@@ -2012,6 +2012,16 @@ def build_web_app_manifest(
         "# Its own workspace: nothing of the engine workspace's native builds takes",
         "# part in this one.",
         "[workspace]",
+        "",
+        "# Sized for download: the engine workspace's profiles do not reach this workspace.",
+        "[profile.release]",
+        'opt-level = "z"',
+        'lto = "fat"',
+        "codegen-units = 1",
+        "",
+        "[package.metadata.wasm-pack.profile.release]",
+        'wasm-opt = ["-Oz", "--strip-debug", "--strip-producers", "--enable-bulk-memory", '
+        '"--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals"]',
     ]
     return "\n".join(lines) + "\n"
 

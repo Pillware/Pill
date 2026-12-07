@@ -1551,6 +1551,23 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
             "the project's logging settings were not applied: {error}"
         );
     }
+    // The scope-profiling table is known before the engine starts: a call site
+    // resolves its level once and caches it, so the table is applied before
+    // any zone can enter.
+    match &host_config.scope_profiling {
+        Some(scope_profiling) => {
+            if scope_profiling.legacy_environment {
+                pill_core::warn!(
+                    target: telemetry_target::ENGINE,
+                    "the project set `engine.scope_profiling:` through the older PILL__ENGINE__SCOPE_PROFILING variable; use PILL__ENGINE__SCOPE_PROFILING__LEVEL"
+                );
+            }
+            pill_core::profiling::apply_scope_profiling_configuration(
+                scope_profiling.configuration.clone(),
+            );
+        }
+        None => pill_core::profiling::clear_scope_profiling(),
+    }
     let project_module_config = host_config.project;
     project_module_config.validate()?;
     for module in &host_config.extensions {

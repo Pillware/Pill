@@ -118,7 +118,10 @@ from benchmark_framework.startup_timeline import (  # noqa: E402
 )
 
 BENCHMARK_NAME = "development_clean_build_and_launch"
-DEFAULT_PROJECT = "devops/tests/projects/native"
+# Shared devops code: the project catalogue the suites read too.
+from core.projects import MINIMAL_SCENE_PROJECT_ROOT  # noqa: E402
+
+DEFAULT_PROJECT = repository_relative(MINIMAL_SCENE_PROJECT_ROOT)
 FRONTEND_PACKAGES = {"editor": "pill_editor", "standalone": "pill_standalone"}
 TARGET_ROOT = MODULES_ROOT / "target"
 # The host's private module build tree; cargo writes its reports beside it.

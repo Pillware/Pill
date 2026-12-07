@@ -35,6 +35,7 @@ use tracing::{info, warn};
 
 // Current crate
 use pill_core::error::ConfigError;
+use pill_core::profiling::{ScopeLevel, ScopeProfilingConfiguration};
 use pill_core::telemetry::telemetry_target;
 use pill_engine::{
     parse_environment_value, resolve, ApplyTiming, BuildTargetOverrides, ModuleSettingsSchema,
@@ -53,6 +54,13 @@ pub const PROJECT_SETTINGS_FILE: &str = "project_settings.yaml";
 /// shape, its values are read after the project file's so they win, and it is
 /// never committed.
 pub const PROJECT_SETTINGS_LOCAL_FILE: &str = "project_settings.local.yaml";
+
+/// The environment variable plain text used to set the scope-profiling level.
+///
+/// It still sets the level when the table's own
+/// `PILL__ENGINE__SCOPE_PROFILING__LEVEL` is absent, and the host says which
+/// name it read. Targets are file-only, like `host.logging.targets`.
+pub const LEGACY_SCOPE_PROFILING_VARIABLE: &str = "PILL__ENGINE__SCOPE_PROFILING";
 
 // =============================================================================
 // SettingsStamp
@@ -216,6 +224,18 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
             "startup_scene",
             SettingDefault::Text(""),
             "The `.scene` the project starts with, as a path below `res`.",
+        ),
+        SettingSpec::new(
+            "scope_profiling",
+            "level",
+            SettingDefault::Text(""),
+            "What scope profiling records for every zone: off, standard or detailed.",
+        ),
+        SettingSpec::new(
+            "scope_profiling",
+            "targets",
+            SettingDefault::EmptyTable,
+            "A scope-profiling level per module path, applied after the level.",
         ),
     ],
 );
@@ -684,11 +704,148 @@ impl ProjectSettings {
         (!scene.is_empty()).then_some(scene)
     }
 
+    /// The `engine.scope_profiling:` table, as the files and the environment
+    /// spell it.
+    pub(crate) fn scope_profiling(&self) -> ScopeProfilingValues {
+        let targets = self
+            .resolved
+            .table("engine", "scope_profiling.targets")
+            .map(|table| {
+                table
+                    .iter()
+                    .filter_map(|(target, level)| {
+                        level
+                            .as_text()
+                            .map(|level| (target.clone(), level.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ScopeProfilingValues {
+            level: self
+                .resolved
+                .text("engine", "scope_profiling.level", "")
+                .trim()
+                .to_string(),
+            targets,
+            legacy_level: SettingsEnvironment::from_process()
+                .get(LEGACY_SCOPE_PROFILING_VARIABLE)
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default(),
+        }
+    }
+
     /// One setting's text, trimmed, or `None` when the setting is unset or
     /// empty.
     fn optional_setting_text(&self, entry_name: &str, setting_path: &str) -> Option<String> {
         let text = self.resolved.text(entry_name, setting_path, "").trim();
         (!text.is_empty()).then(|| text.to_string())
+    }
+}
+
+// =============================================================================
+// ScopeProfilingValues
+// =============================================================================
+
+/// The `engine.scope_profiling:` table, as the files and the environment
+/// spell it.
+pub(crate) struct ScopeProfilingValues {
+    /// The level every call site without a matching target takes.
+    pub(crate) level: String,
+    /// One level per module path, as written.
+    pub(crate) targets: BTreeMap<String, String>,
+    /// The level the older environment variable names, if it is set.
+    pub(crate) legacy_level: String,
+}
+
+/// What the host applies from the project's scope-profiling table.
+#[derive(Debug, Clone)]
+pub struct ScopeProfilingSettings {
+    /// The level and the targets, ready for the profiling front.
+    pub configuration: ScopeProfilingConfiguration,
+    /// Whether the level came from the older environment variable.
+    pub legacy_environment: bool,
+}
+
+impl ScopeProfilingValues {
+    /// Checks the level and every target, and turns them into the profiling
+    /// front's form.
+    ///
+    /// A table with no level and no target is the project saying nothing about
+    /// scope profiling: `None` leaves the recorder off and Tracy to its own
+    /// gate. A table with targets but no level records everything at
+    /// `standard`, which is what a project narrowing a few modules means.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidScopeProfilingLevel`] for a level that
+    /// names none, and [`ConfigError::InvalidScopeProfilingTarget`] naming the
+    /// target that does not read.
+    pub(crate) fn validate(
+        &self,
+        path: &Path,
+    ) -> Result<Option<ScopeProfilingSettings>, ConfigError> {
+        let settings_path = || path.display().to_string();
+        let legacy_environment = self.level.is_empty() && !self.legacy_level.is_empty();
+        let written = if legacy_environment {
+            self.legacy_level.as_str()
+        } else {
+            self.level.as_str()
+        };
+        let level = match written.trim() {
+            "" => None,
+            written => Some(ScopeLevel::parse(written).ok_or_else(|| {
+                ConfigError::InvalidScopeProfilingLevel {
+                    path: settings_path(),
+                    level: written.to_string(),
+                }
+            })?),
+        };
+        if level.is_none() && self.targets.is_empty() {
+            return Ok(None);
+        }
+        let mut targets = Vec::with_capacity(self.targets.len());
+        for (target, written_level) in &self.targets {
+            check_scope_profiling_target(target).map_err(|details| {
+                ConfigError::InvalidScopeProfilingTarget {
+                    path: settings_path(),
+                    target: target.clone(),
+                    details,
+                }
+            })?;
+            let target_level = ScopeLevel::parse(written_level).ok_or_else(|| {
+                ConfigError::InvalidScopeProfilingTarget {
+                    path: settings_path(),
+                    target: target.clone(),
+                    details: format!(
+                        "`{written_level}` is not a level; use off, standard or detailed"
+                    ),
+                }
+            })?;
+            targets.push((target.clone(), target_level));
+        }
+        Ok(Some(ScopeProfilingSettings {
+            configuration: ScopeProfilingConfiguration::new(
+                level.unwrap_or(ScopeLevel::Standard),
+                targets,
+            ),
+            legacy_environment,
+        }))
+    }
+}
+
+/// Checks that a target names a module path.
+///
+/// A module path is what `module_path!()` returns: identifiers joined by `::`.
+fn check_scope_profiling_target(target: &str) -> Result<(), String> {
+    let valid = !target.is_empty()
+        && target
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_:".contains(character));
+    if valid {
+        Ok(())
+    } else {
+        Err("a target is a module path: letters, digits and `_`, joined by `::`".to_string())
     }
 }
 
@@ -1330,6 +1487,214 @@ modules:
         assert!(
             !build_options_by_module["pill_spline"]["watch_assets"],
             "the build option the engine documents has to reach the host's reader"
+        );
+    }
+
+    /// Reads the scope-profiling table a project file writes.
+    fn scope_profiling_of(
+        text: &str,
+    ) -> (
+        crate::scratch::ScratchDirectory,
+        Result<Option<ScopeProfilingSettings>, ConfigError>,
+    ) {
+        let directory = project_with(text);
+        let settings = ProjectSettings::read(directory.path()).expect("the project reads");
+        let validated = settings
+            .scope_profiling()
+            .validate(&directory.path().join(PROJECT_SETTINGS_FILE));
+        (directory, validated)
+    }
+
+    #[test]
+    fn a_project_that_sets_no_scope_profiling_applies_nothing() {
+        let (_directory, settings) = scope_profiling_of("name: \"Probe\"\n");
+        assert!(
+            settings.expect("an empty table validates").is_none(),
+            "no level and no target leaves scope profiling unconfigured"
+        );
+    }
+
+    #[test]
+    fn the_scope_profiling_table_reads_a_level_and_its_targets() {
+        let (_directory, settings) = scope_profiling_of(
+            r#"name: "Probe"
+engine:
+  scope_profiling:
+    level: standard
+    targets:
+      pill_engine_core::ecs::query: detailed
+      pill_renderer: off
+"#,
+        );
+        let settings = settings
+            .expect("the table validates")
+            .expect("a level and targets configure it");
+        assert_eq!(settings.configuration.level(), ScopeLevel::Standard);
+        assert_eq!(
+            settings.configuration.targets(),
+            [
+                (
+                    "pill_engine_core::ecs::query".to_string(),
+                    ScopeLevel::Detailed
+                ),
+                ("pill_renderer".to_string(), ScopeLevel::Off),
+            ]
+        );
+        assert!(!settings.legacy_environment);
+    }
+
+    #[test]
+    fn targets_without_a_level_record_everything_at_standard() {
+        let (_directory, settings) = scope_profiling_of(
+            r#"name: "Probe"
+engine:
+  scope_profiling:
+    targets:
+      pill_renderer: off
+"#,
+        );
+        let settings = settings
+            .expect("targets alone validate")
+            .expect("targets configure it");
+        assert_eq!(settings.configuration.level(), ScopeLevel::Standard);
+        assert_eq!(
+            settings.configuration.decision_for("pill_physics::sync"),
+            pill_core::profiling::ScopeDecision::Standard
+        );
+    }
+
+    #[test]
+    fn a_scope_profiling_level_that_does_not_read_is_refused() {
+        for written in ["loud", "coarse", "fine"] {
+            let (_directory, settings) = scope_profiling_of(&format!(
+                "name: \"Probe\"\nengine:\n  scope_profiling:\n    level: {written}\n"
+            ));
+            let error = settings.expect_err("the level is refused");
+            let text = error.to_string();
+            assert!(
+                text.contains("use off, standard or detailed"),
+                "`{written}` is refused by naming the levels: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scope_profiling_target_that_does_not_read_is_refused() {
+        let (_directory, settings) = scope_profiling_of(
+            r#"name: "Probe"
+engine:
+  scope_profiling:
+    targets:
+      "pill renderer": off
+"#,
+        );
+        let text = settings
+            .expect_err("a target that is not a module path is refused")
+            .to_string();
+        assert!(
+            text.contains("pill renderer") && text.contains("module path"),
+            "the refusal names the target: {text}"
+        );
+
+        let (_directory, settings) = scope_profiling_of(
+            r#"name: "Probe"
+engine:
+  scope_profiling:
+    targets:
+      pill_renderer: loud
+"#,
+        );
+        let text = settings
+            .expect_err("a target level that does not read is refused")
+            .to_string();
+        assert!(
+            text.contains("pill_renderer") && text.contains("use off, standard or detailed"),
+            "the refusal names the target and the levels: {text}"
+        );
+    }
+
+    #[test]
+    fn the_legacy_variable_sets_the_level_when_the_table_names_none() {
+        let values = ScopeProfilingValues {
+            level: String::new(),
+            targets: BTreeMap::new(),
+            legacy_level: "detailed".to_string(),
+        };
+        let settings = values
+            .validate(Path::new("project_settings.yaml"))
+            .expect("the legacy level validates")
+            .expect("a level through the old variable still configures scope profiling");
+        assert_eq!(settings.configuration.level(), ScopeLevel::Detailed);
+        assert!(
+            settings.legacy_environment,
+            "the host says which name it read"
+        );
+
+        let values = ScopeProfilingValues {
+            level: "off".to_string(),
+            targets: BTreeMap::new(),
+            legacy_level: "detailed".to_string(),
+        };
+        let settings = values
+            .validate(Path::new("project_settings.yaml"))
+            .expect("the table's own level validates")
+            .expect("an explicit level configures scope profiling");
+        assert_eq!(
+            settings.configuration.level(),
+            ScopeLevel::Off,
+            "the table's own level wins over the old variable"
+        );
+        assert!(!settings.legacy_environment);
+    }
+
+    /// The editor draws one row per declared setting, so the scope-profiling
+    /// table has to be declared as a level row and a table row.
+    #[test]
+    fn the_engine_entry_declares_a_level_row_and_a_target_table_row() {
+        let paths = ENGINE_SETTINGS.paths();
+        assert!(
+            paths.contains(&"scope_profiling.level".to_string()),
+            "the level is a row: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"scope_profiling.targets".to_string()),
+            "the targets are a row: {paths:?}"
+        );
+        assert_eq!(
+            ENGINE_SETTINGS
+                .spec("scope_profiling.targets")
+                .map(|spec| spec.kind()),
+            Some(pill_engine::SettingKind::Table)
+        );
+        assert!(
+            !paths.contains(&"scope_profiling".to_string()),
+            "the old scalar row is gone: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn a_scalar_scope_profiling_value_is_refused() {
+        let directory = project_with("name: \"Probe\"\nengine:\n  scope_profiling: standard\n");
+        let settings = ProjectSettings::read(directory.path()).expect("the project reads");
+        let diagnostics: Vec<String> = settings
+            .resolved()
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("engine.scope_profiling")),
+            "a scalar where the table belongs is reported: {diagnostics:?}"
+        );
+        assert!(
+            settings
+                .scope_profiling()
+                .validate(&directory.path().join(PROJECT_SETTINGS_FILE))
+                .expect("the rest of the settings still read")
+                .is_none(),
+            "a scalar configures nothing"
         );
     }
 }

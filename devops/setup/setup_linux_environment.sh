@@ -43,7 +43,7 @@
 #      pip as the fallback; and `python-is-python3` provides the plain `python`
 #      command the docs use.
 #
-#   5. .NET 8 SDK. This is the Linux stand-in for the Windows script's MSVC
+#   5. .NET 10 SDK. This is the Linux stand-in for the Windows script's MSVC
 #      step: the managed (`PROJECT_PATH=.../*.csproj`) backend builds the
 #      project with `dotnet build` and boots CoreCLR through hostfxr. The host
 #      looks for `libhostfxr.so` under DOTNET_ROOT, ~/.dotnet,
@@ -76,7 +76,7 @@
 
 # USAGE: devops/setup/setup_linux_environment.sh [--no-fetch] [--vscode-debugging | --no-vscode-debugging]
 #          (no arguments)          Prepare system packages, Rust, Slang, Python,
-#                                  the .NET 8 SDK and the offline cargo cache;
+#                                  the .NET 10 SDK and the offline cargo cache;
 #                                  ask whether to add the VS Code debugging setup
 #          --no-fetch              Skip the one-time online `cargo fetch` (useful
 #                                  when the cache is already warm or the network
@@ -470,7 +470,7 @@ install_python() {
     install_python_command "$SUPPORTED_PYTHON"
 }
 
-# --- 5. .NET 8 SDK -----------------------------------------------------------
+# --- 5. .NET 10 SDK ----------------------------------------------------------
 
 # Honour an existing DOTNET_ROOT, otherwise use the location the host already
 # searches. Both the install and the PATH entry are derived from this value.
@@ -479,22 +479,22 @@ export DOTNET_ROOT
 export PATH="$DOTNET_ROOT:$PATH"
 
 install_dotnet() {
-    if command -v dotnet > /dev/null 2>&1 && dotnet --list-sdks 2> /dev/null | grep -q '^8\.'; then
-        info ".NET 8 SDK already installed ($(dotnet --version))"
+    if command -v dotnet > /dev/null 2>&1 && dotnet --list-sdks 2> /dev/null | grep -q '^10\.'; then
+        info ".NET 10 SDK already installed ($(dotnet --version))"
         return
     fi
     command -v curl > /dev/null 2>&1 || fail "curl is required to install the .NET SDK"
-    info "installing the .NET 8 SDK into $DOTNET_ROOT ..."
+    info "installing the .NET 10 SDK into $DOTNET_ROOT ..."
     local installer
     installer="$(mktemp)"
     curl -sSL https://dot.net/v1/dotnet-install.sh -o "$installer"
-    bash "$installer" --channel 8.0 --install-dir "$DOTNET_ROOT"
+    bash "$installer" --channel 10.0 --install-dir "$DOTNET_ROOT"
     rm -f "$installer"
     hash -r
-    if ! dotnet --list-sdks 2> /dev/null | grep -q '^8\.'; then
+    if ! dotnet --list-sdks 2> /dev/null | grep -q '^10\.'; then
         fail "the .NET SDK install did not produce a working 'dotnet' on PATH"
     fi
-    info ".NET 8 SDK installed ($(dotnet --version))"
+    info ".NET 10 SDK installed ($(dotnet --version))"
 }
 
 # Make the SDK visible to future shells, the way the Windows script refreshes
@@ -651,7 +651,7 @@ This script prepares this machine to build and run the engine. It will:
   4. Python and PyYAML  Find Python 3.11 or newer, which pill.py needs to run and build
                         projects, with PyYAML and the plain `python` command. Installs
                         what is missing with apt (sudo), or with pip for PyYAML.
-  5. .NET 8 SDK         Install it into ~/.dotnet and add DOTNET_ROOT and PATH to ~/.bashrc.
+  5. .NET 10 SDK        Install it into ~/.dotnet and add DOTNET_ROOT and PATH to ~/.bashrc.
   6. VS Code debugging  Optional. Install VS Code (with sudo), the dotnet-trace tool and
                         these extensions: rust-analyzer, C/C++, C#, C# Dev Kit, Hex Editor,
                         Even Better TOML and CodeLLDB.

@@ -154,6 +154,17 @@ impl FastCompiler {
             .join(&module_config.project_output_subdirectory)
             .join(format!("{}.dll", module_config.project_assembly_name));
 
+        // No capture means the compiler has nothing to replay, so building it
+        // would cost a second of startup for an assembly no reload can use.
+        if !response_file_path.is_file() {
+            info!(
+                target: telemetry_target::HOT_RELOAD,
+                path = %response_file_path.display(),
+                "no captured C# compiler arguments; reloads will run a full build"
+            );
+            return None;
+        }
+
         // Step 2: Build the compiler, then work out the path of the assembly
         // it wrote. MSBuild rebuilds it only when its own sources changed. It
         // is built here and not by the project's own build because nothing

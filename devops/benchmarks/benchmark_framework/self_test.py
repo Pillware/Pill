@@ -96,6 +96,11 @@ def check_verdicts() -> None:
     higher = comparison.compare_metric(_metric("a", shifted, "higher"), _metric("a", base, "higher"))
     assert higher["verdict"] == "improved", higher
     assert comparison.compare_metric(_metric("a", base), None)["verdict"] == "only_current"
+    # A comparison across two scope levels warns; one within a level does not.
+    standard = {"benchmark": "x", "parameters": {"scope_profiling": "standard"}, "metrics": []}
+    off = {"benchmark": "x", "parameters": {"scope_profiling": "off"}, "metrics": []}
+    assert comparison.compare_documents(standard, off)["level_warning"]
+    assert comparison.compare_documents(standard, dict(standard))["level_warning"] is None
 
 
 def check_parsers() -> None:
@@ -129,7 +134,7 @@ def check_parsers() -> None:
         "│ ──────────────────────────────────────",
         "│ startup batch   extension  1.88s      -         -        -      -        -",
         "│ pill_rendering  extension      -  2.4ms     1.1ms    1.7ms  4.0MB       11",
-        "│ pills_rust      project        -  7.3ms  1389.4ms  952.0ms  4.5MB       13",
+        "│ ecs_performance_rust      project        -  7.3ms  1389.4ms  952.0ms  4.5MB       13",
         "│ total                      1.88s  9.7ms  1390.5ms  953.8ms  8.4MB",
         "[23:53:37:119] INFO  engine::engine  Entering project loop.",
     ]
@@ -150,7 +155,7 @@ def check_parsers() -> None:
     assert analytics is not None
     assert analytics["elapsed_ms"] == 2990.0 and analytics["host_rss_megabytes"] == 85.6
     names = [row["name"] for row in analytics["modules"]]
-    assert names == ["startup batch", "pill_rendering", "pills_rust"], names
+    assert names == ["startup batch", "pill_rendering", "ecs_performance_rust"], names
     assert analytics["modules"][2]["load_ms"] == 1389.4
 
 
@@ -161,14 +166,14 @@ def check_module_spans() -> None:
         (380.0, 'module DLL loaded successfully | module="pill_rendering" abi_version=1'),
         (390.0, 'loadable artifact loaded | module="pill_rendering" owner=1 kind="extension"'),
         (420.0, 'watching for source changes | module="pill_rendering" watch_directory=x'),
-        (430.0, 'module build started | step=2 steps=2 module="pills_rust"'),
-        (2100.0, 'module DLL loaded successfully | module="pills_rust" abi_version=1'),
-        (3000.0, 'watching for source changes | module="pills_rust" watch_directory=y'),
+        (430.0, 'module build started | step=2 steps=2 module="ecs_performance_rust"'),
+        (2100.0, 'module DLL loaded successfully | module="ecs_performance_rust" abi_version=1'),
+        (3000.0, 'watching for source changes | module="ecs_performance_rust" watch_directory=y'),
         (3010.0, "Entering project loop. Edit ..."),
     ]
     lines = [TimedLine(index, seconds / 1000.0, text) for index, (seconds, text) in enumerate(texts)]
     spans = module_spans(lines)
-    assert [span.module for span in spans] == ["pill_rendering", "pills_rust"]
+    assert [span.module for span in spans] == ["pill_rendering", "ecs_performance_rust"]
     first, second = spans
     assert math.isclose(first.ended - first.started, 330.0) and math.isclose(first.registered, 390.0)
     assert math.isclose(second.registered, 3000.0) and math.isclose(second.ended, 3010.0)
@@ -263,6 +268,47 @@ def check_metrics_export_reader() -> None:
         second = reader.read_new()
         assert second.histogram("engine.frame_time_ms") == [18.0], second.records
         assert reader.read_new().records == []
+        # A scope node described in a warm-up window stays known to later
+        # windows, which carry only its per-frame samples.
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                '{"t":0.25,"kind":"scope_node","node":1,"parent":0,"name":"frame",'
+                '"function":"f","file":"x.rs","line":1,"lane":"standard","root":"frame"}\n'
+            )
+        warmup = reader.read_new()
+        assert [node["node"] for node in warmup.scope_nodes()] == [1], warmup.scope_nodes()
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                '{"t":0.5,"kind":"scope","node":1,"inclusive_ms":[2.0,3.0],'
+                '"self_ms":[1.0,1.5],"calls":[1,2]}\n'
+            )
+        window = reader.read_new()
+        assert window.scope_nodes(), "the node table survives a later read"
+        assert window.scope_samples(1) == [(2.0, 1.0, 1), (3.0, 1.5, 2)], window.scope_samples(1)
+
+
+def check_scope_tree_breakdowns() -> None:
+    """A tree breakdown's phases, its own work included, add up to its total."""
+    from .measurement import MeasurementRecorder
+
+    recorder = MeasurementRecorder()
+    recorder.add_sample("node.total", 10.0, label="node (inclusive)", unit="ms", better="lower")
+    recorder.add_sample("node.child", 6.0, label="child", unit="ms", better="lower")
+    recorder.add_sample("node.self", 4.0, label="node (own work)", unit="ms", better="lower")
+    recorder.breakdown(
+        "node",
+        "node",
+        ["node.child", "node.self"],
+        total_metric_identifier="node.total",
+        tree=True,
+    )
+    documents = recorder.metrics_document()
+    breakdowns = recorder.breakdowns_document([document["id"] for document in documents])
+    tree = next(breakdown for breakdown in breakdowns if breakdown["id"] == "node")
+    assert tree["tree"] is True, tree
+    phases = [document["summary"]["median"] for document in documents if document["id"] in tree["metric_ids"]]
+    total = next(document["summary"]["median"] for document in documents if document["id"] == "node.total")
+    assert abs(sum(phases) - total) < 1e-9, (phases, total)
 
 
 def check_cargo_timings() -> None:
@@ -409,6 +455,7 @@ CHECKS: List[Tuple[str, Callable[[], None]]] = [
     ("tied rank test", check_tied_rank_test),
     ("summary", check_summary),
     ("comparison verdicts", check_verdicts),
+    ("scope tree breakdowns", check_scope_tree_breakdowns),
     ("log parsers", check_parsers),
     ("module spans", check_module_spans),
     ("log tokens", check_log_tokens),

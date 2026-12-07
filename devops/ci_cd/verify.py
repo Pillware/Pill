@@ -337,11 +337,13 @@ STEPS: List[Step] = [
         "Unit tests (metrics posture)",
         # The metrics feature is off everywhere by default, so the per-frame
         # measurements - and the recorder tests that count them - are compiled
-        # by no other step. The two crates that record are enough: the engine
-        # emits from its own pass, the runtime records the frontend's frame.
+        # by no other step. `pill_core` holds the recorder and the export
+        # writer, the engine emits from its own pass, and the runtime records
+        # the frontend's frame.
         [
             [
                 "cargo", "test",
+                "-p", "pill_core",
                 "-p", "pill_engine_core",
                 "-p", "pill_player",
                 "--features", "metrics",

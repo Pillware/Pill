@@ -282,6 +282,9 @@ def render_comparison(comparison: Dict[str, Any], top: Optional[int] = None, mar
             lines.append(f"  {title_text}:")
             for difference in differences:
                 lines.append(f"    {difference['name']}: {difference['baseline']!r} -> {difference['current']!r}")
+    level_warning = comparison.get("level_warning")
+    if level_warning:
+        lines.append(f"  [WARNING] {level_warning}")
 
     counts = comparison["counts"]
     summary = ", ".join(

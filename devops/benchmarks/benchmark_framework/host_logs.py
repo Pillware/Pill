@@ -11,8 +11,8 @@ DESCRIPTION
 
       Heartbeat | fps=18.6 entity_count=200001
       module build started | step=1 steps=2 module="pill_rendering"
-      module DLL loaded successfully | module="pills_rust" abi_version=1
-      watching for source changes | module="pills_rust" ...
+      module DLL loaded successfully | module="ecs_performance_rust" abi_version=1
+      watching for source changes | module="ecs_performance_rust" ...
       Hot reload finished | duration=(build=1040ms, stage=1.0ms, load=1.3ms,
           init=0.2ms, migrate=0.1ms) | size=... | module=pill_spline | ...
       crates rebuilt by cargo: pill_spline 370ms | host_module_pill_spline 340ms

@@ -1,0 +1,17 @@
+# The minimal scene, managed: the same scene and the same files as
+# `minimal_scene_rust`, for a benchmark asked to measure a C# project.
+#
+# The build outputs of the two projects share names on disk, so each keeps its
+# own `res`. The rendering data crate is listed because managed code names the
+# components it carries; the renderer draws them.
+
+name: "Minimal Scene (C#)"
+build_binary_name: "MinimalSceneCsharp"
+version: "0.1.0"
+description: "The benchmarks' minimal scene: a spinning cube whose mesh and material are files under res, in C#."
+
+modules:
+  pill_rendering:
+    enabled: true
+  pill_renderer:
+    enabled: true

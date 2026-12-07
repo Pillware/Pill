@@ -41,9 +41,9 @@
 //! runs until the process exits.
 
 // Standard library
-use std::collections::BTreeMap;
 #[cfg(feature = "tracy")]
 use std::collections::HashMap as PlotNameMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -163,6 +163,8 @@ impl ExportCell {
 /// started.
 struct MetricsExport {
     cells: Mutex<BTreeMap<String, Arc<Mutex<ExportCell>>>>,
+    /// Nodes whose `scope_node` line has already been written.
+    described_scope_nodes: Mutex<HashSet<u32>>,
     file: Mutex<File>,
     started_at: Instant,
 }
@@ -193,6 +195,7 @@ impl MetricsExport {
         file.flush()?;
         Ok(Self {
             cells: Mutex::new(BTreeMap::new()),
+            described_scope_nodes: Mutex::new(HashSet::new()),
             file: Mutex::new(file),
             started_at: Instant::now(),
         })
@@ -274,7 +277,11 @@ impl MetricsExport {
             }
             line_count += 1;
         }
-        // Step 2: Append the whole pass in one write, so a reader never sees
+        // Step 2: Append the scope recorder's frame summaries, as their own
+        // line kinds. They never go through a metric cell, so no Tracy plot is
+        // created for a scope node.
+        text.push_str(&self.scope_lines(seconds));
+        // Step 3: Append the whole pass in one write, so a reader never sees
         // half of a pass's lines.
         if !export_text.is_empty() {
             let mut file = self
@@ -285,6 +292,79 @@ impl MetricsExport {
             file.flush()?;
         }
         Ok(line_count)
+    }
+
+    /// Formats the scope recorder's frames recorded since the last flush.
+    fn scope_lines(&self, seconds: f64) -> String {
+        let mut frames = Vec::new();
+        while let Some(frame) = crate::profiling::recorder::took_frame() {
+            frames.push(frame);
+        }
+        if frames.is_empty() {
+            return String::new();
+        }
+        let mut nodes: BTreeMap<u32, Vec<(f64, f64, u64)>> = BTreeMap::new();
+        let mut overhead: Vec<String> = Vec::with_capacity(frames.len());
+        for frame in &frames {
+            overhead.push(json_number(frame.overhead_ns as f64 / 1_000_000.0));
+            for node in &frame.nodes {
+                nodes.entry(node.node).or_default().push((
+                    node.inclusive_ns as f64 / 1_000_000.0,
+                    node.self_ns as f64 / 1_000_000.0,
+                    node.calls,
+                ));
+            }
+        }
+        let mut text = format!(
+            "{{\"t\":{seconds:.3},\"metric\":\"profile.overhead_ms\",\"kind\":\"histogram\",\"values\":[{}]}}\n",
+            overhead.join(",")
+        );
+        let mut described = self
+            .described_scope_nodes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (&node_id, samples) in &nodes {
+            if described.insert(node_id) {
+                if let Some((parent, call_site, name, lane, root)) =
+                    crate::profiling::recorder::node_record(node_id)
+                {
+                    let record = crate::profiling::recorder::call_site_record(call_site);
+                    let (function, file, line) = record
+                        .map(|record| (record.function, record.file, record.line()))
+                        .unwrap_or(("", "", 0));
+                    let root = match root {
+                        crate::profiling::recorder::RootKind::Frame => "frame",
+                        crate::profiling::recorder::RootKind::Other => "other",
+                    };
+                    text.push_str(&format!(
+                        "{{\"t\":{seconds:.3},\"kind\":\"scope_node\",\"node\":{node_id},\"parent\":{parent},\"name\":{},\"function\":{},\"file\":{},\"line\":{line},\"lane\":\"{}\",\"root\":\"{root}\"}}\n",
+                        json_string(crate::profiling::recorder::name_text(name)),
+                        json_string(function),
+                        json_string(file),
+                        lane.as_str(),
+                    ));
+                }
+            }
+            let inclusive: Vec<String> = samples
+                .iter()
+                .map(|(inclusive, _, _)| json_number(*inclusive))
+                .collect();
+            let self_time: Vec<String> = samples
+                .iter()
+                .map(|(_, self_time, _)| json_number(*self_time))
+                .collect();
+            let calls: Vec<String> = samples
+                .iter()
+                .map(|(_, _, calls)| calls.to_string())
+                .collect();
+            text.push_str(&format!(
+                "{{\"t\":{seconds:.3},\"kind\":\"scope\",\"node\":{node_id},\"inclusive_ms\":[{}],\"self_ms\":[{}],\"calls\":[{}]}}\n",
+                inclusive.join(","),
+                self_time.join(","),
+                calls.join(",")
+            ));
+        }
+        text
     }
 }
 
@@ -306,6 +386,7 @@ impl EngineMetricsRecorder {
     /// Without the `tracy` feature there is no cache, because nothing is
     /// forwarded.
     pub fn new() -> Self {
+        crate::profiling::span_export::install_from_environment();
         Self {
             #[cfg(feature = "tracy")]
             tracy_forwarding_state: Arc::new(TracyForwardingState {
@@ -324,6 +405,7 @@ impl EngineMetricsRecorder {
     /// Returns the I/O error when the export file cannot be created, or the
     /// writer thread cannot start.
     pub fn with_export(path: &Path) -> std::io::Result<Self> {
+        crate::profiling::span_export::install_from_environment();
         let metrics_export = Arc::new(MetricsExport::create(path)?);
         let export_for_writer_thread = metrics_export.clone();
         let reported_path = path.to_path_buf();
@@ -548,6 +630,11 @@ fn json_number(number: f64) -> String {
     }
 }
 
+/// Quotes one string for a JSON line.
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"?\"".to_owned())
+}
+
 /// The export writer's loop: one flush every [`EXPORT_FLUSH_INTERVAL`] until
 /// the process exits. A failed write is reported once and the loop goes on, so
 /// a full disk does not take the process down with it.
@@ -658,6 +745,7 @@ mod tests {
     #[test]
     fn export_appends_only_what_changed_since_the_last_flush() {
         use metrics::Level;
+        let _lock = crate::profiling::recorder::test_lock();
         let path = std::env::temp_dir().join(format!(
             "pill_metrics_export_test_{}.jsonl",
             std::process::id()
@@ -716,6 +804,58 @@ mod tests {
             ],
         );
         assert_eq!(metric_name_of(&key), "test.pass_ms{api=vulkan,pass=shadow}");
+    }
+
+    /// A scope frame becomes its own line kinds and never a metric cell, so no
+    /// Tracy plot is created for a scope node.
+    #[test]
+    fn scope_frames_write_their_own_lines_without_metric_cells() {
+        use crate::profiling::call_site::{CallSite, Lane};
+        use crate::profiling::recorder::{self, RecordingLevel};
+        use crate::profiling::scope_name::ScopeName;
+
+        static ZONE: CallSite = CallSite::new(
+            "metrics scope test",
+            "tests",
+            "metrics.rs",
+            1,
+            1,
+            0,
+            Lane::Coarse,
+        );
+        let _lock = crate::profiling::recorder::test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "pill_metrics_scope_test_{}.jsonl",
+            std::process::id()
+        ));
+        let recorder =
+            EngineMetricsRecorder::with_export(&path).expect("the export file is creatable");
+        recorder::set_recording_level(RecordingLevel::Standard);
+        recorder::begin_frame();
+        let token = recorder::enter(
+            &ZONE,
+            ScopeName::intern("metrics scope test zone"),
+            Lane::Coarse,
+        )
+        .expect("the zone records");
+        recorder::exit(token);
+        recorder::end_frame();
+        recorder::set_recording_level(RecordingLevel::Off);
+
+        let _ = recorder.flush_export().expect("the flush writes");
+        let text = std::fs::read_to_string(&path).expect("the export is readable");
+        assert!(text.contains("\"kind\":\"scope_node\""), "{text}");
+        assert!(text.contains("\"kind\":\"scope\""), "{text}");
+        assert!(
+            text.contains("\"metric\":\"profile.overhead_ms\""),
+            "{text}"
+        );
+        let export = recorder.export.as_ref().expect("the export exists");
+        assert!(
+            export.cells.lock().expect("the cells lock").is_empty(),
+            "a scope node never becomes a metric cell"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Sanitizing a metric name turns its punctuation into underscores.

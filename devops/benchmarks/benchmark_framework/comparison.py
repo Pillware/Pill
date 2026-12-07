@@ -157,6 +157,23 @@ def compare_metric(
     return row
 
 
+def _level_warning(current: Dict[str, Any], baseline: Dict[str, Any]) -> Optional[str]:
+    """A warning when the two runs recorded scopes at different levels.
+
+    The switch changes how much the recorder measures, so a frame-time verdict
+    across two levels says more about the level than about the code.
+    """
+    current_level = current.get("scope_profiling")
+    baseline_level = baseline.get("scope_profiling")
+    if current_level == baseline_level:
+        return None
+    return (
+        f"scope_profiling differs ({baseline_level!r} -> {current_level!r}): "
+        "the frame time and every scope metric cross measurement levels, so read "
+        "the verdicts as a level change, not a code change."
+    )
+
+
 def _differences(current: Dict[str, Any], baseline: Dict[str, Any], keys: List[str]) -> List[Dict[str, Any]]:
     """The `keys` whose values differ between the two mappings."""
     differences = []
@@ -218,6 +235,7 @@ def compare_documents(
             "minimum_samples": MINIMUM_SAMPLES,
         },
         "parameter_differences": _differences(current_parameters, baseline_parameters, parameter_names),
+        "level_warning": _level_warning(current_parameters, baseline_parameters),
         "environment_differences": _differences(
             current.get("environment") or {},
             baseline.get("environment") or {},

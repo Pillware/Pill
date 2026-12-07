@@ -141,6 +141,7 @@ class MeasurementRecorder:
         total_metric_identifier: Optional[str] = None,
         parent_metric_identifier: Optional[str] = None,
         description: str = "",
+        tree: bool = False,
     ) -> None:
         """Declares a breakdown, or appends phases to an existing one.
 
@@ -162,6 +163,7 @@ class MeasurementRecorder:
                 "metric_ids": [],
                 "total_metric_id": total_metric_identifier,
                 "parent_metric_id": parent_metric_identifier,
+                "tree": tree,
             }
             self._breakdowns[identifier] = existing
         for metric_identifier in metric_identifiers:

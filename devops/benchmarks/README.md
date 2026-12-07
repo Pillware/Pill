@@ -110,15 +110,36 @@ listing reads the store from disk.
 
 | Name | What it measures | Default |
 | --- | --- | --- |
-| `host_startup` | `pill_standalone` from spawn to `Entering project loop`, phase by phase: first output, engine start, the startup cargo batch, module loads. Each module's span splits into build step + staging + DLL load, registration, and watchers + patch arming. The host's own analytics table is recorded beside it. `--windowed` times the first frame too. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
-| `editor_startup` | `pill_editor` from spawn to its first presented frame: the same phases plus splash, renderer module, GPU and surface, splash hidden, and window created. It then quits through the scripted channel and times quit to exit. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
-| `editor_scene_startup` | The cached counterpart of `editor_startup`, aimed at one surface: it launches the existing `pill_editor` (nothing is built; `--build` rebuilds first) and records `spawn to scene viewport first frame`, from the spawn to the frame the renderer presents on the first scene view's surface (found through `[editor] scene surface attached surface=<id>` and that surface's `first frame presented` line). The startup is 15 consecutive phases: the executable's start, the editor's window and posture, the engine's start, the splash appearing, the one cargo batch, the modules, the renderer module, the GPU adapter, the surface, the splash hiding, the game surface, the scene surface, the window, the shell's first UI session, and the scene's first frame. Beside them it records the per-module spans, those spans summed by phase (build/stage/load, registration, watchers), the host's analytics, and the shutdown split into the quit being noticed, the modules unloading and the exit. A warm-up launch makes the host's startup cargo batch a no-op, so the measured launches are a returning user's start. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/tests/projects/native` |
-| `hot_reload` | Real reversible edits (the reload suites' edit points), timed from the file write: a project reload, a module reload, and the module's cascade into the project. Each records the watcher's latency, the host's build/stage/load/init/migrate, what is left over (`rest`), and the crates cargo rebuilt. Every edited file is restored. | 5 edits per case + 1 warm-up |
+| `host_startup` | `pill_standalone` from spawn to `Entering project loop`, phase by phase: first output, engine start, the startup cargo batch, module loads. Each module's span splits into build step + staging + DLL load, registration, and watchers + patch arming. The host's own analytics table is recorded beside it. `--windowed` times the first frame too. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
+| `editor_startup` | `pill_editor` from spawn to its first presented frame: the same phases plus splash, renderer module, GPU and surface, splash hidden, and window created. It then quits through the scripted channel and times quit to exit. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
+| `editor_scene_startup` | The cached counterpart of `editor_startup`, aimed at one surface: it launches the existing `pill_editor` (nothing is built; `--build` rebuilds first) and records `spawn to scene viewport first frame`, from the spawn to the frame the renderer presents on the first scene view's surface (found through `[editor] scene surface attached surface=<id>` and that surface's `first frame presented` line). The startup is 15 consecutive phases: the executable's start, the editor's window and posture, the engine's start, the splash appearing, the one cargo batch, the modules, the renderer module, the GPU adapter, the surface, the splash hiding, the game surface, the scene surface, the window, the shell's first UI session, and the scene's first frame. Beside them it records the per-module spans, those spans summed by phase (build/stage/load, registration, watchers), the host's analytics, and the shutdown split into the quit being noticed, the modules unloading and the exit. A warm-up launch makes the host's startup cargo batch a no-op, so the measured launches are a returning user's start. Runs in a sandboxed `LOCALAPPDATA` under `local/pill_lab/`. | 5 launches + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
+| `hot_reload` | Real reversible edits on the minimal scene project, timed from the file write: a project reload (the cube's spin rate), a module reload (`pill_spline`, which the project loads and depends on), and the module's cascade into the project. Each records the watcher's latency, the host's build/stage/load/init/migrate, what is left over (`rest`), and the crates cargo rebuilt. Every edited file is restored. | 5 edits per case + 1 warm-up, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
 | `development_incremental_build` | A no-op `cargo build`, then the same build after touching `pill_engine_core/src/lib.rs` (`--touch name=path` for others, `--check` for `cargo check`). Every rebuilt unit's compile time comes from cargo's `--timings` report. | 3 rounds |
-| `development_clean_build_and_launch` | From no build at all to a running editor: `pill_editor` built cold, then its first launch on a cold module build tree, to the first frame. Records the whole wait, the editor's build and every build the host starts during the launch (the startup batch compiling every module and the project, then the renderer module), each with its wall time, its summed unit time split into modules, engine crates and external crates, one metric per module and engine unit, the slowest external crates and the critical path (attached). Also the launch's phases, each module's span, the shader cook and the host's analytics. `--frontend standalone` (`--windowed`) measures the development host instead. | 3 repetitions, `devops/tests/projects/native` |
-| `shipping_release_build` | `pill.py build` for a project, `cold` (empty shipping cache) and `warm` (again, nothing changed): bundle generation, the `dotnet` build of a C# project, the cargo release build, copying the artifacts, the license notices and the report, from the script's own lines. The cargo build is broken down like `development_clean_build_and_launch`'s (the asset pack is `pill_shipping_bundle (build script run)`, the fat-LTO link `pill_standalone (bin)`), and the shipped executable's size is recorded. `--state`, `--windowed`, `--profile`, `--csharp-aot`. | 3 repetitions of cold + warm, `devops/tests/projects/native` |
-| `pills_iteration` | `examples/pills/pills_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `pill.py build` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
+| `development_clean_build_and_launch` | From no build at all to a running editor: `pill_editor` built cold, then its first launch on a cold module build tree, to the first frame. Records the whole wait, the editor's build and every build the host starts during the launch (the startup batch compiling every module and the project, then the renderer module), each with its wall time, its summed unit time split into modules, engine crates and external crates, one metric per module and engine unit, the slowest external crates and the critical path (attached). Also the launch's phases, each module's span, the shader cook and the host's analytics. `--frontend standalone` (`--windowed`) measures the development host instead. | 3 repetitions, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
+| `shipping_release_build` | `pill.py build` for a project, `cold` (empty shipping cache) and `warm` (again, nothing changed): bundle generation, the `dotnet` build of a C# project, the cargo release build, copying the artifacts, the license notices and the report, from the script's own lines. The cargo build is broken down like `development_clean_build_and_launch`'s (the asset pack is `pill_shipping_bundle (build script run)`, the fat-LTO link `pill_standalone (bin)`), and the shipped executable's size is recorded. `--state`, `--windowed`, `--profile`, `--csharp-aot`. | 3 repetitions of cold + warm, `devops/benchmarks/projects/minimal_scene/minimal_scene_rust` |
+| `pills_iteration` | `devops/benchmarks/projects/ecs_performance/ecs_performance_rust`, 100,000 entities, in the **shipping** posture: the project is linked into `pill_standalone` by `pill.py build` and built in a release profile, so no development host and no reload machinery is in the run. Every frame's time comes from the engine's metrics export (see below), and each `--window-seconds` window records the loop's period (start to start, draw and present included - the rate the demo runs at), the engine frame up to the end of the systems, the engine pass inside it, and the percentiles and worst of both, plus the world's entity, archetype, system and component counts. Headless by default, which is pure update throughput since that loop is unpaced, so the period and the engine frame are the same number. `--windowed` adds the renderer, uncapped, and the draw and present the frame ends before. With `metrics` it also records the frame's scope tree (see "The scope tree" above); `--no-scopes` turns it off for an overhead A/B. `--no-metrics` falls back to the Heartbeat line's window averages, with no `metrics` build. | 10 windows of 3 s after 2 warm-up windows |
 | `pills_windowed` | The same pills demo in its window and the same shipping posture, built `rendering,metrics` with the project's renderer linked in, present mode uncapped. It records the same per-frame metrics - the loop's period is the rate the window shows, and the draw and present is the rest of it the engine frame leaves out - plus each GPU pass's time from the renderer's profiler (`PILL_GPU_PROFILE=1`, one report every 120 frames) as a "GPU passes" breakdown, and the surface size. Its history is kept apart from the headless runs, so a comparison never sets a drawn frame against an undrawn one. It opens a window on the desktop while it runs. | 10 windows of 3 s after 2 warm-up windows |
+
+### The benchmark projects
+
+The benchmarks run on their own projects under `projects/`, never on an example
+or a test project, so a change made for a demo or a suite never moves a stored
+measurement. `devops/core/projects.py` names them (`BENCHMARK_PROJECTS` and the
+`MINIMAL_SCENE_*` and `ECS_PERFORMANCE_*` roles), and a benchmark imports its
+default from there instead of spelling a path. Each group holds one Rust and
+one C# project running the same scene, and each project is named after its own
+directory, so the host never shares a staged DLL between it and another
+project.
+
+| Group | What it is | Benchmarks |
+| --- | --- | --- |
+| `minimal_scene` | One cube, one camera, one light, spinning; its mesh and material are files under `res`. The Rust project also loads `pill_spline` and depends on its crate, so a module edit cascades into a project reload. | `host_startup`, `editor_startup`, `editor_scene_startup`, `development_clean_build_and_launch`, `shipping_release_build`, `hot_reload` |
+| `ecs_performance` | 100,000 pills moved through a curl noise field every frame, with a tuning overlay. | `pills_iteration`, `pills_windowed` |
+
+`development_incremental_build` builds the engine's own packages and runs no
+project. `--project DIR` points a run at the group's C# twin, or at any other
+project. The project is stored with the run as a parameter, so a comparison
+against a run on another project lists that difference beside its verdict.
 
 Shared flags on every benchmark: `--repetitions N`, `--label TEXT`,
 `--note TEXT`, `--compare-to SELECTOR`, `--no-save`, `--json`, `--verbose`
@@ -208,6 +229,44 @@ it once to discard a warm-up, then once per window. A `metrics::histogram!`,
 `gauge!` or `counter!` added anywhere in the engine shows up in the export with
 nothing else to change.
 
+Every system that ran is in the export as
+`ecs.system_time_ms{system=<name>}`, whether or not scopes are on.
+
+### The scope tree
+
+`PILL__ENGINE__SCOPE_PROFILING__LEVEL=standard` (the `level:` of the
+`engine.scope_profiling` table, unset by default) makes the same export carry
+the frame's tree of zones. The benchmark's own project writes:
+
+```yaml
+engine:
+  scope_profiling:
+    level: standard
+    targets:                       # optional: a level per module path
+      pill_renderer: off
+```
+
+
+```
+{"t":1.25,"kind":"scope_node","node":17,"parent":4,"name":"system: curl_noise",
+ "function":"…","file":"…","line":2470,"lane":"coarse","root":"frame"}
+{"t":1.25,"kind":"scope","node":17,"inclusive_ms":[2.1,2.0],"self_ms":[1.9,1.8],"calls":[1,1]}
+{"t":1.25,"metric":"profile.overhead_ms","kind":"histogram","values":[0.02]}
+```
+
+A `scope_node` line is written once per node; every `scope` line carries one
+inclusive, self and calls value per frame the flush covered. `detailed` records
+the per-entity zones too. `PILL_SPAN_EXPORT=<file>` writes each zone as a span
+line, after a call-site table and a thread table that are written once.
+
+`pills_iteration` and `pills_windowed` record one metric per node (inclusive
+mean and p95, self mean and calls mean), one tree breakdown per node whose
+phases are its children plus a `self` phase, one per root thread kind, and a
+`systems` breakdown. `--no-scopes` runs the same benchmark with the recorder
+off. An A/B across the two records `scope_profiling` as a parameter, and a
+comparison across levels prints a warning beside the parameter report: its
+verdicts cross a measurement level, not only the code.
+
 `metrics` is a build posture like `rendering`. The host passes it on to the
 modules and the project it builds, so the first run in that posture rebuilds
 the engine. Builds without the feature compile none of this.
@@ -240,7 +299,7 @@ Every benchmark writes the same shape:
   "benchmark": "host_startup", "title": "Host startup", "description": "...",
   "run_id": "host_startup_2026-11-29_00-22-07",
   "timestamp": "2026-11-29T00:22:07+01:00", "label": "after",
-  "parameters": { "repetitions": 5, "project": "devops/tests/projects/native", ... },
+  "parameters": { "repetitions": 5, "project": "devops/benchmarks/projects/minimal_scene/minimal_scene_rust", ... },
   "git": { "commit": "...", "branch": "...", "dirty": true, "dirty_paths": [...] },
   "environment": { "cpu": "...", "ram_gb": 31.8, "power_plan": "Balanced", "rustc": "...", ... },
   "command": { "argv": [...], "duration_seconds": 37.7 },

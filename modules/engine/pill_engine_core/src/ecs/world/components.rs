@@ -1138,7 +1138,7 @@ impl World {
     where
         T: Component,
     {
-        let _zone = crate::profile_scope!(
+        let _zone = crate::profile_scope_fine!(
             "get component",
             [(
                 "Target entity: {:?}, Component type: {}",
@@ -1176,7 +1176,7 @@ impl World {
     where
         T: Component,
     {
-        let _zone = crate::profile_scope!(
+        let _zone = crate::profile_scope_fine!(
             "get component mut",
             [(
                 "Target entity: {:?}, Component type (mutable): {}",
@@ -1405,8 +1405,10 @@ impl World {
         entity: Entity,
         component_id: ComponentId,
     ) -> Result<(), RemoveComponentError> {
-        let _zone =
-            crate::profile_scope!("remove component", [("Entity being mutated: {:?}", entity)]);
+        let _zone = crate::profile_scope_fine!(
+            "remove component",
+            [("Entity being mutated: {:?}", entity)]
+        );
         self.try_remove_component_by_id(entity, component_id)
             .map_err(|error| match error {
                 WorldError::EntityNotFound | WorldError::ArchetypeMissing { .. } => {
@@ -1448,7 +1450,7 @@ impl World {
     where
         T: Component,
     {
-        let _zone = crate::profile_scope!(
+        let _zone = crate::profile_scope_fine!(
             "add component",
             [(
                 "Target entity: {:?}, Component type being added: {}",
