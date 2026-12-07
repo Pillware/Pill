@@ -1,5 +1,6 @@
-//! The Inspector's editing helpers: the rows a component section draws, the
-//! edits those rows queue, and the asset settings documents as editable rows.
+//! The Inspector's editing helpers. This module builds the rows a component
+//! section draws, the edits those rows queue, and the reads and patches of an
+//! asset's settings document.
 //!
 //! # Responsibilities
 //!
@@ -7,7 +8,7 @@
 //!   ([`component_icon`]) and its rows ([`rows`]) - which widget each field
 //!   asks for and the rows a field's decorators declare.
 //! - The grouped-row model: [`RowLeaf`], [`grouped_row`] and [`channel_run`]
-//!   fold a colour's channels or a struct's flattened axes into one row.
+//!   combine a colour's channels, or a struct's dotted fields, into one row.
 //! - The cached row model ([`CachedRows`], [`take_component_rows`]), so a
 //!   section redraws without rebuilding its rows.
 //! - The edit builders and their history labels: `SetField`,
@@ -25,9 +26,10 @@
 //!
 //! # Design
 //!
-//! Everything here is plain data and commands: the shell draws widgets and
-//! queues batches, the executable applies them at the frame boundary, and
-//! the history records them - the same split the Assets pipeline follows.
+//! Everything here is plain data and commands. The shell draws widgets and
+//! queues batches, the executable applies them at the frame boundary, and the
+//! history records them. The asset settings document is handled the same way:
+//! this module reads and patches it, and the shell draws its rows.
 
 // Standard library
 use std::collections::hash_map::DefaultHasher;
@@ -80,46 +82,55 @@ pub fn short_component_name(type_name: &str) -> &str {
 /// the engine's `TransformComponent` reads `Transform`. A type without that
 /// suffix keeps its own short name.
 pub fn component_label(type_name: &str) -> &str {
-    let short = short_component_name(type_name);
-    short.strip_suffix("Component").unwrap_or(short)
+    let short_name = short_component_name(type_name);
+    short_name.strip_suffix("Component").unwrap_or(short_name)
 }
 
-/// The duotone icon a component section's header draws, from its type name.
+/// The duotone icon a component section's header draws, picked from the words
+/// in its type name.
 ///
-/// The engine's components carry no icon metadata, so the icon is chosen from
-/// the words in the type's name. A transform gets the arrows that point in all
-/// directions, a collider an outlined cube, a mesh a cube, a sprite or texture
-/// an image, a material a sphere, a light a power switch and a directional
-/// light the sun, and a camera a monitor. Audio gets a play mark, a script,
-/// behaviour or system a code mark, and physics names outward arrows. Every
-/// other name gets the property sliders.
+/// An icon an editor module declared wins over this guess
+/// (`editor_icons::resolved_component_icon`); every other type is matched on
+/// the words in its name. A transform gets arrows that point in all
+/// directions, a collider an outlined cube, and a mesh or model a cube. A
+/// sprite or texture gets an image, a material a sphere and a camera a
+/// monitor. A light gets a power switch, except a directional light, which
+/// gets the sun. Audio gets a play mark, and a script, behaviour or system a
+/// code mark. A rigid body, physics or velocity name gets outward arrows.
+/// Every other name gets the property sliders.
 pub fn component_icon(type_name: &str) -> Icon {
-    let lower = type_name.to_lowercase();
-    if lower.contains("transform") {
+    let lowered_type_name = type_name.to_lowercase();
+    if lowered_type_name.contains("transform") {
         Icon::ArrowsOutCardinal
-    } else if lower.contains("collider") || lower.contains("collision") {
+    } else if lowered_type_name.contains("collider") || lowered_type_name.contains("collision") {
         Icon::CubeTransparent
-    } else if lower.contains("mesh") || lower.contains("model") {
+    } else if lowered_type_name.contains("mesh") || lowered_type_name.contains("model") {
         Icon::Cube
-    } else if lower.contains("sprite") || lower.contains("texture") || lower.contains("image") {
+    } else if lowered_type_name.contains("sprite")
+        || lowered_type_name.contains("texture")
+        || lowered_type_name.contains("image")
+    {
         Icon::Image
-    } else if lower.contains("material") {
+    } else if lowered_type_name.contains("material") {
         Icon::Sphere
-    } else if lower.contains("direction") && lower.contains("light") {
+    } else if lowered_type_name.contains("direction") && lowered_type_name.contains("light") {
         Icon::Sun
-    } else if lower.contains("light") {
+    } else if lowered_type_name.contains("light") {
         Icon::Power
-    } else if lower.contains("camera") {
+    } else if lowered_type_name.contains("camera") {
         Icon::MonitorPlay
-    } else if lower.contains("audio") || lower.contains("sound") {
+    } else if lowered_type_name.contains("audio") || lowered_type_name.contains("sound") {
         Icon::Play
-    } else if lower.contains("script")
-        || lower.contains("behaviour")
-        || lower.contains("behavior")
-        || lower.contains("system")
+    } else if lowered_type_name.contains("script")
+        || lowered_type_name.contains("behaviour")
+        || lowered_type_name.contains("behavior")
+        || lowered_type_name.contains("system")
     {
         Icon::Code
-    } else if lower.contains("rigid") || lower.contains("physics") || lower.contains("velocity") {
+    } else if lowered_type_name.contains("rigid")
+        || lowered_type_name.contains("physics")
+        || lowered_type_name.contains("velocity")
+    {
         Icon::ArrowsOut
     } else {
         Icon::SlidersHorizontal
@@ -131,9 +142,10 @@ pub fn component_icon(type_name: &str) -> Icon {
 ///
 /// A label that names a Camera component gets the camera icon, one that names
 /// a Directional Light the sun, and one that names any other Light the light
-/// icon. Any other label returns `None`, which the badge draws as a plain
-/// circle. The label is the component list the Hierarchy row already carries,
-/// so a new component type gains a badge by naming it here and nowhere else.
+/// icon. Any other label returns `None`, which the badge draws as a plain dot.
+/// The label is the component list the Hierarchy row already carries. This is
+/// the fallback: a badge an editor module declared wins over it
+/// (`editor_icons::resolved_badge_icon`).
 pub fn badge_icon(archetype_label: &str) -> Option<Icon> {
     if archetype_label.contains("Camera") {
         Some(Icon::MonitorPlay)
@@ -155,14 +167,16 @@ pub fn badge_icon(archetype_label: &str) -> Option<Icon> {
 pub enum FieldWidget {
     /// A boolean: a checkbox.
     Checkbox,
-    /// A whole number: a drag field that scrubs and accepts typed input.
+    /// A whole number: a drag field, which you drag to change and can also
+    /// type into.
     Integer,
     /// A floating point number: a drag field with decimals.
     Float,
-    /// A string: a single-line text edit.
+    /// A string the row can edit: a single-line text edit. No value asks for
+    /// it: every string value reports [`FieldWidget::ReadOnly`].
     Text,
-    /// A value the row shows as text with no editor: a heap-backed string, a
-    /// long array, a list or an opaque payload.
+    /// A value with no editor of its own: a heap-backed string, a long array,
+    /// a list or an opaque payload.
     ReadOnly,
     /// A `[Range]` on a floating point field: a slider bounded by `min` and
     /// `max`.
@@ -189,8 +203,9 @@ pub enum FieldWidget {
         /// Lowest value the drag value accepts.
         min: f32,
     },
-    /// A `[TextArea]` or `[Multiline]` on a text field: a box of that many
-    /// rows.
+    /// A `[TextArea]` or `[Multiline]` on a field whose widget is a text box:
+    /// a box of that many rows. No value asks for it: every string value
+    /// reports [`FieldWidget::ReadOnly`].
     MultilineText {
         /// Rows the box shows.
         lines: usize,
@@ -221,10 +236,9 @@ pub fn widget_for(value: &FieldValue) -> FieldWidget {
         | FieldValue::Asset { .. }
         | FieldValue::Entity { .. }
         | FieldValue::Opaque { .. } => FieldWidget::ReadOnly,
-        // A string whose bytes live behind the value itself is read-only
-        // through the field layer: the writer reaches its buffer through the
-        // type's own accessors, so a text box here would queue an edit it
-        // refuses on every keystroke.
+        // A string whose bytes live behind the value itself cannot be written
+        // through the field layer: the writer refuses a heap-backed field, so
+        // the row offers the read-only widget instead of an editor.
         FieldValue::Text(_) => FieldWidget::ReadOnly,
     }
 }
@@ -236,15 +250,18 @@ pub fn widget_for(value: &FieldValue) -> FieldWidget {
 /// The declaration only says how a field should look, and a wrong one must not
 /// hide the field it decorates. A range wins over a minimum, because a slider
 /// already bounds the value below. `[TextArea]` takes its `min_lines` as the
-/// box height, and `[Multiline]` its count.
+/// box height, and `[Multiline]` its count; both leave a value alone when no
+/// text box was chosen for it ([`FieldWidget::Text`]).
 pub fn widget_for_decorated(value: &FieldValue, decorators: &[FieldDecorator]) -> FieldWidget {
+    // Step 1: Read what the decorators say. A later decorator of the same
+    // kind replaces an earlier one.
     let mut widget = widget_for(value);
-    let mut range: Option<(f32, f32)> = None;
+    let mut range_bounds: Option<(f32, f32)> = None;
     let mut minimum_value: Option<f32> = None;
     let mut line_count: Option<usize> = None;
     for decorator in decorators {
         match decorator {
-            FieldDecorator::Range { min, max } => range = Some((*min, *max)),
+            FieldDecorator::Range { min, max } => range_bounds = Some((*min, *max)),
             FieldDecorator::Min(value) => minimum_value = Some(*value),
             FieldDecorator::TextArea { min_lines, .. } => line_count = Some(*min_lines),
             FieldDecorator::Multiline(count) => line_count = Some(*count),
@@ -256,7 +273,9 @@ pub fn widget_for_decorated(value: &FieldValue, decorators: &[FieldDecorator]) -
             | FieldDecorator::Vector => {}
         }
     }
-    if let Some((min, max)) = range {
+    // Step 2: A range turns the drag field into a slider. It wins over a
+    // minimum because a slider already bounds the value below.
+    if let Some((min, max)) = range_bounds {
         widget = match widget {
             FieldWidget::Float => FieldWidget::FloatSlider { min, max },
             FieldWidget::Integer => FieldWidget::IntegerSlider { min, max },
@@ -269,6 +288,8 @@ pub fn widget_for_decorated(value: &FieldValue, decorators: &[FieldDecorator]) -
             other => other,
         };
     }
+    // Step 3: Give a text box its height. No value asks for a text box today,
+    // so this branch cannot run yet.
     if let (FieldWidget::Text, Some(line_count)) = (widget, line_count) {
         widget = FieldWidget::MultilineText { lines: line_count };
     }
@@ -347,9 +368,9 @@ pub enum FieldRow {
         /// Text the field's `[Tooltip]` declared, shown on hover of the label.
         tooltip: Option<String>,
     },
-    /// A reference to another entity: the referenced
-    /// entity's Hierarchy label, a picker over the scene's entities, a
-    /// viewport pick, a clear button and a drop target for the Entities tab.
+    /// A reference to another entity: the entity's Hierarchy label, a picker
+    /// over the scene's entities, a viewport pick, a clear button and a drop
+    /// target for the Entities tab.
     Entity {
         /// The field's position in the component's field list.
         index: usize,
@@ -412,7 +433,7 @@ pub fn rows(component: &ComponentView) -> Vec<FieldRow> {
         let Some(descriptor) = component.fields.get(index) else {
             break;
         };
-        let Some(value) = component.values.get(index) else {
+        let Some(field_value) = component.values.get(index) else {
             break;
         };
         // A hidden field takes its decorations with it. A header drawn over
@@ -444,19 +465,20 @@ pub fn rows(component: &ComponentView) -> Vec<FieldRow> {
                 | FieldDecorator::Vector => {}
             }
         }
-        // Step 3: A run of scalar leaves sharing a dotted prefix and a
+        // Step 3: A run of scalar leaves that share a dotted prefix and carry a
         // grouping decorator draws as one row: a colour's channels or a
-        // vector's axes. The run decides the row, so a nested struct the world
-        // flattened at registration reads as the value it is.
-        if let Some((row, consumed)) = grouped_row(component, index, tooltip.clone()) {
+        // vector's axes. When the engine registers a nested struct as separate
+        // dotted fields (`fill.r`, `fill.g`), the run makes them show as the
+        // one value they were.
+        if let Some((row, consumed_field_count)) = grouped_row(component, index, tooltip.clone()) {
             rows.push(row);
-            index += consumed;
+            index += consumed_field_count;
             continue;
         }
         // Step 4: Draw the one field with the widget its kind and its
         // decorators ask for.
-        let widget = widget_for_decorated(value, descriptor.decorators.as_ref());
-        let row = match value {
+        let widget = widget_for_decorated(field_value, descriptor.decorators.as_ref());
+        let row = match field_value {
             FieldValue::Array(elements)
                 if (COLOR_CHANNELS_MIN..=VECTOR_AXES_MAX).contains(&elements.len())
                     && elements.iter().all(|element| {
@@ -495,7 +517,7 @@ pub fn rows(component: &ComponentView) -> Vec<FieldRow> {
                     index,
                     field: descriptor.name.to_string(),
                     // A range belongs to one scalar, so a vector row keeps the
-                    // plain element widget and the tooltip.
+                    // plain element widget. The tooltip still applies.
                     widget: widget_for(elements.first().expect("the array is not empty")),
                     elements: elements.len(),
                     tooltip,
@@ -535,9 +557,9 @@ pub fn rows(component: &ComponentView) -> Vec<FieldRow> {
 /// The grouped row that starts at `start_index`, with how many fields it
 /// consumed.
 ///
-/// A field marked as both a colour and a vector draws as a colour. The first
-/// field's suffix decides which run can match at all, so only one grouping is
-/// tried.
+/// A field that carries both grouping decorators follows the run its suffix
+/// starts: `r` reads as a colour, `x` as a vector. The first field's suffix
+/// decides which run can match at all, so only one grouping is tried.
 fn grouped_row(
     component: &ComponentView,
     start_index: usize,
@@ -550,15 +572,15 @@ fn grouped_row(
         &FieldDecorator::Color,
         COLOR_CHANNELS_MIN,
     ) {
-        let consumed = leaves.len();
-        let field = grouped_label(component, start_index, "color");
+        let consumed_field_count = leaves.len();
+        let row_field_label = grouped_label(component, start_index, "color");
         return Some((
             FieldRow::Color {
                 leaves,
-                field,
+                field: row_field_label,
                 tooltip,
             },
-            consumed,
+            consumed_field_count,
         ));
     }
     let leaves = channel_run(
@@ -568,8 +590,8 @@ fn grouped_row(
         &FieldDecorator::Vector,
         VECTOR_AXES_MIN,
     )?;
-    let consumed = leaves.len();
-    let field = grouped_label(component, start_index, "vector");
+    let consumed_field_count = leaves.len();
+    let row_field_label = grouped_label(component, start_index, "vector");
     let widget = component
         .values
         .get(start_index)
@@ -579,10 +601,10 @@ fn grouped_row(
         FieldRow::VectorGroup {
             leaves,
             widget,
-            field,
+            field: row_field_label,
             tooltip,
         },
-        consumed,
+        consumed_field_count,
     ))
 }
 
@@ -627,11 +649,11 @@ fn channel_run(
     required_decorator: &FieldDecorator,
     minimum_leaf_count: usize,
 ) -> Option<Vec<RowLeaf>> {
-    let first = component.fields.get(start_index)?;
-    let (prefix, first_suffix) = leaf_parts(first.name.as_str());
+    let first_field = component.fields.get(start_index)?;
+    let (prefix, first_suffix) = leaf_parts(first_field.name.as_str());
     // Step 1: The run starts only at the first suffix with the grouping
     // decorator.
-    if first_suffix != suffixes[0] || !first.decorators.contains(required_decorator) {
+    if first_suffix != suffixes[0] || !first_field.decorators.contains(required_decorator) {
         return None;
     }
     // Step 2: Read the following leaves while the prefix, the suffix and the
@@ -641,14 +663,17 @@ fn channel_run(
         let Some(descriptor) = component.fields.get(start_index + offset) else {
             break;
         };
-        let Some(value) = component.values.get(start_index + offset) else {
+        let Some(field_value) = component.values.get(start_index + offset) else {
             break;
         };
         let (candidate_prefix, candidate_suffix) = leaf_parts(descriptor.name.as_str());
         if candidate_prefix != prefix
             || candidate_suffix != *suffix
             || !descriptor.decorators.contains(required_decorator)
-            || !matches!(widget_for(value), FieldWidget::Integer | FieldWidget::Float)
+            || !matches!(
+                widget_for(field_value),
+                FieldWidget::Integer | FieldWidget::Float
+            )
         {
             break;
         }
@@ -669,9 +694,9 @@ fn channel_run(
 /// own line, and the `mixed` line that a scalar or vector row adds when the
 /// selected entities disagree on its value.
 ///
-/// A cached row carries this, so a row that redraws every frame still logs
-/// once per subject. The row's position in the cached model identifies it for
-/// the session, so no key has to be built.
+/// A cached row carries this, so a row redrawn every frame still logs each
+/// line only once. The session finds the row by its position in the cached
+/// model, so no key has to be built.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RowLogged(u8);
 
@@ -698,7 +723,7 @@ impl RowLogged {
 pub struct CachedRow {
     /// The row to draw.
     pub row: FieldRow,
-    /// The lines this row already logged for the current subject.
+    /// The lines this row already logged for the entity it shows.
     pub logged: RowLogged,
 }
 
@@ -743,8 +768,8 @@ pub fn row_layout(component: &ComponentView) -> RowLayout {
     RowLayout(hasher.finish())
 }
 
-/// Hash what one decorator adds to the row model: its kind, plus the text or
-/// value that the row draws or the widget takes from it.
+/// Hash what one decorator adds to the row model: its kind, plus the text it
+/// shows and the numbers that size or bound its row.
 fn hash_decorator(decorator: &FieldDecorator, hasher: &mut DefaultHasher) {
     match decorator {
         FieldDecorator::HideInInspector => 0u8.hash(hasher),
@@ -783,9 +808,10 @@ fn hash_decorator(decorator: &FieldDecorator, hasher: &mut DefaultHasher) {
 }
 
 /// Hash the parts of a value the row model reads: its kind, an array's element
-/// count and element kinds, a list's element count, an asset's type.
-fn hash_value_kind(value: &FieldValue, hasher: &mut DefaultHasher) {
-    let kind: u8 = match value {
+/// count and element kinds, a list's element count, an asset's type and an
+/// enum's tag.
+fn hash_value_kind(field_value: &FieldValue, hasher: &mut DefaultHasher) {
+    let value_kind: u8 = match field_value {
         FieldValue::F32(_) => 1,
         FieldValue::F64(_) => 2,
         FieldValue::I8(_) => 3,
@@ -807,8 +833,8 @@ fn hash_value_kind(value: &FieldValue, hasher: &mut DefaultHasher) {
         FieldValue::Opaque { .. } => 19,
         FieldValue::Enum { .. } => 20,
     };
-    kind.hash(hasher);
-    match value {
+    value_kind.hash(hasher);
+    match field_value {
         FieldValue::Array(elements) => {
             elements.len().hash(hasher);
             for element in elements {
@@ -839,13 +865,13 @@ fn selection_stamp(selected_details: &[EntityDetail], component: &str) -> u64 {
     hasher.finish()
 }
 
-/// Take one component's cached rows and write targets out of the session,
-/// rebuilding whichever part moved.
+/// Take one component's cached rows and write targets out of the session, and
+/// rebuild whichever part changed.
 ///
-/// Taking them out lets the caller draw while it still holds the same
-/// `&mut InspectorSession` the model lives in, because the draw also borrows
-/// the session for its pickers and rectangles. The caller hands both back with
-/// [`store_component_rows`] after the section's rows.
+/// The model leaves the session for the draw because the draw also borrows the
+/// session for its pickers and rectangles, and the caller still holds the same
+/// `&mut InspectorSession`. It hands both back with [`store_component_rows`]
+/// after the section's rows.
 pub fn take_component_rows(
     session: &mut InspectorSession,
     component: &ComponentView,
@@ -976,8 +1002,9 @@ pub fn field_edit(
 /// The recorded asset reference edit: `SetFieldAsset` under the field edit's
 /// label (`set Component.field`).
 ///
-/// `reference` is a path relative to `res`, a guid, or the name the asset was
-/// added to the store under. `None` clears the reference.
+/// `reference` is a path relative to the project's `res` folder, a guid, or
+/// the name the asset was added to the store under. `None` clears the
+/// reference.
 pub fn asset_edit(
     entity: Entity,
     component: &str,
@@ -995,8 +1022,8 @@ pub fn asset_edit(
     )
 }
 
-/// [`asset_edit`] for every entity of `targets`, as one recorded step labelled
-/// and coalesced by the primary's edit, like [`selection_field_edit`].
+/// [`asset_edit`] for every entity of `targets`, as one recorded step whose
+/// label and undo key come from the primary, like [`selection_field_edit`].
 pub fn selection_asset_edit(
     targets: &[Entity],
     primary: Entity,
@@ -1004,7 +1031,7 @@ pub fn selection_asset_edit(
     field: &str,
     reference: Option<String>,
 ) -> (Vec<EditorCommand>, String, String) {
-    batch(targets, primary, component, field, |target| {
+    build_selection_batch(targets, primary, component, field, |target| {
         asset_edit(target, component, field, reference.clone())
     })
 }
@@ -1030,8 +1057,8 @@ pub fn entity_edit(
     )
 }
 
-/// [`entity_edit`] for every entity of `targets`, as one recorded step labelled
-/// and coalesced by the primary's edit, like [`selection_field_edit`].
+/// [`entity_edit`] for every entity of `targets`, as one recorded step whose
+/// label and undo key come from the primary, like [`selection_field_edit`].
 pub fn selection_entity_edit(
     targets: &[Entity],
     primary: Entity,
@@ -1039,7 +1066,7 @@ pub fn selection_entity_edit(
     field: &str,
     reference: Option<Entity>,
 ) -> (Vec<EditorCommand>, String, String) {
-    batch(targets, primary, component, field, |target| {
+    build_selection_batch(targets, primary, component, field, |target| {
         entity_edit(target, component, field, reference)
     })
 }
@@ -1077,18 +1104,18 @@ pub fn picker_candidates<'a>(
     (
         listing
             .iter()
-            .filter(|entry| names_type(entry.kind.text(), asset_type))
+            .filter(|entry| type_names_match(entry.kind.text(), asset_type))
             .collect(),
         engine_assets
             .iter()
-            .filter(|asset| names_type(&asset.kind, asset_type))
+            .filter(|asset| type_names_match(&asset.kind, asset_type))
             .collect(),
     )
 }
 
 /// Whether a row's type name is the one a field asked for, compared on the
 /// last `::` segment.
-fn names_type(row_type_name: &str, field_type_name: &str) -> bool {
+fn type_names_match(row_type_name: &str, field_type_name: &str) -> bool {
     row_type_name.rsplit("::").next() == field_type_name.rsplit("::").next()
 }
 
@@ -1120,17 +1147,17 @@ pub fn parse_entity_reference(text: &str) -> Result<Option<Entity>, String> {
     if is_cleared_reference(text) {
         return Ok(None);
     }
-    let trimmed = text.trim();
-    let (id_text, generation_text) = match trimmed.split_once('v') {
+    let trimmed_text = text.trim();
+    let (id_text, generation_text) = match trimmed_text.split_once('v') {
         Some((id, generation)) => (id, generation),
-        None => (trimmed, "0"),
+        None => (trimmed_text, "0"),
     };
     let id: u64 = id_text
         .parse()
-        .map_err(|_| format!("`{trimmed}` is not an entity label (`<id>v<generation>`)"))?;
+        .map_err(|_| format!("`{trimmed_text}` is not an entity label (`<id>v<generation>`)"))?;
     let generation: u32 = generation_text
         .parse()
-        .map_err(|_| format!("`{trimmed}` is not an entity label (`<id>v<generation>`)"))?;
+        .map_err(|_| format!("`{trimmed_text}` is not an entity label (`<id>v<generation>`)"))?;
     Ok(Some(Entity::from_raw(id, generation)))
 }
 
@@ -1229,7 +1256,7 @@ pub fn selection_field_edit(
     field: &str,
     value: FieldValue,
 ) -> (Vec<EditorCommand>, String, String) {
-    batch(targets, primary, component, field, |target| {
+    build_selection_batch(targets, primary, component, field, |target| {
         field_edit(target, component, field, value.clone())
     })
 }
@@ -1247,11 +1274,11 @@ pub fn selection_element_edit(
     index: usize,
     value: FieldValue,
 ) -> (Vec<EditorCommand>, String, String) {
-    batch(
+    build_selection_batch(
         targets,
         primary,
         component,
-        &element_coalesce_field(field, index),
+        &element_coalesce_field_name(field, index),
         |target| element_edit(target, component, field, index, value.clone()),
     )
 }
@@ -1278,27 +1305,31 @@ pub fn resource_coalesce_key(resource: &str, field: &str) -> String {
 }
 
 /// The field name an array element's coalesce key carries: `field[index]`.
-fn element_coalesce_field(field: &str, index: usize) -> String {
+fn element_coalesce_field_name(field: &str, index: usize) -> String {
     format!("{field}[{index}]")
 }
 
 /// A selection's batch of one-entity edits.
 ///
-/// `build_target_edit` runs once per target, and the run for the primary also
-/// names the step. Every selection builder has this shape: one command per
-/// target, with the primary's label and coalesce key. A new reference kind is
-/// therefore a new `build_target_edit`, not another copy of the loop.
-fn batch(
+/// `build_target_edit` runs once per target, then once more for the primary,
+/// whose label names the step. Every selection builder has this shape: one
+/// command per target, with the primary's label and coalesce key. A new
+/// reference kind is therefore a new `build_target_edit`, not another copy of
+/// the loop.
+fn build_selection_batch(
     targets: &[Entity],
     primary: Entity,
     component: &str,
     coalesce_field: &str,
     build_target_edit: impl Fn(Entity) -> (EditorCommand, String),
 ) -> (Vec<EditorCommand>, String, String) {
+    // Step 1: One command per target.
     let mut commands = Vec::with_capacity(targets.len());
     for target in targets {
         commands.push(build_target_edit(*target).0);
     }
+    // Step 2: Take the label and the coalesce key from the primary's edit, so
+    // the whole batch records one step.
     let (_command, label) = build_target_edit(primary);
     (
         commands,
@@ -1387,10 +1418,10 @@ fn reference_write(
 ///
 /// What a field's text means depends on the value it edits. An asset reference
 /// takes a path, a guid or a store name. An entity reference takes a Hierarchy
-/// label. Any other value takes its own text. Every surface that writes a field
-/// goes through here - the Inspector, the scripted channel and a module panel -
-/// so a new [`FieldValue`] family is one branch rather than five copies, and no
-/// surface can be missing it.
+/// label. Any other value takes its own text. The scripted channel and a module
+/// panel both write through here, so a new [`FieldValue`] family is one branch
+/// rather than one per surface. The Inspector's own widgets queue typed edits
+/// instead and never reach this text path.
 ///
 /// # Errors
 ///
@@ -1414,9 +1445,9 @@ pub fn field_write(
         )),
         Some(Err(message)) => Err(message),
         None => {
-            let value = parse_field_value(value_text, current)?;
+            let field_value = parse_field_value(value_text, current)?;
             Ok(RecordedEdit::from_entity_edit(
-                field_edit(entity, component, field, value),
+                field_edit(entity, component, field, field_value),
                 coalesce_key,
             ))
         }
@@ -1440,12 +1471,16 @@ pub fn element_write(
     index: usize,
     value_text: &str,
 ) -> Result<RecordedEdit, String> {
-    let element = element_field(current, index)
+    let element_value = element_field(current, index)
         .ok_or_else(|| format!("`{field}[{index}]` is outside the array"))?;
-    let value = parse_field_value(value_text, &element)?;
-    let coalesce_key = field_coalesce_key(entity, component, &element_coalesce_field(field, index));
+    let parsed_value = parse_field_value(value_text, &element_value)?;
+    let coalesce_key = field_coalesce_key(
+        entity,
+        component,
+        &element_coalesce_field_name(field, index),
+    );
     Ok(RecordedEdit::from_entity_edit(
-        element_edit(entity, component, field, index, value),
+        element_edit(entity, component, field, index, parsed_value),
         coalesce_key,
     ))
 }
@@ -1473,9 +1508,13 @@ pub fn selection_write(
         )),
         Some(Err(message)) => Err(message),
         None => {
-            let value = parse_field_value(value_text, current)?;
+            let field_value = parse_field_value(value_text, current)?;
             Ok(RecordedEdit::from_selection_batch(selection_field_edit(
-                targets, primary, component, field, value,
+                targets,
+                primary,
+                component,
+                field,
+                field_value,
             )))
         }
     }
@@ -1485,10 +1524,10 @@ pub fn selection_write(
 /// selection, as one undo step.
 ///
 /// `values` holds one value per leaf, in the row's own order. The label and the
-/// coalesce key both name the first leaf, in the form the rest of the write
-/// path uses for it: `field[index]` for an array element, and `field`
-/// otherwise. So a colour row's picker and its per-channel fields record the
-/// same step for one element, not two names for one edit.
+/// coalesce key both name the first leaf, written the same way as the
+/// single-field writes: `field[index]` for an array element, `field` otherwise.
+/// So a colour row's picker and its per-channel fields record one step for one
+/// element, not two names for one edit.
 pub fn selection_leaf_edit(
     targets: &[Entity],
     primary: Entity,
@@ -1524,7 +1563,7 @@ pub fn selection_leaf_edit(
             Some(element) => field_coalesce_key(
                 primary,
                 component,
-                &element_coalesce_field(&leaf.field, element),
+                &element_coalesce_field_name(&leaf.field, element),
             ),
             None => field_coalesce_key(primary, component, &leaf.field),
         })
@@ -1538,50 +1577,55 @@ pub fn selection_leaf_edit(
 
 /// Parse an edited text back into the kind `current` already holds.
 ///
-/// The scripted channel and a text field both commit through this. A float
-/// field takes a float, a text field takes the rest of the line, and a kind
+/// The scripted channel and a module panel both commit text through this. A
+/// float field takes a float, a text field takes the text itself, and a kind
 /// with no editor is refused.
 ///
 /// # Errors
 ///
-/// A message saying the text is not a float, an integer, an unsigned number or
-/// a boolean, or a variant of the enum, as the field's kind requires, or that
-/// the field's kind has no editor here.
+/// A message when the text is not a value of the current kind: not a float, an
+/// integer, an unsigned number or a boolean, or not a variant of the enum. It
+/// also fails when the field's kind has no editor here.
 pub fn parse_field_value(text: &str, current: &FieldValue) -> Result<FieldValue, String> {
-    let text = text.trim();
-    let parsed = match current {
-        FieldValue::F32(_) => FieldValue::F32(text.parse().map_err(|_| "not a float")?),
-        FieldValue::F64(_) => FieldValue::F64(text.parse().map_err(|_| "not a float")?),
-        FieldValue::I8(_) => FieldValue::I8(text.parse().map_err(|_| "not an integer")?),
-        FieldValue::I16(_) => FieldValue::I16(text.parse().map_err(|_| "not an integer")?),
-        FieldValue::I32(_) => FieldValue::I32(text.parse().map_err(|_| "not an integer")?),
-        FieldValue::I64(_) => FieldValue::I64(text.parse().map_err(|_| "not an integer")?),
-        FieldValue::U8(_) => FieldValue::U8(text.parse().map_err(|_| "not an unsigned")?),
-        FieldValue::U16(_) => FieldValue::U16(text.parse().map_err(|_| "not an unsigned")?),
-        FieldValue::U32(_) => FieldValue::U32(text.parse().map_err(|_| "not an unsigned")?),
-        FieldValue::U64(_) => FieldValue::U64(text.parse().map_err(|_| "not an unsigned")?),
-        FieldValue::Usize(_) => FieldValue::Usize(text.parse().map_err(|_| "not an unsigned")?),
-        FieldValue::Isize(_) => FieldValue::Isize(text.parse().map_err(|_| "not an integer")?),
-        FieldValue::Bool(_) => FieldValue::Bool(text.parse().map_err(|_| "not a boolean")?),
-        FieldValue::Text(_) => FieldValue::Text(text.to_string()),
+    let trimmed_text = text.trim();
+    let parsed_value = match current {
+        FieldValue::F32(_) => FieldValue::F32(trimmed_text.parse().map_err(|_| "not a float")?),
+        FieldValue::F64(_) => FieldValue::F64(trimmed_text.parse().map_err(|_| "not a float")?),
+        FieldValue::I8(_) => FieldValue::I8(trimmed_text.parse().map_err(|_| "not an integer")?),
+        FieldValue::I16(_) => FieldValue::I16(trimmed_text.parse().map_err(|_| "not an integer")?),
+        FieldValue::I32(_) => FieldValue::I32(trimmed_text.parse().map_err(|_| "not an integer")?),
+        FieldValue::I64(_) => FieldValue::I64(trimmed_text.parse().map_err(|_| "not an integer")?),
+        FieldValue::U8(_) => FieldValue::U8(trimmed_text.parse().map_err(|_| "not an unsigned")?),
+        FieldValue::U16(_) => FieldValue::U16(trimmed_text.parse().map_err(|_| "not an unsigned")?),
+        FieldValue::U32(_) => FieldValue::U32(trimmed_text.parse().map_err(|_| "not an unsigned")?),
+        FieldValue::U64(_) => FieldValue::U64(trimmed_text.parse().map_err(|_| "not an unsigned")?),
+        FieldValue::Usize(_) => {
+            FieldValue::Usize(trimmed_text.parse().map_err(|_| "not an unsigned")?)
+        }
+        FieldValue::Isize(_) => {
+            FieldValue::Isize(trimmed_text.parse().map_err(|_| "not an integer")?)
+        }
+        FieldValue::Bool(_) => FieldValue::Bool(trimmed_text.parse().map_err(|_| "not a boolean")?),
+        FieldValue::Text(_) => FieldValue::Text(trimmed_text.to_string()),
         // An enum takes a variant's name; its discriminant is accepted too.
         FieldValue::Enum { type_tag, .. } => {
             let enum_tag = pill_engine::parse_enum_tag(type_tag)
                 .ok_or_else(|| format!("`{type_tag}` is not a readable enum tag"))?;
             let discriminant = enum_tag
-                .discriminant_of(text)
+                .discriminant_of(trimmed_text)
                 .or_else(|| {
-                    text.parse::<i64>()
+                    trimmed_text
+                        .parse::<i64>()
                         .ok()
                         .filter(|number| enum_tag.variant_name(*number).is_some())
                 })
                 .ok_or_else(|| {
-                    let names: Vec<&str> =
+                    let variant_names: Vec<&str> =
                         enum_tag.variants.iter().map(|(name, _)| *name).collect();
                     format!(
-                        "`{text}` is not a variant of `{}` ({})",
+                        "`{trimmed_text}` is not a variant of `{}` ({})",
                         enum_tag.type_name,
-                        names.join(", ")
+                        variant_names.join(", ")
                     )
                 })?;
             FieldValue::Enum {
@@ -1591,11 +1635,11 @@ pub fn parse_field_value(text: &str, current: &FieldValue) -> Result<FieldValue,
         }
         other => return Err(format!("`{other:?}` fields are not editable here")),
     };
-    Ok(parsed)
+    Ok(parsed_value)
 }
 
-/// One field value in the text form the Inspector's widgets show and commit:
-/// what a module panel displays and what it writes back through
+/// One field value in the text form the Inspector's widgets show and commit.
+/// A module panel displays this text and writes it back through
 /// `PanelCommand::SetField`.
 pub fn value_text(value: &FieldValue) -> String {
     match value {
@@ -1667,18 +1711,18 @@ pub fn parse_settings_key_path(text: &str) -> Result<Vec<SettingsKey>, String> {
                     path.push(SettingsKey::Key(std::mem::take(&mut key)));
                 }
                 let mut index_text = String::new();
-                let mut closed = false;
+                let mut is_index_closed = false;
                 for index_character in characters.by_ref() {
                     if index_character == ']' {
-                        closed = true;
+                        is_index_closed = true;
                         break;
                     }
                     index_text.push(index_character);
                 }
                 // A bracket that never closes is an unbalanced `[`, not an
-                // index. Accepting it would edit a leaf the person did not
+                // index. Accepting it would edit a leaf the user did not
                 // name.
-                if !closed {
+                if !is_index_closed {
                     return Err(format!("`{text}` has an unbalanced `[`"));
                 }
                 let index: usize = index_text
@@ -1724,14 +1768,14 @@ pub fn settings_key_text(path: &[SettingsKey]) -> String {
 
 /// The settings leaf a key path names, when the document holds it.
 pub fn settings_field<'a>(document: &'a JsonValue, path: &[SettingsKey]) -> Option<&'a JsonValue> {
-    let mut current = document;
+    let mut current_value = document;
     for segment in path {
-        current = match segment {
-            SettingsKey::Key(key) => current.get(key)?,
-            SettingsKey::Index(index) => current.get(index)?,
+        current_value = match segment {
+            SettingsKey::Key(key) => current_value.get(key)?,
+            SettingsKey::Index(index) => current_value.get(index)?,
         };
     }
-    Some(current)
+    Some(current_value)
 }
 
 /// Replace the settings leaf a key path names.
@@ -1748,43 +1792,43 @@ pub fn patch_settings(
     path: &[SettingsKey],
     value: JsonValue,
 ) -> Result<(), String> {
-    let (last, parents) = path
+    let (last_segment, parent_segments) = path
         .split_last()
         .ok_or_else(|| "a settings key path cannot be empty".to_string())?;
-    let mut current = document;
+    let mut current_value = document;
     // Step 1: Walk to the leaf's parent, refusing a segment the document lacks.
-    for segment in parents {
-        current = match segment {
-            SettingsKey::Key(key) => current
+    for segment in parent_segments {
+        current_value = match segment {
+            SettingsKey::Key(key) => current_value
                 .get_mut(key)
                 .ok_or_else(|| format!("`{key}` is not in the settings"))?,
-            SettingsKey::Index(index) => current
+            SettingsKey::Index(index) => current_value
                 .get_mut(index)
                 .ok_or_else(|| format!("element [{index}] is not in the settings"))?,
         };
     }
     // Step 2: Write the leaf itself.
-    let slot = match last {
-        SettingsKey::Key(key) => current
+    let leaf_slot = match last_segment {
+        SettingsKey::Key(key) => current_value
             .get_mut(key)
             .ok_or_else(|| format!("`{key}` is not in the settings"))?,
-        SettingsKey::Index(index) => current
+        SettingsKey::Index(index) => current_value
             .get_mut(index)
             .ok_or_else(|| format!("element [{index}] is not in the settings"))?,
     };
-    *slot = value;
+    *leaf_slot = value;
     Ok(())
 }
 
 /// Replace the settings leaf a key path names, creating what is missing on the
 /// way.
 ///
-/// This follows the asset-settings rule. A slot or a reference row is drawn
-/// from what the *type* declares, so the file may not hold the key yet - an
-/// unbound texture slot is exactly that - and the first write is the one that
+/// This follows the asset-settings rule: a slot or a reference row is drawn
+/// from what the *type* declares, so the file may not hold the key yet. An
+/// unbound texture slot is exactly that, and the first write is the one that
 /// creates it. A missing parent object is created, and an array index one past
-/// the end appends. [`patch_settings`] is the strict twin: it fails unless every
-/// segment the path names is already in the document.
+/// the end appends. [`patch_settings`] is the strict twin: it fails unless
+/// every segment the path names is already in the document.
 ///
 /// # Errors
 ///
@@ -1795,31 +1839,33 @@ pub fn patch_settings_inserting(
     path: &[SettingsKey],
     value: JsonValue,
 ) -> Result<(), String> {
-    let (last, parents) = path
+    let (last_segment, parent_segments) = path
         .split_last()
         .ok_or_else(|| "a settings key path cannot be empty".to_string())?;
-    let mut current = document;
+    let mut current_value = document;
     // Step 1: Walk the parents, creating a missing object on the way.
-    for (position, segment) in parents.iter().enumerate() {
-        current = match segment {
+    for (segment_index, segment) in parent_segments.iter().enumerate() {
+        current_value = match segment {
             SettingsKey::Key(key) => {
-                if !current.is_object() {
+                if !current_value.is_object() {
                     return Err(format!("`{key}` is not in the settings"));
                 }
-                let object = current
+                let parent_object = current_value
                     .as_object_mut()
                     .ok_or_else(|| format!("`{key}` is not in the settings"))?;
-                object
+                parent_object
                     .entry(key.clone())
                     .or_insert_with(|| JsonValue::Object(serde_json::Map::new()))
             }
             SettingsKey::Index(index) => {
                 // An index one past the end appends, but only when the element
-                // it creates is an object: a path that would need a fresh array
-                // is a gap, not an append.
-                let creates_object = matches!(parents.get(position + 1), Some(SettingsKey::Key(_)))
-                    || matches!(last, SettingsKey::Key(_));
-                let elements = current
+                // it creates is an object. A path that would need a new array
+                // to hold it is refused.
+                let creates_object = matches!(
+                    parent_segments.get(segment_index + 1),
+                    Some(SettingsKey::Key(_))
+                ) || matches!(last_segment, SettingsKey::Key(_));
+                let elements = current_value
                     .as_array_mut()
                     .ok_or_else(|| format!("element [{index}] is not in the settings"))?;
                 if *index == elements.len() && creates_object {
@@ -1833,20 +1879,20 @@ pub fn patch_settings_inserting(
     }
     // Step 2: Write the last segment, appending to an array when the index is
     // one past its end.
-    match last {
+    match last_segment {
         SettingsKey::Key(key) => {
-            let object = current
+            let leaf_object = current_value
                 .as_object_mut()
                 .ok_or_else(|| format!("`{key}` is not in the settings"))?;
-            object.insert(key.clone(), value);
+            leaf_object.insert(key.clone(), value);
         }
-        SettingsKey::Index(index) => match current {
+        SettingsKey::Index(index) => match current_value {
             JsonValue::Array(elements) if *index == elements.len() => elements.push(value),
             _ => {
-                let slot = current
+                let leaf_slot = current_value
                     .get_mut(*index)
                     .ok_or_else(|| format!("element [{index}] is not in the settings"))?;
-                *slot = value;
+                *leaf_slot = value;
             }
         },
     }
@@ -1861,47 +1907,49 @@ pub fn patch_settings_inserting(
 ///
 /// # Errors
 ///
-/// A message saying the text is not a boolean, an integer or a number of the
-/// current kind, that a number is not finite, that an array's text is not a list
-/// of numbers of the same length, or that the document's kind has no editor
-/// here.
+/// A message when the text is not a value of the current kind: not a boolean,
+/// not an integer or a number, not a finite number, or not a list of numbers as
+/// long as the array it replaces. It also fails when the document's kind has no
+/// editor here.
 pub fn parse_settings_value(text: &str, current: &JsonValue) -> Result<JsonValue, String> {
-    let text = text.trim();
-    let parsed = match current {
-        JsonValue::Bool(_) => JsonValue::Bool(text.parse().map_err(|_| "not a boolean")?),
+    let trimmed_text = text.trim();
+    let parsed_value = match current {
+        JsonValue::Bool(_) => JsonValue::Bool(trimmed_text.parse().map_err(|_| "not a boolean")?),
         JsonValue::Number(number) => {
             if number.is_i64() || number.is_u64() {
-                let value: i64 = text.parse().map_err(|_| "not an integer")?;
-                JsonValue::Number(value.into())
+                let integer_value: i64 = trimmed_text.parse().map_err(|_| "not an integer")?;
+                JsonValue::Number(integer_value.into())
             } else {
-                let value: f64 = text.parse().map_err(|_| "not a number")?;
-                JsonValue::Number(serde_json::Number::from_f64(value).ok_or("not a finite number")?)
+                let number_value: f64 = trimmed_text.parse().map_err(|_| "not a number")?;
+                JsonValue::Number(
+                    serde_json::Number::from_f64(number_value).ok_or("not a finite number")?,
+                )
             }
         }
-        JsonValue::String(_) => JsonValue::String(text.to_string()),
+        JsonValue::String(_) => JsonValue::String(trimmed_text.to_string()),
         JsonValue::Array(channels) => {
-            let parsed: Vec<f64> =
-                serde_json::from_str(text).map_err(|_| "not a list of numbers")?;
-            if parsed.len() != channels.len() {
+            let parsed_channels: Vec<f64> =
+                serde_json::from_str(trimmed_text).map_err(|_| "not a list of numbers")?;
+            if parsed_channels.len() != channels.len() {
                 return Err(format!(
                     "a list of {} numbers, not {}",
                     channels.len(),
-                    parsed.len()
+                    parsed_channels.len()
                 ));
             }
-            let numbers: Option<Vec<JsonValue>> = parsed
+            let channel_values: Option<Vec<JsonValue>> = parsed_channels
                 .into_iter()
                 .map(|channel| serde_json::Number::from_f64(channel).map(JsonValue::Number))
                 .collect();
-            JsonValue::Array(numbers.ok_or("a channel is not a finite number")?)
+            JsonValue::Array(channel_values.ok_or("a channel is not a finite number")?)
         }
         other => return Err(format!("`{other}` settings are not editable here")),
     };
-    Ok(parsed)
+    Ok(parsed_value)
 }
 
-/// The recorded settings edit: `SetAssetSettings` under the label the
-/// history and the suite read.
+/// The recorded settings edit: `SetAssetSettings` under the label
+/// `set asset {key}`.
 pub fn settings_edit(
     asset_path: &str,
     settings_document: JsonValue,
@@ -1974,7 +2022,7 @@ mod tests {
     }
 
     /// A component view with one scalar field of the given kind.
-    fn single_field_view(value: FieldValue) -> ComponentView {
+    fn single_field_view(field_value: FieldValue) -> ComponentView {
         ComponentView {
             type_name: "TransformComponent".to_string(),
             persistable: true,
@@ -1983,7 +2031,7 @@ mod tests {
                 name: "speed".to_string(),
                 decorators: Vec::new(),
             }],
-            values: vec![value],
+            values: vec![field_value],
             asset_labels: Vec::new(),
             entity_labels: Vec::new(),
         }
@@ -2138,38 +2186,45 @@ mod tests {
     /// The write paths share one decision: an element write coalesces on the
     /// element, and a field write handles the reference kinds.
     ///
-    /// A module panel therefore reaches them the way the Inspector does.
+    /// A module panel therefore records the same step shapes the Inspector's
+    /// own rows record.
     #[test]
     fn every_write_path_coalesces_and_branches_the_same() {
         let entity = Entity::from_raw(1, 0);
         let array = FieldValue::Array(vec![FieldValue::F32(1.0), FieldValue::F32(2.0)]);
-        let first = element_write(entity, "Demo", "path", &array, 0, "5.0").expect("writes");
-        let second = element_write(entity, "Demo", "path", &array, 1, "5.0").expect("writes");
+        let first_element_write =
+            element_write(entity, "Demo", "path", &array, 0, "5.0").expect("writes");
+        let second_element_write =
+            element_write(entity, "Demo", "path", &array, 1, "5.0").expect("writes");
         assert_ne!(
-            first.coalesce, second.coalesce,
+            first_element_write.coalesce, second_element_write.coalesce,
             "two elements of one array are two undo steps"
         );
-        assert!(first.coalesce.ends_with("path[0]"), "{}", first.coalesce);
+        assert!(
+            first_element_write.coalesce.ends_with("path[0]"),
+            "{}",
+            first_element_write.coalesce
+        );
         assert!(element_write(entity, "Demo", "path", &array, 9, "1.0").is_err());
 
         // An asset reference takes a path, an entity reference a label (or the
-        // word that clears it), and a scalar its own text.
-        let asset = FieldValue::Asset {
+        // word that clears it), and a scalar takes its own text.
+        let asset_value = FieldValue::Asset {
             asset_type: None,
             index: 0,
             generation: 0,
         };
-        let written =
-            field_write(entity, "Demo", "mesh", &asset, "textures/a.png").expect("writes");
+        let asset_write =
+            field_write(entity, "Demo", "mesh", &asset_value, "textures/a.png").expect("writes");
         assert!(matches!(
-            written.commands[0],
+            asset_write.commands[0],
             EditorCommand::SetFieldAsset { .. }
         ));
-        let reference = FieldValue::Entity {
+        let entity_value = FieldValue::Entity {
             id: 0,
             generation: 0,
         };
-        let cleared = field_write(entity, "Demo", "target", &reference, "none").expect("writes");
+        let cleared = field_write(entity, "Demo", "target", &entity_value, "none").expect("writes");
         assert!(matches!(
             cleared.commands[0],
             EditorCommand::SetFieldEntity {
@@ -2182,13 +2237,13 @@ mod tests {
 
     #[test]
     fn element_field_reads_arrays_only() {
-        let value = FieldValue::Array(vec![
+        let array_value = FieldValue::Array(vec![
             FieldValue::F32(1.0),
             FieldValue::F32(2.0),
             FieldValue::F32(3.0),
         ]);
-        assert_eq!(element_field(&value, 1), Some(FieldValue::F32(2.0)));
-        assert_eq!(element_field(&value, 9), None);
+        assert_eq!(element_field(&array_value, 1), Some(FieldValue::F32(2.0)));
+        assert_eq!(element_field(&array_value, 9), None);
         assert_eq!(element_field(&FieldValue::F32(1.0), 0), None);
     }
 
@@ -2231,8 +2286,8 @@ mod tests {
         );
         patch_settings(&mut document, &path, json!(7)).expect("patches");
         assert_eq!(settings_field(&document, &path), Some(&json!(7)));
-        let missing = parse_settings_key_path("nope").expect("parses");
-        assert!(patch_settings(&mut document, &missing, json!(1)).is_err());
+        let missing_path = parse_settings_key_path("nope").expect("parses");
+        assert!(patch_settings(&mut document, &missing_path, json!(1)).is_err());
     }
 
     /// The inserting patch follows the asset-settings rule: it creates a slot
@@ -2241,29 +2296,29 @@ mod tests {
     #[test]
     fn the_inserting_patch_creates_the_leaf_the_file_lacks() {
         let mut document = json!({ "textures": { "albedo": "aa" } });
-        let slot = parse_settings_key_path("textures.base_color").expect("parses");
-        assert!(patch_settings(&mut document, &slot, json!("bb")).is_err());
-        patch_settings_inserting(&mut document, &slot, json!("bb")).expect("inserts");
-        assert_eq!(settings_field(&document, &slot), Some(&json!("bb")));
+        let slot_path = parse_settings_key_path("textures.base_color").expect("parses");
+        assert!(patch_settings(&mut document, &slot_path, json!("bb")).is_err());
+        patch_settings_inserting(&mut document, &slot_path, json!("bb")).expect("inserts");
+        assert_eq!(settings_field(&document, &slot_path), Some(&json!("bb")));
         // The sibling the file already held is untouched.
         assert_eq!(
-            settings_field(&document, &slot[..1]),
+            settings_field(&document, &slot_path[..1]),
             Some(&json!({ "albedo": "aa", "base_color": "bb" }))
         );
 
         // A missing parent object is made, not refused.
         let mut empty = json!({});
-        let deep = parse_settings_key_path("textures.normal").expect("parses");
-        patch_settings_inserting(&mut empty, &deep, json!("cc")).expect("creates the parent");
-        assert_eq!(settings_field(&empty, &deep), Some(&json!("cc")));
+        let deep_path = parse_settings_key_path("textures.normal").expect("parses");
+        patch_settings_inserting(&mut empty, &deep_path, json!("cc")).expect("creates the parent");
+        assert_eq!(settings_field(&empty, &deep_path), Some(&json!("cc")));
 
         // One past the end of an array appends; further past it is refused.
         let mut list = json!({ "passes": [{ "guid": "a" }] });
-        let append = parse_settings_key_path("passes[1].guid").expect("parses");
-        patch_settings_inserting(&mut list, &append, json!("b")).expect("appends");
+        let append_path = parse_settings_key_path("passes[1].guid").expect("parses");
+        patch_settings_inserting(&mut list, &append_path, json!("b")).expect("appends");
         assert_eq!(list["passes"][1]["guid"], json!("b"));
-        let gap = parse_settings_key_path("passes[5].guid").expect("parses");
-        assert!(patch_settings_inserting(&mut list, &gap, json!("c")).is_err());
+        let gap_path = parse_settings_key_path("passes[5].guid").expect("parses");
+        assert!(patch_settings_inserting(&mut list, &gap_path, json!("c")).is_err());
     }
 
     #[test]
@@ -2324,9 +2379,8 @@ mod tests {
     }
 
     /// A component view over a field/value pair list.
-    fn component(type_name: &str, values: Vec<FieldValue>) -> ComponentView {
-        /// Field names for the fixture (the descriptor's name is a `&'static
-        /// str`), indexed by the value's position.
+    fn component_view(type_name: &str, field_values: Vec<FieldValue>) -> ComponentView {
+        /// Field names for the fixture, indexed by the value's position.
         const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
         ComponentView {
             asset_labels: Vec::new(),
@@ -2334,7 +2388,7 @@ mod tests {
             type_name: type_name.to_string(),
             persistable: false,
             editable: true,
-            fields: values
+            fields: field_values
                 .iter()
                 .enumerate()
                 .map(|(index, _)| crate::editor_state::ComponentFieldView {
@@ -2342,7 +2396,7 @@ mod tests {
                     decorators: Vec::new(),
                 })
                 .collect(),
-            values,
+            values: field_values,
         }
     }
 
@@ -2365,8 +2419,8 @@ mod tests {
         ] {
             assert_eq!(widget_for(&value), FieldWidget::Integer);
         }
-        // A heap-backed string is read-only through the field layer, so the
-        // inspector offers no box that could only refuse its keystrokes.
+        // A heap-backed string cannot be written through the field layer, so
+        // the row model reports the read-only widget for it.
         assert_eq!(
             widget_for(&FieldValue::Text("x".to_string())),
             FieldWidget::ReadOnly
@@ -2382,7 +2436,7 @@ mod tests {
 
     #[test]
     fn a_short_scalar_array_becomes_one_vector_row() {
-        let transform = component(
+        let transform_view = component_view(
             "TransformComponent",
             vec![
                 FieldValue::Array(vec![
@@ -2394,7 +2448,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            rows(&transform),
+            rows(&transform_view),
             vec![
                 FieldRow::Vector {
                     index: 0,
@@ -2415,21 +2469,21 @@ mod tests {
 
     #[test]
     fn a_long_or_non_scalar_array_stays_read_only() {
-        let long = component(
+        let long_array_view = component_view(
             "Big",
             vec![FieldValue::Array(
                 (0..8).map(|index| FieldValue::F32(index as f32)).collect(),
             )],
         );
         assert_eq!(
-            rows(&long),
+            rows(&long_array_view),
             vec![FieldRow::ReadOnly {
                 index: 0,
                 field: "a".to_string(),
                 tooltip: None,
             }]
         );
-        let nested = component(
+        let nested_array_view = component_view(
             "Nested",
             vec![FieldValue::Array(vec![
                 FieldValue::Array(vec![FieldValue::F32(1.0), FieldValue::F32(2.0)]),
@@ -2437,14 +2491,14 @@ mod tests {
             ])],
         );
         assert_eq!(
-            rows(&nested),
+            rows(&nested_array_view),
             vec![FieldRow::ReadOnly {
                 index: 0,
                 field: "a".to_string(),
                 tooltip: None,
             }]
         );
-        let list = component(
+        let list_view = component_view(
             "List",
             vec![FieldValue::List {
                 element_tag: "f32",
@@ -2452,7 +2506,7 @@ mod tests {
             }],
         );
         assert_eq!(
-            rows(&list),
+            rows(&list_view),
             vec![FieldRow::ReadOnly {
                 index: 0,
                 field: "a".to_string(),
@@ -2463,7 +2517,7 @@ mod tests {
 
     #[test]
     fn a_two_element_array_is_a_vector_too() {
-        let value = component(
+        let view = component_view(
             "Vec2-ish",
             vec![FieldValue::Array(vec![
                 FieldValue::I32(1),
@@ -2471,7 +2525,7 @@ mod tests {
             ])],
         );
         assert_eq!(
-            rows(&value),
+            rows(&view),
             vec![FieldRow::Vector {
                 index: 0,
                 field: "a".to_string(),
@@ -2483,9 +2537,11 @@ mod tests {
     }
 
     /// A component whose fields carry the decorations at their position.
-    fn decorated(values: Vec<FieldValue>, decorators: Vec<Vec<FieldDecorator>>) -> ComponentView {
-        /// Field names for the fixture (the descriptor's name is a `&'static
-        /// str`), indexed by the value's position.
+    fn decorated_view(
+        field_values: Vec<FieldValue>,
+        decorators: Vec<Vec<FieldDecorator>>,
+    ) -> ComponentView {
+        /// Field names for the fixture, indexed by the value's position.
         const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
         ComponentView {
             asset_labels: Vec::new(),
@@ -2493,7 +2549,7 @@ mod tests {
             type_name: "Decorated".to_string(),
             persistable: false,
             editable: true,
-            fields: values
+            fields: field_values
                 .iter()
                 .enumerate()
                 .map(|(index, _)| crate::editor_state::ComponentFieldView {
@@ -2501,13 +2557,13 @@ mod tests {
                     decorators: decorators[index].clone(),
                 })
                 .collect(),
-            values,
+            values: field_values,
         }
     }
 
     #[test]
     fn header_and_space_decorators_become_rows_above_their_field() {
-        let view = decorated(
+        let view = decorated_view(
             vec![FieldValue::F32(1.0), FieldValue::Bool(true)],
             vec![
                 vec![
@@ -2542,7 +2598,7 @@ mod tests {
 
     #[test]
     fn a_hidden_field_takes_its_header_and_gap_with_it() {
-        let view = decorated(
+        let view = decorated_view(
             vec![FieldValue::F32(1.0), FieldValue::F32(2.0)],
             vec![
                 vec![
@@ -2565,7 +2621,7 @@ mod tests {
 
     #[test]
     fn a_range_decorator_picks_the_slider_for_the_value_kind() {
-        let view = decorated(
+        let view = decorated_view(
             vec![FieldValue::F32(50.0), FieldValue::I32(5)],
             vec![
                 vec![FieldDecorator::Range {
@@ -2605,7 +2661,7 @@ mod tests {
 
     #[test]
     fn a_minimum_decorator_clamps_the_drag_value() {
-        let view = decorated(
+        let view = decorated_view(
             vec![FieldValue::F32(1.0), FieldValue::I32(1)],
             vec![
                 vec![FieldDecorator::Min(0.0)],
@@ -2631,13 +2687,13 @@ mod tests {
         );
     }
 
-    /// `[TextArea]` and `[Multiline]` shape a text box, but a text row has no
-    /// box to shape until heap-backed fields become writable. The row stays
-    /// read-only, and the decorators are ignored instead of promising an edit
-    /// the field writer refuses.
+    /// `[TextArea]` and `[Multiline]` shape a text box, but every string value
+    /// reports the read-only widget, so a text field has no box to shape. The
+    /// decorators are ignored instead of promising an edit the field writer
+    /// refuses.
     #[test]
     fn text_decorators_wait_for_a_writable_text_row() {
-        let view = decorated(
+        let view = decorated_view(
             vec![FieldValue::Text("a".into()), FieldValue::Text("b".into())],
             vec![
                 vec![FieldDecorator::TextArea {
@@ -2668,7 +2724,7 @@ mod tests {
 
     #[test]
     fn decorators_that_cannot_apply_leave_the_widget_alone() {
-        let numeric = decorated(
+        let numeric_view = decorated_view(
             vec![FieldValue::F32(1.0), FieldValue::Text("x".into())],
             vec![
                 vec![FieldDecorator::TextArea {
@@ -2679,7 +2735,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            rows(&numeric),
+            rows(&numeric_view),
             vec![
                 FieldRow::Single {
                     index: 0,
@@ -2697,7 +2753,7 @@ mod tests {
         );
         // A range belongs to one scalar: a vector row keeps the plain element
         // widget and the tooltip.
-        let vector = decorated(
+        let vector_view = decorated_view(
             vec![FieldValue::Array(vec![
                 FieldValue::F32(1.0),
                 FieldValue::F32(2.0),
@@ -2708,7 +2764,7 @@ mod tests {
             ]],
         );
         assert_eq!(
-            rows(&vector),
+            rows(&vector_view),
             vec![FieldRow::Vector {
                 index: 0,
                 field: "a".to_string(),
@@ -2788,7 +2844,7 @@ mod tests {
     /// not a read-only row.
     #[test]
     fn an_asset_value_is_an_asset_row() {
-        let view = component(
+        let view = component_view(
             "demo::Renderer",
             vec![FieldValue::Asset {
                 asset_type: Some("demo::Mesh".to_owned()),
@@ -2862,27 +2918,30 @@ mod tests {
             built("pill.pbr.skybox", "pill_rendering::RenderPass"),
             built("pill.pbr.material", "pill_rendering::Material"),
         ];
-        let (files, chosen) = picker_candidates(&assets, &engine_assets, Some("RenderPass"));
+        let (files, built_assets) = picker_candidates(&assets, &engine_assets, Some("RenderPass"));
         let paths: Vec<&str> = files.iter().map(|row| row.path.as_str()).collect();
         assert_eq!(
             paths,
             ["passes/unlit.render_pass", "passes/pbr.render_pass"]
         );
-        let names: Vec<&str> = chosen.iter().map(|asset| asset.name.as_str()).collect();
+        let engine_asset_names: Vec<&str> = built_assets
+            .iter()
+            .map(|asset| asset.name.as_str())
+            .collect();
         assert_eq!(
-            names,
+            engine_asset_names,
             ["pill.pbr.opaque", "pill.pbr.skybox"],
             "the module's passes come after the project's files"
         );
         // A type neither side names offers nothing.
-        let (files, chosen) = picker_candidates(&assets, &engine_assets, Some("demo::Scene"));
-        assert!(files.is_empty() && chosen.is_empty());
+        let (files, built_assets) = picker_candidates(&assets, &engine_assets, Some("demo::Scene"));
+        assert!(files.is_empty() && built_assets.is_empty());
     }
 
     /// An entity value becomes an entity row, not a read-only one.
     #[test]
     fn an_entity_value_is_an_entity_row() {
-        let view = component(
+        let view = component_view(
             "demo::Follower",
             vec![FieldValue::Entity {
                 id: 7,
@@ -2910,8 +2969,8 @@ mod tests {
             archetype_label: String::new(),
             component_types: Vec::new(),
         };
-        let entries = vec![listed];
-        assert_eq!(entity_candidates(&entries).len(), 1);
+        let hierarchy_entries = vec![listed];
+        assert_eq!(entity_candidates(&hierarchy_entries).len(), 1);
         assert_eq!(
             parse_entity_reference(&EntityListEntry::display_of(Entity::from_raw(9, 3))),
             Ok(Some(Entity::from_raw(9, 3)))
@@ -3173,7 +3232,7 @@ mod tests {
     /// colour row whose leaves are the array's own elements.
     #[test]
     fn a_colour_array_draws_one_colour_row() {
-        let view = decorated(
+        let view = decorated_view(
             vec![FieldValue::Array(vec![
                 FieldValue::F32(1.0),
                 FieldValue::F32(0.0),
@@ -3230,13 +3289,18 @@ mod tests {
                 element: None,
             },
         ];
-        let values = vec![
+        let channel_values = vec![
             FieldValue::F32(0.1),
             FieldValue::F32(0.2),
             FieldValue::F32(0.3),
         ];
-        let (commands, label, key) =
-            selection_leaf_edit(&[first, second], first, "demo::Grouped", &leaves, &values);
+        let (commands, label, key) = selection_leaf_edit(
+            &[first, second],
+            first,
+            "demo::Grouped",
+            &leaves,
+            &channel_values,
+        );
         assert_eq!(label, "set Grouped.fill.r");
         assert_eq!(key, field_coalesce_key(first, "demo::Grouped", "fill.r"));
         assert_eq!(commands.len(), 6, "three channels on two entities");
@@ -3260,13 +3324,13 @@ mod tests {
                 element: Some(element),
             })
             .collect();
-        let picked = vec![
+        let picked_channels = vec![
             FieldValue::F32(1.0),
             FieldValue::F32(0.0),
             FieldValue::F32(0.0),
         ];
         let (picker_commands, picker_label, picker_key) =
-            selection_leaf_edit(&[entity], entity, "demo::Tint", &leaves, &picked);
+            selection_leaf_edit(&[entity], entity, "demo::Tint", &leaves, &picked_channels);
         let (channel_commands, channel_label, channel_key) = selection_element_edit(
             &[entity],
             entity,
