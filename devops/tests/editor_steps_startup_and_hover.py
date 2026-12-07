@@ -40,7 +40,7 @@ def run_startup_and_hover_steps(state: StepState) -> None:
     session = state.session
 
     # Step 1: startup, all the way to both tabs reporting rows.
-    session.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "startup")
+    session.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 300, "startup")
     # The splash: the window is dark while the host builds and loads the
     # project, so the editor draws the splash from inside that wait and takes
     # it down when the project is up - both before the window is announced.

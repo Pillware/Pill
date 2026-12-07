@@ -39,6 +39,7 @@ use pill_core::warn;
 
 // Current crate
 use crate::analytics::{self, ModuleKind};
+use crate::native_library::engine_dylib_file_name;
 use crate::{ExtensionConfig, ProjectModuleBackend, ProjectModuleConfig};
 
 // =============================================================================
@@ -1884,7 +1885,7 @@ fn stage_artifact(build_output: &Path, hot_output: &Path) -> Result<(), BuildErr
 /// staged files stay unused and the loader keeps the host's single instances.
 fn stage_engine_dylib(workspace_root: &Path) {
     for stem in crate::native_library::ENGINE_DYLIB_STEMS {
-        let file_name = format!("{stem}.dll");
+        let file_name = engine_dylib_file_name(stem);
         let source = workspace_root
             .join(crate::config::module_build_artifact_directory())
             .join(&file_name);

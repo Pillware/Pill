@@ -8,6 +8,7 @@ message naming the missing area, instead of failing inside a step body.
 """
 
 import importlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Sequence, Tuple
@@ -47,7 +48,11 @@ class StepArea:
 
 def area_modules() -> List[Path]:
     """Every `editor_steps_*.py` module beside this file, in name order."""
-    return sorted(Path(__file__).parent.glob("editor_steps_*.py"))
+    modules = sorted(Path(__file__).parent.glob("editor_steps_*.py"))
+    # Disable some Windows-only tests
+    if os.name != "nt":
+        modules.remove(Path(__file__).parent / "editor_steps_window_and_resize.py")
+    return modules
 
 
 def discover_areas() -> List[StepArea]:

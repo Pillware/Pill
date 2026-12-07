@@ -38,8 +38,8 @@ rustflags = ["-C", "prefer-dynamic"]
 # the executable's is not consulted for the libraries its libraries need, so
 # `pill_editor` would have to find `libpill_editor_core.so`, and that dylib in
 # turn `libpill_core.so`, each on its own. Every object built here therefore
-# carries `$ORIGIN` - the directory it was written to: `target/<profile>` for
-# the host binary and the engine dylibs beside it, the staging directory for a
+# carries `$ORIGIN` - the directory it was written to. `target/<profile>` for
+# the host binary and the engine dylibs beside it and the staging directory for a
 # module copy, where the engine dylibs it was built against may also be.
 #
 # Windows needs none of this: its loader searches the executable's directory for
@@ -47,11 +47,15 @@ rustflags = ["-C", "prefer-dynamic"]
 # either case, so both platforms stage that one beside the executable - see
 # `frontends/build_support/stage_std_dylib.rs`.
 #
-# This table replaces `build.rustflags` rather than extending it, so
-# `-C prefer-dynamic` is repeated. It carries no target triple, so every Unix
-# target this workspace builds for gets the same run path.
-[target.'cfg(unix)']
+# This table replaces `build.rustflags`, so `-C prefer-dynamic` is repeated.
+# It carries no target triple, so every Unix target this workspace builds for gets the same run path.
+[target.'cfg(all(unix, not(target_os = "macos")))']
 rustflags = ["-C", "prefer-dynamic", "-C", "link-arg=-Wl,-rpath,$ORIGIN"]
+
+# Macos does not have the ORIGIN envvar. Hence we have to use @loader_path
+# which achieves the same thing as above.
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "prefer-dynamic", "-C", "link-arg=-Wl,-rpath,@loader_path"]
 
 # Use the LLD linker (bundled with the Rust toolchain) instead of MSVC's
 # `link.exe` on Windows. LLD is typically 2-4x faster at linking, which

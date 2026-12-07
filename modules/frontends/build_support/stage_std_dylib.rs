@@ -4,16 +4,15 @@
 //!
 //! - Copy the toolchain's `std` dylib from the active toolchain into the
 //!   directory the calling package's executable is built into.
-//! - Degrade every failure to a `cargo:warning`, never a failed build.
+//! - Degrade every failure to a `cargo:warning`.
 //!
 //! # Design
 //!
 //! This is shared source for build scripts, not a crate of its own. Each
 //! executable's `build.rs` includes it with
 //! `#[path = "..."] mod stage_std_dylib;`, so the code exists once without a
-//! package. It must therefore stay self-contained: the standard library only,
-//! nothing from the crate that includes it. Cargo reruns each including build
-//! script when this file changes, because rustc lists the file as an input.
+//! package. It must therefore stay self-contained: the standard library imports only.
+//! Cargo reruns each library including build script when this file changes, because rustc lists the file as an input.
 //!
 //! The workspace links with `-C prefer-dynamic`, so every executable built from
 //! it imports the toolchain's std dylib when the process starts: `std-<hash>.dll`
@@ -51,7 +50,7 @@ const STD_DYLIB_SUFFIX: &str = std::env::consts::DLL_SUFFIX;
 ///
 /// Call this from a `build.rs` `main`: it finds the output directory through
 /// `OUT_DIR`, so it only works inside a build script. A failure is reported as
-/// a `cargo:warning`, never as a failed build, and running it twice is safe.
+/// a `cargo:warning` and running it twice is safe.
 pub fn stage_std_dylib() {
     stage_std_dylib_host();
 }
@@ -62,8 +61,8 @@ pub fn stage_std_dylib() {
 
 /// Copies the toolchain's std dylib into the output directory.
 ///
-/// A missing or moved toolchain produces a warning instead of a failed build.
-/// The binary then needs the std dylib to be somewhere the loader searches;
+/// A missing or moved toolchain produces a warning.
+/// The binary needs the std dylib to be somewhere the loader searches;
 /// the next build can still copy it into place.
 fn stage_std_dylib_host() {
     // Step 1: Ask the compiler cargo used for its sysroot. This follows
@@ -111,9 +110,8 @@ fn stage_std_dylib_host() {
     };
 
     // Step 4: Copy each matching dylib beside the executable. A failed copy
-    // is remembered rather than reported on the spot; if no copy succeeds at
-    // all, the warning below names the last error. A running binary usually
-    // holds the destination lock, and the next build tries again.
+    // is remembered; if no copy succeeds, the warning below emits the last error.
+    // A running binary usually holds the destination lock, and the next build tries again.
     let directory_entries = match std::fs::read_dir(&std_library_directory) {
         Ok(directory_entries) => directory_entries,
         Err(error) => {
@@ -150,7 +148,14 @@ fn stage_std_dylib_host() {
                 staged_count += 1;
                 continue;
             }
-            match std::fs::copy(entry.path(), &destination_path) {
+            let staged = std::fs::copy(entry.path(), &destination_path).and_then(|_| {
+                let source_time = std::fs::metadata(entry.path())?.modified()?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&destination_path)?
+                    .set_modified(source_time)
+            });
+            match staged {
                 Ok(_) => staged_count += 1,
                 Err(error) => last_error = error.to_string(),
             }
@@ -171,15 +176,16 @@ fn stage_std_dylib_host() {
     }
 }
 
-/// Whether `destination_path` already holds the same file as `source_path`.
-///
-/// `std::fs::copy` keeps the source's modification time on Windows, so a
-/// staged copy of the same toolchain file has the same size and is no older.
-/// On Unix the copy carries the time it was written, which is no older either.
-/// A toolchain update changes the source's time, which makes the copy stale.
-/// The name carries the toolchain's hash, so a different toolchain stages a
-/// different file rather than replacing this one.
+// Whether `destination_path` already holds the same file as `source_path`.
+//
+// `std::fs::copy` keeps the source's modification time on Windows, so a
+// staged copy of the same toolchain file has the same size and is no older.
+// On Unix the copy carries the time it was written, which is no older either.
+// A toolchain update changes the source's time, which makes the copy stale.
+// The name carries the toolchain's hash, so a different toolchain stages a
+// different file rather than replacing this one.
 fn staged_copy_is_current(source_path: &Path, destination_path: &Path) -> bool {
+    // TODO: just comparing timestamps is not enough - quick content check will do the job?
     let (Ok(source_metadata), Ok(destination_metadata)) = (
         std::fs::metadata(source_path),
         std::fs::metadata(destination_path),
