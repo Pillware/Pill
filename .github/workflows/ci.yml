@@ -129,6 +129,14 @@ jobs:
         with:
           workspaces: build/pill_web_app
           cache-directories: build/build_meta/web_target
+      - name: Fetch the crates the build resolves
+        # The size report resolves `pill_settings` with `cargo --offline`, so
+        # every package in the graph must already sit in the registry cache.
+        # That cache is keyed on the generated `build/pill_web_app`, so its key
+        # never changes and a dependency new to the graph (`ahash`) is missing.
+        run: |
+          cargo fetch --manifest-path modules/Cargo.toml
+          cargo fetch --manifest-path modules/Cargo.toml --target wasm32-unknown-unknown
       - name: Install wasm-pack
         uses: taiki-e/install-action@v2
         with:

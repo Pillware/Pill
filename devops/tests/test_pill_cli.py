@@ -221,6 +221,26 @@ def check_build_defaults_to_standalone(failures: list) -> None:
         "a run refuses cargo's --features: the host reads the features from the settings",
         failures,
     )
+    package = cli(
+        "build",
+        str(RENDERING_PROJECT),
+        "--build-target",
+        "standalone",
+        "-p",
+        "pill_core",
+        "--print-command",
+    )
+    check(
+        package.returncode == 0 and "-p pill_core" in package.stdout,
+        f"a build forwards one package to cargo: {package.stdout.strip()}",
+        failures,
+    )
+    check(
+        "takes no --no-wasm-opt"
+        in refused("run", str(RENDERING_PROJECT), "--no-wasm-opt"),
+        "a run refuses --no-wasm-opt: only a shipped page runs wasm-opt",
+        failures,
+    )
 
 
 def check_the_refusals(failures: list) -> None:
@@ -255,6 +275,18 @@ def check_the_refusals(failures: list) -> None:
     check(
         "not with cargo's `--target`" in message,
         f"cargo's --target is refused: {message}",
+        failures,
+    )
+    message = refused("build", str(RENDERING_PROJECT), "--web")
+    check(
+        "takes no --web" in message and "--build-target web" in message,
+        f"`build --web` is refused, naming the build target: {message}",
+        failures,
+    )
+    message = refused("build", str(RENDERING_PROJECT), "--headless")
+    check(
+        "takes no --headless" in message,
+        f"`build --headless` is refused: only a run starts a host: {message}",
         failures,
     )
     message = refused("build", str(MANAGED_PROJECT), "--build-target", "web")

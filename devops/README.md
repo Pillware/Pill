@@ -99,7 +99,10 @@ for the browser (bundle and web app generation, `wasm-pack`, the page from
 `tools/web/index.html`); the web smoke test drives it through that command. `tools/wasm_size_report.py` explains a web build's size: the
 shipped module's sections, its gzip size, the embedded asset pack, and (with
 `twiggy` on PATH) the code by crate - engine, project, standard library and
-third-party families - from the binary wasm-opt has not stripped yet.
+third-party families - from the binary wasm-opt has not stripped yet. Its
+`--build` runs the shipped build first - `pill.py build --build-target web`,
+its page landing in the project's `build/web` - because `run --web` builds a
+development module several times the size of the one a browser downloads.
 `tools/generate_third_party_licenses.py` writes a build's `licenses/`
 directory: the license notices of every crate compiled in (through
 cargo-about, checked against the accepted list in `modules/about.toml`), the

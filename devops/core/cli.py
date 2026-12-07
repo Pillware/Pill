@@ -19,14 +19,17 @@ DESCRIPTION
                     settings resolver.
 
     This module only decides which of those runs: it parses the command line,
-    refuses the combinations that make no sense, and hands over. A caller that
-    wants one of them imports the module directly.
+    refuses a line that asks for two things at once, and hands over. A caller
+    that wants one of them imports the module directly.
 
     Refused, each with a message saying what to write instead:
 
       * `build --editor` - the editor is not a shipped artifact;
       * `run --editor` with an embedded target - the editor runs on this
         machine;
+      * a switch outside the commands that read it, such as `--web` on
+        `build`, `--headless` on `build` or `--no-wasm-opt` on `run` - a mode
+        that is asked for must never be ignored;
       * a target named `general` - `general:` is the frontend's shared
         settings, spelled as the frontend alone;
       * a cargo `--target <triple>` - a build is named with
@@ -55,15 +58,15 @@ USAGE
   python devops/tools/pill.py settings [<project>] [--build-target T]
   shared: --local_project_settings, --print-command
 
-    `build` also forwards cargo's own `--features <list>`, `--timings`,
-    `--release` and `-p <package>`, which the benchmarks use.
+    `build` also forwards cargo's own `-p <package>`, `--features <list>`,
+    `--timings` and `--release`, which the benchmarks use.
 
 --- SCRIPT ---
 """
 
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from . import build, run, settings_tool, targets, web
 from .paths import REPOSITORY_ROOT
@@ -71,29 +74,25 @@ from .paths import REPOSITORY_ROOT
 # The commands the line accepts.
 COMMANDS = ("run", "build", "settings")
 
-# The flags `run` takes after its project path.
-RUN_FLAGS = (
-    "--build-target",
-    "--editor",
-    "--web",
-    "--headless",
-    "--local_project_settings",
-    "--print-command",
-)
+# The switches that only flip a field on the line, and the commands that read
+# that field: asking for a mode the command does not have is refused, never
+# ignored.
+BOOLEAN_FLAGS = {
+    "--editor": ("editor", ("run", "build")),
+    "--headless": ("headless", ("run",)),
+    "--local_project_settings": ("local_project_settings", ("run", "build", "settings")),
+    "--print-command": ("print_command", ("run", "build")),
+    "--no-wasm-opt": ("no_wasm_opt", ("build",)),
+}
 
-# The flags `build` takes after its project path, and the ones `core.build`
-# forward to cargo unchanged.
-BUILD_FLAGS = RUN_FLAGS + (
-    "--rust-profile",
-    "--csharp-aot",
-    "--analyze-size",
-    "--no-wasm-opt",
-    "--target",
-    "--features",
-    "--timings",
-    "-p",
-    "--release",
-)
+# Switches `build` sets on the line and also hands to `core.build` unchanged.
+FORWARDED_FLAGS = {
+    "--csharp-aot": "csharp_aot",
+    "--analyze-size": "analyze_size",
+}
+
+# Cargo flags a build forwards untouched, and that take no value here.
+BUILD_PASSTHROUGH_FLAGS = ("--release", "--timings")
 
 # The frontends whose frontend crate is a Rust project only.
 RUST_ONLY_FRONTENDS = ("web", "embedded")
@@ -108,17 +107,29 @@ class UsageError(ValueError):
 
 
 def parse(arguments: List[str]) -> dict:
-    """Reads one `pill.py` line into the command, its project and its flags.
+    """Reads one `pill.py` line into the command, its project and its flags."""
+    command, rest = split_command(arguments)
+    flags, positional = read_flags(command, rest)
+    return finish_line(command, flags, positional)
 
-    The command decides what a project path means: `run` and `build` need one,
-    `settings` takes one or none - without a project it lists every declared
-    setting.
-    """
+
+def split_command(arguments: List[str]) -> Tuple[str, List[str]]:
+    """The command a line starts with, and the words after it."""
     if not arguments:
         raise UsageError("a command is required: " + ", ".join(COMMANDS))
     command, rest = arguments[0], arguments[1:]
     if command not in COMMANDS:
         raise UsageError(f"`{command}` is not a command; use " + ", ".join(COMMANDS))
+    return command, rest
+
+
+def read_flags(command: str, rest: List[str]) -> Tuple[dict, List[str]]:
+    """The flags a line sets, and the bare words left over: its project path.
+
+    The command decides what a project path means: `run` and `build` need one,
+    `settings` takes one or none - without a project it lists every declared
+    setting.
+    """
     positional: List[str] = []
     flags: dict = {
         "build_target": None,
@@ -133,21 +144,19 @@ def parse(arguments: List[str]) -> dict:
         "analyze_size": False,
         "passthrough": [],
     }
-    allowed = BUILD_FLAGS if command != "run" else RUN_FLAGS
     index = 0
     while index < len(rest):
         argument = rest[index]
-        if argument == "--build-target" or argument.startswith("--build-target="):
-            value, index = value_after(rest, index, "--build-target")
-            flags["build_target"] = value
-        elif argument == "--profile" or argument.startswith("--profile="):
+        if takes_value(argument, "--build-target"):
+            flags["build_target"], index = value_after(rest, index, "--build-target")
+        elif takes_value(argument, "--profile"):
             # One `--profile` cannot say which language it means, so each
             # language has its own flag.
             raise UsageError(
                 "use --rust-profile <name> for the Rust profile and "
                 "--csharp-profile debug|release for the C# one"
             )
-        elif argument == "--rust-profile" or argument.startswith("--rust-profile="):
+        elif takes_value(argument, "--rust-profile"):
             # A development run starts the host `cargo run` built, so its Rust
             # profile is the one `cargo run --profile` was given.
             if command != "build":
@@ -158,62 +167,64 @@ def parse(arguments: List[str]) -> dict:
                 )
             value, index = value_after(rest, index, "--rust-profile")
             flags["passthrough"] += ["--profile", value]
-        elif argument == "--csharp-profile" or argument.startswith("--csharp-profile="):
+        elif takes_value(argument, "--csharp-profile"):
             if command == "settings":
                 raise UsageError("`settings` takes no --csharp-profile")
             value, index = value_after(rest, index, "--csharp-profile")
-            # Matched without regard to case, like the host matches the setting.
-            profile = value.strip().lower()
-            if profile not in CSHARP_PROFILES:
-                raise UsageError(
-                    f"--csharp-profile must be debug or release, not `{value}`"
-                )
-            flags["csharp_profile"] = profile
-        elif argument == "--features" or argument.startswith("--features="):
+            flags["csharp_profile"] = csharp_profile_of(value)
+        elif takes_value(argument, "--features"):
             if command != "build":
                 raise UsageError(f"`{command}` takes no --features")
             value, index = value_after(rest, index, "--features")
             flags["passthrough"] += ["--features", value]
-        elif argument == "--editor":
-            flags["editor"] = True
+        elif takes_value(argument, "-p"):
+            if command != "build":
+                raise UsageError(f"`{command}` takes no -p")
+            value, index = value_after(rest, index, "-p")
+            flags["passthrough"] += ["-p", value]
         elif argument == "--web":
+            # `web` names a frontend, which a build spells with --build-target;
+            # accepted here it would be ignored and a native build would run.
+            if command != "run":
+                raise UsageError(
+                    f"`{command}` takes no --web; a browser build is "
+                    "`build <project> --build-target web`"
+                )
             flags["web"] = True
-        elif argument == "--headless":
-            flags["headless"] = True
-        elif argument == "--local_project_settings":
-            flags["local_project_settings"] = True
-        elif argument == "--print-command":
-            flags["print_command"] = True
-        elif argument == "--no-wasm-opt":
-            flags["no_wasm_opt"] = True
-        elif argument == "--csharp-aot":
-            flags["csharp_aot"] = True
-            flags["passthrough"] += ["--csharp-aot"]
-        elif argument == "--analyze-size":
-            flags["analyze_size"] = True
-            flags["passthrough"] += ["--analyze_size"]
-        elif argument == "--target" or argument.startswith("--target="):
+        elif argument in BOOLEAN_FLAGS:
+            field, commands = BOOLEAN_FLAGS[argument]
+            if command not in commands:
+                raise UsageError(f"`{command}` takes no {argument}")
+            flags[field] = True
+        elif argument in FORWARDED_FLAGS:
+            if command != "build":
+                raise UsageError(f"`{command}` takes no {argument}")
+            flags[FORWARDED_FLAGS[argument]] = True
+            flags["passthrough"].append(argument)
+        elif argument in BUILD_PASSTHROUGH_FLAGS:
+            if command != "build":
+                raise UsageError(f"`{command}` takes no {argument}")
+            flags["passthrough"].append(argument)
+        elif takes_value(argument, "--target"):
             raise UsageError(
                 "a build is named with `--build-target <frontend>[.<name>]`, not "
                 "with cargo's `--target`: the triple comes from the board the "
                 "build names"
             )
         elif argument.startswith("-"):
-            if command == "settings":
-                raise UsageError(f"`settings` takes no {argument}")
-            if argument in allowed:
-                flags["passthrough"].append(argument)
-            else:
-                raise UsageError(f"`{command}` takes no {argument}")
+            raise UsageError(f"`{command}` takes no {argument}")
         else:
             positional.append(argument)
         index += 1
+    return flags, positional
+
+
+def finish_line(command: str, flags: dict, positional: List[str]) -> dict:
+    """The line `dispatch` reads, once its project path is known."""
     if len(positional) > 1:
         raise UsageError("one project path is required")
     flags["project"] = positional[0] if positional else None
-    if command == "settings":
-        return {"command": command, **flags}
-    if flags["project"] is None:
+    if command != "settings" and flags["project"] is None:
         raise UsageError(
             f"`{command}` needs a project path: the directory holding "
             "project_settings.yaml"
@@ -221,7 +232,12 @@ def parse(arguments: List[str]) -> dict:
     return {"command": command, **flags}
 
 
-def value_after(arguments: List[str], index: int, flag: str):
+def takes_value(argument: str, flag: str) -> bool:
+    """True when `argument` is `--flag` itself or `--flag=value`."""
+    return argument == flag or argument.startswith(flag + "=")
+
+
+def value_after(arguments: List[str], index: int, flag: str) -> Tuple[str, int]:
     """The value of `--flag value` or `--flag=value`, and the last index it used."""
     argument = arguments[index]
     if argument.startswith(flag + "="):
@@ -229,6 +245,14 @@ def value_after(arguments: List[str], index: int, flag: str):
     if index + 1 >= len(arguments):
         raise UsageError(f"{flag} needs a value")
     return arguments[index + 1], index + 1
+
+
+def csharp_profile_of(value: str) -> str:
+    """The C# profile `--csharp-profile` names, matched like the host matches it."""
+    profile = value.strip().lower()
+    if profile not in CSHARP_PROFILES:
+        raise UsageError(f"--csharp-profile must be debug or release, not `{value}`")
+    return profile
 
 
 def project_root(project_path: Optional[str]) -> Path:
@@ -279,9 +303,7 @@ def refuse(line: dict, frontend: str, project: Path) -> None:
 
 def dispatch(line: dict) -> int:
     """Runs the module the line names; returns its exit code."""
-    project = None
-    if line["project"] is not None:
-        project = project_root(line["project"])
+    project = project_root(line["project"]) if line["project"] is not None else None
     if line["command"] == "settings":
         return settings(line, project)
     frontend = frontend_of(line)
@@ -291,11 +313,17 @@ def dispatch(line: dict) -> int:
     return build_project(line, project, frontend)
 
 
+def csharp_profile_flags(line: dict) -> List[str]:
+    """`--csharp-profile <name>`, when the line names one."""
+    if line["csharp_profile"] is None:
+        return []
+    return ["--csharp-profile", line["csharp_profile"]]
+
+
 def run_project(line: dict, project: Path) -> int:
     """A development run: a host on this machine, or the page in `build/web`."""
     if line["web"]:
-        project_path = repository_relative(project)
-        page = [project_path, "--dev"]
+        page = [repository_relative(project), "--dev"]
         if line["editor"]:
             page.append("--editor")
         # A page run is a development run: it carries the base settings, not a
@@ -311,8 +339,7 @@ def run_project(line: dict, project: Path) -> int:
         arguments.append("--editor")
     if line["headless"]:
         arguments.append("--headless")
-    if line["csharp_profile"] is not None:
-        arguments += ["--csharp-profile", line["csharp_profile"]]
+    arguments += csharp_profile_flags(line)
     if line["local_project_settings"]:
         arguments.append("--local_project_settings")
     if line["print_command"]:
@@ -322,10 +349,9 @@ def run_project(line: dict, project: Path) -> int:
 
 def build_project(line: dict, project: Path, frontend: str) -> int:
     """A shipping build: the artifact the build target asks for."""
-    project_path = repository_relative(project)
     spelling = targets.render(line["build_target"])
     if frontend == "web":
-        page = [project_path]
+        page = [repository_relative(project)]
         if line["editor"]:
             page.append("--editor")
         if line["no_wasm_opt"]:
@@ -342,8 +368,7 @@ def build_project(line: dict, project: Path, frontend: str) -> int:
     arguments = ["--project", str(project), "--target", spelling]
     if line["local_project_settings"]:
         arguments.append("--local_project_settings")
-    if line["csharp_profile"] is not None:
-        arguments += ["--csharp-profile", line["csharp_profile"]]
+    arguments += csharp_profile_flags(line)
     arguments += line["passthrough"]
     return build.main(arguments, print_command=line["print_command"])
 
@@ -355,7 +380,7 @@ def settings(line: dict, project: Optional[Path]) -> int:
             raise UsageError("`settings` takes no build target without a project")
         return settings_tool.run_settings_list()
     spelling = targets.render(line["build_target"])
-    targets.parse(spelling)
+    targets.parse(spelling)  # a bad target is refused before the resolver runs
     arguments = ["resolve", "--project", str(project), "--build-target", spelling]
     if line["local_project_settings"]:
         arguments.append("--local")
@@ -375,11 +400,8 @@ def main(arguments: Optional[List[str]] = None) -> int:
     """Runs one `pill.py` line; returns the process exit code."""
     argv = list(sys.argv[1:] if arguments is None else arguments)
     try:
-        line = parse(argv)
-        return dispatch(line)
-    except UsageError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 2
+        return dispatch(parse(argv))
     except ValueError as error:
+        # A bad line: a UsageError, or a build target the resolver refused.
         print(f"error: {error}", file=sys.stderr)
         return 2
