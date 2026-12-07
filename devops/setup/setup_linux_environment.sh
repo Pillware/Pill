@@ -8,9 +8,7 @@
 
 # DESCRIPTION: Prepares a fresh Linux machine to build and run this workspace
 #   with:
-#       export PROJECT_PATH=../devops/tests/projects/managed
-#       cd modules
-#       cargo run --package pill_standalone --features rendering
+#       python devops/tools/pill.py run examples/cube/cube_rust
 #
 #   It is the Linux counterpart of setup_windows_environment.ps1 and performs
 #   the same jobs, mapped onto this platform:
@@ -37,7 +35,15 @@
 #      pinned below (keep it equal to the Windows script's) - is installed into
 #      ~/.local and added to PATH in ~/.bashrc.
 #
-#   4. .NET 8 SDK. This is the Linux stand-in for the Windows script's MSVC
+#   4. Python 3.11 or newer with PyYAML. `pill.py`, which runs and builds
+#      projects, loads the shipping bundle generator, and that imports
+#      `tomllib` (new in 3.11) and `yaml`. On apt systems a missing Python is
+#      installed as `python3`, or as `python3.11` or newer where the
+#      distribution's `python3` is older; PyYAML comes from `python3-yaml`, with
+#      pip as the fallback; and `python-is-python3` provides the plain `python`
+#      command the docs use.
+#
+#   5. .NET 8 SDK. This is the Linux stand-in for the Windows script's MSVC
 #      step: the managed (`PROJECT_PATH=.../*.csproj`) backend builds the
 #      project with `dotnet build` and boots CoreCLR through hostfxr. The host
 #      looks for `libhostfxr.so` under DOTNET_ROOT, ~/.dotnet,
@@ -46,17 +52,17 @@
 #      needed) and DOTNET_ROOT/PATH are exported and appended to ~/.bashrc so
 #      later shells inherit them.
 #
-#   5. An optional VS Code debugging setup: the editor (Microsoft's .deb, on
+#   6. An optional VS Code debugging setup: the editor (Microsoft's .deb, on
 #      apt systems), the extensions the launch profiles and editing depend on,
 #      and the dotnet-trace global tool.
 #
-#   6. Offline cargo registry. The host builds every extension and the project
+#   7. Offline cargo registry. The host builds every extension and the project
 #      with `cargo build --offline`, so a reload never waits on the registry
 #      index. That only works once every dependency - including the pinned
 #      `trait_type_map` git dependency - is already cached, so the script runs
 #      `cargo fetch` in modules/ once while it still has the network.
 #
-#   7. Git hooks. `core.hooksPath` is per-clone configuration and cannot be
+#   8. Git hooks. `core.hooksPath` is per-clone configuration and cannot be
 #      committed, so a fresh clone runs no hook until git is pointed at
 #      `devops/hooks` - which is where the pre-commit policy lives.
 #
@@ -69,9 +75,9 @@
 #   already present and does nothing.
 
 # USAGE: devops/setup/setup_linux_environment.sh [--no-fetch] [--vscode-debugging | --no-vscode-debugging]
-#          (no arguments)          Prepare system packages, Rust, the .NET 8 SDK
-#                                  and the offline cargo cache; ask whether to
-#                                  add the VS Code debugging setup
+#          (no arguments)          Prepare system packages, Rust, Slang, Python,
+#                                  the .NET 8 SDK and the offline cargo cache;
+#                                  ask whether to add the VS Code debugging setup
 #          --no-fetch              Skip the one-time online `cargo fetch` (useful
 #                                  when the cache is already warm or the network
 #                                  is down)
@@ -80,8 +86,7 @@
 
 # EXAMPLE USAGE:
 #   bash devops/setup/setup_linux_environment.sh
-#   export PROJECT_PATH=../devops/tests/projects/managed
-#   cd modules && cargo run --package pill_standalone --features rendering
+#   python devops/tools/pill.py run examples/cube/cube_rust
 
 # --- SCRIPT ---
 
@@ -217,6 +222,7 @@ install_system_packages() {
         printf '  sudo apt-get install -y %s\n' "${APT_PACKAGES[*]}"
         return
     fi
+    APT_INDEX_UPDATED=1
 
     # Keep only the names this distribution knows, so a differing libicu/libssl
     # version name does not take the whole install down with it.
@@ -303,7 +309,168 @@ install_slangc() {
     info "Slang shader compiler installed ($(command -v slangc))"
 }
 
-# --- 4. .NET 8 SDK -----------------------------------------------------------
+# --- 4. Python and PyYAML ----------------------------------------------------
+
+# pill.py runs and builds projects, and it loads the shipping bundle generator,
+# which imports `tomllib` (new in Python 3.11) and `yaml` (PyYAML). Candidates
+# are tried in this order: the distribution's python3 first, then the plain
+# python command, then versioned interpreters installed beside an older python3.
+MINIMUM_PYTHON_VERSION="3.11"
+PYTHON_CANDIDATES=(python3 python python3.14 python3.13 python3.12 python3.11)
+
+# The command that starts a supported Python, set by install_supported_python;
+# empty when none was found or installed.
+SUPPORTED_PYTHON=""
+
+# The command the final message tells the user to start pill.py with. It stays
+# `python` unless that command cannot start a supported Python.
+PYTHON_COMMAND="python"
+
+# Set to 1 once `apt-get update` has run, so later installs skip it.
+APT_INDEX_UPDATED=0
+
+# Succeed when the given command exists and starts Python 3.11 or newer.
+python_is_supported() {
+    if ! command -v "$1" > /dev/null 2>&1; then
+        return 1
+    fi
+    "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' > /dev/null 2>&1
+}
+
+# Print the first command from PYTHON_CANDIDATES that starts Python 3.11 or
+# newer; print nothing when none does.
+find_supported_python() {
+    local candidate
+    for candidate in "${PYTHON_CANDIDATES[@]}"; do
+        if python_is_supported "$candidate"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# Install the given apt packages that this distribution knows, after updating
+# the package index once. Returns non-zero, without a warning, when apt-get or
+# root is unavailable, no package is known, or the install fails, so the caller
+# decides what to fall back to.
+install_known_apt_packages() {
+    if ! command -v apt-get > /dev/null 2>&1; then
+        return 1
+    fi
+    if [[ "$APT_INDEX_UPDATED" != "1" ]]; then
+        if ! as_root apt-get update > /dev/null; then
+            return 1
+        fi
+        APT_INDEX_UPDATED=1
+    fi
+
+    local package
+    local installable=()
+    for package in "$@"; do
+        if apt-cache show "$package" > /dev/null 2>&1; then
+            installable+=("$package")
+        fi
+    done
+    if [[ ${#installable[@]} -eq 0 ]]; then
+        return 1
+    fi
+
+    info "installing system packages: ${installable[*]}"
+    if ! as_root apt-get install -y "${installable[@]}"; then
+        return 1
+    fi
+    hash -r
+}
+
+# Install Python 3.11 or newer when none is found, and store the command that
+# starts it in SUPPORTED_PYTHON. Debian 12 and Ubuntu 24.04 ship one as
+# python3; older releases such as Ubuntu 22.04 keep an older python3 and carry
+# a newer python3.x beside it, which is installed instead. Leaves
+# SUPPORTED_PYTHON empty, after a warning, when neither works.
+install_supported_python() {
+    SUPPORTED_PYTHON="$(find_supported_python)"
+    if [[ -n "$SUPPORTED_PYTHON" ]]; then
+        info "Python already installed ($("$SUPPORTED_PYTHON" --version 2>&1), $SUPPORTED_PYTHON)"
+        return
+    fi
+
+    info "no Python $MINIMUM_PYTHON_VERSION or newer found; installing one..."
+    install_known_apt_packages python3 || true
+    SUPPORTED_PYTHON="$(find_supported_python)"
+    if [[ -z "$SUPPORTED_PYTHON" ]]; then
+        # Newest first; only the first package this distribution knows is installed.
+        local versioned_package
+        for versioned_package in python3.14 python3.13 python3.12 python3.11; do
+            if apt-cache show "$versioned_package" > /dev/null 2>&1; then
+                install_known_apt_packages "$versioned_package" || true
+                break
+            fi
+        done
+        SUPPORTED_PYTHON="$(find_supported_python)"
+    fi
+
+    if [[ -z "$SUPPORTED_PYTHON" ]]; then
+        warn "could not find or install Python $MINIMUM_PYTHON_VERSION or newer, which pill.py needs; install it with your package manager (or from https://www.python.org/downloads/), then re-run"
+        return
+    fi
+    info "Python installed ($("$SUPPORTED_PYTHON" --version 2>&1), $SUPPORTED_PYTHON)"
+}
+
+# Make the given Python able to import yaml. Debian's python3-yaml serves every
+# Debian-built python3.x, so apt comes first; pip is the fallback for other
+# distributions and for Pythons outside the system, because Debian 12 and newer
+# refuse pip installs into the system Python (PEP 668).
+install_pyyaml() {
+    local python_command="$1"
+    if "$python_command" -c 'import yaml' > /dev/null 2>&1; then
+        info "PyYAML already installed"
+        return
+    fi
+
+    install_known_apt_packages python3-yaml || true
+    if ! "$python_command" -c 'import yaml' > /dev/null 2>&1; then
+        info "installing PyYAML with pip..."
+        "$python_command" -m pip install --disable-pip-version-check pyyaml || true
+    fi
+
+    if "$python_command" -c 'import yaml' > /dev/null 2>&1; then
+        info "PyYAML installed"
+    else
+        warn "could not install PyYAML for $python_command; install it (sudo apt-get install python3-yaml, or $python_command -m pip install pyyaml), then re-run"
+    fi
+}
+
+# Make the plain `python` command, which the docs and devops commands use,
+# start a supported Python. Debian and Ubuntu only provide it through
+# python-is-python3, which points it at python3, so that package is installed
+# only when python3 is the supported interpreter. Otherwise PYTHON_COMMAND is
+# switched to the supported interpreter for the final message.
+install_python_command() {
+    local python_command="$1"
+    if python_is_supported python; then
+        info "the python command starts $(python --version 2>&1)"
+        return
+    fi
+    if [[ "$python_command" == "python3" ]] && install_known_apt_packages python-is-python3 && python_is_supported python; then
+        info "the python command now starts $(python --version 2>&1)"
+        return
+    fi
+    PYTHON_COMMAND="$python_command"
+    warn "the python command does not start Python $MINIMUM_PYTHON_VERSION or newer; start the devops tools with $python_command instead, for example: $python_command devops/tools/pill.py run examples/cube/cube_rust"
+}
+
+# Find or install Python 3.11 or newer, then PyYAML and the python command.
+install_python() {
+    install_supported_python
+    if [[ -z "$SUPPORTED_PYTHON" ]]; then
+        return
+    fi
+    install_pyyaml "$SUPPORTED_PYTHON"
+    install_python_command "$SUPPORTED_PYTHON"
+}
+
+# --- 5. .NET 8 SDK -----------------------------------------------------------
 
 # Honour an existing DOTNET_ROOT, otherwise use the location the host already
 # searches. Both the install and the PATH entry are derived from this value.
@@ -346,7 +513,7 @@ persist_dotnet_environment() {
     info "added DOTNET_ROOT/PATH to $rc_file"
 }
 
-# --- 5. Optional VS Code debugging setup -------------------------------------
+# --- 6. Optional VS Code debugging setup -------------------------------------
 
 # Extensions the launch profiles and day-to-day editing rely on: CodeLLDB and
 # C/C++ (gdb) debug the native host, the C# extensions attach coreclr to the
@@ -426,13 +593,15 @@ install_vscode_debugging() {
     fi
 }
 
-# --- 6. Offline cargo registry ----------------------------------------------
+# --- 7. Offline cargo registry ----------------------------------------------
 
 fetch_cargo_dependencies() {
     info "fetching cargo dependencies (online, one-time)..."
     (cd "$MODULES_DIR" && cargo fetch)
     info "cargo dependency cache populated"
 }
+
+# --- 8. Git hooks ------------------------------------------------------------
 
 # Point git at the tracked hooks. `core.hooksPath` is per-clone configuration
 # and cannot be committed, so a fresh checkout runs no hook until this runs;
@@ -479,13 +648,16 @@ This script prepares this machine to build and run the engine. It will:
   3. Slang compiler     Install the Slang shader compiler into ~/.local/share/slang
                         and add it to PATH in ~/.bashrc; the renderer's build cooks
                         every .hlsl through `slangc`.
-  4. .NET 8 SDK         Install it into ~/.dotnet and add DOTNET_ROOT and PATH to ~/.bashrc.
-  5. VS Code debugging  Optional. Install VS Code (with sudo), the dotnet-trace tool and
+  4. Python and PyYAML  Find Python 3.11 or newer, which pill.py needs to run and build
+                        projects, with PyYAML and the plain `python` command. Installs
+                        what is missing with apt (sudo), or with pip for PyYAML.
+  5. .NET 8 SDK         Install it into ~/.dotnet and add DOTNET_ROOT and PATH to ~/.bashrc.
+  6. VS Code debugging  Optional. Install VS Code (with sudo), the dotnet-trace tool and
                         these extensions: rust-analyzer, C/C++, C#, C# Dev Kit, Hex Editor,
                         Even Better TOML and CodeLLDB.
-  6. Cargo cache        Download every crate dependency once (cargo fetch), so offline
+  7. Cargo cache        Download every crate dependency once (cargo fetch), so offline
                         builds during hot reload never wait on the network.
-  7. Git hooks          Point core.hooksPath at devops/hooks, so the pre-commit
+  8. Git hooks          Point core.hooksPath at devops/hooks, so the pre-commit
                         policy (bundle stub, file size, example projects) applies here.
 
 Anything already installed is detected and skipped.
@@ -505,7 +677,7 @@ choose_vscode_debugging() {
         return
     fi
     local answer
-    read -r -p "Include the optional VS Code debugging setup (step 5)? [Y/n] " answer
+    read -r -p "Include the optional VS Code debugging setup (step 6)? [Y/n] " answer
     case "${answer,,}" in
         "" | y | yes) VSCODE_DEBUGGING=1 ;;
         *) VSCODE_DEBUGGING=0 ;;
@@ -535,6 +707,7 @@ main() {
     install_system_packages
     install_rust
     install_slangc
+    install_python
     install_dotnet
     persist_dotnet_environment
     if [[ "$VSCODE_DEBUGGING" == "1" ]]; then
@@ -547,12 +720,9 @@ main() {
     fi
     install_git_hooks
 
-    printf '\n%sSetup complete.%s Run the project with:\n' "$GREEN" "$NC"
-    printf '  export DOTNET_ROOT="%s"\n' "$DOTNET_ROOT"
-    printf '  export PATH="$DOTNET_ROOT:$PATH"\n'
-    printf '  export PROJECT_PATH=../devops/tests/projects/managed\n'
-    printf '  cd modules\n'
-    printf '  cargo run --package pill_standalone --features rendering\n'
+    printf '\n%sSetup complete.%s Open a new terminal so the lines added to ~/.bashrc\n' "$GREEN" "$NC"
+    printf 'take effect, then run the cube example from the repository root:\n'
+    printf '  %s devops/tools/pill.py run examples/cube/cube_rust\n' "$PYTHON_COMMAND"
     printf '\n'
     printf 'Windows used to need Smart App Control off before the host could load\n'
     printf 'the DLLs it compiles at runtime. Linux has no equivalent, but the run\n'

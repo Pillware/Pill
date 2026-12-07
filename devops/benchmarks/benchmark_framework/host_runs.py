@@ -1,7 +1,7 @@
 """
 Building and launching the host and the editor for a benchmark.
 
-REQUIREMENTS: Python 3.8+; the Rust toolchain on PATH.
+REQUIREMENTS: Python 3.11+ and PyYAML (for the shipping bundle generator); the Rust toolchain on PATH.
 
 DESCRIPTION
     The host-driving benchmarks share the functional suites' discipline,

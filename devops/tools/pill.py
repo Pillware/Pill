@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# REQUIREMENTS: Python 3.8+, PyYAML, and the Rust toolchain on PATH. A C#
+# REQUIREMENTS: Python 3.11+, PyYAML, and the Rust toolchain on PATH. A C#
 #               project also needs the .NET SDK, a web build needs
 #               `wasm-pack` and the `wasm32-unknown-unknown` target, and an
 #               embedded build needs the espup `esp` toolchain with ESP-IDF

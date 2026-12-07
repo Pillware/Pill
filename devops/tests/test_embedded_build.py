@@ -9,7 +9,7 @@ holds.
 TIER: build
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+ and PyYAML (the build runs the bundle generator)
   - The espup `esp` Rust toolchain, `ldproxy` and `espflash` on PATH, and
     ESP-IDF 5.1.3 with the RISC-V toolchain `esp-idf-sys` builds with. Either
     export ESP-IDF's environment before the run, or set `IDF_PATH` (the

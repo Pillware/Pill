@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# REQUIREMENTS: Python 3.8+, PyYAML installed, Rust toolchain (cargo) on PATH.
+# REQUIREMENTS: Python 3.11+ (`tomllib`), PyYAML, Rust toolchain (cargo) on PATH.
 #               Run from anywhere; the repository root is located from this
 #               script.
 
@@ -1550,7 +1550,7 @@ def build_cargo_manifest(
         # assembly, so it has no cargo dependency to declare.
         # The feature list is built outside the f-string: nesting the same
         # quote character inside an f-string expression is only valid on
-        # Python 3.12+, and this script supports 3.8+.
+        # Python 3.12+, and this script supports 3.11+.
         feature_names = ", ".join(f'"{name}"' for name in sorted(project_features))
         feature_clause = f", features = [{feature_names}]" if project_features else ""
         # Keyed by the project's own package name: the generated source names

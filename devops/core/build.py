@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# REQUIREMENTS: Python 3.8+, Rust toolchain (cargo) on PATH, PyYAML (the build
+# REQUIREMENTS: Python 3.11+, Rust toolchain (cargo) on PATH, PyYAML (the build
 #               report reads the project's settings file; the bundle generator
 #               needs it too), and cargo-about for the license notices
 #               (`cargo install cargo-about --locked --features cli`; without

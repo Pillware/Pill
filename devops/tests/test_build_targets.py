@@ -5,7 +5,7 @@ A project's build targets reach the build and the bundle.
 PROTECTS: A build asked for by name builds the triple its board states, and the bundle it generates carries the profile that build draws with - so two boards that share one triple are still told apart.
 TIER: static
 
-REQUIREMENTS: Python 3.8+, PyYAML and the Rust toolchain (the settings resolver
+REQUIREMENTS: Python 3.11+, PyYAML and the Rust toolchain (the settings resolver
               is a cargo binary, built on first use). No project is compiled.
 
 DESCRIPTION

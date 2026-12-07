@@ -5,7 +5,7 @@ PROTECTS: The shipping binary has no reload machinery, runs the project and neve
 TIER: build
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+ and PyYAML (the build runs the bundle generator)
   - Rust toolchain on PATH. No .NET, and no project sources are edited.
 
 DESCRIPTION

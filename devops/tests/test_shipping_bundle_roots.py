@@ -5,7 +5,7 @@ The shipping bundle packs every linked module's asset roots.
 PROTECTS: A shipped build reads a module's resources from its asset pack: the generated build script names every linked module's `res` (its shader tree included) and packs it with the multi-root writer.
 TIER: static
 
-REQUIREMENTS: Python 3.8+ and PyYAML (the generator imports it). No build runs.
+REQUIREMENTS: Python 3.11+ and PyYAML (the generator imports both `tomllib` and `yaml`). No build runs.
 
 DESCRIPTION
     A module ships its resources beside its code (`res`, which holds the

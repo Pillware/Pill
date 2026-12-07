@@ -3,7 +3,7 @@
 The single list of per-commit checks, run by CI and by anyone verifying a change.
 
 REQUIREMENTS
-  - Python 3.8+ (standard library only).
+  - Python 3.11+ with PyYAML, which the shipping bundle generator needs.
   - Rust stable with rustfmt and clippy, and the `wasm32-unknown-unknown`
     target for the `wasm-clippy` step.
   - Optional: `cargo-nextest`, used by the two unit-test steps when it is

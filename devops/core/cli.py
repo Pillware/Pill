@@ -1,7 +1,7 @@
 """
 The one command line: `pill.py run | build | settings`.
 
-REQUIREMENTS: Python 3.8+, PyYAML, and the Rust toolchain on PATH.
+REQUIREMENTS: Python 3.11+, PyYAML, and the Rust toolchain on PATH.
 
 DESCRIPTION
     One command for a project's three questions - run it, ship it, show its

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# REQUIREMENTS: Python 3.8+, PyYAML (for the bundle generator), the Rust
+# REQUIREMENTS: Python 3.11+, PyYAML (for the bundle generator), the Rust
 #               toolchain with the `wasm32-unknown-unknown` target
 #               (`rustup target add wasm32-unknown-unknown`), and `wasm-pack`
 #               on PATH (`cargo install wasm-pack`). On its first run wasm-pack
