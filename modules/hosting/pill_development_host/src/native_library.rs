@@ -1268,7 +1268,7 @@ impl Drop for TemporaryCopy {
 /// `std::env::consts` spells it, and every path built for an engine dylib goes
 /// through here - the build output, the host's copy, the staged copy and the
 /// two paths a mismatch report names - so all of them always agree.
-fn engine_dylib_file_name(engine_dylib_stem: &str) -> String {
+pub(crate) fn engine_dylib_file_name(engine_dylib_stem: &str) -> String {
     format!(
         "{}{engine_dylib_stem}{}",
         std::env::consts::DLL_PREFIX,
