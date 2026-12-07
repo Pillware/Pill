@@ -57,7 +57,6 @@ use pill_rendering::assets::{Shader, Texture};
 use pill_rendering::color_space::srgb_to_linear;
 use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_core::frame::consumed_component_names;
-use pill_rendering_core::materials;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{Texture2d, Vec3, Vec4};
 use pill_software_renderer_profile::{DoubleBuffering, SkyboxSupport};
@@ -65,6 +64,7 @@ use pill_software_renderer_profile::{DoubleBuffering, SkyboxSupport};
 // Current crate
 use crate::debug_draw;
 use crate::framebuffer::{pack_rgb565, Framebuffer};
+use crate::materials;
 use crate::rasterizer::{RasterStats, ScenePass, SceneRasterizer};
 use crate::shaded;
 use crate::targets::{offscreen_allowance, TargetStore};
@@ -951,10 +951,10 @@ mod tests {
     use pill_rendering::assets::{
         asset_key, Material, Mesh, MeshVertex, Shader, Texture, TextureType,
     };
-    use pill_rendering_core::materials;
     use pill_software_renderer_profile::RenderProfile;
     use pill_software_renderer_profile::ShadingTier;
 
+    use crate::materials;
     use crate::test_support::{desktop_reference, narrow_profile, psram_profile};
 
     /// An attach with no window draws at the size it was given, and an attach
@@ -2071,7 +2071,7 @@ mod tests {
     /// generated from.
     #[cfg(feature = "interpreter")]
     const UNLIT_TEXT: &str = include_str!(
-        "../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/unlit_fragment.wgsl"
+        "../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/unlit_fragment.wgsl"
     );
 
     /// An edited built-in draws its own text. The shader asset carries the unlit

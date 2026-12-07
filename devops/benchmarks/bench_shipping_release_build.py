@@ -321,7 +321,7 @@ def run(context: runner.BenchmarkContext) -> None:
     if arguments.windowed:
         command += ["--features", "rendering"]
     if arguments.profile != "release":
-        command += ["--profile", arguments.profile]
+        command += ["--rust-profile", arguments.profile]
     if arguments.csharp_aot:
         command.append("--csharp-aot")
 

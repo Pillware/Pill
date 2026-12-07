@@ -3155,8 +3155,8 @@ mod tests {
     /// handle binds to a live row with `Bind(ref ...)`.
     ///
     /// A mutator on the value type would reallocate through whatever copy the
-    /// caller holds - as in `var copy = row.Write<Trail>(); copy.ResizePoints(8);`
-    /// - and leave the live row pointing at the freed block. `Bind` takes a
+    /// caller holds (as in `var copy = row.Write<Trail>(); copy.ResizePoints(8);`)
+    /// and leave the live row pointing at the freed block. `Bind` takes a
     /// `ref`, so the compiler refuses a copy, and copying the handle copies
     /// only a pointer.
     #[test]

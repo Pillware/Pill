@@ -64,7 +64,6 @@ use pill_renderer_api::{
 };
 use pill_rendering::assets::{Material, Mesh};
 use pill_rendering_core::instance::model_rows;
-use pill_rendering_core::materials;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{GeneratedProjectShader, Vec2, Vec3, Vec4};
 use pill_software_renderer_profile::ShadingTier;
@@ -72,6 +71,7 @@ use pill_software_renderer_profile::{Filtering, RenderProfile};
 
 // Current crate
 use crate::framebuffer::{pack_rgb565_linear, surface_allocation_failed, Framebuffer};
+use crate::materials;
 use crate::shaded;
 use crate::texture_cache::{CachedTexture, TextureCache};
 

@@ -47,22 +47,6 @@ pub enum ConfigError {
     #[message("required environment variable ", value(variable), " is not set")]
     MissingEnvironmentVariable { variable: &'static str },
 
-    /// A configuration environment variable holds a value the host does not
-    /// accept.
-    #[message(
-        "environment variable ",
-        value(variable),
-        " is set to ",
-        value(value),
-        "; expected ",
-        value(expected)
-    )]
-    InvalidEnvironmentVariable {
-        variable: &'static str,
-        value: String,
-        expected: &'static str,
-    },
-
     /// The directory the engine workspace lives in could not be determined.
     ///
     /// The host finds it from the build location of its own crate, which is
@@ -230,6 +214,17 @@ pub enum ConfigError {
         " (use off, standard or detailed)"
     )]
     InvalidScopeProfilingLevel { path: String, level: String },
+
+    /// The settings' `host.csharp_profile:` names no C# build profile. The
+    /// value may come from the file or from `PILL__HOST__CSHARP_PROFILE`.
+    #[message(
+        "project settings file ",
+        name_style(path),
+        " sets `host.csharp_profile:` to ",
+        value(profile),
+        " (use debug or release)"
+    )]
+    InvalidCSharpProfile { path: String, profile: String },
 
     /// One entry of the settings file's `engine.scope_profiling.targets:`
     /// table does not name a module path or a level.

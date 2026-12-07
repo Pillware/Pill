@@ -21,7 +21,7 @@ modules:
 # settings and its render profile from.
 # `pill_shader_check check --project <this folder> --target embedded.c6` is what
 # a build asks before it compiles: the report says whether the C6 can draw what
-# this project uses, and the resolved plan is what the device follows.
+# this project uses. The device follows the render profile, not the plan.
 build_target_overrides:
   embedded:
     targets:

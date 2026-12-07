@@ -13,7 +13,7 @@ DESCRIPTION
 
     The corpus lives in the renderer's own tests, because the comparison draws
     through the crate's internals:
-    `modules/extensions/rendering/pill_software_renderer/modules/runtime/src/interpret.rs`,
+    `modules/extensions/rendering/pill_software_renderer/modules/runtime/core/src/interpret.rs`,
     the `conformance` module. Each entry is a built-in rewritten so it means the
     same maths; the generated stage draws one triangle, the interpreter draws
     the same triangle, and the two RGB565 buffers must agree within one step per

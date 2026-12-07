@@ -76,18 +76,16 @@ const CSHARP_RUNTIME_PROJECT_SUBDIRECTORY: &str = "csharp/pill_csharp_runtime";
 /// Target framework the managed project and the runtime are built for.
 const CSHARP_TARGET_FRAMEWORK: &str = "net10.0";
 
-/// Opt-in variable selecting the MSBuild configuration of the managed project
-/// build: `Release` (the default) or `Debug`.
+/// The C# build profiles `host.csharp_profile` accepts, each paired with the
+/// MSBuild configuration it builds, spelled as MSBuild names its output
+/// directory.
 ///
-/// `Debug` exists for the managed debugger. A `Release` build is optimized by
-/// Roslyn, so local variables are gone from the IL and no JIT setting brings
-/// them back. The runtime is a `ProjectReference` of every gameplay project,
-/// so it is built in the same configuration and its output path follows.
-const CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE: &str = "PILL_CSHARP_CONFIGURATION";
-
-/// Managed build configurations [`CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE`]
-/// accepts, spelled as MSBuild names its output directories.
-const CSHARP_CONFIGURATIONS: [&str; 2] = ["Release", "Debug"];
+/// `debug` is the default because it is the one a managed debugger can use: a
+/// `Release` build is optimized by Roslyn, so local variables are gone from the
+/// IL and no JIT setting brings them back. The runtime is a `ProjectReference`
+/// of every gameplay project, so it is built in the same configuration and its
+/// output path follows.
+const CSHARP_PROFILES: [(&str, &str); 2] = [("debug", "Debug"), ("release", "Release")];
 
 /// Workspace-relative manifest of the in-process C# compiler.
 ///
@@ -154,7 +152,9 @@ pub(crate) const EXTENSION_MODULES_DIRECTORY: &str = "modules";
 
 /// Folder, inside an extension's `modules/` folder, holding the extension
 /// crate. A folder that groups crates instead - the rendering data and logic
-/// crates under `runtime/{data,core}` - holds one crate per child directory.
+/// crates under `runtime/{data,core}`, the software renderer's own crates under
+/// `runtime/{core,profile,shader_runtime,shader_generated,shader_translator,dev_interpreter}` -
+/// holds one crate per child directory.
 const RUNTIME_CRATE_DIRECTORY: &str = "runtime";
 
 /// Folder, inside an extension's `modules/` folder, holding its editor crate.
@@ -706,19 +706,28 @@ impl HostConfig {
         editor_frontend: &str,
     ) -> Result<Self, ConfigError> {
         // Step 1: Resolve the project from the PROJECT_PATH environment
-        // variable; there is no other source for it.
+        // variable; there is no other source for it. A directory that does
+        // not exist is reported as that, before its settings file is looked
+        // for.
         let project_path = required_environment(PROJECT_PATH_ENVIRONMENT_VARIABLE)?;
-        let project = ProjectModuleConfig::from_path(&project_path)?;
+        let workspace_root = engine_workspace_root()?;
+        let project_root = workspace_root.join(&project_path);
+        if !project_root.is_dir() {
+            return Err(ConfigError::ProjectDirectoryMissing { path: project_path });
+        }
 
         // Step 2: Read the project's settings. The file is the only source of
         // the module list and of the required `name` / `build_binary_name`, so
         // a missing file is a configuration error reported as such, not
-        // masked as a missing field.
-        let workspace_root = engine_workspace_root()?;
-        let project_root = workspace_root.join(&project_path);
+        // masked as a missing field. The settings are read before the project
+        // module, because `host.csharp_profile` says which configuration a C#
+        // project is built and loaded in.
         let project_directory = resolved_project_directory(&workspace_root, &project_path);
         let settings_path = project_root.join(PROJECT_SETTINGS_FILE);
         let settings = ProjectSettings::read(&project_root)?;
+        let csharp_configuration =
+            csharp_build_configuration(settings.csharp_profile(), &settings_path)?;
+        let project = ProjectModuleConfig::from_path(&project_path, csharp_configuration)?;
 
         // Step 3: Resolve the required project name and binary name. The name
         // is the window title. The build binary name is the artifact file base
@@ -1323,34 +1332,22 @@ impl ProjectModuleConfig {
         Ok(())
     }
 
-    /// Assembles the module configuration from the single `PROJECT_PATH` variable.
+    /// Assembles the module configuration from an explicit workspace-relative
+    /// project path.
     ///
     /// The backend comes from the directory contents (`Cargo.toml` selects the
     /// native Rust backend, a `*.csproj` the managed C# one), and every path,
     /// command and assembly name is derived from the project manifest.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ConfigError`] when the variable is missing, the directory
-    /// cannot be inspected, no supported manifest exists, or a manifest field
-    /// cannot be read.
-    pub fn from_environment() -> Result<Self, ConfigError> {
-        let project_path = required_environment(PROJECT_PATH_ENVIRONMENT_VARIABLE)?;
-        Self::from_path(&project_path)
-    }
-
-    /// Assembles the module configuration from an explicit workspace-relative
-    /// project path.
-    ///
-    /// Backend detection and path derivation are shared with
-    /// [`Self::from_environment`]. [`HostConfig::from_environment`] uses this
-    /// entry point to apply the `PROJECT_PATH` value.
+    /// `csharp_configuration` is the MSBuild configuration a C# project is
+    /// built in, from [`csharp_build_configuration`]; a Rust project ignores
+    /// it. [`HostConfig::from_environment`] uses this entry point to apply the
+    /// `PROJECT_PATH` value.
     ///
     /// # Errors
     ///
     /// Returns a [`ConfigError`] when the directory cannot be inspected, no
     /// supported manifest exists, or a manifest field cannot be read.
-    fn from_path(project_path: &str) -> Result<Self, ConfigError> {
+    fn from_path(project_path: &str, csharp_configuration: &str) -> Result<Self, ConfigError> {
         // Step 1: Resolve the directory against the engine workspace root, not
         // the working directory. A launcher that sets its own working directory
         // (`dx serve` runs the editor from `pill_editor/`) would otherwise
@@ -1370,7 +1367,7 @@ impl ProjectModuleConfig {
             return Self::native_from_manifest(&workspace_root, project_path, &cargo_manifest);
         }
         let csproj_manifest = find_csproj_manifest(&project_root)?;
-        Self::csharp_from_manifest(project_path, &csproj_manifest)
+        Self::csharp_from_manifest(project_path, &csproj_manifest, csharp_configuration)
     }
 
     /// Derives a native shared-library configuration from a `Cargo.toml`.
@@ -1449,16 +1446,19 @@ impl ProjectModuleConfig {
         })
     }
 
-    /// Derives a managed C# configuration from a `.csproj` manifest.
+    /// Derives a managed C# configuration from a `.csproj` manifest, built in
+    /// the MSBuild configuration `build_configuration` (`Debug` or `Release`).
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::ProjectManifestMissing`] when the file name has
-    /// no stem, [`ConfigError::InvalidEnvironmentVariable`] when the selected
-    /// configuration is not one of [`CSHARP_CONFIGURATIONS`], and
-    /// [`ConfigError::EngineWorkspaceRootUndetermined`] when the workspace
-    /// root cannot be derived.
-    fn csharp_from_manifest(project_path: &str, csproj_path: &Path) -> Result<Self, ConfigError> {
+    /// no stem, and [`ConfigError::EngineWorkspaceRootUndetermined`] when the
+    /// workspace root cannot be derived.
+    fn csharp_from_manifest(
+        project_path: &str,
+        csproj_path: &Path,
+        build_configuration: &str,
+    ) -> Result<Self, ConfigError> {
         // Step 1: The assembly name follows the project file name.
         let project_assembly_name = csproj_path
             .file_stem()
@@ -1471,7 +1471,6 @@ impl ProjectModuleConfig {
         // Step 2: Derive the source watch directory, build command, and output.
         // The runtime and the project share one configuration because the
         // project build is what builds the runtime, as its project reference.
-        let build_configuration = csharp_build_configuration()?;
         let watch_directory = format!("{project_path}/src");
         let project_output_subdirectory =
             format!("{project_path}/bin/{build_configuration}/{CSHARP_TARGET_FRAMEWORK}");
@@ -1779,30 +1778,33 @@ pub(crate) fn host_cargo_command(packages: &[String]) -> Vec<String> {
     command
 }
 
-/// MSBuild configuration the managed project is built in, from
-/// [`CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE`]; `Release` when it is unset.
+/// The MSBuild configuration a `host.csharp_profile` value builds.
 ///
-/// The value is matched without regard to case but returned in MSBuild's own
-/// spelling, because the result also names the output directory the host loads
-/// from.
+/// The value is matched without regard to case. The result is in MSBuild's own
+/// spelling, because it also names the output directory the host loads from.
+/// An empty value means the default, `debug`.
 ///
 /// # Errors
 ///
-/// Returns [`ConfigError::InvalidEnvironmentVariable`] for any other value,
-/// rather than falling back. A mistyped `Debug` that silently built `Release`
-/// would leave the debugger showing optimized-away local variables with no
+/// Returns [`ConfigError::InvalidCSharpProfile`] naming `settings_path` for any
+/// other value, rather than falling back. A mistyped `release` that silently
+/// built `Debug` would leave a measurement running unoptimized code with no
 /// hint why.
-fn csharp_build_configuration() -> Result<&'static str, ConfigError> {
-    let Ok(requested_configuration) = env::var(CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE) else {
-        return Ok(CSHARP_CONFIGURATIONS[0]);
-    };
-    CSHARP_CONFIGURATIONS
+fn csharp_build_configuration(
+    profile: &str,
+    settings_path: &Path,
+) -> Result<&'static str, ConfigError> {
+    let requested_profile = profile.trim();
+    if requested_profile.is_empty() {
+        return Ok(CSHARP_PROFILES[0].1);
+    }
+    CSHARP_PROFILES
         .into_iter()
-        .find(|configuration| configuration.eq_ignore_ascii_case(requested_configuration.trim()))
-        .ok_or(ConfigError::InvalidEnvironmentVariable {
-            variable: CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE,
-            value: requested_configuration,
-            expected: "Release or Debug",
+        .find(|(name, _)| name.eq_ignore_ascii_case(requested_profile))
+        .map(|(_, configuration)| configuration)
+        .ok_or_else(|| ConfigError::InvalidCSharpProfile {
+            path: settings_path.display().to_string(),
+            profile: requested_profile.to_string(),
         })
 }
 
@@ -2247,7 +2249,8 @@ pub(crate) fn extension_crate_locations(extensions_root: &Path) -> Vec<Extension
             .join(EXTENSION_MODULES_DIRECTORY);
         let runtime_directory = modules_directory.join(RUNTIME_CRATE_DIRECTORY);
         // The runtime crate is `modules/runtime` itself, unless that folder
-        // groups crates instead (the rendering data and logic crates).
+        // groups crates instead (the rendering data and logic crates, the
+        // software renderer's own crates).
         let runtime_crates = match declared_package_name(&runtime_directory) {
             Some(package_name) => vec![(
                 format!("{EXTENSION_MODULES_DIRECTORY}/{RUNTIME_CRATE_DIRECTORY}"),
@@ -2603,6 +2606,58 @@ serde = { version = "1", features = ["derive"] }
         write("host:\n  assets:\n    scan_on_start: true\n");
         let scan_on_start_settings = ProjectSettings::read(&directory).expect("the file parses");
         assert!(scan_on_start_settings.scan_assets_on_start());
+    }
+
+    /// A project that sets no `host.csharp_profile` builds C# in `Debug`, and
+    /// one that names `release` builds it in `Release`.
+    #[test]
+    fn the_csharp_profile_defaults_to_debug_and_reads_release() {
+        let directory = ScratchDirectory::new("project_settings_csharp_profile");
+        std::fs::create_dir_all(&directory).unwrap();
+        let settings_path = directory.join("project_settings.yaml");
+        let header = "name: \"Profile\"\nbuild_binary_name: \"Profile\"\n";
+        let configuration_for = |extra: &str| {
+            std::fs::write(&settings_path, format!("{header}{extra}")).unwrap();
+            let settings = ProjectSettings::read(&directory).expect("the file parses");
+            csharp_build_configuration(settings.csharp_profile(), &settings_path)
+        };
+
+        assert_eq!(configuration_for("").unwrap(), "Debug");
+        assert_eq!(
+            configuration_for("host:\n  csharp_profile: release\n").unwrap(),
+            "Release"
+        );
+    }
+
+    /// A C# profile is matched without regard to case and spelled as MSBuild
+    /// names its output directory; an empty value is the default.
+    #[test]
+    fn a_csharp_profile_names_its_msbuild_configuration() {
+        let settings_path = Path::new("project/project_settings.yaml");
+        assert_eq!(
+            csharp_build_configuration("", settings_path).unwrap(),
+            "Debug"
+        );
+        assert_eq!(
+            csharp_build_configuration("Debug", settings_path).unwrap(),
+            "Debug"
+        );
+        assert_eq!(
+            csharp_build_configuration(" RELEASE ", settings_path).unwrap(),
+            "Release"
+        );
+    }
+
+    /// A C# profile that is neither `debug` nor `release` stops the run,
+    /// naming the value, rather than quietly building the default.
+    #[test]
+    fn an_unknown_csharp_profile_is_refused() {
+        let error = csharp_build_configuration("fast", Path::new("project/project_settings.yaml"))
+            .expect_err("an unknown profile is refused");
+        assert!(matches!(
+            error,
+            ConfigError::InvalidCSharpProfile { ref profile, .. } if profile == "fast"
+        ));
     }
 
     /// A missing project settings file is a configuration error, not an empty

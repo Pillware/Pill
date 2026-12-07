@@ -12,8 +12,6 @@
 //!   ([`projection`]).
 //! - Build an instance's model matrix ([`instance`]) and the one key a draw
 //!   queue sorts by ([`draw_order`]).
-//! - Read a material's slots by name, the way both renderers draw them
-//!   ([`materials`]).
 //! - Answer a screen point with a world-space ray and test it against a mesh
 //!   ([`picking`]).
 //! - Hold the 5 by 7 bitmap font the debug labels are drawn in ([`debug_font`]).
@@ -47,9 +45,6 @@ pub mod frame;
 
 /// The per-instance model matrix.
 pub mod instance;
-
-/// Reading a material's slots by name.
-pub mod materials;
 
 /// A world-space ray for a screen point, and a test against a mesh.
 pub mod picking;

@@ -7,8 +7,8 @@ edition = "2021"
 workspace = true
 
 # The shading vocabulary generated shader code calls: WGSL's scalar rules with
-# the same bits on every platform. It sits with the other rendering crates
-# because both renderers can need it, and it links no graphics stack at all.
+# the same bits on every platform. It sits beside the software renderer, the
+# one renderer that runs generated shader code, and links no graphics stack.
 [lib]
 # Named after the crate rather than `lib.rs`, like every extension crate, so the
 # debugger's file-name fallback has one candidate.

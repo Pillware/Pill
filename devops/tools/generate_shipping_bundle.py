@@ -76,6 +76,10 @@
 #          --rid <rid>       runtime identifier for the NativeAOT publish
 #                            output path (default win-x64; only meaningful
 #                            with --csharp-aot).
+#          --csharp-configuration <Release|Debug>
+#                            the MSBuild configuration a managed project was
+#                            built in, which names the directories the bundle
+#                            loads its assemblies from (default Release).
 #          --web             also write the web app crate for a browser build
 #                            (implies `--feature rendering`; Rust projects only).
 #          [project_path]    workspace-relative path to the project directory
@@ -131,8 +135,9 @@ PROJECT_MANIFEST_FILE_NAME = "Cargo.toml"
 PROJECT_SOURCE_DIRECTORY_NAME = "src"
 EXTENSION_DIRECTORY = Path("modules") / "extensions"
 # Extension crates live under each extension folder's `modules/` folder: the
-# runtime crate in `modules/runtime` (for the master renderer, one crate per
-# child of `modules/runtime`) and the editor crate in `modules/editor`.
+# runtime crate in `modules/runtime` (one crate per child of `modules/runtime`
+# for a renderer that splits itself across crates, the master and the software
+# renderer both) and the editor crate in `modules/editor`.
 # Suffix of an extension's editor crate, which no shipped build ever links.
 EDITOR_CRATE_SUFFIX = "_editor"
 # An editor build also links the editor's own modules - the crates directly
@@ -193,7 +198,7 @@ SHADER_RUNTIME_CRATE_DIRECTORY = (
     Path("modules")
     / "extensions"
     / "rendering"
-    / "pill_rendering_core"
+    / "pill_software_renderer"
     / "modules"
     / "runtime"
     / "shader_runtime"
@@ -201,7 +206,13 @@ SHADER_RUNTIME_CRATE_DIRECTORY = (
 RENDERER_API_CRATE_DIRECTORY = Path("modules") / "rendering" / "pill_renderer_api"
 # What a target can draw, in the crate the renderer that draws under it owns.
 PROFILE_CRATE_DIRECTORY = (
-    Path("modules") / "extensions" / "rendering" / "pill_software_renderer" / "modules" / "profile"
+    Path("modules")
+    / "extensions"
+    / "rendering"
+    / "pill_software_renderer"
+    / "modules"
+    / "runtime"
+    / "profile"
 )
 # The renderer that draws a project's own shader from code the build generated
 # for it. A GPU renderer builds its own pipelines from the shader sources the
@@ -227,8 +238,13 @@ WEB_CANVAS_ID = "pill-canvas"
 # host derives the same four values in `csharp_from_manifest`; a shipping build
 # has no project path to read, so the generator states them instead.
 CSHARP_RUNTIME_ASSEMBLY_NAME = "csharp_runtime"
-CSHARP_RUNTIME_OUTPUT_SUBDIRECTORY = "csharp/pill_csharp_runtime/bin/Release/net10.0"
+CSHARP_RUNTIME_PROJECT_SUBDIRECTORY = "csharp/pill_csharp_runtime"
 CSHARP_TARGET_FRAMEWORK = "net10.0"
+# The MSBuild configurations `--csharp-configuration` accepts, and the one a
+# shipping build uses unless it asks for the other. The configuration names the
+# directory `dotnet build` writes to, so it is part of every managed path.
+CSHARP_CONFIGURATIONS = ("Release", "Debug")
+DEFAULT_CSHARP_CONFIGURATION = "Release"
 # The engine workspace root, against which the managed config's output
 # subdirectories are resolved (the workspace manifest globs `modules/*`).
 WORKSPACE_DIRECTORY = Path("modules")
@@ -272,9 +288,9 @@ def extension_folders(extensions_root: Path):
 
 
 # Yields every extension crate directory, the way the host's index finds them:
-# `modules/runtime` (or one crate per child of it, for the master renderer)
-# and `modules/editor` inside every extension folder, a group folder's children
-# included.
+# `modules/runtime` (or one crate per child of it, for a renderer split across
+# crates) and `modules/editor` inside every extension folder, a group folder's
+# children included.
 def extension_crate_directories(root: Path):
     extensions_root = root / EXTENSION_DIRECTORY
     if not extensions_root.is_dir():
@@ -1023,10 +1039,12 @@ def build_resolved_plan_source(plan_json) -> str:
     """Renders the `resolved_plan` module a bundle carries, or "" for none.
 
     `plan_json` is the text the capability check wrote, or None when the build
-    ran no check. The plan travels as JSON rather than as generated Rust so the
-    numbers and the ties between them stay exactly as the check wrote them; the
-    renderer parses it with the same types the check used. A raw string carries
-    it, and a plan with `"#` in it is refused rather than emitted broken.
+    ran no check. The plan travels as JSON, exactly as the check wrote it.
+    Nothing on the device reads it: the software renderer works out each
+    material's tier from the render profile, which can differ from the plan.
+    The plan's one effect on the image is the list of project shaders this
+    build generates code for (`plan_shader_names`). A raw string carries it,
+    and a plan with `"#` in it is refused rather than emitted broken.
     """
     if not plan_json:
         return ""
@@ -1036,8 +1054,9 @@ def build_resolved_plan_source(plan_json) -> str:
         [
             "/// The plan the capability check resolved for this target.",
             "///",
-            "/// What each material draws at, what each pass does and how each",
-            "/// texture is stored, as JSON: the device draws exactly this.",
+            "/// What the check planned for each material, pass and texture, as",
+            "/// JSON. Nothing on the device reads it: the renderer works out each",
+            "/// material's tier from the render profile, which can differ.",
             "pub mod resolved_plan {",
             "    /// The plan, as the check wrote it.",
             '    pub const JSON: &str = r#"' + plan_json + '"#;',
@@ -1718,6 +1737,7 @@ def build_library_source(
     workspace_root: Path,
     aot: bool = False,
     rid: str = "win-x64",
+    csharp_configuration: str = DEFAULT_CSHARP_CONFIGURATION,
     renderer=None,
     packs_assets: bool = False,
     logging=(None, None, None, []),
@@ -1733,6 +1753,9 @@ def build_library_source(
 ) -> str:
     """Builds the generated bundle's src/lib.rs text.
 
+    `csharp_configuration` is the MSBuild configuration a managed project was
+    built in (`Release` or `Debug`), which names the directories the bundle
+    loads its assemblies from; a Rust project ignores it.
     `renderer` is the renderer this build links, or None for a headless one -
     the crate the project's modules enable, so `static_renderer` carries no cfg.
     `packs_assets` packs the project's `res` directory with the build script.
@@ -1809,15 +1832,15 @@ def build_library_source(
         # emitted root is that workspace expressed relative to this bundle
         # crate, so no absolute path is ever compiled in.
         workspace_relative_path = manifest_relative_path(bundle_directory, workspace_root)
+        output_directory = f"bin/{csharp_configuration}/{CSHARP_TARGET_FRAMEWORK}"
+        runtime_output_subdirectory = f"{CSHARP_RUNTIME_PROJECT_SUBDIRECTORY}/{output_directory}"
         if aot:
             # The NativeAOT posture loads one published native library; the
             # project subdirectory points at the `dotnet publish` output.
-            project_subdirectory = (
-                f"../{project_path}/bin/Release/{CSHARP_TARGET_FRAMEWORK}/{rid}/publish"
-            )
+            project_subdirectory = f"../{project_path}/{output_directory}/{rid}/publish"
             constructor = "native_aot"
         else:
-            project_subdirectory = f"../{project_path}/bin/Release/{CSHARP_TARGET_FRAMEWORK}"
+            project_subdirectory = f"../{project_path}/{output_directory}"
             constructor = "coreclr"
         # The runtime names no C# type: the bridge's backend is handed over as
         # an external project backend, which the runtime starts after the
@@ -1828,7 +1851,7 @@ def build_library_source(
             f"        pill_csharp_bridge::CSharpBackend::{constructor}(",
             "            pill_csharp_bridge::CSharpModuleConfig::new(",
             f'                "{CSHARP_RUNTIME_ASSEMBLY_NAME}",',
-            f'                "{CSHARP_RUNTIME_OUTPUT_SUBDIRECTORY}",',
+            f'                "{runtime_output_subdirectory}",',
             f'                "{package_name}",',
             f'                "{project_subdirectory}",',
             "            ),",
@@ -2190,6 +2213,7 @@ def main() -> int:
     include_local = False
     editor_frontend = DEFAULT_EDITOR_FRONTEND
     rid = "win-x64"
+    csharp_configuration = DEFAULT_CSHARP_CONFIGURATION
     build_target_name = ""
     resolved_plan_path = ""
     resolved_settings_path = ""
@@ -2243,8 +2267,8 @@ def main() -> int:
         elif argument.startswith("--build-target="):
             build_target_name = argument[len("--build-target=") :]
         elif argument == "--resolved-plan":
-            # The plan the capability check wrote for that target; the bundle
-            # carries its JSON so the device draws what the build agreed to.
+            # The plan the capability check wrote for that target. The bundle
+            # carries its JSON and generates code for the project shaders it keeps.
             index += 1
             if index >= len(arguments):
                 print("error: --resolved-plan requires a path", file=sys.stderr)
@@ -2271,11 +2295,28 @@ def main() -> int:
             rid = arguments[index]
         elif argument.startswith("--rid="):
             rid = argument[len("--rid=") :]
+        elif argument == "--csharp-configuration":
+            # The MSBuild configuration the managed side was built in, which
+            # names the directories the bundle loads it from.
+            index += 1
+            if index >= len(arguments):
+                print("error: --csharp-configuration requires a value", file=sys.stderr)
+                return 2
+            csharp_configuration = arguments[index]
+        elif argument.startswith("--csharp-configuration="):
+            csharp_configuration = argument[len("--csharp-configuration=") :]
         else:
             positional.append(argument)
         index += 1
     global INCLUDE_LOCAL_SETTINGS
     INCLUDE_LOCAL_SETTINGS = include_local
+    if csharp_configuration not in CSHARP_CONFIGURATIONS:
+        print(
+            "error: --csharp-configuration must be one of "
+            f"{', '.join(CSHARP_CONFIGURATIONS)}; got {csharp_configuration}",
+            file=sys.stderr,
+        )
+        return 2
     if editor_frontend not in EDITOR_FRONTENDS:
         print(
             "error: --editor-frontend must be one of "
@@ -2554,6 +2595,7 @@ def main() -> int:
         root / WORKSPACE_DIRECTORY,
         aot=aot and kind == "managed",
         rid=rid,
+        csharp_configuration=csharp_configuration,
         renderer=linked_renderer,
         packs_assets=packs_assets,
         logging=load_logging(project_root),

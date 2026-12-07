@@ -148,11 +148,11 @@ NAGA_CRATE = "naga"
 NAGA_HOST_TOOLS = (
     (
         "pill_shader_translator",
-        "extensions/rendering/pill_rendering_core/modules/runtime/shader_translator",
+        "extensions/rendering/pill_software_renderer/modules/runtime/shader_translator",
     ),
     (
         "pill_dev_interpreter",
-        "extensions/rendering/pill_rendering_core/modules/runtime/dev_interpreter",
+        "extensions/rendering/pill_software_renderer/modules/runtime/dev_interpreter",
     ),
 )
 

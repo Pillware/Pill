@@ -1955,7 +1955,7 @@ mod tests {
     use super::*;
 
     /// The built-in shaders, as the shaders crate ships them.
-    const SHADER_ROOT: &str = "../shaders/res/shaders";
+    const SHADER_ROOT: &str = "../../../../pill_rendering_core/modules/runtime/shaders/res/shaders";
 
     fn read(relative: &str) -> String {
         let path = std::path::Path::new(SHADER_ROOT).join(relative);

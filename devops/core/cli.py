@@ -32,12 +32,24 @@ DESCRIPTION
       * a cargo `--target <triple>` - a build is named with
         `--build-target <frontend>[.<name>]`, and its triple comes from the
         board;
-      * a C# project for `web` or `embedded` - neither has a CLR.
+      * a C# project for `web` or `embedded` - neither has a CLR;
+      * `--csharp-profile` for a Rust project - there is no C# to build;
+      * `run --rust-profile` - a development run starts the host in the
+        profile `cargo run` was given, so pick it with `cargo run --profile`;
+      * `--profile` - the Rust and the C# profile are separate flags.
+
+    The C# profile is `debug` for `run`, which a debugger can step through,
+    and `release` for `build`, which ships optimized code. `run
+    --csharp-profile` reaches the host as `PILL__HOST__CSHARP_PROFILE`, the
+    variable that overrides `host.csharp_profile` for one run.
 
 USAGE
   python devops/tools/pill.py run      <project> [--build-target T] [--editor]
                                                  [--web] [--headless]
-  python devops/tools/pill.py build    <project> [--build-target T] [--profile <name>]
+                                                 [--csharp-profile debug|release]
+  python devops/tools/pill.py build    <project> [--build-target T]
+                                                 [--rust-profile <name>]
+                                                 [--csharp-profile debug|release]
                                                  [--csharp-aot] [--analyze-size]
                                                  [--no-wasm-opt]
   python devops/tools/pill.py settings [<project>] [--build-target T]
@@ -72,7 +84,7 @@ RUN_FLAGS = (
 # The flags `build` takes after its project path, and the ones `core.build`
 # forward to cargo unchanged.
 BUILD_FLAGS = RUN_FLAGS + (
-    "--profile",
+    "--rust-profile",
     "--csharp-aot",
     "--analyze-size",
     "--no-wasm-opt",
@@ -85,6 +97,10 @@ BUILD_FLAGS = RUN_FLAGS + (
 
 # The frontends whose frontend crate is a Rust project only.
 RUST_ONLY_FRONTENDS = ("web", "embedded")
+
+# The C# build profiles `--csharp-profile` accepts: the same names the host's
+# `host.csharp_profile` setting accepts.
+CSHARP_PROFILES = ("debug", "release")
 
 
 class UsageError(ValueError):
@@ -113,6 +129,7 @@ def parse(arguments: List[str]) -> dict:
         "print_command": False,
         "no_wasm_opt": False,
         "csharp_aot": False,
+        "csharp_profile": None,
         "analyze_size": False,
         "passthrough": [],
     }
@@ -124,8 +141,34 @@ def parse(arguments: List[str]) -> dict:
             value, index = value_after(rest, index, "--build-target")
             flags["build_target"] = value
         elif argument == "--profile" or argument.startswith("--profile="):
-            value, index = value_after(rest, index, "--profile")
+            # One `--profile` cannot say which language it means, so each
+            # language has its own flag.
+            raise UsageError(
+                "use --rust-profile <name> for the Rust profile and "
+                "--csharp-profile debug|release for the C# one"
+            )
+        elif argument == "--rust-profile" or argument.startswith("--rust-profile="):
+            # A development run starts the host `cargo run` built, so its Rust
+            # profile is the one `cargo run --profile` was given.
+            if command != "build":
+                raise UsageError(
+                    f"`{command}` takes no --rust-profile; start a development host "
+                    "in another Rust profile with `cargo run --package pill_standalone "
+                    "--profile <name>` from modules/"
+                )
+            value, index = value_after(rest, index, "--rust-profile")
             flags["passthrough"] += ["--profile", value]
+        elif argument == "--csharp-profile" or argument.startswith("--csharp-profile="):
+            if command == "settings":
+                raise UsageError("`settings` takes no --csharp-profile")
+            value, index = value_after(rest, index, "--csharp-profile")
+            # Matched without regard to case, like the host matches the setting.
+            profile = value.strip().lower()
+            if profile not in CSHARP_PROFILES:
+                raise UsageError(
+                    f"--csharp-profile must be debug or release, not `{value}`"
+                )
+            flags["csharp_profile"] = profile
         elif argument == "--features" or argument.startswith("--features="):
             if command != "build":
                 raise UsageError(f"`{command}` takes no --features")
@@ -221,10 +264,16 @@ def refuse(line: dict, frontend: str, project: Path) -> None:
             "this machine, so run it with `--build-target standalone` and build the "
             "image with `pill.py build`"
         )
-    if frontend in RUST_ONLY_FRONTENDS and build.project_is_managed(project):
+    managed = build.project_is_managed(project)
+    if frontend in RUST_ONLY_FRONTENDS and managed:
         raise UsageError(
             f"a C# project cannot be built for {frontend}: it has no CLR; use a Rust "
             "project, or build it with `--build-target standalone`"
+        )
+    if line["csharp_profile"] is not None and not managed:
+        raise UsageError(
+            "--csharp-profile needs a C# project (a .csproj in the project root); "
+            "a Rust project's profile is --rust-profile"
         )
 
 
@@ -262,6 +311,8 @@ def run_project(line: dict, project: Path) -> int:
         arguments.append("--editor")
     if line["headless"]:
         arguments.append("--headless")
+    if line["csharp_profile"] is not None:
+        arguments += ["--csharp-profile", line["csharp_profile"]]
     if line["local_project_settings"]:
         arguments.append("--local_project_settings")
     if line["print_command"]:
@@ -291,6 +342,8 @@ def build_project(line: dict, project: Path, frontend: str) -> int:
     arguments = ["--project", str(project), "--target", spelling]
     if line["local_project_settings"]:
         arguments.append("--local_project_settings")
+    if line["csharp_profile"] is not None:
+        arguments += ["--csharp-profile", line["csharp_profile"]]
     arguments += line["passthrough"]
     return build.main(arguments, print_command=line["print_command"])
 

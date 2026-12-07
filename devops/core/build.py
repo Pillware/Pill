@@ -37,9 +37,11 @@
 #
 #   A project whose scripting language is C# (a `*.csproj` in its root, like
 #   `devops/tests/projects/managed`) ships the same way, and more: the bundle
-#   generator emits the managed backend, `dotnet build -c Release` produces the
-#   project assembly (and the C# runtime it references) before cargo runs, and
-#   the managed sidecars are copied alongside the shipping binary. Pass
+#   generator emits the managed backend, `dotnet build` produces the project
+#   assembly (and the C# runtime it references) before cargo runs, and the
+#   managed sidecars are copied alongside the shipping binary. The C# side is
+#   built in `Release` unless `--csharp-profile debug` asks for `Debug`, which
+#   keeps local variables for a debugger attached to the shipped game. Pass
 #   `--csharp-aot` to switch that posture to NativeAOT: `dotnet publish
 #   -p:PublishAot=true` merges the loader, gameplay code and a trimmed runtime
 #   into one self-contained native library (no .NET install, no JIT), the
@@ -91,13 +93,19 @@
 #   and SHA-256 checksums.
 
 # USAGE: (through `pill.py build`, which owns the command line)
-#          pill.py build <project> [--build-target T] [--profile <name>]
-#                        [--csharp-aot] [--analyze-size]
+#          pill.py build <project> [--build-target T] [--rust-profile <name>]
+#                        [--csharp-profile debug|release] [--csharp-aot]
+#                        [--analyze-size]
 #          --project <path>    Project directory (workspace-relative) whose
 #                              project_settings.yaml drives the shipping bundle
 #                              (defaults to PROJECT_PATH)
 #          --profile <name>    Build a different release profile
-#                              (release-fast, release-with-debug)
+#                              (release-fast, release-with-debug); `pill.py`
+#                              spells it `--rust-profile <name>`
+#          --csharp-profile <debug|release>
+#                              For a managed C# project, the configuration
+#                              the managed side is built in: `release`
+#                              (`Release`, the default) or `debug` (`Debug`)
 #          --analyze_size      After a successful shipping build, print a
 #                              detailed size analysis of the executable: the
 #                              PE section layout (always), then per-crate and
@@ -127,7 +135,8 @@
 #   python devops/tools/pill.py build devops/tests/projects/native
 #   python devops/tools/pill.py build devops/tests/projects/managed --csharp-aot
 #   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
-#   python devops/tools/pill.py build devops/tests/projects/native --profile release-fast
+#   python devops/tools/pill.py build devops/tests/projects/native --rust-profile release-fast
+#   python devops/tools/pill.py build devops/tests/projects/managed --csharp-profile debug
 
 # --- SCRIPT ---
 
@@ -144,7 +153,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 # Third-party
 import yaml
@@ -180,6 +189,13 @@ MISC_ARTIFACT_SUFFIXES = (".pdb", ".exp", ".lib")
 # and the generated bundle, and no development host.
 SHIPPING_FEATURE = "shipping"
 
+# The C# build profiles `--csharp-profile` accepts, each with the MSBuild
+# configuration it builds. MSBuild's spelling also names the output directory
+# the assemblies land in. A shipped build defaults to the optimized one; a
+# development run defaults to `debug` instead, in the host.
+CSHARP_PROFILE_CONFIGURATIONS = {"debug": "Debug", "release": "Release"}
+DEFAULT_SHIPPING_CSHARP_PROFILE = "release"
+
 # The crate whose `check` command decides whether a target can draw what the
 # project uses, and the file its resolved plan is written to. The crate's own
 # manifest is named on the command line because a device build's workspace is
@@ -188,8 +204,8 @@ SHIPPING_FEATURE = "shipping"
 SHADER_CHECK_PACKAGE = "pill_shader_translator"
 SHADER_CHECK_BIN = "pill_shader_check"
 SHADER_CHECK_MANIFEST = (
-    "modules/extensions/rendering/pill_rendering_core/modules/runtime/"
-    "shader_translator/Cargo.toml"
+    "modules/extensions/rendering/pill_software_renderer/modules/"
+    "runtime/shader_translator/Cargo.toml"
 )
 RESOLVED_PLAN_FILE = "resolved_plan.json"
 # The resolution a shipped build starts with, written beside the plan.
@@ -822,6 +838,7 @@ def copy_managed_artifacts(
     managed_assembly_name: str,
     aot: bool = False,
     rid: str = "win-x64",
+    configuration: str = "Release",
 ) -> list:
     """Copies the managed project and runtime assemblies into the artifact dir.
 
@@ -829,15 +846,16 @@ def copy_managed_artifacts(
     in at compile time, so the copies document what shipped rather than being
     what the binary loads; the artifact folder stays a complete record either
     way. With `aot=True` the managed side is one self-contained native library
-    from the `dotnet publish` output instead. Returns the names copied (empty
-    when nothing was produced).
+    from the `dotnet publish` output instead. `configuration` is the MSBuild
+    configuration the managed side was built in, which names its output
+    directory. Returns the names copied (empty when nothing was produced).
     """
     copied = []
     if aot:
         # NativeAOT posture: a single native library (embedded trimmed runtime)
         # plus its PDB, straight from the publish output.
         publish_output = (
-            project_root / "bin" / "Release" / "net10.0" / rid / "publish"
+            project_root / "bin" / configuration / "net10.0" / rid / "publish"
         )
         for source_name in (f"{managed_assembly_name}.dll", f"{managed_assembly_name}.pdb"):
             source = publish_output / source_name
@@ -845,8 +863,8 @@ def copy_managed_artifacts(
                 shutil.copy2(source, artifacts_directory / source_name)
                 copied.append(source_name)
         return copied
-    # The project assembly (plus its PDB), from `dotnet build -c Release`.
-    project_output = project_root / "bin" / "Release" / "net10.0"
+    # The project assembly (plus its PDB), from `dotnet build`.
+    project_output = project_root / "bin" / configuration / "net10.0"
     for source_name in (f"{managed_assembly_name}.dll", f"{managed_assembly_name}.pdb"):
         source = project_output / source_name
         if source.is_file():
@@ -854,7 +872,9 @@ def copy_managed_artifacts(
             copied.append(source_name)
     # The C# runtime the project references, from the same dotnet build; it
     # lives in the engine workspace, not under the project.
-    runtime_output = workspace_root / "csharp" / "pill_csharp_runtime" / "bin" / "Release" / "net10.0"
+    runtime_output = (
+        workspace_root / "csharp" / "pill_csharp_runtime" / "bin" / configuration / "net10.0"
+    )
     for source_name in ("csharp_runtime.dll", "csharp_runtime.runtimeconfig.json"):
         source = runtime_output / source_name
         if source.is_file():
@@ -1365,6 +1385,10 @@ class BuildRequest:
     # The board the selected build names, or None for a build that has no
     # profile to check: a host build draws with no board's limits.
     board: Optional[str] = None
+    # The C# build profile (`debug` or `release`) and the MSBuild configuration
+    # it builds; only a C# project's build reads them.
+    csharp_profile: str = DEFAULT_SHIPPING_CSHARP_PROFILE
+    csharp_configuration: str = CSHARP_PROFILE_CONFIGURATIONS[DEFAULT_SHIPPING_CSHARP_PROFILE]
 
     @property
     def profile_name(self) -> str:
@@ -1389,6 +1413,7 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
     arguments = [argument for argument in arguments if argument != "--analyze_size"]
     aot = "--csharp-aot" in arguments
     arguments = [argument for argument in arguments if argument != "--csharp-aot"]
+    csharp_profile_requested, csharp_profile, arguments = extract_csharp_profile(arguments)
     # A local build may read the uncommitted settings override; the released
     # artifact must not, so the generator reads it only when this asks.
     local_project_settings = "--local_project_settings" in arguments
@@ -1437,6 +1462,11 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         raise BuildRequestError(
             "--csharp-aot requires a managed C# project shipping build; point "
             "PROJECT_PATH at a directory with a .csproj"
+        )
+    if csharp_profile_requested and not managed:
+        raise BuildRequestError(
+            "--csharp-profile requires a managed C# project shipping build; a Rust "
+            "project's profile is --rust-profile"
         )
 
     if is_embedded_target(target) and (managed or aot):
@@ -1512,7 +1542,42 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         target=target,
         build_target=build_target_name,
         board=build_target_board,
+        csharp_profile=csharp_profile,
+        csharp_configuration=CSHARP_PROFILE_CONFIGURATIONS[csharp_profile],
     )
+
+
+def extract_csharp_profile(arguments: List[str]) -> Tuple[bool, str, List[str]]:
+    """Takes `--csharp-profile <name>` out of the arguments.
+
+    Returns whether the line named one, the profile (the shipping default when
+    it did not), and the arguments without the flag, which cargo never sees.
+    Raises BuildRequestError for a name that is neither `debug` nor `release`.
+    """
+    remaining: List[str] = []
+    requested = False
+    profile = DEFAULT_SHIPPING_CSHARP_PROFILE
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--csharp-profile" or argument.startswith("--csharp-profile="):
+            if argument == "--csharp-profile":
+                index += 1
+                if index >= len(arguments):
+                    raise BuildRequestError("--csharp-profile needs a value")
+                value = arguments[index]
+            else:
+                value = argument[len("--csharp-profile=") :]
+            profile = value.strip().lower()
+            if profile not in CSHARP_PROFILE_CONFIGURATIONS:
+                raise BuildRequestError(
+                    f"--csharp-profile must be debug or release, not `{value}`"
+                )
+            requested = True
+        else:
+            remaining.append(argument)
+        index += 1
+    return requested, profile, remaining
 
 
 def run_capability_check(request: BuildRequest) -> int:
@@ -1611,6 +1676,10 @@ def generate_bundle(request: BuildRequest) -> int:
     command = [sys.executable, str(generator_script), generator_project_path]
     if request.aot:
         command += ["--csharp-aot", "--rid", dotnet_rid()]
+    if request.managed:
+        # The bundle names the directories the managed side is loaded from,
+        # and the configuration is part of those paths.
+        command += ["--csharp-configuration", request.csharp_configuration]
     for feature in sorted(request.requested_features):
         command += ["--feature", feature]
     if request.local_project_settings:
@@ -1623,8 +1692,8 @@ def generate_bundle(request: BuildRequest) -> int:
         # The target the build chose by name; the bundle carries it as constants
         # beside the logging section.
         command += ["--build-target", request.build_target]
-        # The plan the check resolved for that target, which the bundle carries
-        # so the device draws what the build agreed to.
+        # The plan the check resolved for that target. The bundle carries it and
+        # generates code for the project shaders it keeps.
         command += [
             "--resolved-plan",
             os.path.relpath(
@@ -1726,10 +1795,11 @@ def build_managed_side(request: BuildRequest) -> int:
         )
         return 1
     manifest = request.managed_manifest
+    configuration = request.csharp_configuration
     if request.aot:
         print(
             "Publishing the managed project with NativeAOT "
-            f"(dotnet publish -c Release -r {dotnet_rid()} -p:PublishAot=true)."
+            f"(dotnet publish -c {configuration} -r {dotnet_rid()} -p:PublishAot=true)."
         )
         completed = subprocess.run(
             [
@@ -1737,7 +1807,7 @@ def build_managed_side(request: BuildRequest) -> int:
                 "publish",
                 str(manifest),
                 "-c",
-                "Release",
+                configuration,
                 "-r",
                 dotnet_rid(),
                 "-p:EnablePillAot=true",
@@ -1747,14 +1817,16 @@ def build_managed_side(request: BuildRequest) -> int:
             cwd=str(request.repository_root),
         )
     else:
-        print("Building the managed project assembly (dotnet build -c Release).")
+        print(
+            f"Building the managed project assembly (dotnet build -c {configuration})."
+        )
         completed = subprocess.run(
             [
                 "dotnet",
                 "build",
                 str(manifest),
                 "-c",
-                "Release",
+                configuration,
                 engine_root_property,
                 "--nologo",
             ],
@@ -2000,6 +2072,7 @@ def copy_and_prune_artifacts(
             request.managed_manifest.stem,
             aot=request.aot,
             rid=dotnet_rid(),
+            configuration=request.csharp_configuration,
         )
     if REMOVE_MISC_ARTIFACTS:
         copied_artifacts = remove_misc_artifacts(
@@ -2153,6 +2226,8 @@ def print_build_report(request: BuildRequest, copied_artifacts: List[str]) -> No
                 branches.append((f"{key}: {value}", None))
     branches.append((f"platform: {target_platform(request.target)}", None))
     branches.append((f"profile: {request.profile_name}", None))
+    if request.managed:
+        branches.append((f"C# profile: {request.csharp_profile}", None))
     features = sorted(request.requested_features)
     branches.append(
         (f"features: {', '.join(features) if features else '(none)'}", None)

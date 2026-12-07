@@ -40,6 +40,9 @@ DESCRIPTION
       - the settings' `engine.frame_breakdown` switch is read from the project
         file, refused when it is not a boolean, and baked into the generated
         `StaticProject`;
+      - a C# project's bundle loads the project and the C# runtime from the
+        output directories of the configuration they were built in, `Release`
+        unless the build asked for `Debug`;
       - each shader the resolved plan keeps becomes one emit request - its
         asset name, the two stages the translator reads and the module its
         output goes under, refused when a stage or a `.meta` is missing - and
@@ -262,6 +265,40 @@ def main() -> int:
     expect(
         "a build that resolved no settings says so",
         "settings: None," in source,
+    )
+    # A C# project's bundle loads its assemblies from the directories `dotnet
+    # build` wrote, and the configuration is part of those paths: `Release`
+    # unless the build asked for `Debug`.
+    managed_project_path = "devops/tests/projects/managed"
+    managed_release = generator.build_library_source(
+        "ManagedProject",
+        "Managed Project",
+        modules,
+        "managed",
+        managed_project_path,
+        BUNDLE_DIRECTORY,
+        REPOSITORY_ROOT / "modules",
+    )
+    managed_debug = generator.build_library_source(
+        "ManagedProject",
+        "Managed Project",
+        modules,
+        "managed",
+        managed_project_path,
+        BUNDLE_DIRECTORY,
+        REPOSITORY_ROOT / "modules",
+        csharp_configuration="Debug",
+    )
+    expect(
+        "a C# bundle loads the Release output unless asked otherwise",
+        '"csharp/pill_csharp_runtime/bin/Release/net10.0"' in managed_release
+        and f'"../{managed_project_path}/bin/Release/net10.0"' in managed_release,
+    )
+    expect(
+        "a C# bundle built in Debug loads the Debug output, runtime included",
+        '"csharp/pill_csharp_runtime/bin/Debug/net10.0"' in managed_debug
+        and f'"../{managed_project_path}/bin/Debug/net10.0"' in managed_debug
+        and "bin/Release" not in managed_debug,
     )
     expect(
         "a payload the bundle cannot carry is refused",

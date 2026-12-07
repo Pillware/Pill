@@ -169,6 +169,13 @@ pub(crate) const HOST_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::new
             "Whether a settings problem stops the run instead of warning.",
         ),
         SettingSpec::new(
+            "",
+            "csharp_profile",
+            SettingDefault::Text("debug"),
+            "How a C# project and the C# runtime are built: `debug`, which a debugger \
+             can step through, or `release`, which is optimized.",
+        ),
+        SettingSpec::new(
             "assets",
             "scan_on_start",
             SettingDefault::Bool(false),
@@ -677,6 +684,12 @@ impl ProjectSettings {
     /// Whether the asset and shader trees are watched.
     pub(crate) fn assets_hot_reloading(&self) -> bool {
         self.resolved.boolean("host", "assets_hot_reloading", true)
+    }
+
+    /// The `host.csharp_profile:` value, trimmed: the build profile a C#
+    /// project is built in. It is read once, when the host starts.
+    pub(crate) fn csharp_profile(&self) -> &str {
+        self.resolved.text("host", "csharp_profile", "debug").trim()
     }
 
     /// Whether the host imports every source asset after the project starts.

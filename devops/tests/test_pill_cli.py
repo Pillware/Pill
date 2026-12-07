@@ -25,10 +25,15 @@ DESCRIPTION
       build's artifact follows the frontend its target names.
     - The settings. `settings` with no project lists every declared setting;
       with one it prints the resolved values and where each came from.
+    - The profiles. `build --rust-profile` reaches cargo as `--profile`, and
+      `run --csharp-profile` reaches the host as `PILL__HOST__CSHARP_PROFILE`;
+      a run that names none leaves the host to its `debug` default.
 
-    Five command lines are refused, each for a reason the person needs to hear:
-    `build --editor`, `run --editor` with an embedded target, a target named
-    `general`, cargo's `--target`, and a C# project for `web` or `embedded`.
+    These command lines are refused, each for a reason the person needs to
+    hear: `build --editor`, `run --editor` with an embedded target, a target
+    named `general`, cargo's `--target`, a C# project for `web` or `embedded`,
+    a bare `--profile`, `run --rust-profile`, `--csharp-profile` for a Rust
+    project, and a C# profile that is neither `debug` nor `release`.
 
     The module features are deliberately absent from a run command: the host
     writes each module's wrapper and its feature list comes from
@@ -268,6 +273,56 @@ def check_the_refusals(failures: list) -> None:
     )
 
 
+def check_the_profiles(failures: list) -> None:
+    """Each language's profile reaches the tool that builds it, and only that."""
+    rust_profile = cli(
+        "build", str(RENDERING_PROJECT), "--rust-profile", "release-fast", "--print-command"
+    )
+    check(
+        rust_profile.returncode == 0
+        and "--profile release-fast" in rust_profile.stdout
+        and "--release" not in rust_profile.stdout,
+        f"build --rust-profile replaces cargo's --release: {rust_profile.stdout.strip()}",
+        failures,
+    )
+    managed_default = print_command(MANAGED_PROJECT)
+    check(
+        managed_default != "" and "PILL__HOST__CSHARP_PROFILE" not in managed_default,
+        f"a C# run with no profile leaves the host to its default: {managed_default}",
+        failures,
+    )
+    managed_release = print_command(MANAGED_PROJECT, "--csharp-profile", "Release")
+    check(
+        "PILL__HOST__CSHARP_PROFILE=release" in managed_release,
+        f"run --csharp-profile reaches the host as its setting's variable: {managed_release}",
+        failures,
+    )
+    message = refused("build", str(RENDERING_PROJECT), "--profile", "release-fast")
+    check(
+        "--rust-profile" in message and "--csharp-profile" in message,
+        f"a bare --profile is refused, naming both flags: {message}",
+        failures,
+    )
+    message = refused("run", str(RENDERING_PROJECT), "--rust-profile", "release-fast")
+    check(
+        "takes no --rust-profile" in message and "cargo run" in message,
+        f"run --rust-profile is refused, naming the cargo line: {message}",
+        failures,
+    )
+    message = refused("run", str(RENDERING_PROJECT), "--csharp-profile", "debug")
+    check(
+        "needs a C# project" in message,
+        f"--csharp-profile for a Rust project is refused: {message}",
+        failures,
+    )
+    message = refused("run", str(MANAGED_PROJECT), "--csharp-profile", "fast")
+    check(
+        "must be debug or release" in message,
+        f"a C# profile that names neither is refused: {message}",
+        failures,
+    )
+
+
 def check_module_features_stay_out_of_the_command(failures: list) -> None:
     """The command names no module feature: the host's wrappers carry those."""
     with tempfile.TemporaryDirectory() as directory:
@@ -316,6 +371,11 @@ def check_settings_list(failures: list) -> None:
     check(
         host.get("hot_reloading") is True and (host.get("logging") or {}).get("targets") == {},
         "the host's own entries reach the list, groups included",
+        failures,
+    )
+    check(
+        host.get("csharp_profile") == "debug",
+        "the host declares the C# profile, debug unless a project says otherwise",
         failures,
     )
     check(
@@ -392,6 +452,7 @@ def main() -> int:
     check_module_features_stay_out_of_the_command(failures)
     check_build_defaults_to_standalone(failures)
     check_the_refusals(failures)
+    check_the_profiles(failures)
     check_settings_list(failures)
     print()
     if failures:

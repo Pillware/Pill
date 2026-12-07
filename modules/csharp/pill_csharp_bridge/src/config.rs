@@ -41,8 +41,8 @@ impl CSharpModuleConfig {
     /// output directories.
     ///
     /// A development host gets these values from
-    /// `pill_development_host`'s `ProjectModuleConfig::from_environment`, which
-    /// reads the project's `.csproj`. A shipping build has no project path to
+    /// `pill_development_host`'s `HostConfig::from_environment`, which reads
+    /// the project's `.csproj` and the build profile its settings name. A shipping build has no project path to
     /// read, so its generated bundle states the same four values directly. The
     /// constructor exists because the type is `#[non_exhaustive]`, so another
     /// crate cannot build it with a struct expression.

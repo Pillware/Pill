@@ -1205,7 +1205,7 @@ PRINT_ALLOWED_PATH_FRAGMENTS = (
     # The shader check's command writes the capability report a build shows its
     # operator: the report is the command's output, and a build reads it from
     # stdout beside the exit code that stops it.
-    "modules/extensions/rendering/pill_rendering_core/modules/runtime/shader_translator/src/main.rs",
+    "modules/extensions/rendering/pill_software_renderer/modules/runtime/shader_translator/src/main.rs",
     # The settings tool's commands write the settings index and one project's
     # resolved values: the document is the command's output, and a script or an
     # operator reads it from stdout while the diagnostics go to stderr.

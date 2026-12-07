@@ -12,7 +12,10 @@
 #
 #   The environment variable the host reads is `PROJECT_PATH`, so the command a
 #   `--print-command` run prints sets it: copy the line and it runs the same
-#   thing this module would.
+#   thing this module would. `--csharp-profile debug|release` adds
+#   `PILL__HOST__CSHARP_PROFILE`, which overrides the project's
+#   `host.csharp_profile` for this run; without it the host builds C# in the
+#   profile the settings name, `debug` by default.
 #
 #   A run is always a development run on this machine. Building a shipping
 #   artifact - a standalone executable, a web module or an ESP-IDF image - is
@@ -37,6 +40,8 @@ EDITOR_PACKAGE = "pill_editor"
 # The cargo feature a window needs: the loop, the input and the renderer
 # attach live behind it.
 RENDERING_FEATURE = "rendering"
+# The variable that overrides the project's `host.csharp_profile` for one run.
+CSHARP_PROFILE_VARIABLE = "PILL__HOST__CSHARP_PROFILE"
 
 
 def repository_root() -> Path:
@@ -70,9 +75,12 @@ def parse_arguments(argv):
         "headless": False,
         "local_project_settings": False,
         "print_command": False,
+        "csharp_profile": None,
     }
     positional = []
-    for argument in argv:
+    index = 0
+    while index < len(argv):
+        argument = argv[index]
         if argument == "--editor":
             flags["editor"] = True
         elif argument == "--headless":
@@ -81,10 +89,18 @@ def parse_arguments(argv):
             flags["local_project_settings"] = True
         elif argument == "--print-command":
             flags["print_command"] = True
+        elif argument == "--csharp-profile":
+            # The CLI has already checked the value; the host checks it again
+            # when it reads the variable, so a direct caller cannot skip that.
+            index += 1
+            if index >= len(argv):
+                raise ValueError("--csharp-profile needs a value")
+            flags["csharp_profile"] = argv[index]
         elif argument.startswith("-"):
             raise ValueError(f"unknown option {argument}")
         else:
             positional.append(argument)
+        index += 1
     if len(positional) != 1:
         raise ValueError(
             "one project path is required: the directory holding "
@@ -144,6 +160,10 @@ def main(argv=None) -> int:
         return 2
 
     environment = {"PROJECT_PATH": str(project_root)}
+    # A profile named on the line overrides the project's setting for this run
+    # only, so the printed line carries it too.
+    if flags["csharp_profile"] is not None:
+        environment[CSHARP_PROFILE_VARIABLE] = flags["csharp_profile"]
     if flags["print_command"]:
         print(describe_command(command, environment))
         return 0

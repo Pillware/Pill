@@ -21,13 +21,21 @@
 #   triple is never written on this line: it is the board's, and the settings
 #   resolver reports it.
 #
+#   The two languages have a profile each. `--rust-profile <name>` is cargo's
+#   profile for `build` (`release` by default). `--csharp-profile
+#   debug|release` is how a C# project is built: `debug` by default for `run`,
+#   so a debugger can step through it, and `release` by default for `build`.
+#
 #   This script is the front door only; the work lives in `devops/core/`:
 #   `cli.py` (this command line), `run.py`, `build.py`, `web.py` and the
 #   settings bridge `settings_tool.py`.
 
 # USAGE: python devops/tools/pill.py run      <project> [--build-target T] [--editor]
 #                                                      [--web] [--headless]
-#        python devops/tools/pill.py build    <project> [--build-target T] [--profile <name>]
+#                                                      [--csharp-profile debug|release]
+#        python devops/tools/pill.py build    <project> [--build-target T]
+#                                                      [--rust-profile <name>]
+#                                                      [--csharp-profile debug|release]
 #                                                      [--csharp-aot] [--analyze-size]
 #                                                      [--no-wasm-opt]
 #        python devops/tools/pill.py settings [<project>] [--build-target T]
@@ -38,6 +46,7 @@
 #   python devops/tools/pill.py run devops/tests/projects/native --editor --print-command
 #   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
 #   python devops/tools/pill.py build devops/tests/projects/scene --build-target web
+#   python devops/tools/pill.py run devops/tests/projects/managed --csharp-profile release
 #   python devops/tools/pill.py settings devops/tests/projects/native
 
 # --- SCRIPT ---

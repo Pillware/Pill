@@ -17,7 +17,7 @@ crate-type = ["rlib"]
 [dependencies]
 # The frame vocabulary a plan is written in: the pass kinds a target runs, and
 # the directional lights its budget counts.
-pill_renderer_api = { path = "../../../../../rendering/pill_renderer_api" }
+pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
 
 serde = { version = "1", features = ["derive"] }
 

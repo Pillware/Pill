@@ -308,11 +308,11 @@ def pin_report():
 
 
 # Every crate built as a loadable module, as {package: manifest}: the crates
-# under each extension folder's `modules/runtime` (the master renderer's data
-# and gpu crates sit one level deeper) and its `modules/editor`, and, in a
-# group folder, the same layout one level further down, and the editor's own
-# modules - the crates directly under `editor/` that tag an editor frontend,
-# the shell among them.
+# under each extension folder's `modules/runtime` (a renderer split across
+# crates, the master's and the software renderer's both, sits one level deeper)
+# and its `modules/editor`, and, in a group folder, the same layout one level
+# further down, and the editor's own modules - the crates directly under
+# `editor/` that tag an editor frontend, the shell among them.
 def module_manifests():
     manifests = [
         *MODULES.glob("extensions/*/modules/runtime/Cargo.toml"),
@@ -410,9 +410,8 @@ def anchor_selection(anchor):
 
 
 # Whether a crate's build resolves the engine facade. Every loaded module and
-# the data, core and shader crates do; the shading library (`pill_shader_runtime`)
-# is a plain library with no engine edge, and its layout under `modules/runtime`
-# is what puts it in the module list above.
+# the data, core and shader crates do; a plain library with no engine edge
+# that sits in a folder the module list above globs would not.
 def links_engine(name):
     return any(dependency.package == "pill_engine" for dependency in module_crate(name).linked())
 
@@ -474,7 +473,7 @@ def spawned_builds(frontend):
         # A module whose build resolves no engine crate has no engine graph to
         # drift: comparing it against a reference that carries the host's engine
         # features would report those features leaving a tree that never had
-        # them. The shading library is that case, and its build is not measured.
+        # them, so such a build is not measured.
         if not links_engine(module):
             continue
         builds[f"module {module}"] = module_selection(module, engine_features, anchor)

@@ -1220,16 +1220,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_native"
+name = "host_project_embedded_panel"
 version = "0.1.0"
 dependencies = [
  "pill_core",
  "pill_engine",
- "pill_renderer_api",
  "pill_rendering",
- "pill_spline",
- "serde",
- "tracing",
+ "pill_ui_frame",
 ]
 
 [[package]]
@@ -2726,7 +2723,6 @@ dependencies = [
  "pill_engine",
  "pill_renderer_api",
  "pill_rendering",
- "pill_software_renderer_profile",
  "pill_ui_frame",
 ]
 

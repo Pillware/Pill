@@ -160,8 +160,12 @@ impl RawWindowData {
                 ..zeroed_window_data(RawWindowKind::Win32)
             }),
             (RawWindowHandle::Xlib(handle), RawDisplayHandle::Xlib(xlib_display)) => Ok(Self {
-                window: u64::from(handle.window),
-                window_aux: u64::from(handle.visual_id),
+                // `XlibWindowHandle`'s fields are `c_ulong`: `u32` on Windows
+                // and `u64` on a 64-bit Unix, so the cast is a widening on one
+                // and a no-op on the other. `to_raw` writes them back the same
+                // way.
+                window: handle.window as _,
+                window_aux: handle.visual_id as _,
                 display: pointer_as_integer(xlib_display.display),
                 screen: xlib_display.screen,
                 ..zeroed_window_data(RawWindowKind::Xlib)

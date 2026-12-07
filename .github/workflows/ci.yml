@@ -45,6 +45,11 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The commit policy reads every commit message reachable from HEAD;
+          # checkout's default shallow clone holds only the tip, which would
+          # leave the step unable to see the history it checks.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

@@ -231,7 +231,7 @@ def build_shipping_binary(
         str(PILL),
         "build",
         str(project),
-        "--profile",
+        "--rust-profile",
         profile,
         *feature_arguments,
     ]

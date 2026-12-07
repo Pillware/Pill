@@ -7,8 +7,8 @@
 //!   (`pill_shader_translator::check::scan`).
 //! - Compare them with the target's profile, print the report and exit
 //!   non-zero when the target refuses ([`run`]).
-//! - Write the resolved plan where a bundle can carry it, so the device draws
-//!   what this command decided.
+//! - Write the resolved plan where a bundle can carry it. The bundle generates
+//!   code for the project shaders the plan keeps.
 //! - Emit one shader's generated module ([`emit`]), which a bundle links beside
 //!   the built-in ones.
 //!
@@ -16,8 +16,9 @@
 //!
 //! The shipping build runs the check before it compiles and stops on a non-zero
 //! exit, then runs `emit` for each shader the plan keeps. Both steps call this
-//! one binary, so the answer is worked out in one place and the build, the
-//! editor and the device have nothing else to disagree with.
+//! one binary, so the report and the shader code a build carries come from one
+//! answer. The device does not read the plan: it works out each material's
+//! tier from the render profile, which can differ from what the report says.
 //!
 //! The exit codes are the contract. 0 means everything runs as written or is
 //! degraded. 1 means the target refuses something. 2 means the command itself

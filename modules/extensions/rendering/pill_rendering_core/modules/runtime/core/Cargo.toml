@@ -8,7 +8,7 @@ workspace = true
 
 # The rendering logic every renderer shares: building a frame from the world,
 # the camera and culling maths, the draw-order key, the CPU projection of debug
-# geometry, material reads by slot name and CPU picking. It links no graphics
+# geometry and CPU picking. It links no graphics
 # stack and registers nothing with the world - no components, resources or
 # systems - so it is never loaded as a module: each renderer links it, and a
 # body edit here reaches a running renderer through that renderer's reload.
@@ -27,9 +27,6 @@ pill_engine = { path = "../../../../../../engine/pill_engine" }
 # through, and the pick and preview requests it answers.
 pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
 
-# The shading tiers a material asks for: the processor renderer's vocabulary,
-# in the crate that draws under it.
-pill_software_renderer_profile = { path = "../../../../pill_software_renderer/modules/profile" }
 # The rendering data: the components and the assets the frame is built from.
 pill_rendering = { path = "../data" }
 glam = { version = "0.33", features = ["serde", "bytemuck"] }

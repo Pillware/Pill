@@ -17,29 +17,28 @@ path = "src/pill_software_renderer.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-pill_core = { path = "../../../../../engine/pill_core" }
-pill_engine = { path = "../../../../../engine/pill_engine" }
+pill_core = { path = "../../../../../../engine/pill_core" }
+pill_engine = { path = "../../../../../../engine/pill_engine" }
 # The renderer contract: the backend trait this crate implements, the frame it
 # draws, and the camera each surface draws through.
-pill_renderer_api = { path = "../../../../../rendering/pill_renderer_api" }
+pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
 
 # What this renderer may draw, its own crate: the tiers, the budgets and the
 # plan a build resolved for its board. Inside the image that draws under it.
 pill_software_renderer_profile = { path = "../profile" }
-# The rendering logic every renderer shares: frame building, the camera maths,
-# the model matrix and material reads by slot name. Plain functions, linked
-# into this image.
-pill_rendering_core = { path = "../../../pill_rendering_core/modules/runtime/core" }
+# The rendering logic every renderer shares: frame building, the camera maths
+# and the model matrix. Plain functions, linked into this image.
+pill_rendering_core = { path = "../../../../pill_rendering_core/modules/runtime/core" }
 # The rendering data this renderer draws: its components, assets and the
 # material vocabulary. Shared with every other renderer that names it.
-pill_rendering = { path = "../../../pill_rendering_core/modules/runtime/data" }
+pill_rendering = { path = "../../../../pill_rendering_core/modules/runtime/data" }
 # The UI draw lists the frame carries: plain data any backend can draw, the
 # same lists the GPU renderer paints.
-pill_ui_frame = { path = "../../../../../rendering/pill_ui_frame" }
+pill_ui_frame = { path = "../../../../../../rendering/pill_ui_frame" }
 # The built-in shaders as Rust, and the shading vocabulary their code calls. A
 # per-pixel material runs its shader from here instead of from a GPU pipeline.
-pill_shader_generated = { path = "../../../pill_rendering_core/modules/runtime/shader_generated" }
-pill_shader_runtime = { path = "../../../pill_rendering_core/modules/runtime/shader_runtime" }
+pill_shader_generated = { path = "../shader_generated" }
+pill_shader_runtime = { path = "../shader_runtime" }
 # Half floats: an offscreen target in `RGBA16F` stores linear light as halves,
 # the same eight bytes per pixel the GPU's `Rgba16Float` target takes.
 half = "2"
@@ -47,7 +46,7 @@ glam = { version = "0.33", features = ["serde", "bytemuck"] }
 # The interpreter an edited shader runs through on the processor. Optional
 # because reading WGSL means linking `naga`, and a device build must not carry
 # it: the development host turns the feature on, every other build leaves it off.
-pill_dev_interpreter = { path = "../../../pill_rendering_core/modules/runtime/dev_interpreter", optional = true }
+pill_dev_interpreter = { path = "../dev_interpreter", optional = true }
 
 [features]
 default = []
@@ -67,7 +66,8 @@ interpreter = { default = false, description = "Interpret edited shaders on the 
 # The data crate this renderer draws with. Two renderers name the same one, so
 # the tag - not the renderer's name - is what says which crate holds its data.
 renderer_data = "pill_rendering"
-# The target this renderer serves. A shipping bundle links one renderer per
-# target and Cargo picks the arm, so a device build gets the software renderer
-# and every other target the GPU one.
+# The builds this renderer is written for, as a cfg expression. Nothing picks a
+# renderer from it: the project's `host.renderer` and its enabled modules do. An
+# embedded build reads it only to refuse a renderer that does not name `espidf`,
+# and a desktop build that selects this renderer links it like any other.
 renderer_target = 'cfg(target_os = "espidf")'

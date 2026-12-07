@@ -16,6 +16,8 @@
 //!   ([`cubemap`]).
 //! - Convert the textures a frame samples once per content version
 //!   ([`texture_cache`]).
+//! - Read a material's slots by name, the way the pbr shader declares them
+//!   ([`materials`]).
 //!
 //! # Design
 //!
@@ -70,6 +72,9 @@ pub mod debug_draw;
 
 /// The system that turns the world into the frame the renderer draws.
 pub mod frame;
+
+/// Reading a material's slots by name.
+pub mod materials;
 
 /// The C ABI a host drives this renderer through when it loads it as a module.
 pub mod module_entry;

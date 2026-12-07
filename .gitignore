@@ -44,6 +44,12 @@ modules/extensions/*/*/generated/
 modules/extensions/**/generated/
 !modules/extensions/_workspace_anchor/generated/
 !modules/extensions/_workspace_anchor/group_member/generated/
+# The built-in shaders as generated Rust are source, not a host-written member:
+# `pill_shader_generated` compiles them, and a fresh checkout builds that crate
+# before any tool has run. The translator's tests compare the committed modules
+# with what it emits today, so they are kept and reviewed like any other file.
+!modules/extensions/**/shader_generated/generated/
+!modules/extensions/**/shader_generated/generated/*.rs
 modules/projects_generated/*
 !modules/projects_generated/README.md
 modules/editor/generated/*

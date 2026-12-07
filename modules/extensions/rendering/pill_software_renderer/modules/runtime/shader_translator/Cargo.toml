@@ -33,7 +33,7 @@ pill_engine = { path = "../../../../../../engine/pill_engine" }
 
 # The profile and the capability report this check answers with: the renderer
 # that draws under them owns them.
-pill_software_renderer_profile = { path = "../../../../pill_software_renderer/modules/profile" }
+pill_software_renderer_profile = { path = "../profile" }
 # The asset files are the YAML the editor writes.
 serde_norway = "0.9"
 # The resolved plan the check writes is JSON, which the bundle and the editor

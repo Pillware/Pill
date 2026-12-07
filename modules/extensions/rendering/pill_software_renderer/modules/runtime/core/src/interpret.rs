@@ -227,13 +227,13 @@ mod tests {
     /// The unlit shader's own text, which is what its generated code was
     /// generated from.
     const UNLIT: &str = include_str!(
-        "../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/unlit_fragment.wgsl"
+        "../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/unlit_fragment.wgsl"
     );
 
     /// The lambert shader's own text, whose generated code is the lit oracle the
     /// conformance corpus compares its lighting rewrites against.
     const LAMBERT: &str = include_str!(
-        "../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/lambert_fragment.wgsl"
+        "../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/lambert_fragment.wgsl"
     );
 
     /// Four texels a sample can read: red, green, blue and white.
