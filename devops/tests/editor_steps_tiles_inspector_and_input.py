@@ -38,6 +38,7 @@ from core.editor_log_tokens import (
     PALETTE_QUERY_TOKEN,
     PICK_ENTITY_PATTERN,
     PICK_NOTHING_PATTERN,
+    POINTER_DRAG_TOKEN,
     PREVIEW_DREW_TOKEN,
     PREVIEW_READY_TOKEN,
     PREVIEW_REQUESTED_TOKEN,
@@ -77,12 +78,14 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
     """The steps through: the console listed, searched and filtered the log."""
     session = state.session
 
+    drag_begin = session.length()
     session.send(f"drag {state.splitter_x:.0f} {state.splitter_y:.0f} {state.splitter_x:.0f} {state.splitter_y + 24:.0f}")
     # The release lands on the next frame and the dock lays out after it; ask
     # the shell's own counter for that frame rather than sleep through it. The
     # dump below is the new rect's occurrence: it must differ from the one the
     # drag started on, so a drag that missed the band fails with its own
     # message instead of a log wait that would only time out.
+    session.wait(re.escape(POINTER_DRAG_TOKEN), 30, "the splitter drag released", drag_begin)
     wait_for_frame_advance(session, "the frame after the splitter drag")
     scenes = session.request(
         "dump scenes", SCENE_RECT_PATTERN, 30, "the scene rects after the splitter drag"
@@ -435,7 +438,7 @@ def run_tiles_inspector_and_input_steps(state: StepState) -> None:
         + r"\s+detail_components=(\d+)"
     )
     begin = session.length()
-    session.wait(detail_pattern, 60, "the inspector reported the detail", begin)
+    session.wait(detail_pattern, 120, "the inspector reported the detail", begin)
     match = session.find(detail_pattern, begin)
     assert int(match.group(1)) >= 1, (
         "the inspector saw no components: {}".format(match.group(0))

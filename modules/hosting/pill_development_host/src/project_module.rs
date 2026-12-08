@@ -115,6 +115,24 @@ mod loaded {
         CSharp(CSharpProject),
     }
 
+    #[cfg(target_os = "macos")]
+    fn log_loaded_engine_images() {
+        // SAFETY: blabla
+        unsafe extern "C" {
+            fn _dyld_image_count() -> u32;
+            fn _dyld_get_image_name(index: u32) -> *const std::ffi::c_char;
+        }
+        // SAFETY: blabla
+        for index in 0..unsafe { _dyld_image_count() } {
+            // SAFETY: blabla
+            let name =
+                unsafe { std::ffi::CStr::from_ptr(_dyld_get_image_name(index)) }.to_string_lossy();
+            if name.contains("libpill_") || name.contains("libstd-") {
+                tracing::warn!(image = %name, "loaded image");
+            }
+        }
+    }
+
     impl LoadedProject {
         /// The native library the loaded project uses now, as a patch target.
         ///
@@ -217,6 +235,8 @@ mod loaded {
                         &library,
                         crate::reload::FirstLoadFailure::ClearWorld,
                     );
+                    #[cfg(target_os = "macos")]
+                    log_loaded_engine_images();
                     if generation_init.status != 0 {
                         return Err(LibraryError::InitializationFailed {
                             status: generation_init.status,
