@@ -1,8 +1,8 @@
-# Partition layout of the shipping embedded image on the ESP32-C6-DevKitC-1-N8,
+# Partition layout of the shipping embedded device image on the ESP32-C6-DevKitC-1-N8,
 # an ESP32-C6 with 8 MB of flash. The image is flashed, not updated in place, so
 # there is one factory app and no OTA (over-the-air update) slots. The data
 # partition is reserved for project content (asset packs and anything else the
-# finished project needs on the board). The factory app is 4 MB so an image that
+# finished project needs on the embedded device). The factory app is 4 MB so an image that
 # links the software renderer fits: the renderer alone takes a project with no
 # modules past 2 MB. About 3 MB of the flash stays unused.
 #

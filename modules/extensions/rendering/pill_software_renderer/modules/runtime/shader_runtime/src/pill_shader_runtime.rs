@@ -25,7 +25,7 @@
 //! involved. Sums are written in a fixed order for the same reason: `dot` and
 //! the matrix products add their terms left to right, never in parallel.
 //!
-//! The crate is `no_std`: the desktop and the board build it the same way,
+//! The crate is `no_std`: the desktop and the embedded device build it the same way,
 //! beside the renderer that calls it, so it allocates nothing and names nothing
 //! from the standard library. The WGSL rules that are undefined - a zero-length
 //! `normalize`, a `clamp` with its bounds inverted, a `smoothstep` with equal

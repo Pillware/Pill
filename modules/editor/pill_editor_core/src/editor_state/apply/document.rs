@@ -219,20 +219,21 @@ pub(super) fn apply(
             ))
         }
 
-        EditorCommand::SetBuildTargetBoard {
+        EditorCommand::SetBuildTargetEmbeddedDeviceConfig {
             directory,
             local,
             frontend,
             name,
-            board,
+            embedded_device,
         } => {
-            let path = crate::project_settings_file::target_board_path(frontend, name);
+            let path =
+                crate::project_settings_file::target_embedded_device_config_path(frontend, name);
             let root = std::path::Path::new(directory);
             let before = crate::project_settings::file_text(root, *local)
                 .map_err(|message| format!("{command:?}: {message}"))?;
-            crate::project_settings::edit_file(root, *local, |text| match board {
-                Some(board) => {
-                    crate::project_settings_file::set_setting(text, path.as_str(), board)
+            crate::project_settings::edit_file(root, *local, |text| match embedded_device {
+                Some(embedded_device) => {
+                    crate::project_settings_file::set_setting(text, path.as_str(), embedded_device)
                 }
                 None => crate::project_settings_file::remove_setting(text, path.as_str()),
             })
@@ -241,9 +242,9 @@ pub(super) fn apply(
                 target: telemetry_target::EDITOR,
                 frontend = frontend.as_str(),
                 target = name.as_str(),
-                board = board.as_deref().unwrap_or("-"),
+                embedded_device = embedded_device.as_deref().unwrap_or("-"),
                 local = *local,
-                "build target board set"
+                "build target embedded device config set"
             );
             Ok(CommandOutcome::inverse(
                 EditorCommand::RestoreSettingsFile {

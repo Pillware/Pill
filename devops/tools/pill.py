@@ -3,7 +3,7 @@
 # REQUIREMENTS: Python 3.11+, PyYAML, and the Rust toolchain on PATH. A C#
 #               project also needs the .NET SDK, a web build needs
 #               `wasm-pack` and the `wasm32-unknown-unknown` target, and an
-#               embedded build needs the espup `esp` toolchain with ESP-IDF
+#               embedded device build needs the espup `esp` toolchain with ESP-IDF
 #               exported.
 
 # DESCRIPTION: One command for a project's three questions: run it, ship it,
@@ -16,10 +16,10 @@
 #   pack in the build's dated folder. `settings` lists every declared setting,
 #   or prints one project's resolved values with where each came from.
 #
-#   A build is spelled `--build-target <frontend>[.<name>]` - `embedded.c6`,
+#   A build is spelled `--build-target <frontend>[.<name>]` - `embedded_device.esp32_c6`,
 #   `standalone`, `web` - and `build` means `standalone` without one. The
-#   triple is never written on this line: it is the board's, and the settings
-#   resolver reports it.
+#   triple is never written on this line: it comes from the embedded device config, and
+#   the settings resolver reports it.
 #
 #   The two languages have a profile each. `--rust-profile <name>` is cargo's
 #   profile for `build` (`release` by default). `--csharp-profile
@@ -44,7 +44,7 @@
 # EXAMPLE USAGE:
 #   python devops/tools/pill.py run examples/pills/pills_rust
 #   python devops/tools/pill.py run devops/tests/projects/native --editor --print-command
-#   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
+#   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded_device.esp32_c6
 #   python devops/tools/pill.py build devops/tests/projects/scene --build-target web
 #   python devops/tools/pill.py run devops/tests/projects/managed --csharp-profile release
 #   python devops/tools/pill.py settings devops/tests/projects/native

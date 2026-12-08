@@ -55,8 +55,8 @@ pub const ICON_LOCAL: &str = "local";
 
 /// The icon a row shows when an environment variable overrides it.
 pub const ICON_ENVIRONMENT: &str = "environment";
-/// The source a board's own settings file gives a value.
-pub const ICON_BOARD: &str = "board";
+/// The source an embedded device config's own settings file gives a value.
+pub const ICON_EMBEDDED_DEVICE: &str = "embedded_device";
 /// The source a build target's overlay gives a value.
 pub const ICON_TARGET: &str = "target";
 
@@ -75,9 +75,9 @@ pub enum SettingProvenance {
     Local,
     /// An environment variable holds it.
     Environment,
-    /// A board folder holds it, under the board's name: a capability of the
-    /// hardware, which only the board may state.
-    Board(String),
+    /// An embedded device config folder holds it, under the embedded device config's name: a capability of the
+    /// hardware, which only the embedded device config may state.
+    EmbeddedDevice(String),
     /// A build target's overlay holds it, spelled `<frontend>.<name>`.
     Target(String),
 }
@@ -90,7 +90,7 @@ impl SettingProvenance {
             SettingProvenance::Project => ICON_PROJECT,
             SettingProvenance::Local => ICON_LOCAL,
             SettingProvenance::Environment => ICON_ENVIRONMENT,
-            SettingProvenance::Board(_) => ICON_BOARD,
+            SettingProvenance::EmbeddedDevice(_) => ICON_EMBEDDED_DEVICE,
             SettingProvenance::Target(_) => ICON_TARGET,
         }
     }
@@ -104,7 +104,7 @@ impl SettingProvenance {
             SettingProvenance::Project => crate::icons::Icon::File,
             SettingProvenance::Local => crate::icons::Icon::Folder,
             SettingProvenance::Environment => crate::icons::Icon::Code,
-            SettingProvenance::Board(_) => crate::icons::Icon::Folder,
+            SettingProvenance::EmbeddedDevice(_) => crate::icons::Icon::Folder,
             SettingProvenance::Target(_) => crate::icons::Icon::File,
         }
     }
@@ -122,7 +122,9 @@ impl SettingProvenance {
             SettingProvenance::Project => "set in project_settings.yaml".to_string(),
             SettingProvenance::Local => "overridden by project_settings.local.yaml".to_string(),
             SettingProvenance::Environment => "overwritten by an environment variable".to_string(),
-            SettingProvenance::Board(name) => format!("set by the board {name}"),
+            SettingProvenance::EmbeddedDevice(name) => {
+                format!("set by the embedded device config {name}")
+            }
             SettingProvenance::Target(name) => format!("set by the build target {name}"),
         };
         match timing {
@@ -168,9 +170,9 @@ pub struct ProjectSettingRow {
     pub effective_text: String,
     /// Where the value in effect comes from.
     pub provenance: SettingProvenance,
-    /// Whether only a board may set this value: a property of the hardware,
+    /// Whether only an embedded device config may set this value: a property of the hardware,
     /// which the tab shows but never lets a file write.
-    pub board_only: bool,
+    pub embedded_device_only: bool,
 }
 
 impl ProjectSettingRow {
@@ -195,8 +197,8 @@ impl ProjectSettingRow {
             text.push_str(environment);
             text.push(')');
         }
-        if self.board_only {
-            text.push_str(" Only the board sets this value.");
+        if self.embedded_device_only {
+            text.push_str(" Only the embedded device config sets this value.");
         }
         text
     }
@@ -224,9 +226,9 @@ pub struct ProjectSettingsView {
     /// them: each file's base document, each frontend's `general` settings and
     /// each named target.
     pub layers: Vec<SettingsLayerChoice>,
-    /// The boards a device build can name, as
-    /// [`board_names`] lists them.
-    pub boards: Vec<String>,
+    /// The embedded device configs a device build can name, as
+    /// [`embedded_device_config_names`] lists them.
+    pub embedded_device_configs: Vec<String>,
     /// Why the files could not be read, when they could not.
     pub refusal: Option<String>,
 }
@@ -273,7 +275,7 @@ impl ProjectSettingsView {
             .collect()
     }
 
-    /// The layer one file holds for a named target, which carries its board.
+    /// The layer one file holds for a named target, which carries its embedded device config.
     pub fn target_layer(
         &self,
         file: SettingsFile,
@@ -329,8 +331,8 @@ pub struct SettingsLayerChoice {
     /// What the picker shows: the file's name, `<frontend>.general` or
     /// `<frontend>.<name>`.
     pub label: String,
-    /// The board the layer's target names in this file, when it names one.
-    pub board: Option<String>,
+    /// The embedded device config the layer's target names in this file, when it names one.
+    pub embedded_device: Option<String>,
 }
 
 impl SettingsLayerChoice {
@@ -341,7 +343,7 @@ impl SettingsLayerChoice {
             frontend: None,
             target: None,
             label: file.name().to_string(),
-            board: None,
+            embedded_device: None,
         }
     }
 
@@ -352,7 +354,7 @@ impl SettingsLayerChoice {
             frontend: Some(frontend.to_string()),
             target: None,
             label: format!("{frontend}.{GENERAL_SECTION}"),
-            board: None,
+            embedded_device: None,
         }
     }
 
@@ -363,7 +365,7 @@ impl SettingsLayerChoice {
             frontend: Some(frontend.to_string()),
             target: Some(name.to_string()),
             label: format!("{frontend}.{name}"),
-            board: None,
+            embedded_device: None,
         }
     }
 
@@ -440,7 +442,7 @@ pub fn offered_layers(
             layers.push(SettingsLayerChoice::general(file, name.as_str()));
             for (target, overlay) in frontend_overrides.targets() {
                 let mut layer = SettingsLayerChoice::target(file, name.as_str(), target);
-                layer.board = overlay.device().board().map(str::to_string);
+                layer.embedded_device = overlay.device().embedded_device().map(str::to_string);
                 layers.push(layer);
             }
         }
@@ -471,17 +473,18 @@ pub fn settings_path(directory: &Path, local: bool) -> PathBuf {
     })
 }
 
-/// The folder the boards sit in, below the checkout: one folder per board, and
-/// each holds its board's settings file.
-pub const BOARD_CONFIGS_DIRECTORY: &str = "modules/frontends/pill_embedded/res/board_configs";
+/// The folder the embedded device configs sit in, below the checkout: one folder per embedded device config, and
+/// each holds its embedded device config's settings file.
+pub const EMBEDDED_DEVICE_CONFIGS_DIRECTORY: &str =
+    "modules/frontends/pill_embedded/res/embedded_device_configs";
 
-/// The boards a device build can name: the folders under
-/// [`BOARD_CONFIGS_DIRECTORY`], in name order.
+/// The embedded device configs a device build can name: the folders under
+/// [`EMBEDDED_DEVICE_CONFIGS_DIRECTORY`], in name order.
 ///
 /// A checkout without the folder lists none, which is what a caller shows as
-/// "no board to pick".
-pub fn board_names(workspace_root: &Path) -> Vec<String> {
-    let directory = workspace_root.join(BOARD_CONFIGS_DIRECTORY);
+/// "no embedded device config to pick".
+pub fn embedded_device_config_names(workspace_root: &Path) -> Vec<String> {
+    let directory = workspace_root.join(EMBEDDED_DEVICE_CONFIGS_DIRECTORY);
     let Ok(entries) = std::fs::read_dir(&directory) else {
         return Vec::new();
     };
@@ -660,21 +663,21 @@ pub fn files_holding(rows: &[ProjectSettingRow]) -> BTreeMap<&'static str, usize
 #[cfg(test)]
 mod layer_tests {
     use super::*;
-    use crate::project_settings_file::target_board_path;
+    use crate::project_settings_file::target_embedded_device_config_path;
     use pill_engine::settings::{BuildTargetId, Frontend, ProjectSettingsDocument};
 
     const PROJECT: &str = "name: \"Probe\"
 
 build_target_overrides:
-  embedded:
+  embedded_device:
     general:
       engine:
         debug_draw: true
     targets:
-      c6:
+      esp32_c6:
         device:
-          board: esp32_c6_devkitc_1_n8
-      s3: {}
+          embedded_device: esp32_c6_devkitc_1_n8
+      esp32_s3: {}
   standalone:
     targets:
       desktop:
@@ -703,9 +706,9 @@ build_target_overrides:
         assert_eq!(
             vec![
                 "project_settings.yaml",
-                "embedded.general",
-                "embedded.c6",
-                "embedded.s3",
+                "embedded_device.general",
+                "embedded_device.esp32_c6",
+                "embedded_device.esp32_s3",
                 "standalone.general",
                 "standalone.desktop",
                 "project_settings.local.yaml",
@@ -736,13 +739,14 @@ build_target_overrides:
                 .write_path("engine.debug_draw")
         );
         assert_eq!(
-            "build_target_overrides.embedded.targets.c6.modules.pill_physics.physics.gravity_y",
-            by_label("embedded.c6", SettingsFile::Project)
+            "build_target_overrides.embedded_device.targets.esp32_c6.modules.pill_physics.physics.gravity_y",
+            by_label("embedded_device.esp32_c6", SettingsFile::Project)
                 .write_path("pill_physics.physics.gravity_y")
         );
         assert_eq!(
-            "build_target_overrides.embedded.general.engine.debug_draw",
-            by_label("embedded.general", SettingsFile::Project).write_path("engine.debug_draw")
+            "build_target_overrides.embedded_device.general.engine.debug_draw",
+            by_label("embedded_device.general", SettingsFile::Project)
+                .write_path("engine.debug_draw")
         );
         assert_eq!(
             "build_target_overrides.standalone.targets.desktop.engine.frame_breakdown",
@@ -771,19 +775,25 @@ build_target_overrides:
     }
 
     #[test]
-    fn a_target_write_and_a_board_read_back_through_the_model() {
-        let layer = SettingsLayerChoice::target(SettingsFile::Project, "embedded", "c6");
+    fn a_target_write_and_an_embedded_device_config_read_back_through_the_model() {
+        let layer =
+            SettingsLayerChoice::target(SettingsFile::Project, "embedded_device", "esp32_c6");
         let written = set_setting("", layer.write_path("engine.debug_draw").as_str(), "true")
             .expect("the write lands");
-        let board_path = target_board_path("embedded", "c6");
-        let written = set_setting(&written, board_path.as_str(), "esp32_c6_devkitc_1_n8")
-            .expect("the board lands");
+        let embedded_device_config_path =
+            target_embedded_device_config_path("embedded_device", "esp32_c6");
+        let written = set_setting(
+            &written,
+            embedded_device_config_path.as_str(),
+            "esp32_c6_devkitc_1_n8",
+        )
+        .expect("the embedded device config lands");
 
         let document = ProjectSettingsDocument::from_yaml_text(&written).expect("it reads back");
         let overrides = document.overrides();
         let target = overrides
-            .frontend(Frontend::parse("embedded").expect("a known frontend"))
-            .and_then(|frontend| frontend.target("c6"))
+            .frontend(Frontend::parse("embedded_device").expect("a known frontend"))
+            .and_then(|frontend| frontend.target("esp32_c6"))
             .expect("the target reads back");
         assert_eq!(
             target
@@ -794,25 +804,32 @@ build_target_overrides:
             "true"
         );
         assert_eq!(
-            overrides.board(&BuildTargetId::new(
-                Frontend::parse("embedded").unwrap(),
-                Some("c6".to_string())
+            overrides.embedded_device(&BuildTargetId::new(
+                Frontend::parse("embedded_device").unwrap(),
+                Some("esp32_c6".to_string())
             )),
             Some("esp32_c6_devkitc_1_n8")
         );
     }
 
     #[test]
-    fn the_board_picker_lists_the_folders_in_name_order() {
-        let root = std::env::temp_dir().join("pill-editor-board-list-test");
+    fn the_embedded_device_config_picker_lists_the_folders_in_name_order() {
+        let root = std::env::temp_dir().join("pill-editor-embedded-device-list-test");
         let _ = std::fs::remove_dir_all(&root);
-        let boards = root.join(BOARD_CONFIGS_DIRECTORY);
-        std::fs::create_dir_all(boards.join("esp32_s3")).unwrap();
-        std::fs::create_dir_all(boards.join("esp32_c6")).unwrap();
-        std::fs::write(boards.join("README.md"), "not a board").unwrap();
+        let embedded_device_configs = root.join(EMBEDDED_DEVICE_CONFIGS_DIRECTORY);
+        std::fs::create_dir_all(embedded_device_configs.join("esp32_s3")).unwrap();
+        std::fs::create_dir_all(embedded_device_configs.join("esp32_c6")).unwrap();
+        std::fs::write(
+            embedded_device_configs.join("README.md"),
+            "not an embedded device config",
+        )
+        .unwrap();
 
-        assert_eq!(vec!["esp32_c6", "esp32_s3"], board_names(&root));
-        assert!(board_names(&root.join("nowhere")).is_empty());
+        assert_eq!(
+            vec!["esp32_c6", "esp32_s3"],
+            embedded_device_config_names(&root)
+        );
+        assert!(embedded_device_config_names(&root.join("nowhere")).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -849,7 +866,7 @@ mod tests {
             environment: None,
             effective_text: "32".to_string(),
             provenance: SettingProvenance::Project,
-            board_only: false,
+            embedded_device_only: false,
         }
     }
 
@@ -878,11 +895,15 @@ mod tests {
     }
 
     #[test]
-    fn a_board_only_row_says_the_board_is_the_only_writer() {
+    fn an_embedded_device_only_row_says_the_embedded_device_config_is_the_only_writer() {
         let mut row = project_row();
-        assert!(!row.tooltip().contains("Only the board sets this value."));
-        row.board_only = true;
-        assert!(row.tooltip().contains("Only the board sets this value."));
+        assert!(!row
+            .tooltip()
+            .contains("Only the embedded device config sets this value."));
+        row.embedded_device_only = true;
+        assert!(row
+            .tooltip()
+            .contains("Only the embedded device config sets this value."));
     }
 
     #[test]
@@ -909,22 +930,22 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             settings_path(&directory, false),
-            "build_target_overrides:\n  embedded:\n    targets:\n      c6: {}\n",
+            "build_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6: {}\n",
         )
         .unwrap();
 
-        let layer = SettingsLayerChoice::target(SettingsFile::Local, "embedded", "c6");
+        let layer = SettingsLayerChoice::target(SettingsFile::Local, "embedded_device", "esp32_c6");
         let write_path = layer.write_path("engine.debug_draw");
         write_setting(&directory, &write_path, "true", true).unwrap();
         let local = std::fs::read_to_string(settings_path(&directory, true)).unwrap();
         assert!(
-            local.contains("build_target_overrides:\n  embedded:\n    targets:\n      c6:\n        engine:\n          debug_draw: true"),
+            local.contains("build_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6:\n        engine:\n          debug_draw: true"),
             "{local}"
         );
 
         remove_setting_from(&directory, true, &write_path).unwrap();
         assert_eq!(
-            "build_target_overrides:\n  embedded:\n    targets:\n      c6: {}\n",
+            "build_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6: {}\n",
             std::fs::read_to_string(settings_path(&directory, false)).unwrap(),
             "the project file is untouched"
         );

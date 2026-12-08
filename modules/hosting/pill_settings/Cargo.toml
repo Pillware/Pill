@@ -21,7 +21,7 @@ crate-type = ["rlib"]
 # project file is checked by one implementation whether the entry it names is
 # loaded or only in source.
 pill_engine_core = { path = "../../engine/pill_engine_core" }
-# The project's files and the board folder's renderer document are YAML; the
+# The project's files and the embedded device config folder's renderer document are YAML; the
 # resolution reads them as the engine's settings documents.
 serde_norway = "0.9"
 # `resolve --json` is what the Python tools read.

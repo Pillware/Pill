@@ -7,12 +7,12 @@
 //!   `modules.pill_software_renderer` in a project's settings file, as one
 //!   [`ModuleSettingsSchema`].
 //! - Split the entry into the choices a project may make and the capabilities
-//!   only a board may state.
+//!   only an embedded device config may state.
 //!
 //! # Design
 //!
-//! A board folder holds its renderer's numbers in `pill_software_renderer.yaml`.
-//! Every key in that file is one flat setting here, so a board, a project and a
+//! An embedded device config folder holds its renderer's numbers in `pill_software_renderer.yaml`.
+//! Every key in that file is one flat setting here, so an embedded device config, a project and a
 //! build target write the same names, and one resolution reads them.
 //!
 //! The entry is written as a constant rather than derived, because the derive
@@ -20,10 +20,10 @@
 //! applies at build time. These values decide what the renderer compiles and
 //! what a bundle bakes; a running frame never changes them.
 //!
-//! A capability is what the hardware can do. Only a board may state one, so a
+//! A capability is what the hardware can do. Only an embedded device may state one, so a
 //! project that writes one is refused, because a project cannot give a chip a
 //! feature it does not have. A choice is a value a project or a build target
-//! may set to make the same board draw differently.
+//! may set to make the same embedded device draw differently.
 
 // External crates
 use pill_engine::{ModuleSettingsSchema, SettingDefault, SettingSpec};
@@ -35,11 +35,11 @@ use pill_engine::{ModuleSettingsSchema, SettingDefault, SettingSpec};
 /// The name of the entry these settings sit in.
 pub const MODULE: &str = "pill_software_renderer";
 
-/// The default for `on_unsupported`: what a build does with something the board
-/// cannot draw, when neither the board nor the project says.
+/// The default for `on_unsupported`: what a build does with something the
+/// embedded device cannot draw, when neither it nor the project says.
 pub const DEFAULT_ON_UNSUPPORTED: &str = "degrade";
 
-/// The software renderer's settings, as a project's file and a board folder
+/// The software renderer's settings, as a project's file and an embedded device config folder
 /// write them.
 ///
 /// The entry's name is written out here rather than taken from [`MODULE`]
@@ -71,7 +71,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             "",
             "ram_budget_bytes",
             SettingDefault::Integer(0),
-            "Free heap for everything the renderer keeps, in bytes, once a board has been measured; 0 means unmeasured.",
+            "Free heap for everything the renderer keeps, in bytes, once an embedded device has been measured; 0 means unmeasured.",
         )
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
@@ -113,7 +113,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             "",
             "on_unsupported",
             SettingDefault::Text(DEFAULT_ON_UNSUPPORTED),
-            "What a build does with something the board cannot draw: `degrade` to a fallback, or `refuse` the build.",
+            "What a build does with something the embedded device cannot draw: `degrade` to a fallback, or `refuse` the build.",
         )
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
@@ -124,7 +124,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
         )
         .with_timing(pill_engine::ApplyTiming::Build),
         // ---------------------------------------------------------------
-        // Capabilities: what the board's hardware can do.
+        // Capabilities: what the embedded device can do.
         // ---------------------------------------------------------------
         SettingSpec::new(
             "",
@@ -132,7 +132,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::List(&["flat"]),
             "The shading tiers the hardware can draw, cheapest first.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -140,7 +140,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::List(&["Geometry"]),
             "The kinds of pass the hardware can run: `Geometry`, `Fullscreen` or `Skybox`.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -148,15 +148,15 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::List(&[]),
             "The offscreen colour formats the hardware can render into, ascending by precision: `rgba8` or `rgba16f`.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
             "offscreen_memory",
             SettingDefault::Text("unavailable"),
-            "Where an offscreen target's bytes live, once the board has room for one.",
+            "Where an offscreen target's bytes live, once the embedded device has room for one.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -164,7 +164,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::Text("nearest"),
             "How textures are sampled: `nearest` or `bilinear`.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -172,7 +172,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::Bool(false),
             "Whether mipmaps are kept and sampled.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -180,7 +180,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::Bool(false),
             "Whether a cubemap may be sampled.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -188,7 +188,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::Text("clear_or_gradient"),
             "How well the sky is drawn: `clear_or_gradient` or `per_pixel`.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -196,7 +196,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::Integer(1),
             "The smallest downscale a fullscreen pass may run at: 1 for any, 2 for half resolution or less.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -204,7 +204,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::Bool(false),
             "Whether the hardware traces rays.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
             "",
@@ -212,7 +212,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             SettingDefault::EmptyTable,
             "The shader features the hardware runs: `derivatives`, `discard` and `storage_buffers`.",
         )
-        .with_board_only()
+        .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),
     ],
 );

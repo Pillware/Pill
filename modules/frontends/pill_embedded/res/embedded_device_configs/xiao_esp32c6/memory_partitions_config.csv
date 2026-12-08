@@ -1,6 +1,6 @@
-# Partition layout of the shipping embedded image on the Seeed Studio XIAO
+# Partition layout of the shipping embedded device image on the Seeed Studio XIAO
 # ESP32C6: the same one factory app and no OTA slots as the chip's own layout,
-# sized for this board's 4 MB of flash. The app is 3 MB because the image is about
+# sized for this embedded device's 4 MB of flash. The app is 3 MB because the image is about
 # 2.2 MB and there is no room to spare; 512 KB is left for project content.
 #
 # Name,   Type, SubType, Offset,   Size,

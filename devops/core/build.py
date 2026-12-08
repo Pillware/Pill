@@ -53,30 +53,30 @@
 #   artifacts are copied to `<project_root>/build/<timestamp>/` (e.g.
 #   build/01-09-2026_16-57).
 #
-#   A build whose target is `embedded` (or `<frontend>.<name>` on the embedded
-#   frontend) is an embedded build: it builds the embedded frontend,
+#   A build whose target is `embedded_device` (or `<frontend>.<name>` on the embedded device
+#   frontend) is an embedded device build: it builds the embedded device frontend,
 #   `pill_embedded`, whose own workspace holds it and which is excluded from
 #   `modules/` because a host build cannot resolve its SDK. The profile defaults
-#   to `release-embedded` (`panic = "abort"`, defined by that workspace), std is
+#   to `release-embedded-device` (`panic = "abort"`, defined by that workspace), std is
 #   built from source with the espup `esp` toolchain, the linked ELF is the
 #   artifact, and the PE size report does not apply.
 #   Cargo's target directory moves to a short top-level path
-#   (`PILL_EMBEDDED_TARGET_DIR`, `<drive>:\p` by default) because `esp-idf-sys`
+#   (`PILL_EMBEDDED_DEVICE_TARGET_DIR`, `<drive>:\p` by default) because `esp-idf-sys`
 #   refuses an output directory longer than 88 characters on Windows; the
 #   artifacts still land under the project.
 #
-#   Boards differ in the flash chip, the console port and PSRAM, so the per-board
-#   settings live in a folder of their own under
-#   `modules/frontends/pill_embedded/res/board_configs/`. `esp32_c6_devkitc_1_n8`
-#   (the ESP32-C6-DevKitC-1-N8) is the C6 board the cube is written for and
+#   Embedded devices differ in the flash chip, the console port and PSRAM,
+#   so each embedded device config has its own folder under
+#   `modules/frontends/pill_embedded/res/embedded_device_configs/`. `esp32_c6_devkitc_1_n8`
+#   (the ESP32-C6-DevKitC-1-N8) is the C6 embedded device config the cube is written for and
 #   the default, and its settings are the shared ones every build starts from.
-#   Every other board (`xiao_esp32c6`, `xiao_esp32s3`, `xiao_esp32s3_psram`) adds
+#   Every other embedded device config (`xiao_esp32c6`, `xiao_esp32s3`, `xiao_esp32s3_psram`) adds
 #   what it changes over them and carries its own partition layout. A build
-#   names its board with `device.board` in
-#   `build_target_overrides.embedded`, and nothing else chooses it: the build
-#   passes the board to the project's build script as `PILL_EMBEDDED_BOARD`
-#   and ignores a value set by hand. An embedded target that names no board
-#   is refused: without a board there is no triple to build for.
+#   names its embedded device config with `device.embedded_device` in
+#   `build_target_overrides.embedded_device`, and nothing else chooses it: the build
+#   passes the embedded device config to the project's build script as `PILL_EMBEDDED_DEVICE_CONFIG`
+#   and ignores a value set by hand. An embedded device target that names no embedded device config
+#   is refused: without an embedded device config there is no triple to build for.
 #
 #   A shipping host build also writes the third-party license notices into
 #   `licenses/` beside the binary (devops/tools/generate_third_party_licenses.py:
@@ -114,14 +114,14 @@
 #                              top-function attribution via cargo-bloat when
 #                              it is installed (cargo install cargo-bloat).
 #          --target <T>        The build to make, spelled `<frontend>[.<name>]`:
-#                              `standalone`, `standalone.<name>`, or `embedded`
-#                              and its targets. An embedded build runs cargo in
+#                              `standalone`, `standalone.<name>`, or `embedded_device`
+#                              and its targets. An embedded device build runs cargo in
 #                              `pill_embedded`'s workspace through the `esp`
 #                              toolchain with `-Zbuild-std=std,panic_abort`, the
-#                              profile defaults to `release-embedded`, the
+#                              profile defaults to `release-embedded-device`, the
 #                              linked ELF is copied instead of the host binary,
 #                              and a C# project or
-#                              `--csharp-aot` is refused (no CLR on the board).
+#                              `--csharp-aot` is refused (no CLR on the embedded device).
 #          --csharp-aot        For a managed C# project, ship the NativeAOT
 #                              posture: `dotnet publish -p:PublishAot=true`
 #                              produces one self-contained native library (no
@@ -129,14 +129,14 @@
 #                              framework-dependent `dotnet build` output.
 #          -p <package>        Build a specific package in the release profile;
 #                              targeting pill_standalone always forces the
-#                              shipping posture, and an embedded target always
+#                              shipping posture, and an embedded device target always
 #                              builds pill_embedded
 #          Any other argument is passed straight to cargo.
 
 # EXAMPLE USAGE:
 #   python devops/tools/pill.py build devops/tests/projects/native
 #   python devops/tools/pill.py build devops/tests/projects/managed --csharp-aot
-#   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
+#   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded_device.esp32_c6
 #   python devops/tools/pill.py build devops/tests/projects/native --rust-profile release-fast
 #   python devops/tools/pill.py build devops/tests/projects/managed --csharp-profile debug
 
@@ -228,18 +228,18 @@ SHADER_MODULE_DIRECTORY = Path("src") / "project_shaders"
 # The `pill_embedded` feature that selects the ESP-IDF frontend: its entry
 # point, its runtime and its build script. One feature per SDK, each gating
 # one binary.
-EMBEDDED_FEATURE = "espidf"
+EMBEDDED_DEVICE_FEATURE = "espidf"
 
 # The profile a cross target builds with: the release profile plus
 # `panic = "abort"`, which the ESP-IDF runtime needs (it ships no unwinder).
-EMBEDDED_PROFILE = "release-embedded"
+EMBEDDED_DEVICE_PROFILE = "release-embedded-device"
 
-# Where an embedded build puts cargo's target directory, when nothing else is
+# Where an embedded device build puts cargo's target directory, when nothing else is
 # asked for. `esp-idf-sys` refuses an output directory longer than 88
 # characters on Windows and its own tail is 79 of them, so the project's
-# `build/build_meta/...` tree cannot host it: the embedded build needs a
+# `build/build_meta/...` tree cannot host it: the embedded device build needs a
 # top-level directory. Override with this environment variable.
-EMBEDDED_TARGET_DIR_ENV = "PILL_EMBEDDED_TARGET_DIR"
+EMBEDDED_DEVICE_TARGET_DIR_ENV = "PILL_EMBEDDED_DEVICE_TARGET_DIR"
 
 # Where a build copies its artifacts. Each build gets its own folder named after
 # the minute it finished, under the project's `build/`, unless this variable
@@ -250,10 +250,10 @@ ARTIFACTS_DIR_ENV = "PILL_ARTIFACTS_DIR"
 # The frontends a build target is grouped under, as `project_settings.yaml`
 # spells them. A `--target` value that starts with one of these names a build
 # rather than a triple.
-BUILD_FRONTENDS = ("standalone", "web", "embedded")
+BUILD_FRONTENDS = ("standalone", "web", "embedded_device")
 
-# The frontend whose build targets make an image for a board.
-EMBEDDED_FRONTEND = "embedded"
+# The frontend whose build targets make an image for an embedded device.
+EMBEDDED_DEVICE_FRONTEND = "embedded_device"
 
 # A desktop shipping build on a Windows MSVC host links the C runtime into the
 # executable, so the shipped program does not need the Visual C++
@@ -261,40 +261,41 @@ EMBEDDED_FRONTEND = "embedded"
 WINDOWS_MSVC_TRIPLE_SUFFIX = "-windows-msvc"
 STATIC_C_RUNTIME_RUSTFLAGS = "-C target-feature=+crt-static"
 
-# The chip each embedded triple builds for lives in the board's own
-# `board.yaml`: `riscv32imac-esp-espidf` fits the ESP32-H2, -C5 and -C6, so
-# `esp-idf-sys` refuses to guess and needs `MCU` named. A board whose triple is
+# The chip each embedded device triple builds for lives in the embedded device config's own
+# `embedded_device.yaml`: `riscv32imac-esp-espidf` fits the ESP32-H2, -C5 and -C6, so
+# `esp-idf-sys` refuses to guess and needs `MCU` named. An embedded device whose triple is
 # not the one being built says nothing about it.
-BOARD_IDENTITY_FILE_NAME = "board.yaml"
+EMBEDDED_DEVICE_IDENTITY_FILE_NAME = "embedded_device.yaml"
 
-# Where the board settings live. Each board has a folder of its own here, holding
+# Where the embedded device config settings live. Each embedded device config has a folder of its own here, holding
 # its `sdk_config` and its partition layout (`memory_partitions_config.csv`); the
 # layout has to travel with the defaults as an absolute path (see
-# `write_embedded_sdkconfig_defaults`), and it is copied into the bundle so a bare
-# board can be flashed from it, under the name it has here.
+# `write_embedded_device_sdkconfig_defaults`), and it is copied into the bundle so a bare
+# embedded device can be flashed from it, under the name it has here.
 #
-# `esp32_c6_devkitc_1_n8` is the C6 board this project is written for and the
+# `esp32_c6_devkitc_1_n8` is the C6 embedded device this project is written for and the
 # default, so its `sdk_config` holds the shared settings, including the 8 MB
-# flash and UART console they assume. Another board is named by a build
-# target's `device.board`: its own `sdk_config` is layered over the shared
-# settings and its own layout replaces the default board's. Chip settings such as the S3's
-# PSRAM live in the board files of that chip, because a board without PSRAM must
-# not be built with it turned on.
-EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
-    Path("modules") / "frontends" / "pill_embedded" / "res" / "board_configs"
+# flash and UART console they assume. Another embedded device config is named by a build
+# target's `device.embedded_device`: its own `sdk_config` is layered over the shared
+# settings and its own layout replaces the default embedded device config's settings.
+# Chip settings such as the S3's PSRAM live in the embedded device config files of that chip,
+# because an embedded device without PSRAM must not be built with it turned
+# on.
+EMBEDDED_DEVICE_CONFIGS_DIRECTORY = (
+    Path("modules") / "frontends" / "pill_embedded" / "res" / "embedded_device_configs"
 )
-# The variable the build writes the selected board into, for the project's
-# own build script; a value a person set is discarded (`discard_hand_set_board`).
-EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
-EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
+# The variable the build writes the selected embedded device config into, for the project's
+# own build script; a value a person set is discarded (`discard_hand_set_embedded_device_config`).
+EMBEDDED_DEVICE_CONFIG_ENV = "PILL_EMBEDDED_DEVICE_CONFIG"
+DEFAULT_EMBEDDED_DEVICE_CONFIG = "esp32_c6_devkitc_1_n8"
 
-# The board this process last wrote into `PILL_EMBEDDED_BOARD`, so a value the
+# The embedded device config this process last wrote into `PILL_EMBEDDED_DEVICE_CONFIG`, so a value the
 # build itself left behind is not mistaken for one a person set by hand.
-_board_written_by_build: Optional[str] = None
+_embedded_device_config_written_by_build: Optional[str] = None
 
-# The embedded build's shared SDK config defaults: the default board's own file.
-EMBEDDED_SDKCONFIG_DEFAULTS = (
-    EMBEDDED_BOARD_CONFIGS_DIRECTORY / EMBEDDED_DEFAULT_BOARD / "sdk_config"
+# The embedded device build's shared SDK config defaults: the default embedded device config's own file.
+EMBEDDED_DEVICE_SDKCONFIG_DEFAULTS = (
+    EMBEDDED_DEVICE_CONFIGS_DIRECTORY / DEFAULT_EMBEDDED_DEVICE_CONFIG / "sdk_config"
 )
 
 # The variable ESP-IDF's own export scripts set that tells `esp-idf-sys` to build
@@ -306,25 +307,25 @@ ESP_IDF_PATH_ENV = "IDF_PATH"
 ESP_IDF_PATH_ALIAS_ENV = "ESP_IDF_PATH"
 
 
-def embedded_board() -> str:
-    """The board folder an embedded build reads its settings from: the one
-    `select_board` wrote for the build target, or the default board.
+def embedded_device_config() -> str:
+    """The embedded device config folder an embedded device build reads its settings from: the one
+    `select_embedded_device_config` wrote for the build target, or the default embedded device config.
     """
-    return os.environ.get(EMBEDDED_BOARD_ENV, "").strip() or EMBEDDED_DEFAULT_BOARD
+    return os.environ.get(EMBEDDED_DEVICE_CONFIG_ENV, "").strip() or DEFAULT_EMBEDDED_DEVICE_CONFIG
 
 
-def embedded_board_directory(repository_root: Path) -> Path:
-    """The folder holding this board's settings, defaults file and layout."""
-    return repository_root / EMBEDDED_BOARD_CONFIGS_DIRECTORY / embedded_board()
+def embedded_device_config_directory(repository_root: Path) -> Path:
+    """The folder holding this embedded device config's settings, defaults file and layout."""
+    return repository_root / EMBEDDED_DEVICE_CONFIGS_DIRECTORY / embedded_device_config()
 
 
-def board_identity(repository_root: Path, board: str) -> Dict[str, str]:
-    """One board folder's `board.yaml`: the triple it builds for and its chip.
+def embedded_device_identity(repository_root: Path, embedded_device: str) -> Dict[str, str]:
+    """One embedded device config folder's `embedded_device.yaml`: the triple it builds for and its chip.
 
     An unreadable or absent file reports nothing, so a caller falls back to its
     own environment rather than failing a build over a file it does not need.
     """
-    path = repository_root / EMBEDDED_BOARD_CONFIGS_DIRECTORY / board / BOARD_IDENTITY_FILE_NAME
+    path = repository_root / EMBEDDED_DEVICE_CONFIGS_DIRECTORY / embedded_device / EMBEDDED_DEVICE_IDENTITY_FILE_NAME
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError):
@@ -334,13 +335,13 @@ def board_identity(repository_root: Path, board: str) -> Dict[str, str]:
     return {str(key): str(value) for key, value in document.items()}
 
 
-def embedded_partition_csv(repository_root: Path) -> Path:
-    """The partition layout an embedded build flashes, for this board."""
-    return embedded_board_directory(repository_root) / "memory_partitions_config.csv"
+def embedded_device_partition_csv(repository_root: Path) -> Path:
+    """The partition layout an embedded device build flashes, for this embedded device config."""
+    return embedded_device_config_directory(repository_root) / "memory_partitions_config.csv"
 
 
 def require_esp_idf_environment(target: str) -> None:
-    """Refuses an embedded build whose shell has no ESP-IDF exported.
+    """Refuses an embedded device build whose shell has no ESP-IDF exported.
 
     `esp-idf-sys` pins no version of its own: pointed at nothing, it downloads the
     newest ESP-IDF it knows and configures the image with that, which is not the
@@ -363,7 +364,7 @@ def require_esp_idf_environment(target: str) -> None:
 def esp_idf_output_directories(
     target_directory: Path, target: str, profile_name: str
 ) -> List[Path]:
-    """The `esp-idf-sys` output directories an embedded build of this target uses."""
+    """The `esp-idf-sys` output directories an embedded device build of this target uses."""
     build_root = target_directory / target / profile_name / "build"
     return sorted(build_root.glob("esp-idf-sys-*/out"))
 
@@ -400,35 +401,35 @@ def drop_foreign_esp_idf_builds(
             shutil.rmtree(output)
             print(f"  esp-idf: dropped {output}, it was configured against another ESP-IDF")
 
-# The embedded frontend's crate: its own workspace, excluded from `modules/`,
-# because its only code links an embedded SDK that a host build cannot resolve.
+# The embedded device frontend's crate: its own workspace, excluded from `modules/`,
+# because its only code links an embedded device SDK that a host build cannot resolve.
 # Cargo cannot name an excluded package with `-p` from the workspace root, so an
-# embedded build runs in this directory.
-EMBEDDED_CRATE_DIRECTORY = Path("modules") / "frontends" / "pill_embedded"
+# embedded device build runs in this directory.
+EMBEDDED_DEVICE_CRATE_DIRECTORY = Path("modules") / "frontends" / "pill_embedded"
 
-# The binary inside that crate an embedded build produces: one per SDK, each
+# The binary inside that crate an embedded device build produces: one per SDK, each
 # gated on its own feature, so the name says which runtime the image runs.
-EMBEDDED_BINARY_NAME = "espidf"
+EMBEDDED_DEVICE_BINARY_NAME = "espidf"
 
-# The flash layout ESP-IDF generates beside an embedded image. `esp-idf-sys` leaves
-# both at the top of the embedded target directory; a bundle that leaves them out
-# cannot be flashed onto a bare board, because the flashing tool falls back to a
+# The flash layout ESP-IDF generates beside an embedded device image. `esp-idf-sys` leaves
+# both at the top of the embedded device target directory; a bundle that leaves them out
+# cannot be flashed onto a bare embedded device, because the flashing tool falls back to a
 # bootloader and a table of its own.
-EMBEDDED_FLASH_BINARIES = ("bootloader.bin", "partition-table.bin")
+EMBEDDED_DEVICE_FLASH_BINARIES = ("bootloader.bin", "partition-table.bin")
 
-# The embedded image's recorded size budget, in bytes: the loaded flash image
+# The embedded device image's recorded size budget, in bytes: the loaded flash image
 # (the `.flash.*` sections) and the internal RAM it occupies (`.iram0.*` plus
 # `.dram0.*`). A build over either fails. The flash budget is normally derived
 # from the partition table the build declares (see `factory_partition`); the
 # value here is what the RAM side always uses and the flash fallback when that
 # table cannot be read.
-EMBEDDED_SIZE_BUDGET = {"flash_bytes": 1_800_000, "ram_bytes": 100_000}
+EMBEDDED_DEVICE_SIZE_BUDGET = {"flash_bytes": 1_800_000, "ram_bytes": 100_000}
 
 # How much of the factory app partition the flash budget allows the image to
 # use when the build target's `device.flash_use_limit_percent` sets nothing.
 # The rest is slack the partition needs at flash time (segment padding, the
-# image header) and room to grow on the board.
-EMBEDDED_FLASH_BUDGET_PERCENT = 90
+# image header) and room to grow on the embedded device.
+EMBEDDED_DEVICE_FLASH_BUDGET_PERCENT = 90
 
 # A partition-table entry is magic (2 bytes), type, subtype, offset, size, label
 # (16 bytes) and flags; the table ends at the first entry without the magic.
@@ -596,21 +597,21 @@ def host_target_triple() -> Optional[str]:
     return rustc_verbose_info().get("host")
 
 
-def is_embedded_target(target: Optional[str]) -> bool:
+def is_embedded_device_target(target: Optional[str]) -> bool:
     """Whether `target` names a cross target rather than the host build."""
     return bool(target) and target != host_target_triple()
 
 
-def embedded_target_directory(repository_root: Path) -> Path:
-    """The short target directory an embedded build must use on Windows.
+def embedded_device_target_directory(repository_root: Path) -> Path:
+    """The short target directory an embedded device build must use on Windows.
 
     `esp-idf-sys` refuses an output directory longer than 88 characters, and
-    its own `\\riscv32imac-esp-espidf\\release-embedded\\build\\esp-idf-sys-...\\out`
+    its own `\\riscv32imac-esp-espidf\\release-embedded-device\\build\\esp-idf-sys-...\\out`
     tail is 79 of them, so the project's `build/build_meta/...` tree cannot
     host it. The default is a one-letter directory on the repository's drive;
-    set `PILL_EMBEDDED_TARGET_DIR` to choose another short path.
+    set `PILL_EMBEDDED_DEVICE_TARGET_DIR` to choose another short path.
     """
-    override = os.environ.get(EMBEDDED_TARGET_DIR_ENV)
+    override = os.environ.get(EMBEDDED_DEVICE_TARGET_DIR_ENV)
     if override:
         return Path(override)
     drive = repository_root.drive or "C:"
@@ -631,29 +632,29 @@ def build_artifacts_directory(project_root: Path) -> Path:
     return project_root / "build" / datetime.datetime.now().strftime("%d-%m-%Y_%H-%M")
 
 
-def embedded_crate_directory(repository_root: Path) -> Path:
-    """The crate directory an embedded build runs cargo in.
+def embedded_device_crate_directory(repository_root: Path) -> Path:
+    """The crate directory an embedded device build runs cargo in.
 
-    The embedded frontend is its own workspace, excluded from `modules/`: its
-    only code links an embedded SDK, and a host build has no such crate in the
+    The embedded device frontend is its own workspace, excluded from `modules/`: its
+    only code links an embedded device SDK, and a host build has no such crate in the
     graph. Naming an excluded package with `-p` from the workspace root does not
-    work, so an embedded build runs cargo here instead.
+    work, so an embedded device build runs cargo here instead.
     """
-    return repository_root / EMBEDDED_CRATE_DIRECTORY
+    return repository_root / EMBEDDED_DEVICE_CRATE_DIRECTORY
 
 
-def embedded_sdkconfig_files(
+def embedded_device_sdkconfig_files(
     target_directory: Path, target: str, profile_name: str
 ) -> List[Path]:
-    """The `sdkconfig` files an embedded build's ESP-IDF project generated."""
+    """The `sdkconfig` files an embedded device build's ESP-IDF project generated."""
     build_root = target_directory / target / profile_name
     return sorted(build_root.glob("build/esp-idf-sys-*/out/sdkconfig"))
 
 
-def write_embedded_sdkconfig_defaults(
+def write_embedded_device_sdkconfig_defaults(
     repository_root: Path, target_directory: Path, target: str, profile_name: str
 ) -> Optional[Path]:
-    """Writes the ESP-IDF defaults an embedded build passes, and clears a stale sdkconfig.
+    """Writes the ESP-IDF defaults an embedded device build passes, and clears a stale sdkconfig.
 
     The repository's defaults file holds the settings that name no path. The
     partition table does, and ESP-IDF resolves a custom table against its own
@@ -666,11 +667,11 @@ def write_embedded_sdkconfig_defaults(
     survives. It has to go when the generated defaults change, or the previous
     flash size and partition table would keep winning.
     """
-    settings = repository_root / EMBEDDED_SDKCONFIG_DEFAULTS
-    partition_csv = embedded_partition_csv(repository_root)
+    settings = repository_root / EMBEDDED_DEVICE_SDKCONFIG_DEFAULTS
+    partition_csv = embedded_device_partition_csv(repository_root)
     if not settings.is_file() or not partition_csv.is_file():
         print(
-            f"  sdkconfig: {EMBEDDED_SDKCONFIG_DEFAULTS} or "
+            f"  sdkconfig: {EMBEDDED_DEVICE_SDKCONFIG_DEFAULTS} or "
             f"{partition_csv.relative_to(repository_root).as_posix()} "
             "is missing; the build falls back to ESP-IDF's defaults",
             file=sys.stderr,
@@ -678,21 +679,22 @@ def write_embedded_sdkconfig_defaults(
         return None
     overlay = target_directory / "pill-sdkconfig.defaults"
     content = settings.read_text(encoding="utf-8").rstrip("\n") + "\n"
-    # The board's settings come after the shared ones, so a value both name - the
-    # console port, say - is read as the board's. Only a board that is not the
-    # default has a file to add: the shared file is already the default board's.
-    board = embedded_board()
-    if board != EMBEDDED_DEFAULT_BOARD:
-        board_file = embedded_board_directory(repository_root) / "sdk_config"
-        if board_file.is_file():
-            content += "\n" + board_file.read_text(encoding="utf-8").rstrip("\n") + "\n"
+    # The embedded device config's settings come after the shared ones, so a value both
+    # name - the console port, say - is read as the embedded device config's value. Only
+    # an embedded device that is not the default has a file to add: the
+    # shared file is already the default embedded device config's file.
+    embedded_device = embedded_device_config()
+    if embedded_device != DEFAULT_EMBEDDED_DEVICE_CONFIG:
+        embedded_device_config_file = embedded_device_config_directory(repository_root) / "sdk_config"
+        if embedded_device_config_file.is_file():
+            content += "\n" + embedded_device_config_file.read_text(encoding="utf-8").rstrip("\n") + "\n"
         else:
             print(
-                f"  sdkconfig: {board_file} is missing; {target} is built for the "
-                f"default board '{EMBEDDED_DEFAULT_BOARD}' instead",
+                f"  sdkconfig: {embedded_device_config_file} is missing; {target} is built for the "
+                f"default embedded device '{DEFAULT_EMBEDDED_DEVICE_CONFIG}' instead",
                 file=sys.stderr,
             )
-    print(f"  board: {board}")
+    print(f"  embedded_device: {embedded_device}")
     # Forward slashes: Kconfig reads `\` in a sdkconfig string as an escape, so a
     # Windows path written with backslashes arrives with its separators eaten.
     content += f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{partition_csv.as_posix()}"\n'
@@ -700,29 +702,29 @@ def write_embedded_sdkconfig_defaults(
     overlay.parent.mkdir(parents=True, exist_ok=True)
     overlay.write_text(content, encoding="utf-8")
     if content != previous:
-        for stale in embedded_sdkconfig_files(target_directory, target, profile_name):
+        for stale in embedded_device_sdkconfig_files(target_directory, target, profile_name):
             stale.unlink()
             print(f"  sdkconfig: dropped {stale.parent}, its defaults changed")
     return overlay
 
 
-def embedded_cargo_environment(
+def embedded_device_cargo_environment(
     repository_root: Path, target: str, target_directory: Path, profile_name: str
 ) -> Dict[str, str]:
-    """The variables an embedded build adds to the caller's environment.
+    """The variables an embedded device build adds to the caller's environment.
 
-    Shared by the build and the embedded suite, so the clippy run checks the
-    image's real configuration: no installed toolchain ships an embedded std, so
+    Shared by the build and the embedded device suite, so the clippy run checks the
+    image's real configuration: no installed toolchain ships an embedded device std, so
     the linker is `ldproxy` (which rewrites the arguments ESP-IDF needs), the
     chip is named, and the sdkconfig overlay points at the repository's defaults
     plus the partition table.
     """
     environment: Dict[str, str] = {}
     # A triple that fits more than one chip needs the chip named. The chip is
-    # the board's, and only a board that builds for this triple can name it;
-    # it wins over an `MCU` left in the environment, which would build the
-    # image for another chip.
-    identity = board_identity(repository_root, embedded_board())
+    # the embedded device's chip, and only an embedded device that builds
+    # for this triple can name it; it wins over an `MCU` left in the environment,
+    # which would build the image for another chip.
+    identity = embedded_device_identity(repository_root, embedded_device_config())
     mcu = identity.get("chip") if identity.get("triple") == target else None
     if mcu:
         report_replaced_mcu(mcu)
@@ -737,7 +739,7 @@ def embedded_cargo_environment(
     if "ESP_IDF_SDKCONFIG_DEFAULTS" in os.environ:
         print("  sdkconfig: the caller's ESP_IDF_SDKCONFIG_DEFAULTS is used as is")
     else:
-        overlay = write_embedded_sdkconfig_defaults(
+        overlay = write_embedded_device_sdkconfig_defaults(
             repository_root, target_directory, target, profile_name
         )
         if overlay is not None:
@@ -767,19 +769,19 @@ def apply_shipping_host_default(
 
     With no package scoping the script defaults to the shipping host build; an
     explicit `-p pill_standalone` is forced to the shipping posture too, so a
-    shipping build of the host can never carry the development host. An embedded
+    shipping build of the host can never carry the development host. An embedded device
     target always builds `pill_embedded`, whose `espidf` feature selects the
     ESP-IDF frontend and whose workspace excludes it from the host's. Other
     packages keep their arguments as given.
     """
     if not package_selection_present(arguments):
-        if is_embedded_target(target):
+        if is_embedded_device_target(target):
             return [
                 "--package",
                 "pill_embedded",
                 "--no-default-features",
                 "--features",
-                EMBEDDED_FEATURE,
+                EMBEDDED_DEVICE_FEATURE,
             ] + arguments
         return [
             "--package",
@@ -788,12 +790,12 @@ def apply_shipping_host_default(
             "--features",
             SHIPPING_FEATURE,
         ] + arguments
-    if is_embedded_target(target):
-        # An embedded image is one crate's binary; naming another package would
+    if is_embedded_device_target(target):
+        # An embedded device image is one crate's binary; naming another package would
         # build something that has no ESP-IDF frontend at all.
         if "pill_embedded" not in collect_requested_packages(arguments):
             raise BuildRequestError(
-                f"an embedded target builds `pill_embedded`, not the package this "
+                f"an embedded device target builds `pill_embedded`, not the package this "
                 f"invocation scopes: drop `-p`/`--package`, or name `pill_embedded`."
             )
         return arguments
@@ -827,7 +829,7 @@ def copy_shipping_artifacts(
     profile picks where to look, and a cross target adds a directory named
     after the triple. A cross build ships the ELF and the flash layout ESP-IDF
     generated beside it - its bootloader, its partition table and, when given,
-    the CSV behind that table - because a bare board needs the layout to boot
+    the CSV behind that table - because a bare embedded device needs the layout to boot
     at all.
     Returns the names copied (empty when the build produced nothing to copy).
     """
@@ -844,8 +846,8 @@ def copy_shipping_artifacts(
             copied.append(target_name)
 
     if target:
-        copy_renamed(release_directory / EMBEDDED_BINARY_NAME, f"{build_binary_name}.elf")
-        for name in EMBEDDED_FLASH_BINARIES:
+        copy_renamed(release_directory / EMBEDDED_DEVICE_BINARY_NAME, f"{build_binary_name}.elf")
+        for name in EMBEDDED_DEVICE_FLASH_BINARIES:
             copy_renamed(release_directory / name, name)
         if partition_csv is not None:
             copy_renamed(partition_csv, partition_csv.name)
@@ -1004,7 +1006,7 @@ def rustc_verbose_info() -> dict:
 def target_platform(build_target: Optional[str] = None) -> str:
     """Returns the triple the build produces: the requested one, else the host.
 
-    The report names what was built, so a cross build shows the embedded triple
+    The report names what was built, so a cross build shows the embedded device triple
     and not the machine that happened to run the script. Falls back to the OS
     name and machine architecture when rustc cannot be queried.
     """
@@ -1418,12 +1420,12 @@ class BuildRequest:
     # The project's build target this build selected by name, or "" when it
     # named a triple (or none) instead.
     build_target: str = ""
-    # The board the selected build names, or None for a build that has no
-    # profile to check: a host build draws with no board's limits.
-    board: Optional[str] = None
-    # How much of the board's factory app partition the image may fill, from
+    # The embedded device config the selected build names, or None for a build that has no
+    # profile to check: a host build draws with no embedded device config's limits.
+    embedded_device: Optional[str] = None
+    # How much of the embedded device's factory app partition the image may fill, from
     # the target's `device.flash_use_limit_percent`; 90 when it sets none.
-    flash_use_limit_percent: int = EMBEDDED_FLASH_BUDGET_PERCENT
+    flash_use_limit_percent: int = EMBEDDED_DEVICE_FLASH_BUDGET_PERCENT
     # The C# build profile (`debug` or `release`) and the MSBuild configuration
     # it builds; only a C# project's build reads them.
     csharp_profile: str = DEFAULT_SHIPPING_CSHARP_PROFILE
@@ -1448,8 +1450,8 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         raise BuildRequestError(f"no workspace at {workspace_directory}")
 
     arguments = list(argv)
-    # The board is the build target's; a value set by hand is not read.
-    discard_hand_set_board()
+    # The embedded device config is the build target's; a value set by hand is not read.
+    discard_hand_set_embedded_device_config()
     analyze_size = ANALYZE_SIZE_FLAG in arguments
     arguments = [argument for argument in arguments if argument != ANALYZE_SIZE_FLAG]
     aot = "--csharp-aot" in arguments
@@ -1475,45 +1477,45 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
     )
     target = extract_target(arguments)
     # A `--target` value may name one of the project's builds instead of a
-    # triple, spelled `<frontend>[.<name>]` - `embedded.c6`, or `embedded` for
-    # the frontend's shared settings. A build is what separates two boards that
+    # triple, spelled `<frontend>[.<name>]` - `embedded_device.esp32_c6`, or `embedded_device` for
+    # the frontend's shared settings. A build is what separates two embedded device configs that
     # share a triple (the ESP32-S3 with and without PSRAM both build for
-    # `xtensa-esp32s3-espidf`), and the resolver is what says which board, triple
+    # `xtensa-esp32s3-espidf`), and the resolver is what says which embedded_device, triple
     # and chip it is.
     build_target_name = ""
-    build_target_board: Optional[str] = None
-    flash_use_limit_percent = EMBEDDED_FLASH_BUDGET_PERCENT
+    build_target_embedded_device_config: Optional[str] = None
+    flash_use_limit_percent = EMBEDDED_DEVICE_FLASH_BUDGET_PERCENT
     if target and project_root is not None and names_a_build_target(target):
         selected = resolved_build_target(repository_root, project_root, target)
         build_target_name = target
-        selected_board = selected.get("board")
-        if isinstance(selected_board, str) and selected_board.strip():
-            build_target_board = selected_board.strip()
-        # An embedded target builds for its board's triple. Without a board
-        # there is no triple, and the build would quietly make a desktop
-        # executable under the embedded target's name instead of an image.
-        if target.split(".", 1)[0] == EMBEDDED_FRONTEND and build_target_board is None:
+        selected_embedded_device_config = selected.get("embedded_device")
+        if isinstance(selected_embedded_device_config, str) and selected_embedded_device_config.strip():
+            build_target_embedded_device_config = selected_embedded_device_config.strip()
+        # An embedded device target builds for its embedded device config's triple. Without an embedded device
+        # config there is no triple, and the build would quietly make a desktop
+        # executable under the embedded device target's name instead of an image.
+        if target.split(".", 1)[0] == EMBEDDED_DEVICE_FRONTEND and build_target_embedded_device_config is None:
             raise BuildRequestError(
-                f"`{target}` names no board, so there is nothing to build the "
-                "image for: set `device.board` under the target in "
-                "`build_target_overrides.embedded.targets`, or under "
-                "`build_target_overrides.embedded.general` for every embedded "
-                "target; the boards are the folders under "
-                "modules/frontends/pill_embedded/res/board_configs/"
+                f"`{target}` names no embedded device config, so there is nothing to build the "
+                "image for: set `device.embedded_device` under the target in "
+                "`build_target_overrides.embedded_device.targets`, or under "
+                "`build_target_overrides.embedded_device.general` for every embedded device config "
+                "target; the embedded device configs are the folders under "
+                "modules/frontends/pill_embedded/res/embedded_device_configs/"
             )
         selected_limit = selected.get("flash_use_limit_percent")
         if isinstance(selected_limit, int) and not isinstance(selected_limit, bool):
             flash_use_limit_percent = selected_limit
         target = selected["triple"]
         arguments = replace_target_argument(arguments, target)
-        select_board(selected)
+        select_embedded_device_config(selected)
     arguments = apply_shipping_host_default(arguments, project_root, target)
 
     requested_features = collect_requested_features(arguments)
-    # An embedded build is always a shipping build: it runs the bundle's linked
+    # An embedded device build is always a shipping build: it runs the bundle's linked
     # project through the player, and its frontend has no development posture at
     # all.
-    shipping = is_embedded_target(target) or SHIPPING_FEATURE in requested_features
+    shipping = is_embedded_device_target(target) or SHIPPING_FEATURE in requested_features
     managed = shipping and project_is_managed(project_root)
     if aot and not managed:
         raise BuildRequestError(
@@ -1526,9 +1528,9 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
             "project's profile is --rust-profile"
         )
 
-    if is_embedded_target(target) and (managed or aot):
+    if is_embedded_device_target(target) and (managed or aot):
         raise BuildRequestError(
-            f"the embedded target {target} is Rust-only: it has no CLR and no "
+            f"the embedded device target {target} is Rust-only: it has no CLR and no "
             "NativeAOT, so a C# shipping project or --csharp-aot cannot be "
             "built for it"
         )
@@ -1553,8 +1555,8 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
                 "project_settings.yaml)."
             )
         target_directory = project_root / "build" / "build_meta" / "pill_build_data"
-        if is_embedded_target(target):
-            target_directory = embedded_target_directory(repository_root)
+        if is_embedded_device_target(target):
+            target_directory = embedded_device_target_directory(repository_root)
         artifacts_directory = build_artifacts_directory(project_root)
 
     managed_manifest = None
@@ -1572,8 +1574,8 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
     )
     if profile_already_chosen:
         profile_arguments = []
-    elif is_embedded_target(target):
-        profile_arguments = ["--profile", EMBEDDED_PROFILE]
+    elif is_embedded_device_target(target):
+        profile_arguments = ["--profile", EMBEDDED_DEVICE_PROFILE]
     else:
         profile_arguments = ["--release"]
 
@@ -1598,7 +1600,7 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         start_time=start_time,
         target=target,
         build_target=build_target_name,
-        board=build_target_board,
+        embedded_device=build_target_embedded_device_config,
         flash_use_limit_percent=flash_use_limit_percent,
         csharp_profile=csharp_profile,
         csharp_configuration=CSHARP_PROFILE_CONFIGURATIONS[csharp_profile],
@@ -1686,19 +1688,19 @@ def run_capability_check(request: BuildRequest) -> int:
     The check is `pill_shader_check`, which can also be run by hand on a
     project and a target, so a build and a manual check give one answer. Its
     report goes straight to the console: a refusal must be readable where the
-    build was started. A build that names no board has no profile to check
-    against - a host build draws with no board's limits - and nothing to
+    build was started. A build that names no embedded device config has no profile to check
+    against - a host build draws with no embedded device config's limits - and nothing to
     decide, so it passes and writes no plan.
 
     The target's limits come from the one settings resolution, which is the same
     one the bundle is generated from: the check is told the project and the
-    build, and reads the board and the profile itself, so the profile, the SDK
-    settings and the flash layout always describe one board.
+    build, and reads the embedded device config and the profile itself, so the profile, the SDK
+    settings and the flash layout always describe one embedded device config.
 
     The resolved plan is written beside the build's metadata, and the generator
     carries it into the bundle.
     """
-    if not request.board or request.project_root is None:
+    if not request.embedded_device or request.project_root is None:
         return 0
     resolved_plan_path(request).parent.mkdir(parents=True, exist_ok=True)
     command = capability_check_command(request)
@@ -1745,10 +1747,10 @@ def generator_command(request: BuildRequest) -> List[str]:
         # The target the build chose by name; the bundle carries it as constants
         # beside the logging section.
         command += ["--build-target", request.build_target]
-    if request.board:
+    if request.embedded_device:
         # The plan the check resolved for that target, which only a build that
-        # names a board has: the check ran above and has just written it. A
-        # host build names no plan, so a plan an earlier embedded build left
+        # names an embedded device config has: the check ran above and has just written it. A
+        # host build names no plan, so a plan an earlier embedded device build left
         # behind never reaches it. The bundle carries the plan and generates
         # code for the project shaders it keeps.
         command += [
@@ -1991,10 +1993,10 @@ def factory_partition(partition_table: Path) -> Optional[int]:
     return None
 
 
-def report_embedded_size(
+def report_embedded_device_size(
     request: BuildRequest, elf_path: Path, partition_table: Path
 ) -> int:
-    """Prints the embedded image's flash and RAM cost, and enforces the budget.
+    """Prints the embedded device image's flash and RAM cost, and enforces the budget.
 
     The flash budget is a share of the factory partition the build declares, so
     a layout change moves it: a budget fixed by hand could sit above the very
@@ -2009,27 +2011,27 @@ def report_embedded_size(
     Returns 1 when either budget is exceeded, 0 otherwise (including when the
     `size` tool is missing: a missing tool must not fail a build).
     """
-    size_tool = find_embedded_size_tool(request.target)
+    size_tool = find_embedded_device_size_tool(request.target)
     if size_tool is None:
         print(
-            "embedded size report skipped: no riscv32/xtensa `size` tool found",
+            "embedded device size report skipped: no riscv32/xtensa `size` tool found",
             file=sys.stderr,
         )
         return 0
-    sections = embedded_size_sections(elf_path, size_tool)
+    sections = embedded_device_size_sections(elf_path, size_tool)
     if sections is None:
         print(
-            f"embedded size report skipped: `{size_tool}` could not read "
+            f"embedded device size report skipped: `{size_tool}` could not read "
             f"{elf_path.name}",
             file=sys.stderr,
         )
         return 0
-    budget = dict(EMBEDDED_SIZE_BUDGET)
+    budget = dict(EMBEDDED_DEVICE_SIZE_BUDGET)
     notes = {"flash_bytes": "", "ram_bytes": ""}
     room = factory_partition(partition_table)
     if room is None:
         print(
-            "embedded flash budget: no partition table in the bundle, falling "
+            "embedded device flash budget: no partition table in the bundle, falling "
             f"back to {human_readable_size(budget['flash_bytes'])}",
             file=sys.stderr,
         )
@@ -2040,7 +2042,7 @@ def report_embedded_size(
             f"{human_readable_size(room)} factory partition"
         )
     print()
-    print(f"embedded size: {request.build_binary_name}.elf")
+    print(f"embedded device size: {request.build_binary_name}.elf")
     for key, label in (("flash_bytes", "flash image"), ("ram_bytes", "internal RAM")):
         print(
             f"  {label:<13} {human_readable_size(sections[key]):>10}  "
@@ -2049,7 +2051,7 @@ def report_embedded_size(
     over = [key for key in budget if sections[key] > budget[key]]
     if over:
         print(
-            "error: the embedded image exceeds its size budget in: "
+            "error: the embedded device image exceeds its size budget in: "
             + ", ".join(f"{key}{notes[key]}" for key in over)
             + "; nothing was copied to the output folder",
             file=sys.stderr,
@@ -2058,8 +2060,8 @@ def report_embedded_size(
     return 0
 
 
-def find_embedded_size_tool(target: Optional[str]) -> Optional[str]:
-    """The `size` tool for an embedded target, from PATH or the Espressif tools."""
+def find_embedded_device_size_tool(target: Optional[str]) -> Optional[str]:
+    """The `size` tool for an embedded device target, from PATH or the Espressif tools."""
     prefix = "xtensa" if (target or "").startswith("xtensa") else "riscv32"
     tool_name = f"{prefix}-esp-elf-size"
     found = shutil.which(tool_name)
@@ -2074,7 +2076,7 @@ def find_embedded_size_tool(target: Optional[str]) -> Optional[str]:
     return str(candidates[0]) if candidates else None
 
 
-def embedded_size_sections(elf_path: Path, size_tool: str) -> Optional[dict]:
+def embedded_device_size_sections(elf_path: Path, size_tool: str) -> Optional[dict]:
     """Sums the loaded flash image and internal RAM from `size -A`."""
     completed = subprocess.run(
         [size_tool, "-A", str(elf_path)], capture_output=True, text=True
@@ -2104,7 +2106,7 @@ def embedded_size_sections(elf_path: Path, size_tool: str) -> Optional[dict]:
 def cargo_command(request: BuildRequest) -> List[str]:
     """The `cargo build` a request runs, before the build's own extra flags."""
     command = ["cargo"]
-    if is_embedded_target(request.target):
+    if is_embedded_device_target(request.target):
         command.append("+esp")
     return command + [
         "build",
@@ -2127,7 +2129,7 @@ def shipping_rustflags(request: BuildRequest) -> str:
     host_triple = host_target_triple() or ""
     if (
         request.shipping
-        and not is_embedded_target(request.target)
+        and not is_embedded_device_target(request.target)
         and host_triple.endswith(WINDOWS_MSVC_TRIPLE_SUFFIX)
     ):
         return STATIC_C_RUNTIME_RUSTFLAGS
@@ -2136,8 +2138,8 @@ def shipping_rustflags(request: BuildRequest) -> str:
 
 def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
     """Runs the release profile build with the workspace's `RUSTFLAGS` replaced."""
-    embedded_target = is_embedded_target(request.target)
-    # An embedded build runs in the frontend's own workspace, which excludes it
+    embedded_device_target = is_embedded_device_target(request.target)
+    # An embedded device build runs in the frontend's own workspace, which excludes it
     # from `modules/`: `-p` cannot name an excluded package from the host root.
     build_directory = cargo_build_directory(request)
     rustflags = shipping_rustflags(request)
@@ -2151,12 +2153,12 @@ def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
     environment = dict(os.environ, RUSTFLAGS=rustflags)
     if request.target_directory is not None:
         environment["CARGO_TARGET_DIR"] = str(request.target_directory)
-    if embedded_target:
-        # No installed toolchain ships an embedded std, so it is built from
+    if embedded_device_target:
+        # No installed toolchain ships an embedded device std, so it is built from
         # source: `+esp` is the espup toolchain, which carries the target.
-        print(f"  embedded target: {request.target} (std built from source)")
+        print(f"  embedded device target: {request.target} (std built from source)")
         environment.update(
-            embedded_cargo_environment(
+            embedded_device_cargo_environment(
                 request.repository_root,
                 request.target,
                 request.target_directory,
@@ -2170,15 +2172,15 @@ def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
 
 def cargo_build_directory(request: BuildRequest) -> Path:
     """The folder the cargo build runs in."""
-    if is_embedded_target(request.target):
-        return embedded_crate_directory(request.repository_root)
+    if is_embedded_device_target(request.target):
+        return embedded_device_crate_directory(request.repository_root)
     return request.workspace_directory
 
 
 def cargo_build_command(request: BuildRequest) -> List[str]:
-    """The cargo command a build runs, with the embedded std flag added."""
+    """The cargo command a build runs, with the embedded device std flag added."""
     command = cargo_command(request)
-    if is_embedded_target(request.target):
+    if is_embedded_device_target(request.target):
         command.append("-Zbuild-std=std,panic_abort")
     return command
 
@@ -2186,19 +2188,19 @@ def cargo_build_command(request: BuildRequest) -> List[str]:
 def cargo_print_environment(request: BuildRequest) -> Dict[str, str]:
     """The variables the cargo step adds, without preparing anything on disk.
 
-    `--print-command` must not write the ESP-IDF overlay or drop another
-    board's builds the way a real build does, so this repeats only the
-    variables and leaves the files for the build itself. A board's chip and
-    sdkconfig path are read from the same places the build reads them.
+    `--print-command` must not write the ESP-IDF overlay or discard another
+    embedded device's build outputs the way a real build does, so this repeats only the
+    variables and leaves the files for the build itself. An embedded device's chip and the
+    config's sdkconfig path are read from the same places the build reads them.
     """
     environment: Dict[str, str] = {"RUSTFLAGS": shipping_rustflags(request)}
     if request.target_directory is not None:
         environment["CARGO_TARGET_DIR"] = str(request.target_directory)
-    if is_embedded_target(request.target):
-        board = embedded_board()
-        if board:
-            environment[EMBEDDED_BOARD_ENV] = board
-        identity = board_identity(request.repository_root, board)
+    if is_embedded_device_target(request.target):
+        embedded_device = embedded_device_config()
+        if embedded_device:
+            environment[EMBEDDED_DEVICE_CONFIG_ENV] = embedded_device
+        identity = embedded_device_identity(request.repository_root, embedded_device)
         mcu = identity.get("chip") if identity.get("triple") == request.target else None
         if mcu:
             environment["MCU"] = mcu
@@ -2216,7 +2218,7 @@ def build_command_steps(request: BuildRequest) -> List[CommandStep]:
     """Every command a build runs, in order, for `--print-command`."""
     steps: List[CommandStep] = []
     if request.shipping:
-        if request.board:
+        if request.embedded_device:
             steps.append(
                 CommandStep(
                     "Check that the target can draw what the project uses.",
@@ -2270,8 +2272,8 @@ def copy_and_prune_artifacts(
         request.profile_name,
         request.target,
         partition_csv=(
-            embedded_partition_csv(request.repository_root)
-            if is_embedded_target(request.target)
+            embedded_device_partition_csv(request.repository_root)
+            if is_embedded_device_target(request.target)
             else None
         ),
     )
@@ -2317,7 +2319,7 @@ def resolved_build_target(
     """The build `name` describes, as the settings resolver reports it.
 
     The resolver is the one reader of a project's settings, so the build takes
-    the target's board and triple from it instead of a map of its own.
+    the target's embedded device config and triple from it instead of a map of its own.
     """
     try:
         report = settings_tool.resolve_build(repository_root, project_root, name)
@@ -2325,54 +2327,54 @@ def resolved_build_target(
         raise BuildRequestError(str(error)) from error
     return {
         "name": name,
-        "board": report.get("board"),
+        "embedded_device": report.get("embedded_device"),
         "triple": report.get("triple"),
         "chip": report.get("chip"),
         "flash_use_limit_percent": report.get("flash_use_limit_percent"),
     }
 
 
-def discard_hand_set_board() -> None:
-    """Drops a `PILL_EMBEDDED_BOARD` a person set by hand, and says so.
+def discard_hand_set_embedded_device_config() -> None:
+    """Drops a `PILL_EMBEDDED_DEVICE_CONFIG` a person set by hand, and says so.
 
-    The board comes from the build target's `device.board` alone. The
-    variable is how the build hands that board to the project's own build
-    script, and a value left in a shell would build one board's image with
-    another board's settings and pins.
+    The embedded device config comes from the build target's `device.embedded_device` alone. The
+    variable is how the build hands that embedded device config to the project's own build
+    script, and a value left in a shell would build one embedded device's image with
+    another embedded device's settings and pins.
     """
-    named = os.environ.get(EMBEDDED_BOARD_ENV, "").strip()
-    if named and named != _board_written_by_build:
+    named = os.environ.get(EMBEDDED_DEVICE_CONFIG_ENV, "").strip()
+    if named and named != _embedded_device_config_written_by_build:
         print(
-            f"  board: ignoring {EMBEDDED_BOARD_ENV}={named}; a build target's "
-            "`device.board` names the board"
+            f"  embedded_device: ignoring {EMBEDDED_DEVICE_CONFIG_ENV}={named}; a build target's "
+            "`device.embedded_device` names the embedded device config"
         )
-        os.environ.pop(EMBEDDED_BOARD_ENV, None)
+        os.environ.pop(EMBEDDED_DEVICE_CONFIG_ENV, None)
 
 
 def report_replaced_mcu(mcu: str) -> None:
-    """Says so when the board's chip replaces a different `MCU` in the
+    """Says so when the embedded device's chip replaces a different `MCU` in the
     environment, which ESP-IDF's tools would otherwise build for.
     """
     named = os.environ.get("MCU", "").strip()
     if named and named != mcu:
-        print(f"  chip: ignoring MCU={named}; the board builds for {mcu}")
+        print(f"  chip: ignoring MCU={named}; the embedded device builds for {mcu}")
 
 
-def select_board(selected: Dict[str, object]) -> None:
-    """Points the build at the board a target names.
+def select_embedded_device_config(selected: Dict[str, object]) -> None:
+    """Points the build at the embedded device config a target names.
 
-    A target's board is the folder under
-    `modules/frontends/pill_embedded/res/board_configs/` whose `sdk_config` and
+    A target's embedded device config is the folder under
+    `modules/frontends/pill_embedded/res/embedded_device_configs/` whose `sdk_config` and
     layout the image is built with, and whose name reaches the project's own
-    build script as `PILL_EMBEDDED_BOARD` - that is how the project knows which
+    build script as `PILL_EMBEDDED_DEVICE_CONFIG` - that is how the project knows which
     pins its panel is wired to.
     """
-    global _board_written_by_build
-    board = selected.get("board")
-    if not isinstance(board, str) or not board.strip():
+    global _embedded_device_config_written_by_build
+    embedded_device = selected.get("embedded_device")
+    if not isinstance(embedded_device, str) or not embedded_device.strip():
         return
-    _board_written_by_build = board.strip()
-    os.environ[EMBEDDED_BOARD_ENV] = _board_written_by_build
+    _embedded_device_config_written_by_build = embedded_device.strip()
+    os.environ[EMBEDDED_DEVICE_CONFIG_ENV] = _embedded_device_config_written_by_build
 
 
 def replace_target_argument(arguments: List[str], target: Optional[str]) -> List[str]:
@@ -2407,10 +2409,10 @@ def write_license_notices(
     """
     if completed.returncode != 0 or not request.shipping:
         return []
-    # The manifest of the package that became the binary: the embedded
-    # frontend's own workspace for an embedded build, the host's otherwise.
-    if is_embedded_target(request.target):
-        manifest = embedded_crate_directory(request.repository_root) / "Cargo.toml"
+    # The manifest of the package that became the binary: the embedded device
+    # frontend's own workspace for an embedded device build, the host's otherwise.
+    if is_embedded_device_target(request.target):
+        manifest = embedded_device_crate_directory(request.repository_root) / "Cargo.toml"
     else:
         manifest = (
             request.workspace_directory / "frontends" / "pill_standalone" / "Cargo.toml"
@@ -2526,10 +2528,10 @@ def analyze_size(
     """Optionally deep-dives into what makes up the executable."""
     if not request.analyze_size or completed.returncode != 0:
         return
-    if is_embedded_target(request.target):
+    if is_embedded_device_target(request.target):
         print(
             f"{ANALYZE_SIZE_FLAG} skipped: the analysis reads PE sections, and the "
-            "embedded ELF gets its own section report with the size baseline.",
+            "embedded device ELF gets its own section report with the size baseline.",
             file=sys.stderr,
         )
         return
@@ -2569,7 +2571,7 @@ def main(argv=None, print_command: bool = False) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
         request = resolve_build_request(arguments)
-        if is_embedded_target(request.target):
+        if is_embedded_device_target(request.target):
             require_esp_idf_environment(request.target)
     except BuildRequestError as error:
         print(f"error: {error}", file=sys.stderr)
@@ -2594,16 +2596,16 @@ def main(argv=None, print_command: bool = False) -> int:
 
     completed = run_cargo(request)
 
-    # An embedded image is measured where cargo left it, before the copy: an
+    # An embedded device image is measured where cargo left it, before the copy: an
     # image over its budget must not land in the output folder, where it
     # looks like a finished build and could be flashed.
-    if completed.returncode == 0 and is_embedded_target(request.target):
+    if completed.returncode == 0 and is_embedded_device_target(request.target):
         release_directory = (
             request.target_directory / request.target / request.profile_name
         )
-        image = release_directory / EMBEDDED_BINARY_NAME
+        image = release_directory / EMBEDDED_DEVICE_BINARY_NAME
         if image.is_file():
-            over_budget = report_embedded_size(
+            over_budget = report_embedded_device_size(
                 request, image, release_directory / "partition-table.bin"
             )
             if over_budget != 0:

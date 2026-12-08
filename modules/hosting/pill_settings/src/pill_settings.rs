@@ -48,7 +48,7 @@ use std::path::PathBuf;
 /// it is run from outside one.
 ///
 /// A tool started from any folder - a build, a test - finds the same
-/// declarations and the same board folders, so none of them needs to know where
+/// declarations and the same embedded device config folders, so none of them needs to know where
 /// it was started.
 ///
 /// # Errors

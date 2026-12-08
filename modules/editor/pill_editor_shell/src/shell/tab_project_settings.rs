@@ -60,7 +60,7 @@ pub fn project_settings_tab(
         // Step 1: the layer an edit lands in, picked once for every row.
         let layer = layer_picker(ui, view, directory.as_str());
         // Step 3: the targets the picked file holds, and the controls that add,
-        // rename, delete and point one at a board.
+        // rename, delete and point one at an embedded device config.
         build_targets_section(ui, view, &layer, directory.as_str(), pending);
         // Step 4: what each glyph means, once, above the rows that use them.
         ui.horizontal_wrapped(|ui| {
@@ -69,9 +69,9 @@ pub fn project_settings_tab(
                 project_settings::SettingProvenance::Project,
                 project_settings::SettingProvenance::Local,
                 project_settings::SettingProvenance::Environment,
-                // A board's and a target's own values carry the name that set
+                // An embedded device config's and a target's own values carry the name that set
                 // them, so these two stand for every row of their kind.
-                project_settings::SettingProvenance::Board("the board".to_string()),
+                project_settings::SettingProvenance::EmbeddedDevice("the embedded device".to_string()),
                 project_settings::SettingProvenance::Target("the target".to_string()),
             ] {
                 ui.label(egui::RichText::new(provenance.icon()).weak());
@@ -142,7 +142,7 @@ pub fn layer_picker(
 }
 
 /// Draws the build targets the picked file holds, one block per frontend: one
-/// row per target with its board picker and its rename and delete controls,
+/// row per target with its embedded device config picker and its rename and delete controls,
 /// then a name field that adds another.
 ///
 /// Every control queues a command against the picked layer's file, so the same
@@ -158,7 +158,7 @@ pub fn build_targets_section(
     ui.separator();
     ui.strong("Build targets");
     ui.weak(format!(
-        "Add, rename, delete and point a target at a board, in {}.",
+        "Add, rename, delete and point a target at an embedded device config, in {}.",
         layer.file.name()
     ));
     for frontend in pill_engine::settings::Frontend::ALL {
@@ -181,7 +181,7 @@ pub fn build_targets_section(
     }
 }
 
-/// Draws one target: its name, its board when it is an embedded one, and the
+/// Draws one target: its name, its embedded device config when it is an embedded device target, and the
 /// controls that rename and delete it.
 pub fn build_target_row(
     ui: &mut egui::Ui,
@@ -195,43 +195,53 @@ pub fn build_target_row(
     let local = layer.file == project_settings::SettingsFile::Local;
     ui.horizontal(|ui| {
         ui.label(format!("  {target}"));
-        if frontend == pill_engine::settings::Frontend::Embedded.as_str() {
+        if frontend == pill_engine::settings::Frontend::EmbeddedDevice.as_str() {
             let current = view
                 .target_layer(layer.file, frontend, target)
-                .and_then(|layer| layer.board.clone());
+                .and_then(|layer| layer.embedded_device.clone());
             let mut chosen = current.clone();
             egui::ComboBox::from_id_salt((
-                "target_board",
+                "target_embedded_device_config",
                 directory,
                 layer.file.name(),
                 frontend,
                 target,
             ))
-            .selected_text(current.clone().unwrap_or_else(|| "no board".to_string()))
+            .selected_text(
+                current
+                    .clone()
+                    .unwrap_or_else(|| "no embedded device config".to_string()),
+            )
             .show_ui(ui, |ui| {
-                if ui.selectable_label(current.is_none(), "no board").clicked() {
+                if ui
+                    .selectable_label(current.is_none(), "no embedded device config")
+                    .clicked()
+                {
                     chosen = None;
                 }
-                for board in &view.boards {
+                for embedded_device in &view.embedded_device_configs {
                     if ui
-                        .selectable_label(current.as_deref() == Some(board.as_str()), board)
+                        .selectable_label(
+                            current.as_deref() == Some(embedded_device.as_str()),
+                            embedded_device,
+                        )
                         .clicked()
                     {
-                        chosen = Some(board.clone());
+                        chosen = Some(embedded_device.clone());
                     }
                 }
             });
             if chosen != current {
-                pending.push(vec![EditorCommand::SetBuildTargetBoard {
+                pending.push(vec![EditorCommand::SetBuildTargetEmbeddedDeviceConfig {
                     directory: directory.to_string(),
                     local,
                     frontend: frontend.to_string(),
                     name: target.to_string(),
-                    board: chosen.clone(),
+                    embedded_device: chosen.clone(),
                 }]);
             }
-            if view.boards.is_empty() {
-                ui.weak("no board folder");
+            if view.embedded_device_configs.is_empty() {
+                ui.weak("no embedded device config folder");
             }
         }
         // The rename buffer starts at the target's own name, so an untouched
@@ -340,10 +350,10 @@ pub fn project_setting_row(
             .clone()
     });
     row_in(ui, WIDE_ROW_LABEL_WIDTH, "", None, &mut |ui| {
-        // A capability of the board is the board's to state: the row shows it
+        // A capability of the embedded device is the embedded device config's to state: the row shows it
         // and offers no edit, because a file that wrote it would invent
         // hardware.
-        let editable = !row.board_only;
+        let editable = !row.embedded_device_only;
         let field = ui.add_enabled(
             editable,
             egui::TextEdit::singleline(&mut buffer).desired_width(120.0),
@@ -383,8 +393,8 @@ pub fn project_setting_row(
                 data.remove::<String>(buffer_id);
             });
         }
-        if row.board_only {
-            ui.weak("board only");
+        if row.embedded_device_only {
+            ui.weak("embedded device only");
         }
     });
     ui.data_mut(|data| {

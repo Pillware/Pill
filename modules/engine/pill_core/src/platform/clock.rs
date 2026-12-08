@@ -14,7 +14,7 @@
 //! `wasm32-unknown-unknown` those `std` versions panic, so that target uses
 //! `web-time` instead, which reads `performance.now()` and `Date.now()`.
 //!
-//! The embedded target has no time-zone database, so [`wall_clock`] returns
+//! The embedded device target has no time-zone database, so [`wall_clock`] returns
 //! UTC there. On every other target it returns the machine's local time.
 //!
 //! [`Instant`] is a newtype, not a re-export. Clippy's `disallowed-types` lint

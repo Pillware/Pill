@@ -12,77 +12,77 @@ engine:
 
 # The renderer's data crate and the renderer that draws with it. Which renderer
 # a build links is the module list's answer, so every build links the same pair;
-# the targets below say which board each one is for.
+# the targets below say which embedded device config each one is for.
 modules:
   pill_rendering:
     enabled: true
   pill_software_renderer:
     enabled: true
 
-# Every target builds the same cube; they differ in the board and in the values
+# Every target builds the same cube; they differ in the embedded device config and in the values
 # the renderer draws with, which makes a flat-against-Gouraud comparison one
-# build apart. `device.board` names the folder under
-# `modules/frontends/pill_embedded/res/board_configs/` whose settings and
-# `board.yaml` the build reads, and `build.rs` reads the same name for the
-# pins; an embedded target always names one. `c6_gouraud` and `c6_strips` build
+# build apart. `device.embedded_device` names the folder under
+# `modules/frontends/pill_embedded/res/embedded_device_configs/` whose settings and
+# `embedded_device.yaml` the build reads, and `build.rs` reads the same name for the
+# pins; an embedded device target always names one. `esp32_c6_gouraud` and `esp32_c6_strips` build
 # the DevKitC with one value changed. The display is 240x280, so every target
-# raises the renderer's largest surface from the 240x240 the board assumes.
+# raises the renderer's largest surface from the 240x240 the embedded device assumes.
 build_target_overrides:
-  embedded:
+  embedded_device:
     targets:
-      c6:
+      esp32_c6:
         device:
-          board: esp32_c6_devkitc_1_n8
+          embedded_device: esp32_c6_devkitc_1_n8
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]
       # Seeed's XIAO ESP32C6: 4 MB of flash and the display on the D pads. The
-      # board folder carries those differences and the pins `build.rs` picks.
-      c6_xiao:
+      # embedded device config folder carries those differences and the pins `build.rs` picks.
+      esp32_c6_xiao:
         device:
-          board: xiao_esp32c6
+          embedded_device: xiao_esp32c6
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]
-      c6_gouraud:
+      esp32_c6_gouraud:
         device:
-          board: esp32_c6_devkitc_1_n8
+          embedded_device: esp32_c6_devkitc_1_n8
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]
             default_tier: gouraud
-      # The same board handing the frame over in bands instead of whole, for the
+      # The same embedded device handing the frame over in bands instead of whole, for the
       # comparison against the whole-frame path.
-      c6_strips:
+      esp32_c6_strips:
         device:
-          board: esp32_c6_devkitc_1_n8
+          embedded_device: esp32_c6_devkitc_1_n8
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]
             double_buffering: internal_strips
-      # The S3 XIAO, with and without PSRAM. `s3` builds the `xiao_esp32s3`
+      # The S3 XIAO, with and without PSRAM. `esp32_s3` builds the `xiao_esp32s3`
       # folder, which leaves PSRAM off and carries no second buffer;
-      # `s3_psram` builds `xiao_esp32s3_psram`, which turns PSRAM on and carries
+      # `esp32_s3_psram` builds `xiao_esp32s3_psram`, which turns PSRAM on and carries
       # the second buffer that draws per pixel.
-      s3:
+      esp32_s3:
         device:
-          board: xiao_esp32s3
+          embedded_device: xiao_esp32s3
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]
-      s3_psram:
+      esp32_s3_psram:
         device:
-          board: xiao_esp32s3_psram
+          embedded_device: xiao_esp32s3_psram
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]
       # Seeed's XIAO ESP32S3: the same six `D` pads as the C6 XIAO, 8 MB of flash
-      # and PSRAM. The board folder carries the console move, the PSRAM settings
+      # and PSRAM. The embedded device config folder carries the console move, the PSRAM settings
       # and the partition layout. Its PSRAM profile draws a whole frame rather
-      # than bands, so this builds the same image as `s3_psram`.
-      s3_xiao:
+      # than bands, so this builds the same image as `esp32_s3_psram`.
+      esp32_s3_xiao:
         device:
-          board: xiao_esp32s3_psram
+          embedded_device: xiao_esp32s3_psram
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]

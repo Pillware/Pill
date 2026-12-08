@@ -488,7 +488,7 @@ impl SceneRasterizer {
     /// The plan decides two things the renderer must not decide for itself:
     /// the profile the target offered, which caps every tier request, and the
     /// tier each material draws at. The profile arrives with the target's own
-    /// limits already applied, so a board's override is followed instead of the
+    /// limits already applied, so an embedded device config's override is followed instead of the
     /// profile as shipped. A renderer given no plan keeps drawing at its own
     /// tier, which is what a host without a target does.
     pub fn set_plan(&mut self, plan: &pill_software_renderer_profile::ResolvedPlan) {
@@ -511,7 +511,7 @@ impl SceneRasterizer {
     ///
     /// A target whose bundle names a profile sets it here even when no
     /// capability check produced a plan, so a material with no tier of its own
-    /// still draws at the tier the board declares.
+    /// still draws at the tier the embedded device config declares.
     pub fn set_profile(&mut self, profile: RenderProfile) {
         self.profile = Some(profile);
     }
@@ -527,8 +527,8 @@ impl SceneRasterizer {
                 .map(|(_, tier)| *tier)
         });
         // A planned tier is the check's answer for this material, so the
-        // renderer's own tier does not lower it again. That is what lets a
-        // board whose default is flat draw, say, Gouraud for the one material
+        // renderer's own tier does not lower it again. That is what lets an
+        // embedded device whose default is flat draw, say, Gouraud for the one material
         // the check planned higher.
         if let Some(planned_tier) = planned_tier {
             return match &self.profile {

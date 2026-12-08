@@ -80,7 +80,7 @@ def build_extension_tree(root: Path) -> None:
     (root / "audio" / "examples" / "not_a_project").mkdir()
     (root / "spline").mkdir()
     (root / "empty" / "examples").mkdir(parents=True)
-    grouped_example = root / "rendering" / "embedded" / "examples" / "preview"
+    grouped_example = root / "rendering" / "embedded_device" / "examples" / "preview"
     grouped_example.mkdir(parents=True)
     project_settings_yaml(grouped_example).write_text('name: "Preview"\n', encoding="utf-8")
 
@@ -96,7 +96,7 @@ def check_extension_glob(failures: list[str]) -> None:
             discovered
             == [
                 root / "audio" / "examples" / "demo",
-                root / "rendering" / "embedded" / "examples" / "preview",
+                root / "rendering" / "embedded_device" / "examples" / "preview",
             ],
             f"the glob finds exactly the shipped examples, got {discovered}",
             failures,
@@ -145,7 +145,7 @@ def build_extension_folder_tree(root: Path) -> None:
     """A tree of extension folders: one directly under the root, one inside a
     group folder, and a bookkeeping folder at each level."""
     (root / "audio" / "modules" / "runtime").mkdir(parents=True)
-    (root / "rendering" / "embedded" / "modules" / "runtime").mkdir(parents=True)
+    (root / "rendering" / "embedded_device" / "modules" / "runtime").mkdir(parents=True)
     (root / "rendering" / "_hidden" / "modules" / "runtime").mkdir(parents=True)
     (root / "_anchor" / "group" / "modules" / "runtime").mkdir(parents=True)
 
@@ -158,7 +158,7 @@ def check_extension_folders(failures: list[str]) -> None:
 
         discovered = extension_folders(root)
         check(
-            discovered == [root / "audio", root / "rendering" / "embedded"],
+            discovered == [root / "audio", root / "rendering" / "embedded_device"],
             f"an extension folder and a group's child are found, got {discovered}",
             failures,
         )

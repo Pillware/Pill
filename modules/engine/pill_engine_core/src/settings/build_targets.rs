@@ -11,7 +11,7 @@
 //! - Names a build ([`BuildTargetId`]): a frontend, plus the target's name when
 //!   one is selected. The spelling is `<frontend>` or `<frontend>.<name>`.
 //! - Reads the `device:` entry ([`DeviceSettings`]) that a device build writes.
-//!   That entry picks the board folder the build resolves against.
+//!   That entry picks the embedded device config folder the build resolves against.
 //!
 //! # Design
 //!
@@ -26,8 +26,8 @@
 //! give one thing two spellings, such as a top-level `targets:`.
 //!
 //! Nothing here reads a file: a caller hands in the parsed YAML. The lookup
-//! that turns `device.board` into a document lives in the host, because the
-//! host knows where the engine's board folders are.
+//! that turns `device.embedded_device` into a document lives in the host, because the
+//! host knows where the engine's embedded device config folders are.
 
 // Standard library
 use std::fmt;
@@ -46,7 +46,7 @@ pub const BUILD_TARGET_OVERRIDES_KEY: &str = "build_target_overrides";
 /// top-level `targets:` is refused.
 pub const LEGACY_TARGETS_KEY: &str = "targets";
 
-/// The entry a device build writes to name its board.
+/// The entry a device build writes to name its embedded device config.
 pub const DEVICE_ENTRY: &str = "device";
 
 /// The two keys a frontend section holds.
@@ -67,13 +67,17 @@ pub enum Frontend {
     Standalone,
     /// A WebAssembly module and the page that loads it.
     Web,
-    /// An ESP-IDF image for a board.
-    Embedded,
+    /// An ESP-IDF image for an embedded device.
+    EmbeddedDevice,
 }
 
 impl Frontend {
     /// Every frontend, in the order a generated settings file lists them.
-    pub const ALL: [Frontend; 3] = [Frontend::Standalone, Frontend::Web, Frontend::Embedded];
+    pub const ALL: [Frontend; 3] = [
+        Frontend::Standalone,
+        Frontend::Web,
+        Frontend::EmbeddedDevice,
+    ];
 
     /// The frontend's name, which is also its key under
     /// `build_target_overrides:`.
@@ -81,7 +85,7 @@ impl Frontend {
         match self {
             Frontend::Standalone => "standalone",
             Frontend::Web => "web",
-            Frontend::Embedded => "embedded",
+            Frontend::EmbeddedDevice => "embedded_device",
         }
     }
 
@@ -141,7 +145,7 @@ impl BuildTargetId {
                  one of them followed by `.<target>`",
                 Frontend::Standalone.as_str(),
                 Frontend::Web.as_str(),
-                Frontend::Embedded.as_str()
+                Frontend::EmbeddedDevice.as_str()
             ));
         };
         let name = match target_name {
@@ -195,18 +199,18 @@ impl fmt::Display for BuildTargetId {
 // DeviceSettings
 // =============================================================================
 
-/// The `device:` entry: which board a device build is for, and how full its
+/// The `device:` entry: which embedded device a device build is for, and how full its
 /// flash may get.
 ///
 /// Only a device build writes one, and only under
-/// `build_target_overrides.embedded`, so a host build cannot name a board the
+/// `build_target_overrides.embedded_device`, so a host build cannot name an embedded device config the
 /// build would never read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceSettings {
-    /// The board folder under `modules/frontends/pill_embedded/res/board_configs/`
+    /// The embedded device config folder under `modules/frontends/pill_embedded/res/embedded_device_configs/`
     /// whose settings this build resolves with.
-    board: Option<String>,
-    /// The percentage of the board's flash the image may fill before the build
+    embedded_device: Option<String>,
+    /// The percentage of the embedded device's flash the image may fill before the build
     /// fails.
     flash_use_limit_percent: Option<u8>,
 }
@@ -216,9 +220,9 @@ impl DeviceSettings {
     /// shipping build enforces.
     pub const DEFAULT_FLASH_USE_LIMIT_PERCENT: u8 = 90;
 
-    /// The board this build is for, when it names one.
-    pub fn board(&self) -> Option<&str> {
-        self.board.as_deref()
+    /// The embedded device config this build is for, when it names one.
+    pub fn embedded_device(&self) -> Option<&str> {
+        self.embedded_device.as_deref()
     }
 
     /// The flash limit this build applies: the project's, or the default.
@@ -229,7 +233,7 @@ impl DeviceSettings {
 
     /// Whether this entry sets anything.
     pub fn is_empty(&self) -> bool {
-        self.board.is_none() && self.flash_use_limit_percent.is_none()
+        self.embedded_device.is_none() && self.flash_use_limit_percent.is_none()
     }
 
     /// Reads one `device:` mapping.
@@ -239,7 +243,7 @@ impl DeviceSettings {
     ) -> Result<Self, SettingsDocumentError> {
         let serde_norway::Value::Mapping(mapping) = value else {
             return Err(SettingsDocumentError::new(format!(
-                "{path}: `{DEVICE_ENTRY}:` must be a mapping of `board:` and \
+                "{path}: `{DEVICE_ENTRY}:` must be a mapping of `embedded_device:` and \
                  `flash_use_limit_percent:`"
             )));
         };
@@ -251,18 +255,18 @@ impl DeviceSettings {
                 )));
             };
             match key.as_str() {
-                "board" => {
-                    let serde_norway::Value::String(board) = item else {
+                "embedded_device" => {
+                    let serde_norway::Value::String(embedded_device) = item else {
                         return Err(SettingsDocumentError::new(format!(
-                            "{path}.{DEVICE_ENTRY}.board: must be the name of a board folder"
+                            "{path}.{DEVICE_ENTRY}.embedded_device: must be the name of an embedded device config folder"
                         )));
                     };
-                    if board.trim().is_empty() {
+                    if embedded_device.trim().is_empty() {
                         return Err(SettingsDocumentError::new(format!(
-                            "{path}.{DEVICE_ENTRY}.board: names no board"
+                            "{path}.{DEVICE_ENTRY}.embedded_device: names no embedded device config"
                         )));
                     }
-                    device.board = Some(board);
+                    device.embedded_device = Some(embedded_device);
                 }
                 "flash_use_limit_percent" => {
                     let percent = match item {
@@ -280,7 +284,7 @@ impl DeviceSettings {
                 }
                 unknown => {
                     return Err(SettingsDocumentError::new(format!(
-                        "{path}.{DEVICE_ENTRY}.{unknown}: `{DEVICE_ENTRY}:` holds `board:` and \
+                        "{path}.{DEVICE_ENTRY}.{unknown}: `{DEVICE_ENTRY}:` holds `embedded_device:` and \
                          `flash_use_limit_percent:`"
                     )));
                 }
@@ -297,12 +301,12 @@ impl DeviceSettings {
 /// One layer a project writes for a frontend or a target.
 ///
 /// It holds the layer's settings, plus the `device:` entry a device build
-/// writes, which picks that build's board.
+/// writes, which picks that build's embedded device config.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Overlay {
     /// The settings this layer sets.
     settings: SettingsDocument,
-    /// The `device:` entry, which only an embedded overlay may write.
+    /// The `device:` entry, which only an embedded device config overlay may write.
     device: DeviceSettings,
 }
 
@@ -362,14 +366,14 @@ impl Overlay {
         }
         // Step 3: the `device:` entry, which only a device build reads.
         let device = match mapping.remove(serde_norway::Value::String(DEVICE_ENTRY.to_string())) {
-            Some(item) if frontend == Frontend::Embedded => {
+            Some(item) if frontend == Frontend::EmbeddedDevice => {
                 DeviceSettings::from_yaml_value(path, item)?
             }
             Some(_) => {
                 return Err(SettingsDocumentError::new(format!(
-                    "{path}.{DEVICE_ENTRY}: only an embedded build names a device; move it under \
+                    "{path}.{DEVICE_ENTRY}: only an embedded device build names a device; move it under \
                      `{BUILD_TARGET_OVERRIDES_KEY}.{}`",
-                    Frontend::Embedded.as_str()
+                    Frontend::EmbeddedDevice.as_str()
                 )));
             }
             None => DeviceSettings::default(),
@@ -549,36 +553,38 @@ impl BuildTargetOverrides {
         self.frontends.is_empty()
     }
 
-    /// The board the selected build uses.
+    /// The embedded device config the selected build uses.
     ///
     /// It comes from the target's own `device:` entry, or from the frontend's
-    /// shared `device:` entry when the target names no board.
-    pub fn board(&self, target: &BuildTargetId) -> Option<&str> {
-        if target.frontend() != Frontend::Embedded {
+    /// shared `device:` entry when the target names no embedded device config.
+    pub fn embedded_device(&self, target: &BuildTargetId) -> Option<&str> {
+        if target.frontend() != Frontend::EmbeddedDevice {
             return None;
         }
-        let overrides = self.frontend(Frontend::Embedded)?;
-        let target_board = target
+        let overrides = self.frontend(Frontend::EmbeddedDevice)?;
+        let target_embedded_device_config = target
             .name()
             .and_then(|name| overrides.target(name))
-            .and_then(|overlay| overlay.device().board());
-        target_board.or_else(|| overrides.general().device().board())
+            .and_then(|overlay| overlay.device().embedded_device());
+        target_embedded_device_config.or_else(|| overrides.general().device().embedded_device())
     }
 
     /// The flash limit the selected build applies.
     pub fn flash_use_limit_percent(&self, target: &BuildTargetId) -> u8 {
-        if target.frontend() != Frontend::Embedded {
+        if target.frontend() != Frontend::EmbeddedDevice {
             return DeviceSettings::DEFAULT_FLASH_USE_LIMIT_PERCENT;
         }
-        let target_flash_limit = self.frontend(Frontend::Embedded).and_then(|overrides| {
-            target
-                .name()
-                .and_then(|name| overrides.target(name))
-                .and_then(|overlay| overlay.device().flash_use_limit_percent)
-        });
+        let target_flash_limit = self
+            .frontend(Frontend::EmbeddedDevice)
+            .and_then(|overrides| {
+                target
+                    .name()
+                    .and_then(|name| overrides.target(name))
+                    .and_then(|overlay| overlay.device().flash_use_limit_percent)
+            });
         target_flash_limit
             .or_else(|| {
-                self.frontend(Frontend::Embedded)
+                self.frontend(Frontend::EmbeddedDevice)
                     .and_then(|overrides| overrides.general().device().flash_use_limit_percent)
             })
             .unwrap_or(DeviceSettings::DEFAULT_FLASH_USE_LIMIT_PERCENT)
@@ -607,7 +613,7 @@ impl BuildTargetOverrides {
                      `{}` or `{}`",
                     Frontend::Standalone.as_str(),
                     Frontend::Web.as_str(),
-                    Frontend::Embedded.as_str()
+                    Frontend::EmbeddedDevice.as_str()
                 )));
             };
             if overrides.frontend(frontend).is_some() {
@@ -690,7 +696,7 @@ impl ProjectSettingsDocument {
             return Err(SettingsDocumentError::new(format!(
                 "`{DEVICE_ENTRY}:` belongs under `{BUILD_TARGET_OVERRIDES_KEY}.{}`, beside the \
                  build it describes",
-                Frontend::Embedded.as_str()
+                Frontend::EmbeddedDevice.as_str()
             )));
         }
         let overrides = match mapping.remove(serde_norway::Value::String(
@@ -758,7 +764,7 @@ mod tests {
                 SettingDefault::List(&["flat"]),
                 "The tiers the hardware can shade.",
             )
-            .with_board_only()
+            .with_embedded_device_only()
             .with_timing(ApplyTiming::Build),
             SettingSpec::new(
                 "runtime",
@@ -788,13 +794,13 @@ mod tests {
         file: &ProjectSettingsDocument,
         local: Option<&ProjectSettingsDocument>,
         target: Option<&BuildTargetId>,
-        board_document: Option<(&str, &SettingsDocument)>,
+        embedded_device_document: Option<(&str, &SettingsDocument)>,
     ) -> ResolvedSettings {
         let layers = build_layers(BuildLayers {
             project: Some(file),
             local,
             target,
-            board: board_document,
+            embedded_device: embedded_device_document,
         });
         let schemas = [
             DeclaredSchema::Compiled(&RENDERER),
@@ -817,11 +823,13 @@ mod tests {
         ProjectSettingsDocument::from_yaml_text(text)
     }
 
-    /// A board folder's renderer document: the module body itself, without a
+    /// An embedded device config folder's renderer document: the module body itself, without a
     /// `modules:` wrapper.
-    fn board(text: &str) -> SettingsDocument {
-        let value: serde_norway::Value = serde_norway::from_str(text).expect("the board reads");
-        let settings = SettingsValue::from_yaml(value).expect("the board holds settings");
+    fn embedded_device(text: &str) -> SettingsDocument {
+        let value: serde_norway::Value =
+            serde_norway::from_str(text).expect("the embedded device config reads");
+        let settings =
+            SettingsValue::from_yaml(value).expect("the embedded device config holds settings");
         SettingsDocument::from_entries(vec![("pill_software_renderer".to_string(), settings)])
     }
 
@@ -833,7 +841,11 @@ mod tests {
         let error = project("build_target_overrides:\n  mobile:\n    general: {}\n")
             .expect_err("an unknown frontend");
         assert!(error.message.contains("mobile"), "{}", error.message);
-        assert!(error.message.contains("embedded"), "{}", error.message);
+        assert!(
+            error.message.contains("embedded_device"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -841,22 +853,22 @@ mod tests {
         let file = project(
             r#"
 build_target_overrides:
-  embedded:
+  embedded_device:
     general:
       modules:
         pill_software_renderer: { enabled: true }
     targets:
-      c6:
-        device: { board: esp32_c6_devkitc_1_n8 }
+      esp32_c6:
+        device: { embedded_device: esp32_c6_devkitc_1_n8 }
 "#,
         )
         .expect("a valid file");
-        let embedded_overrides = file
+        let embedded_device_overrides = file
             .overrides()
-            .frontend(Frontend::Embedded)
-            .expect("the embedded section");
-        assert!(!embedded_overrides.general().is_empty());
-        assert!(embedded_overrides.target("c6").is_some());
+            .frontend(Frontend::EmbeddedDevice)
+            .expect("the embedded device config section");
+        assert!(!embedded_device_overrides.general().is_empty());
+        assert!(embedded_device_overrides.target("esp32_c6").is_some());
 
         let error = project("build_target_overrides:\n  web:\n    settings: {}\n")
             .expect_err("an unknown section");
@@ -866,7 +878,7 @@ build_target_overrides:
 
     #[test]
     fn the_old_targets_key_is_refused_and_names_its_replacement() {
-        let error = project("targets:\n  c6:\n    board: esp32_c6_devkitc_1_n8\n")
+        let error = project("targets:\n  esp32_c6:\n    embedded_device: esp32_c6_devkitc_1_n8\n")
             .expect_err("the old shape");
         assert!(error.message.contains("targets"), "{}", error.message);
         assert!(
@@ -878,14 +890,19 @@ build_target_overrides:
 
     #[test]
     fn a_device_belongs_to_an_embedded_build_only() {
-        let error = project("device:\n  board: xiao_esp32c6\n").expect_err("a top-level device");
+        let error =
+            project("device:\n  embedded_device: xiao_esp32c6\n").expect_err("a top-level device");
         assert!(error.message.contains("device"), "{}", error.message);
-        assert!(error.message.contains("embedded"), "{}", error.message);
+        assert!(
+            error.message.contains("embedded_device"),
+            "{}",
+            error.message
+        );
 
         let standalone_error = project(
-            "build_target_overrides:\n  standalone:\n    general:\n      device: { board: xiao_esp32c6 }\n",
+            "build_target_overrides:\n  standalone:\n    general:\n      device: { embedded_device: xiao_esp32c6 }\n",
         )
-        .expect_err("a host build with a board");
+        .expect_err("a host build with an embedded device config");
         assert!(
             standalone_error
                 .message
@@ -895,33 +912,39 @@ build_target_overrides:
         );
 
         let file = project(
-            "build_target_overrides:\n  embedded:\n    general:\n      device:\n        board: xiao_esp32c6\n",
+            "build_target_overrides:\n  embedded_device:\n    general:\n      device:\n        embedded_device: xiao_esp32c6\n",
         )
-        .expect("an embedded device");
-        let c6 = BuildTargetId::parse("embedded.c6").expect("a build spelling");
-        assert_eq!(file.overrides().board(&c6), Some("xiao_esp32c6"));
+        .expect("an embedded device config");
+        let c6 = BuildTargetId::parse("embedded_device.esp32_c6").expect("a build spelling");
+        assert_eq!(file.overrides().embedded_device(&c6), Some("xiao_esp32c6"));
     }
 
     #[test]
-    fn a_targets_own_board_wins_over_its_frontends() {
+    fn a_targets_own_embedded_device_config_wins_over_its_frontends() {
         let file = project(
             r#"
 build_target_overrides:
-  embedded:
+  embedded_device:
     general:
-      device: { board: esp32_c6_devkitc_1_n8 }
+      device: { embedded_device: esp32_c6_devkitc_1_n8 }
     targets:
-      c6_xiao:
-        device: { board: xiao_esp32c6 }
+      esp32_c6_xiao:
+        device: { embedded_device: xiao_esp32c6 }
 "#,
         )
         .expect("a valid file");
-        let xiao = BuildTargetId::parse("embedded.c6_xiao").expect("a spelling");
-        let c6 = BuildTargetId::parse("embedded.c6").expect("a spelling");
-        assert_eq!(file.overrides().board(&xiao), Some("xiao_esp32c6"));
-        assert_eq!(file.overrides().board(&c6), Some("esp32_c6_devkitc_1_n8"));
+        let xiao = BuildTargetId::parse("embedded_device.esp32_c6_xiao").expect("a spelling");
+        let c6 = BuildTargetId::parse("embedded_device.esp32_c6").expect("a spelling");
+        assert_eq!(
+            file.overrides().embedded_device(&xiao),
+            Some("xiao_esp32c6")
+        );
+        assert_eq!(
+            file.overrides().embedded_device(&c6),
+            Some("esp32_c6_devkitc_1_n8")
+        );
         let standalone = BuildTargetId::parse("standalone").expect("a spelling");
-        assert_eq!(file.overrides().board(&standalone), None);
+        assert_eq!(file.overrides().embedded_device(&standalone), None);
     }
 
     #[test]
@@ -929,15 +952,15 @@ build_target_overrides:
         let file = project(
             r#"
 build_target_overrides:
-  embedded:
+  embedded_device:
     targets:
-      c6:
+      esp32_c6:
         device: { flash_use_limit_percent: 75 }
 "#,
         )
         .expect("a valid file");
-        let c6 = BuildTargetId::parse("embedded.c6").expect("a spelling");
-        let unknown_target = BuildTargetId::parse("embedded.other").expect("a spelling");
+        let c6 = BuildTargetId::parse("embedded_device.esp32_c6").expect("a spelling");
+        let unknown_target = BuildTargetId::parse("embedded_device.other").expect("a spelling");
         assert_eq!(file.overrides().flash_use_limit_percent(&c6), 75);
         assert_eq!(
             file.overrides().flash_use_limit_percent(&unknown_target),
@@ -945,7 +968,7 @@ build_target_overrides:
         );
 
         let error = project(
-            "build_target_overrides:\n  embedded:\n    general:\n      device: { flash_use_limit_percent: 120 }\n",
+            "build_target_overrides:\n  embedded_device:\n    general:\n      device: { flash_use_limit_percent: 120 }\n",
         )
         .expect_err("a limit over a hundred");
         assert!(
@@ -957,9 +980,10 @@ build_target_overrides:
 
     #[test]
     fn a_target_cannot_be_named_general() {
-        let error =
-            project("build_target_overrides:\n  embedded:\n    targets:\n      general: {}\n")
-                .expect_err("a target named general");
+        let error = project(
+            "build_target_overrides:\n  embedded_device:\n    targets:\n      general: {}\n",
+        )
+        .expect_err("a target named general");
         assert!(error.message.contains("general"), "{}", error.message);
     }
 
@@ -986,10 +1010,14 @@ build_target_overrides:
 
     #[test]
     fn a_build_is_spelled_frontend_or_frontend_dot_name() {
-        let embedded = BuildTargetId::parse("embedded.c6_gouraud").expect("a named target");
-        assert_eq!(embedded.frontend(), Frontend::Embedded);
-        assert_eq!(embedded.name(), Some("c6_gouraud"));
-        assert_eq!(embedded.to_string(), "embedded.c6_gouraud");
+        let embedded_device =
+            BuildTargetId::parse("embedded_device.esp32_c6_gouraud").expect("a named target");
+        assert_eq!(embedded_device.frontend(), Frontend::EmbeddedDevice);
+        assert_eq!(embedded_device.name(), Some("esp32_c6_gouraud"));
+        assert_eq!(
+            embedded_device.to_string(),
+            "embedded_device.esp32_c6_gouraud"
+        );
 
         let standalone = BuildTargetId::parse("standalone").expect("a frontend alone");
         assert_eq!(standalone.name(), None);
@@ -1002,7 +1030,10 @@ build_target_overrides:
             BuildTargetId::parse("web.general").is_err(),
             "general is the shared section"
         );
-        assert!(BuildTargetId::parse("embedded.").is_err(), "an empty name");
+        assert!(
+            BuildTargetId::parse("embedded_device.").is_err(),
+            "an empty name"
+        );
     }
 
     #[test]
@@ -1014,33 +1045,33 @@ modules:
     enabled: true
     max_resolution: [240, 240]
 build_target_overrides:
-  embedded:
+  embedded_device:
     general:
       modules:
         pill_software_renderer:
           max_resolution: [240, 280]
     targets:
-      c6_gouraud:
+      esp32_c6_gouraud:
         modules:
           pill_software_renderer:
             default_tier: gouraud
 "#,
         )
         .expect("a valid file");
-        let target = BuildTargetId::parse("embedded.c6_gouraud").expect("a spelling");
-        let board_document = board("tiers: [flat, gouraud]\n");
+        let target = BuildTargetId::parse("embedded_device.esp32_c6_gouraud").expect("a spelling");
+        let embedded_device_document = embedded_device("tiers: [flat, gouraud]\n");
         let resolved = resolve_build(
             &file,
             None,
             Some(&target),
-            Some(("esp32_c6_devkitc_1_n8", &board_document)),
+            Some(("esp32_c6_devkitc_1_n8", &embedded_device_document)),
         );
 
         assert_eq!(
             resolved.value("pill_software_renderer", "default_tier"),
             Some(&ResolvedValue {
                 value: SettingsValue::Text("gouraud".to_string()),
-                source: SettingSource::Target("embedded.c6_gouraud".to_string()),
+                source: SettingSource::Target("embedded_device.esp32_c6_gouraud".to_string()),
             }),
             "the target's tier wins over the declared default"
         );
@@ -1055,8 +1086,10 @@ build_target_overrides:
             resolved
                 .value("pill_software_renderer", "tiers")
                 .map(|value| value.source.clone()),
-            Some(SettingSource::Board("esp32_c6_devkitc_1_n8".to_string())),
-            "the board supplies the capability"
+            Some(SettingSource::EmbeddedDevice(
+                "esp32_c6_devkitc_1_n8".to_string()
+            )),
+            "the embedded device config supplies the capability"
         );
     }
 
@@ -1069,9 +1102,9 @@ modules:
     enabled: true
     default_tier: flat
 build_target_overrides:
-  embedded:
+  embedded_device:
     targets:
-      c6:
+      esp32_c6:
         modules:
           pill_software_renderer:
             default_tier: gouraud
@@ -1081,7 +1114,7 @@ build_target_overrides:
         let local = project(
             r#"
 build_target_overrides:
-  embedded:
+  embedded_device:
     general:
       modules:
         pill_software_renderer:
@@ -1089,7 +1122,7 @@ build_target_overrides:
 "#,
         )
         .expect("a valid local file");
-        let target = BuildTargetId::parse("embedded.c6").expect("a spelling");
+        let target = BuildTargetId::parse("embedded_device.esp32_c6").expect("a spelling");
 
         let shipping = resolve_build(&file, Some(&local), Some(&target), None);
         assert_eq!(
@@ -1115,7 +1148,9 @@ build_target_overrides:
             without_local
                 .value("pill_software_renderer", "default_tier")
                 .map(|value| value.source.clone()),
-            Some(SettingSource::Target("embedded.c6".to_string())),
+            Some(SettingSource::Target(
+                "embedded_device.esp32_c6".to_string()
+            )),
             "the project's own target applies without the local file"
         );
     }
@@ -1194,7 +1229,7 @@ build_target_overrides:
     }
 
     #[test]
-    fn a_capability_set_outside_a_board_is_reported_and_ignored() {
+    fn a_capability_set_outside_an_embedded_device_config_is_reported_and_ignored() {
         let file = project(
             r#"
 modules:
@@ -1228,16 +1263,16 @@ modules:
         let file = project(
             r#"
 build_target_overrides:
-  embedded:
+  embedded_device:
     targets:
-      c6:
+      esp32_c6:
         modules:
           pill_software_renderer:
             default_tierr: gouraud
 "#,
         )
         .expect("a valid file");
-        let target = BuildTargetId::parse("embedded.c6").expect("a spelling");
+        let target = BuildTargetId::parse("embedded_device.esp32_c6").expect("a spelling");
         let resolved = resolve_build(&file, None, Some(&target), None);
 
         let reported: Vec<String> = resolved
@@ -1248,7 +1283,8 @@ build_target_overrides:
         assert!(
             reported
                 .iter()
-                .any(|message| message.contains("embedded.c6") && message.contains("default_tierr")),
+                .any(|message| message.contains("embedded_device.esp32_c6")
+                    && message.contains("default_tierr")),
             "{reported:?}"
         );
     }

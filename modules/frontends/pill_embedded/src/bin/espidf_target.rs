@@ -15,7 +15,7 @@
 //! `main` first calls `link_patches`. That keeps the two ESP-IDF patches that
 //! `esp-idf-sys` writes in Rust (`atexit` and `lstat`) in the image, so the
 //! linker does not drop them. When `main` returns, the process ends and the
-//! board restarts. So a failed run prints its report to the console and then
+//! embedded device restarts. So a failed run prints its report to the console and then
 //! sleeps forever instead of returning.
 //!
 //! Everything else is a [`pill_embedded::Sdk`] implementation that the shared
@@ -48,17 +48,17 @@ const FRAME_BUDGET_MICROSECONDS: u64 = 16_667;
 ///
 /// A frame that used its whole budget still sleeps this long, because the sleep
 /// is what lets the main task yield. Without it the idle task never runs, and
-/// the task watchdog resets the board.
+/// the task watchdog resets the embedded device.
 ///
 /// A shorter sleep does not help. ESP-IDF's sleep yields the CPU only in whole
 /// ticks and busy-waits when asked for less than one. So a 1 ms floor under the
 /// default 10 ms tick would never yield, and the task watchdog would reset the
-/// board after its five-second timeout. Reading the tick rate here keeps the
+/// embedded device after its five-second timeout. Reading the tick rate here keeps the
 /// floor at exactly one tick, whatever the config says. The sleep ends at the
 /// next tick interrupt, so on average it lasts half a tick.
 const MINIMUM_YIELD_MICROSECONDS: u64 = 1_000_000 / esp_idf_sys::configTICK_RATE_HZ as u64;
 
-/// The Rayon worker's stack size in bytes. The stack comes out of the board's
+/// The Rayon worker's stack size in bytes. The stack comes out of the embedded device's
 /// internal DRAM, so Rayon's 2 MB desktop default would not fit.
 const RAYON_WORKER_STACK_BYTES: usize = 64 * 1024;
 
@@ -91,7 +91,7 @@ impl Sdk for EspIdf {
             pill_core::warn!(
                 target: telemetry_target::SYSTEM,
                 error = %error,
-                "[embedded] the worker pool was not installed; frames run on an existing pool"
+                "[embedded_device] the worker pool was not installed; frames run on an existing pool"
             );
         }
     }

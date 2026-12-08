@@ -427,9 +427,9 @@ pub struct SettingSpec {
     pub maximum: Option<f64>,
     /// When a changed value takes effect.
     pub timing: ApplyTiming,
-    /// Whether only a board may set this value. It marks a capability of the
+    /// Whether only an embedded device config may set this value. It marks a capability of the
     /// hardware, and a project cannot invent one.
-    pub board_only: bool,
+    pub embedded_device_only: bool,
 }
 
 impl SettingSpec {
@@ -449,7 +449,7 @@ impl SettingSpec {
             minimum: None,
             maximum: None,
             timing: ApplyTiming::Startup,
-            board_only: false,
+            embedded_device_only: false,
         }
     }
 
@@ -489,13 +489,13 @@ impl SettingSpec {
         self
     }
 
-    /// The same setting, as something only a board may set.
+    /// The same setting, as something only an embedded device config may set.
     ///
     /// A capability is what the hardware can do - a shading tier, a texture
     /// filter - so a project that wrote one would be claiming hardware it may
-    /// not have. Such a value is refused outside a board file.
-    pub const fn with_board_only(mut self) -> Self {
-        self.board_only = true;
+    /// not have. Such a value is refused outside an embedded device config file.
+    pub const fn with_embedded_device_only(mut self) -> Self {
+        self.embedded_device_only = true;
         self
     }
 
@@ -583,8 +583,8 @@ pub struct SettingView<'a> {
     pub maximum: Option<f64>,
     /// When a changed value takes effect.
     pub timing: ApplyTiming,
-    /// Whether only a board may set this value.
-    pub board_only: bool,
+    /// Whether only an embedded device config may set this value.
+    pub embedded_device_only: bool,
 }
 
 impl SettingView<'_> {
@@ -634,8 +634,8 @@ pub struct OwnedSettingSpec {
     pub maximum: Option<f64>,
     /// When a changed value takes effect.
     pub timing: ApplyTiming,
-    /// Whether only a board may set this value.
-    pub board_only: bool,
+    /// Whether only an embedded device config may set this value.
+    pub embedded_device_only: bool,
 }
 
 impl OwnedSettingSpec {
@@ -654,7 +654,7 @@ impl OwnedSettingSpec {
             minimum: None,
             maximum: None,
             timing: ApplyTiming::Startup,
-            board_only: false,
+            embedded_device_only: false,
         }
     }
 }
@@ -706,7 +706,7 @@ impl<'a> DeclaredSchema<'a> {
                 minimum: spec.minimum,
                 maximum: spec.maximum,
                 timing: spec.timing,
-                board_only: spec.board_only,
+                embedded_device_only: spec.embedded_device_only,
             }),
             DeclaredSchema::Scanned(schema) => schema
                 .settings
@@ -720,7 +720,7 @@ impl<'a> DeclaredSchema<'a> {
                     minimum: spec.minimum,
                     maximum: spec.maximum,
                     timing: spec.timing,
-                    board_only: spec.board_only,
+                    embedded_device_only: spec.embedded_device_only,
                 }),
         }
     }
@@ -739,7 +739,7 @@ impl<'a> DeclaredSchema<'a> {
                     minimum: spec.minimum,
                     maximum: spec.maximum,
                     timing: spec.timing,
-                    board_only: spec.board_only,
+                    embedded_device_only: spec.embedded_device_only,
                 })
                 .collect(),
             DeclaredSchema::Scanned(schema) => schema
@@ -753,7 +753,7 @@ impl<'a> DeclaredSchema<'a> {
                     minimum: spec.minimum,
                     maximum: spec.maximum,
                     timing: spec.timing,
-                    board_only: spec.board_only,
+                    embedded_device_only: spec.embedded_device_only,
                 })
                 .collect(),
         }
@@ -901,8 +901,8 @@ pub enum SettingSource {
     /// The declared default.
     #[default]
     Default,
-    /// A board folder's `pill_software_renderer.yaml`, under the board's name.
-    Board(String),
+    /// An embedded device config folder's `pill_software_renderer.yaml`, under the embedded device config's name.
+    EmbeddedDevice(String),
     /// `project_settings.yaml`.
     Project,
     /// `project_settings.local.yaml`.
@@ -918,7 +918,7 @@ impl SettingSource {
     pub fn describe(&self) -> String {
         match self {
             SettingSource::Default => "default".to_string(),
-            SettingSource::Board(name) => format!("board {name}"),
+            SettingSource::EmbeddedDevice(name) => format!("embedded_device {name}"),
             SettingSource::Project => "project_settings.yaml".to_string(),
             SettingSource::Local => "project_settings.local.yaml".to_string(),
             SettingSource::Target(name) => format!("target {name}"),
@@ -930,7 +930,7 @@ impl SettingSource {
     pub fn as_str(&self) -> &'static str {
         match self {
             SettingSource::Default => "default",
-            SettingSource::Board(_) => "board",
+            SettingSource::EmbeddedDevice(_) => "embedded_device",
             SettingSource::Project => "project_settings.yaml",
             SettingSource::Local => "project_settings.local.yaml",
             SettingSource::Target(_) => "target",
@@ -1196,7 +1196,7 @@ impl SettingsDocument {
         }
     }
 
-    /// A document holding one module's own settings, in the form a board folder
+    /// A document holding one module's own settings, in the form an embedded device config folder
     /// writes them: the module's body without a `modules:` wrapper.
     ///
     /// A key written with nothing after it means "not set", so it is dropped
@@ -1514,7 +1514,7 @@ impl Error for SettingsErrors {}
 /// from.
 ///
 /// Layers are given lowest priority first. A project build's layers are the
-/// board folder, then the project file with its overlays, then the local file
+/// embedded device config folder, then the project file with its overlays, then the local file
 /// with its overlays. The environment always wins over all of them.
 #[derive(Clone, Debug)]
 pub struct SettingsLayer<'a> {
@@ -1527,7 +1527,7 @@ pub struct SettingsLayer<'a> {
     /// `<frontend>.<name>`.
     pub origin: Option<String>,
     /// Whether this layer is one of a build's overlays (`<frontend>.general`
-    /// or one named target) rather than a base document or a board folder.
+    /// or one named target) rather than a base document or an embedded device config folder.
     ///
     /// An overlay describes a shipped build. The bundle keeps the resolution
     /// the build had, and the game applies it at startup. The resolution reads
@@ -1547,11 +1547,11 @@ impl<'a> SettingsLayer<'a> {
         }
     }
 
-    /// A board folder's document for one module.
-    pub fn board(name: &str, document: &'a SettingsDocument) -> Self {
+    /// An embedded device config folder's document for one module.
+    pub fn embedded_device(name: &str, document: &'a SettingsDocument) -> Self {
         Self {
             document,
-            source: SettingSource::Board(name.to_string()),
+            source: SettingSource::EmbeddedDevice(name.to_string()),
             origin: None,
             overlay: false,
         }
@@ -1574,7 +1574,7 @@ impl<'a> SettingsLayer<'a> {
 
 /// Everything the layers of one build come from.
 ///
-/// The layers are built lowest priority first: the board folder, then the
+/// The layers are built lowest priority first: the embedded device config folder, then the
 /// project file with its base document and overlays, then the local file with
 /// its own. The `PILL__` environment comes last, and [`resolve_layers`] applies
 /// it itself.
@@ -1588,16 +1588,16 @@ pub struct BuildLayers<'a> {
     /// The build the overlays are for; `None` for a dev run, which reads the
     /// base documents only.
     pub target: Option<&'a BuildTargetId>,
-    /// The board folder's renderer document under its name, when the build
-    /// names a board.
-    pub board: Option<(&'a str, &'a SettingsDocument)>,
+    /// The embedded device config folder's renderer document under its name, when the build
+    /// names an embedded device config.
+    pub embedded_device: Option<(&'a str, &'a SettingsDocument)>,
 }
 
 /// The layers one build resolves, lowest priority first.
 pub fn build_layers(input: BuildLayers<'_>) -> Vec<SettingsLayer<'_>> {
     let mut layers = Vec::new();
-    if let Some((name, document)) = input.board {
-        layers.push(SettingsLayer::board(name, document));
+    if let Some((name, document)) = input.embedded_device {
+        layers.push(SettingsLayer::embedded_device(name, document));
     }
     for (file, source) in [
         (input.project, SettingSource::Project),
@@ -1690,8 +1690,8 @@ pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, S
 ///
 /// The stack is read lowest priority first. A value in a later layer replaces
 /// the one before it, key by key, and the `PILL__` environment replaces every
-/// layer. A capability is a value that only a board may set, so only a board
-/// layer may provide one. When a project, a local override or an environment
+/// layer. A capability is a value that only an embedded device config may set, so only an
+/// embedded device config layer may provide one. When a project, a local override or an environment
 /// variable sets one, the value is reported and ignored.
 ///
 /// # Errors
@@ -1832,12 +1832,12 @@ fn resolve_setting(
     let full_path = spec.full_path(module);
     let variable = spec.environment_variable(module);
 
-    // A capability is something the hardware can do, so only a board folder
+    // A capability is something the hardware can do, so only an embedded device config folder
     // may set one. A project that set one would claim hardware it may not have.
-    if spec.board_only {
+    if spec.embedded_device_only {
         let mut report = None;
         for layer in layers.iter().rev() {
-            if matches!(layer.source, SettingSource::Board(_))
+            if matches!(layer.source, SettingSource::EmbeddedDevice(_))
                 || layer.document.value_at(module, &path).is_none()
             {
                 continue;
@@ -1845,8 +1845,8 @@ fn resolve_setting(
             report = Some(SettingsDiagnostic::new(
                 full_path.clone(),
                 format!(
-                    "{} sets a capability; only a board folder that the build names in \
-                     `device.board` may set it",
+                    "{} sets a capability; only an embedded device config folder that the build names in \
+                     `device.embedded_device` may set it",
                     layer.source
                 ),
             ));
@@ -1857,13 +1857,13 @@ fn resolve_setting(
                 report = Some(SettingsDiagnostic::new(
                     full_path.clone(),
                     format!(
-                        "`{raw}` from {variable} sets a capability; only a board folder may set it"
+                        "`{raw}` from {variable} sets a capability; only an embedded device config folder may set it"
                     ),
                 ));
             }
         }
         for layer in layers.iter().rev() {
-            if !matches!(layer.source, SettingSource::Board(_)) {
+            if !matches!(layer.source, SettingSource::EmbeddedDevice(_)) {
                 continue;
             }
             let Some(document_value) = layer.document.value_at(module, &path) else {

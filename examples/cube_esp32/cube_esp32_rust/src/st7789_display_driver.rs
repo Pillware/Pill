@@ -3,7 +3,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Start SPI2, the control pins and the display for the board this image was
+//! - Start SPI2, the control pins and the display for the embedded device this image was
 //!   built for ([`St7789Display::take`]).
 //! - Register as the project's display output and put the frames it is handed on
 //!   the glass.
@@ -21,7 +21,7 @@
 //! - **Swapped**: a frame in the wrong byte order is copied a pixel at a time
 //!   into the staging buffer, bytes swapped, and sent from there.
 //!
-//! The constants below say which one a board uses. Another display or chip changes
+//! The constants below say which one an embedded device uses. Another display or chip changes
 //! them, never the renderer.
 //!
 //! The file exists only in the device build (`target_os = "espidf"`); a desktop
@@ -29,10 +29,10 @@
 //!
 //! # Wiring
 //!
-//! Three boards, chosen at compile time by `build.rs` from
-//! `PILL_EMBEDDED_BOARD` - the same name that picks the board's SDK settings and
-//! partition layout. A further board is a folder under
-//! `modules/frontends/pill_embedded/res/board_configs/` plus its pins in
+//! Three embedded device configs, chosen at compile time by `build.rs` from
+//! `PILL_EMBEDDED_DEVICE_CONFIG` - the same name that picks the embedded device config's SDK settings and
+//! partition layout. A further embedded device config is a folder under
+//! `modules/frontends/pill_embedded/res/embedded_device_configs/` plus its pins in
 //! [`St7789Display::take`].
 //!
 //! **ESP32-C6-DevKitC-1-N8** (the default), by GPIO:
@@ -48,8 +48,8 @@
 //! | RST   | GPIO 8   | Reset                |
 //! | BL    | GPIO 5   | Backlight            |
 //!
-//! **Both XIAO boards** use the same six `D` pads. On each of them the display's
-//! clock and data land on UART0's pins, so that board's image puts its console
+//! **Both XIAO embedded devices** use the same six `D` pads. On each of them the display's
+//! clock and data land on UART0's pins, so that embedded device's image puts its console
 //! on USB-Serial-JTAG instead:
 //!
 //! | Display | XIAO | ESP32-C6 | ESP32-S3 | Role                 |
@@ -110,13 +110,13 @@ pub enum PresentMode {
 ///
 /// The S3 XIAO sends blocking: its renderer allocates frames in PSRAM, which the
 /// SPI DMA cannot read - it transfers zeros and the display stays dark.
-#[cfg(not(board_xiao_s3))]
+#[cfg(not(esp32_s3_xiao))]
 pub const PRESENT_MODE: PresentMode = PresentMode::Queued;
-#[cfg(board_xiao_s3)]
+#[cfg(esp32_s3_xiao)]
 pub const PRESENT_MODE: PresentMode = PresentMode::Blocking;
 
 /// 64 MHz on the DevKitC-1, whose bus pins are SPI2's own.
-#[cfg(board_devkit_c6)]
+#[cfg(esp32_c6_devkit)]
 const SPI_CLOCK_HERTZ: u32 = 64_000_000;
 
 /// 20 MHz on the XIAO ESP32C6, whose bus pins go through the GPIO matrix. 40 MHz
@@ -125,13 +125,13 @@ const SPI_CLOCK_HERTZ: u32 = 64_000_000;
 /// A frame is 134,400 bytes, about 54 ms on the wire here; that transfer sets
 /// the frame rate, drawing costs 6 ms. Raise it in steps and watch for a blank
 /// or speckled picture.
-#[cfg(board_xiao_c6)]
+#[cfg(esp32_c6_xiao)]
 const SPI_CLOCK_HERTZ: u32 = 20_000_000;
 
 /// 10 MHz on the XIAO ESP32S3, whose clock pin is D6/GPIO 43 and so also goes
 /// through the GPIO matrix. Raise it in steps; too fast a clock corrupts the
 /// start-up sequence and leaves the display backlit and empty.
-#[cfg(board_xiao_s3)]
+#[cfg(esp32_s3_xiao)]
 const SPI_CLOCK_HERTZ: u32 = 10_000_000;
 
 /// The longest single transfer, in bytes, and the DMA size of the bus. The chip
@@ -295,10 +295,10 @@ impl St7789Display {
     /// bus cannot be configured. An absent display does not fail: SPI writes are
     /// not acknowledged.
     pub fn take() -> Result<Self, EspError> {
-        // Step 1: the bus and this board's pins; `build.rs` picked one wiring.
+        // Step 1: the bus and this embedded device's pins; `build.rs` picked one wiring.
         let peripherals = Peripherals::take()?;
         let pins = peripherals.pins;
-        #[cfg(board_devkit_c6)]
+        #[cfg(esp32_c6_devkit)]
         let (clock, data, chip_select, data_command_pin, reset_pin, backlight_pin) = (
             pins.gpio6.downgrade_output(),
             pins.gpio7.downgrade_output(),
@@ -307,7 +307,7 @@ impl St7789Display {
             pins.gpio8.downgrade_output(),
             pins.gpio5.downgrade_output(),
         );
-        #[cfg(board_xiao_c6)]
+        #[cfg(esp32_c6_xiao)]
         let (clock, data, chip_select, data_command_pin, reset_pin, backlight_pin) = (
             pins.gpio16.downgrade_output(),
             pins.gpio17.downgrade_output(),
@@ -316,7 +316,7 @@ impl St7789Display {
             pins.gpio19.downgrade_output(),
             pins.gpio23.downgrade_output(),
         );
-        #[cfg(board_xiao_s3)]
+        #[cfg(esp32_s3_xiao)]
         let (clock, data, chip_select, data_command_pin, reset_pin, backlight_pin) = (
             pins.gpio43.downgrade_output(),
             pins.gpio44.downgrade_output(),
@@ -385,7 +385,7 @@ impl St7789Display {
 
     /// Blinks the backlight `count` times and leaves it on - the one output whose
     /// effect is visible without the display cooperating, so it shows whether this
-    /// driver's pin writes reach the board.
+    /// driver's pin writes reach the embedded device.
     ///
     /// # Errors
     ///

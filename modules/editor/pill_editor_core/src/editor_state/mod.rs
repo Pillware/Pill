@@ -1924,14 +1924,14 @@ mod tests {
         let add = EditorCommand::AddBuildTarget {
             directory: root.display().to_string(),
             local: true,
-            frontend: "embedded".to_string(),
-            name: "c6".to_string(),
+            frontend: "embedded_device".to_string(),
+            name: "esp32_c6".to_string(),
         };
         let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&add));
         assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
         assert!(std::fs::read_to_string(&local_settings_path)
             .unwrap()
-            .contains("c6"));
+            .contains("esp32_c6"));
         let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
         assert!(undone.failures.is_empty(), "{:?}", undone.failures);
         assert_eq!(

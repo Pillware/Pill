@@ -176,10 +176,10 @@ inherits = "dev"
 opt-level = 3
 
 # `inventory` marks its `.init_array` constructors only for a fixed list of
-# `target_os` values, and `espidf` is missing from it: an embedded image
+# `target_os` values, and `espidf` is missing from it: an embedded device image
 # registers no components, systems or resources at all. The fork adds the one
 # line (see `forks/inventory/README.pill.md`); host builds are unaffected
-# because the added `target_os` is never true there. The embedded frontend's
+# because the added `target_os` is never true there. The embedded device frontend's
 # own workspace carries the same patch.
 [patch.crates-io]
 inventory = { path = "forks/inventory" }

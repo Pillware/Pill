@@ -1,8 +1,8 @@
-//! The embedded frontend: runs a shipped project on a microcontroller board.
+//! The embedded device frontend: runs a shipped project on an embedded device.
 //!
 //! # Responsibilities
 //!
-//! - Run a statically linked project on an embedded target: the shared
+//! - Run a statically linked project on an embedded device target: the shared
 //!   start-up, the declaration check, the project setup and the frame loop.
 //! - When built with the `rendering` feature, draw the project on the display it
 //!   registered, through `pill_player`'s display runtime (rendering without a
@@ -20,14 +20,14 @@
 //! ESP-IDF. Each binary needs its own SDK feature (`required-features`), so the
 //! SDK a build runs on is decided by which binary is built.
 //!
-//! ESP-IDF is the only SDK, and it runs both supported boards (the ESP32-C6 and
+//! ESP-IDF is the only SDK, and it runs both supported embedded device configs (the ESP32-C6 and
 //! the ESP32-S3). [`Sdk`] stays as the place a second SDK would plug in: it
 //! keeps each SDK's runtime in that SDK's binary, so this library names no SDK
 //! crate and a build with no SDK feature compiles nothing SDK-specific.
 //!
 //! The crate is its own workspace, left out of the host workspace. Its only
-//! code needs an embedded SDK crate, and a host build cannot resolve one. There
-//! is no development build: a board has no hot reload, so the dependencies hold
+//! code needs an embedded device SDK crate, and a host build cannot resolve one. There
+//! is no development build: an embedded device has no hot reload, so the dependencies hold
 //! shipping code only.
 //!
 //! Everything shared with the desktop frontend comes from `pill_player`: the
@@ -54,7 +54,7 @@ const FRAMES_BETWEEN_HEAP_REPORTS: u32 = 300;
 // Sdk
 // =============================================================================
 
-/// The parts of one embedded SDK that the shared run needs.
+/// The parts of one embedded device SDK that the shared run needs.
 ///
 /// An implementation is a unit type next to the SDK binary's `main`. The entry
 /// point itself cannot live in this library, because the SDK's runtime calls
@@ -64,7 +64,7 @@ pub trait Sdk {
     ///
     /// Rayon's default thread pool would take its worker count from a CPU count
     /// the target reports as zero, and use a desktop-sized thread stack. So an
-    /// embedded frontend builds its own pool first.
+    /// embedded device frontend builds its own pool first.
     fn prepare_runtime();
 
     /// Sleeps for whatever is left of this frame's time budget.
@@ -92,7 +92,7 @@ pub trait Sdk {
     ///
     /// This number turns a draw time from the frame breakdown into a rough
     /// count of float operations. That count is how the cost of a pixel loop is
-    /// judged on a board.
+    /// judged on an embedded device.
     fn float_multiply_add_nanoseconds() -> Option<u64> {
         None
     }
@@ -108,7 +108,7 @@ pub trait Sdk {
 ///
 /// Most of the start-up comes from `pill_player`, the same as every game
 /// frontend. This frontend adds the SDK's worker pool, the declaration check an
-/// embedded image needs, and the frame loop with the heap report.
+/// embedded device image needs, and the frame loop with the heap report.
 ///
 /// # Errors
 ///
@@ -126,7 +126,7 @@ pub fn run<S: Sdk>() -> miette::Result<()> {
     if let Err(error) = pill_player::init_frontend_telemetry() {
         // Printed directly: the logger is what failed to install, so it cannot
         // carry this message.
-        eprintln!("[embedded] telemetry setup failed: {error}");
+        eprintln!("[embedded_device] telemetry setup failed: {error}");
     }
     // Step 3: build the SDK's worker pool before anything uses Rayon.
     S::prepare_runtime();
@@ -137,7 +137,7 @@ pub fn run<S: Sdk>() -> miette::Result<()> {
         pill_core::info!(
             target: telemetry_target::SYSTEM,
             nanos_per_multiply_add,
-            "[embedded] float arithmetic"
+            "[embedded_device] float arithmetic"
         );
     }
     // Step 5: stop when the image registered no components or systems.
@@ -176,7 +176,7 @@ fn run_on_display<S: Sdk>(runtime: pill_player::Runtime) -> miette::Result<()> {
         pill_player::DisplayAttachment::NoOutput(runtime) => {
             pill_core::info!(
                 target: telemetry_target::SYSTEM,
-                "[embedded] the project registered no display output; running headless"
+                "[embedded_device] the project registered no display output; running headless"
             );
             run_frames::<S, _>(runtime)
         }
@@ -187,10 +187,10 @@ fn run_on_display<S: Sdk>(runtime: pill_player::Runtime) -> miette::Result<()> {
 /// frame it calls the SDK's pacing sleep, and every few seconds it logs the free
 /// heap's low-water mark.
 ///
-/// A failed frame is logged and the loop keeps going. On a board there is
+/// A failed frame is logged and the loop keeps going. On an embedded device there is
 /// nobody to return the error to, and the next frame may succeed. When the
 /// frame breakdown is recording, the pacing sleep is recorded as its own
-/// section, because it is part of the board's frame time.
+/// section, because it is part of the embedded device's frame time.
 fn run_frames<S: Sdk, D: FrameDriver>(mut frame_driver: D) -> ! {
     let mut frame_count_since_heap_report: u32 = 0;
     loop {
@@ -199,7 +199,7 @@ fn run_frames<S: Sdk, D: FrameDriver>(mut frame_driver: D) -> ! {
         if let Err(error) = frame_driver.run_frame() {
             pill_core::error!(
                 target: telemetry_target::SYSTEM,
-                "[embedded] frame failed: {error}"
+                "[embedded_device] frame failed: {error}"
             );
         }
         let frame_duration = frame_started_at.elapsed();
@@ -225,7 +225,7 @@ fn run_frames<S: Sdk, D: FrameDriver>(mut frame_driver: D) -> ! {
                 pill_core::info!(
                     target: telemetry_target::SYSTEM,
                     free_bytes = minimum_free_heap_bytes,
-                    "embedded free heap low-water mark"
+                    "embedded device free heap low-water mark"
                 );
             }
         }

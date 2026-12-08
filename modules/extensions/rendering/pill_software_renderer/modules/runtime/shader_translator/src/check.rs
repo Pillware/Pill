@@ -405,7 +405,7 @@ fn contains_kill(statement: &naga::Statement) -> bool {
 // =============================================================================
 
 /// One build target, resolved from a project's `build_target_overrides:` entry
-/// and the board it names.
+/// and the embedded device config it names.
 #[derive(Clone, Debug)]
 pub struct TargetDefinition {
     /// The name the project gave it.
@@ -438,15 +438,15 @@ impl fmt::Display for TargetDefinition {
 /// The project's settings are resolved in one place, `pill_settings`, which the
 /// shipping tools read too. So the profile this check draws with is the profile
 /// the bundle carries, and the build, the editor and the device cannot disagree
-/// about a number. By the time the profile arrives, the board's values, the
+/// about a number. By the time the profile arrives, the embedded device config's values, the
 /// target's own and the project's have already been applied.
 ///
 /// # Errors
 ///
 /// Returns a message when the settings do not read, when the project declares
-/// no such build, or when the build names no board. A project that was never
+/// no such build, or when the build names no embedded device config. A project that was never
 /// written down for a device must be refused rather than checked against
-/// another board's numbers.
+/// another embedded device config's numbers.
 pub fn target_limits(project_root: &Path, target_name: &str) -> Result<TargetDefinition, String> {
     let build = BuildTargetId::parse(target_name)?;
     let repository_root = pill_settings::repository_root()?;
@@ -529,7 +529,7 @@ mod tests {
             Project { root }
         }
 
-        /// Runs the scan on this project at the resolution the C6 board draws at.
+        /// Runs the scan on this project at the resolution the C6 embedded device draws at.
         fn scan(&self) -> Scan {
             scan(&self.root, (240, 240)).expect("the project scans")
         }
@@ -541,13 +541,13 @@ mod tests {
         }
     }
 
-    /// A project settings file declaring one embedded target on the C6 XIAO's
-    /// board, for the tests that only need a project to exist.
+    /// A project settings file declaring one embedded device target on the C6 XIAO's
+    /// embedded_device, for the tests that only need a project to exist.
     fn settings(target: &str) -> String {
         format!(
             "modules:\n  pill_software_renderer:\n    enabled: true\n\
-             build_target_overrides:\n  embedded:\n    targets:\n      {target}:\n\
-             \x20       device:\n          board: xiao_esp32c6\n"
+             build_target_overrides:\n  embedded_device:\n    targets:\n      {target}:\n\
+             \x20       device:\n          embedded_device: xiao_esp32c6\n"
         )
     }
 
@@ -593,7 +593,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let project = Project::new(
             "material",
             &[
-                ("project_settings.yaml", &settings("board")),
+                ("project_settings.yaml", &settings("embedded_device")),
                 (
                     "res/materials/painted.material",
                     &material("1111", Some(2.0)),
@@ -631,7 +631,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let project = Project::new(
             "pass",
             &[
-                ("project_settings.yaml", &settings("board")),
+                ("project_settings.yaml", &settings("embedded_device")),
                 (
                     "res/bloom.render_pass",
                     "asset:\n  enabled: true\n  kind: Fullscreen\n  target: Bloom\n  target_scale: 0.5\n  extra_targets:\n  - name: bloom_a\n",
@@ -665,7 +665,10 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     /// asks a target for nothing, so the scan says so and the build goes on.
     #[test]
     fn a_project_with_no_res_folder_scans_to_nothing() {
-        let project = Project::new("no_res", &[("project_settings.yaml", &settings("board"))]);
+        let project = Project::new(
+            "no_res",
+            &[("project_settings.yaml", &settings("embedded_device"))],
+        );
 
         let scan = project.scan();
 
@@ -686,7 +689,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let project = Project::new(
             "empty",
             &[
-                ("project_settings.yaml", &settings("board")),
+                ("project_settings.yaml", &settings("embedded_device")),
                 ("res/readme.txt", "no assets yet\n"),
             ],
         );
@@ -728,17 +731,17 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(plain_features, ShaderFeatures::default());
     }
 
-    /// A build resolves from its board plus the values its own overlay sets, so
+    /// A build resolves from its embedded device config plus the values its own overlay sets, so
     /// the profile the check reads is the one the bundle carries.
     #[test]
-    fn a_target_resolves_from_its_board_and_its_own_values() {
+    fn a_target_resolves_from_its_embedded_device_config_and_its_own_values() {
         let project = Project::new(
             "target",
             &[(
                 "project_settings.yaml",
                 "modules:\n  pill_software_renderer:\n    enabled: true\n\
-                 build_target_overrides:\n  embedded:\n    targets:\n      c6:\n\
-                 \x20       device:\n          board: xiao_esp32c6\n\
+                 build_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6:\n\
+                 \x20       device:\n          embedded_device: xiao_esp32c6\n\
                  \x20       modules:\n          pill_software_renderer:\n\
                  \x20           default_tier: gouraud\n\
                  \x20           max_resolution: [160, 120]\n\
@@ -747,13 +750,14 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             )],
         );
 
-        let target = target_limits(&project.root, "embedded.c6").expect("the declared build");
+        let target =
+            target_limits(&project.root, "embedded_device.esp32_c6").expect("the declared build");
         assert_eq!(target.profile.max_resolution, (160, 120));
         assert_eq!(target.profile.default_tier, ShadingTier::Gouraud);
         assert_eq!(
             target.profile.ram_budget_bytes,
             Some(16_544),
-            "the board's own measurement is the profile's"
+            "the embedded device config's own measurement is the profile's"
         );
         assert_eq!(target.accept_fallbacks, [Fallback::TierCapped]);
         assert_eq!(target.on_unsupported, UnsupportedPolicy::Refuse);
@@ -767,9 +771,9 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     fn a_build_the_project_does_not_declare_is_refused() {
         let project = Project::new(
             "target_missing",
-            &[("project_settings.yaml", &settings("c6"))],
+            &[("project_settings.yaml", &settings("esp32_c6"))],
         );
-        let error = target_limits(&project.root, "embedded.nowhere")
+        let error = target_limits(&project.root, "embedded_device.nowhere")
             .expect_err("a build the project does not declare");
         assert!(error.contains("nowhere"), "{error}");
     }
@@ -782,10 +786,11 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             "target_legacy",
             &[(
                 "project_settings.yaml",
-                "targets:\n  board:\n    renderer: pill_software_renderer\n",
+                "targets:\n  embedded_device:\n    renderer: pill_software_renderer\n",
             )],
         );
-        let error = target_limits(&project.root, "embedded.board").expect_err("the old shape");
+        let error =
+            target_limits(&project.root, "embedded_device.esp32_c6").expect_err("the old shape");
         assert!(error.contains("build_target_overrides"), "{error}");
     }
 }

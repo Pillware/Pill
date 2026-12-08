@@ -147,8 +147,8 @@ def main() -> int:
         extensions = Path(temporary) / "modules" / "extensions"
         for relative in (
             "audio/modules/runtime",
-            "rendering/embedded/modules/runtime",
-            "rendering/embedded/modules/editor",
+            "rendering/embedded_device/modules/runtime",
+            "rendering/embedded_device/modules/editor",
             "rendering/_hidden/modules/runtime",
             "_anchor/group/modules/runtime",
         ):
@@ -166,8 +166,8 @@ def main() -> int:
             found
             == [
                 "audio/modules/runtime",
-                "rendering/embedded/modules/runtime",
-                "rendering/embedded/modules/editor",
+                "rendering/embedded_device/modules/runtime",
+                "rendering/embedded_device/modules/editor",
             ],
         )
 
@@ -513,7 +513,7 @@ def main() -> int:
     )
 
     # The tag that used to pick a cfg arm still decides whether a renderer can be
-    # built into an image: the generator refuses an embedded build whose renderer
+    # built into an image: the generator refuses an embedded device build whose renderer
     # is not written for the device, and says why.
     expect(
         "a renderer with no tag serves no device",

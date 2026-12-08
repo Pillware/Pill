@@ -13,7 +13,7 @@
 //! each named DLL. A shared `pill_engine_core.dll` that carried these imports
 //! would make every hot patch create an import library for each DLL.
 //!
-//! Compiled only for targets other than the embedded one, which has no desktop
+//! Compiled only for targets other than the embedded device target, which has no desktop
 //! system to read.
 
 // External crates

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Builds the embedded image, or skips when this machine cannot.
+Builds the embedded device image, or skips when this machine cannot.
 
 PROTECTS: The shipping binary still compiles, links and fits its size budget
-as a standalone ESP32-C6 image, the embedded frontend passes clippy, the image
-fits the flash layout the build declares for the board, the C# refusal still
+as a standalone ESP32-C6 image, the embedded device frontend passes clippy, the image
+fits the flash layout the build declares for the embedded device, the C# refusal still
 holds.
 TIER: build
 
@@ -20,32 +20,32 @@ REQUIREMENTS
     message.
 
 DESCRIPTION
-    Runs `pill.py build --build-target embedded` on the
-    headless example. That covers the embedded posture end to end as far as a
-    machine without the board can: the dependency graph resolves, std is built
+    Runs `pill.py build --build-target embedded_device` on the
+    headless example. That covers the embedded device posture end to end as far as a
+    machine without an embedded device can: the dependency graph resolves, std is built
     from source, the image links through `ldproxy` against the ESP-IDF runtime,
     and the flash and RAM budgets in the script are enforced.
 
-    Then it runs the embedded frontend's clippy, in the crate's own workspace
+    Then it runs the embedded device frontend's clippy, in the crate's own workspace
     with the same environment and the bundle the build just generated. The
     crate is excluded from the host workspace, so no workspace-wide clippy
     reaches it, and no host build can resolve its SDK; this is the only place
     its warnings are seen.
 
     Finally it reads what the build itself declares and checks that a bare
-    board could be flashed from it: the factory app partition in the generated
+    embedded device could be flashed from it: the factory app partition in the generated
     partition table must hold the image, the declared flash size must cover the
-    board's flash chip, and the shipped bundle must carry that partition table.
-    A budget alone cannot catch a layout that does not fit a fresh board.
+    embedded device's flash chip, and the shipped bundle must carry that partition table.
+    A budget alone cannot catch a layout that does not fit a fresh embedded device.
 
-    Nothing here needs the board: flashing and the boot log are the hardware
-    check, described in the item that added the embedded posture.
+    Nothing here needs the embedded device: flashing and the boot log are the hardware
+    check, described in the item that added the embedded device posture.
 
 USAGE
-  python devops/tests/test_embedded_build.py
+  python devops/tests/test_embedded_device_build.py
 
 EXAMPLE USAGE
-  python devops/tests/test_embedded_build.py
+  python devops/tests/test_embedded_device_build.py
 """
 
 # Standard library
@@ -65,9 +65,9 @@ TARGET = "riscv32imac-esp-espidf"
 EXAMPLE_PROJECT = "examples/headless/headless_rust"
 IDF_VERSION = "v5.1.3"
 
-# The board's flash chip. The build has to declare at least this much, or the
+# The embedded device's chip. The build has to declare at least this much, or the
 # image is flashed into a chip the tooling believes is smaller.
-EMBEDDED_FLASH_BYTES = 8 * 1024 * 1024
+EMBEDDED_DEVICE_FLASH_BYTES = 8 * 1024 * 1024
 
 # The app type and factory subtype are ESP-IDF's constants for the partition the
 # app image is flashed into.
@@ -106,9 +106,9 @@ def skip_reason() -> str:
     return ""
 
 
-def embedded_build_directory() -> Path:
-    """The target directory an embedded build uses, mirroring core/build.py."""
-    override = os.environ.get("PILL_EMBEDDED_TARGET_DIR")
+def embedded_device_build_directory() -> Path:
+    """The target directory an embedded device build uses, mirroring core/build.py."""
+    override = os.environ.get("PILL_EMBEDDED_DEVICE_TARGET_DIR")
     if override:
         return Path(override)
     return Path(f"{REPOSITORY_ROOT.drive or 'C:'}\\p")
@@ -149,10 +149,10 @@ def declared_flash_bytes(sdkconfig: Path) -> Optional[int]:
 def image_flash_bytes(elf_path: Path) -> Optional[int]:
     """The flash the linked image occupies, measured as the size gate measures it."""
     build_module = shipping_build()
-    size_tool = build_module.find_embedded_size_tool(TARGET)
+    size_tool = build_module.find_embedded_device_size_tool(TARGET)
     if size_tool is None:
         return None
-    sections = build_module.embedded_size_sections(elf_path, size_tool)
+    sections = build_module.embedded_device_size_sections(elf_path, size_tool)
     return sections["flash_bytes"] if sections else None
 
 
@@ -163,7 +163,7 @@ def shipped_bundle() -> Optional[Path]:
 
 
 def layout_problems(build_directory: Path) -> List[str]:
-    """Everything that would stop a bare board from being flashed and booted."""
+    """Everything that would stop a bare embedded device from being flashed and booted."""
     partition_table = newest(build_directory.rglob("partition-table.bin"))
     if partition_table is None:
         return [f"the build produced no partition table under {build_directory}"]
@@ -195,10 +195,10 @@ def layout_problems(build_directory: Path) -> List[str]:
     flash_declaration = declared_flash_bytes(sdkconfig) if sdkconfig else None
     if flash_declaration is None:
         problems.append("the build declares no flash size against the chip")
-    elif flash_declaration < EMBEDDED_FLASH_BYTES:
+    elif flash_declaration < EMBEDDED_DEVICE_FLASH_BYTES:
         problems.append(
             f"the build declares {flash_declaration // (1024 * 1024)} MB of "
-            f"flash but the board's chip is {EMBEDDED_FLASH_BYTES // (1024 * 1024)} MB"
+            f"flash but the embedded device's flash chip is {EMBEDDED_DEVICE_FLASH_BYTES // (1024 * 1024)} MB"
         )
 
     if bundle is None:
@@ -206,13 +206,13 @@ def layout_problems(build_directory: Path) -> List[str]:
     elif not any(bundle.glob("*partition*.bin")):
         problems.append(
             f"the bundle {bundle.name} ships no partition table, so a bare "
-            "board has nothing to flash the layout from"
+            "embedded device image has nothing to flash the layout from"
         )
     return problems
 
 
 def run_frontend_clippy() -> int:
-    """Runs the embedded frontend's clippy with the build's own environment.
+    """Runs the embedded device frontend's clippy with the build's own environment.
 
     The crate is its own workspace, excluded from `modules/`: no workspace-wide
     clippy reaches it, and a host build cannot resolve its SDK. The bundle the
@@ -220,12 +220,12 @@ def run_frontend_clippy() -> int:
     the stub is restored.
     """
     build_module = shipping_build()
-    target_directory = build_module.embedded_target_directory(REPOSITORY_ROOT)
+    target_directory = build_module.embedded_device_target_directory(REPOSITORY_ROOT)
     environment = dict(os.environ, RUSTFLAGS="")
     environment["CARGO_TARGET_DIR"] = str(target_directory)
     environment.update(
-        build_module.embedded_cargo_environment(
-            REPOSITORY_ROOT, TARGET, target_directory, build_module.EMBEDDED_PROFILE
+        build_module.embedded_device_cargo_environment(
+            REPOSITORY_ROOT, TARGET, target_directory, build_module.EMBEDDED_DEVICE_PROFILE
         )
     )
     completed = subprocess.run(
@@ -235,7 +235,7 @@ def run_frontend_clippy() -> int:
             "clippy",
             "--offline",
             "--profile",
-            build_module.EMBEDDED_PROFILE,
+            build_module.EMBEDDED_DEVICE_PROFILE,
             "--target",
             TARGET,
             "--no-default-features",
@@ -246,19 +246,19 @@ def run_frontend_clippy() -> int:
             "-D",
             "warnings",
         ],
-        cwd=str(build_module.embedded_crate_directory(REPOSITORY_ROOT)),
+        cwd=str(build_module.embedded_device_crate_directory(REPOSITORY_ROOT)),
         env=environment,
     )
     return completed.returncode
 
 
 def main() -> int:
-    """Build the embedded image, or skip with a message. Returns an exit code."""
+    """Build the embedded device image, or skip with a message. Returns an exit code."""
     reason = skip_reason()
     if reason:
-        print(f"[SKIP] embedded build: {reason}")
+        print(f"[SKIP] embedded device build: {reason}")
         return 0
-    print(f"[RUN] embedded build for {TARGET} from {EXAMPLE_PROJECT}")
+    print(f"[RUN] embedded device build for {TARGET} from {EXAMPLE_PROJECT}")
     completed = subprocess.run(
         [
             sys.executable,
@@ -266,13 +266,13 @@ def main() -> int:
             "build",
             EXAMPLE_PROJECT,
             "--build-target",
-            "embedded",
+            "embedded_device",
         ],
         cwd=str(REPOSITORY_ROOT),
     )
     clippy_status = None
     if completed.returncode == 0:
-        print("[RUN] embedded frontend clippy")
+        print("[RUN] embedded device frontend clippy")
         clippy_status = run_frontend_clippy()
     # The build regenerates the tracked bundle for this project; put the stub
     # back so the tree is left as it was found, whatever the outcome.
@@ -285,20 +285,20 @@ def main() -> int:
         cwd=str(REPOSITORY_ROOT),
     )
     if completed.returncode != 0:
-        print("[FAIL] the embedded image did not build")
+        print("[FAIL] the embedded device image did not build")
         return completed.returncode
     if clippy_status != 0:
-        print("[FAIL] the embedded frontend does not pass clippy")
+        print("[FAIL] the embedded device frontend does not pass clippy")
         return clippy_status
-    print("[RUN] embedded flash layout")
-    problems = layout_problems(embedded_build_directory())
+    print("[RUN] embedded device flash layout")
+    problems = layout_problems(embedded_device_build_directory())
     for problem in problems:
         print(f"  - {problem}")
     if problems:
-        print("[FAIL] the embedded image does not fit the flash layout it declares")
+        print("[FAIL] the embedded device image does not fit the flash layout it declares")
         return 1
     print(
-        "[PASS] the embedded image built, its frontend passes clippy, and it "
+        "[PASS] the embedded device image built, its frontend passes clippy, and it "
         "fits its budget and its flash layout"
     )
     return 0

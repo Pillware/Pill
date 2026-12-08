@@ -11,8 +11,8 @@
 //!
 //! The types are plain `#[repr(C)]` structs, so a column of a matrix is three
 //! or four floats in a row. They hold `f32` only: a shader has no `f64`, and
-//! keeping it out of the runtime is what keeps the bits the same on a board
-//! without one.
+//! keeping it out of the runtime is what keeps the bits the same on an
+//! embedded device without one.
 
 // Standard library
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};

@@ -20,8 +20,8 @@
 //! but that renderer answers no display frame, so the blit is never made beside
 //! it. The frame is written into a second canvas at the display's size, which is
 //! never added to the page, and then drawn over the page canvas without
-//! smoothing, so a 240x280 frame appears as a crisp enlargement of what a
-//! board's display would show.
+//! smoothing, so a 240x280 frame appears as a crisp enlargement of what an
+//! embedded device's display would show.
 
 // External crates
 use pill_core::telemetry::telemetry_target;

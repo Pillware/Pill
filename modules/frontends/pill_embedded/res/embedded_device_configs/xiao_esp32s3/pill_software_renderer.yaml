@@ -1,9 +1,9 @@
-# This board's software renderer settings: what its processor can draw and what
+# This embedded device config's software renderer settings: what its processor can draw and what
 # a build of it may choose. The keys are the `pill_software_renderer` settings
 # the renderer declares, so a project and a build target write the same names,
-# and one resolution reads the board's values under everything else.
+# and one resolution reads the embedded device config's values under everything else.
 #
-# A capability here is what the hardware can do, and only a board may state one;
+# A capability here is what the hardware can do, and only an embedded device config may state one;
 # a project that writes one is refused. A budget nobody has measured stays
 # empty, which is not the same number as a budget of zero.
 
@@ -16,7 +16,7 @@ offscreen_memory: unavailable
 ram_budget_bytes: null
 texture_ram_budget_bytes: null
 surface_budget_bytes: null
-# No PSRAM to hold a second frame, so the overlap this board can have is the
+# No PSRAM to hold a second frame, so the overlap this embedded device config can have is the
 # banded one: the frame is copied into two strip buffers and the display drains
 # one while the next is filled.
 double_buffering: internal_strips

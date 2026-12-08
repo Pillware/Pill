@@ -24,7 +24,7 @@ pill_engine = { path = "../../../../../../engine/pill_engine" }
 pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
 
 # What this renderer may draw, its own crate: the tiers, the budgets and the
-# plan a build resolved for its board. Inside the image that draws under it.
+# plan a build resolved for its embedded device config. Inside the image that draws under it.
 pill_software_renderer_profile = { path = "../profile" }
 # The rendering logic every renderer shares: frame building, the camera maths
 # and the model matrix. Plain functions, linked into this image.
@@ -72,6 +72,6 @@ interpreter = { default = false, description = "Interpret edited shaders on the 
 renderer_data = "pill_rendering"
 # The builds this renderer is written for, as a cfg expression. Nothing picks a
 # renderer from it: the project's `host.renderer` and its enabled modules do. An
-# embedded build reads it only to refuse a renderer that does not name `espidf`,
+# embedded device build reads it only to refuse a renderer that does not name `espidf`,
 # and a desktop build that selects this renderer links it like any other.
 renderer_target = 'cfg(target_os = "espidf")'

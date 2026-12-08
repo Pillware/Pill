@@ -641,17 +641,17 @@ pub fn estimate_bytes(commands: &[EditorCommand]) -> usize {
                 to,
                 ..
             } => directory.len() + frontend.len() + from.len() + to.len(),
-            EditorCommand::SetBuildTargetBoard {
+            EditorCommand::SetBuildTargetEmbeddedDeviceConfig {
                 directory,
                 frontend,
                 name,
-                board,
+                embedded_device,
                 ..
             } => {
                 directory.len()
                     + frontend.len()
                     + name.len()
-                    + board.as_ref().map(String::len).unwrap_or(0)
+                    + embedded_device.as_ref().map(String::len).unwrap_or(0)
             }
             EditorCommand::RestoreSettingsFile { directory, texts } => {
                 directory.len()

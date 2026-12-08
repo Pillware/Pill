@@ -144,7 +144,7 @@ impl Framebuffer {
     /// would force a special case into every index calculation, and no display
     /// has a zero-pixel axis.
     ///
-    /// The pixels are the largest allocation the renderer takes. A board that
+    /// The pixels are the largest allocation the renderer takes. An embedded device that
     /// cannot find room for them has to be told, not killed, so the failure
     /// comes back as [`RendererError::Other`] naming the size.
     ///

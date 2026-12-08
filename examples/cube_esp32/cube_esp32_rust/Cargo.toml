@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 # `src/st7789_display_driver.rs` puts it on the glass). Every device target
 # drives a display; a desktop build compiles the scene and nothing shows it.
 # `pill.py build --features rendering` turns this on together with the
-# embedded frontend's own `rendering` feature.
+# embedded device frontend's own `rendering` feature.
 rendering = ["dep:pill_rendering", "dep:glam", "dep:bytemuck", "dep:esp-idf-hal"]
 
 [dependencies]

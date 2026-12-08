@@ -7,7 +7,7 @@
 //!   that looks straight at them.
 //! - Publish a small UI panel into the world's UI slot and draw two debug lines
 //!   every update.
-//! - Report `[embedded_display] ready` once the scene exists, so a headless run
+//! - Report `[embedded_device_display] ready` once the scene exists, so a headless run
 //!   can be checked without a window.
 //!
 //! # Design
@@ -69,11 +69,11 @@ pub fn init(engine: &mut Engine) -> u32 {
 pub fn register(engine: &mut Engine) -> u32 {
     match build_scene(engine.world_mut()) {
         Ok(()) => {
-            pill_engine::tracing::info!("[embedded_display] ready display=240x240");
+            pill_engine::tracing::info!("[embedded_device_display] ready display=240x240");
             0
         }
         Err(error) => {
-            pill_engine::tracing::error!("[embedded_display] scene not built: {error}");
+            pill_engine::tracing::error!("[embedded_device_display] scene not built: {error}");
             1
         }
     }
@@ -87,7 +87,7 @@ pub fn register(engine: &mut Engine) -> u32 {
 ///
 /// The frame is rebuilt each update because the renderer drains the slot every
 /// frame. It is two quads: the bar and a lighter block inside it.
-#[system(name = "embedded_display_ui")]
+#[system(name = "embedded_device_display_ui")]
 fn publish_ui(mut slot: ResMut<UiFrameSlot>) -> Result<(), SystemError> {
     let Some(mut ui_frame_slot) = slot.get_mut() else {
         return Ok(());
@@ -97,7 +97,7 @@ fn publish_ui(mut slot: ResMut<UiFrameSlot>) -> Result<(), SystemError> {
 }
 
 /// Draws the example's debug lines again every update.
-#[system(name = "embedded_display_debug")]
+#[system(name = "embedded_device_display_debug")]
 fn draw_debug(mut debug_draw: ResMut<DebugDraw>) -> Result<(), SystemError> {
     if let Some(mut debug_draw) = debug_draw.get_mut() {
         debug_draw.line(

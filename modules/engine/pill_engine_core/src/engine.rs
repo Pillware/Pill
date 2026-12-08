@@ -781,7 +781,7 @@ impl Engine {
     pub fn take_frame_breakdown(&mut self) -> crate::frame_breakdown::FrameBreakdown {
         let recording = self.frame_breakdown.is_enabled();
         let mut breakdown = self.frame_breakdown.take();
-        // A board runs its batches on one core, one task after another, so its
+        // An embedded device runs its batches on one core, one task after another, so its
         // rows never overlap however many systems a batch holds.
         let thread_count = pill_core::rayon::current_num_threads();
         for phase in RunPhase::BATCHED {

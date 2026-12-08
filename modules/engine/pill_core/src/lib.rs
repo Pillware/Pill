@@ -11,7 +11,7 @@
 //!   metrics recorder.
 //! - Own the platform layer ([`platform`]): clock, log output, futures and
 //!   terminal styling. This is the only code that differs between native, the
-//!   web and the embedded target.
+//!   web and the embedded device target.
 //! - Own the Tracy profiling API (`profile_scope!` and the other `profile_*`
 //!   macros), with its feature gates and no-op fallbacks.
 //! - Own the state that must exist once per process: the Rayon thread pool,
@@ -57,7 +57,7 @@ pub mod metrics;
 /// Engine-owned native buffer allocation, shared by every loaded DLL.
 pub mod native_buffer;
 /// The platform layer: clock, log output, futures and terminal styling. This
-/// is the only code that differs between native, the web and the embedded
+/// is the only code that differs between native, the web and the embedded device
 /// target.
 pub mod platform;
 /// Tracy profiling API with feature gating and no-op fallbacks.

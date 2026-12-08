@@ -413,14 +413,14 @@ def declared_renderer_target(directory: Path):
     return renderer_target
 
 
-# Returns whether the renderer `directory` tags itself for the embedded target
+# Returns whether the renderer `directory` tags itself for the embedded device target
 # through `renderer_target` under `[package.metadata.pill]`.
 def renderer_serves_embedded(root: Path, renderer: str) -> bool:
     """Whether a renderer is written for the device.
 
     The tag says which platform a renderer serves: the software renderer tags
     `cfg(target_os = "espidf")` and the GPU one tags nothing. A build that names
-    a board links the renderer its modules enable, so an embedded build is only
+    an embedded device config links the renderer its modules enable, so an embedded device build is only
     a build this generator can make when that renderer serves the device.
     """
     renderer_target = declared_renderer_target(module_crate_directory(root, renderer))
@@ -620,27 +620,27 @@ LOG_LEVELS = {"off", "error", "warn", "info", "debug", "trace"}
 TIMESTAMP_FORMATS = {"date_time", "time"}
 
 # The renderer's setting entry: every value the bundle's profile carries is a
-# setting there, so the resolver has already applied the board and the target
+# setting there, so the resolver has already applied the embedded device config and the target
 # by the time this generator reads them.
 SOFTWARE_RENDERER_MODULE = "pill_software_renderer"
 
-# What a build does with something the board cannot draw, when the project
+# What a build does with something the embedded device cannot draw, when the project
 # names no policy.
 DEFAULT_ON_UNSUPPORTED = "degrade"
 
-# Where a board's settings live, relative to the repository root: a build names
+# Where an embedded device config's settings live, relative to the repository root: a build names
 # a folder here, and its `sdk_config` and `memory_partitions_config.csv` are
-# what an embedded build of that board reads. The renderer's numbers come from
+# what an embedded device build of that embedded device config reads. The renderer's numbers come from
 # the same folder's `pill_software_renderer.yaml`, through the resolver.
-EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
-    Path("modules") / "frontends" / "pill_embedded" / "res" / "board_configs"
+EMBEDDED_DEVICE_CONFIGS_DIRECTORY = (
+    Path("modules") / "frontends" / "pill_embedded" / "res" / "embedded_device_configs"
 )
 
-# The variable `devops/core/build.py` writes the target's board into, and the
-# board an embedded build uses when its target names none, as that file
+# The variable `devops/core/build.py` writes the target's embedded device config into, and the
+# embedded device config an embedded device build uses when its target names none, as that file
 # spells them.
-EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
-EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
+EMBEDDED_DEVICE_CONFIG_ENV = "PILL_EMBEDDED_DEVICE_CONFIG"
+DEFAULT_EMBEDDED_DEVICE_CONFIG = "esp32_c6_devkitc_1_n8"
 
 # The Rust spelling of each value a profile writes in snake_case, with the type
 # that names the variant, so the bundle builds the profile as a literal instead
@@ -777,7 +777,7 @@ def resolve_build_target(project_root: Path, name: str) -> dict:
 
     The resolver is the one reader of a project's settings, so this generator
     keeps no reader of its own: it asks for the build and writes what it is
-    given. The report holds the board, the triple, the chip, the renderer the
+    given. The report holds the embedded device config, the triple, the chip, the renderer the
     build links and every resolved value with its source.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
@@ -793,18 +793,18 @@ def resolve_build_target(project_root: Path, name: str) -> dict:
             f"{settings_path}: target `{name}` links no renderer; list one in `modules:` "
             "or name it in `host.renderer`"
         )
-    board = report.get("board")
-    named = os.environ.get(EMBEDDED_BOARD_ENV, "").strip()
-    if board and named and named != board:
+    embedded_device = report.get("embedded_device")
+    named = os.environ.get(EMBEDDED_DEVICE_CONFIG_ENV, "").strip()
+    if embedded_device and named and named != embedded_device:
         raise ValueError(
-            f"{settings_path}: target `{name}` builds board `{board}`, and "
-            f"{EMBEDDED_BOARD_ENV} names `{named}`: the board's settings and its "
-            "renderer's numbers would describe two boards"
+            f"{settings_path}: target `{name}` builds embedded device `{embedded_device}`, and "
+            f"{EMBEDDED_DEVICE_CONFIG_ENV} names `{named}`: the embedded device config's settings and its "
+            "renderer's numbers would describe two embedded device configs"
         )
     return {
         "name": name,
         "triple": report.get("triple"),
-        "board": board,
+        "embedded_device": embedded_device,
         "renderer": renderer,
         "accept_fallbacks": [
             str(item) for item in (renderer_setting(report, "accept_fallbacks") or [])
@@ -834,9 +834,9 @@ def selected_build_target(project_root: Path, name: str):
 def resolved_render_profile(project_root: Path, build_target):
     """The profile the bundle carries for the selected target, or None.
 
-    The resolver has already applied the board and the target's own limits, and
+    The resolver has already applied the embedded device config and the target's own limits, and
     writes the profile in its own shape, so the bundle builds a literal from it
-    and parses nothing. A build that names no board has no profile: the
+    and parses nothing. A build that names no embedded device config has no profile: the
     renderer keeps its own defaults, which is what a desktop build wants.
     """
     if build_target is None or build_target["triple"] is None:
@@ -927,7 +927,7 @@ def build_build_target_source(build_target) -> str:
             "/// The build target this bundle was generated for.",
             "///",
             "/// The render profile itself is the value the renderer is handed,",
-            "/// so a profile's limits are written in one place only: its board.",
+            "/// so a profile's limits are written in one place only: its embedded device config.",
             "pub mod build_target {",
             "    /// The name the project gave this target.",
             f'    pub const NAME: &str = "{target["name"]}";',
@@ -1760,9 +1760,9 @@ def build_library_source(
     `frame_breakdown` is the `frame_breakdown:` key, from `load_frame_breakdown`.
     `web` emits the browser posture's asset fields: a fetched pack instead of
     an embedded one.
-    `render_profile` is the selected build's render profile with the board and
+    `render_profile` is the selected build's render profile with the embedded device config and
     the target's own limits already applied, from `resolved_render_profile`, or
-    None when the build names no board that draws; the bundle then hands it to
+    None when the build names no embedded device config; the bundle then hands it to
     the renderer it links, which configures itself from it.
     `resolved_plan_json` is the plan the capability check wrote, or "" when the
     build ran no check; the bundle carries it and hands it to the renderer,
@@ -1923,7 +1923,7 @@ def build_library_source(
         if render_profile is not None and renderer == PROJECT_SHADER_RENDERER:
             lines.append(f"    {renderer}::set_build_profile({profile_literal(render_profile)});")
         # The plan is the check's answer for each material, pass and texture.
-        # The renderer reads it when it attaches, so a board draws what the
+        # The renderer reads it when it attaches, so an embedded device draws what the
         # check agreed to instead of working the answer out again from the
         # profile alone.
         if resolved_plan_json and renderer == PROJECT_SHADER_RENDERER:
@@ -2470,7 +2470,7 @@ def main() -> int:
     linked_renderer = (
         renderer_name if renderer_name and RENDERING_FEATURE in requested_features else None
     )
-    # A build that names a board links the renderer its modules enable, and that
+    # A build that names an embedded device links the renderer its modules enable, and that
     # renderer has to be written for the device: the tag says which platform a
     # renderer serves, so a GPU renderer cannot be baked into an image.
     if (
@@ -2572,7 +2572,7 @@ def main() -> int:
         linked_renderer,
     )
     # The build the line selected was resolved above; the profile it draws with
-    # is the renderer's, with the board's own numbers already applied.
+    # is the renderer's, with the embedded device config's own numbers already applied.
     render_profile = resolved_render_profile(project_root, selected_target)
     cargo_manifest = build_cargo_manifest(
         bundle_directory,

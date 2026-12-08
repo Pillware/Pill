@@ -58,7 +58,7 @@ use crate::framebuffer::{pack_rgb565, unpack_rgb565_linear};
 
 /// Where a texture's packed texels live.
 ///
-/// A board has a flash it reads and a RAM it holds. A texture whose packed copy
+/// An embedded device has a flash it reads and a RAM it holds. A texture whose packed copy
 /// fits the profile's texture budget is converted once and kept; the rest are
 /// read as they are sampled. These three values are the words for that choice,
 /// and a texture whose `.meta` names one is placed there whatever its size.
@@ -617,7 +617,7 @@ mod tests {
 
     /// A texture whose texels are distinct colours, one per corner, under
     /// `name` so one test can hold several.
-    fn checkerboard_named(assets: &mut AssetManager, name: &str) -> Handle<Texture> {
+    fn checkerboard_config_named(assets: &mut AssetManager, name: &str) -> Handle<Texture> {
         let rgba = vec![
             255, 0, 0, 255, // top-left red
             0, 255, 0, 255, // top-right green
@@ -743,8 +743,8 @@ mod tests {
     #[test]
     fn the_budget_keeps_what_fits_and_reads_the_rest_from_flash() {
         let mut assets = AssetManager::new();
-        let first_handle = checkerboard_named(&mut assets, "first");
-        let second_handle = checkerboard_named(&mut assets, "second");
+        let first_handle: Handle<Texture> = checkerboard_config_named(&mut assets, "first");
+        let second_handle = checkerboard_config_named(&mut assets, "second");
         // A 2x2 texture packs to 8 bytes, so a budget of 8 holds exactly one:
         // the first just fits and the second does not.
         let mut cache = TextureCache::with_ram_budget(8);
@@ -774,8 +774,8 @@ mod tests {
     #[test]
     fn a_textures_own_placement_wins_over_the_budget() {
         let mut assets = AssetManager::new();
-        let spacious_handle = checkerboard_named(&mut assets, "spacious");
-        let cramped_handle = checkerboard_named(&mut assets, "cramped");
+        let spacious_handle = checkerboard_config_named(&mut assets, "spacious");
+        let cramped_handle = checkerboard_config_named(&mut assets, "cramped");
 
         let mut generous_cache = TextureCache::with_ram_budget(1024);
         let forced_index = generous_cache
@@ -809,7 +809,7 @@ mod tests {
     #[test]
     fn a_flash_texture_samples_the_same_texels_as_a_resident_one() {
         let mut assets = AssetManager::new();
-        let handle = checkerboard_named(&mut assets, "both");
+        let handle = checkerboard_config_named(&mut assets, "both");
         let mut resident_cache = TextureCache::with_ram_budget(1024);
         let mut flash_cache = TextureCache::with_ram_budget(1024);
 

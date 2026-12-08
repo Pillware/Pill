@@ -11,7 +11,7 @@
 //!
 //! This is the only module in this crate with a separate version for each
 //! target. A desktop has a machine to report, a pool to warm and parallel
-//! options to print; the embedded target builds its own single-worker pool
+//! options to print; the embedded device target builds its own single-worker pool
 //! before the engine exists and has no machine to report, so
 //! [`report_host_startup`] does nothing there.
 //!
@@ -34,7 +34,7 @@ pub fn report_host_startup() {
 
 /// Reports nothing and warms nothing.
 ///
-/// The embedded target builds its own one-worker pool in its frontend before
+/// The embedded device target builds its own one-worker pool in its frontend before
 /// the engine exists. A warm-up here would start the default pool first, and
 /// then the frontend's pool could not be installed. The target also has no
 /// desktop machine to report.

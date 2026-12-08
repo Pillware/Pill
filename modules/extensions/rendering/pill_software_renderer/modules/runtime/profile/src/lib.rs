@@ -20,10 +20,10 @@
 //! names one.
 //!
 //! A profile is only data: no device is asked, no adapter is queried. The
-//! numbers are not in this crate. Each board folder holds the whole profile of
-//! its board, taken from that board's settings. The build and the host read it
+//! numbers are not in this crate. Each embedded device config folder holds the whole profile of
+//! its embedded device, taken from that embedded device config's settings. The build and the host read it
 //! from there, and a bundle hands the resolved profile to the renderer it
-//! links. So no board's limits are written twice, and no crate has to look a
+//! links. So no embedded device config's limits are written twice, and no crate has to look a
 //! profile up by name.
 //!
 //! A renderer loaded as a module builds these values inside its own image, and
@@ -94,7 +94,7 @@ impl fmt::Display for ShadingTier {
 /// The fixed substitutes a target may take instead of refusing a requirement.
 ///
 /// Every degradation a check reports is one of these, so "degraded" means the
-/// same thing in the editor, in the build and on the board. Some are allowed by
+/// same thing in the editor, in the build and on the embedded device. Some are allowed by
 /// default and some only where a target opts in through its
 /// `accept_fallbacks`, because they change the picture more than the rest.
 #[derive(
@@ -211,7 +211,7 @@ impl fmt::Display for Fallback {
 #[serde(rename_all = "snake_case")]
 pub enum UnsupportedPolicy {
     /// Take every allowed fallback and record each one as a degraded finding.
-    /// A board still being tuned wants that.
+    /// An embedded device still being tuned wants that.
     #[default]
     Degrade,
     /// Refuse everything, for a target that must match the editor exactly.
@@ -314,7 +314,7 @@ pub struct ShaderFeatures {
 
 /// The individual limits a target may change on top of its profile.
 ///
-/// A board with more RAM than the profile assumes, or a display of another size,
+/// An embedded device with more RAM than the profile assumes, or a display of another size,
 /// says so here instead of needing a profile of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -421,8 +421,8 @@ impl ProfileOverride {
 
 /// What one target can draw.
 ///
-/// A device build's profile is its board's renderer settings with the
-/// target's [`ProfileOverride`] applied. A target with no board keeps the
+/// A device build's profile is its embedded device config's renderer settings with the
+/// target's [`ProfileOverride`] applied. A target with no embedded device config keeps the
 /// renderer's own defaults. The renderer reads these values, reports them as
 /// its capabilities and follows them. It makes no capability decision of its
 /// own.
@@ -451,14 +451,14 @@ pub struct RenderProfile {
     pub offscreen_formats: Vec<OffscreenFormat>,
     /// Where an offscreen target's bytes live.
     pub offscreen_memory: OffscreenMemory,
-    /// Free heap for everything the renderer keeps, in bytes, once a board has
+    /// Free heap for everything the renderer keeps, in bytes, once an embedded device has
     /// been measured.
     pub ram_budget_bytes: Option<u64>,
-    /// The part of the RAM budget textures may use, in bytes, once a board has
+    /// The part of the RAM budget textures may use, in bytes, once an embedded device has
     /// been measured.
     pub texture_ram_budget_bytes: Option<u64>,
     /// The largest single run of free memory the renderer's own surface must
-    /// fit in, in bytes, once a board has been measured.
+    /// fit in, in bytes, once an embedded device has been measured.
     ///
     /// The surface is two `u16` buffers of [`Self::max_resolution`], one for
     /// colour and one for depth. The renderer asks for both at start-up, so
@@ -513,7 +513,7 @@ impl RenderProfile {
     /// Returns this profile with the override's limits applied.
     ///
     /// Only the limits the override names change. The copy keeps the profile's
-    /// own name, because two targets on one board are the same profile with
+    /// own name, because two targets on one embedded device config are the same profile with
     /// different numbers.
     pub fn with_override(&self, overrides: &ProfileOverride) -> RenderProfile {
         let mut profile = self.clone();
@@ -735,7 +735,7 @@ pub enum StoredTextureFormat {
     Rgba5551,
     /// Smooth alpha.
     Rgba4444,
-    /// Eight bits per channel, for a texture a board's packed formats cannot
+    /// Eight bits per channel, for a texture an embedded device's packed formats cannot
     /// hold.
     Rgba8,
 }
@@ -985,8 +985,8 @@ impl TargetLimits {
     ///
     /// The renderer needs one packed RGB565 `u16` and one depth `u16` per
     /// pixel, and it allocates both at start-up. Both must therefore fit in one
-    /// unbroken run of free memory. The budget is the largest such run a board
-    /// measured before the renderer asked for anything. A profile nobody has
+    /// unbroken run of free memory. The budget is the largest such run an
+    /// embedded device measured before the renderer asked for anything. A profile nobody has
     /// measured carries none: the bytes are reported and nothing is refused.
     ///
     /// The rule errs on the safe side. Two separate allocations can sometimes
@@ -1433,7 +1433,7 @@ fn filtering_name(filtering: Filtering) -> &'static str {
 mod tests {
     use super::*;
 
-    /// A board with no floating point unit: flat and Gouraud shading, geometry
+    /// An embedded device with no floating point unit: flat and Gouraud shading, geometry
     /// passes only, no offscreen target and small measured budgets.
     fn limited_profile() -> RenderProfile {
         RenderProfile {
@@ -1461,9 +1461,9 @@ mod tests {
         }
     }
 
-    /// The limited board with a floating point unit: every tier, bilinear
+    /// The limited embedded device with a floating point unit: every tier, bilinear
     /// filtering, a second frame sent in bands of internal RAM and no measured
-    /// budget. Nobody has captured this board yet.
+    /// budget. Nobody has captured this embedded device config yet.
     fn floating_point_profile() -> RenderProfile {
         RenderProfile {
             name: "floating_point".to_string(),
@@ -1478,7 +1478,7 @@ mod tests {
         }
     }
 
-    /// A board with PSRAM: an RGBA8 offscreen target in PSRAM, mipmaps, cubemaps
+    /// An embedded device with PSRAM: an RGBA8 offscreen target in PSRAM, mipmaps, cubemaps
     /// and the three shader features.
     fn psram_profile() -> RenderProfile {
         RenderProfile {
@@ -1507,8 +1507,8 @@ mod tests {
     /// A generous profile: every tier, every pass kind, both offscreen
     /// formats, four extra outputs and a per-pixel sky.
     ///
-    /// The checker's tests need a target that degrades nothing. No board folder
-    /// carries this profile: a board's numbers come from measuring a real
+    /// The checker's tests need a target that degrades nothing. No embedded device config folder
+    /// carries this profile: an embedded device config's numbers come from measuring a real
     /// machine, and nobody measured this one. So the fixture lives here beside
     /// the tests.
     fn permissive_profile() -> RenderProfile {
@@ -1681,20 +1681,20 @@ mod tests {
     /// An override replaces the limits it names and leaves the rest alone.
     #[test]
     fn an_override_replaces_only_the_limits_it_names() {
-        let limited_board = limited_profile();
-        let overridden = limited_board.with_override(&ProfileOverride {
+        let limited_embedded_device = limited_profile();
+        let overridden = limited_embedded_device.with_override(&ProfileOverride {
             default_tier: Some(ShadingTier::Gouraud),
             ram_budget_bytes: Some(200 * 1024),
             ..ProfileOverride::default()
         });
         assert_eq!(overridden.default_tier, ShadingTier::Gouraud);
         assert_eq!(overridden.ram_budget_bytes, Some(200 * 1024));
-        assert_eq!(overridden.tiers, limited_board.tiers);
+        assert_eq!(overridden.tiers, limited_embedded_device.tiers);
         assert_eq!(overridden.name, "limited");
-        assert_eq!(overridden.depth_bits, limited_board.depth_bits);
+        assert_eq!(overridden.depth_bits, limited_embedded_device.depth_bits);
         assert_eq!(
-            limited_board.with_override(&ProfileOverride::default()),
-            limited_board
+            limited_embedded_device.with_override(&ProfileOverride::default()),
+            limited_embedded_device
         );
     }
 
@@ -1702,7 +1702,7 @@ mod tests {
     /// refusal count.
     #[test]
     fn the_report_lists_every_finding_and_counts_its_refusals() {
-        let mut report = CapabilityReport::for_target("board_c6", &limited_profile());
+        let mut report = CapabilityReport::for_target("esp32_c6", &limited_profile());
         report.push(
             "passes/bloom_prefilter.render_pass",
             CapabilityOutcome::Refused,
@@ -1723,7 +1723,7 @@ mod tests {
 
         let printed = report.to_string();
         let lines: Vec<&str> = printed.lines().collect();
-        assert_eq!(lines[0], "target board_c6 (profile limited)");
+        assert_eq!(lines[0], "target esp32_c6 (profile limited)");
         assert_eq!(
             lines[1],
             format!(
@@ -1757,7 +1757,7 @@ mod tests {
     #[test]
     fn a_tier_above_the_profile_is_capped_in_the_plan() {
         let result = TargetLimits::new(limited_profile()).check(
-            "board_c6",
+            "esp32_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/rock.material".to_string(),
                 tier: Some(ShadingTier::PerPixel),
@@ -1784,7 +1784,7 @@ mod tests {
     #[test]
     fn a_material_that_asks_for_nothing_draws_at_the_profile_default() {
         let result = TargetLimits::new(limited_profile()).check(
-            "board_c6",
+            "esp32_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/plain.material".to_string(),
                 tier: None,
@@ -1811,14 +1811,14 @@ mod tests {
             scale: 1.0,
             extra_outputs: 0,
         });
-        let board_c6 =
-            TargetLimits::new(limited_profile()).check("board_c6", std::slice::from_ref(&pass));
+        let esp32_c6 =
+            TargetLimits::new(limited_profile()).check("esp32_c6", std::slice::from_ref(&pass));
         assert_eq!(
-            board_c6.report.findings[0].outcome,
+            esp32_c6.report.findings[0].outcome,
             CapabilityOutcome::Degraded(Fallback::SkyboxToClearColour)
         );
         assert_eq!(
-            board_c6.plan.passes[0].outcome,
+            esp32_c6.plan.passes[0].outcome,
             PassOutcome::SkyboxToClearColour
         );
 
@@ -1842,7 +1842,7 @@ mod tests {
             extra_outputs: 0,
         });
         let refused =
-            TargetLimits::new(limited_profile()).check("board_c6", std::slice::from_ref(&pass));
+            TargetLimits::new(limited_profile()).check("esp32_c6", std::slice::from_ref(&pass));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
@@ -1851,7 +1851,7 @@ mod tests {
 
         let accepted = TargetLimits::new(limited_profile())
             .accepting(vec![Fallback::SkipFullscreenPass])
-            .check("board_c6", std::slice::from_ref(&pass));
+            .check("esp32_c6", std::slice::from_ref(&pass));
         assert_eq!(
             accepted.report.findings[0].outcome,
             CapabilityOutcome::Degraded(Fallback::SkipFullscreenPass)
@@ -1910,7 +1910,7 @@ mod tests {
             extra_outputs: 0,
         });
         let profile = psram_profile();
-        let refused = TargetLimits::new(profile).check("board_s3", std::slice::from_ref(&pass));
+        let refused = TargetLimits::new(profile).check("esp32_s3", std::slice::from_ref(&pass));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
@@ -1918,7 +1918,7 @@ mod tests {
 
         let accepted = TargetLimits::new(psram_profile())
             .accepting(vec![Fallback::HdrToLdr])
-            .check("board_s3", std::slice::from_ref(&pass));
+            .check("esp32_s3", std::slice::from_ref(&pass));
         assert_eq!(
             accepted.report.findings[0].outcome,
             CapabilityOutcome::Degraded(Fallback::HdrToLdr)
@@ -1931,7 +1931,7 @@ mod tests {
     #[test]
     fn bilinear_and_mipmaps_degrade_together_on_one_line() {
         let result = TargetLimits::new(limited_profile()).check(
-            "board_c6",
+            "esp32_c6",
             &[Requirement::Texture(TextureRequirement {
                 asset: "textures/rock.png".to_string(),
                 format: StoredTextureFormat::Rgb565,
@@ -1968,7 +1968,7 @@ mod tests {
             shader: Some("shaders/glass_fragment.hlsl".to_string()),
         });
         let refused =
-            TargetLimits::new(limited_profile()).check("board_c6", std::slice::from_ref(&material));
+            TargetLimits::new(limited_profile()).check("esp32_c6", std::slice::from_ref(&material));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
@@ -1976,7 +1976,7 @@ mod tests {
 
         let accepted = TargetLimits::new(limited_profile())
             .accepting(vec![Fallback::DefaultShader])
-            .check("board_c6", std::slice::from_ref(&material));
+            .check("esp32_c6", std::slice::from_ref(&material));
         assert_eq!(
             accepted.report.findings[0].outcome,
             CapabilityOutcome::Degraded(Fallback::DefaultShader)
@@ -1992,7 +1992,7 @@ mod tests {
     #[test]
     fn a_project_shader_falls_back_with_a_warning() {
         let result = TargetLimits::new(limited_profile()).check(
-            "board_c6",
+            "esp32_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/custom.material".to_string(),
                 tier: None,
@@ -2012,7 +2012,7 @@ mod tests {
     #[test]
     fn a_cubemap_and_extra_outputs_are_refused() {
         let result = TargetLimits::new(limited_profile()).check(
-            "board_c6",
+            "esp32_c6",
             &[
                 Requirement::Texture(TextureRequirement {
                     asset: "textures/sky.cubemap".to_string(),
@@ -2094,7 +2094,7 @@ mod tests {
         let result = TargetLimits::new(limited_profile())
             .with_policy(UnsupportedPolicy::Refuse)
             .check(
-                "board_c6",
+                "esp32_c6",
                 &[Requirement::Material(MaterialRequirement {
                     asset: "materials/rock.material".to_string(),
                     tier: Some(ShadingTier::PerPixel),
@@ -2126,7 +2126,7 @@ mod tests {
             ..ProfileOverride::default()
         });
 
-        let result = TargetLimits::new(overridden.clone()).check("board_c6", &[]);
+        let result = TargetLimits::new(overridden.clone()).check("esp32_c6", &[]);
 
         assert_eq!(result.plan.profile, overridden);
         assert_eq!(
@@ -2149,7 +2149,7 @@ mod tests {
             default_tier: Some(ShadingTier::Flat),
             ..ProfileOverride::default()
         });
-        let plan = TargetLimits::new(profile).check("s3", &[]).plan;
+        let plan = TargetLimits::new(profile).check("esp32_s3", &[]).plan;
 
         let json = serde_json::to_string(&plan).expect("a plan as JSON");
         let restored_plan: ResolvedPlan = serde_json::from_str(&json).expect("the plan back");

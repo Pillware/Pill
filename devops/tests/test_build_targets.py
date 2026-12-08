@@ -2,7 +2,7 @@
 """
 A project's build targets reach the build and the bundle.
 
-PROTECTS: A build asked for by name builds the triple its board states, and the bundle it generates carries the profile that build draws with - so two boards that share one triple are still told apart.
+PROTECTS: A build asked for by name builds the triple its embedded device config states, and the bundle it generates carries the profile that build draws with - so two embedded device configs that share one triple are still told apart.
 TIER: static
 
 REQUIREMENTS: Python 3.11+, PyYAML and the Rust toolchain (the settings resolver
@@ -12,17 +12,17 @@ DESCRIPTION
     A project lists its builds under `build_target_overrides:`, grouped by
     frontend, because a profile per triple cannot work: the ESP32-S3 with and
     without PSRAM both build for `xtensa-esp32s3-espidf`, and a host build has
-    no triple at all. Each build names its board under `device:`, and the board
-    folder's `board.yaml` states the triple and the chip.
+    no triple at all. Each build names its embedded device config under `device:`, and the embedded device config
+    folder's `embedded_device.yaml` states the triple and the chip.
 
     Nothing here reads those files itself: `core/build.py` and the bundle
     generator ask `pill_settings`, the one resolver, so this suite asserts what
     they do with its answer. Against a project written into a temporary
     directory it checks that:
 
-      - a build resolves to its board's triple, its renderer, and the policy and
+      - a build resolves to its embedded device config's triple, its renderer, and the policy and
         fallbacks its own overlay sets;
-      - two builds that share a triple are told apart by their board;
+      - two builds that share a triple are told apart by their embedded device config;
       - a build the project does not declare, a project still writing the old
         `targets:` shape, and a project setting a capability are each refused
         with a message naming what is wrong;
@@ -30,12 +30,12 @@ DESCRIPTION
       - the build picks the build's triple for cargo, swaps the name for it on
         the command line, and leaves a build that names no triple with no
         `--target` flag at all;
-      - an embedded target that names no board is refused, and a build
+      - an embedded device target that names no embedded device config is refused, and a build
         carries its target's flash use limit;
-      - the chip an embedded build names is its board's, and a board that
+      - the chip an embedded device build names comes from its embedded device config, and an embedded device that
         builds for another triple names none;
       - the capability check is asked about the project's own build, with no
-        board folder named, and writes the plan where the bundle reads it;
+        embedded device config folder named, and writes the plan where the bundle reads it;
         a desktop build runs no check and names no plan.
 
 USAGE
@@ -76,38 +76,38 @@ build_target_overrides:
       modules:
         pill_software_renderer:
           max_resolution: [320, 240]
-  embedded:
+  embedded_device:
     targets:
-      board_s3:
+      esp32_s3:
         device:
-          board: xiao_esp32s3
+          embedded_device: xiao_esp32s3
         modules:
           pill_software_renderer:
             accept_fallbacks: [skip_fullscreen_pass]
             on_unsupported: refuse
-      board_s3_psram:
+      esp32_s3_psram:
         device:
-          board: xiao_esp32s3_psram
+          embedded_device: xiao_esp32s3_psram
         modules:
           pill_software_renderer:
             default_tier: gouraud
             max_resolution: [240, 280]
             surface_budget_bytes: 262144
-      board_c6:
+      esp32_c6:
         device:
-          board: xiao_esp32c6
+          embedded_device: xiao_esp32c6
           flash_use_limit_percent: 75
 """
 
-# A project whose one embedded target names no board, here or in `general:`.
-NO_BOARD_PROJECT = """\
+# A project whose one embedded device target names no embedded device config, here or in `general:`.
+NO_EMBEDDED_DEVICE_PROJECT = """\
 modules:
   pill_rendering:
     enabled: true
   pill_software_renderer:
     enabled: true
 build_target_overrides:
-  embedded:
+  embedded_device:
     targets:
       bare:
         modules:
@@ -157,17 +157,17 @@ def main() -> int:
 
         # The resolver is a cargo binary, so this suite asks it about a handful
         # of builds rather than once per assertion.
-        s3 = build_targets.resolve_build_target(project, "embedded.board_s3")
-        s3_psram = build_targets.resolve_build_target(project, "embedded.board_s3_psram")
-        c6 = build_targets.resolve_build_target(project, "embedded.board_c6")
+        s3 = build_targets.resolve_build_target(project, "embedded_device.esp32_s3")
+        s3_psram = build_targets.resolve_build_target(project, "embedded_device.esp32_s3_psram")
+        c6 = build_targets.resolve_build_target(project, "embedded_device.esp32_c6")
         host = build_targets.resolve_build_target(project, "standalone")
 
         expect(
             failures,
-            "two builds on one triple are told apart by their board",
+            "two builds on one triple are told apart by their embedded device config",
             s3["triple"] == s3_psram["triple"] == "xtensa-esp32s3-espidf"
-            and s3["board"] == "xiao_esp32s3"
-            and s3_psram["board"] == "xiao_esp32s3_psram",
+            and s3["embedded_device"] == "xiao_esp32s3"
+            and s3_psram["embedded_device"] == "xiao_esp32s3_psram",
         )
         expect(
             failures,
@@ -183,24 +183,24 @@ def main() -> int:
         )
         expect(
             failures,
-            "a build that names no board and no triple builds for the host",
-            host["board"] is None and host["triple"] is None,
+            "a build that names no embedded device config and no triple builds for the host",
+            host["embedded_device"] is None and host["triple"] is None,
         )
 
-        message = refusal(build_targets, project, "embedded.board_c3")
+        message = refusal(build_targets, project, "embedded_device.esp32_c3")
         expect(
             failures,
             "a build the project does not declare is refused, naming it",
-            "board_c3" in message and "build_target_overrides" in message,
+            "esp32_c3" in message and "build_target_overrides" in message,
         )
 
         message = refusal(
             build_targets,
             write_project(
                 root / "old-shape",
-                "targets:\n  board_c6:\n    renderer: pill_software_renderer\n",
+                "targets:\n  esp32_c6:\n    renderer: pill_software_renderer\n",
             ),
-            "embedded.board_c6",
+            "embedded_device.esp32_c6",
         )
         expect(
             failures,
@@ -209,16 +209,16 @@ def main() -> int:
         )
 
         # A capability is what the hardware can do, so a project that writes one
-        # does not get it: the board's value stands and the resolution says why.
+        # does not get it: the embedded device config's value stands and the resolution says why.
         capability_project = write_project(
             root / "capability",
-            "build_target_overrides:\n  embedded:\n    targets:\n      board_c6:\n"
-            "        device:\n          board: xiao_esp32c6\n"
+            "build_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6:\n"
+            "        device:\n          embedded_device: xiao_esp32c6\n"
             "        modules:\n          pill_software_renderer:\n"
             "            tiers: [flat]\n",
         )
         report = build_targets.settings_tool.resolve_build(
-            build_targets.repository_root(), capability_project, "embedded.board_c6"
+            build_targets.repository_root(), capability_project, "embedded_device.esp32_c6"
         )
         refusals = [item for item in report.get("diagnostics") or [] if "capability" in item]
         expect(
@@ -228,14 +228,14 @@ def main() -> int:
         )
         expect(
             failures,
-            "the board's own capability stands over the project's",
+            "the embedded device config's value stands over the project's",
             report["settings"]["pill_software_renderer.tiers"]["value"] != ["flat"]
-            and report["settings"]["pill_software_renderer.tiers"]["source"].startswith("board"),
+            and report["settings"]["pill_software_renderer.tiers"]["source"].startswith("embedded_device"),
         )
 
         # The bundle's profile comes from the same resolution: the literal it
         # builds is the resolved profile, with the build's own values on top of
-        # the board's.
+        # the embedded device config's values.
         literal = build_targets.profile_literal(
             build_targets.resolved_render_profile(project, s3_psram)
         )
@@ -249,12 +249,12 @@ def main() -> int:
         )
         expect(
             failures,
-            "the bundle's profile literal carries the board's own capabilities",
+            "the bundle's profile literal carries the embedded device config's own capabilities",
             "pill_software_renderer_profile::DoubleBuffering::PsramFramebuffer" in literal,
         )
         expect(
             failures,
-            "a build that names no board carries no profile",
+            "a build that names no embedded device config carries no profile",
             build_targets.resolved_render_profile(project, host) is None,
         )
 
@@ -262,7 +262,7 @@ def main() -> int:
         expect(
             failures,
             "the generated module names the build, its renderer, triple and policy",
-            'pub const NAME: &str = "embedded.board_s3";' in source
+            'pub const NAME: &str = "embedded_device.esp32_s3";' in source
             and 'pub const RENDERER: &str = "pill_software_renderer";' in source
             and 'pub const TRIPLE: Option<&str> = Some("xtensa-esp32s3-espidf");' in source
             and 'pub const ON_UNSUPPORTED: &str = "refuse";' in source
@@ -282,7 +282,7 @@ def main() -> int:
 
         with_module = build_targets.build_library_source(
             "pill_shipping_bundle",
-            "Board S3",
+            "Embedded device S3",
             [],
             "native",
             "p",
@@ -293,7 +293,7 @@ def main() -> int:
         )
         without_module = build_targets.build_library_source(
             "pill_shipping_bundle",
-            "Board S3",
+            "Embedded device S3",
             [],
             "native",
             "p",
@@ -304,7 +304,7 @@ def main() -> int:
             failures,
             "a bundle generated for a build carries it, under its full spelling",
             "pub mod build_target {" in with_module
-            and 'pub const NAME: &str = "embedded.board_s3";' in with_module,
+            and 'pub const NAME: &str = "embedded_device.esp32_s3";' in with_module,
         )
         expect(
             failures,
@@ -317,7 +317,7 @@ def main() -> int:
         expect(
             failures,
             "a build is told from a triple by its frontend",
-            build_module.names_a_build_target("embedded.board_s3")
+            build_module.names_a_build_target("embedded_device.esp32_s3")
             and build_module.names_a_build_target("standalone")
             and not build_module.names_a_build_target("riscv32imac-esp-espidf"),
         )
@@ -328,7 +328,7 @@ def main() -> int:
                 [
                     "--no-default-features",
                     "--target",
-                    "embedded.board_s3",
+                    "embedded_device.esp32_s3",
                     "--features",
                     "shipping",
                 ],
@@ -357,21 +357,21 @@ def main() -> int:
                 "--features",
                 "shipping",
                 "--target",
-                "embedded.board_c6",
+                "embedded_device.esp32_c6",
             ]
         )
         expect(
             failures,
-            "a build asked for by name builds the triple its board states",
+            "a build asked for by name builds the triple its embedded device config states",
             request.target == "riscv32imac-esp-espidf"
-            and request.build_target == "embedded.board_c6"
+            and request.build_target == "embedded_device.esp32_c6"
             and request.shipping,
         )
         expect(
             failures,
             "the resolved arguments carry the triple, never the name",
             "riscv32imac-esp-espidf" in request.arguments
-            and "embedded.board_c6" not in request.arguments,
+            and "embedded_device.esp32_c6" not in request.arguments,
         )
 
         host_request = build_module.resolve_build_request(
@@ -397,80 +397,81 @@ def main() -> int:
         )
         expect(
             failures,
-            "an embedded build carries its target's flash use limit, and a host build the default",
+            "an embedded device build carries its target's flash use limit, and a host build the default",
             request.flash_use_limit_percent == 75
             and host_request.flash_use_limit_percent
-            == build_module.EMBEDDED_FLASH_BUDGET_PERCENT,
+            == build_module.EMBEDDED_DEVICE_FLASH_BUDGET_PERCENT,
         )
 
-        # An embedded target with no board has no triple. Built anyway, it
-        # would make a desktop executable under the embedded target's name.
-        no_board_project = write_project(root / "no-board", NO_BOARD_PROJECT)
+        # An embedded device target with no embedded device config has no triple. Built anyway, it
+        # would make a desktop executable under the embedded device target's name.
+        no_embedded_device_project = write_project(root / "no-embedded-device", NO_EMBEDDED_DEVICE_PROJECT)
         try:
             build_module.resolve_build_request(
                 [
                     "--project",
-                    str(no_board_project),
+                    str(no_embedded_device_project),
                     "--no-default-features",
                     "--features",
                     "shipping",
                     "--target",
-                    "embedded.bare",
+                    "embedded_device.bare",
                 ]
             )
-            no_board_message = ""
+            no_embedded_device_message = ""
         except build_module.BuildRequestError as error:
-            no_board_message = str(error)
+            no_embedded_device_message = str(error)
         expect(
             failures,
-            "an embedded target that names no board is refused, naming `device.board`",
-            "names no board" in no_board_message and "device.board" in no_board_message,
+            "an embedded device target that names no embedded device config is refused, naming `device.embedded_device`",
+            "names no embedded device config" in no_embedded_device_message
+            and "device.embedded_device" in no_embedded_device_message,
         )
 
-        # The chip is the board's: `riscv32imac-esp-espidf` fits three chips, and
-        # `esp-idf-sys` refuses to guess, so the board that builds for the triple
+        # The chip comes from the embedded device config: `riscv32imac-esp-espidf` fits three chips, and
+        # `esp-idf-sys` refuses to guess, so the embedded device config for that triple
         # names it.
-        identity = build_module.board_identity(
+        identity = build_module.embedded_device_identity(
             build_targets.repository_root(), "xiao_esp32c6"
         )
         expect(
             failures,
-            "a board states its own triple and chip",
+            "an embedded device config states its own triple and chip",
             identity.get("triple") == "riscv32imac-esp-espidf"
             and identity.get("chip") == "esp32c6",
         )
-        previous_board = os.environ.get(build_module.EMBEDDED_BOARD_ENV)
+        previous_embedded_device_config = os.environ.get(build_module.EMBEDDED_DEVICE_CONFIG_ENV)
         previous_mcu = os.environ.pop("MCU", None)
         try:
-            os.environ[build_module.EMBEDDED_BOARD_ENV] = "xiao_esp32c6"
-            c6_environment = build_module.embedded_cargo_environment(
+            os.environ[build_module.EMBEDDED_DEVICE_CONFIG_ENV] = "xiao_esp32c6"
+            c6_environment = build_module.embedded_device_cargo_environment(
                 build_targets.repository_root(),
                 "riscv32imac-esp-espidf",
                 root / "c6-target",
-                build_module.EMBEDDED_PROFILE,
+                build_module.EMBEDDED_DEVICE_PROFILE,
             )
-            os.environ[build_module.EMBEDDED_BOARD_ENV] = "xiao_esp32s3"
-            other_triple = build_module.embedded_cargo_environment(
+            os.environ[build_module.EMBEDDED_DEVICE_CONFIG_ENV] = "xiao_esp32s3"
+            other_triple = build_module.embedded_device_cargo_environment(
                 build_targets.repository_root(),
                 "riscv32imac-esp-espidf",
                 root / "s3-target",
-                build_module.EMBEDDED_PROFILE,
+                build_module.EMBEDDED_DEVICE_PROFILE,
             )
         finally:
-            if previous_board is None:
-                os.environ.pop(build_module.EMBEDDED_BOARD_ENV, None)
+            if previous_embedded_device_config is None:
+                os.environ.pop(build_module.EMBEDDED_DEVICE_CONFIG_ENV, None)
             else:
-                os.environ[build_module.EMBEDDED_BOARD_ENV] = previous_board
+                os.environ[build_module.EMBEDDED_DEVICE_CONFIG_ENV] = previous_embedded_device_config
             if previous_mcu is not None:
                 os.environ["MCU"] = previous_mcu
         expect(
             failures,
-            "the embedded build names the chip its board states",
+            "the embedded device build names the chip its embedded device config states",
             c6_environment.get("MCU") == "esp32c6",
         )
         expect(
             failures,
-            "a board that builds for another triple names no chip",
+            "an embedded device that builds for another triple names no chip",
             "MCU" not in other_triple,
         )
 
@@ -516,7 +517,7 @@ def main() -> int:
                 "--features",
                 "shipping",
                 "--target",
-                "embedded.board_c6",
+                "embedded_device.esp32_c6",
             ]
         )
         shipped_host = build_module.resolve_build_request(
@@ -549,8 +550,8 @@ def main() -> int:
                 and build_module.SHADER_CHECK_PACKAGE in commands[0]
                 and build_module.SHADER_CHECK_BIN in commands[0]
                 and "--target" in commands[0]
-                and commands[0][commands[0].index("--target") + 1] == "embedded.board_c6"
-                and "--board-config" not in commands[0]
+                and commands[0][commands[0].index("--target") + 1] == "embedded_device.esp32_c6"
+                and "--embedded-device-config" not in commands[0]
                 and commands[0][commands[0].index("--project") + 1] == expected_tail
                 and build_module.RESOLVED_PLAN_FILE
                 in commands[0][commands[0].index("--plan") + 1],
@@ -574,9 +575,9 @@ def main() -> int:
                 in commands[2][commands[2].index("--resolved-plan") + 1],
             )
 
-            # A desktop build names a target but no board, so no check runs and
+            # A desktop build names a target but no embedded device config, so no check runs and
             # no plan is written. Naming the plan anyway would hand the generator
-            # a file an earlier embedded build left, or a missing one.
+            # a file an earlier embedded device build left, or a missing one.
             commands.clear()
             answers[:] = [1]
             build_module.generate_bundle(shipped_host)
@@ -591,7 +592,7 @@ def main() -> int:
         finally:
             build_module.subprocess.run = real_run
 
-        plan_json = '{"target": "embedded.board_c6", "profile": {"name": "esp32c6"}, "materials": []}'
+        plan_json = '{"target": "embedded_device.esp32_c6", "profile": {"name": "esp32c6"}, "materials": []}'
         plan_source = build_targets.build_resolved_plan_source(plan_json)
         expect(
             failures,
@@ -623,7 +624,7 @@ def main() -> int:
         )
         with_plan = build_targets.build_library_source(
             "pill_shipping_bundle",
-            "Board C6",
+            "Embedded device C6",
             [],
             "native",
             "p",
@@ -635,11 +636,11 @@ def main() -> int:
             failures,
             "a bundle generated with a plan carries it",
             "pub mod resolved_plan {" in with_plan
-            and 'pub const JSON: &str = r#"{"target": "embedded.board_c6"' in with_plan,
+            and 'pub const JSON: &str = r#"{"target": "embedded_device.esp32_c6"' in with_plan,
         )
         with_renderer = build_targets.build_library_source(
             "pill_shipping_bundle",
-            "Board C6",
+            "Embedded device C6",
             [],
             "native",
             "p",
@@ -655,29 +656,29 @@ def main() -> int:
             in with_renderer,
         )
 
-        # Each board is built from the shared SDK settings plus its own: both S3
+        # Each embedded device config is built from the shared SDK settings plus its own: both S3
         # XIAO folders move the console to USB, only the PSRAM one turns PSRAM
-        # on, and the default C6 board must not inherit any of it, because the
+        # on, and the default C6 embedded device must not inherit any of it, because the
         # C6 has no PSRAM.
-        def overlay_for(triple: str, board: str) -> str:
-            target_directory = root / f"overlay-{triple}-{board}"
-            previous_board = os.environ.get(build_module.EMBEDDED_BOARD_ENV)
-            os.environ[build_module.EMBEDDED_BOARD_ENV] = board
+        def overlay_for(triple: str, embedded_device: str) -> str:
+            target_directory = root / f"overlay-{triple}-{embedded_device}"
+            previous_embedded_device_config = os.environ.get(build_module.EMBEDDED_DEVICE_CONFIG_ENV)
+            os.environ[build_module.EMBEDDED_DEVICE_CONFIG_ENV] = embedded_device
             try:
-                written = build_module.write_embedded_sdkconfig_defaults(
-                    build_targets.repository_root(), target_directory, triple, "release-embedded"
+                written = build_module.write_embedded_device_sdkconfig_defaults(
+                    build_targets.repository_root(), target_directory, triple, "release-embedded-device"
                 )
             finally:
-                # Restore the caller's board so later checks see their own.
-                if previous_board is None:
-                    os.environ.pop(build_module.EMBEDDED_BOARD_ENV, None)
+                # Restore the caller's embedded device so later checks see their own.
+                if previous_embedded_device_config is None:
+                    os.environ.pop(build_module.EMBEDDED_DEVICE_CONFIG_ENV, None)
                 else:
-                    os.environ[build_module.EMBEDDED_BOARD_ENV] = previous_board
+                    os.environ[build_module.EMBEDDED_DEVICE_CONFIG_ENV] = previous_embedded_device_config
             return written.read_text(encoding="utf-8") if written else ""
 
         s3_overlay = overlay_for("xtensa-esp32s3-espidf", "xiao_esp32s3")
         s3_psram_overlay = overlay_for("xtensa-esp32s3-espidf", "xiao_esp32s3_psram")
-        c6_overlay = overlay_for("riscv32imac-esp-espidf", build_module.EMBEDDED_DEFAULT_BOARD)
+        c6_overlay = overlay_for("riscv32imac-esp-espidf", build_module.DEFAULT_EMBEDDED_DEVICE_CONFIG)
         expect(
             failures,
             "the S3 XIAO build moves its console to USB and leaves PSRAM off",

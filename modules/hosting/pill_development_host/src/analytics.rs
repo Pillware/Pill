@@ -611,7 +611,7 @@ pub(crate) struct CargoTiming {
 /// entry per unit carrying `name`, `mode`, `start`, `duration` (in seconds)
 /// and `sections`. Only crates that actually compiled or linked in that run
 /// have a non-zero duration, which is exactly what a report about a rebuild
-/// needs. Returns `None` when there is no report yet, or when the embedded
+/// needs. Returns `None` when there is no report yet, or when the embedded device
 /// JSON cannot be parsed.
 pub(crate) fn parse_latest_cargo_timings(workspace_root: &Path) -> Option<CargoTiming> {
     let timings_directory = workspace_root.join(cargo_timings_directory());

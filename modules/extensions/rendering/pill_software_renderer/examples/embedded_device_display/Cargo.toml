@@ -1,5 +1,5 @@
 [package]
-name = "embedded_display"
+name = "embedded_device_display"
 version = "0.1.0"
 edition = "2021"
 
@@ -17,5 +17,5 @@ pill_rendering = { path = "../../../pill_rendering_core/modules/runtime/data" }
 pill_ui_frame = { path = "../../../../../rendering/pill_ui_frame" }
 
 # A project is not a Cargo workspace member: the host generates a
-# `host_project_embedded_display` crate and builds it against this manifest.
+# `host_project_embedded_device_display` crate and builds it against this manifest.
 [workspace]

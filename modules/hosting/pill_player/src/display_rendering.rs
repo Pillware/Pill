@@ -11,7 +11,7 @@
 //!
 //! # Design
 //!
-//! A board has no window, so the windowed runtime and its window bookkeeping do
+//! An embedded device has no window, so the windowed runtime and its window bookkeeping do
 //! not apply. What is left is a renderer that draws into its own pixel buffer,
 //! built with no surface ([`RawWindowData::display`]), and the hand-over a
 //! windowed frontend already does through [`PillRenderer::display_frame`]: here
@@ -30,7 +30,7 @@
 //! next frame runs while an output that queues its transfers is still sending.
 //!
 //! It times those steps and adds them to the frame breakdown as sections of its
-//! own. On a board they set the frame rate: the wait, the draw and the
+//! own. On an embedded device they set the frame rate: the wait, the draw and the
 //! hand-over. The parts the renderer timed inside its draw are reported under
 //! the draw's section, so the breakdown says what the draw spent its time on
 //! without the frontend knowing the renderer's internals. Every so often it
@@ -137,8 +137,8 @@ impl DisplayRuntime {
     /// and no pixels are handed over. A frame the renderer skipped, for example
     /// because there is no camera yet, is not handed over either, and neither is
     /// a frame with no pixel buffer. None of these cases is an error. The steps
-    /// it runs are added to the frame breakdown, so the report explains a
-    /// board's frame rate in a way the engine's own steps cannot.
+    /// it runs are added to the frame breakdown, so the report explains an
+    /// embedded device's frame rate in a way the engine's own steps cannot.
     ///
     /// # Errors
     ///
@@ -419,7 +419,7 @@ mod tests {
         assert_eq!(
             nanos_per_pixel(185_200, 57_177),
             3_239,
-            "the board's draw, as the console line reports it"
+            "the embedded device's frame rate, as the console line reports it"
         );
         assert_eq!(
             nanos_per_pixel(185_200, 0),

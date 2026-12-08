@@ -3,11 +3,11 @@
 //! # Responsibilities
 //!
 //! - Reads a project's `project_settings.yaml`, its local override and the
-//!   board folder of the build being resolved.
-//! - Builds the layer list the build resolves: the board, the base documents of
+//!   embedded device config folder of the build being resolved.
+//! - Builds the layer list the build resolves: the embedded device config, the base documents of
 //!   the project file and of the local override, and their overlays. It then
 //!   resolves that list against the settings index.
-//! - Names the project and board documents a build reads, so a caller does not
+//! - Names the project and embedded device config documents a build reads, so a caller does not
 //!   keep a reader of its own.
 //!
 //! # Design
@@ -44,63 +44,64 @@ pub const PROJECT_SETTINGS_FILE: &str = "project_settings.yaml";
 /// The local override file, read from the same folder.
 pub const PROJECT_SETTINGS_LOCAL_FILE: &str = "project_settings.local.yaml";
 
-/// The board folder's document for the software renderer.
-pub const BOARD_SETTINGS_FILE: &str = "pill_software_renderer.yaml";
+/// The embedded device config folder's document for the software renderer.
+pub const EMBEDDED_DEVICE_RENDERER_SETTINGS_FILE: &str = "pill_software_renderer.yaml";
 
-/// The board folder's manifest, stating the board's triple and chip.
-pub const BOARD_MANIFEST_FILE: &str = "board.yaml";
+/// The embedded device config folder's manifest, stating the embedded device config's triple and chip.
+pub const EMBEDDED_DEVICE_MANIFEST_FILE: &str = "embedded_device.yaml";
 
-/// The module a board folder's document configures.
+/// The module an embedded device config folder's document configures.
 pub const SOFTWARE_RENDERER_MODULE: &str = "pill_software_renderer";
 
-/// The folder, below the checkout, that holds one folder per board.
-const BOARD_CONFIGS_DIRECTORY: &str = "modules/frontends/pill_embedded/res/board_configs";
+/// The folder, below the checkout, that holds one folder per embedded device config.
+const EMBEDDED_DEVICE_CONFIGS_DIRECTORY: &str =
+    "modules/frontends/pill_embedded/res/embedded_device_configs";
 
 // =============================================================================
-// BoardIdentity
+// EmbeddedDeviceIdentity
 // =============================================================================
 
-/// What a board folder's `board.yaml` states about the board itself.
+/// What an embedded device config folder's `embedded_device.yaml` states about the config itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BoardIdentity {
-    /// The target triple the board builds for.
+pub struct EmbeddedDeviceIdentity {
+    /// The target triple the embedded device build uses.
     pub triple: Option<String>,
     /// The chip the build passes to the toolchain, such as `esp32c6`.
     pub chip: Option<String>,
 }
 
-/// Reads one board folder's `board.yaml`.
+/// Reads one embedded device config folder's `embedded_device.yaml`.
 ///
 /// # Errors
 ///
 /// Returns a message naming the file when it cannot be read, when it is not a
 /// mapping, when a key or a value is not text, or when it holds a key other
 /// than `triple` and `chip`.
-pub fn read_board_identity(
+pub fn read_embedded_device_identity(
     repository_root: &Path,
-    board_name: &str,
-) -> Result<BoardIdentity, String> {
+    embedded_device_config_name: &str,
+) -> Result<EmbeddedDeviceIdentity, String> {
     let manifest_path = repository_root
-        .join(BOARD_CONFIGS_DIRECTORY)
-        .join(board_name)
-        .join(BOARD_MANIFEST_FILE);
+        .join(EMBEDDED_DEVICE_CONFIGS_DIRECTORY)
+        .join(embedded_device_config_name)
+        .join(EMBEDDED_DEVICE_MANIFEST_FILE);
     let text = fs::read_to_string(&manifest_path)
         .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
     let manifest_document: serde_norway::Value = serde_norway::from_str(&text)
         .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
     let serde_norway::Value::Mapping(mapping) = manifest_document else {
         return Err(format!(
-            "{}: a board's identity is a mapping",
+            "{}: an embedded device config's identity is a mapping",
             manifest_path.display()
         ));
     };
-    let mut identity = BoardIdentity::default();
+    let mut identity = EmbeddedDeviceIdentity::default();
     for (manifest_key, manifest_item) in mapping {
         let (serde_norway::Value::String(field_name), serde_norway::Value::String(field_text)) =
             (manifest_key, manifest_item)
         else {
             return Err(format!(
-                "{}: every key of a board's identity is text",
+                "{}: every key of an embedded device config's identity is text",
                 manifest_path.display()
             ));
         };
@@ -109,7 +110,7 @@ pub fn read_board_identity(
             "chip" => identity.chip = Some(field_text),
             other => {
                 return Err(format!(
-                    "{}: `{other}` is not a key of a board's identity; it holds `triple` and `chip`",
+                    "{}: `{other}` is not a key of an embedded device config's identity; it holds `triple` and `chip`",
                     manifest_path.display()
                 ));
             }
@@ -144,11 +145,11 @@ pub struct ResolveRequest {
 pub struct Resolution {
     /// Every declared value, with the source it came from.
     pub settings: ResolvedSettings,
-    /// The board the build resolved with, when it named one.
-    pub board: Option<String>,
-    /// The board's triple, when the build named a board that states one.
+    /// The embedded device config the build resolved with, when it named one.
+    pub embedded_device: Option<String>,
+    /// The embedded device config's triple, when the build named one that states it.
     pub triple: Option<String>,
-    /// The board's chip, when the build named a board that states one.
+    /// The chip the embedded device config states, when the build named one.
     pub chip: Option<String>,
     /// The renderer the build links, when one of its enabled modules is one.
     pub renderer: Option<String>,
@@ -161,7 +162,7 @@ pub struct Resolution {
 /// # Errors
 ///
 /// Returns a message naming the file when the project's settings, the local
-/// override or the board's document cannot be read. It also fails when the
+/// override or the embedded device config's document cannot be read. It also fails when the
 /// build names a target the project does not declare, and when the entries do
 /// not resolve, where the message is the resolution's own report. Warnings the
 /// resolution records stay on the returned settings.
@@ -215,23 +216,26 @@ pub fn resolve_project(
         }
     }
 
-    // Step 3: the board folder the build names, whose document supplies the
-    // software renderer's capabilities and defaults, and whose `board.yaml`
+    // Step 3: the embedded device config folder the build names, whose document supplies the
+    // software renderer's capabilities and defaults, and whose `embedded_device.yaml`
     // states the triple and chip the build compiles for.
-    let board_name = request
+    let embedded_device_config_name = request
         .build_target
         .as_ref()
-        .and_then(|target| project_document.overrides().board(target))
+        .and_then(|target| project_document.overrides().embedded_device(target))
         .map(str::to_string);
-    let board_document = match &board_name {
-        Some(name) => Some((name.clone(), read_board_document(repository_root, name)?)),
+    let embedded_device_document = match &embedded_device_config_name {
+        Some(name) => Some((
+            name.clone(),
+            read_embedded_device_document(repository_root, name)?,
+        )),
         None => None,
     };
-    let identity = match &board_name {
-        Some(name) => read_board_identity(repository_root, name)?,
-        None => BoardIdentity::default(),
+    let identity = match &embedded_device_config_name {
+        Some(name) => read_embedded_device_identity(repository_root, name)?,
+        None => EmbeddedDeviceIdentity::default(),
     };
-    let board_layer = board_document
+    let embedded_device_layer = embedded_device_document
         .as_ref()
         .map(|(name, document)| (name.as_str(), document));
 
@@ -240,7 +244,7 @@ pub fn resolve_project(
         project: Some(&project_document),
         local: local_document.as_ref(),
         target: request.build_target.as_ref(),
-        board: board_layer,
+        embedded_device: embedded_device_layer,
     });
 
     // Step 5: the resolution itself, over every entry the index declares.
@@ -294,7 +298,7 @@ pub fn resolve_project(
     };
     Ok(Resolution {
         settings: resolved_settings,
-        board: board_name,
+        embedded_device: embedded_device_config_name,
         triple: identity.triple,
         chip: identity.chip,
         renderer,
@@ -306,7 +310,7 @@ pub fn resolve_project(
 /// names, or else the first enabled module whose manifest is tagged as a
 /// renderer.
 ///
-/// An embedded build needs a renderer tagged for `espidf`; the caller checks
+/// An embedded device build needs a renderer tagged for `espidf`; the caller checks
 /// that with [`renderer_serves_embedded`].
 pub fn chosen_renderer(
     settings_index: &SettingsIndex,
@@ -326,7 +330,7 @@ pub fn chosen_renderer(
         .map(|entry| entry.name.clone())
 }
 
-/// Whether a renderer serves an embedded build.
+/// Whether a renderer serves an embedded device build.
 ///
 /// A renderer declares the builds it serves as a cfg expression in its
 /// manifest, and this checks that expression for `espidf`.
@@ -338,22 +342,24 @@ pub fn renderer_serves_embedded(settings_index: &SettingsIndex, renderer_name: &
         .is_some_and(|target| target.contains("espidf"))
 }
 
-/// Returns the render profile of one embedded build, as JSON.
+/// Returns the render profile of one embedded device build, as JSON.
 ///
 /// The JSON uses the profile's own field names, so no setting name has to be
 /// translated into a profile field a second time. The resolver has already
-/// applied the board, the target's own limits and the project, so this function
+/// applied the embedded device config, the target's own limits and the project, so this function
 /// only reports the result. The shape is the one the shipping bundle's profile
 /// literal and the capability check read.
 ///
 /// # Errors
 ///
-/// Returns a message when the build names no board (a host build has no
+/// Returns a message when the build names no embedded device config (a host build has no
 /// profile), or when the resolved `pill_software_renderer.max_resolution` does
 /// not hold exactly two whole numbers.
 pub fn profile_json(resolution: &Resolution) -> Result<String, String> {
-    let Some(board_name) = &resolution.board else {
-        return Err("this build names no board, so it has no render profile".to_string());
+    let Some(embedded_device_config_name) = &resolution.embedded_device else {
+        return Err(
+            "this build names no embedded device config, so it has no render profile".to_string(),
+        );
     };
     let resolved_settings = &resolution.settings;
     let module = SOFTWARE_RENDERER_MODULE;
@@ -364,7 +370,11 @@ pub fn profile_json(resolution: &Resolution) -> Result<String, String> {
             .filter_map(|value| value.as_integer())
             .collect::<Vec<i64>>(),
     )
-    .map_err(|_| format!("{board_name}: `{module}.max_resolution` must be `[width, height]`"))?;
+    .map_err(|_| {
+        format!(
+            "{embedded_device_config_name}: `{module}.max_resolution` must be `[width, height]`"
+        )
+    })?;
     let features = resolved_settings
         .table(module, "shader_features")
         .cloned()
@@ -376,7 +386,7 @@ pub fn profile_json(resolution: &Resolution) -> Result<String, String> {
             .unwrap_or(false)
     };
     let profile_document = serde_json::json!({
-        "name": board_name,
+        "name": embedded_device_config_name,
         "tiers": texts(resolved_settings, module, "tiers"),
         "default_tier": text(resolved_settings, module, "default_tier"),
         "pass_kinds": texts(resolved_settings, module, "pass_kinds"),
@@ -440,26 +450,26 @@ fn budget(resolved_settings: &ResolvedSettings, module: &str, path: &str) -> ser
     }
 }
 
-/// Reads a board folder's renderer document, as the module's own settings.
+/// Reads an embedded device config folder's renderer document, as the module's own settings.
 ///
 /// # Errors
 ///
-/// Returns a message naming the board folder and the file when it cannot be
+/// Returns a message naming the embedded device config folder and the file when it cannot be
 /// read or is not a mapping of settings.
-pub fn read_board_document(
+pub fn read_embedded_device_document(
     repository_root: &Path,
-    board_name: &str,
+    embedded_device_config_name: &str,
 ) -> Result<SettingsDocument, String> {
-    let board_settings_path = repository_root
-        .join("modules/frontends/pill_embedded/res/board_configs")
-        .join(board_name)
-        .join(BOARD_SETTINGS_FILE);
-    let text = fs::read_to_string(&board_settings_path)
-        .map_err(|error| format!("{}: {error}", board_settings_path.display()))?;
+    let embedded_device_settings_path = repository_root
+        .join("modules/frontends/pill_embedded/res/embedded_device_configs")
+        .join(embedded_device_config_name)
+        .join(EMBEDDED_DEVICE_RENDERER_SETTINGS_FILE);
+    let text = fs::read_to_string(&embedded_device_settings_path)
+        .map_err(|error| format!("{}: {error}", embedded_device_settings_path.display()))?;
     let module_body_value: serde_norway::Value = serde_norway::from_str(&text)
-        .map_err(|error| format!("{}: {error}", board_settings_path.display()))?;
+        .map_err(|error| format!("{}: {error}", embedded_device_settings_path.display()))?;
     SettingsDocument::module_body(SOFTWARE_RENDERER_MODULE, module_body_value)
-        .map_err(|error| format!("{}: {error}", board_settings_path.display()))
+        .map_err(|error| format!("{}: {error}", embedded_device_settings_path.display()))
 }
 
 /// The `enabled` switch of an entry, from the highest layer that states one.
@@ -518,34 +528,37 @@ mod tests {
     }
 
     #[test]
-    fn a_board_states_its_triple_and_chip() {
-        let c6_identity =
-            read_board_identity(&root(), "esp32_c6_devkitc_1_n8").expect("the C6 board reads");
+    fn an_embedded_device_config_states_its_triple_and_chip() {
+        let c6_identity = read_embedded_device_identity(&root(), "esp32_c6_devkitc_1_n8")
+            .expect("the C6 embedded device config reads");
         assert_eq!(
             c6_identity.triple.as_deref(),
             Some("riscv32imac-esp-espidf")
         );
         assert_eq!(c6_identity.chip.as_deref(), Some("esp32c6"));
-        let s3_identity =
-            read_board_identity(&root(), "xiao_esp32s3_psram").expect("the S3 board reads");
+        let s3_identity = read_embedded_device_identity(&root(), "xiao_esp32s3_psram")
+            .expect("the S3 embedded device config reads");
         assert_eq!(s3_identity.triple.as_deref(), Some("xtensa-esp32s3-espidf"));
         assert_eq!(s3_identity.chip.as_deref(), Some("esp32s3"));
     }
 
     #[test]
-    fn a_board_identity_refuses_a_key_it_does_not_hold() {
-        let temporary_directory =
-            std::env::temp_dir().join(format!("pill-settings-board-{}", std::process::id()));
-        let board_directory = temporary_directory
-            .join("modules/frontends/pill_embedded/res/board_configs/test_board");
-        std::fs::create_dir_all(&board_directory).expect("the temporary folder");
+    fn a_embedded_device_identity_refuses_a_key_it_does_not_hold() {
+        let temporary_directory = std::env::temp_dir().join(format!(
+            "pill-settings-embedded-device-{}",
+            std::process::id()
+        ));
+        let embedded_device_config_directory = temporary_directory
+            .join("modules/frontends/pill_embedded/res/embedded_device_configs/test_embedded_device_config");
+        std::fs::create_dir_all(&embedded_device_config_directory).expect("the temporary folder");
         std::fs::write(
-            board_directory.join(BOARD_MANIFEST_FILE),
+            embedded_device_config_directory.join(EMBEDDED_DEVICE_MANIFEST_FILE),
             "triple: riscv32imac-esp-espidf\nchip: esp32c6\nclock: fast\n",
         )
-        .expect("the temporary board");
+        .expect("the temporary embedded device");
         let error =
-            read_board_identity(&temporary_directory, "test_board").expect_err("an unknown key");
+            read_embedded_device_identity(&temporary_directory, "test_embedded_device_config")
+                .expect_err("an unknown key");
         std::fs::remove_dir_all(&temporary_directory).ok();
         assert!(error.contains("clock"), "{error}");
     }
@@ -557,13 +570,13 @@ mod tests {
             crate::index::SettingsIndex::read(&repository_root).expect("the checkout reads");
         let project_directory =
             std::env::temp_dir().join(format!("pill-settings-profile-{}", std::process::id()));
-        let target = BuildTargetId::parse("embedded.c6_gouraud").expect("a spelling");
+        let target = BuildTargetId::parse("embedded_device.esp32_c6_gouraud").expect("a spelling");
         std::fs::create_dir_all(&project_directory).expect("the temporary project");
         std::fs::write(
             project_directory.join(PROJECT_SETTINGS_FILE),
             "name: \"Profile probe\"\n\nmodules:\n  pill_software_renderer:\n    enabled: true\n\n\
-             build_target_overrides:\n  embedded:\n    general:\n      device:\n        \
-             board: esp32_c6_devkitc_1_n8\n    targets:\n      c6_gouraud:\n        modules:\n          \
+             build_target_overrides:\n  embedded_device:\n    general:\n      device:\n        \
+             embedded_device: esp32_c6_devkitc_1_n8\n    targets:\n      esp32_c6_gouraud:\n        modules:\n          \
              pill_software_renderer:\n            default_tier: gouraud\n            \
              max_resolution: [240, 280]\n",
         )

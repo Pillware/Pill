@@ -69,7 +69,7 @@ def parse_arguments(argv):
     """Splits a `run` line into the project path and the flags.
 
     The CLI in `pill.py` has already refused what this module does not run -
-    a shipping build, an embedded build, a browser page - so what is left is one
+    a shipping build, an embedded device build, a browser page - so what is left is one
     project path and the switches that decide the command.
     """
     flags = {

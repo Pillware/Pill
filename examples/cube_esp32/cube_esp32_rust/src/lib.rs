@@ -92,7 +92,7 @@ const CUBE_FACES: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
 // Free Functions
 // =============================================================================
 
-/// Registers the renderer's data, builds the scene, and on the board registers
+/// Registers the renderer's data, builds the scene, and on the embedded device registers
 /// the display the frames go to.
 ///
 /// # Errors
@@ -109,7 +109,7 @@ pub fn setup(engine: &mut Engine) -> Result<(), String> {
     }
     // Step 2: the camera and the cube.
     create_scene(engine.world_mut())?;
-    // Step 3: the display, on the board only.
+    // Step 3: the display, on the embedded device only.
     #[cfg(target_os = "espidf")]
     {
         use crate::st7789_display_driver::{
@@ -249,7 +249,7 @@ fn cube_mesh() -> Mesh {
 }
 
 /// Spins every drawn entity around X, Y and Z, scaled by the frame's time, so
-/// the cube turns at the same speed whatever frame rate the board reaches.
+/// the cube turns at the same speed whatever frame rate the embedded device reaches.
 #[cfg(feature = "rendering")]
 #[system(name = "spin_cube")]
 fn spin_cube_system(

@@ -14,7 +14,7 @@
 //! # Design
 //!
 //! Every transcendental call goes through `libm` rather than `f32`'s own
-//! methods, so the result is the same bits on a desktop and on the board
+//! methods, so the result is the same bits on a desktop and on the embedded device
 //! profile. The finite sum in [`dot`] is written left to right; a vectorised
 //! sum would give a different last bit on a machine with SIMD.
 //!

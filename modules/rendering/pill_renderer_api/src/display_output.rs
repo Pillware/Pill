@@ -3,14 +3,14 @@
 //! # Responsibilities
 //!
 //! - Define [`DisplayOutput`], what a statically linked build implements to show
-//!   the frames a processor renderer draws: a small display wired to a board,
+//!   the frames a processor renderer draws: a small display wired to an embedded device,
 //!   for example.
 //! - Define [`DisplayOutputSlot`], the world resource a project fills with its
 //!   output and a windowless frontend reads after every frame.
 //!
 //! # Design
 //!
-//! A frontend that owns a window shows a [`DisplayFrame`] itself. A board has no
+//! A frontend that owns a window shows a [`DisplayFrame`] itself. An embedded device has no
 //! window, and which display is wired to it, and how, is the project's choice,
 //! so the project owns the output and the frontend only hands each finished
 //! frame to it. The frame is lent, not copied: at display resolution one frame

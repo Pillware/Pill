@@ -197,10 +197,10 @@ STEPS: List[Step] = [
         "Formatting",
         [
             ["cargo", "fmt", "--check"],
-            # The embedded frontend is excluded from this workspace (its only code
-            # links an embedded SDK, which a host build cannot resolve), so the
+            # The embedded device frontend is excluded from this workspace (its only code
+            # links an embedded device SDK, which a host build cannot resolve), so the
             # workspace command above never reaches it. Formatting needs no
-            # toolchain, so it stays here rather than in the embedded suite.
+            # toolchain, so it stays here rather than in the embedded device suite.
             ["cargo", "fmt", "--manifest-path", "frontends/pill_embedded/Cargo.toml", "--check"],
         ],
         quick=True,
@@ -281,14 +281,14 @@ STEPS: List[Step] = [
         ],
     ),
     Step(
-        "embedded-build",
-        "Embedded frontend (ESP32-C6 image and clippy, skipped without the ESP toolchain)",
-        # The whole embedded posture end to end, short of flashing: graph, std
+        "embedded-device-build",
+        "Embedded device frontend (ESP32-C6 image and clippy, skipped without the ESP toolchain)",
+        # The whole embedded device posture end to end, short of flashing: graph, std
         # from source, the ESP-IDF link and the size budget - then the frontend's
         # clippy, which no workspace-wide command reaches because its crate is
         # excluded from `modules/`. The suite skips itself, with a message, on a
         # machine without the espup toolchain and an ESP-IDF checkout.
-        [[PYTHON, "devops/tests/test_embedded_build.py"]],
+        [[PYTHON, "devops/tests/test_embedded_device_build.py"]],
         working_directory=REPOSITORY_ROOT,
     ),
     Step(

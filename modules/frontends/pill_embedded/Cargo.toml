@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 # Its own workspace, left out of the host workspace. The only code here links an
-# embedded SDK, and no host build may resolve `esp-idf-sys`. That crate's build
+# embedded device SDK, and no host build may resolve `esp-idf-sys`. That crate's build
 # script runs ESP-IDF's own build, which fails before this crate's build script
 # can explain why.
 [workspace]
@@ -36,7 +36,7 @@ miette = { version = "7", features = ["derive"] }
 # workspace's `exclude` make sure of that.
 esp-idf-sys = { version = "0.35", features = ["binstart"], optional = true }
 
-# The build-script side of the embedded link: `sysenv::output()` passes on the
+# The build-script side of the embedded device link: `sysenv::output()` passes on the
 # link arguments `esp-idf-sys` published, which the binary's link needs.
 [build-dependencies]
 embuild = { version = "0.32", features = ["espidf"], optional = true }
@@ -62,11 +62,11 @@ name = "espidf"
 path = "src/bin/espidf_target.rs"
 required-features = ["espidf"]
 
-# The profile the embedded build uses. Cargo reads profiles only from a
+# The profile the embedded device build uses. Cargo reads profiles only from a
 # workspace root, so this one repeats the host workspace's release settings. It
 # adds `panic = "abort"`, which the ESP-IDF runtime needs because it ships no
 # unwinder.
-[profile.release-embedded]
+[profile.release-embedded-device]
 inherits = "release"
 opt-level = "s"
 lto = "fat"
@@ -80,7 +80,7 @@ panic = "abort"
 # renderer's data crate, so that one crate is built without optimisation, which
 # the backend handles. The rest of the image keeps the profile above. Remove
 # this once the esp-rs compiler fork is fixed.
-[profile.release-embedded.package."image"]
+[profile.release-embedded-device.package."image"]
 opt-level = 0
 
 # `inventory` marks its `.init_array` constructors only for a fixed list of

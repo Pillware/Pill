@@ -53,7 +53,7 @@ base documents are read, which is what a development run sees.
 `baked` prints that resolution as the JSON a shipping bundle carries, and fails
 when the resolution reported anything a shipped build must not ship with.
 `profile` prints that build's render profile as JSON, in the shape the bundle's
-literal and the capability check read; a build that names no board has none.";
+literal and the capability check read; a build that names no embedded device config has none.";
 
 // =============================================================================
 // Arguments
@@ -222,8 +222,8 @@ fn resolve_from_arguments(
 ///
 /// # Errors
 ///
-/// Returns a message when the resolution fails; when the build names no board,
-/// because a build without a board has no render profile; or when its
+/// Returns a message when the resolution fails; when the build names no embedded device config,
+/// because a build without one has no render profile; or when its
 /// `max_resolution` is not a `[width, height]` pair.
 fn print_profile(
     repository_root: &Path,
@@ -293,8 +293,8 @@ fn print_resolution(
         println!("{}", to_json_text(&resolution));
         return Ok(());
     }
-    if let Some(board) = &resolution.board {
-        println!("board {board}");
+    if let Some(embedded_device) = &resolution.embedded_device {
+        println!("embedded_device {embedded_device}");
     }
     if let Some(triple) = &resolution.triple {
         println!("triple {triple}");
@@ -321,7 +321,7 @@ fn print_resolution(
 
 /// Builds the JSON report a script reads.
 ///
-/// The report holds the build's board, triple, chip and renderer, the share of
+/// The report holds the build's embedded_device, triple, chip and renderer, the share of
 /// the app partition its image may fill, every setting with the source it came
 /// from, and the diagnostics.
 fn to_json_text(resolution: &pill_settings::resolve::Resolution) -> String {
@@ -342,7 +342,7 @@ fn to_json_text(resolution: &pill_settings::resolve::Resolution) -> String {
         .map(|diagnostic| diagnostic.to_string())
         .collect();
     let document = serde_json::json!({
-        "board": resolution.board,
+        "embedded_device": resolution.embedded_device,
         "triple": resolution.triple,
         "chip": resolution.chip,
         "renderer": resolution.renderer,

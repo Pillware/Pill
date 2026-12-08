@@ -545,7 +545,7 @@ fn read_spec_arguments(
         minimum: None,
         maximum: None,
         timing: facts.default_timing,
-        board_only: false,
+        embedded_device_only: false,
     })
 }
 
@@ -590,7 +590,7 @@ fn apply_setting_builders(
             }
             "with_minimum" => setting_spec.minimum = number(arguments_text),
             "with_maximum" => setting_spec.maximum = number(arguments_text),
-            "with_board_only" => setting_spec.board_only = true,
+            "with_embedded_device_only" => setting_spec.embedded_device_only = true,
             _ => {}
         }
         cursor = close + 1;
@@ -896,7 +896,7 @@ fn field_setting(
         minimum: attribute_text(field_attributes, "min").and_then(number),
         maximum: attribute_text(field_attributes, "max").and_then(number),
         timing,
-        board_only: attribute_has(field_attributes, "capability"),
+        embedded_device_only: attribute_has(field_attributes, "capability"),
     })
 }
 
@@ -1064,7 +1064,7 @@ fn build_option_setting(option: manifest::BuildOption, facts: &Facts) -> OwnedSe
         minimum: None,
         maximum: None,
         timing: facts.timing(BUILD_TIMING_VARIANT),
-        board_only: false,
+        embedded_device_only: false,
     }
 }
 
@@ -1256,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn the_renderer_declares_its_capabilities_as_board_only() {
+    fn the_renderer_declares_its_capabilities_as_embedded_only() {
         let index = checkout();
         let renderer = index
             .modules
@@ -1269,8 +1269,8 @@ mod tests {
             .find(|setting| setting.key == "tiers")
             .expect("tiers is declared");
         assert!(
-            capability.board_only,
-            "a capability is the board's to state"
+            capability.embedded_device_only,
+            "a capability is the embedded device config's to state"
         );
         assert_eq!(capability.timing, ApplyTiming::Build);
         let choice = renderer
@@ -1278,7 +1278,10 @@ mod tests {
             .iter()
             .find(|setting| setting.key == "default_tier")
             .expect("default_tier is declared");
-        assert!(!choice.board_only, "a choice is the project's to make");
+        assert!(
+            !choice.embedded_device_only,
+            "a choice is the project's to make"
+        );
         assert_eq!(choice.default, SettingsValue::Text("flat".to_string()));
         let option = renderer
             .settings

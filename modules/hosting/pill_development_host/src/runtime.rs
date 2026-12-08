@@ -1288,7 +1288,7 @@ impl RenderingHost {
 
     /// The wrapped development host.
     ///
-    /// The editor and other embedded frontends reach the engine, assets and
+    /// The editor and other embedded device frontends reach the engine, assets and
     /// diagnostics through this one accessor. One passthrough method per call
     /// would be a second API to keep aligned with `DevHost`'s, and the methods
     /// it would mirror protect no invariant - they are straight calls.

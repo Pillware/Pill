@@ -154,17 +154,17 @@ entries, so one file answers what a run loads and how it behaves; the
 resolution order is the declared default, the file, `project_settings.local.yaml`
 and a `PILL__` environment variable.
 
-A project that builds for a board - or for one frontend only - writes those
-values under `build_target_overrides:`, grouped by frontend, and names the board
-there:
+A project that builds for an embedded device config - or for one frontend only - writes
+those values under `build_target_overrides:`, grouped by frontend, and names the
+embedded device config there:
 
 ```yaml
 build_target_overrides:
-  embedded:
+  embedded_device:
     targets:
-      c6:
+      esp32_c6:
         device:
-          board: esp32_c6_devkitc_1_n8
+          embedded_device: esp32_c6_devkitc_1_n8
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]

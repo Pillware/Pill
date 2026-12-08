@@ -19,7 +19,7 @@
 //! shaders and never links wgpu.
 //!
 //! The `wgsl` feature decides whether the tree is cooked and the stages
-//! embedded: the GPU renderer turns it on, and the development host with it.
+//! embedded_device: the GPU renderer turns it on, and the development host with it.
 //! Without the feature the crate embeds no shader text and needs no `slangc`.
 //! The software renderer, which draws the generated Rust shaders from
 //! `pill_shader_generated`, does not link this crate at all.
@@ -99,7 +99,7 @@ pub struct CookedStage {
     /// Path relative to this crate's `res/`, which is also the stage's asset
     /// path, e.g. `shaders/pbr_pipeline/pbr_fragment.wgsl`.
     pub relative_path: &'static str,
-    /// The file's text as `include_str!` embedded it when the crate was built.
+    /// The file's text as `include_str!` embedded device it when the crate was built.
     ///
     /// The test at the bottom of this file compares it with the file on disk,
     /// so a stale embed does not go unnoticed.

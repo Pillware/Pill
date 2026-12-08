@@ -1,11 +1,11 @@
 //! The platform layer: the only code in this crate that differs between
-//! native, the web and the embedded target.
+//! native, the web and the embedded device target.
 //!
 //! # Responsibilities
 //!
 //! - Provide the monotonic clock ([`Instant`]) and the wall-clock time.
 //! - Provide the log writers. Native writes to the terminal and to a file, the
-//!   web writes to the browser console, and the embedded target has only the
+//!   web writes to the browser console, and the embedded device target has only the
 //!   serial port (UART).
 //! - Provide the functions that start a future. Native blocks on it and the
 //!   web spawns it.

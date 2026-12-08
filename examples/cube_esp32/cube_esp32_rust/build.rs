@@ -2,56 +2,58 @@
 //!
 //! # Responsibilities
 //!
-//! - Read `PILL_EMBEDDED_BOARD`, the board folder the build was configured for,
+//! - Read `PILL_EMBEDDED_DEVICE_CONFIG`, the embedded device config folder the build was configured for,
 //!   and turn it into the `cfg` the display module selects its pins and clock with.
 //!
 //! # Design
 //!
-//! A board is a folder under `modules/frontends/pill_embedded/res/board_configs/`
-//! holding that board's SDK settings and partition layout, so its name is also
-//! the one place that says how the display is wired. The same variable that chose those settings
-//! therefore chooses the pins, and a board this project has no wiring for stops
-//! the build instead of drawing through another board's pins.
+//! An embedded device config is a folder under
+//! `modules/frontends/pill_embedded/res/embedded_device_configs/` holding that
+//! embedded device's SDK settings and partition layout, so its name is also
+//! the one place that says
+//! how the display is wired. The same variable that chose those settings therefore
+//! chooses the pins, and an embedded device this project has no wiring for stops
+//! the build instead of drawing through another embedded device's pins.
 //!
 //! The variable is absent from a host build, which compiles the scene and no
-//! display, so the default board's wiring is selected there and costs nothing.
+//! display, so the default embedded device's wiring is selected there and costs nothing.
 
 // Standard library
 use std::env;
 
-/// The board this project draws on when the build names none.
-const DEFAULT_BOARD: &str = "esp32_c6_devkitc_1_n8";
+/// The embedded device this project draws on when the build names none.
+const DEFAULT_EMBEDDED_DEVICE_CONFIG: &str = "esp32_c6_devkitc_1_n8";
 
-/// Every board whose display wiring this project carries, with the `cfg` it sets.
+/// Every embedded device whose display wiring this project carries, with the `cfg` it sets.
 ///
-/// One entry per folder under `modules/frontends/pill_embedded/res/board_configs/`
+/// One entry per folder under `modules/frontends/pill_embedded/res/embedded_device_configs/`
 /// that this project is wired for; the driver selects its pins and SPI clock by
-/// these names. Adding a board means a folder, an entry here and a branch in the
+/// these names. Adding an embedded device config means a folder, an entry here and a branch in the
 /// driver's `take`. Two folders for the same hardware, such as the S3 XIAO with
 /// and without PSRAM, share one `cfg` and so one branch.
-const BOARD_WIRINGS: [(&str, &str); 4] = [
-    (DEFAULT_BOARD, "board_devkit_c6"),
-    ("xiao_esp32c6", "board_xiao_c6"),
-    ("xiao_esp32s3", "board_xiao_s3"),
-    ("xiao_esp32s3_psram", "board_xiao_s3"),
+const EMBEDDED_DEVICE_WIRINGS: [(&str, &str); 4] = [
+    (DEFAULT_EMBEDDED_DEVICE_CONFIG, "esp32_c6_devkit"),
+    ("xiao_esp32c6", "esp32_c6_xiao"),
+    ("xiao_esp32s3", "esp32_s3_xiao"),
+    ("xiao_esp32s3_psram", "esp32_s3_xiao"),
 ];
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=PILL_EMBEDDED_BOARD");
-    for (_, configuration) in BOARD_WIRINGS {
+    println!("cargo:rerun-if-env-changed=PILL_EMBEDDED_DEVICE_CONFIG");
+    for (_, configuration) in EMBEDDED_DEVICE_WIRINGS {
         println!("cargo::rustc-check-cfg=cfg({configuration})");
     }
-    let board = env::var("PILL_EMBEDDED_BOARD").unwrap_or_default();
-    let board = board.trim();
-    let board = if board.is_empty() {
-        DEFAULT_BOARD
+    let embedded_device = env::var("PILL_EMBEDDED_DEVICE_CONFIG").unwrap_or_default();
+    let embedded_device = embedded_device.trim();
+    let embedded_device = if embedded_device.is_empty() {
+        DEFAULT_EMBEDDED_DEVICE_CONFIG
     } else {
-        board
+        embedded_device
     };
-    let Some((_, configuration)) = BOARD_WIRINGS.iter().find(|(name, _)| *name == board) else {
-        let known: Vec<&str> = BOARD_WIRINGS.iter().map(|(name, _)| *name).collect();
+    let Some((_, configuration)) = EMBEDDED_DEVICE_WIRINGS.iter().find(|(name, _)| *name == embedded_device) else {
+        let known: Vec<&str> = EMBEDDED_DEVICE_WIRINGS.iter().map(|(name, _)| *name).collect();
         panic!(
-            "the cube has no display wiring for board '{board}'; it draws on {}",
+            "the cube has no display wiring for embedded device '{embedded_device}'; it draws on {}",
             known.join(", ")
         );
     };

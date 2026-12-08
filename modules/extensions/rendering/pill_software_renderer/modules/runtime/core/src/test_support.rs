@@ -2,19 +2,20 @@
 //!
 //! # Responsibilities
 //!
-//! - Provide one profile for each board shape the renderer must handle: a board
-//!   that can barely draw, one with a floating point unit, and one with PSRAM.
+//! - Provide one profile for each embedded device config shape the renderer must handle: an
+//!   embedded device that can barely draw, one with a floating point unit, and
+//!   one with PSRAM.
 //! - Provide [`desktop_reference`], a profile with every shading tier, every
 //!   pass kind and no measured budget, so a test can exercise the renderer
-//!   without a board's limits getting in the way.
+//!   without the embedded device's limits getting in the way.
 //!
 //! # Design
 //!
-//! A board's numbers live in that board's `pill_software_renderer.yaml`, because
-//! a board is what they describe. The desktop reference belongs to no board: no
-//! board folder carries it and no build ships it, so it lives here beside the
-//! tests that need a target that refuses nothing. Its numbers allow every
-//! shading tier, every pass kind and an offscreen target in either format.
+//! An embedded device config's numbers live in its `pill_software_renderer.yaml`,
+//! because an embedded device is what they describe. The desktop reference belongs to no embedded device: no
+//! embedded device config folder carries it and no build ships it, so it lives here
+//! beside the tests that need a target that refuses nothing. Its numbers allow
+//! every shading tier, every pass kind and an offscreen target in either format.
 
 // External crates
 use pill_software_renderer_profile::{
@@ -26,11 +27,11 @@ use pill_software_renderer_profile::{
 // Fixtures
 // =============================================================================
 
-/// A board with no floating point unit: flat and Gouraud shading, geometry
-/// passes only, no offscreen target, and budgets no board was measured for.
+/// An embedded device with no floating point unit: flat and Gouraud shading, geometry
+/// passes only, no offscreen target, and budgets no embedded device was measured for.
 ///
-/// The narrow board describes one shape the renderer must handle, the one that
-/// can barely draw. Its numbers are round on purpose, because what a real board
+/// The narrow embedded device describes one shape the renderer must handle, the one that
+/// can barely draw. Its numbers are round on purpose, because what a real embedded device
 /// draws with lives in its own `pill_software_renderer.yaml`, not in a test.
 pub(crate) fn narrow_profile() -> RenderProfile {
     RenderProfile {
@@ -58,7 +59,7 @@ pub(crate) fn narrow_profile() -> RenderProfile {
     }
 }
 
-/// The narrow board plus a floating point unit: every shading tier, bilinear
+/// The narrow embedded device plus a floating point unit: every shading tier, bilinear
 /// filtering, a second framebuffer in horizontal strips of internal RAM, and no
 /// measured budget.
 pub(crate) fn floating_point_profile() -> RenderProfile {
@@ -75,7 +76,7 @@ pub(crate) fn floating_point_profile() -> RenderProfile {
     }
 }
 
-/// A board with PSRAM: an RGBA8 offscreen target in PSRAM, a second framebuffer
+/// An embedded device with PSRAM: an RGBA8 offscreen target in PSRAM, a second framebuffer
 /// there, mipmaps, cubemaps, and the three shader features (derivatives, discard
 /// and storage buffers).
 pub(crate) fn psram_profile() -> RenderProfile {

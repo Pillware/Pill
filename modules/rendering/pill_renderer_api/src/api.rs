@@ -86,7 +86,7 @@ pub struct RenderCapabilities {
     /// renderer that reads nothing, like the headless stub.
     pub consumed_components: Vec<String>,
     /// The name of the target profile the renderer draws under, when a build or
-    /// a frontend told it which board it is for; `None` when it was given none
+    /// a frontend told it which embedded device it is for; `None` when it was given none
     /// and draws for whatever target it was built for.
     ///
     /// A profile describes what the target offers: its tiers, its budgets and

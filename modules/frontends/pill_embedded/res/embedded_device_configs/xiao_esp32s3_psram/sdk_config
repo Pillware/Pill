@@ -1,19 +1,22 @@
-# Embedded build settings for the Seeed Studio XIAO ESP32S3, with its PSRAM
-# turned on. `../xiao_esp32s3` is the same board with PSRAM left off.
+# Embedded device build settings for the Seeed Studio XIAO ESP32S3, with its PSRAM
+# turned on. `../xiao_esp32s3` is the same embedded device with PSRAM left
+# off.
 #
 # The shared settings (`../esp32_c6_devkitc_1_n8/sdk_config`) are layered under
-# this file, and everything in them that names no board applies here too,
+# this file, and everything in them that names no embedded device config applies
+# here too,
 # including the 8 MB flash size. Build for it with a build target whose
-# `board:` names `xiao_esp32s3_psram`.
+# `embedded_device:` names `xiao_esp32s3_psram`.
 
 # The console on the chip's own USB-Serial-JTAG rather than UART0. The display is
 # wired to the D6 and D7 pads, which are GPIO 43 and 44 - UART0's pins on this
-# board - so every log byte sent there would arrive on the display's clock line.
-# The board has one USB-C, which carries both the flash and this console; ROM
+# embedded device - so every log byte sent there would arrive on the
+# display's clock line. The embedded device has one USB-C, which carries
+# both the flash and this console; ROM
 # messages still go out on UART0 at boot, while the display is held in reset.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 
-# PSRAM, which this board has and the C6 does not. It is the octal part at
+# PSRAM, which this embedded device has and the C6 does not. It is the octal part at
 # 80 MHz: IDF reports 8 MB and its memory test passes. Quad mode does not work -
 # the chip reads back no ID at all (0xffffff) - so changing the mode breaks the
 # boot.

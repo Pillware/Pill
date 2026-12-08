@@ -199,20 +199,20 @@ fn build_target_override_lines() -> Vec<String> {
         "The per-build overrides: one section per frontend, holding the settings every build of \
          it shares (`general:`) and one document per named target (`targets:`). An overlay says \
          how a shipped build differs - the entries it loads and the build options it turns on - \
-         and a device build names its board and its flash limit under `device:`.",
+         and a device build names its embedded device config and its flash limit under `device:`.",
         "",
     ));
     lines.push("build_target_overrides:".to_string());
-    for frontend in ["standalone", "web", "embedded"] {
+    for frontend in ["standalone", "web", "embedded_device"] {
         lines.push(format!("  {frontend}:"));
         lines.push("    general:".to_string());
-        if frontend == "embedded" {
+        if frontend == "embedded_device" {
             lines.extend(comment_lines(
-                "The board folder this build resolves against, and how full its flash may get.",
+                "The embedded device config folder this build resolves against, and how full its flash may get.",
                 "      ",
             ));
             lines.push("      device:".to_string());
-            lines.push("        board: null".to_string());
+            lines.push("        embedded_device: null".to_string());
             lines.push("        flash_use_limit_percent: 90".to_string());
         }
         lines.push("      host: {}".to_string());

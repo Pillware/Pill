@@ -35,8 +35,8 @@ DESCRIPTION
         settings, spelled as the frontend alone;
       * a cargo `--target <triple>` - a build is named with
         `--build-target <frontend>[.<name>]`, and its triple comes from the
-        board;
-      * a C# project for `web` or `embedded`, or for `run --web` - neither
+        embedded device config;
+      * a C# project for `web` or `embedded_device`, or for `run --web` - neither
         has a CLR;
       * `--csharp-profile` for a Rust project - there is no C# to build;
       * `run --rust-profile` - a development run starts the host in the
@@ -97,7 +97,7 @@ FORWARDED_FLAGS = {
 BUILD_PASSTHROUGH_FLAGS = ("--release", "--timings")
 
 # The frontends whose frontend crate is a Rust project only.
-RUST_ONLY_FRONTENDS = ("web", "embedded")
+RUST_ONLY_FRONTENDS = ("web", "embedded_device")
 
 # The C# build profiles `--csharp-profile` accepts: the same names the host's
 # `host.csharp_profile` setting accepts.
@@ -219,7 +219,7 @@ def read_flags(command: str, rest: List[str]) -> Tuple[dict, List[str]]:
         elif takes_value(argument, "--target"):
             raise UsageError(
                 "a build is named with `--build-target <frontend>[.<name>]`, not "
-                "with cargo's `--target`: the triple comes from the board the "
+                "with cargo's `--target`: the triple comes from the embedded device config the "
                 "build names"
             )
         elif argument.startswith("-"):

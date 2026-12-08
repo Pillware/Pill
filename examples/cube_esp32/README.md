@@ -17,7 +17,7 @@ refuses a C# project, because the chip has no CLR.
 ## Wire the panel
 
 Needed for `rendering` only. The pins live in `src/st7789_display_driver.rs`, one
-block per board picked by the target's `board:` key, so changing boards never
+block per embedded device config picked by the target's `embedded_device:` key, so changing embedded device configs never
 means editing the file. Both XIAOs use the same six `D` pads:
 
 | Panel | DevKitC-1 | XIAO ESP32C6 | XIAO ESP32S3 | Role                            |
@@ -33,7 +33,7 @@ means editing the file. Both XIAOs use the same six `D` pads:
 
 On the DevKitC-1, GPIO 5, 8 and 9 are strapping pins, driven by the panel once the
 chip has booted. Both XIAOs wire the panel onto UART0's pads (GPIO 16/17 and
-43/44), so their settings in `modules/frontends/pill_embedded/res/board_configs/`
+43/44), so their settings in `modules/frontends/pill_embedded/res/embedded_device_configs/`
 move the console to USB-Serial-JTAG: read the log over the same USB-C cable you flash with.
 
 ## Build the image
@@ -48,26 +48,27 @@ go on `PATH` by hand. From the repository root:
 . "C:\Users\<you>\.espressif\esp-idf\v5.1.3\export.ps1"
 $env:PATH = "D:\.embuild\espressif\tools\riscv32-esp-elf\esp-12.2.0_20230208\riscv32-esp-elf\bin;$env:PATH"
 
-python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
-python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6 --features rendering
+python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded_device.esp32_c6
+python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded_device.esp32_c6 --features rendering
 ```
 
-The same line with `--build-target embedded.c6_xiao` or `--build-target embedded.s3_xiao` builds the cube for
+The same line with `--build-target embedded_device.esp32_c6_xiao` or `--build-target embedded_device.esp32_s3_xiao` builds the cube for
 the XIAOs. `--features rendering` turns on two features of that name: the
-project's, which builds the cube and registers the panel, and the embedded
+project's, which builds the cube and registers the panel, and the embedded device
 frontend's, which attaches the renderer with no window and hands it every frame.
 
-A target's `board:` names a folder under
-`modules/frontends/pill_embedded/res/board_configs/` with the board's settings and partition layout, and reaches the project's
-`build.rs` as `PILL_EMBEDDED_BOARD`, which picks the pins. `c6` is the DevKitC-1
-(8 MB flash, UART console at 921600), `c6_xiao` the C6 XIAO (4 MB, so a 3 MB app
-partition, console on USB-Serial-JTAG), `s3_xiao` the S3 XIAO (8 MB, a 4 MB app
+A target's `embedded_device:` names a folder under
+`modules/frontends/pill_embedded/res/embedded_device_configs/` with the embedded device
+config's settings and partition layout, and reaches the project's `build.rs` as
+`PILL_EMBEDDED_DEVICE_CONFIG`, which picks the pins. `esp32_c6` is the DevKitC-1
+(8 MB flash, UART console at 921600), `esp32_c6_xiao` the C6 XIAO (4 MB, so a 3 MB app
+partition, console on USB-Serial-JTAG), `esp32_s3_xiao` the S3 XIAO (8 MB, a 4 MB app
 and 3 MB of project space, and the PSRAM profile whose second buffer draws whole
 frames rather than bands). The S3 XIAO has two folders: `xiao_esp32s3` leaves its
-PSRAM off and `xiao_esp32s3_psram` turns it on. `s3` builds the first, `s3_psram`
-and `s3_xiao` the second. A new board is a `board:` line plus its own folder.
-The build sets `PILL_EMBEDDED_BOARD` from the target and ignores a value set
-by hand, so a board left in a shell never builds another board's image.
+PSRAM off and `xiao_esp32s3_psram` turns it on. `esp32_s3` builds the first, `esp32_s3_psram`
+and `esp32_s3_xiao` the second. A new embedded device config is an `embedded_device:` line plus its own folder.
+The build sets `PILL_EMBEDDED_DEVICE_CONFIG` from the target and ignores a value set
+by hand, so an embedded device config left in a shell never builds another embedded device's image.
 
 The bundle lands in the project's `build/<date>/`, or where
 `PILL_ARTIFACTS_DIR` points: `CubeEsp32Rust.elf`, `bootloader.bin`,
@@ -90,17 +91,18 @@ fixed.
 
 ## Flash and watch it
 
-Flash the bundle's bootloader and partition table with the image, so the board
-runs the layout the build declared. Set `--chip` (`esp32c6`, or `esp32s3` for the
-S3 XIAO), `--flash-size` (`8mb` for the DevKitC-1 and the S3 XIAO, `4mb` for the
-C6 XIAO) and `--port` to your board:
+Flash the bundle's bootloader and partition table with the image, so the
+embedded device runs the layout the build declared. Set `--chip`
+(`esp32c6`, or `esp32s3` for the S3 XIAO), `--flash-size` (`8mb` for the
+DevKitC-1 and the S3 XIAO, `4mb` for the C6 XIAO) and `--port` to your
+embedded device:
 
 ```powershell
 $env:BUNDLE = "examples/cube_esp32/cube_esp32_rust/build/<date>"
 espflash flash --before default-reset --chip esp32c6 --port COM4 --flash-size 8mb --bootloader "$env:BUNDLE/bootloader.bin" --partition-table "$env:BUNDLE/memory_partitions_config.csv" --monitor --monitor-baud 921600 "$env:BUNDLE/CubeEsp32Rust.elf"
 ```
 
-A board that never ran a Pill image is erased once first with `espflash
+An embedded device that never ran a Pill image is erased once first with `espflash
 erase-flash`. The DevKitC-1's console UART runs at 921600 baud rather than 115200,
 so the frame loop waits less on it: a terminal on its USB-UART bridge needs
 `--baud 921600` and shows the chip ROM's first lines, still at 115200, as garbage,
@@ -150,7 +152,7 @@ and nothing in the renderer:
 | ----------------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DISPLAY_BYTE_ORDER`    | `HighByteFirst`                | The byte order the panel reads and the renderer stores, so a frame goes out uncopied. `LowByteFirst` also switches the ST7789 through RAMCTRL - check the colours, not every module honours it over SPI |
 | `PRESENT_MODE`          | `Queued`, `Blocking` on the S3 | `Queued` hands the frame to the DMA and starts the next one; `Blocking` waits for each transfer, for a bus without DMA or for frames in PSRAM, which the DMA sends as zeros |
-| `SPI_CLOCK_HERTZ`       | 64 / 20 / 10 MHz               | One per board: the DevKitC-1's directly-routed pins, the XIAOs' matrix-routed ones (40 MHz left the C6 XIAO blank), and the S3 starting slow. Too fast a clock corrupts the start-up sequence and leaves the panel backlit and empty |
+| `SPI_CLOCK_HERTZ`       | 64 / 20 / 10 MHz               | One per embedded device config: the DevKitC-1's directly-routed pins, the XIAOs' matrix-routed ones (40 MHz left the C6 XIAO blank), and the S3 starting slow. Too fast a clock corrupts the start-up sequence and leaves the panel backlit and empty |
 | `TRANSFER_BYTES`        | 32 KB                          | The longest single transfer; the bus's own limit wins when it is smaller                                                                                  |
 | `QUEUED_TRANSFER_LIMIT` | 8                              | Transfers in flight at once; a 240x280 frame at 32 KB needs five                                                                                          |
 

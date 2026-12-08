@@ -1,5 +1,5 @@
-name: "Embedded Display Example"
-build_binary_name: "EmbeddedDisplayExample"
+name: "Embedded Device Display Example"
+build_binary_name: "EmbeddedDeviceDisplayExample"
 version: "0.1.0"
 author: "Matt Szymon"
 description: "A textured quad, a light, a UI panel and debug lines, drawn by the software renderer on a 240x240 display."
@@ -14,20 +14,20 @@ modules:
   pill_software_renderer:
     enabled: true
 
-# The board this project is proved on. A target is keyed by a name this file
+# The embedded device this project is proved on. A target is keyed by a name this file
 # chooses, because the ESP32-S3 with and without PSRAM build for one triple.
-# `device.board` names the folder under
-# `modules/frontends/pill_embedded/res/board_configs/` the build takes its
+# `device.embedded_device` names the folder under
+# `modules/frontends/pill_embedded/res/embedded_device_configs/` the build takes its
 # settings and its render profile from.
-# `pill_shader_check check --project <this folder> --target embedded.c6` is what
+# `pill_shader_check check --project <this folder> --target embedded_device.esp32_c6` is what
 # a build asks before it compiles: the report says whether the C6 can draw what
 # this project uses. The device follows the render profile, not the plan.
 build_target_overrides:
-  embedded:
+  embedded_device:
     targets:
-      c6:
+      esp32_c6:
         device:
-          board: esp32_c6_devkitc_1_n8
+          embedded_device: esp32_c6_devkitc_1_n8
         modules:
           pill_software_renderer:
             on_unsupported: degrade

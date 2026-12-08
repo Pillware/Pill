@@ -1,7 +1,6 @@
-# The shared embedded build settings, which are also the
-# ESP32-C6-DevKitC-1-N8 board's own. Every embedded build reads this file
-# first; a build for another board then layers that board's `sdk_config` over
-# it.
+# The shared embedded device build settings, which are also the
+# ESP32-C6-DevKitC-1-N8's own. Every embedded device build reads this file first; a
+# build for another embedded device config then layers its `sdk_config` over it.
 #
 # The main task runs the whole start-up on one stack: telemetry, the embedded
 # asset pack, the ECS and the project. ESP-IDF's default 3.5 KB overflows
@@ -9,7 +8,7 @@
 # the module's internal DRAM.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
 
-# The board's flash chip. ESP-IDF's default is 2 MB, which leaves the app
+# The embedded device's flash chip. ESP-IDF's default is 2 MB, which leaves the app
 # partition smaller than the image and makes the bootloader warn that the image
 # describes less flash than the chip has.
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
@@ -29,7 +28,7 @@ CONFIG_FREERTOS_HZ=1000
 
 # The console UART at 921600 baud instead of 115200. A console write waits until
 # its bytes are on the UART's wire, whether or not anything is connected there -
-# the console also goes out the board's USB-Serial-JTAG port, where the baud
+# the console also goes out the embedded device's USB-Serial-JTAG port, where the baud
 # rate does not apply, but the UART still sends every byte. At 115200 (about
 # 11.5 bytes a millisecond) the ~1.1 KB frame breakdown block stopped the frame
 # loop for ~100 ms every 3 seconds; at 921600 it takes ~12 ms. ESP-IDF only lets

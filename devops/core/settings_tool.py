@@ -12,21 +12,21 @@ DESCRIPTION
 
     Two commands answer what a build needs:
 
-      * `resolve` - every value with the source it came from, plus the board,
+      * `resolve` - every value with the source it came from, plus the embedded device config,
         triple, chip and renderer the build is for;
       * `profile` - the render profile that build draws with, as JSON in the
         profile's own shape, which the bundle writes out and the capability
         check reads.
 
     Both take the project folder and, for a build, the target spelled
-    `<frontend>[.<name>]` - `embedded.c6`, or `standalone` for the frontend's
+    `<frontend>[.<name>]` - `embedded_device.esp32_c6`, or `standalone` for the frontend's
     shared settings.
 
 USAGE
   from core.settings_tool import render_profile, resolve_build
 
-  resolved = resolve_build(root, project_root, "embedded.c6")
-  resolved["chip"]        # "esp32c6", from the board's `board.yaml`
+  resolved = resolve_build(root, project_root, "embedded_device.esp32_c6")
+  resolved["chip"]        # "esp32c6", from the embedded device config's `embedded_device.yaml`
 
 --- SCRIPT ---
 """
@@ -99,11 +99,11 @@ def resolve_build(
 ) -> dict:
     """One project's settings, resolved, as the tool's JSON report.
 
-    The keys are `board`, `triple`, `chip`, `renderer`,
-    `flash_use_limit_percent` (the share of the app partition an embedded image
+    The keys are `embedded_device`, `triple`, `chip`, `renderer`,
+    `flash_use_limit_percent` (the share of the app partition an embedded device image
     may fill, 90 unless the target sets it), `settings` (each value with its
-    `source`) and `diagnostics`. A target that names no board - a host build -
-    reports `null` for `board`, `triple` and `chip`.
+    `source`) and `diagnostics`. A target that names no embedded device config - a host build -
+    reports `null` for `embedded_device`, `triple` and `chip`.
     """
     arguments = [
         "resolve",
@@ -121,9 +121,9 @@ def render_profile(
     build_target: str,
     read_local: bool = False,
 ) -> str:
-    """The render profile one embedded build draws with, as JSON text.
+    """The render profile one embedded device build draws with, as JSON text.
 
-    Raises ValueError when the build names no board: a host build has no
+    Raises ValueError when the build names no embedded device config: a host build has no
     profile, and a caller that asked for one has chosen the wrong build.
     """
     arguments = [

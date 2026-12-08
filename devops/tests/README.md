@@ -321,7 +321,7 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_app_icons.py` | static |  | The editor's icon files are a fresh generation of the Pill mark - so they cannot drift from the mark the menu bar draws, or be hand-edited into something Windows, macOS or Linux refuses - and each file's structure and pixels are valid. |
 | `test_app_packaging.py` | static |  | A Linux install carries a desktop entry a compositor can find the editor's icon through, and a macOS bundle carries the Info.plist and .icns that give it a Dock icon - the entry names files the tree really holds, and the pictures are the generated ones. |
 | `test_asset_metadata.py` | static |  | Every .meta under each project's res directory has its asset, and no two assets share a guid. |
-| `test_build_targets.py` | static |  | A build asked for a target by name builds that target's triple, and the bundle it generates carries the profile that target draws with - so two boards that share one triple are still told apart. |
+| `test_build_targets.py` | static |  | A build asked for a target by name builds that target's triple, and the bundle it generates carries the profile that target draws with - so two embedded device configs that share one triple are still told apart. |
 | `test_coding_standards.py` | static |  | Every .rs file follows the Pill comment and layout rules. |
 | `test_engine_feature_drift.py` | static |  | Every build the host spawns resolves the same engine features as the host itself. |
 | `test_engine_layout.py` | static |  | The engine core never links the facade or reads a registry; shared dylibs stay UI-free. |
@@ -360,7 +360,7 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_editor_tools.py` | editor | editor | The editor's tools layer end to end - the spline tool editing a `Spline` (points and tangents as elements, the tool's own coordinate frame, a drag written back and undone as one step, insert from the context menu, delete through the tool, an extension's kind and row attaching by a component) and the collider tool editing a `ColliderComponent` (six face handles, a face drag that changes `dimensions`, and a ball's single radius handle). |
 | `test_commit_policy.py` | build |  | Only the documented example projects live under `examples/`, no binary file a branch added or changed is over the size limit, nothing in the shipping bundle's folder is tracked but the stub, and no commit credits an AI tool as a co-author. |
 | `test_csharp_analyzer.py` | build |  | The PILL Roslyn analyzer rules: the C# project builds clean and a rule-breaking probe fails. |
-| `test_embedded_build.py` | build |  | The shipping binary still compiles, links and fits its size budget |
+| `test_embedded_device_build.py` | build |  | The shipping binary still compiles, links and fits its size budget |
 | `test_engine_exports.py` | build |  | Each engine dylib stays below the Windows limit of 65,535 exported symbols. |
 | `test_examples.py` | build |  | Every example project builds in the release profile. |
 | `test_extension_examples.py` | build |  | An extension's example still builds and runs, and a new example cannot be added without being run. |

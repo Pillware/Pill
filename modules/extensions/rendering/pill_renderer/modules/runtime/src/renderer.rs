@@ -532,7 +532,7 @@ impl PillRenderer for Renderer {
             hdr: false,
             consumed_components: crate::frame::consumed_component_names(),
             // A GPU renderer's limits come from the device it acquired, not
-            // from a board profile, so it names no target profile. A frontend
+            // from an embedded device profile, so it names no target profile. A frontend
             // then has no profile to tune its drawing for.
             profile: None,
         }

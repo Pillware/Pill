@@ -33,7 +33,7 @@ DESCRIPTION
     hear: `build --editor`, `run --build-target` (a development run always
     uses the base settings), `run --web` with `--headless` or
     `--local_project_settings`, a target named `general`, cargo's `--target`,
-    a C# project for `web`, `embedded` or `run --web`, a bare `--profile`,
+    a C# project for `web`, `embedded_device` or `run --web`, a bare `--profile`,
     `run --rust-profile`, `--csharp-profile` for a Rust project, and a C#
     profile that is neither `debug` nor `release`.
 
@@ -268,7 +268,7 @@ def check_the_refusals(failures: list) -> None:
         str(CUBE_DEVICE_PROJECT),
         "--editor",
         "--build-target",
-        "embedded.c6",
+        "embedded_device.esp32_c6",
     )
     check(
         "takes no --build-target" in message and "pill.py build" in message,
@@ -295,7 +295,7 @@ def check_the_refusals(failures: list) -> None:
         f"a C# project for run --web is refused: {message}",
         failures,
     )
-    message = refused("build", str(RENDERING_PROJECT), "--build-target", "embedded.general")
+    message = refused("build", str(RENDERING_PROJECT), "--build-target", "embedded_device.general")
     check(
         "is the frontend's shared settings" in message,
         f"a target named general is refused: {message}",
@@ -328,11 +328,11 @@ def check_the_refusals(failures: list) -> None:
         failures,
     )
     message = refused(
-        "build", str(MANAGED_PROJECT), "--build-target", "embedded"
+        "build", str(MANAGED_PROJECT), "--build-target", "embedded_device"
     )
     check(
         "has no CLR" in message,
-        f"a C# project for embedded is refused: {message}",
+        f"a C# project for an embedded device build is refused: {message}",
         failures,
     )
 
@@ -463,7 +463,7 @@ def check_settings_list(failures: list) -> None:
     )
     overrides = settings.get("build_target_overrides") or {}
     check(
-        {"standalone", "web", "embedded"} <= set(overrides),
+        {"standalone", "web", "embedded_device"} <= set(overrides),
         "the per-build overrides are grouped by frontend",
         failures,
     )
@@ -472,16 +472,16 @@ def check_settings_list(failures: list) -> None:
         "the old `targets:` section is not offered",
         failures,
     )
-    embedded = overrides.get("embedded") or {}
-    device = (embedded.get("general") or {}).get("device") or {}
+    embedded_device = overrides.get("embedded_device") or {}
+    device = (embedded_device.get("general") or {}).get("device") or {}
     check(
-        "board" in device and device.get("flash_use_limit_percent") == 90,
-        "an embedded build names its board and its flash limit under `device:`",
+        "embedded_device" in device and device.get("flash_use_limit_percent") == 90,
+        "an embedded device build names its embedded device config and its flash limit under `device:`",
         failures,
     )
     check(
-        "<name>" in (embedded.get("targets") or {}),
-        "an embedded build's targets are documents under the frontend",
+        "<name>" in (embedded_device.get("targets") or {}),
+        "an embedded device build's targets are documents under the frontend",
         failures,
     )
     check(

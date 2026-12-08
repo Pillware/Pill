@@ -30,7 +30,7 @@ pub const TERMINAL_ANSI: bool = true;
 
 /// Whether the terminal layer styles its output with ANSI escapes.
 ///
-/// False here: the embedded target writes to a UART, which prints the escape
+/// False here: the embedded device target writes to a UART, which prints the escape
 /// codes themselves instead of interpreting them.
 #[cfg(target_os = "espidf")]
 pub const TERMINAL_ANSI: bool = false;

@@ -6,19 +6,20 @@ REQUIREMENTS: Python 3.8+ (standard library only), and the Rust toolchain on
 
 DESCRIPTION
     A build is spelled `<frontend>` for a frontend's shared settings, or
-    `<frontend>.<name>` for one named target - `embedded.c6`, `standalone`,
+    `<frontend>.<name>` for one named target - `embedded_device.esp32_c6`, `standalone`,
     `web`. The frontends are the three a project writes overrides for, and this
     module is the one place in the devops tooling that reads that spelling, so
     `pill.py` and the modules it calls agree on it.
 
     `resolved` answers what a build is: the settings resolver (`pill_settings`)
-    reports its board, triple, chip, renderer and every value with its source.
+    reports its embedded device config, triple, chip, renderer and every value with its
+    source.
     Nothing here reads `project_settings.yaml` itself.
 
 USAGE
   from core.targets import parse, resolved
 
-  frontend, name = parse("embedded.c6")
+  frontend, name = parse("embedded_device.esp32_c6")
 
 --- SCRIPT ---
 """
@@ -30,7 +31,7 @@ from .paths import REPOSITORY_ROOT
 
 # The frontends a project writes overrides for, in the order the file may list
 # them.
-FRONTENDS = ("standalone", "web", "embedded")
+FRONTENDS = ("standalone", "web", "embedded_device")
 
 # The name a target may not take: it is the frontend's shared settings.
 GENERAL_SECTION = "general"
@@ -44,7 +45,7 @@ def parse(text: str) -> Tuple[str, Optional[str]]:
     """
     spelling = (text or "").strip()
     if not spelling:
-        raise ValueError("a build target is `standalone`, `web` or `embedded`, or one of them followed by `.<target>`")
+        raise ValueError("a build target is `standalone`, `web` or `embedded_device`, or one of them followed by `.<target>`")
     frontend, _, name = spelling.partition(".")
     if frontend not in FRONTENDS:
         raise ValueError(

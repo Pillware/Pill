@@ -22,7 +22,7 @@
 //! binary. There is no GPU code here. The runtime attaches the renderer, and
 //! the renderer lives in its own crate.
 //!
-//! A bare board runs the project through `pill_embedded`, which is a frontend
+//! A bare embedded device runs the project through `pill_embedded`, which is a frontend
 //! of its own. This binary is the desktop's.
 
 // Current crate

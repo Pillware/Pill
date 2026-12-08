@@ -1054,7 +1054,7 @@ fn log_overrides(settings_file_name: &str, overrides: &BuildTargetOverrides) {
     }
 }
 
-/// Logs one overlay: the board it names and the settings it sets.
+/// Logs one overlay: the embedded device config it names and the settings it sets.
 fn log_overlay(settings_file_name: &str, build: &str, layer: &str, overlay: &Overlay) {
     let mut setting_paths: Vec<String> = Vec::new();
     for (entry, value) in overlay.settings().entries() {
@@ -1070,7 +1070,7 @@ fn log_overlay(settings_file_name: &str, build: &str, layer: &str, overlay: &Ove
         settings_file = settings_file_name,
         build = build,
         layer = layer,
-        board = overlay.device().board().unwrap_or("none"),
+        embedded_device = overlay.device().embedded_device().unwrap_or("none"),
         sets = %setting_paths.join(", "),
         "the project declares this build overlay; a development run uses the base settings"
     );

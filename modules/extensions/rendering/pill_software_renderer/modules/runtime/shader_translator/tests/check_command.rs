@@ -36,11 +36,11 @@ impl Project {
         std::fs::write(
             root.join("project_settings.yaml"),
             "modules:\n  pill_software_renderer:\n    enabled: true\n\
-             build_target_overrides:\n  embedded:\n    targets:\n      board:\n\
-             \x20       device:\n          board: esp32_c6_devkitc_1_n8\n\
+             build_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6:\n\
+             \x20       device:\n          embedded_device: esp32_c6_devkitc_1_n8\n\
              \x20       modules:\n          pill_software_renderer:\n\
              \x20           on_unsupported: refuse\n\
-             \x20     lenient:\n        device:\n          board: esp32_c6_devkitc_1_n8\n\
+             \x20     lenient:\n        device:\n          embedded_device: esp32_c6_devkitc_1_n8\n\
              \x20       modules:\n          pill_software_renderer:\n\
              \x20           accept_fallbacks: [skip_fullscreen_pass]\n",
         )
@@ -95,10 +95,10 @@ impl Drop for Project {
 #[test]
 fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
     let project = Project::with_fullscreen_pass("refused");
-    let (exit_code, stdout, plan_text) = project.check("embedded.board");
+    let (exit_code, stdout, plan_text) = project.check("embedded_device.esp32_c6");
 
     assert!(
-        stdout.contains("target embedded.board (profile esp32_c6_devkitc_1_n8)"),
+        stdout.contains("target embedded_device.esp32_c6 (profile esp32_c6_devkitc_1_n8)"),
         "the report names the target and its profile: {stdout}"
     );
     assert!(
@@ -111,7 +111,7 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
     );
     assert_ne!(exit_code, 0, "a refusal is a non-zero exit: {stdout}");
     assert!(
-        plan_text.contains("\"target\": \"embedded.board\""),
+        plan_text.contains("\"target\": \"embedded_device.esp32_c6\""),
         "the resolved plan names the target: {plan_text}"
     );
     assert!(
@@ -120,7 +120,7 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
     );
 
     let (accepted_exit_code, accepted_stdout, accepted_plan_text) =
-        project.check("embedded.lenient");
+        project.check("embedded_device.lenient");
     assert_eq!(
         accepted_exit_code, 0,
         "a target that accepts the fallback degrades instead: {accepted_stdout}"
@@ -140,7 +140,7 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
 #[test]
 fn an_undeclared_build_fails_the_command() {
     let project = Project::with_fullscreen_pass("unknown_target");
-    let output = project.run_check_command("embedded.elsewhere", None);
+    let output = project.run_check_command("embedded_device.elsewhere", None);
 
     assert_eq!(output.status.code(), Some(2), "a broken command exits 2");
     let message = String::from_utf8_lossy(&output.stderr);
@@ -157,11 +157,11 @@ fn a_project_still_writing_targets_fails_the_command() {
     let project = Project::with_fullscreen_pass("legacy_shape");
     std::fs::write(
         project.root.join("project_settings.yaml"),
-        "targets:\n  board:\n    board: esp32_c6_devkitc_1_n8\n    renderer: pill_software_renderer\n",
+        "targets:\n  esp32_c6:\n    embedded_device: esp32_c6_devkitc_1_n8\n    renderer: pill_software_renderer\n",
     )
     .expect("the old shape");
 
-    let output = project.run_check_command("embedded.board", None);
+    let output = project.run_check_command("embedded_device.esp32_c6", None);
 
     assert_eq!(
         output.status.code(),

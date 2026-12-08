@@ -196,9 +196,9 @@ pub fn remove_setting(text: &str, dotted_path: &str) -> Result<String, String> {
 // Build targets
 // =============================================================================
 
-/// Where a settings file writes a target's board.
-pub fn target_board_path(frontend: &str, name: &str) -> String {
-    format!("build_target_overrides.{frontend}.targets.{name}.device.board")
+/// Where a settings file writes a target's embedded device config.
+pub fn target_embedded_device_config_path(frontend: &str, name: &str) -> String {
+    format!("build_target_overrides.{frontend}.targets.{name}.device.embedded_device")
 }
 
 /// Where a settings file writes one setting of a named target.
@@ -630,35 +630,35 @@ mod target_tests {
     const FILE: &str = "name: \"Probe\"
 
 build_target_overrides:
-  embedded:
+  embedded_device:
     targets:
-      # The C6 board, headless.
-      c6:
+      # The C6 embedded device, headless.
+      esp32_c6:
         device:
-          board: esp32_c6_devkitc_1_n8
+          embedded_device: esp32_c6_devkitc_1_n8
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]
-      s3:
+      esp32_s3:
         device:
-          board: xiao_esp32s3
+          embedded_device: xiao_esp32s3
 ";
 
-    /// The board a target names in `text`.
-    fn board_of(text: &str, frontend: &str, name: &str) -> Option<String> {
+    /// The embedded device config a target names in `text`.
+    fn embedded_device_config_of(text: &str, frontend: &str, name: &str) -> Option<String> {
         let lines = split_lines(text);
         let header = find_target(&lines, frontend, name)?;
         let block = (header + 1)..block_end(&lines, header);
         let device = find_entry(&lines, block, Some(indent_of(&lines[header])), "device")?;
         let device_block = (device + 1)..block_end(&lines, device);
-        let board = find_entry(
+        let embedded_device = find_entry(
             &lines,
             device_block,
             Some(indent_of(&lines[device])),
-            "board",
+            "embedded_device",
         )?;
         Some(
-            lines[board]
+            lines[embedded_device]
                 .split_once(':')
                 .map(|(_, value)| value.trim().to_string())
                 .unwrap_or_default(),
@@ -667,14 +667,21 @@ build_target_overrides:
 
     #[test]
     fn a_target_setting_lands_in_its_own_block() {
-        let path = target_setting_path("embedded", "s3", "pill_software_renderer.default_tier");
+        let path = target_setting_path(
+            "embedded_device",
+            "esp32_s3",
+            "pill_software_renderer.default_tier",
+        );
         let written = set_setting(FILE, &path, "gouraud").expect("the path writes");
 
-        assert!(written.contains("# The C6 board, headless."), "{written}");
+        assert!(
+            written.contains("# The C6 embedded device, headless."),
+            "{written}"
+        );
         assert_eq!(
             Some("xiao_esp32s3".to_string()),
-            board_of(&written, "embedded", "s3"),
-            "the other target keeps its board"
+            embedded_device_config_of(&written, "embedded_device", "esp32_s3"),
+            "the other target keeps its embedded device config"
         );
         assert!(
             written.contains("default_tier: gouraud"),
@@ -683,97 +690,111 @@ build_target_overrides:
     }
 
     #[test]
-    fn a_board_is_set_and_reset_on_a_target() {
-        let path = target_board_path("embedded", "s3");
+    fn an_embedded_device_config_is_set_and_reset_on_a_target() {
+        let path = target_embedded_device_config_path("embedded_device", "esp32_s3");
         let written = set_setting(FILE, &path, "xiao_esp32s3_psram").expect("it writes");
         assert_eq!(
             Some("xiao_esp32s3_psram".to_string()),
-            board_of(&written, "embedded", "s3")
+            embedded_device_config_of(&written, "embedded_device", "esp32_s3")
         );
 
         let reset = remove_setting(&written, &path).expect("it removes");
-        assert_eq!(None, board_of(&reset, "embedded", "s3"));
+        assert_eq!(
+            None,
+            embedded_device_config_of(&reset, "embedded_device", "esp32_s3")
+        );
         assert!(
-            reset.contains("board: esp32_c6_devkitc_1_n8"),
+            reset.contains("embedded_device: esp32_c6_devkitc_1_n8"),
             "the other target stays"
         );
     }
 
     #[test]
     fn adding_a_target_appends_it_below_the_others() {
-        let written = add_target(FILE, "embedded", "s3_psram").expect("it adds");
+        let written = add_target(FILE, "embedded_device", "esp32_s3_psram").expect("it adds");
 
         let lines: Vec<&str> = written.lines().collect();
         let added = lines
             .iter()
-            .position(|line| line.trim() == "s3_psram:")
+            .position(|line| line.trim() == "esp32_s3_psram:")
             .expect("the new target is there");
         assert!(
-            lines[..added].iter().any(|line| line.trim() == "s3:"),
+            lines[..added].iter().any(|line| line.trim() == "esp32_s3:"),
             "the new target goes after the ones the file had: {written}"
         );
         assert!(
-            written.contains("# The C6 board, headless."),
+            written.contains("# The C6 embedded device, headless."),
             "comments stay"
         );
         assert_eq!(
-            add_target(&written, "embedded", "s3_psram").expect("it is idempotent"),
+            add_target(&written, "embedded_device", "esp32_s3_psram").expect("it is idempotent"),
             written
         );
     }
 
     #[test]
     fn adding_the_first_target_writes_the_groups_it_needs() {
-        let written = add_target("name: \"Probe\"\n", "embedded", "c6").expect("it adds");
+        let written =
+            add_target("name: \"Probe\"\n", "embedded_device", "esp32_c6").expect("it adds");
 
         assert_eq!(
-            "name: \"Probe\"\nbuild_target_overrides:\n  embedded:\n    targets:\n      c6:\n",
+            "name: \"Probe\"\nbuild_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6:\n",
             written
         );
     }
 
     #[test]
     fn renaming_a_target_keeps_what_is_in_it() {
-        let written = rename_target(FILE, "embedded", "c6", "c6_devkit").expect("it renames");
+        let written = rename_target(FILE, "embedded_device", "esp32_c6", "esp32_c6_devkit")
+            .expect("it renames");
 
         assert_eq!(
             Some("esp32_c6_devkitc_1_n8".to_string()),
-            board_of(&written, "embedded", "c6_devkit")
+            embedded_device_config_of(&written, "embedded_device", "esp32_c6_devkit")
         );
-        assert_eq!(None, board_of(&written, "embedded", "c6"));
+        assert_eq!(
+            None,
+            embedded_device_config_of(&written, "embedded_device", "esp32_c6")
+        );
         assert!(
-            written.contains("# The C6 board, headless."),
+            written.contains("# The C6 embedded device, headless."),
             "the comment stays"
         );
         assert!(
-            rename_target(&written, "embedded", "c6_devkit", "s3").is_err(),
+            rename_target(&written, "embedded_device", "esp32_c6_devkit", "esp32_s3").is_err(),
             "a name the file already has is refused"
         );
     }
 
     #[test]
     fn deleting_a_target_takes_its_comment_and_an_empty_group_with_it() {
-        let written = delete_target(FILE, "embedded", "c6").expect("it deletes");
+        let written = delete_target(FILE, "embedded_device", "esp32_c6").expect("it deletes");
 
-        assert_eq!(None, board_of(&written, "embedded", "c6"));
+        assert_eq!(
+            None,
+            embedded_device_config_of(&written, "embedded_device", "esp32_c6")
+        );
         assert!(!written.contains("c6_devkitc_1_n8"), "{written}");
-        assert!(!written.contains("# The C6 board, headless."), "{written}");
+        assert!(
+            !written.contains("# The C6 embedded device, headless."),
+            "{written}"
+        );
         assert!(written.contains("xiao_esp32s3"), "the other target stays");
 
-        let last = delete_target(&written, "embedded", "s3").expect("it deletes");
+        let last = delete_target(&written, "embedded_device", "esp32_s3").expect("it deletes");
         assert!(!last.contains("targets:"), "an emptied group goes: {last}");
         assert!(!last.contains("build_target_overrides:"), "{last}");
         assert_eq!(
-            delete_target(&last, "embedded", "s3").expect("it is idempotent"),
+            delete_target(&last, "embedded_device", "esp32_s3").expect("it is idempotent"),
             last
         );
     }
 
     #[test]
     fn a_name_that_cannot_be_a_key_is_refused() {
-        assert!(add_target(FILE, "embedded", "a.b").is_err());
-        assert!(add_target(FILE, "embedded", " ").is_err());
-        assert!(rename_target(FILE, "embedded", "c6", "x:y").is_err());
+        assert!(add_target(FILE, "embedded_device", "a.b").is_err());
+        assert!(add_target(FILE, "embedded_device", " ").is_err());
+        assert!(rename_target(FILE, "embedded_device", "esp32_c6", "x:y").is_err());
     }
 }
 

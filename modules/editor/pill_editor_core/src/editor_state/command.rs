@@ -492,7 +492,7 @@ pub enum EditorCommand {
         directory: String,
         /// Whether the edit goes to `project_settings.local.yaml`.
         local: bool,
-        /// The frontend the target belongs to: `embedded` or `standalone`.
+        /// The frontend the target belongs to: `embedded_device` or `standalone`.
         frontend: String,
         /// The target's name, which is the key the file writes.
         name: String,
@@ -521,20 +521,20 @@ pub enum EditorCommand {
         /// The name the file holds.
         name: String,
     },
-    /// Point a named build target at a board, or clear the board when `board`
+    /// Point a named build target at an embedded device config, or clear the embedded device config when `embedded_device`
     /// names none.
-    SetBuildTargetBoard {
+    SetBuildTargetEmbeddedDeviceConfig {
         /// The project root the settings files live in.
         directory: String,
         /// Whether the edit goes to `project_settings.local.yaml`.
         local: bool,
         /// The frontend the target belongs to.
         frontend: String,
-        /// The target whose board this sets.
+        /// The target whose embedded device this sets.
         name: String,
-        /// The board's own name, as `board_configs/` spells it; `None` clears
+        /// The embedded device config's own name, as `embedded_device_configs/` spells it; `None` clears
         /// the choice.
-        board: Option<String>,
+        embedded_device: Option<String>,
     },
     /// Put the settings files back to the text an earlier edit replaced.
     ///
@@ -637,7 +637,7 @@ impl EditorCommand {
                 | EditorCommand::AddBuildTarget { .. }
                 | EditorCommand::RenameBuildTarget { .. }
                 | EditorCommand::DeleteBuildTarget { .. }
-                | EditorCommand::SetBuildTargetBoard { .. }
+                | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
                 | EditorCommand::ExtensionEdit { .. }
         )
     }
@@ -656,7 +656,7 @@ impl EditorCommand {
                 | EditorCommand::AddBuildTarget { .. }
                 | EditorCommand::RenameBuildTarget { .. }
                 | EditorCommand::DeleteBuildTarget { .. }
-                | EditorCommand::SetBuildTargetBoard { .. }
+                | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
                 | EditorCommand::RestoreSettingsFile { .. }
         )
     }
@@ -719,7 +719,7 @@ impl EditorCommand {
             | EditorCommand::AddBuildTarget { .. }
             | EditorCommand::RenameBuildTarget { .. }
             | EditorCommand::DeleteBuildTarget { .. }
-            | EditorCommand::SetBuildTargetBoard { .. }
+            | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
             | EditorCommand::RestoreSettingsFile { .. }
             | EditorCommand::ImportFiles { .. }
             | EditorCommand::RemoveFiles { .. }
@@ -827,7 +827,7 @@ impl EditorCommand {
             | EditorCommand::AddBuildTarget { .. }
             | EditorCommand::RenameBuildTarget { .. }
             | EditorCommand::DeleteBuildTarget { .. }
-            | EditorCommand::SetBuildTargetBoard { .. }
+            | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
             | EditorCommand::RestoreSettingsFile { .. }
             | EditorCommand::ImportFiles { .. }
             | EditorCommand::RemoveFiles { .. }
@@ -894,7 +894,7 @@ impl EditorCommand {
             | EditorCommand::AddBuildTarget { .. }
             | EditorCommand::RenameBuildTarget { .. }
             | EditorCommand::DeleteBuildTarget { .. }
-            | EditorCommand::SetBuildTargetBoard { .. }
+            | EditorCommand::SetBuildTargetEmbeddedDeviceConfig { .. }
             | EditorCommand::RestoreSettingsFile { .. }
             | EditorCommand::SceneNew
             | EditorCommand::SceneOpen { .. }

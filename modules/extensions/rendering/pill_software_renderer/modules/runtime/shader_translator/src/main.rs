@@ -46,7 +46,7 @@ the report and exits non-zero when the target refuses something, or writes one
 shader's generated Rust module, which a bundle links beside the built-ins.
 
   --project <dir>       the project folder holding project_settings.yaml and res
-  --target <build>      the build the check is for, spelled `embedded.c6` (or a
+  --target <build>      the build the check is for, spelled `embedded_device.esp32_c6` (or a
                         frontend on its own for its shared settings)
   --plan <path>         write the resolved plan there as JSON
   --name <shader>       the name the emitted module's `ShaderInfo` carries

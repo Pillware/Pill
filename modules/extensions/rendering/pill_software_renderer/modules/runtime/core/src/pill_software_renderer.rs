@@ -54,7 +54,7 @@
 //!
 //! An offscreen target costs `width * height * 4` bytes in `RGBA8` and
 //! `width * height * 8` in `RGBA16F`, sized from the display and the scale of the
-//! pass that names it. On a board whose profile allows no offscreen memory,
+//! pass that names it. On an embedded device whose profile allows no offscreen memory,
 //! nothing is allocated for one; see [`targets`].
 //!
 //! [`PillRenderer`]: pill_renderer_api::PillRenderer
@@ -93,7 +93,7 @@ pub mod targets;
 /// resolution.
 pub mod renderer;
 
-/// The renderer's module settings and the schema a board and a project declare
+/// The renderer's module settings and the schema an embedded device and a project declare
 /// them through.
 pub mod settings;
 

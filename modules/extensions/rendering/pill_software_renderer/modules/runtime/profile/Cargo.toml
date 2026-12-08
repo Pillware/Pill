@@ -7,7 +7,7 @@ edition = "2021"
 workspace = true
 
 # What one target can draw, for the processor renderer: the shading tiers, a
-# board's profile, the fallbacks a check allows and the plan it resolves. A
+# an embedded device config's profile, the fallbacks a check allows and the plan it resolves. A
 # plain library beside the renderer that draws under it: the renderer reads its
 # profile inside its own image, and the capability check builds one from a
 # project's settings, so neither needs the type from the contract.

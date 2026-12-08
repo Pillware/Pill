@@ -423,7 +423,7 @@ pub fn require_declarations() -> miette::Result<()> {
     let declaration_baseline = report_declarations();
     if declaration_baseline.components == 0 || declaration_baseline.systems == 0 {
         return Err(miette::miette!(
-            "the embedded image registered no components or systems: \
+            "the embedded device image registered no components or systems: \
              inventory's .init_array constructors did not run \
              (see modules/forks/inventory/README.pill.md)"
         ));

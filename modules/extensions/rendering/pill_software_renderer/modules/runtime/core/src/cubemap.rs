@@ -20,8 +20,8 @@
 //! The faces are packed RGB565 like every other texture this renderer keeps, so
 //! a sample decodes through the same table a material's does. An environment
 //! texture is high dynamic range, so the pack encodes linear light to sRGB and
-//! clamps above 1.0. A sky's sun loses its excess brightness here, which a board
-//! with no HDR target shows anyway.
+//! clamps above 1.0. A sky's sun loses its excess brightness here, which an
+//! embedded device with no HDR target shows anyway.
 //!
 //! Nothing samples a cube yet. The shaders the processor runs have no cube slot,
 //! so this cache waits for the skybox fragment that reads one.

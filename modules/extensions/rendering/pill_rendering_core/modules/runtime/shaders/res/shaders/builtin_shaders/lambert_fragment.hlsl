@@ -1,7 +1,7 @@
 // Lambert fragment shader. Edit here - `pill_assets` regenerates the .wgsl.
 //
 // The scene's declared lights, no specular, no normal map: the cheapest shaded
-// material a project can put on a board. The lighting lives in
+// material a project can put on an embedded device. The lighting lives in
 // `simple_lighting.hlsl`, which the toon stage shares.
 //
 // One `float4` per parameter slot, in slot order, because that is how the Rust

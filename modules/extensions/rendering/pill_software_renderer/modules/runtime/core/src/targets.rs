@@ -534,7 +534,7 @@ fn channel_byte(channel: f32) -> u8 {
 /// One sRGB byte back to linear light.
 ///
 /// This is the direct conversion rather than a table, because a target's pixels
-/// are read one at a time and the boards with an offscreen target are the ones
+/// are read one at a time and the embedded device configs with an offscreen target are the ones
 /// with a floating-point unit.
 fn decode_byte(byte: u8) -> f32 {
     srgb_to_linear(f32::from(byte) / 255.0)
@@ -634,7 +634,7 @@ mod tests {
         );
     }
 
-    /// A board with no offscreen memory costs nothing. No buffer is allocated,
+    /// An embedded device with no offscreen memory costs nothing. No buffer is allocated,
     /// and the chain's target is reported once rather than every frame.
     #[test]
     fn a_profile_with_no_offscreen_memory_allocates_nothing_and_says_so_once() {

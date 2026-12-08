@@ -160,7 +160,7 @@ pub fn display_size_for_attach(window: RawWindowData, width: u32, height: u32) -
 /// Caps `display` at the largest surface `profile` allows.
 ///
 /// The display's driver decides how big the panel is, and that size can be
-/// larger than the surface the board's profile budgets for. The renderer then
+/// larger than the surface the embedded device budgets for. The renderer then
 /// draws the capped surface instead of allocating buffers the profile never
 /// measured. An absent profile, or one that names no limit, leaves the display
 /// unchanged.
@@ -223,10 +223,10 @@ pub struct SoftwareRenderer {
     target_scratch: Vec<u16>,
 }
 
-/// The profile this binary's build chose for the board, when a build set one.
+/// The profile this binary's build chose for the embedded device, when a build set one.
 ///
 /// A shipped build calls [`set_build_profile`] once, before anything attaches.
-/// That profile is the one the capability check agreed with the board, with the
+/// That profile is the one the capability check agreed with the embedded device, with the
 /// project's overrides already applied. A development run never sets it, so the
 /// renderer keeps its own defaults there.
 static BUILD_PROFILE: OnceLock<pill_software_renderer_profile::RenderProfile> = OnceLock::new();
@@ -242,8 +242,8 @@ static BUILD_PLAN: OnceLock<&'static str> = OnceLock::new();
 /// Gives every renderer built after this call the profile its build resolved.
 ///
 /// Only the first call counts. The profile describes the binary as a whole, not
-/// one attach, so a second call would replace this board's settings with
-/// another board's.
+/// one attach, so a second call would replace this embedded device config's settings with
+/// another embedded device config's settings.
 pub fn set_build_profile(profile: pill_software_renderer_profile::RenderProfile) {
     let _ = BUILD_PROFILE.set(profile);
 }
@@ -270,11 +270,11 @@ impl SoftwareRenderer {
     /// # Errors
     ///
     /// Returns [`RendererError::Other`] naming the buffer and the surface size
-    /// when the framebuffer or the depth buffer cannot be allocated. A board
-    /// with too little heap for the pair reports that instead of ending the
+    /// when the framebuffer or the depth buffer cannot be allocated. An
+    /// embedded device with too little heap for the pair reports that instead of ending the
     /// process, which is what a plain `vec!` would do.
     pub fn try_new(display: DisplaySize) -> Result<Self, RendererError> {
-        // The board's profile says how large a surface it budgets for. A
+        // The embedded device's profile says how large a surface it budgets for. A
         // display driver that reports more than that gets the profile's size,
         // so the buffers allocated here are the ones the check measured.
         let display = display_within_profile(display, BUILD_PROFILE.get());
@@ -407,7 +407,7 @@ impl SoftwareRenderer {
     /// A shipped image does this at start. The bundle carries the target's
     /// profile with the project's overrides applied, and the renderer stops
     /// using its own default tier. The tier it asks for is the profile's
-    /// default, capped by the profile itself, so a board that only draws flat
+    /// default, capped by the profile itself, so an embedded device that only draws flat
     /// is never asked for more.
     pub fn apply_profile(&mut self, profile: &pill_software_renderer_profile::RenderProfile) {
         self.rasterizer.set_profile(profile.clone());
@@ -416,10 +416,10 @@ impl SoftwareRenderer {
     }
 
     /// Draws from now on under the profile this binary's build chose for this
-    /// board, when it set one.
+    /// embedded_device, when it set one.
     ///
     /// A shipped image starts here. The tier, the budgets and the way frames
-    /// leave all come from the board's own settings, so the renderer stops using
+    /// leave all come from the embedded device config's own settings, so the renderer stops using
     /// its own defaults and the frontend passes no profile.
     pub fn configure_from_build(&mut self) {
         // The plan is what the capability check agreed to, so it decides each
@@ -476,7 +476,7 @@ impl SoftwareRenderer {
     /// [`DoubleBuffering`]: pill_software_renderer_profile::DoubleBuffering
     ///
     /// A second buffer that cannot be allocated leaves the renderer drawing into
-    /// one, and it says so once. A board with no room for it can still draw,
+    /// one, and it says so once. An embedded device with no room for it can still draw,
     /// just not overlapped.
     pub fn enable_double_buffering(&mut self, enabled: bool) {
         if !enabled {
@@ -905,7 +905,7 @@ impl PillRenderer for SoftwareRenderer {
 
         // Step 4: Size the offscreen targets the chain names, and report the
         // ones this profile cannot hold. A target costs real memory, so the
-        // pass that wanted it is what pays for it, and a board with none says
+        // pass that wanted it is what pays for it, and an embedded device with none says
         // so once instead of failing the frame.
         let allowance = offscreen_allowance(self.profile());
         for refusal in self.targets.prepare(
@@ -1439,7 +1439,7 @@ mod tests {
         let mut renderer = SoftwareRenderer::default();
         renderer.set_shading_tier(renderer_tier);
         renderer.set_plan(&pill_software_renderer_profile::ResolvedPlan {
-            target: "board".to_string(),
+            target: "embedded_device".to_string(),
             profile,
             materials: vec![pill_software_renderer_profile::PlannedMaterial {
                 asset: "materials/lambert.material".to_string(),
@@ -1490,8 +1490,8 @@ mod tests {
     }
 
     /// A plan's tier is the check's answer for that material, so the renderer's
-    /// own lower default does not lower it again. This is the C6 case: a board
-    /// that defaults to flat still draws a material the check planned at
+    /// own lower default does not lower it again. This is the C6 case: an
+    /// embedded device that defaults to flat still draws a material the check planned at
     /// Gouraud.
     #[test]
     fn a_planned_tier_is_not_lowered_to_the_renderers_default_tier() {
@@ -1538,7 +1538,7 @@ mod tests {
     }
 
     /// The profile caps a material's request. A Lambert material that asks for
-    /// the per-pixel tier on a board offering flat and Gouraud is drawn at
+    /// the per-pixel tier on an embedded device offering flat and Gouraud is drawn at
     /// Gouraud.
     #[test]
     fn the_profile_caps_the_tier_a_material_asks_for() {
@@ -1557,7 +1557,7 @@ mod tests {
 
         assert_eq!(
             capped, gouraud,
-            "a per-pixel request on a flat-or-Gouraud board did not become Gouraud"
+            "a per-pixel request on a flat-or-Gouraud embedded device did not become Gouraud"
         );
     }
 
@@ -1603,7 +1603,7 @@ mod tests {
     }
 
     /// A shipped image hands the renderer the profile its bundle carries, and
-    /// the picture changes with it. The same scene drawn under a board's flat
+    /// the picture changes with it. The same scene drawn under an embedded device's flat
     /// profile and under the same profile with Gouraud as the default is not the
     /// same picture. That is what a target's `default_tier` means on a device,
     /// where nothing else sets the tier.
@@ -1638,7 +1638,7 @@ mod tests {
     }
 
     /// A profile whose tier list stops at flat is never asked for more, even
-    /// when it names a finer default. The renderer follows the board, not the
+    /// when it names a finer default. The renderer follows the embedded device, not the
     /// request.
     #[test]
     fn a_profile_that_cannot_draw_gouraud_is_asked_only_for_flat() {
@@ -1834,7 +1834,7 @@ mod tests {
     }
 
     /// The profile decides the texture filtering and whether a mip chain is
-    /// kept: the cache is rebuilt when a profile arrives, and a board that
+    /// kept: the cache is rebuilt when a profile arrives, and an embedded device that
     /// keeps no chain gets none.
     #[test]
     fn the_profile_decides_whether_the_mip_chain_is_kept() {
@@ -1850,7 +1850,7 @@ mod tests {
         renderer.apply_profile(&narrow_profile());
         assert!(
             !renderer.textures.mipmaps(),
-            "a board profile that keeps no chain gets none"
+            "an embedded device profile that keeps no chain gets none"
         );
     }
 

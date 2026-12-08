@@ -11,7 +11,7 @@
 //! # Design
 //!
 //! A build script is compiled and run on the host machine, so a `target_os`
-//! check inside it describes the host, not the board. This file reads the
+//! check inside it describes the host, not the embedded device. This file reads the
 //! target and the SDK feature from the environment variables cargo sets for
 //! build scripts instead. The crate has one binary per SDK, so a build that
 //! names the wrong SDK fails here, before anything is linked.
@@ -23,9 +23,9 @@
 //
 // USAGE
 //   Run by cargo. Build the crate through `python devops/tools/pill.py build`
-//   with an embedded `--build-target`, which picks the package and the feature:
+//   with an embedded device `--build-target`, which picks the package and the feature:
 //
-//   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6
+//   python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded_device.esp32_c6
 //
 // --- SCRIPT ---
 
