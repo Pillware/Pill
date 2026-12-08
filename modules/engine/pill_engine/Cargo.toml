@@ -3,11 +3,8 @@ name = "pill_engine"
 version = "0.1.0"
 edition = "2021"
 
-# The crate every project and extension depends on, and every macro expands to
-# (`::pill_engine::...`). It re-exports the engine core (`pill_engine_core`)
-# under the same paths and owns the eight `inventory` registries, whose answers
-# must be per DLL: this crate is compiled into each DLL, so each DLL's
-# registries hold exactly what that DLL declared.
+# Compiled into every DLL, so each DLL's `inventory` registries hold only the
+# entries that DLL declared. Every macro expands to `::pill_engine::...`.
 
 [lints]
 workspace = true
@@ -19,13 +16,10 @@ inventory = "=0.3.24"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
-# The engine's asset traits require `TraitAccessible<dyn Asset>`, and a test
-# crate that declares its own asset type implements it the way every real asset
-# crate does - with this macro.
+# The macro a test asset type uses to implement the access trait.
 trait_type_map = { git = "https://github.com/MattSzymonski/Trait-Type-Map", rev = "25343a9eac856445b0fa8266df5b000326d1574b" }
 
-# Every feature is the core's; they live here so dependents keep naming
-# `pill_engine/<feature>`.
+# Every feature forwards to `pill_engine_core`.
 [features]
 profiling = ["pill_engine_core/profiling"]
 profiling-fine = ["profiling", "pill_engine_core/profiling-fine"]
@@ -38,8 +32,7 @@ metrics = ["pill_engine_core/metrics"]
 [lib]
 name = "pill_engine"
 path = "src/lib.rs"
-# Always an `rlib`: every DLL must embed its own copy, so that its registries
-# hold only its own entries.
+# Always an `rlib`: each DLL embeds its own copy, so its registries stay its own.
 crate-type = ["rlib"]
 
 [[bin]]

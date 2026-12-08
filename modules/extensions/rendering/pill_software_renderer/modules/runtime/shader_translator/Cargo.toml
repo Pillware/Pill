@@ -6,46 +6,29 @@ edition = "2021"
 [lints]
 workspace = true
 
-# The shader front end: it parses a built-in or project shader with naga and
-# says what its bindings are and how often each expression runs. A host-side
-# tool only - device builds never link it, which is why naga stays out of the
+# A host-side tool only: device builds never link it, so naga stays out of the
 # renderer's manifest.
 [lib]
-# Named after the crate rather than `lib.rs`, like every extension crate, so the
-# debugger's file-name fallback has one candidate.
+# Named after the crate so the debugger's file-name fallback has one candidate.
 path = "src/pill_shader_translator.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-# The WGSL front end and its typed IR. Any 30 release: the GPU stack resolves
-# one already, so a shader the GPU accepts is a shader this reads.
+# The WGSL front end and its typed IR; any 30 release, since the GPU stack resolves one already.
 naga = { version = "30", features = ["wgsl-in"] }
-# The requirements and profiles the scan produces: the check itself lives there,
-# so the command line and the build read one vocabulary.
 pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
-# The one resolution of a project's settings, which is what says which embedded device
-# config a build is for and what its render profile is: the shipping tools read it too,
-# so the check cannot disagree with the bundle the build writes.
 pill_settings = { path = "../../../../../../hosting/pill_settings" }
-# The build-target spelling the check is given (`embedded_device.esp32_c6`), parsed by the
-# same model the resolver reads: one grammar, wherever a target is written.
 pill_engine = { path = "../../../../../../engine/pill_engine" }
 
-# The profile and the capability report this check answers with: the renderer
-# that draws under them owns them.
-pill_software_renderer_profile = { path = "../profile" }
-# The asset files are the YAML the editor writes.
+pill_software_renderer_config = { path = "../config" }
 serde_norway = "0.9"
-# The resolved plan the check writes is JSON, which the bundle generator reads.
 serde_json = "1"
 
 [[bin]]
-# The check a build that names an embedded device runs, and that can be run by hand:
-# `pill_shader_check check --project <dir> --target <name>`.
+# The check a build that names an embedded device runs; it can also be run by hand.
 name = "pill_shader_check"
 path = "src/main.rs"
 
 [dev-dependencies]
-# The generated modules name this crate's vector and matrix types, and the test
-# that proves they compile includes them.
+# A test compiles generated modules, which name its vector and matrix types.
 pill_shader_runtime = { path = "../shader_runtime" }

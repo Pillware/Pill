@@ -16,7 +16,7 @@
 //! build target write the same names, and one resolution reads them.
 //!
 //! The entry is written as a constant rather than derived, because the derive
-//! spells one scalar per field and a profile has lists and a table. Every row
+//! spells one scalar per field and a config has lists and a table. Every row
 //! applies at build time. These values decide what the renderer compiles and
 //! what a bundle bakes; a running frame never changes them.
 //!
@@ -55,9 +55,9 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
         // ---------------------------------------------------------------
         SettingSpec::new(
             "",
-            "default_tier",
+            "default_shading_method",
             SettingDefault::Text("flat"),
-            "The tier a material without its own request draws at: `flat`, `gouraud` or `per_pixel`.",
+            "The shading method a material without its own request draws at: `flat`, `gouraud` or `per_pixel`.",
         )
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
@@ -128,9 +128,9 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
         // ---------------------------------------------------------------
         SettingSpec::new(
             "",
-            "tiers",
+            "shading_methods",
             SettingDefault::List(&["flat"]),
-            "The shading tiers the hardware can draw, cheapest first.",
+            "The shading methods the hardware can draw, cheapest first.",
         )
         .with_embedded_device_only()
         .with_timing(pill_engine::ApplyTiming::Build),

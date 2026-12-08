@@ -534,7 +534,7 @@ impl PillRenderer for Renderer {
             // A GPU renderer's limits come from the device it acquired, not
             // from an embedded device profile, so it names no target profile. A frontend
             // then has no profile to tune its drawing for.
-            profile: None,
+            software_renderer_config: None,
         }
     }
 

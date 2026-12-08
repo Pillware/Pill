@@ -6,18 +6,12 @@ edition = "2021"
 [lints]
 workspace = true
 
-# The shading vocabulary generated shader code calls: WGSL's scalar rules with
-# the same bits on every platform. It sits beside the software renderer, the
-# one renderer that runs generated shader code, and links no graphics stack.
 [lib]
-# Named after the crate rather than `lib.rs`, like every extension crate, so the
-# debugger's file-name fallback has one candidate.
+# Named after the crate so the debugger's file-name fallback has one candidate.
 path = "src/pill_shader_runtime.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-# The only dependency: `pow`, `exp`, `sqrt`, `sin` and `cos` with a fixed
-# algorithm, so a shader's result does not change with the host's libm or a
-# vectorised implementation of it. Never a SIMD-backed maths crate and never
-# `f64`.
+# Fixed-algorithm `pow`, `exp`, `sqrt`, `sin` and `cos`, so a shader's result does
+# not depend on the host's libm. Never a SIMD maths crate, never `f64`.
 libm = "0.2"

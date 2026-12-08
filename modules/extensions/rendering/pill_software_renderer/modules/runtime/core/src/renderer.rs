@@ -21,7 +21,7 @@
 //! A project's chain may also draw into offscreen colour targets
 //! ([`crate::targets`]) before its last pass writes the display. The display and
 //! the pass that names a target decide its size, and the target holds `RGBA8`
-//! or `RGBA16F` pixels. A profile that allows no offscreen memory allocates
+//! or `RGBA16F` pixels. A config that allows no offscreen memory allocates
 //! none of them. The display is the only surface the renderer shows; the targets
 //! are where the passes in front of it draw.
 //!
@@ -59,7 +59,7 @@ use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_core::frame::consumed_component_names;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{Texture2d, Vec3, Vec4};
-use pill_software_renderer_profile::{DoubleBuffering, RenderProfile, SkyboxSupport};
+use pill_software_renderer_config::{DoubleBuffering, SkyboxSupport, SoftwareRendererConfig};
 
 // Current crate
 use crate::debug_draw;
@@ -157,18 +157,21 @@ pub fn display_size_for_attach(window: RawWindowData, width: u32, height: u32) -
     }
 }
 
-/// Caps `display` at the largest surface `profile` allows.
+/// Caps `display` at the largest surface `config` allows.
 ///
 /// The display's driver decides how big the panel is, and that size can be
 /// larger than the surface the embedded device budgets for. The renderer then
-/// draws the capped surface instead of allocating buffers the profile never
-/// measured. An absent profile, or one that names no limit, leaves the display
+/// draws the capped surface instead of allocating buffers the config never
+/// measured. An absent config, or one that names no limit, leaves the display
 /// unchanged.
-fn display_within_profile(display: DisplaySize, profile: Option<&RenderProfile>) -> DisplaySize {
-    let Some(profile) = profile else {
+fn display_within_config(
+    display: DisplaySize,
+    config: Option<&SoftwareRendererConfig>,
+) -> DisplaySize {
+    let Some(config) = config else {
         return display;
     };
-    let (max_width, max_height) = profile.max_resolution;
+    let (max_width, max_height) = config.max_resolution;
     if max_width == 0 || max_height == 0 {
         return display;
     }
@@ -223,34 +226,35 @@ pub struct SoftwareRenderer {
     target_scratch: Vec<u16>,
 }
 
-/// The profile this binary's build chose for the embedded device, when a build set one.
+/// The config this binary's build chose for the embedded device, when a build set one.
 ///
-/// A shipped build calls [`set_build_profile`] once, before anything attaches.
-/// That profile is the one the capability check agreed with the embedded device, with the
+/// A shipped build calls [`set_build_config`] once, before anything attaches.
+/// That config is the one the capability check agreed with the embedded device, with the
 /// project's overrides already applied. A development run never sets it, so the
 /// renderer keeps its own defaults there.
-static BUILD_PROFILE: OnceLock<pill_software_renderer_profile::RenderProfile> = OnceLock::new();
+static BUILD_CONFIG: OnceLock<pill_software_renderer_config::SoftwareRendererConfig> =
+    OnceLock::new();
 
 /// The plan this binary's build resolved, as the JSON the bundle carries.
 ///
 /// A shipped build calls [`set_build_plan`] once, before anything attaches.
 /// The plan is the check's answer for each material, pass and texture, so a
 /// renderer that reads it draws what the check agreed to rather than working
-/// the answer out again from the profile.
+/// the answer out again from the config.
 static BUILD_PLAN: OnceLock<&'static str> = OnceLock::new();
 
-/// Gives every renderer built after this call the profile its build resolved.
+/// Gives every renderer built after this call the config its build resolved.
 ///
-/// Only the first call counts. The profile describes the binary as a whole, not
+/// Only the first call counts. The config describes the binary as a whole, not
 /// one attach, so a second call would replace this embedded device config's settings with
 /// another embedded device config's settings.
-pub fn set_build_profile(profile: pill_software_renderer_profile::RenderProfile) {
-    let _ = BUILD_PROFILE.set(profile);
+pub fn set_build_config(config: pill_software_renderer_config::SoftwareRendererConfig) {
+    let _ = BUILD_CONFIG.set(config);
 }
 
 /// Gives every renderer built after this call the plan its build resolved.
 ///
-/// Only the first call counts, for the reason [`set_build_profile`] gives. A
+/// Only the first call counts, for the reason [`set_build_config`] gives. A
 /// build that ran no capability check has no plan and calls nothing.
 pub fn set_build_plan(plan_json: &'static str) {
     let _ = BUILD_PLAN.set(plan_json);
@@ -274,10 +278,10 @@ impl SoftwareRenderer {
     /// embedded device with too little heap for the pair reports that instead of ending the
     /// process, which is what a plain `vec!` would do.
     pub fn try_new(display: DisplaySize) -> Result<Self, RendererError> {
-        // The embedded device's profile says how large a surface it budgets for. A
-        // display driver that reports more than that gets the profile's size,
+        // The embedded device's config says how large a surface it budgets for. A
+        // display driver that reports more than that gets the config's size,
         // so the buffers allocated here are the ones the check measured.
-        let display = display_within_profile(display, BUILD_PROFILE.get());
+        let display = display_within_config(display, BUILD_CONFIG.get());
         let display = DisplaySize {
             width: display.width.max(1),
             height: display.height.max(1),
@@ -321,7 +325,7 @@ impl SoftwareRenderer {
     }
 
     /// Draws every frame afterwards at `display`, within the largest surface
-    /// the build's profile allows.
+    /// the build's config allows.
     ///
     /// The framebuffers are allocated at the new size before the old ones are
     /// dropped, and the depth buffer and the offscreen targets follow on the
@@ -335,7 +339,7 @@ impl SoftwareRenderer {
     pub fn try_resize_display(&mut self, display: DisplaySize) -> Result<(), RendererError> {
         // Step 1: Cap the size the way an attach does, and skip a size the
         // renderer already draws at.
-        let display = display_within_profile(display, BUILD_PROFILE.get());
+        let display = display_within_config(display, BUILD_CONFIG.get());
         let display = DisplaySize {
             width: display.width.max(1),
             height: display.height.max(1),
@@ -358,14 +362,17 @@ impl SoftwareRenderer {
         Ok(())
     }
 
-    /// Draws every frame afterwards at `tier`.
+    /// Draws every frame afterwards at `shading method`.
     ///
-    /// A per-pixel tier runs each material's generated shader for every pixel.
-    /// The Gouraud tier shades each triangle's corners, and the flat tier
-    /// shades each triangle once. Which one a frame should use is the profile's
+    /// A per-pixel shading method runs each material's generated shader for every pixel.
+    /// The Gouraud shading method shades each triangle's corners, and the flat shading method
+    /// shades each triangle once. Which one a frame should use is the config's
     /// decision, so this method takes the answer instead of choosing it.
-    pub fn set_shading_tier(&mut self, tier: pill_software_renderer_profile::ShadingTier) {
-        self.rasterizer.set_tier(tier);
+    pub fn set_shading_method(
+        &mut self,
+        shading_method: pill_software_renderer_config::ShadingMethod,
+    ) {
+        self.rasterizer.set_shading_method(shading_method);
     }
 
     /// Draws every frame afterwards with the code a bundle generated for a
@@ -384,83 +391,86 @@ impl SoftwareRenderer {
 
     /// Draws every frame afterwards under the plan a target's check chose.
     ///
-    /// The plan carries the profile the target offered and the tier each
+    /// The plan carries the config the target offered and the shading method each
     /// material draws at, so the renderer no longer decides either one. Its
-    /// default tier becomes the profile's, it caps every request to the
-    /// profile, and it takes the texture budget from the same numbers. A
-    /// renderer given no plan keeps its own tier, which is what a host without
+    /// default shading method becomes the config's, it caps every request to the
+    /// config, and it takes the texture budget from the same numbers. A
+    /// renderer given no plan keeps its own shading method, which is what a host without
     /// a target does.
-    pub fn set_plan(&mut self, plan: &pill_software_renderer_profile::ResolvedPlan) {
+    pub fn set_plan(&mut self, plan: &pill_software_renderer_config::ResolvedPlan) {
         self.rasterizer.set_plan(plan);
-        self.set_shading_tier(plan.profile.tier_within_limit(plan.profile.default_tier));
+        self.set_shading_method(
+            plan.software_renderer_config
+                .method_within_limit(plan.software_renderer_config.default_shading_method),
+        );
         let (ram_budget, mipmaps) = self.texture_settings();
         self.set_texture_settings(ram_budget, mipmaps);
     }
 
-    /// The profile the frames draw under, when a plan named one.
-    pub fn profile(&self) -> Option<&pill_software_renderer_profile::RenderProfile> {
-        self.rasterizer.profile()
+    /// The config the frames draw under, when a plan named one.
+    pub fn config(&self) -> Option<&pill_software_renderer_config::SoftwareRendererConfig> {
+        self.rasterizer.config()
     }
 
-    /// Draws from now on at the tier `profile` names and within its budgets.
+    /// Draws from now on at the shading method `config` names and within its budgets.
     ///
     /// A shipped image does this at start. The bundle carries the target's
-    /// profile with the project's overrides applied, and the renderer stops
-    /// using its own default tier. The tier it asks for is the profile's
-    /// default, capped by the profile itself, so an embedded device that only draws flat
+    /// config with the project's overrides applied, and the renderer stops
+    /// using its own default shading method. The shading method it asks for is the config's
+    /// default, capped by the config itself, so an embedded device that only draws flat
     /// is never asked for more.
-    pub fn apply_profile(&mut self, profile: &pill_software_renderer_profile::RenderProfile) {
-        self.rasterizer.set_profile(profile.clone());
-        self.set_shading_tier(profile.tier_within_limit(profile.default_tier));
-        self.set_texture_settings(profile.texture_ram_budget_bytes, profile.mipmaps);
+    pub fn apply_config(&mut self, config: &pill_software_renderer_config::SoftwareRendererConfig) {
+        self.rasterizer.set_config(config.clone());
+        self.set_shading_method(config.method_within_limit(config.default_shading_method));
+        self.set_texture_settings(config.texture_ram_budget_bytes, config.mipmaps);
     }
 
-    /// Draws from now on under the profile this binary's build chose for this
+    /// Draws from now on under the config this binary's build chose for this
     /// embedded_device, when it set one.
     ///
-    /// A shipped image starts here. The tier, the budgets and the way frames
+    /// A shipped image starts here. The shading method, the budgets and the way frames
     /// leave all come from the embedded device config's own settings, so the renderer stops using
-    /// its own defaults and the frontend passes no profile.
+    /// its own defaults and the frontend passes no config.
     pub fn configure_from_build(&mut self) {
         // The plan is what the capability check agreed to, so it decides each
-        // material's tier and the profile the frame draws under. A build that
+        // material's shading method and the config the frame draws under. A build that
         // ran no check carries none, and one whose plan does not read keeps the
-        // profile the bundle also carries.
+        // config the bundle also carries.
         if let Some(plan_json) = BUILD_PLAN.get() {
-            match serde_json::from_str::<pill_software_renderer_profile::ResolvedPlan>(plan_json) {
+            match serde_json::from_str::<pill_software_renderer_config::ResolvedPlan>(plan_json) {
                 Ok(plan) => {
                     info!(
                         target: telemetry_target::RENDERING,
                         target = %plan.target,
-                        profile = %plan.profile.name,
-                        tier = plan.profile.default_tier.name(),
-                        double_buffering = ?plan.profile.double_buffering,
+                        software_renderer_config = %plan.software_renderer_config.name,
+                        shading_method = plan.software_renderer_config.default_shading_method.name(),
+                        double_buffering = ?plan.software_renderer_config.double_buffering,
                         "[display] drawing under the target's plan"
                     );
                     self.set_plan(&plan);
-                    let uses_second_framebuffer =
-                        plan.profile.double_buffering == DoubleBuffering::PsramFramebuffer;
+                    let uses_second_framebuffer = plan.software_renderer_config.double_buffering
+                        == DoubleBuffering::PsramFramebuffer;
                     self.enable_double_buffering(uses_second_framebuffer);
                     return;
                 }
                 Err(error) => warn!(
                     target: telemetry_target::RENDERING,
-                    "the resolved plan does not read, drawing under the profile alone: {error}"
+                    "the resolved plan does not read, drawing under the software renderer config alone: {error}"
                 ),
             }
         }
-        let Some(profile) = BUILD_PROFILE.get() else {
+        let Some(config) = BUILD_CONFIG.get() else {
             return;
         };
         info!(
             target: telemetry_target::RENDERING,
-            profile = %profile.name,
-            tier = profile.default_tier.name(),
-            double_buffering = ?profile.double_buffering,
-            "[display] drawing under the target's profile"
+            software_renderer_config = %config.name,
+            shading_method = config.default_shading_method.name(),
+            double_buffering = ?config.double_buffering,
+            "[display] drawing under the target's software renderer config"
         );
-        self.apply_profile(profile);
-        let uses_second_framebuffer = profile.double_buffering == DoubleBuffering::PsramFramebuffer;
+        self.apply_config(config);
+        let uses_second_framebuffer = config.double_buffering == DoubleBuffering::PsramFramebuffer;
         self.enable_double_buffering(uses_second_framebuffer);
     }
 
@@ -469,11 +479,11 @@ impl SoftwareRenderer {
     /// With two buffers the renderer alternates between them, so the frame it
     /// hands out is never the one the display was handed last. A frontend can
     /// then start the next draw while the previous frame is still on its way to
-    /// the display. A target whose profile allows this ([`DoubleBuffering`])
+    /// the display. A target whose config allows this ([`DoubleBuffering`])
     /// turns it on. A target that cannot keeps one buffer, and the frame loop
     /// waits for the transfer before drawing into it again.
     ///
-    /// [`DoubleBuffering`]: pill_software_renderer_profile::DoubleBuffering
+    /// [`DoubleBuffering`]: pill_software_renderer_config::DoubleBuffering
     ///
     /// A second buffer that cannot be allocated leaves the renderer drawing into
     /// one, and it says so once. An embedded device with no room for it can still draw,
@@ -504,9 +514,9 @@ impl SoftwareRenderer {
         self.second_framebuffer.is_some()
     }
 
-    /// The tier this renderer draws at.
-    pub fn shading_tier(&self) -> pill_software_renderer_profile::ShadingTier {
-        self.rasterizer.tier()
+    /// The shading method this renderer draws at.
+    pub fn shading_method(&self) -> pill_software_renderer_config::ShadingMethod {
+        self.rasterizer.shading_method()
     }
 
     /// Keeps at most `bytes` of packed texels in RAM from the next frame on.
@@ -515,11 +525,11 @@ impl SoftwareRenderer {
         self.set_texture_settings(bytes, mipmaps);
     }
 
-    /// The texture settings the active profile names. They are its RAM budget
+    /// The texture settings the active config names. They are its RAM budget
     /// and whether it keeps a mip chain.
     fn texture_settings(&self) -> (Option<u64>, bool) {
-        self.profile().map_or((None, false), |profile| {
-            (profile.texture_ram_budget_bytes, profile.mipmaps)
+        self.config().map_or((None, false), |config| {
+            (config.texture_ram_budget_bytes, config.mipmaps)
         })
     }
 
@@ -638,11 +648,11 @@ impl SoftwareRenderer {
             },
             PassKind::Fullscreen => self.run_fullscreen_pass(frame, camera, assets, pass),
             PassKind::Skybox => {
-                // A profile that draws no sky per pixel shows a clear colour
+                // A config that draws no sky per pixel shows a clear colour
                 // instead: the pass's target is wiped, which is what the clear
                 // it replaces would do. The plan records that outcome for the
-                // pass, and it was decided from the profile's `skybox` field.
-                if !self.profile_draws_sky_per_pixel() {
+                // pass, and it was decided from the config's `skybox` field.
+                if !self.config_draws_sky_per_pixel() {
                     self.clear_target_to_background(&settings.target);
                     return false;
                 }
@@ -751,17 +761,17 @@ impl SoftwareRenderer {
         Some((width, height))
     }
 
-    /// Whether the active profile draws a sky per pixel, which is what makes a
+    /// Whether the active config draws a sky per pixel, which is what makes a
     /// skybox pass worth running.
-    fn profile_draws_sky_per_pixel(&self) -> bool {
-        self.profile().is_none_or(|profile| {
-            profile.skybox == SkyboxSupport::PerPixel
-                && profile.pass_kinds.contains(&PassKind::Skybox)
+    fn config_draws_sky_per_pixel(&self) -> bool {
+        self.config().is_none_or(|config| {
+            config.skybox == SkyboxSupport::PerPixel
+                && config.pass_kinds.contains(&PassKind::Skybox)
         })
     }
 
     /// Wipes the target a pass names to the display's background colour, which is
-    /// what a profile with no per-pixel sky shows in place of one.
+    /// what a config with no per-pixel sky shows in place of one.
     fn clear_target_to_background(&mut self, target: &PassTarget) {
         match target {
             PassTarget::Surface => self.clear(),
@@ -776,7 +786,7 @@ impl SoftwareRenderer {
                 if let Some(target) = self.targets.target_mut(name) {
                     // Unconditionally, unlike `clear_for_frame`: a clear pass
                     // replaces the picture its target already holds, and that is
-                    // what stands in for the sky this profile cannot draw.
+                    // what stands in for the sky this config cannot draw.
                     target.clear(linear);
                 }
             }
@@ -819,9 +829,9 @@ impl PillRenderer for SoftwareRenderer {
             // is what a frontend uses to warn about a component this renderer
             // ignores.
             consumed_components: consumed_component_names(),
-            // The target's profile, when a plan named one: what the frame is
+            // The target's config, when a plan named one: what the frame is
             // allowed to draw, not what this machine could.
-            profile: self.profile().map(|profile| profile.name.clone()),
+            software_renderer_config: self.config().map(|config| config.name.clone()),
             ..RenderCapabilities::default()
         }
     }
@@ -831,10 +841,10 @@ impl PillRenderer for SoftwareRenderer {
     }
 
     fn frame_handover(&self) -> pill_renderer_api::FrameHandover {
-        match self.profile() {
-            Some(profile) => pill_renderer_api::FrameHandover::new(
-                profile.double_buffering == DoubleBuffering::PsramFramebuffer,
-                profile.double_buffering == DoubleBuffering::InternalStrips,
+        match self.config() {
+            Some(config) => pill_renderer_api::FrameHandover::new(
+                config.double_buffering == DoubleBuffering::PsramFramebuffer,
+                config.double_buffering == DoubleBuffering::InternalStrips,
             ),
             None => pill_renderer_api::FrameHandover::SINGLE,
         }
@@ -904,10 +914,10 @@ impl PillRenderer for SoftwareRenderer {
         let viewport = self.drawing_viewport();
 
         // Step 4: Size the offscreen targets the chain names, and report the
-        // ones this profile cannot hold. A target costs real memory, so the
+        // ones this config cannot hold. A target costs real memory, so the
         // pass that wanted it is what pays for it, and an embedded device with none says
         // so once instead of failing the frame.
-        let allowance = offscreen_allowance(self.profile());
+        let allowance = offscreen_allowance(self.config());
         for refusal in self.targets.prepare(
             frame
                 .passes
@@ -920,7 +930,7 @@ impl PillRenderer for SoftwareRenderer {
                 target: telemetry_target::RENDERING,
                 target_name = refusal.name.as_str(),
                 detail = refusal.detail.as_str(),
-                "offscreen target the profile cannot hold"
+                "offscreen target the config cannot hold"
             );
         }
 
@@ -1055,11 +1065,11 @@ mod tests {
     use pill_rendering::assets::{
         asset_key, Material, Mesh, MeshVertex, Shader, Texture, TextureType,
     };
-    use pill_software_renderer_profile::RenderProfile;
-    use pill_software_renderer_profile::ShadingTier;
+    use pill_software_renderer_config::ShadingMethod;
+    use pill_software_renderer_config::SoftwareRendererConfig;
 
     use crate::materials;
-    use crate::test_support::{desktop_reference, narrow_profile, psram_profile};
+    use crate::test_support::{desktop_reference, narrow_config, psram_config};
 
     /// An attach with no window draws at the size it was given, and an attach
     /// to a window starts at the default display whatever the window's
@@ -1261,33 +1271,35 @@ mod tests {
             .build()
     }
 
-    /// The simple-lit scene's pixels drawn onto the display at `tier`.
+    /// The simple-lit scene's pixels drawn onto the display at `shading method`.
     ///
-    /// The material names `softest` as the cheapest tier it still looks right
+    /// The material names `softest` as the cheapest shading method it still looks right
     /// at. It carries a base colour map with a different texel at each corner,
-    /// which makes the three tiers draw three different pictures. The per-pixel
-    /// tier samples the map pixel by pixel. The Gouraud tier blends the four
-    /// colours it shaded at the corners. The flat tier shades the face from its
+    /// which makes the three shading methods draw three different pictures. The per-pixel
+    /// shading method samples the map pixel by pixel. The Gouraud shading method blends the four
+    /// colours it shaded at the corners. The flat shading method shades the face from its
     /// geometry and never reads the second map, a normal map pointing away from
     /// the camera.
-    fn lit_scene(tier: ShadingTier, softest: Option<ShadingTier>) -> Vec<u16> {
+    fn lit_scene(shading_method: ShadingMethod, softest: Option<ShadingMethod>) -> Vec<u16> {
         let (assets, mesh, material) = lit_assets(softest);
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(tier);
+        renderer.set_shading_method(shading_method);
         draw_lit(&mut renderer, &assets, mesh, material)
     }
 
-    /// The same scene drawn by a renderer that was handed `profile`, which is
-    /// how a shipped image decides the tier.
-    fn lit_scene_under(profile: &RenderProfile) -> Vec<u16> {
+    /// The same scene drawn by a renderer that was handed `config`, which is
+    /// how a shipped image decides the shading method.
+    fn lit_scene_under(config: &SoftwareRendererConfig) -> Vec<u16> {
         let (assets, mesh, material) = lit_assets(None);
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(profile);
+        renderer.apply_config(config);
         draw_lit(&mut renderer, &assets, mesh, material)
     }
 
     /// The assets the lit scene draws, and the material to draw them with.
-    fn lit_assets(softest: Option<ShadingTier>) -> (AssetManager, Handle<Mesh>, Handle<Material>) {
+    fn lit_assets(
+        softest: Option<ShadingMethod>,
+    ) -> (AssetManager, Handle<Mesh>, Handle<Material>) {
         let mut assets = AssetManager::new();
         let mesh = assets
             .add_named("mesh", view_filling_quad())
@@ -1321,11 +1333,12 @@ mod tests {
             .texture(materials::BASE_COLOUR_TEXTURE_SLOT, &corners)
             .texture(materials::NORMAL_TEXTURE_SLOT, &away);
         if let Some(softest) = softest {
-            let position = ShadingTier::ALL
+            let position = ShadingMethod::ALL
                 .iter()
-                .position(|tier| *tier == softest)
-                .expect("every tier is in ALL");
-            builder = builder.scalar_parameter(materials::SOFTWARE_TIER_SLOT, position as f32);
+                .position(|shading_method| *shading_method == softest)
+                .expect("every shading method is in ALL");
+            builder =
+                builder.scalar_parameter(materials::SOFTWARE_SHADING_METHOD_SLOT, position as f32);
         }
         let mut material = builder.build();
         material.shader = shader;
@@ -1354,52 +1367,52 @@ mod tests {
         renderer.framebuffer().pixels().to_vec()
     }
 
-    /// A material may name the cheapest tier it still looks right at. It is
+    /// A material may name the cheapest shading method it still looks right at. It is
     /// drawn no finer than that, and a request finer than the renderer's own
-    /// tier is capped to the renderer's, the way a profile caps one.
+    /// shading method is capped to the renderer's, the way a config caps one.
     #[test]
-    fn a_material_names_the_tier_it_needs_and_the_renderer_caps_it() {
-        let flat = lit_scene(ShadingTier::Flat, None);
-        let per_pixel = lit_scene(ShadingTier::PerPixel, None);
+    fn a_material_names_the_shading_method_it_needs_and_the_renderer_caps_it() {
+        let flat = lit_scene(ShadingMethod::Flat, None);
+        let per_pixel = lit_scene(ShadingMethod::PerPixel, None);
         assert_ne!(
             flat, per_pixel,
-            "the two tiers draw the same pixels, so this test proves nothing"
+            "the two shading methods draw the same pixels, so this test proves nothing"
         );
 
         assert_eq!(
-            lit_scene(ShadingTier::PerPixel, Some(ShadingTier::Flat)),
+            lit_scene(ShadingMethod::PerPixel, Some(ShadingMethod::Flat)),
             flat,
             "a material that asks for flat was shaded finer than it asked for"
         );
         assert_eq!(
-            lit_scene(ShadingTier::Flat, Some(ShadingTier::PerPixel)),
+            lit_scene(ShadingMethod::Flat, Some(ShadingMethod::PerPixel)),
             flat,
-            "a material that asks for per pixel was drawn above the renderer's tier"
+            "a material that asks for per pixel was drawn above the renderer's shading method"
         );
         assert_eq!(
-            lit_scene(ShadingTier::PerPixel, Some(ShadingTier::PerPixel)),
+            lit_scene(ShadingMethod::PerPixel, Some(ShadingMethod::PerPixel)),
             per_pixel,
             "a material that asks for per pixel was drawn flat"
         );
     }
 
     /// The lambert scene drawn under a plan, as the pixels it drew and the
-    /// profile the renderer reported afterwards.
+    /// config the renderer reported afterwards.
     ///
-    /// `renderer_tier` is the tier the host sets on the renderer. The plan's
-    /// profile caps what a material may ask for, and `planned_tier` is the tier
-    /// the plan names for the material. `material_tier` is the material's own
-    /// `software_tier`.
+    /// `renderer_shading_method` is the shading method the host sets on the renderer. The plan's
+    /// config caps what a material may ask for, and `planned_shading_method` is the shading method
+    /// the plan names for the material. `material_shading_method` is the material's own
+    /// `software_shading_method`.
     fn planned_scene(
-        renderer_tier: ShadingTier,
-        profile: pill_software_renderer_profile::RenderProfile,
-        planned_tier: ShadingTier,
-        material_tier: Option<ShadingTier>,
+        renderer_shading_method: ShadingMethod,
+        config: pill_software_renderer_config::SoftwareRendererConfig,
+        planned_shading_method: ShadingMethod,
+        material_shading_method: Option<ShadingMethod>,
     ) -> (Vec<u16>, Option<String>) {
         let mut assets = AssetManager::new();
         // The quad's face points at the camera while its corner normals point up
-        // and down. That makes the flat tier, which shades the face, and the
-        // Gouraud tier, which shades the corners, light it differently.
+        // and down. That makes the flat shading method, which shades the face, and the
+        // Gouraud shading method, which shades the corners, light it differently.
         let mut bent = view_filling_quad();
         for (index, vertex) in bent.vertices.iter_mut().enumerate() {
             vertex.normal = if index < 2 {
@@ -1425,25 +1438,26 @@ mod tests {
             .expect("a free name");
         let mut builder = Material::builder("materials/lambert.material")
             .color_parameter(materials::BASE_COLOUR_SLOT, [1.0; 3]);
-        if let Some(material_tier) = material_tier {
-            let position = ShadingTier::ALL
+        if let Some(material_shading_method) = material_shading_method {
+            let position = ShadingMethod::ALL
                 .iter()
-                .position(|tier| *tier == material_tier)
-                .expect("every tier is in ALL");
-            builder = builder.scalar_parameter(materials::SOFTWARE_TIER_SLOT, position as f32);
+                .position(|shading_method| *shading_method == material_shading_method)
+                .expect("every shading method is in ALL");
+            builder =
+                builder.scalar_parameter(materials::SOFTWARE_SHADING_METHOD_SLOT, position as f32);
         }
         let mut material = builder.build();
         material.shader = shader;
         let material = assets.add_named("lambert", material).expect("a free name");
 
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(renderer_tier);
-        renderer.set_plan(&pill_software_renderer_profile::ResolvedPlan {
+        renderer.set_shading_method(renderer_shading_method);
+        renderer.set_plan(&pill_software_renderer_config::ResolvedPlan {
             target: "embedded_device".to_string(),
-            profile,
-            materials: vec![pill_software_renderer_profile::PlannedMaterial {
+            software_renderer_config: config,
+            materials: vec![pill_software_renderer_config::PlannedMaterial {
                 asset: "materials/lambert.material".to_string(),
-                tier: planned_tier,
+                shading_method: planned_shading_method,
             }],
             passes: Vec::new(),
             textures: Vec::new(),
@@ -1460,99 +1474,107 @@ mod tests {
                 &assets,
             )
             .expect("a frame from a camera");
-        let profile = renderer.capabilities().profile;
-        (renderer.framebuffer().pixels().to_vec(), profile)
+        let config = renderer.capabilities().software_renderer_config;
+        (renderer.framebuffer().pixels().to_vec(), config)
     }
 
-    /// A Lambert material draws at the flat tier and at the Gouraud tier, and
-    /// the profile reports both the picture and itself.
+    /// A Lambert material draws at the flat shading method and at the Gouraud shading method, and
+    /// the config reports both the picture and itself.
     #[test]
-    fn a_lambert_material_draws_at_the_flat_and_gouraud_tiers() {
-        let (flat, profile) = planned_scene(
-            ShadingTier::PerPixel,
-            narrow_profile(),
-            ShadingTier::Flat,
+    fn a_lambert_material_draws_at_the_flat_and_gouraud_shading_methods() {
+        let (flat, config) = planned_scene(
+            ShadingMethod::PerPixel,
+            narrow_config(),
+            ShadingMethod::Flat,
             None,
         );
         let (gouraud, _) = planned_scene(
-            ShadingTier::PerPixel,
-            narrow_profile(),
-            ShadingTier::Gouraud,
+            ShadingMethod::PerPixel,
+            narrow_config(),
+            ShadingMethod::Gouraud,
             None,
         );
 
-        assert_eq!(profile.as_deref(), Some("narrow"));
+        assert_eq!(config.as_deref(), Some("narrow"));
         assert_ne!(
             flat, gouraud,
-            "the two tiers drew the same picture, so this test proves nothing"
+            "the two shading methods drew the same picture, so this test proves nothing"
         );
-        assert_ne!(flat, vec![0_u16; flat.len()], "the flat tier drew nothing");
+        assert_ne!(
+            flat,
+            vec![0_u16; flat.len()],
+            "the flat shading method drew nothing"
+        );
     }
 
-    /// A plan's tier is the check's answer for that material, so the renderer's
+    /// A plan's shading method is the check's answer for that material, so the renderer's
     /// own lower default does not lower it again. This is the C6 case: an
     /// embedded device that defaults to flat still draws a material the check planned at
     /// Gouraud.
     #[test]
-    fn a_planned_tier_is_not_lowered_to_the_renderers_default_tier() {
+    fn a_planned_shading_method_is_not_lowered_to_the_renderers_default_shading_method() {
         let (planned_gouraud, _) = planned_scene(
-            ShadingTier::Flat,
-            narrow_profile(),
-            ShadingTier::Gouraud,
+            ShadingMethod::Flat,
+            narrow_config(),
+            ShadingMethod::Gouraud,
             None,
         );
         let (rendered_at_gouraud, _) = planned_scene(
-            ShadingTier::PerPixel,
-            narrow_profile(),
-            ShadingTier::Gouraud,
+            ShadingMethod::PerPixel,
+            narrow_config(),
+            ShadingMethod::Gouraud,
             None,
         );
-        let (planned_flat, _) =
-            planned_scene(ShadingTier::Flat, narrow_profile(), ShadingTier::Flat, None);
+        let (planned_flat, _) = planned_scene(
+            ShadingMethod::Flat,
+            narrow_config(),
+            ShadingMethod::Flat,
+            None,
+        );
 
         assert_eq!(
             planned_gouraud, rendered_at_gouraud,
-            "the plan's Gouraud tier was lowered to the renderer's flat default"
+            "the plan's Gouraud shading method was lowered to the renderer's flat default"
         );
         assert_ne!(
             planned_gouraud, planned_flat,
-            "the plan's two tiers drew the same picture, so this test proves nothing"
+            "the plan's two shading methods drew the same picture, so this test proves nothing"
         );
     }
 
-    /// The profile's `max_resolution` is the largest surface the renderer
+    /// The config's `max_resolution` is the largest surface the renderer
     /// allocates, whatever size the project's display driver reports.
     #[test]
-    fn the_profile_caps_the_display_size() {
-        let profile = narrow_profile();
+    fn the_config_caps_the_display_size() {
+        let config = narrow_config();
         let display = |width, height| DisplaySize { width, height };
-        let capped = |width, height| display_within_profile(display(width, height), Some(&profile));
+        let capped = |width, height| display_within_config(display(width, height), Some(&config));
 
         assert_eq!(capped(320, 240), display(240, 240));
         assert_eq!(capped(240, 280), display(240, 240));
         assert_eq!(capped(160, 120), display(160, 120));
         assert_eq!(
-            display_within_profile(display(320, 240), None),
+            display_within_config(display(320, 240), None),
             display(320, 240)
         );
     }
 
-    /// The profile caps a material's request. A Lambert material that asks for
-    /// the per-pixel tier on an embedded device offering flat and Gouraud is drawn at
+    /// The config caps a material's request. A Lambert material that asks for
+    /// the per-pixel shading method on an embedded device offering flat and Gouraud is drawn at
     /// Gouraud.
     #[test]
-    fn the_profile_caps_the_tier_a_material_asks_for() {
+    fn the_config_caps_the_shading_method_a_material_asks_for() {
         let (gouraud, _) = planned_scene(
-            ShadingTier::PerPixel,
-            narrow_profile(),
-            ShadingTier::Gouraud,
+            ShadingMethod::PerPixel,
+            narrow_config(),
+            ShadingMethod::Gouraud,
             None,
         );
         let (capped, _) = planned_scene(
-            ShadingTier::PerPixel,
-            narrow_profile(),
-            ShadingTier::PerPixel,
-            Some(ShadingTier::PerPixel),
+            ShadingMethod::PerPixel,
+            narrow_config(),
+            ShadingMethod::PerPixel,
+            Some(ShadingMethod::PerPixel),
         );
 
         assert_eq!(
@@ -1561,27 +1583,27 @@ mod tests {
         );
     }
 
-    /// The plan's tier wins over the material's own field, which is what the
+    /// The plan's shading method wins over the material's own field, which is what the
     /// check resolved the project to.
     #[test]
-    fn the_plans_tier_wins_over_the_materials_field() {
+    fn the_plans_shading_method_wins_over_the_materials_field() {
         let (flat, _) = planned_scene(
-            ShadingTier::PerPixel,
-            narrow_profile(),
-            ShadingTier::Flat,
+            ShadingMethod::PerPixel,
+            narrow_config(),
+            ShadingMethod::Flat,
             None,
         );
         let (gouraud, _) = planned_scene(
-            ShadingTier::PerPixel,
-            narrow_profile(),
-            ShadingTier::Gouraud,
+            ShadingMethod::PerPixel,
+            narrow_config(),
+            ShadingMethod::Gouraud,
             None,
         );
         let (planned, _) = planned_scene(
-            ShadingTier::PerPixel,
-            narrow_profile(),
-            ShadingTier::Gouraud,
-            Some(ShadingTier::Flat),
+            ShadingMethod::PerPixel,
+            narrow_config(),
+            ShadingMethod::Gouraud,
+            Some(ShadingMethod::Flat),
         );
 
         assert_eq!(
@@ -1591,31 +1613,31 @@ mod tests {
         assert_ne!(planned, flat);
     }
 
-    /// A renderer given no plan reports no profile and keeps drawing at its own
-    /// tier, which is what a host without a target does.
+    /// A renderer given no plan reports no config and keeps drawing at its own
+    /// shading method, which is what a host without a target does.
     #[test]
-    fn a_renderer_without_a_plan_reports_no_profile() {
+    fn a_renderer_without_a_plan_reports_no_config() {
         let mut renderer = SoftwareRenderer::default();
 
-        assert_eq!(renderer.capabilities().profile, None);
-        renderer.set_shading_tier(ShadingTier::PerPixel);
-        assert_eq!(renderer.profile(), None);
+        assert_eq!(renderer.capabilities().software_renderer_config, None);
+        renderer.set_shading_method(ShadingMethod::PerPixel);
+        assert_eq!(renderer.config(), None);
     }
 
-    /// A shipped image hands the renderer the profile its bundle carries, and
+    /// A shipped image hands the renderer the config its bundle carries, and
     /// the picture changes with it. The same scene drawn under an embedded device's flat
-    /// profile and under the same profile with Gouraud as the default is not the
-    /// same picture. That is what a target's `default_tier` means on a device,
-    /// where nothing else sets the tier.
+    /// config and under the same config with Gouraud as the default is not the
+    /// same picture. That is what a target's `default_shading_method` means on a device,
+    /// where nothing else sets the shading method.
     #[test]
-    fn a_bundle_profile_sets_the_tier_the_next_frames_draw_at() {
-        let mut flat_profile = narrow_profile();
-        flat_profile.default_tier = ShadingTier::Flat;
-        let mut gouraud_profile = flat_profile.clone();
-        gouraud_profile.default_tier = ShadingTier::Gouraud;
+    fn a_bundle_config_sets_the_shading_method_the_next_frames_draw_at() {
+        let mut flat_config = narrow_config();
+        flat_config.default_shading_method = ShadingMethod::Flat;
+        let mut gouraud_config = flat_config.clone();
+        gouraud_config.default_shading_method = ShadingMethod::Gouraud;
 
-        let flat = lit_scene_under(&flat_profile);
-        let gouraud = lit_scene_under(&gouraud_profile);
+        let flat = lit_scene_under(&flat_config);
+        let gouraud = lit_scene_under(&gouraud_config);
 
         assert_ne!(
             flat, gouraud,
@@ -1623,33 +1645,36 @@ mod tests {
         );
     }
 
-    /// The profile a bundle names is the one the renderer reports, so a reader of
+    /// The config a bundle names is the one the renderer reports, so a reader of
     /// the log and of `capabilities()` sees what the frame draws under.
     #[test]
-    fn a_bundle_profile_is_reported_as_the_renderers_profile() {
+    fn a_bundle_config_is_reported_as_the_renderers_config() {
         let mut renderer = SoftwareRenderer::default();
-        let mut profile = narrow_profile();
-        profile.default_tier = ShadingTier::Gouraud;
+        let mut config = narrow_config();
+        config.default_shading_method = ShadingMethod::Gouraud;
 
-        renderer.apply_profile(&profile);
+        renderer.apply_config(&config);
 
-        assert_eq!(renderer.shading_tier(), ShadingTier::Gouraud);
-        assert_eq!(renderer.capabilities().profile.as_deref(), Some("narrow"));
+        assert_eq!(renderer.shading_method(), ShadingMethod::Gouraud);
+        assert_eq!(
+            renderer.capabilities().software_renderer_config.as_deref(),
+            Some("narrow")
+        );
     }
 
-    /// A profile whose tier list stops at flat is never asked for more, even
+    /// A config whose shading method list stops at flat is never asked for more, even
     /// when it names a finer default. The renderer follows the embedded device, not the
     /// request.
     #[test]
-    fn a_profile_that_cannot_draw_gouraud_is_asked_only_for_flat() {
+    fn a_config_that_cannot_draw_gouraud_is_asked_only_for_flat() {
         let mut renderer = SoftwareRenderer::default();
-        let mut profile = narrow_profile();
-        profile.tiers = vec![ShadingTier::Flat];
-        profile.default_tier = ShadingTier::Gouraud;
+        let mut config = narrow_config();
+        config.shading_methods = vec![ShadingMethod::Flat];
+        config.default_shading_method = ShadingMethod::Gouraud;
 
-        renderer.apply_profile(&profile);
+        renderer.apply_config(&config);
 
-        assert_eq!(renderer.shading_tier(), ShadingTier::Flat);
+        assert_eq!(renderer.shading_method(), ShadingMethod::Flat);
     }
 
     /// A chain that draws into two targets draws both, at the scale each pass
@@ -1659,7 +1684,7 @@ mod tests {
     fn two_geometry_passes_draw_into_their_own_targets() {
         let (assets, mesh, material) = lit_assets(None);
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&desktop_reference());
+        renderer.apply_config(&desktop_reference());
         let mut frame = frame_with(vec![instance(
             mesh,
             material,
@@ -1716,7 +1741,7 @@ mod tests {
         let instance = instance(mesh, material, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
 
         let mut presented = SoftwareRenderer::default();
-        presented.apply_profile(&desktop_reference());
+        presented.apply_config(&desktop_reference());
         let mut frame = frame_with(vec![instance]);
         frame.passes = vec![pass_writing_offscreen("bloom", 1), pass_writing_surface()];
         presented
@@ -1763,7 +1788,7 @@ mod tests {
     #[test]
     fn a_material_without_generated_code_says_so_once() {
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(ShadingTier::PerPixel);
+        renderer.set_shading_method(ShadingMethod::PerPixel);
         let mut assets = AssetManager::new();
         let mesh = assets
             .add_named("triangle", screen_triangle())
@@ -1798,7 +1823,7 @@ mod tests {
     fn a_fullscreen_pass_is_skipped_and_reported_once() {
         let (assets, mesh, material) = lit_assets(None);
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&desktop_reference());
+        renderer.apply_config(&desktop_reference());
         let mut bloom = pass_writing_offscreen("bloom", 2);
         bloom.settings.kind = PassKind::Fullscreen;
         let mut frame = frame_with(vec![instance(
@@ -1833,24 +1858,24 @@ mod tests {
         );
     }
 
-    /// The profile decides the texture filtering and whether a mip chain is
-    /// kept: the cache is rebuilt when a profile arrives, and an embedded device that
+    /// The config decides the texture filtering and whether a mip chain is
+    /// kept: the cache is rebuilt when a config arrives, and an embedded device that
     /// keeps no chain gets none.
     #[test]
-    fn the_profile_decides_whether_the_mip_chain_is_kept() {
+    fn the_config_decides_whether_the_mip_chain_is_kept() {
         let mut renderer = SoftwareRenderer::default();
         assert!(
             !renderer.textures.mipmaps(),
-            "a renderer given no profile keeps one level"
+            "a renderer given no config keeps one level"
         );
 
-        renderer.apply_profile(&desktop_reference());
+        renderer.apply_config(&desktop_reference());
         assert!(renderer.textures.mipmaps(), "the desktop keeps a chain");
 
-        renderer.apply_profile(&narrow_profile());
+        renderer.apply_config(&narrow_config());
         assert!(
             !renderer.textures.mipmaps(),
-            "an embedded device profile that keeps no chain gets none"
+            "an embedded device config that keeps no chain gets none"
         );
     }
 
@@ -1861,7 +1886,7 @@ mod tests {
         let mut assets = AssetManager::new();
         let key = shader_key(&mut assets, "shaders/builtin_shaders/unlit_fragment.hlsl");
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&desktop_reference());
+        renderer.apply_config(&desktop_reference());
         let mut pass = pass_writing_offscreen("screen", 1);
         pass.settings.kind = PassKind::Fullscreen;
         pass.shader = Some(key);
@@ -1903,7 +1928,7 @@ mod tests {
             "albedo".to_owned(),
         );
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&desktop_reference());
+        renderer.apply_config(&desktop_reference());
         let mut frame = frame_with(vec![instance(
             mesh,
             material,
@@ -1938,7 +1963,7 @@ mod tests {
         let mut assets = AssetManager::new();
         let key = shader_key(&mut assets, "shaders/builtin_shaders/unlit_fragment.hlsl");
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&desktop_reference());
+        renderer.apply_config(&desktop_reference());
         let mut half = pass_writing_offscreen("half", 2);
         half.settings.kind = PassKind::Fullscreen;
         half.shader = Some(key);
@@ -1972,18 +1997,18 @@ mod tests {
         assert_eq!(renderer.metrics().passes_with_draws, 0);
     }
 
-    /// A profile that draws no sky per pixel replaces a skybox pass with a clear
+    /// A config that draws no sky per pixel replaces a skybox pass with a clear
     /// colour. The pass wipes its target instead of drawing, and it is not
     /// reported as a skip.
     #[test]
-    fn a_skybox_pass_on_a_profile_without_a_per_pixel_sky_is_a_clear_colour() {
+    fn a_skybox_pass_on_a_config_without_a_per_pixel_sky_is_a_clear_colour() {
         let (assets, mesh, material) = lit_assets(None);
-        let mut profile = psram_profile();
-        profile.skybox = SkyboxSupport::ClearOrGradient;
+        let mut config = psram_config();
+        config.skybox = SkyboxSupport::ClearOrGradient;
         let mut sky = pass_writing_offscreen("sky", 1);
         sky.settings.kind = PassKind::Skybox;
         let mut renderer = SoftwareRenderer::default();
-        renderer.apply_profile(&profile);
+        renderer.apply_config(&config);
         let mut frame = frame_with(vec![instance(
             mesh,
             material,
@@ -2012,28 +2037,28 @@ mod tests {
     }
 
     /// A chain that names an offscreen target gets the memory it asks for when
-    /// the profile allows one, and none at all when it does not. The frame is
+    /// the config allows one, and none at all when it does not. The frame is
     /// still presented either way, because a target is what a pass draws into,
     /// not something the whole frame needs.
     #[test]
-    fn an_offscreen_target_is_held_only_where_the_profile_allows_one() {
+    fn an_offscreen_target_is_held_only_where_the_config_allows_one() {
         let assets = AssetManager::new();
         let mut frame = frame_with(Vec::new());
         frame.passes.push(pass_writing_offscreen("bloom", 2));
 
         let mut device = SoftwareRenderer::default();
-        device.apply_profile(&narrow_profile());
+        device.apply_config(&narrow_config());
         assert_eq!(
             device.render(&frame, &assets).expect("the frame is drawn"),
             FrameOutcome::Presented
         );
         assert!(
             device.targets.is_empty(),
-            "a profile with no offscreen memory allocated a target"
+            "a config with no offscreen memory allocated a target"
         );
 
         let mut desktop = SoftwareRenderer::default();
-        desktop.apply_profile(&desktop_reference());
+        desktop.apply_config(&desktop_reference());
         assert_eq!(
             desktop.render(&frame, &assets).expect("the frame is drawn"),
             FrameOutcome::Presented
@@ -2042,7 +2067,7 @@ mod tests {
         assert_eq!((bloom.width(), bloom.height()), (120, 120));
         assert_eq!(
             bloom.format(),
-            pill_software_renderer_profile::OffscreenFormat::Rgba16f,
+            pill_software_renderer_config::OffscreenFormat::Rgba16f,
             "the desktop stores a target in the widest format it allows"
         );
     }
@@ -2096,19 +2121,22 @@ mod tests {
         );
     }
 
-    /// A renderer set to the Gouraud tier runs the shader per corner instead of
+    /// A renderer set to the Gouraud shading method runs the shader per corner instead of
     /// drawing flat: the scene it draws is neither the flat picture nor the
     /// per-pixel one.
     #[test]
-    fn the_gouraud_tier_shades_the_corners_rather_than_the_face() {
-        let flat = lit_scene(ShadingTier::Flat, None);
-        let per_pixel = lit_scene(ShadingTier::PerPixel, None);
-        let gouraud = lit_scene(ShadingTier::Gouraud, None);
+    fn the_gouraud_shading_method_shades_the_corners_rather_than_the_face() {
+        let flat = lit_scene(ShadingMethod::Flat, None);
+        let per_pixel = lit_scene(ShadingMethod::PerPixel, None);
+        let gouraud = lit_scene(ShadingMethod::Gouraud, None);
 
-        assert_ne!(gouraud, flat, "the Gouraud tier drew the flat picture");
+        assert_ne!(
+            gouraud, flat,
+            "the Gouraud shading method drew the flat picture"
+        );
         assert_ne!(
             gouraud, per_pixel,
-            "the Gouraud tier shaded every pixel instead of the corners"
+            "the Gouraud shading method shaded every pixel instead of the corners"
         );
     }
 
@@ -2183,7 +2211,7 @@ mod tests {
         assert_eq!(renderer.metrics().passes_with_draws, 1);
     }
 
-    /// The per-pixel tier runs a material's generated shader for every pixel.
+    /// The per-pixel shading method runs a material's generated shader for every pixel.
     /// The unlit built-in paints a white mesh white through its own fragment
     /// stage, and the display outside the triangle keeps the background.
     #[test]
@@ -2195,7 +2223,7 @@ mod tests {
         let material =
             material_with_shader(&mut assets, "shaders/builtin_shaders/unlit_fragment.hlsl");
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(ShadingTier::PerPixel);
+        renderer.set_shading_method(ShadingMethod::PerPixel);
 
         let outcome = renderer
             .render(
@@ -2216,7 +2244,7 @@ mod tests {
             "the per-pixel triangle is not white: {red} {green}"
         );
         assert_eq!(renderer.framebuffer().pixel(10, 10), Some(background()));
-        assert_eq!(renderer.shading_tier(), ShadingTier::PerPixel);
+        assert_eq!(renderer.shading_method(), ShadingMethod::PerPixel);
     }
 
     /// The unlit shader's own text, which is what its generated code was
@@ -2257,7 +2285,7 @@ mod tests {
             material.shader = shader;
             let material = assets.add_named("green", material).expect("a free name");
             let mut renderer = SoftwareRenderer::default();
-            renderer.set_shading_tier(ShadingTier::PerPixel);
+            renderer.set_shading_method(ShadingMethod::PerPixel);
             let outcome = renderer
                 .render(
                     &frame_with(vec![instance(
@@ -2325,7 +2353,7 @@ mod tests {
         )]);
 
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(ShadingTier::PerPixel);
+        renderer.set_shading_method(ShadingMethod::PerPixel);
         let drawn = |renderer: &mut SoftwareRenderer, assets: &AssetManager| {
             let outcome = renderer
                 .render(&frame, assets)
@@ -2397,7 +2425,7 @@ mod tests {
         let material = assets.add_named("red", material).expect("a free name");
 
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(ShadingTier::PerPixel);
+        renderer.set_shading_method(ShadingMethod::PerPixel);
         renderer.set_project_shaders(&SHADERS);
         let outcome = renderer
             .render(
@@ -2451,7 +2479,7 @@ mod tests {
         let material = assets.add_named("green", material).expect("a free name");
 
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(ShadingTier::PerPixel);
+        renderer.set_shading_method(ShadingMethod::PerPixel);
         let outcome = renderer
             .render(
                 &frame_with(vec![instance(
@@ -2471,12 +2499,12 @@ mod tests {
         );
     }
 
-    /// A material whose shader has no generated code draws at the flat tier, so
+    /// A material whose shader has no generated code draws at the flat shading method, so
     /// a frame still renders when the processor cannot run its shader.
     #[test]
     fn a_material_without_generated_code_still_draws() {
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(ShadingTier::PerPixel);
+        renderer.set_shading_method(ShadingMethod::PerPixel);
         let mut assets = AssetManager::new();
         let mesh = assets
             .add_named("triangle", screen_triangle())
@@ -2500,9 +2528,9 @@ mod tests {
         assert!(red > 0.5 && green > 0.5, "the fallback drew nothing");
     }
 
-    /// The plain lit face the tier comparison draws: a view-filling quad with the
-    /// simple-lit shader, one colour and no maps, drawn at `tier`.
-    fn plain_face(tier: ShadingTier) -> Vec<u16> {
+    /// The plain lit face the shading method comparison draws: a view-filling quad with the
+    /// simple-lit shader, one colour and no maps, drawn at `shading method`.
+    fn plain_face(shading_method: ShadingMethod) -> Vec<u16> {
         let mut assets = AssetManager::new();
         let mesh = assets
             .add_named("mesh", view_filling_quad())
@@ -2512,17 +2540,17 @@ mod tests {
             "shaders/simple_pipeline/default_lit_fragment.hlsl",
         );
         let mut renderer = SoftwareRenderer::default();
-        renderer.set_shading_tier(tier);
+        renderer.set_shading_method(shading_method);
         draw_lit(&mut renderer, &assets, mesh, material)
     }
 
-    /// The two tiers agree on a face that carries one colour and one normal. The
-    /// flat tier shades it once, and the per-pixel tier shades every pixel the
+    /// The two shading methods agree on a face that carries one colour and one normal. The
+    /// flat shading method shades it once, and the per-pixel shading method shades every pixel the
     /// same way, so the pictures differ by at most one RGB565 step.
     #[test]
-    fn the_per_pixel_tier_matches_the_flat_tier_on_a_flat_face() {
-        let flat = plain_face(ShadingTier::Flat);
-        let per_pixel = plain_face(ShadingTier::PerPixel);
+    fn the_per_pixel_shading_method_matches_the_flat_shading_method_on_a_flat_face() {
+        let flat = plain_face(ShadingMethod::Flat);
+        let per_pixel = plain_face(ShadingMethod::PerPixel);
 
         let differing = flat
             .iter()
@@ -2531,7 +2559,7 @@ mod tests {
             .count();
         assert_eq!(
             differing, 0,
-            "the per-pixel tier left {differing} pixels more than one step from the flat tier"
+            "the per-pixel shading method left {differing} pixels more than one step from the flat shading method"
         );
         assert_ne!(flat, vec![0_u16; flat.len()], "the face drew nothing");
     }

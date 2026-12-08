@@ -85,13 +85,13 @@ pub struct RenderCapabilities {
     /// that only another renderer's data crate draws. The list is empty for a
     /// renderer that reads nothing, like the headless stub.
     pub consumed_components: Vec<String>,
-    /// The name of the target profile the renderer draws under, when a build or
+    /// The name of the software renderer config the renderer draws under, when a build or
     /// a frontend told it which embedded device it is for; `None` when it was given none
     /// and draws for whatever target it was built for.
     ///
-    /// A profile describes what the target offers: its tiers, its budgets and
-    /// its limits.
-    pub profile: Option<String>,
+    /// The config describes what the target offers: its shading methods, its
+    /// budgets and its limits.
+    pub software_renderer_config: Option<String>,
 }
 
 // =============================================================================
@@ -314,8 +314,8 @@ pub trait PillRenderer {
     /// How this renderer hands its frames to the display output the project
     /// registered.
     ///
-    /// A processor renderer works this out from the profile its build carries,
-    /// so the profile stays inside the renderer and its own crate. The frontend
+    /// A processor renderer works this out from the config its build carries,
+    /// so the config stays inside the renderer and its own crate. The frontend
     /// only needs two answers: whether it may hand over the next frame before
     /// the previous one has been sent, and whether the renderer wants the display
     /// to take the frame in bands. The default hands over one whole frame at a

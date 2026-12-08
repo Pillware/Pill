@@ -66,8 +66,8 @@ use pill_rendering::assets::{Material, Mesh};
 use pill_rendering_core::instance::model_rows;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{GeneratedProjectShader, Vec2, Vec3, Vec4};
-use pill_software_renderer_profile::ShadingTier;
-use pill_software_renderer_profile::{Filtering, RenderProfile};
+use pill_software_renderer_config::ShadingMethod;
+use pill_software_renderer_config::{Filtering, SoftwareRendererConfig};
 
 // Current crate
 use crate::framebuffer::{pack_rgb565_linear, surface_allocation_failed, Framebuffer};
@@ -258,7 +258,7 @@ struct TriangleSetup<'a> {
     /// covers per pixel.
     mip_level: u32,
     /// Whether the texture is filtered bilinearly rather than nearest, which is
-    /// the profile's choice.
+    /// the config's choice.
     bilinear: bool,
 }
 
@@ -405,15 +405,15 @@ pub struct SceneRasterizer {
     /// The clip position of every vertex of the instance being drawn, by
     /// vertex index.
     clip_positions: Vec<[f32; 4]>,
-    /// The tier the frame is drawn at: flat by default, per pixel when a caller
+    /// The shading method the frame is drawn at: flat by default, per pixel when a caller
     /// asks for it.
-    tier: ShadingTier,
-    /// The profile the frame draws under, taken from the plan a target
+    shading_method: ShadingMethod,
+    /// The config the frame draws under, taken from the plan a target
     /// produced.
-    profile: Option<RenderProfile>,
-    /// The tier the plan gives each material, by the asset name the plan and
+    config: Option<SoftwareRendererConfig>,
+    /// The shading method the plan gives each material, by the asset name the plan and
     /// the material share.
-    planned_tiers: Vec<(String, ShadingTier)>,
+    planned_shading_methods: Vec<(String, ShadingMethod)>,
     /// The materials already reported as having no generated shader, so the
     /// fallback is stated once per material rather than every frame.
     fallen_back: BTreeSet<String>,
@@ -439,9 +439,9 @@ impl Default for SceneRasterizer {
             walks_edges: EDGE_WALKING_ROW_SETUP,
             world_positions: Vec::new(),
             clip_positions: Vec::new(),
-            tier: ShadingTier::Flat,
-            profile: None,
-            planned_tiers: Vec::new(),
+            shading_method: ShadingMethod::Flat,
+            config: None,
+            planned_shading_methods: Vec::new(),
             fallen_back: BTreeSet::new(),
             #[cfg(feature = "interpreter")]
             interpreters: crate::interpret::InterpretedShaders::default(),
@@ -464,87 +464,87 @@ impl SceneRasterizer {
         self.project_shaders = shaders;
     }
 
-    /// Creates a rasterizer that draws the frame at the given tier.
-    pub fn with_tier(tier: ShadingTier) -> Self {
+    /// Creates a rasterizer that draws the frame at the given shading method.
+    pub fn with_shading_method(shading_method: ShadingMethod) -> Self {
         Self {
-            tier,
+            shading_method,
             ..Self::default()
         }
     }
 
-    /// The tier this rasterizer draws at.
-    pub fn tier(&self) -> ShadingTier {
-        self.tier
+    /// The shading method this rasterizer draws at.
+    pub fn shading_method(&self) -> ShadingMethod {
+        self.shading_method
     }
 
-    /// Draws the next frames at `tier`, keeping the depth buffer it holds.
-    pub fn set_tier(&mut self, tier: ShadingTier) {
-        self.tier = tier;
+    /// Draws the next frames at `shading method`, keeping the depth buffer it holds.
+    pub fn set_shading_method(&mut self, shading_method: ShadingMethod) {
+        self.shading_method = shading_method;
     }
 
     /// Draws the next frames under `plan`, which a target's capability check
     /// produced.
     ///
     /// The plan decides two things the renderer must not decide for itself:
-    /// the profile the target offered, which caps every tier request, and the
-    /// tier each material draws at. The profile arrives with the target's own
+    /// the config the target offered, which caps every shading method request, and the
+    /// shading method each material draws at. The config arrives with the target's own
     /// limits already applied, so an embedded device config's override is followed instead of the
-    /// profile as shipped. A renderer given no plan keeps drawing at its own
-    /// tier, which is what a host without a target does.
-    pub fn set_plan(&mut self, plan: &pill_software_renderer_profile::ResolvedPlan) {
-        self.planned_tiers.clear();
-        self.planned_tiers.extend(
+    /// config as shipped. A renderer given no plan keeps drawing at its own
+    /// shading method, which is what a host without a target does.
+    pub fn set_plan(&mut self, plan: &pill_software_renderer_config::ResolvedPlan) {
+        self.planned_shading_methods.clear();
+        self.planned_shading_methods.extend(
             plan.materials
                 .iter()
-                .map(|material| (material.asset.clone(), material.tier)),
+                .map(|material| (material.asset.clone(), material.shading_method)),
         );
-        self.profile = Some(plan.profile.clone());
+        self.config = Some(plan.software_renderer_config.clone());
     }
 
-    /// The profile the frame draws under, when a plan named one.
-    pub fn profile(&self) -> Option<&RenderProfile> {
-        self.profile.as_ref()
+    /// The config the frame draws under, when a plan named one.
+    pub fn config(&self) -> Option<&SoftwareRendererConfig> {
+        self.config.as_ref()
     }
 
-    /// Draws the next frames under `profile`, which is the target's built-in
-    /// profile with the project's overrides already applied.
+    /// Draws the next frames under `config`, which is the target's built-in
+    /// config with the project's overrides already applied.
     ///
-    /// A target whose bundle names a profile sets it here even when no
-    /// capability check produced a plan, so a material with no tier of its own
-    /// still draws at the tier the embedded device config declares.
-    pub fn set_profile(&mut self, profile: RenderProfile) {
-        self.profile = Some(profile);
+    /// A target whose bundle names a config sets it here even when no
+    /// capability check produced a plan, so a material with no shading method of its own
+    /// still draws at the shading method the embedded device config declares.
+    pub fn set_config(&mut self, config: SoftwareRendererConfig) {
+        self.config = Some(config);
     }
 
-    /// The tier `material` draws at: the plan's answer when it has one, else
-    /// the material's own request, else the renderer's tier - and never finer
-    /// than the profile allows or the renderer offers.
-    fn tier_of(&self, material: Option<&Material>) -> ShadingTier {
-        let planned_tier = material.and_then(|material| {
-            self.planned_tiers
+    /// The shading method `material` draws at: the plan's answer when it has one, else
+    /// the material's own request, else the renderer's shading method - and never finer
+    /// than the config allows or the renderer offers.
+    fn shading_method_of(&self, material: Option<&Material>) -> ShadingMethod {
+        let planned_shading_method = material.and_then(|material| {
+            self.planned_shading_methods
                 .iter()
                 .find(|(asset, _)| *asset == material.name)
-                .map(|(_, tier)| *tier)
+                .map(|(_, shading_method)| *shading_method)
         });
-        // A planned tier is the check's answer for this material, so the
-        // renderer's own tier does not lower it again. That is what lets an
+        // A planned shading method is the check's answer for this material, so the
+        // renderer's own shading method does not lower it again. That is what lets an
         // embedded device whose default is flat draw, say, Gouraud for the one material
         // the check planned higher.
-        if let Some(planned_tier) = planned_tier {
-            return match &self.profile {
-                Some(profile) => profile.tier_within_limit(planned_tier),
-                None => planned_tier,
+        if let Some(planned_shading_method) = planned_shading_method {
+            return match &self.config {
+                Some(config) => config.method_within_limit(planned_shading_method),
+                None => planned_shading_method,
             };
         }
-        match material.and_then(materials::softest_tier) {
-            Some(requested_tier) => {
-                let allowed_tier = match &self.profile {
-                    Some(profile) => profile.tier_within_limit(requested_tier),
-                    None => requested_tier,
+        match material.and_then(materials::softest_shading_method) {
+            Some(requested_shading_method) => {
+                let allowed_shading_method = match &self.config {
+                    Some(config) => config.method_within_limit(requested_shading_method),
+                    None => requested_shading_method,
                 };
-                self.tier.min(allowed_tier)
+                self.shading_method.min(allowed_shading_method)
             }
-            None => self.tier,
+            None => self.shading_method,
         }
     }
 
@@ -647,22 +647,22 @@ impl SceneRasterizer {
             // draw interprets and the slots a build-generated shader reads.
             let shader_asset = material.and_then(|material| assets.get(material.shader));
             // The shader the material names, when the translator generated code
-            // for it. The tiers finer than flat draw with it; a shader with no
+            // for it. The shading methods finer than flat draw with it; a shader with no
             // generated code draws flat instead.
             let shader = shader_asset.and_then(|shader| GeneratedShader::named(&shader.name));
-            // A material can name the cheapest tier it still looks right at, so
+            // A material can name the cheapest shading method it still looks right at, so
             // a plain colour is not shaded per pixel for nothing, and the plan a
-            // target produced names the tier it draws at. Either way it can only
+            // target produced names the shading method it draws at. Either way it can only
             // ask for less than the renderer gives: a request above the
-            // profile's limit is capped to it, and the renderer's own tier is
+            // config's limit is capped to it, and the renderer's own shading method is
             // the ceiling.
-            let tier = self.tier_of(material);
+            let shading_method = self.shading_method_of(material);
             // An edited built-in, or a project shader whose vertex stage is the
             // shared one, draws its own text. The shader's content version says
             // whether the text changed, and the program stays loaded for as long
             // as this instance is drawn.
             #[cfg(feature = "interpreter")]
-            let interpreted = match (tier == ShadingTier::Flat, material) {
+            let interpreted = match (shading_method == ShadingMethod::Flat, material) {
                 (false, Some(material)) => self.interpreters.program(
                     assets,
                     pill_renderer_api::AssetKey(pill_rendering::assets::asset_key(material.shader)),
@@ -684,7 +684,7 @@ impl SceneRasterizer {
                     }
                 }
             }
-            let shaded_shader = if tier == ShadingTier::Flat {
+            let shaded_shader = if shading_method == ShadingMethod::Flat {
                 None
             } else {
                 shader
@@ -696,7 +696,7 @@ impl SceneRasterizer {
             // The code the build generated for this shader, when the bundle
             // carried some and one of them names it. A generated project shader
             // draws from its own code, so it needs no interpreter.
-            let project_shader = if tier == ShadingTier::Flat {
+            let project_shader = if shading_method == ShadingMethod::Flat {
                 None
             } else {
                 shader_asset.and_then(|shader| {
@@ -722,9 +722,9 @@ impl SceneRasterizer {
             let draws_shader =
                 shaded_shader.is_some() || project_shader.is_some() || interpreted_any;
             // A material whose shader no generated code answers draws flat
-            // instead. The line is only worth writing when the tier asked for a
+            // instead. The line is only worth writing when the shading method asked for a
             // shader and nothing ran its text, and only once per material.
-            if !draws_shader && tier != ShadingTier::Flat {
+            if !draws_shader && shading_method != ShadingMethod::Flat {
                 let material_name = material
                     .map(|material| material.name.clone())
                     .unwrap_or_default();
@@ -732,7 +732,7 @@ impl SceneRasterizer {
                     warn!(
                         target: telemetry_target::RENDERING,
                         material = material_name.as_str(),
-                        tier = ?tier,
+                        shading_method = ?shading_method,
                         "material has no generated shader; drawing it flat"
                     );
                 }
@@ -781,10 +781,10 @@ impl SceneRasterizer {
                 let clip = [first_index, second_index, third_index]
                     .map(|index| self.clip_positions[index as usize]);
                 let shade = shade_face(world_corners, camera_position, lights);
-                // A tier finer than flat places each corner with the shader's
+                // A shading method finer than flat places each corner with the shader's
                 // own vertex stage and shades the triangle with its fragment
-                // stage: per corner for Gouraud, per pixel for the finest tier,
-                // while the flat tier shades the face once. A project shader is
+                // stage: per corner for Gouraud, per pixel for the finest shading method,
+                // while the flat shading method shades the face once. A project shader is
                 // placed by the shared default vertex stage, which every
                 // built-in also draws with.
                 if draws_shader {
@@ -875,7 +875,7 @@ impl SceneRasterizer {
                         cull,
                         depth_write,
                         shading,
-                        tier,
+                        shading_method,
                         &draw,
                     ) > 0;
                     continue;
@@ -950,7 +950,7 @@ impl SceneRasterizer {
             CullMode::None,
             false,
             shaded::Shading::generated(shader),
-            ShadingTier::PerPixel,
+            ShadingMethod::PerPixel,
             draw,
         );
         // The triangle covers the picture, so the loop visits exactly the pixels
@@ -1139,13 +1139,13 @@ impl SceneRasterizer {
         // the texture and its pixels cover some part of the screen, so the ratio
         // says how many texels a pixel covers. A triangle seen from far away
         // covers more texels per pixel and so reads a coarser level. A bilinear
-        // profile reads that level; a profile that filters nearest stays at the
+        // config reads that level; a config that filters nearest stays at the
         // base level, because a coarse level would only make its steps bigger.
         let bilinear = texture.is_some_and(|texture| texture.levels() > 1)
             && self
-                .profile
+                .config
                 .as_ref()
-                .is_some_and(|profile| profile.filtering == Filtering::Bilinear);
+                .is_some_and(|config| config.filtering == Filtering::Bilinear);
         let mip_level = match (texture, bilinear) {
             (Some(texture), true) => mip_level_of([first, second, third], area, texture),
             _ => 0,

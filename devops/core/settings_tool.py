@@ -14,8 +14,8 @@ DESCRIPTION
 
       * `resolve` - every value with the source it came from, plus the embedded device config,
         triple, chip and renderer the build is for;
-      * `profile` - the render profile that build draws with, as JSON in the
-        profile's own shape, which the bundle writes out and the capability
+      * `software_renderer_config` - the software renderer config that build draws with, as JSON in the
+        config's own shape, which the bundle writes out and the capability
         check reads.
 
     Both take the project folder and, for a build, the target spelled
@@ -23,7 +23,7 @@ DESCRIPTION
     shared settings.
 
 USAGE
-  from core.settings_tool import render_profile, resolve_build
+  from core.settings_tool import software_renderer_config, resolve_build
 
   resolved = resolve_build(root, project_root, "embedded_device.esp32_c6")
   resolved["chip"]        # "esp32c6", from the embedded device config's `embedded_device.yaml`
@@ -115,19 +115,19 @@ def resolve_build(
     return json.loads(run_settings_tool(arguments, root))
 
 
-def render_profile(
+def software_renderer_config(
     root: Path,
     project_root: Path,
     build_target: str,
     read_local: bool = False,
 ) -> str:
-    """The render profile one embedded device build draws with, as JSON text.
+    """The software renderer config one embedded device build draws with, as JSON text.
 
     Raises ValueError when the build names no embedded device config: a host build has no
-    profile, and a caller that asked for one has chosen the wrong build.
+    config, and a caller that asked for one has chosen the wrong build.
     """
     arguments = [
-        "profile",
+        "software_renderer_config",
         "--project",
         str(project_root),
         *build_target_arguments(build_target, read_local),

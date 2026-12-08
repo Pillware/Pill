@@ -98,8 +98,8 @@ fn a_refused_requirement_exits_non_zero_and_writes_the_plan() {
     let (exit_code, stdout, plan_text) = project.check("embedded_device.esp32_c6");
 
     assert!(
-        stdout.contains("target embedded_device.esp32_c6 (profile esp32_c6_devkitc_1_n8)"),
-        "the report names the target and its profile: {stdout}"
+        stdout.contains("target embedded_device.esp32_c6 (config esp32_c6_devkitc_1_n8)"),
+        "the report names the target and its config: {stdout}"
     );
     assert!(
         stdout.contains("res/bloom.render_pass"),

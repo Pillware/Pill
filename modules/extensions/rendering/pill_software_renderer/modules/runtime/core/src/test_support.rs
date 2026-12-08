@@ -1,11 +1,11 @@
-//! Test-only fixtures: the profiles the renderer's tests draw under.
+//! Test-only fixtures: the configs the renderer's tests draw under.
 //!
 //! # Responsibilities
 //!
-//! - Provide one profile for each embedded device config shape the renderer must handle: an
+//! - Provide one config for each embedded device config shape the renderer must handle: an
 //!   embedded device that can barely draw, one with a floating point unit, and
 //!   one with PSRAM.
-//! - Provide [`desktop_reference`], a profile with every shading tier, every
+//! - Provide [`desktop_reference`], a config with every shading method, every
 //!   pass kind and no measured budget, so a test can exercise the renderer
 //!   without the embedded device's limits getting in the way.
 //!
@@ -15,12 +15,12 @@
 //! because an embedded device is what they describe. The desktop reference belongs to no embedded device: no
 //! embedded device config folder carries it and no build ships it, so it lives here
 //! beside the tests that need a target that refuses nothing. Its numbers allow
-//! every shading tier, every pass kind and an offscreen target in either format.
+//! every shading method, every pass kind and an offscreen target in either format.
 
 // External crates
-use pill_software_renderer_profile::{
-    DoubleBuffering, Filtering, OffscreenFormat, OffscreenMemory, RenderProfile, ShaderFeatures,
-    ShadingTier, SkyboxSupport,
+use pill_software_renderer_config::{
+    DoubleBuffering, Filtering, OffscreenFormat, OffscreenMemory, ShaderFeatures, ShadingMethod,
+    SkyboxSupport, SoftwareRendererConfig,
 };
 
 // =============================================================================
@@ -33,11 +33,11 @@ use pill_software_renderer_profile::{
 /// The narrow embedded device describes one shape the renderer must handle, the one that
 /// can barely draw. Its numbers are round on purpose, because what a real embedded device
 /// draws with lives in its own `pill_software_renderer.yaml`, not in a test.
-pub(crate) fn narrow_profile() -> RenderProfile {
-    RenderProfile {
+pub(crate) fn narrow_config() -> SoftwareRendererConfig {
+    SoftwareRendererConfig {
         name: "narrow".to_string(),
-        tiers: vec![ShadingTier::Flat, ShadingTier::Gouraud],
-        default_tier: ShadingTier::Flat,
+        shading_methods: vec![ShadingMethod::Flat, ShadingMethod::Gouraud],
+        default_shading_method: ShadingMethod::Flat,
         pass_kinds: vec![pill_renderer_api::frame::PassKind::Geometry],
         fullscreen_downscale_at_least: 1,
         offscreen_formats: Vec::new(),
@@ -59,28 +59,28 @@ pub(crate) fn narrow_profile() -> RenderProfile {
     }
 }
 
-/// The narrow embedded device plus a floating point unit: every shading tier, bilinear
+/// The narrow embedded device plus a floating point unit: every shading method, bilinear
 /// filtering, a second framebuffer in horizontal strips of internal RAM, and no
 /// measured budget.
-pub(crate) fn floating_point_profile() -> RenderProfile {
-    RenderProfile {
+pub(crate) fn floating_point_config() -> SoftwareRendererConfig {
+    SoftwareRendererConfig {
         name: "floating_point".to_string(),
-        tiers: ShadingTier::ALL.to_vec(),
-        default_tier: ShadingTier::Gouraud,
+        shading_methods: ShadingMethod::ALL.to_vec(),
+        default_shading_method: ShadingMethod::Gouraud,
         filtering: Filtering::Bilinear,
         double_buffering: DoubleBuffering::InternalStrips,
         ram_budget_bytes: None,
         texture_ram_budget_bytes: None,
         surface_budget_bytes: None,
-        ..narrow_profile()
+        ..narrow_config()
     }
 }
 
 /// An embedded device with PSRAM: an RGBA8 offscreen target in PSRAM, a second framebuffer
 /// there, mipmaps, cubemaps, and the three shader features (derivatives, discard
 /// and storage buffers).
-pub(crate) fn psram_profile() -> RenderProfile {
-    RenderProfile {
+pub(crate) fn psram_config() -> SoftwareRendererConfig {
+    SoftwareRendererConfig {
         name: "psram".to_string(),
         pass_kinds: vec![
             pill_renderer_api::frame::PassKind::Geometry,
@@ -99,22 +99,22 @@ pub(crate) fn psram_profile() -> RenderProfile {
             discard: true,
             storage_buffers: true,
         },
-        ..floating_point_profile()
+        ..floating_point_config()
     }
 }
 
-/// The desktop's processor renderer: every shading tier, every pass kind, an
+/// The desktop's processor renderer: every shading method, every pass kind, an
 /// offscreen target in either format, and the widest surface the renderer
 /// targets.
 ///
 /// It draws on one thread and does no ray tracing, so it serves as a preview of
 /// the target device and as a reference for image comparisons, not as a desktop
 /// renderer to ship.
-pub(crate) fn desktop_reference() -> RenderProfile {
-    RenderProfile {
+pub(crate) fn desktop_reference() -> SoftwareRendererConfig {
+    SoftwareRendererConfig {
         name: "desktop_reference".to_string(),
-        tiers: ShadingTier::ALL.to_vec(),
-        default_tier: ShadingTier::PerPixel,
+        shading_methods: ShadingMethod::ALL.to_vec(),
+        default_shading_method: ShadingMethod::PerPixel,
         pass_kinds: vec![
             pill_renderer_api::frame::PassKind::Geometry,
             pill_renderer_api::frame::PassKind::Fullscreen,

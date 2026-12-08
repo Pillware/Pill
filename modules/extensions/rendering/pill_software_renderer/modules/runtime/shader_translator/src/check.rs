@@ -9,7 +9,7 @@
 //!   needs naga, which is why it cannot live in the build tooling.
 //! - Read one build target's limits out of the project's settings
 //!   ([`target_limits`]), so the check CLI and any other caller resolve the
-//!   same profile the build ships.
+//!   same config the build ships.
 //!
 //! # Design
 //!
@@ -34,10 +34,10 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use pill_engine::BuildTargetId;
 use pill_renderer_api::frame::PassKind;
 use pill_settings::index::SettingsIndex;
-use pill_settings::resolve::{profile_json, resolve_project, ResolveRequest};
-use pill_software_renderer_profile::{
-    Fallback, MaterialRequirement, OffscreenFormat, OffscreenTarget, PassRequirement,
-    RenderProfile, Requirement, ShaderFeatures, ShadingTier, TargetLimits, UnsupportedPolicy,
+use pill_settings::resolve::{resolve_project, software_renderer_config_json, ResolveRequest};
+use pill_software_renderer_config::{
+    Fallback, MaterialRequirement, OffscreenFormat, OffscreenTarget, PassRequirement, Requirement,
+    ShaderFeatures, ShadingMethod, SoftwareRendererConfig, TargetLimits, UnsupportedPolicy,
 };
 
 /// The name of the renderer module whose settings this check reads.
@@ -245,22 +245,24 @@ fn scan_material(
             scan.shaders.push(shader.source_path.clone());
         }
     }
-    let tier = asset
+    let shading_method = asset
         .and_then(|asset| asset.get("parameters"))
-        .and_then(|parameters| parameters.get("software_tier"))
+        .and_then(|parameters| parameters.get("software_shading_method"))
         .and_then(|tagged_value| tagged_value.get("Scalar"))
         .and_then(|tagged_value| tagged_value.as_f64())
-        .and_then(|tier_index| {
-            if tier_index < 0.0 {
+        .and_then(|shading_method_index| {
+            if shading_method_index < 0.0 {
                 None
             } else {
-                ShadingTier::ALL.get(tier_index as usize).copied()
+                ShadingMethod::ALL
+                    .get(shading_method_index as usize)
+                    .copied()
             }
         });
     scan.requirements
         .push(Requirement::Material(MaterialRequirement {
             asset: to_project_relative_path(assets_directory, path),
-            tier,
+            shading_method,
             shader_features: features,
             project_shader: shader.is_some(),
             shader: shader.map(|shader| shader.source_path.clone()),
@@ -410,18 +412,18 @@ fn contains_kill(statement: &naga::Statement) -> bool {
 pub struct TargetDefinition {
     /// The name the project gave it.
     pub name: String,
-    /// The profile it draws with.
-    pub profile: RenderProfile,
+    /// The config it draws with.
+    pub config: SoftwareRendererConfig,
     /// The fallbacks it accepts beyond the defaults.
     pub accept_fallbacks: Vec<Fallback>,
-    /// What it does with a requirement its profile cannot meet.
+    /// What it does with a requirement its config cannot meet.
     pub on_unsupported: UnsupportedPolicy,
 }
 
 impl TargetDefinition {
     /// The limits the check reads.
     pub fn limits(&self) -> TargetLimits {
-        TargetLimits::new(self.profile.clone())
+        TargetLimits::new(self.config.clone())
             .accepting(self.accept_fallbacks.clone())
             .with_policy(self.on_unsupported)
     }
@@ -429,16 +431,16 @@ impl TargetDefinition {
 
 impl fmt::Display for TargetDefinition {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} ({})", self.name, self.profile.name)
+        write!(formatter, "{} ({})", self.name, self.config.name)
     }
 }
 
 /// Reads the build target `target_name` as the project's settings resolve it.
 ///
 /// The project's settings are resolved in one place, `pill_settings`, which the
-/// shipping tools read too. So the profile this check draws with is the profile
+/// shipping tools read too. So the config this check draws with is the config
 /// the bundle carries, and the build, the editor and the device cannot disagree
-/// about a number. By the time the profile arrives, the embedded device config's values, the
+/// about a number. By the time the config arrives, the embedded device config's values, the
 /// target's own and the project's have already been applied.
 ///
 /// # Errors
@@ -460,8 +462,9 @@ pub fn target_limits(project_root: &Path, target_name: &str) -> Result<TargetDef
             read_local: false,
         },
     )?;
-    let profile: RenderProfile = serde_json::from_str(&profile_json(&resolution)?)
-        .map_err(|error| format!("the resolved render profile does not read: {error}"))?;
+    let config: SoftwareRendererConfig =
+        serde_json::from_str(&software_renderer_config_json(&resolution)?)
+            .map_err(|error| format!("the resolved render config does not read: {error}"))?;
     let accept_fallbacks = resolution
         .settings
         .list(SOFTWARE_RENDERER_MODULE, "accept_fallbacks")
@@ -484,7 +487,7 @@ pub fn target_limits(project_root: &Path, target_name: &str) -> Result<TargetDef
         };
     Ok(TargetDefinition {
         name: target_name.to_string(),
-        profile,
+        config,
         accept_fallbacks,
         on_unsupported,
     })
@@ -552,13 +555,13 @@ mod tests {
     }
 
     /// A material whose shader is the guid it names.
-    fn material(shader: &str, tier: Option<f32>) -> String {
-        let tier_field = match tier {
-            Some(position) => format!("    software_tier:\n      Scalar: {position}\n"),
+    fn material(shader: &str, shading_method: Option<f32>) -> String {
+        let shading_method_field = match shading_method {
+            Some(position) => format!("    software_shading_method:\n      Scalar: {position}\n"),
             None => String::new(),
         };
         format!(
-            "format_version: 1\nasset_type: pill_rendering::Material\nguid: aaaa\nasset:\n  shader: {shader}\n  textures: {{}}\n  parameters:\n{tier_field}"
+            "format_version: 1\nasset_type: pill_rendering::Material\nguid: aaaa\nasset:\n  shader: {shader}\n  textures: {{}}\n  parameters:\n{shading_method_field}"
         )
     }
 
@@ -586,10 +589,10 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 ";
 
-    /// A material scans into one requirement that names its shader, the tier it
+    /// A material scans into one requirement that names its shader, the shading method it
     /// asks for, and what that shader needs from the hardware.
     #[test]
-    fn a_material_scans_into_its_shader_and_its_tier() {
+    fn a_material_scans_into_its_shader_and_its_shading_method() {
         let project = Project::new(
             "material",
             &[
@@ -612,7 +615,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             panic!("one material, found {:?}", scan.requirements);
         };
         assert_eq!(material.asset, "res/materials/painted.material");
-        assert_eq!(material.tier, Some(ShadingTier::PerPixel));
+        assert_eq!(material.shading_method, Some(ShadingMethod::PerPixel));
         assert!(material.project_shader);
         assert_eq!(
             material.shader.as_deref(),
@@ -705,7 +708,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         );
     }
 
-    /// The shader analysis reports exactly the three features the profile
+    /// The shader analysis reports exactly the three features the config
     /// vocabulary covers.
     #[test]
     fn a_shader_reports_the_features_a_target_must_have() {
@@ -732,7 +735,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     }
 
     /// A build resolves from its embedded device config plus the values its own overlay sets, so
-    /// the profile the check reads is the one the bundle carries.
+    /// the config the check reads is the one the bundle carries.
     #[test]
     fn a_target_resolves_from_its_embedded_device_config_and_its_own_values() {
         let project = Project::new(
@@ -743,25 +746,25 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
                  build_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6:\n\
                  \x20       device:\n          embedded_device: xiao_esp32c6\n\
                  \x20       modules:\n          pill_software_renderer:\n\
-                 \x20           default_tier: gouraud\n\
+                 \x20           default_shading_method: gouraud\n\
                  \x20           max_resolution: [160, 120]\n\
-                 \x20           accept_fallbacks: [tier_capped]\n\
+                 \x20           accept_fallbacks: [shading_method_capped]\n\
                  \x20           on_unsupported: refuse\n",
             )],
         );
 
         let target =
             target_limits(&project.root, "embedded_device.esp32_c6").expect("the declared build");
-        assert_eq!(target.profile.max_resolution, (160, 120));
-        assert_eq!(target.profile.default_tier, ShadingTier::Gouraud);
+        assert_eq!(target.config.max_resolution, (160, 120));
+        assert_eq!(target.config.default_shading_method, ShadingMethod::Gouraud);
         assert_eq!(
-            target.profile.ram_budget_bytes,
+            target.config.ram_budget_bytes,
             Some(16_544),
-            "the embedded device config's own measurement is the profile's"
+            "the embedded device config's own measurement is the config's"
         );
-        assert_eq!(target.accept_fallbacks, [Fallback::TierCapped]);
+        assert_eq!(target.accept_fallbacks, [Fallback::ShadingMethodCapped]);
         assert_eq!(target.on_unsupported, UnsupportedPolicy::Refuse);
-        assert_eq!(target.profile.name, "xiao_esp32c6");
+        assert_eq!(target.config.name, "xiao_esp32c6");
     }
 
     /// A build the project does not declare is refused, and the message names

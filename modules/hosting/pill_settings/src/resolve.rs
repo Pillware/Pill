@@ -342,23 +342,24 @@ pub fn renderer_serves_embedded(settings_index: &SettingsIndex, renderer_name: &
         .is_some_and(|target| target.contains("espidf"))
 }
 
-/// Returns the render profile of one embedded device build, as JSON.
+/// Returns the software renderer config of one embedded device build, as JSON.
 ///
-/// The JSON uses the profile's own field names, so no setting name has to be
-/// translated into a profile field a second time. The resolver has already
+/// The JSON uses the config's own field names, so no setting name has to be
+/// translated into a config field a second time. The resolver has already
 /// applied the embedded device config, the target's own limits and the project, so this function
-/// only reports the result. The shape is the one the shipping bundle's profile
+/// only reports the result. The shape is the one the shipping bundle's config
 /// literal and the capability check read.
 ///
 /// # Errors
 ///
 /// Returns a message when the build names no embedded device config (a host build has no
-/// profile), or when the resolved `pill_software_renderer.max_resolution` does
+/// config), or when the resolved `pill_software_renderer.max_resolution` does
 /// not hold exactly two whole numbers.
-pub fn profile_json(resolution: &Resolution) -> Result<String, String> {
+pub fn software_renderer_config_json(resolution: &Resolution) -> Result<String, String> {
     let Some(embedded_device_config_name) = &resolution.embedded_device else {
         return Err(
-            "this build names no embedded device config, so it has no render profile".to_string(),
+            "this build names no embedded device config, so it has no software renderer config"
+                .to_string(),
         );
     };
     let resolved_settings = &resolution.settings;
@@ -385,10 +386,10 @@ pub fn profile_json(resolution: &Resolution) -> Result<String, String> {
             .and_then(|value| value.as_bool())
             .unwrap_or(false)
     };
-    let profile_document = serde_json::json!({
+    let config_document = serde_json::json!({
         "name": embedded_device_config_name,
-        "tiers": texts(resolved_settings, module, "tiers"),
-        "default_tier": text(resolved_settings, module, "default_tier"),
+        "shading_methods": texts(resolved_settings, module, "shading_methods"),
+        "default_shading_method": text(resolved_settings, module, "default_shading_method"),
         "pass_kinds": texts(resolved_settings, module, "pass_kinds"),
         "fullscreen_downscale_at_least": integer(resolved_settings, module, "fullscreen_downscale_at_least"),
         "offscreen_formats": texts(resolved_settings, module, "offscreen_formats"),
@@ -412,7 +413,7 @@ pub fn profile_json(resolution: &Resolution) -> Result<String, String> {
         "max_resolution": [width, height],
         "ray_tracing": boolean(resolved_settings, module, "ray_tracing"),
     });
-    serde_json::to_string_pretty(&profile_document).map_err(|error| error.to_string())
+    serde_json::to_string_pretty(&config_document).map_err(|error| error.to_string())
 }
 
 /// A text setting's value.
@@ -430,7 +431,7 @@ fn boolean(resolved_settings: &ResolvedSettings, module: &str, path: &str) -> bo
     resolved_settings.boolean(module, path, false)
 }
 
-/// A list setting's items, each as the text a profile spells it with.
+/// A list setting's items, each as the text a config spells it with.
 fn texts(resolved_settings: &ResolvedSettings, module: &str, path: &str) -> Vec<String> {
     resolved_settings
         .list(module, path)
@@ -564,20 +565,20 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_is_the_shape_the_bundle_and_the_check_read() {
+    fn the_config_is_the_shape_the_bundle_and_the_check_read() {
         let repository_root = root();
         let settings_index =
             crate::index::SettingsIndex::read(&repository_root).expect("the checkout reads");
         let project_directory =
-            std::env::temp_dir().join(format!("pill-settings-profile-{}", std::process::id()));
+            std::env::temp_dir().join(format!("pill-settings-config-{}", std::process::id()));
         let target = BuildTargetId::parse("embedded_device.esp32_c6_gouraud").expect("a spelling");
         std::fs::create_dir_all(&project_directory).expect("the temporary project");
         std::fs::write(
             project_directory.join(PROJECT_SETTINGS_FILE),
-            "name: \"Profile probe\"\n\nmodules:\n  pill_software_renderer:\n    enabled: true\n\n\
+            "name: \"Config probe\"\n\nmodules:\n  pill_software_renderer:\n    enabled: true\n\n\
              build_target_overrides:\n  embedded_device:\n    general:\n      device:\n        \
              embedded_device: esp32_c6_devkitc_1_n8\n    targets:\n      esp32_c6_gouraud:\n        modules:\n          \
-             pill_software_renderer:\n            default_tier: gouraud\n            \
+             pill_software_renderer:\n            default_shading_method: gouraud\n            \
              max_resolution: [240, 280]\n",
         )
         .expect("the temporary project settings");
@@ -591,28 +592,22 @@ mod tests {
             },
         )
         .expect("the probe resolves");
-        let profile = profile_json(&resolution).expect("the build has a profile");
+        let config = software_renderer_config_json(&resolution).expect("the build has a config");
         std::fs::remove_dir_all(&project_directory).ok();
-        let profile_value: serde_json::Value =
-            serde_json::from_str(&profile).expect("the profile is JSON");
-        let profile_object = profile_value
-            .as_object()
-            .expect("the profile is one object");
+        let config_value: serde_json::Value =
+            serde_json::from_str(&config).expect("the config is JSON");
+        let config_object = config_value.as_object().expect("the config is one object");
+        assert_eq!(config_object.len(), 21, "every config field is written out");
+        assert_eq!(config_value["name"], "esp32_c6_devkitc_1_n8");
+        assert_eq!(config_value["default_shading_method"], "gouraud");
         assert_eq!(
-            profile_object.len(),
-            21,
-            "every profile field is written out"
-        );
-        assert_eq!(profile_value["name"], "esp32_c6_devkitc_1_n8");
-        assert_eq!(profile_value["default_tier"], "gouraud");
-        assert_eq!(
-            profile_value["max_resolution"],
+            config_value["max_resolution"],
             serde_json::json!([240, 280])
         );
-        assert_eq!(profile_value["flash_use_limit_permille"], 900);
-        assert_eq!(profile_value["ram_budget_bytes"], 16544);
+        assert_eq!(config_value["flash_use_limit_permille"], 900);
+        assert_eq!(config_value["ram_budget_bytes"], 16544);
         assert_eq!(
-            profile_value["tiers"],
+            config_value["shading_methods"],
             serde_json::json!(["flat", "gouraud"])
         );
     }

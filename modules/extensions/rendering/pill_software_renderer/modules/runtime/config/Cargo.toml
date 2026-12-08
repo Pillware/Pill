@@ -1,0 +1,19 @@
+[package]
+name = "pill_software_renderer_config"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
+
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# A test checks that a resolved plan survives the JSON a bundle carries.
+serde_json = "1"

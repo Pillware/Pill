@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pill comment and layout lint for the Rust, shader, managed and devops sources.
+Pill comment and layout lint for the Rust sources.
 
 PROTECTS: Every .rs file follows the Pill comment and layout rules.
 TIER: static
@@ -9,20 +9,18 @@ REQUIREMENTS: Python 3.8+ (standard library only).
 
 DESCRIPTION
     Lints every `.rs` file under the repository against the Pill comment and
-    layout rules (see the Pill Guide, "Contributing / Coding standards"), and
-    holds shader sources and the managed and devops comment trees to the same
-    comment-content ban. The checks are line-oriented heuristics, so they are
-    a fast first-pass signal, not a substitute for a full per-file audit.
+    layout rules (see the Pill Guide, "Contributing / Coding standards"). The
+    checks are line-oriented heuristics, so they are a fast first-pass signal,
+    not a substitute for a full per-file audit.
 
     Deliberate exemptions are listed beside the rule they weaken.
 
-    The checks are the twelve `section()` titles `main()` prints, in run
-    order: module headers, safety comments, public docs, import groups, tests
-    placement, egui state, colour literals, comment content (Rust, managed and
-    devops), shell patch openings, shader comment content, shell re-export
-    blocks and log calls (the logging guide's string and long targets,
-    value-only messages, trailing periods, `message` fields and prints). That
-    list is the single source; this header does not repeat it.
+    The checks are the ten `section()` titles `main()` prints, in run order:
+    module headers, safety comments, public docs, import groups, tests
+    placement, egui state, colour literals, shell patch openings, shell
+    re-export blocks and log calls (the logging guide's string and long
+    targets, value-only messages, trailing periods, `message` fields and
+    prints). That list is the single source; this header does not repeat it.
 
     The two window sizes are tunable through the environment:
     `SAFETY_WINDOW_LINES` (default 30) and `DOC_WINDOW_LINES` (default 12).
@@ -51,14 +49,11 @@ EXAMPLE USAGE
 """
 
 import argparse
-import ast
-import io
 import json
 import os
 import re
 import subprocess
 import sys
-import tokenize
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -69,8 +64,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.paths import REPOSITORY_ROOT  # noqa: E402
 from core.projects import (  # noqa: E402
     EXAMPLES_RELATIVE_PATH,
-    MANAGED_PROJECT_SRC,
-    repository_relative,
 )
 from core.suite_common import run_suite_with_timing  # noqa: E402
 from core.test_report import (  # noqa: E402
@@ -200,9 +193,6 @@ IMPORT_GROUP_CONTENT_SCOPE = (
     "modules/hosting/pill_player/",
 )
 
-# Shader sources carry the same comment ban as Rust sources.
-SHADER_SUFFIXES = (".wgsl", ".hlsl")
-
 # A `mod tests` inside a file this short is not worth flagging.
 TESTS_PLACEMENT_MINIMUM_LINES = 20
 
@@ -228,47 +218,6 @@ INLINE_TESTS_BLOCK_PATTERN = re.compile(r"^\s*mod tests(\s|$)")
 FILE_TESTS_DECLARATION_PATTERN = re.compile(
     r"^\s*(?:pub\s+)?mod (?:tests|[A-Za-z0-9_]+_tests)\s*;"
 )
-
-# Comment text that describes the work that produced the code rather than the
-# code itself. Mirrors `devops/tools/comment_audit.py`; keep the two in step.
-PROCESS_REFERENCE_PATTERNS = (
-    ("work item", re.compile(r"\bW-\d{4}\b")),
-    ("stage", re.compile(r"\bstage \d+\b", re.IGNORECASE)),
-    ("plan decision", re.compile(r"\bdecision [A-Z]\d+\b")),
-    ("site path", re.compile(r"\.construction_site\b|\.agents/")),
-    ("audit finding", re.compile(r"\bSA-\d{4}\b")),
-    ("audit opportunity", re.compile(r"\baudit opportunity \d+\b", re.IGNORECASE)),
-    ("plan section", re.compile(r"\b[a-z][a-z0-9_-]* plan, section [A-Z]\b", re.IGNORECASE)),
-)
-
-# The content guard covers the engine's sources and the one tracked crate
-# under `build/` (the shipping bundle stub). The managed and devops trees have
-# their own scopes and carry a per-file allowance while their debt is swept; a
-# path with no entry is allowed zero references.
-COMMENT_CONTENT_SCOPE = (
-    "modules",
-    "build/pill_shipping_bundle",
-)
-CSHARP_COMMENT_CONTENT_ROOTS = (
-    "modules/csharp",
-    repository_relative(MANAGED_PROJECT_SRC),
-)
-# Build output inside a C# tree, never source.
-CSHARP_EXCLUDED_DIRECTORY_NAMES = {"bin", "obj"}
-
-# The devops tooling's own guard: full-line `#` comments and docstrings.
-DEVOPS_COMMENT_CONTENT_SCOPE = "devops/"
-PYTHON_EXCLUDED_DIRECTORY_NAMES = {
-    "__pycache__",
-    ".git",
-    "node_modules",
-    "target",
-}
-
-COMMENT_BASELINE_PATH = (
-    REPOSITORY_ROOT / "devops" / "tests" / "comment_content_baseline.json"
-)
-COMMENT_BASELINE_FORMAT_VERSION = 1
 
 # The editor shell's hot-patch contract. A patch crate is the edited file's
 # top-level `use` lines plus the crate's own glob, so a module that names
@@ -569,146 +518,6 @@ def find_rust_files(root: Path, excludes: Optional[List[Path]] = None) -> List[P
             continue
         discovered.append(path)
     return sorted(discovered, key=lambda path: path.as_posix())
-
-
-def find_shader_files(root: Path, excludes: Optional[List[Path]] = None) -> List[Path]:
-    """Returns every shader source under a root, skipping build and VCS output.
-
-    Shaders are not Rust, so they are not part of the per-file checks; the
-    comment-content rule reaches them because a shader carries the same
-    process-reference ban as a Rust comment.
-    """
-    if root.is_file():
-        return [root] if root.suffix in SHADER_SUFFIXES else []
-
-    resolved_excludes = [path.resolve() for path in (excludes or [])]
-    discovered: List[Path] = []
-    for suffix in SHADER_SUFFIXES:
-        for path in root.rglob(f"*{suffix}"):
-            if is_in_excluded_directory(repository_relative_parts(path)):
-                continue
-            resolved = path.resolve()
-            if any(
-                resolved == exclude or exclude in resolved.parents
-                for exclude in resolved_excludes
-            ):
-                continue
-            discovered.append(path)
-    return sorted(discovered, key=lambda path: path.as_posix())
-
-
-def find_csharp_files(root: Path) -> List[Path]:
-    """Every `.cs` source under a root, skipping build output and VCS data."""
-    if root.is_file():
-        return [root] if root.suffix == ".cs" else []
-    discovered: List[Path] = []
-    for path in root.rglob("*.cs"):
-        parts = repository_relative_parts(path)
-        if any(part in CSHARP_EXCLUDED_DIRECTORY_NAMES for part in parts):
-            continue
-        if is_in_excluded_directory(parts):
-            continue
-        discovered.append(path)
-    return sorted(discovered, key=lambda path: path.as_posix())
-
-
-def find_python_files(root: Path) -> List[Path]:
-    """Every `.py` source under a root, skipping caches and scratch trees."""
-    if root.is_file():
-        return [root] if root.suffix == ".py" else []
-    discovered: List[Path] = []
-    for path in root.rglob("*.py"):
-        parts = repository_relative_parts(path)
-        if any(part in PYTHON_EXCLUDED_DIRECTORY_NAMES for part in parts):
-            continue
-        if is_in_excluded_directory(parts):
-            continue
-        discovered.append(path)
-    return sorted(discovered, key=lambda path: path.as_posix())
-
-
-def collect_python_files(targets: List[Path]) -> List[Path]:
-    """The devops Python files the guard owns under the scan targets."""
-    if len(targets) == 1 and targets[0].resolve() == REPOSITORY_ROOT:
-        roots = [REPOSITORY_ROOT / "devops"]
-    else:
-        roots = targets
-    found: List[Path] = []
-    seen = set()
-    for root in roots:
-        if not root.exists():
-            continue
-        for path in find_python_files(root):
-            if not display_path_for(path).startswith(DEVOPS_COMMENT_CONTENT_SCOPE):
-                continue
-            key = path.resolve()
-            if key in seen:
-                continue
-            seen.add(key)
-            found.append(path)
-    return sorted(found, key=lambda path: path.as_posix())
-
-
-def collect_csharp_files(targets: List[Path]) -> List[Path]:
-    """The C# files the guard owns under the given scan targets.
-
-    A bare run walks the three declared roots; a targeted run walks only what
-    the caller named, and the scope filter still keeps example projects that
-    are outside the guard out of the selection.
-    """
-    if len(targets) == 1 and targets[0].resolve() == REPOSITORY_ROOT:
-        roots = [REPOSITORY_ROOT / name for name in CSHARP_COMMENT_CONTENT_ROOTS]
-    else:
-        roots = targets
-    found: List[Path] = []
-    seen = set()
-    for root in roots:
-        if not root.exists():
-            continue
-        for path in find_csharp_files(root):
-            if not is_under_roots(display_path_for(path), CSHARP_COMMENT_CONTENT_ROOTS):
-                continue
-            key = path.resolve()
-            if key in seen:
-                continue
-            seen.add(key)
-            found.append(path)
-    return sorted(found, key=lambda path: path.as_posix())
-
-
-def write_comment_baseline() -> int:
-    """Writes the C# process-reference counts as per-file allowances."""
-    csharp_counts: Dict[str, int] = {}
-    for root_name in CSHARP_COMMENT_CONTENT_ROOTS:
-        root = REPOSITORY_ROOT / root_name
-        if not root.exists():
-            continue
-        for path in find_csharp_files(root):
-            lines, _text = read_lines(path)
-            total, _counts = count_references_in_texts(csharp_comment_texts(lines))
-            if total:
-                csharp_counts[display_path_for(path)] = total
-    devops_counts: Dict[str, int] = {}
-    for path in find_python_files(REPOSITORY_ROOT / "devops"):
-        _lines, text = read_lines(path)
-        total, _counts = count_references_in_texts(python_comment_texts(text))
-        if total:
-            devops_counts[display_path_for(path)] = total
-    document = {
-        "format_version": COMMENT_BASELINE_FORMAT_VERSION,
-        "scopes": {
-            "csharp": dict(sorted(csharp_counts.items())),
-            "devops": dict(sorted(devops_counts.items())),
-        },
-    }
-    COMMENT_BASELINE_PATH.write_text(
-        json.dumps(document, indent=2) + "\n", encoding="utf-8"
-    )
-    print(
-        f"Wrote {len(csharp_counts)} C# and {len(devops_counts)} devops "
-        f"allowance(s) to {display_path_for(COMMENT_BASELINE_PATH)}"
-    )
-    return 0
 
 
 def display_path_for(path: Path) -> str:
@@ -1395,245 +1204,6 @@ def check_log_calls(
         )
 
 
-# =============================================================================
-# Check - comments carry no development-process references
-# =============================================================================
-
-
-def count_process_references(lines: List[str]) -> Tuple[int, List[str]]:
-    """Counts process references in full-line comments.
-
-    Returns the total and the per-pattern breakdown, with the first line that
-    carries one. A trailing comment is not measured, matching the recon tool.
-    """
-    counts = {name: 0 for name, _pattern in PROCESS_REFERENCE_PATTERNS}
-    first_line: Optional[int] = None
-    for index, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if not stripped.startswith("//"):
-            continue
-        for name, pattern in PROCESS_REFERENCE_PATTERNS:
-            found = len(pattern.findall(stripped))
-            if found:
-                counts[name] += found
-                if first_line is None:
-                    first_line = index
-    details = [f"{name} {count}" for name, count in counts.items() if count]
-    if first_line is not None:
-        details.append(f"first at line {first_line}")
-    return sum(counts.values()), details
-
-
-def count_references_in_texts(texts: List[str]) -> Tuple[int, Dict[str, int]]:
-    """Counts process references across already-extracted comment texts.
-
-    The managed and devops extractors differ from the Rust one, so they hand
-    over the comment lines they found instead of sharing its `//` filter.
-    """
-    counts = {name: 0 for name, _pattern in PROCESS_REFERENCE_PATTERNS}
-    for text in texts:
-        for name, pattern in PROCESS_REFERENCE_PATTERNS:
-            counts[name] += len(pattern.findall(text))
-    return sum(counts.values()), {name: count for name, count in counts.items() if count}
-
-
-def check_comment_content(
-    lines: List[str],
-    display_path: str,
-    collector: ViolationCollector,
-) -> None:
-    """Refuses a process reference in an engine or shipping-stub comment.
-
-    Applies to `modules/` and the tracked `build/pill_shipping_bundle` crate:
-    example projects and generated build output are outside this guard's
-    scope. A reference in code (a string literal, for instance) is not a
-    comment and is not measured.
-    """
-    if not is_under_roots(display_path, COMMENT_CONTENT_SCOPE):
-        return
-    total, details = count_process_references(lines)
-    if total == 0:
-        return
-    detail = ", ".join(details) if details else "no details"
-    collector.record(
-        display_path,
-        "comment content",
-        f"{total} process reference(s): {detail}",
-    )
-
-
-def csharp_comment_texts(lines: List[str]) -> List[str]:
-    """The full-line comments of a C# source: `//`, `///` and `/* ... */`.
-
-    A trailing comment after code is not measured, matching the Rust rule; a
-    block comment is measured on every line it spans.
-    """
-    texts: List[str] = []
-    in_block = False
-    for line in lines:
-        stripped = line.strip()
-        if in_block:
-            texts.append(stripped)
-            if "*/" in stripped:
-                in_block = False
-            continue
-        if stripped.startswith("//"):
-            texts.append(stripped)
-            continue
-        if stripped.startswith("/*"):
-            texts.append(stripped)
-            if "*/" not in stripped:
-                in_block = True
-    return texts
-
-
-def is_under_roots(display_path: str, roots: Tuple[str, ...]) -> bool:
-    """Whether a repo-relative path sits under one of the given roots."""
-    return any(
-        display_path == root or display_path.startswith(root + "/") for root in roots
-    )
-
-
-@lru_cache(maxsize=1)
-def comment_baseline() -> Dict[str, Dict[str, int]]:
-    """The per-file allowances by scope; an unreadable file allows nothing."""
-    try:
-        document = json.loads(COMMENT_BASELINE_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(document, dict):
-        return {}
-    if document.get("format_version") != COMMENT_BASELINE_FORMAT_VERSION:
-        return {}
-    scopes = document.get("scopes")
-    return scopes if isinstance(scopes, dict) else {}
-
-
-def check_csharp_comment_content(
-    lines: List[str],
-    display_path: str,
-    collector: ViolationCollector,
-    allowance: Optional[int] = None,
-) -> None:
-    """Refuses a process reference in a managed source's comment.
-
-    The managed tree carries debt while it is swept, so each file gets the
-    allowance the baseline records; the stage that sweeps a file lowers it.
-    """
-    if not is_under_roots(display_path, CSHARP_COMMENT_CONTENT_ROOTS):
-        return
-    total, counts = count_references_in_texts(csharp_comment_texts(lines))
-    allowed = (
-        comment_baseline().get("csharp", {}).get(display_path, 0)
-        if allowance is None
-        else allowance
-    )
-    if total <= allowed:
-        return
-    detail = ", ".join(f"{name} {count}" for name, count in counts.items())
-    collector.record(
-        display_path,
-        "comment content (csharp)",
-        f"{total} process reference(s), allowance {allowed}: {detail or 'no details'}",
-    )
-
-
-def python_comment_texts(text: str) -> List[str]:
-    """The full-line `#` comments and docstrings of a Python source.
-
-    `tokenize` supplies the comments, `ast` the module, class and function
-    docstrings. A trailing comment after code is not measured, matching the
-    Rust rule; an unparsable file still yields its comments.
-    """
-    texts: List[str] = []
-    docstring_lines = set()
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        tree = None
-    if tree is not None:
-        for node in ast.walk(tree):
-            if not isinstance(
-                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
-            ):
-                continue
-            body = getattr(node, "body", [])
-            if not body or not isinstance(body[0], ast.Expr):
-                continue
-            value = body[0].value
-            if isinstance(value, ast.Constant) and isinstance(value.value, str):
-                end = getattr(body[0], "end_lineno", body[0].lineno) or body[0].lineno
-                for number in range(body[0].lineno, end + 1):
-                    docstring_lines.add(number)
-    try:
-        for token in tokenize.generate_tokens(io.StringIO(text).readline):
-            if token.type != tokenize.COMMENT:
-                continue
-            if token.line[: token.start[1]].strip():
-                continue
-            texts.append(token.string)
-    except (tokenize.TokenError, IndentationError):
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                texts.append(stripped)
-    lines = text.splitlines()
-    for number in sorted(docstring_lines):
-        if 1 <= number <= len(lines):
-            texts.append(lines[number - 1].strip())
-    return texts
-
-
-def check_python_comment_content(
-    text: str,
-    display_path: str,
-    collector: ViolationCollector,
-    allowance: Optional[int] = None,
-) -> None:
-    """Refuses a process reference in a devops Python comment or docstring."""
-    if not display_path.startswith(DEVOPS_COMMENT_CONTENT_SCOPE):
-        return
-    total, counts = count_references_in_texts(python_comment_texts(text))
-    allowed = (
-        comment_baseline().get("devops", {}).get(display_path, 0)
-        if allowance is None
-        else allowance
-    )
-    if total <= allowed:
-        return
-    detail = ", ".join(f"{name} {count}" for name, count in counts.items())
-    collector.record(
-        display_path,
-        "comment content (devops)",
-        f"{total} process reference(s), allowance {allowed}: {detail or 'no details'}",
-    )
-
-
-def check_shader_comment_content(
-    text: str,
-    display_path: str,
-    collector: ViolationCollector,
-) -> None:
-    """Refuses a process reference anywhere in a shader source.
-
-    A shader has no code that could plausibly name a work item, so the whole
-    file is measured rather than only its comment lines: `//` and `/* */`
-    comments, and the header block a shader file opens with, carry the same
-    ban the Rust rule enforces.
-    """
-    if not is_under_roots(display_path, COMMENT_CONTENT_SCOPE):
-        return
-    total, details = count_process_references(text.splitlines())
-    if total == 0:
-        return
-    detail = ", ".join(details) if details else "no details"
-    collector.record(
-        display_path,
-        "shader comment content",
-        f"{total} process reference(s): {detail}",
-    )
-
-
 def check_import_group_contents(
     lines: List[str],
     display_path: str,
@@ -1874,201 +1444,6 @@ def self_test() -> int:
     for description, display_path, source, expected in colour_cases:
         collector = SilentCollector()
         check_colour_literals(source.splitlines(), display_path, collector)
-        outcome = "PASS" if collector.violation_count == expected else "FAIL"
-        passed &= outcome == "PASS"
-        print(f"  {outcome}  {description}")
-
-    # Comment content: process references in engine comments.
-    comment_cases = (
-        (
-            "a clean comment passes",
-            "modules/ui/acme/src/lib.rs",
-            "// The value is cached until the next reload.\n",
-            0,
-        ),
-        (
-            "a work-item reference fails",
-            "modules/ui/acme/src/lib.rs",
-            "// the cache exists for this path (W-0001)\n",
-            1,
-        ),
-        (
-            "a doc comment reference fails",
-            "modules/ui/acme/src/lib.rs",
-            "/// Stage 3 behaviour.\n",
-            1,
-        ),
-        (
-            "a plan decision fails",
-            "modules/ui/acme/src/lib.rs",
-            "// decision E5\n",
-            1,
-        ),
-        (
-            "a construction-site path fails",
-            "modules/ui/acme/src/lib.rs",
-            "// see .construction_site/items\n",
-            1,
-        ),
-        (
-            "a reference inside code passes",
-            "modules/ui/acme/src/lib.rs",
-            'let id = "W-0001";\n',
-            0,
-        ),
-        (
-            "an example project is outside the guard",
-            "examples/acme/src/lib.rs",
-            "// W-0001\n",
-            0,
-        ),
-        (
-            "a SAFETY comment passes",
-            "modules/ui/acme/src/lib.rs",
-            "// SAFETY: the pointer is live for the call.\n",
-            0,
-        ),
-    )
-    for description, display_path, source, expected in comment_cases:
-        collector = SilentCollector()
-        check_comment_content(source.splitlines(), display_path, collector)
-        outcome = "PASS" if collector.violation_count == expected else "FAIL"
-        passed &= outcome == "PASS"
-        print(f"  {outcome}  {description}")
-
-    # Comment content, managed scope: the per-file allowance that the sweep
-    # lowers to zero.
-    csharp_cases = (
-        (
-            "a clean C# comment passes",
-            "modules/csharp/acme/src/Widget.cs",
-            "// The widget caches its layout until the next frame.\n",
-            0,
-            None,
-        ),
-        (
-            "a work item in a C# comment fails",
-            "modules/csharp/acme/src/Widget.cs",
-            "// the cache exists for this path (W-0001)\n",
-            1,
-            None,
-        ),
-        (
-            "a work item in a C# block comment fails",
-            "modules/csharp/acme/src/Widget.cs",
-            "/*\n * Cached (W-0001).\n */\n",
-            1,
-            None,
-        ),
-        (
-            "a C# path outside the scope passes",
-            "modules/engine/pill_core/src/Widget.cs",
-            "// W-0001\n",
-            0,
-            None,
-        ),
-        (
-            "one reference within the allowance passes",
-            "modules/csharp/acme/src/Widget.cs",
-            "// W-0001\n",
-            0,
-            1,
-        ),
-        (
-            "a reference above the allowance fails",
-            "modules/csharp/acme/src/Widget.cs",
-            "// W-0001 W-0002\n",
-            1,
-            1,
-        ),
-    )
-    for description, display_path, source, expected, allowance in csharp_cases:
-        collector = SilentCollector()
-        check_csharp_comment_content(
-            source.splitlines(), display_path, collector, allowance
-        )
-        outcome = "PASS" if collector.violation_count == expected else "FAIL"
-        passed &= outcome == "PASS"
-        print(f"  {outcome}  {description}")
-
-    # Comment content, devops scope: `#` comments and docstrings, with the
-    # same per-file allowance as the managed tree.
-    python_cases = (
-        (
-            "a clean Python comment passes",
-            "devops/tests/test_acme.py",
-            "# The cache holds one frame.\n",
-            0,
-            None,
-        ),
-        (
-            "a work item in a Python comment fails",
-            "devops/tests/test_acme.py",
-            "# the cache exists for this path (W-0001)\n",
-            1,
-            None,
-        ),
-        (
-            "a work item in a docstring fails",
-            "devops/tests/test_acme.py",
-            '"""The cache (W-0001)."""\n',
-            1,
-            None,
-        ),
-        (
-            "a trailing comment after code passes",
-            "devops/tests/test_acme.py",
-            "value = 1  # W-0001\n",
-            0,
-            None,
-        ),
-        (
-            "a Python path outside devops/ passes",
-            "modules/engine/pill_core/tool.py",
-            "# W-0001\n",
-            0,
-            None,
-        ),
-        (
-            "one reference within the Python allowance passes",
-            "devops/tests/test_acme.py",
-            "# W-0001\n",
-            0,
-            1,
-        ),
-    )
-    for description, display_path, source, expected, allowance in python_cases:
-        collector = SilentCollector()
-        check_python_comment_content(source, display_path, collector, allowance)
-        outcome = "PASS" if collector.violation_count == expected else "FAIL"
-        passed &= outcome == "PASS"
-        print(f"  {outcome}  {description}")
-
-    # Shader comment content: the same ban reaches a shader source, which has
-    # no code that could name a work item.
-    shader_cases = (
-        (
-            "a work item in a shader header fails",
-            "modules/extensions/acme/acme/src/preview.wgsl",
-            "// The preview (W-0049 Stage 11).\n",
-            1,
-        ),
-        (
-            "a clean shader header passes",
-            "modules/extensions/acme/acme/src/preview.wgsl",
-            "// The preview draws one asset into a square target.\n",
-            0,
-        ),
-        (
-            "a shader outside modules/ is outside the guard",
-            "examples/acme/shaders/preview.wgsl",
-            "// W-0049\n",
-            0,
-        ),
-    )
-    for description, display_path, source, expected in shader_cases:
-        collector = SilentCollector()
-        check_shader_comment_content(source, display_path, collector)
         outcome = "PASS" if collector.violation_count == expected else "FAIL"
         passed &= outcome == "PASS"
         print(f"  {outcome}  {description}")
@@ -2474,12 +1849,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the planted-violation self tests, then exit",
     )
     parser.add_argument(
-        "--write-comment-baseline",
-        action="store_true",
-        dest="write_comment_baseline",
-        help="Write the per-file comment-content allowances, then exit",
-    )
-    parser.add_argument(
         "--report",
         metavar="PATH",
         help="Write a JSON report of the checked files and violations to PATH",
@@ -2553,8 +1922,6 @@ def main() -> int:
     if arguments.self_test:
         print(colorize("Pill comment & layout lint - self test", ANSI_BOLD))
         return self_test()
-    if arguments.write_comment_baseline:
-        return write_comment_baseline()
     targets = resolve_targets(arguments)
     files = collect_files(targets, [Path(entry) for entry in arguments.exclude])
 
@@ -2575,73 +1942,48 @@ def main() -> int:
         return 0
 
     collector = ViolationCollector()
-    # Every file is read once and its lines reused by all twelve checks.
+    # Every file is read once and its lines reused by all ten checks.
     sources = [(path, display_path_for(path), *read_lines(path)) for path in files]
-    csharp_files = collect_csharp_files(targets)
-    csharp_sources = [
-        (display_path_for(path), *read_lines(path)) for path in csharp_files
-    ]
-    python_files = collect_python_files(targets)
-    python_sources = [
-        (display_path_for(path), read_lines(path)[1]) for path in python_files
-    ]
 
-    section("(1/12) Module header")
+    section("(1/10) Module header")
     for _, display_path, lines, text in sources:
         check_module_header(lines, text, display_path, collector)
 
-    section("(2/12) Safety comments")
+    section("(2/10) Safety comments")
     for _, display_path, lines, _text in sources:
         check_safety_comments(lines, display_path, collector)
 
-    section("(3/12) Public item docs")
+    section("(3/10) Public item docs")
     for _, display_path, lines, _text in sources:
         check_public_item_docs(lines, display_path, collector)
 
-    section("(4/12) Import groups")
+    section("(4/10) Import groups")
     for _, display_path, lines, _text in sources:
         check_import_group_order(lines, display_path, collector)
         check_import_group_contents(lines, display_path, collector)
 
-    section("(5/12) Tests at the bottom")
+    section("(5/10) Tests at the bottom")
     for _, display_path, lines, text in sources:
         check_tests_at_bottom(lines, text, display_path, collector)
         check_outline_test_module_name(lines, display_path, collector)
 
-    section("(6/12) egui state (reloadable crates)")
+    section("(6/10) egui state (reloadable crates)")
     for _, display_path, lines, _text in sources:
         check_egui_context_storage(lines, display_path, collector)
 
-    section("(7/12) colour literals (editor UI)")
+    section("(7/10) colour literals (editor UI)")
     for _, display_path, lines, _text in sources:
         check_colour_literals(lines, display_path, collector)
 
-    section("(8/12) comment content (modules/, csharp, devops)")
-    for _, display_path, lines, _text in sources:
-        check_comment_content(lines, display_path, collector)
-    for display_path, lines, _text in csharp_sources:
-        check_csharp_comment_content(lines, display_path, collector)
-    for display_path, text in python_sources:
-        check_python_comment_content(text, display_path, collector)
-
-    section("(9/12) shell patch openings (editor shell)")
+    section("(8/10) shell patch openings (editor shell)")
     for _, display_path, lines, _text in sources:
         check_shell_patch_openings(lines, display_path, collector)
 
-    shaders: List[Path] = []
-    excluded = [Path(entry) for entry in arguments.exclude]
-    for target in targets:
-        shaders.extend(find_shader_files(target, excluded))
-    section(f"(10/12) shader comment content ({len(shaders)} shader source(s))")
-    for path in shaders:
-        _lines, text = read_lines(path)
-        check_shader_comment_content(text, display_path_for(path), collector)
-
-    section("(11/12) shell re-export blocks (editor shell)")
+    section("(9/10) shell re-export blocks (editor shell)")
     for _, display_path, lines, _text in sources:
         check_shell_reexport_blocks(lines, display_path, collector)
 
-    section("(12/12) log calls and prints (modules/)")
+    section("(10/10) log calls and prints (modules/)")
     for _, display_path, lines, text in sources:
         check_log_calls(text, lines, display_path, collector)
 

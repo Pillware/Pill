@@ -174,7 +174,7 @@ pub fn register(engine: &mut Engine) -> u32 {
     // the engine's stable cross-artifact resource identity.
     pill_rendering::register(engine);
     // The entity-reference test subject: its layout is what gives the
-    // Inspector a reference row to draw (W-0048 Stage 6).
+    // Inspector a reference row to draw.
     follow_target::register(engine.world_mut());
     engine.world_mut().insert_resource(SimulationTime {
         last_frame: Instant::now(),
@@ -470,9 +470,9 @@ pub fn init(engine: &mut Engine) -> u32 {
     }
 
     // The camera follows the first ball, set from code so the Inspector's
-    // reference row has a target to name the moment the project starts
-    // (W-0048 Stage 6). Attaching only when absent preserves a target a startup
-    // scene - or the user - already set.
+    // reference row has a target to name the moment the project starts.
+    // Attaching only when absent preserves a target a startup scene - or the
+    // user - already set.
     let first_ball = Query::<(&PhysicsState, Entity)>::new(engine.world_mut())
         .iter_mut()
         .next()
@@ -505,7 +505,7 @@ pub fn init(engine: &mut Engine) -> u32 {
 
     // The probe reports the spline entity's stable id, which is what the reload
     // suites compare across a reload: the entity handle names a slot the world
-    // recycles, the id names the entity (W-0048 Stage 5). The spline is the
+    // recycles, the id names the entity. The spline is the
     // witness because it is `shared` and so is still there after a
     // project reload, while the project's own components are only carried over
     // when they are persistable.

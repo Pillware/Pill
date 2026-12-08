@@ -6,18 +6,12 @@ edition = "2021"
 [lints]
 workspace = true
 
-# The rendering data a game draws with: components, assets, the material
-# vocabulary and the C# mirror of it all. Never links wgpu and ships no
-# shaders: projects, the host and headless builds link this, and only a renderer
-# crate (`pill_renderer`) links the graphics stack and carries the pipelines.
-# Two renderers can share it, because each names it in its own manifest
-# (`renderer_data`).
+# Rendering data for projects, the host and headless builds: it never links wgpu
+# and ships no shaders; only a renderer crate carries the pipelines.
 [lib]
-# Named after the crate rather than `lib.rs`, like every extension, so the
-# debugger's file-name fallback has one candidate.
+# Named after the crate, not `lib.rs`, so the debugger's file-name fallback has one candidate.
 path = "src/pill_rendering.rs"
-# `rlib` only: the artifact the host loads is built by the generated
-# `host_module_pill_rendering` wrapper, which links this crate as a library,
+# `rlib` only: the generated `host_module_pill_rendering` wrapper links this crate,
 # and the renderers link the same build.
 crate-type = ["rlib"]
 
@@ -25,8 +19,6 @@ crate-type = ["rlib"]
 pill_core = { path = "../../../../../../engine/pill_core" }
 pill_core_macros = { path = "../../../../../../engine/pill_core_macros" }
 pill_engine = { path = "../../../../../../engine/pill_engine" }
-# The renderer contract: the frame vocabulary the assets are written in
-# (pass kinds and targets, material parameters) and the camera.
 pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
 trait_type_map = { git = "https://github.com/MattSzymonski/Trait-Type-Map", rev = "25343a9eac856445b0fa8266df5b000326d1574b" }
 
@@ -35,18 +27,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 glam = { version = "0.33", features = ["serde", "bytemuck"] }
 bytemuck = { version = "1.4", features = ["derive"] }
-# The shaders' slot tables: name-keyed like a map, with the declaration order
-# the uniform buffer packs in. `indexmap` is `ordermap`'s current name.
+# Slot tables are looked up by name and packed in declaration order.
 indexmap = "2"
-# A texture asset is a PNG, a JPEG or a Radiance HDR file, and each gets its
-# own decoder instead of one crate that carries every codec. A project may ship
-# its PBR maps as JPEG, and re-encoding them to PNG would multiply their size
-# for no gain in fidelity. Radiance's reader is this crate's own
-# (`assets/image_decode`), because its values run past what an 8-bit image can
-# hold and no maintained decoder fits.
+# One decoder per format instead of one crate carrying every codec: PNG, JPEG
+# (a project may ship its PBR maps as JPEG) and Radiance HDR, whose reader is here.
 png = "0.18"
 zune-jpeg = "0.5"
-# Half floats: equirect and cubemap textures upload as `Rgba16Float`, the widest
-# format every backend can filter, so their texels are packed to `f16` here.
+# Equirect and cubemap texels are packed to `f16` because they upload as `Rgba16Float`.
 half = "2"
 tobj = "3"

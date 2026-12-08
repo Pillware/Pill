@@ -6,27 +6,24 @@ edition = "2021"
 [lints]
 workspace = true
 
-# The crate's build script emits the function-address inventory the host uses
-# to patch any function, annotated or not.
+# The build script emits the function-address inventory the host uses to patch
+# any function, annotated or not.
 [build-dependencies]
 pill_hot_scan = { path = "../../../../hosting/pill_hot_scan" }
 
 [lib]
 # Named after the crate rather than `lib.rs`, like every extension crate.
 path = "src/pill_test_editor.rs"
-# `rlib` only: the artifact an editor host loads is built by the generated
-# `host_module_pill_test_editor` wrapper in this folder's `generated/`.
+# `rlib` only: the editor host loads a generated wrapper that links this crate.
 crate-type = ["rlib"]
 
 [package.metadata.pill]
-# The editor frontend this crate is written against, which is what the host's
-# editor-frontend filter matches.
+# The editor frontend this crate is written against; the host's editor-frontend
+# filter matches this value.
 editor_frontend = "egui"
 
-# The test extension's editor part: it answers the editor API's events, reads
-# the editor state and changes the editor through the API's command builders.
-# Nothing here is loaded by a game build; the `pill_test` crate beside it is
-# what a game links.
+# Editor part of the test extension: answers editor API events and drives the
+# editor through its command builders. The runtime crate `pill_test` is what a game loads.
 [dependencies]
 pill_core = { path = "../../../../engine/pill_core" }
 pill_engine = { path = "../../../../engine/pill_engine" }

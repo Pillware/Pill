@@ -66,15 +66,14 @@ pub struct ShowcaseComponent {
     pub scale: f32,
     /// A pair of points: the collection field the Inspector expands into one
     /// row per leaf (`points[0].x`), which is how a struct-array element is
-    /// edited (W-0038 Stage 15). The values mean nothing to the scene.
+    /// edited. The values mean nothing to the scene.
     pub points: [ShowcasePoint; SHOWCASE_POINTS],
 }
 
 /// How many showcase points the collection field holds.
 pub const SHOWCASE_POINTS: usize = 2;
 
-/// A reference to another entity, so the Inspector has a reference row to draw
-/// (W-0048 Stage 6).
+/// A reference to another entity, so the Inspector has a reference row to draw.
 ///
 /// Not persistable, and it carries nothing serialised: the point is the field's
 /// *kind*, which the Inspector turns into a row naming the referenced entity,

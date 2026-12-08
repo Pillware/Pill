@@ -5,8 +5,8 @@
 //! - Hold one pixel buffer per offscreen target a frame's chain names
 //!   ([`TargetStore`], [`RenderTarget`]).
 //! - Size a target from the surface and the scale of the pass that names it.
-//! - Store a target in the format the profile allows ([`TargetAllowance`]), and
-//!   refuse the ones a profile has no room for ([`Refusal`]).
+//! - Store a target in the format the config allows ([`TargetAllowance`]), and
+//!   refuse the ones a config has no room for ([`Refusal`]).
 //! - Encode and decode a target's pixels: encoding goes through the
 //!   framebuffer's colour table, so a pixel costs the same conversion as the
 //!   display, and decoding converts directly.
@@ -20,7 +20,7 @@
 //!
 //! Every target is a buffer of whole pixels, so it costs `width * height * 4`
 //! bytes in `RGBA8` and `width * height * 8` in `RGBA16F`. That memory is the
-//! profile's decision, not this store's. A profile with no offscreen memory (the
+//! config's decision, not this store's. A config with no offscreen memory (the
 //! C6) allows no format, so a chain that names a target costs nothing there
 //! beyond one log line, and the pass that wanted it is skipped.
 //!
@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use half::f16;
 use pill_renderer_api::{PassTarget, ResolvedPass};
 use pill_rendering::color_space::srgb_to_linear;
-use pill_software_renderer_profile::{OffscreenFormat, OffscreenMemory, RenderProfile};
+use pill_software_renderer_config::{OffscreenFormat, OffscreenMemory, SoftwareRendererConfig};
 
 // Current crate
 use crate::framebuffer::{encode_channel, pack_rgb565, unpack_rgb565, Framebuffer};
@@ -66,25 +66,25 @@ const fn bytes_per_pixel(format: OffscreenFormat) -> usize {
 // TargetAllowance
 // =============================================================================
 
-/// What a profile allows a chain's offscreen targets to be.
+/// What a config allows a chain's offscreen targets to be.
 ///
-/// It answers the one question the store asks about a profile: whether it can
+/// It answers the one question the store asks about a config: whether it can
 /// hold a target at all, and in which format. The answer is worked out before
-/// the store is called, because the profile is borrowed from the renderer that
+/// the store is called, because the config is borrowed from the renderer that
 /// also owns the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetAllowance {
-    /// Stores a target in this format, the widest one the profile allows.
+    /// Stores a target in this format, the widest one the config allows.
     Format(OffscreenFormat),
-    /// The profile has no offscreen memory at all, so there is nowhere to put a
+    /// The config has no offscreen memory at all, so there is nowhere to put a
     /// target.
     NoMemory,
-    /// The profile has offscreen memory but allows no format in it.
+    /// The config has offscreen memory but allows no format in it.
     NoFormat,
 }
 
 impl TargetAllowance {
-    /// The format a target is stored in, or `None` when the profile allows no
+    /// The format a target is stored in, or `None` when the config allows no
     /// target.
     pub fn format(self) -> Option<OffscreenFormat> {
         match self {
@@ -96,27 +96,27 @@ impl TargetAllowance {
     /// Why a target cannot be stored, for the one log line it costs.
     pub fn detail(self) -> &'static str {
         match self {
-            Self::Format(_) => "the profile allows it",
-            Self::NoMemory => "the profile has no offscreen memory",
-            Self::NoFormat => "the profile allows no offscreen format",
+            Self::Format(_) => "the config allows it",
+            Self::NoMemory => "the config has no offscreen memory",
+            Self::NoFormat => "the config allows no offscreen format",
         }
     }
 }
 
-/// What `profile` allows a chain's targets to be.
+/// What `config` allows a chain's targets to be.
 ///
 /// A chain names no format of its own yet, so this is the most precise format
-/// the profile lists, and a profile's list is ascending by precision. A renderer
-/// with no profile draws on the machine it was built for, so it gets what the
-/// desktop reference profile allows: both formats, in internal RAM.
-pub fn offscreen_allowance(profile: Option<&RenderProfile>) -> TargetAllowance {
-    let Some(profile) = profile else {
+/// the config lists, and a config's list is ascending by precision. A renderer
+/// with no config draws on the machine it was built for, so it gets what the
+/// desktop reference config allows: both formats, in internal RAM.
+pub fn offscreen_allowance(config: Option<&SoftwareRendererConfig>) -> TargetAllowance {
+    let Some(config) = config else {
         return TargetAllowance::Format(OffscreenFormat::Rgba16f);
     };
-    if profile.offscreen_memory == OffscreenMemory::Unavailable {
+    if config.offscreen_memory == OffscreenMemory::Unavailable {
         return TargetAllowance::NoMemory;
     }
-    match profile.offscreen_formats.last() {
+    match config.offscreen_formats.last() {
         Some(format) => TargetAllowance::Format(*format),
         None => TargetAllowance::NoFormat,
     }
@@ -126,7 +126,7 @@ pub fn offscreen_allowance(profile: Option<&RenderProfile>) -> TargetAllowance {
 // Refusal
 // =============================================================================
 
-/// A target the chain named and the profile could not hold.
+/// A target the chain named and the config could not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The name the pass gave the target.
@@ -283,7 +283,7 @@ impl RenderTarget {
     ///
     /// `RGBA8` stores the surface's own sRGB-encoded channels, so the picture a
     /// target hands on is the one a display would have shown. `RGBA16F` stores it
-    /// in linear light, the form a lighting chain adds up; until a tier shades in
+    /// in linear light, the form a lighting chain adds up; until a shading method shades in
     /// floats, the values it holds are the ones eight bits could carry.
     pub fn publish(&mut self) {
         // The surface is lent out and given back, so reading it and writing the
@@ -382,7 +382,7 @@ pub struct TargetStore {
     /// The targets the last prepared frame named, in name order so a frame
     /// reads them in the same order every time.
     targets: BTreeMap<String, RenderTarget>,
-    /// The targets already reported as impossible. A profile cannot change
+    /// The targets already reported as impossible. A config cannot change
     /// while a renderer runs, so a target refused once is refused for good, and
     /// saying so once is enough.
     reported_target_names: BTreeSet<String>,
@@ -402,7 +402,7 @@ impl TargetStore {
     /// target decides its size; a later one naming it at another scale finds it
     /// already there, because a target is one picture and not one per pass.
     ///
-    /// `allowance` is what the profile allows ([`offscreen_allowance`]). When it
+    /// `allowance` is what the config allows ([`offscreen_allowance`]). When it
     /// allows no format, nothing is allocated, and each target name comes back
     /// once as a [`Refusal`] so the caller can log it. The chain keeps its
     /// passes, and the pass that wanted such a target is skipped instead.
@@ -554,7 +554,7 @@ mod tests {
     use super::*;
 
     use crate::test_support::{
-        desktop_reference, floating_point_profile, narrow_profile, psram_profile,
+        desktop_reference, floating_point_config, narrow_config, psram_config,
     };
 
     /// A pass that writes the offscreen target `name` at `target_scale`.
@@ -637,9 +637,9 @@ mod tests {
     /// An embedded device with no offscreen memory costs nothing. No buffer is allocated,
     /// and the chain's target is reported once rather than every frame.
     #[test]
-    fn a_profile_with_no_offscreen_memory_allocates_nothing_and_says_so_once() {
+    fn a_config_with_no_offscreen_memory_allocates_nothing_and_says_so_once() {
         let passes = [pass_naming("bloom", 2)];
-        let allowance = offscreen_allowance(Some(&narrow_profile()));
+        let allowance = offscreen_allowance(Some(&narrow_config()));
         assert_eq!(allowance, TargetAllowance::NoMemory);
 
         let mut store = TargetStore::new();
@@ -648,7 +648,7 @@ mod tests {
         assert_eq!(refusals[0].name, "bloom");
         assert!(
             refusals[0].detail.contains("no offscreen memory"),
-            "the refusal says what the profile lacks: {}",
+            "the refusal says what the config lacks: {}",
             refusals[0].detail
         );
         assert!(store.is_empty(), "nothing was allocated");
@@ -659,21 +659,21 @@ mod tests {
         assert_eq!(store.bytes(), 0);
     }
 
-    /// A target is stored in the widest format its profile allows, and never in
-    /// one the profile does not list.
+    /// A target is stored in the widest format its config allows, and never in
+    /// one the config does not list.
     #[test]
-    fn the_widest_format_a_profile_allows_is_the_one_a_target_is_stored_in() {
+    fn the_widest_format_a_config_allows_is_the_one_a_target_is_stored_in() {
         assert_eq!(
-            offscreen_allowance(Some(&narrow_profile())),
+            offscreen_allowance(Some(&narrow_config())),
             TargetAllowance::NoMemory
         );
         assert_eq!(
-            offscreen_allowance(Some(&floating_point_profile())),
+            offscreen_allowance(Some(&floating_point_config())),
             TargetAllowance::NoMemory,
             "an S3 without PSRAM has nowhere to put a target either"
         );
         assert_eq!(
-            offscreen_allowance(Some(&psram_profile())),
+            offscreen_allowance(Some(&psram_config())),
             TargetAllowance::Format(OffscreenFormat::Rgba8),
             "the S3 allows eight-bit targets only"
         );
@@ -684,7 +684,7 @@ mod tests {
         assert_eq!(
             offscreen_allowance(None),
             TargetAllowance::Format(OffscreenFormat::Rgba16f),
-            "a renderer given no profile draws on the machine it was built for"
+            "a renderer given no config draws on the machine it was built for"
         );
 
         let passes = [pass_naming("albedo", 1)];

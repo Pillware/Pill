@@ -583,7 +583,7 @@ pub fn find_word(text: &str, from: usize, word: &str) -> Option<usize> {
     None
 }
 
-/// The first `keyword name` at or after `from`, such as `struct ProfileOverride`.
+/// The first `keyword name` at or after `from`, such as `struct SoftwareRendererConfigOverride`.
 pub fn find_keyword_name(
     text: &str,
     from: usize,

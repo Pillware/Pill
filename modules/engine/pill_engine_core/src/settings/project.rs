@@ -491,7 +491,7 @@ impl SettingSpec {
 
     /// The same setting, as something only an embedded device config may set.
     ///
-    /// A capability is what the hardware can do - a shading tier, a texture
+    /// A capability is what the hardware can do - a shading method, a texture
     /// filter - so a project that wrote one would be claiming hardware it may
     /// not have. Such a value is refused outside an embedded device config file.
     pub const fn with_embedded_device_only(mut self) -> Self {

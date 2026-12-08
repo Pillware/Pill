@@ -11,7 +11,7 @@
 //!   or read from their stored bytes. Sampling is nearest-neighbour at the base
 //!   level ([`CachedTexture::sample_nearest`]) or bilinear at a level of the
 //!   mip chain ([`CachedTexture::sample_bilinear`]).
-//! - Build that chain once per content version, for a profile that keeps one
+//! - Build that chain once per content version, for a config that keeps one
 //!   ([`TextureCache::with_settings`]).
 //! - Reuse each copy's buffer, so a texture re-imported while the game runs
 //!   needs no new memory.
@@ -35,7 +35,7 @@
 //! them multiplies in linear light. The pack that writes the display encodes the
 //! result again.
 //!
-//! A mip chain is a third of the base picture again. Only a profile that asks
+//! A mip chain is a third of the base picture again. Only a config that asks
 //! for one pays for it, and only for a texture that is resident. A texture read
 //! from flash is sampled at its base level, because a chain would be the RAM
 //! that the budget refused it. Each level is a 2x2 average taken in linear
@@ -59,7 +59,7 @@ use crate::framebuffer::{pack_rgb565, unpack_rgb565_linear};
 /// Where a texture's packed texels live.
 ///
 /// An embedded device has a flash it reads and a RAM it holds. A texture whose packed copy
-/// fits the profile's texture budget is converted once and kept; the rest are
+/// fits the config's texture budget is converted once and kept; the rest are
 /// read as they are sampled. These three values are the words for that choice,
 /// and a texture whose `.meta` names one is placed there whatever its size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,12 +111,12 @@ pub struct CachedTexture {
     /// The packed texels of the base level, when it is resident.
     base_texels: Vec<u16>,
     /// The coarser levels of the mip chain, each half the level before it. Empty
-    /// when the profile keeps no chain or the texture is read from flash.
+    /// when the config keeps no chain or the texture is read from flash.
     mip_levels: Vec<Vec<u16>>,
     /// The stored 8-bit texels, when it is read from flash.
     stored_texels: Vec<u8>,
     /// The packed copy a flash-resident texture gets the first time a shader
-    /// samples it directly, which is what the per-pixel tier does.
+    /// samples it directly, which is what the per-pixel shading method does.
     packed_copy: OnceCell<Vec<u16>>,
 }
 
@@ -271,7 +271,7 @@ impl CachedTexture {
     /// samples it once per pixel.
     ///
     /// A flash-resident texture is packed on first use, because the shading
-    /// library reads packed texels. The profile's budget accepted that cost when
+    /// library reads packed texels. The config's budget accepted that cost when
     /// it placed the texture here, and it is paid once.
     pub fn as_texture(&self) -> pill_shader_runtime::Texture2d<'_> {
         pill_shader_runtime::Texture2d::new(self.width, self.height, self.packed_texels())
@@ -324,7 +324,7 @@ pub struct TextureCache {
     /// How many packed texel bytes the cache has converted so far.
     /// [`TextureCache::resident_bytes`] never reports less than this.
     packed_bytes_added: Cell<u64>,
-    /// Whether a resident texture gets a mip chain, which the profile decides.
+    /// Whether a resident texture gets a mip chain, which the config decides.
     mipmaps: bool,
 }
 
@@ -343,7 +343,7 @@ impl TextureCache {
         }
     }
 
-    /// An empty cache built with the profile's texture settings. It keeps at
+    /// An empty cache built with the config's texture settings. It keeps at
     /// most `ram_budget` bytes of packed texels in RAM, and builds a mip chain
     /// for each resident texture when `mipmaps` is set.
     pub fn with_settings(ram_budget: Option<u64>, mipmaps: bool) -> Self {
@@ -707,10 +707,10 @@ mod tests {
         assert_eq!(texture.sample_bilinear(0.25, 0.25, 0), [1.0, 0.0, 0.0]);
     }
 
-    /// A profile that keeps mipmaps gets a chain that halves to one texel, and
+    /// A config that keeps mipmaps gets a chain that halves to one texel, and
     /// one that does not keeps the base level alone.
     #[test]
-    fn a_mip_chain_is_built_only_when_the_profile_keeps_one() {
+    fn a_mip_chain_is_built_only_when_the_config_keeps_one() {
         for (mipmaps, level_count) in [(false, 1), (true, 3)] {
             let mut assets = AssetManager::new();
             let handle = four_by_four(&mut assets);

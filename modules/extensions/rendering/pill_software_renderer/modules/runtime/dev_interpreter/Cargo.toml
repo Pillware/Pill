@@ -6,21 +6,15 @@ edition = "2021"
 [lints]
 workspace = true
 
-# The WGSL front end and its typed IR, which is what an interpreted shader is
-# read from, and the runtime library the generated code also computes with, so
-# an interpreted shader and a generated one share their maths. A development
-# host crate: device builds never link it, which is why naga appears in no
+# A development-host crate: device builds never link it, so naga stays out of the
 # renderer's manifest.
 [dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
 pill_shader_runtime = { path = "../shader_runtime" }
-# The generated code of the built-in shaders: its existence is what says a
-# built-in can run without being interpreted, and its text is what an edit is
-# compared against.
+# The generated built-in shaders; an edit is compared against its text.
 pill_shader_generated = { path = "../shader_generated" }
 
 [lib]
-# Named after the crate rather than `lib.rs`, like every other crate here, so the
-# debugger's file-name fallback has one candidate.
+# Named after the crate so the debugger's file-name fallback has one candidate.
 path = "src/pill_dev_interpreter.rs"
 crate-type = ["rlib"]

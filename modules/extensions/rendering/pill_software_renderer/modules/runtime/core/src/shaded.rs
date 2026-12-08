@@ -1,5 +1,5 @@
 //! Runs a material's generated vertex and fragment stages on the processor,
-//! for the shading tiers that go beyond the flat one.
+//! for the shading methods that go beyond the flat one.
 //!
 //! # Responsibilities
 //!
@@ -7,19 +7,19 @@
 //!   interpolate the varyings it produced across the triangle's pixels, with
 //!   perspective correction ([`draw_triangle`]).
 //! - Call the shader's fragment stage once per covered pixel, or once per corner
-//!   when the tier blends corner colours instead, and write what it returns
-//!   behind the same depth test the flat tier uses.
+//!   when the shading method blends corner colours instead, and write what it returns
+//!   behind the same depth test the flat shading method uses.
 //! - Build the uniform blocks the generated code reads from the frame's own
 //!   data: the camera, the material's tint, the fog and the light rig
 //!   ([`Draw`]).
 //!
 //! # Design
 //!
-//! The flat tier shades a triangle once, from its face normal. These tiers use
+//! The flat shading method shades a triangle once, from its face normal. These shading methods use
 //! the material's own shader instead. They shade per pixel, which is what a
 //! normal map, a quantised ramp or a specular highlight needs, or per corner and
-//! blend the colours across the face, which is what the Gouraud tier did before
-//! every GPU shaded per pixel. The pixel loop repeats the work the flat tier
+//! blend the colours across the face, which is what the Gouraud shading method did before
+//! every GPU shaded per pixel. The pixel loop repeats the work the flat shading method
 //! already does for a textured triangle: three edge functions, one reciprocal
 //! for the perspective divide, and the interpolation that division corrects. The
 //! extra cost is the fragment stage's own arithmetic.
@@ -36,7 +36,7 @@
 //! the generated stage of a built-in, the code a bundle generated for a project's
 //! shader, or the interpreter. [`shade_generated`] builds the uniform blocks each
 //! built-in's fragment takes. A shader the translator has not generated code for
-//! has no [`GeneratedShader`], and the caller falls back to the flat tier instead
+//! has no [`GeneratedShader`], and the caller falls back to the flat shading method instead
 //! of reaching this module.
 
 // External crates
@@ -50,7 +50,7 @@ use pill_shader_runtime::{
     FragmentInput, GeneratedProjectShader, Lane, Mat4, Quad, Texture2d, Vec2, Vec3, Vec4,
     QUAD_LANES,
 };
-use pill_software_renderer_profile::ShadingTier;
+use pill_software_renderer_config::ShadingMethod;
 
 // Current crate
 use crate::framebuffer::{pack_rgb565_linear, Framebuffer};
@@ -466,9 +466,9 @@ pub fn neutral_normal_texture() -> Texture2d<'static> {
 /// depth. A pass that reads depth without writing it draws over what is there
 /// without hiding what comes after it.
 ///
-/// `tier` is how often the fragment stage runs. [`ShadingTier::PerPixel`] calls
-/// it for every covered pixel, and [`ShadingTier::Gouraud`] calls it once per
-/// corner and interpolates the colours it returns. Whichever tier, a triangle
+/// `shading method` is how often the fragment stage runs. [`ShadingMethod::PerPixel`] calls
+/// it for every covered pixel, and [`ShadingMethod::Gouraud`] calls it once per
+/// corner and interpolates the colours it returns. Whichever shading method, a triangle
 /// whose corners carry the same inputs takes the flat loop: one shade for the
 /// whole face, then the depth test for every pixel.
 #[allow(clippy::too_many_arguments)]
@@ -480,11 +480,11 @@ pub fn draw_triangle(
     cull: CullMode,
     depth_write: bool,
     shading: Shading<'_>,
-    tier: ShadingTier,
+    shading_method: ShadingMethod,
     draw: &Draw<'_>,
 ) -> u32 {
     // Step 1: Cut the triangle at the near plane, then draw the visible part as
-    // a fan, which is what the flat tier does with its own clipped polygon.
+    // a fan, which is what the flat shading method does with its own clipped polygon.
     let (polygon_corner_count, polygon) = clip_to_near(corners);
     let mut written_pixel_count = 0;
     for index in 1..polygon_corner_count.saturating_sub(1) {
@@ -498,7 +498,7 @@ pub fn draw_triangle(
             cull,
             depth_write,
             shading,
-            tier,
+            shading_method,
             draw,
         );
     }
@@ -515,7 +515,7 @@ fn fill_triangle(
     cull: CullMode,
     depth_write: bool,
     shading: Shading<'_>,
-    tier: ShadingTier,
+    shading_method: ShadingMethod,
     draw: &Draw<'_>,
 ) -> u32 {
     // Step 1: One winding, so the three edge tests share a sign, and no pixels
@@ -551,10 +551,10 @@ fn fill_triangle(
                 Vec4::new(0.0, 0.0, 0.0, 1.0),
             )
         });
-    // The Gouraud tier runs the fragment stage at each corner and blends the
+    // The Gouraud shading method runs the fragment stage at each corner and blends the
     // three colours it returns. A shader that reads its own position cannot be
     // shaded per corner, so it stays per pixel.
-    let corner_colours = (tier == ShadingTier::Gouraud
+    let corner_colours = (shading_method == ShadingMethod::Gouraud
         && flat_colour.is_none()
         && !shading.reads_position())
     .then(|| {
@@ -695,7 +695,7 @@ impl QuadPixel {
 /// This path writes one pixel at a time rather than filling runs of pixels,
 /// because a quad is the unit of work here and a block across a triangle's edge
 /// covers pixels on both sides of it. It suits only a shader that reads
-/// derivatives, so the tiers that read none keep the run-filling loops.
+/// derivatives, so the shading methods that read none keep the run-filling loops.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_quads<F>(
     framebuffer: &mut Framebuffer,
@@ -1066,7 +1066,7 @@ impl<'a> Shading<'a> {
     ///
     /// An interpreted shader is assumed to read it. The text comes from the
     /// person editing the shader and nothing here can prove otherwise, so the
-    /// tiers that would shade a triangle once or per corner leave it per pixel.
+    /// shading methods that would shade a triangle once or per corner leave it per pixel.
     fn reads_position(&self) -> bool {
         match self {
             Shading::Generated { shader, .. } => shader.reads_fragment_position(),
@@ -1093,7 +1093,7 @@ pub struct InterpretedDraw<'a> {
     /// The uniform blocks, by the name the shader binds each under.
     blocks: Vec<(String, Value)>,
     /// What a draw shows when the program cannot run: the material's own
-    /// colour, which is the flat tier's answer.
+    /// colour, which is the flat shading method's answer.
     fallback_colour: Vec4,
 }
 
@@ -1760,7 +1760,7 @@ mod tests {
             CullMode::None,
             true,
             Shading::generated(GeneratedShader::Unlit),
-            ShadingTier::PerPixel,
+            ShadingMethod::PerPixel,
             &draw,
         );
 
@@ -1777,11 +1777,11 @@ mod tests {
         );
     }
 
-    /// The Gouraud tier shades the triangle at its three corners and blends the
+    /// The Gouraud shading method shades the triangle at its three corners and blends the
     /// colours it got: the pixel in the middle is a mix of them, where the
-    /// per-pixel tier samples that pixel's own texel.
+    /// per-pixel shading method samples that pixel's own texel.
     #[test]
-    fn the_gouraud_tier_blends_the_colours_it_shaded_at_the_corners() {
+    fn the_gouraud_shading_method_blends_the_colours_it_shaded_at_the_corners() {
         let texels = [0xF800_u16, 0x07E0, 0x001F, 0xFFFF];
         let texture = Texture2d::new(2, 2, &texels);
         let lights = LightBlock::default();
@@ -1791,7 +1791,7 @@ mod tests {
             placed_at(15.0, 1.0, 16.0, 16.0, Vec2::new(1.0, 0.0)),
             placed_at(1.0, 15.0, 16.0, 16.0, Vec2::new(0.0, 1.0)),
         ];
-        let middle = |tier| {
+        let middle = |shading_method| {
             let (mut framebuffer, mut depth) = target(16, 16);
             draw_triangle(
                 &mut framebuffer,
@@ -1801,22 +1801,22 @@ mod tests {
                 CullMode::None,
                 true,
                 Shading::generated(GeneratedShader::Unlit),
-                tier,
+                shading_method,
                 &draw,
             );
             framebuffer.pixel(5, 5)
         };
 
-        let blended = middle(ShadingTier::Gouraud);
+        let blended = middle(ShadingMethod::Gouraud);
         assert!(blended.is_some(), "the Gouraud triangle wrote no pixel");
         assert_ne!(
             blended,
-            middle(ShadingTier::PerPixel),
-            "the Gouraud tier shaded the pixel itself instead of blending its corners"
+            middle(ShadingMethod::PerPixel),
+            "the Gouraud shading method shaded the pixel itself instead of blending its corners"
         );
     }
 
-    /// The nearer of two triangles keeps its pixel, as the flat tier's depth
+    /// The nearer of two triangles keeps its pixel, as the flat shading method's depth
     /// test does.
     #[test]
     fn the_nearer_triangle_keeps_the_pixel() {
@@ -1838,7 +1838,7 @@ mod tests {
             CullMode::None,
             true,
             Shading::generated(GeneratedShader::Unlit),
-            ShadingTier::PerPixel,
+            ShadingMethod::PerPixel,
             &draw,
         );
         let mut nearer = far;
@@ -1858,7 +1858,7 @@ mod tests {
             CullMode::None,
             true,
             Shading::generated(GeneratedShader::Unlit),
-            ShadingTier::PerPixel,
+            ShadingMethod::PerPixel,
             &black,
         );
 
@@ -1997,7 +1997,7 @@ mod tests {
             CullMode::None,
             true,
             Shading::generated(GeneratedShader::Unlit),
-            ShadingTier::PerPixel,
+            ShadingMethod::PerPixel,
             &draw,
         );
 
@@ -2006,7 +2006,7 @@ mod tests {
     }
 
     /// A triangle whose corners carry the same inputs is shaded once and then
-    /// only depth-tested, which is the flat loop inside the per-pixel tier. The
+    /// only depth-tested, which is the flat loop inside the per-pixel shading method. The
     /// result must be the colour the fragment stage gives those inputs.
     #[test]
     fn a_uniform_triangle_takes_the_flat_loop() {
@@ -2040,7 +2040,7 @@ mod tests {
             CullMode::None,
             true,
             Shading::generated(GeneratedShader::Unlit),
-            ShadingTier::PerPixel,
+            ShadingMethod::PerPixel,
             &black,
         );
 
@@ -2173,7 +2173,7 @@ mod tests {
     }
 
     /// A triangle turned away is drawn only when the material asks for both
-    /// sides, as the flat tier decides it.
+    /// sides, as the flat shading method decides it.
     #[test]
     fn a_face_turned_away_is_culled_unless_both_sides_are_drawn() {
         let (mut framebuffer, mut depth) = target(16, 16);
@@ -2195,7 +2195,7 @@ mod tests {
             CullMode::Back,
             true,
             Shading::generated(GeneratedShader::Unlit),
-            ShadingTier::PerPixel,
+            ShadingMethod::PerPixel,
             &draw,
         );
         assert_eq!(culled, 0, "a face turned away was drawn");
@@ -2208,7 +2208,7 @@ mod tests {
             CullMode::None,
             true,
             Shading::generated(GeneratedShader::Unlit),
-            ShadingTier::PerPixel,
+            ShadingMethod::PerPixel,
             &draw,
         );
         assert!(both_sides > 0, "a both-sided material drew nothing");

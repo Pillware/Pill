@@ -1266,8 +1266,8 @@ mod tests {
         let capability = renderer
             .settings
             .iter()
-            .find(|setting| setting.key == "tiers")
-            .expect("tiers is declared");
+            .find(|setting| setting.key == "shading_methods")
+            .expect("shading_methods is declared");
         assert!(
             capability.embedded_device_only,
             "a capability is the embedded device config's to state"
@@ -1276,8 +1276,8 @@ mod tests {
         let choice = renderer
             .settings
             .iter()
-            .find(|setting| setting.key == "default_tier")
-            .expect("default_tier is declared");
+            .find(|setting| setting.key == "default_shading_method")
+            .expect("default_shading_method is declared");
         assert!(
             !choice.embedded_device_only,
             "a choice is the project's to make"

@@ -1,10 +1,10 @@
-//! The profile vocabulary the processor renderer draws under, and the checker
+//! The software renderer config the processor renderer draws under, and the checker
 //! that decides what one target may run.
 //!
 //! # Responsibilities
 //!
-//! - Define [`ShadingTier`] and [`RenderProfile`]: the levels the processor
-//!   renderer can draw at, and what one target allows.
+//! - Define [`ShadingMethod`] and [`SoftwareRendererConfig`]: the shading methods the
+//!   processor renderer can draw with, and what one target allows.
 //! - Define the fixed fallback table ([`Fallback`]), the target's policy for
 //!   what it cannot do ([`UnsupportedPolicy`]), and the findings a capability
 //!   check reports ([`CapabilityFinding`], [`CapabilityReport`]).
@@ -13,18 +13,19 @@
 //!
 //! # Design
 //!
-//! The profile belongs to the renderer that draws under it, not to the contract
+//! The config belongs to the renderer that draws under it, not to the contract
 //! every renderer implements. That contract carries the frame and the frame's
 //! vocabulary. This crate carries what the processor renderer may draw with. A
-//! renderer reads its profile inside its own image, and the frontend never
-//! names one.
+//! renderer reads its config inside its own image, and the frontend never names
+//! one.
 //!
-//! A profile is only data: no device is asked, no adapter is queried. The
-//! numbers are not in this crate. Each embedded device config folder holds the whole profile of
-//! its embedded device, taken from that embedded device config's settings. The build and the host read it
-//! from there, and a bundle hands the resolved profile to the renderer it
-//! links. So no embedded device config's limits are written twice, and no crate has to look a
-//! profile up by name.
+//! A config is only data: no device is asked, no adapter is queried. The
+//! numbers are not in this crate. Each embedded device config folder holds the
+//! whole config of its embedded device, taken from that embedded device
+//! config's settings. The build and the host read it from there, and a bundle
+//! hands the resolved config to the renderer it links. So no embedded device
+//! config's limits are written twice, and no crate has to look a config up by
+//! name.
 //!
 //! A renderer loaded as a module builds these values inside its own image, and
 //! a reload unmaps that image. So every field is owned - a `String`, a `Vec`, a
@@ -34,19 +35,19 @@
 use core::fmt;
 
 // =============================================================================
-// ShadingTier
+// ShadingMethod
 // =============================================================================
 
 /// How often the processor renderer evaluates a material's fragment shader.
 ///
 /// The variants are declared from the cheapest to the most expensive, so their
-/// order is the cost order. That lets the check cap a request to a profile with
+/// order is the cost order. That lets the check cap a request to a software renderer config with
 /// a comparison instead of a table.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
-pub enum ShadingTier {
+pub enum ShadingMethod {
     /// Once per triangle, from the triangle's first corner.
     Flat,
     /// Once per vertex, then interpolated across the triangle.
@@ -55,33 +56,33 @@ pub enum ShadingTier {
     PerPixel,
 }
 
-impl ShadingTier {
-    /// Every tier, cheapest first.
-    pub const ALL: [ShadingTier; 3] = [
-        ShadingTier::Flat,
-        ShadingTier::Gouraud,
-        ShadingTier::PerPixel,
+impl ShadingMethod {
+    /// Every shading method, cheapest first.
+    pub const ALL: [ShadingMethod; 3] = [
+        ShadingMethod::Flat,
+        ShadingMethod::Gouraud,
+        ShadingMethod::PerPixel,
     ];
 
-    /// The name this tier answers to in a report and in a profile override's
-    /// `default_tier`.
+    /// The name this shading method answers to in a report and in a software renderer config override's
+    /// `default_shading_method`.
     pub fn name(self) -> &'static str {
         match self {
-            ShadingTier::Flat => "flat",
-            ShadingTier::Gouraud => "gouraud",
-            ShadingTier::PerPixel => "per_pixel",
+            ShadingMethod::Flat => "flat",
+            ShadingMethod::Gouraud => "gouraud",
+            ShadingMethod::PerPixel => "per_pixel",
         }
     }
 
-    /// The tier this name asks for, or `None` for a name no tier has.
-    pub fn from_name(name: &str) -> Option<ShadingTier> {
-        ShadingTier::ALL
+    /// The shading method this name asks for, or `None` for a name no shading method has.
+    pub fn from_name(name: &str) -> Option<ShadingMethod> {
+        ShadingMethod::ALL
             .into_iter()
-            .find(|tier| tier.name() == name)
+            .find(|shading_method| shading_method.name() == name)
     }
 }
 
-impl fmt::Display for ShadingTier {
+impl fmt::Display for ShadingMethod {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())
     }
@@ -102,9 +103,9 @@ impl fmt::Display for ShadingTier {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Fallback {
-    /// A tier the profile does not allow becomes the closest one it does.
-    TierCapped,
-    /// A skybox the profile cannot draw per pixel becomes a clear colour.
+    /// A shading method the software renderer config does not allow becomes the closest one it does.
+    ShadingMethodCapped,
+    /// A skybox the software renderer config cannot draw per pixel becomes a clear colour.
     SkyboxToClearColour,
     /// Bilinear filtering becomes nearest.
     BilinearToNearest,
@@ -112,9 +113,9 @@ pub enum Fallback {
     MipmapsDropped,
     /// An HDR offscreen target becomes an RGBA8 one.
     HdrToLdr,
-    /// A fullscreen pass the profile cannot run is skipped.
+    /// A fullscreen pass the software renderer config cannot run is skipped.
     SkipFullscreenPass,
-    /// A material whose shader needs a feature the profile lacks draws with
+    /// A material whose shader needs a feature the software renderer config lacks draws with
     /// the default shader.
     DefaultShader,
     /// A project's own shader draws with the default shader until project
@@ -125,7 +126,7 @@ pub enum Fallback {
 impl Fallback {
     /// Every fallback, in declaration order.
     pub const ALL: [Fallback; 8] = [
-        Fallback::TierCapped,
+        Fallback::ShadingMethodCapped,
         Fallback::SkyboxToClearColour,
         Fallback::BilinearToNearest,
         Fallback::MipmapsDropped,
@@ -139,7 +140,7 @@ impl Fallback {
     /// in a report.
     pub fn name(self) -> &'static str {
         match self {
-            Fallback::TierCapped => "tier_capped",
+            Fallback::ShadingMethodCapped => "shading_method_capped",
             Fallback::SkyboxToClearColour => "skybox_to_clear_colour",
             Fallback::BilinearToNearest => "bilinear_to_nearest",
             Fallback::MipmapsDropped => "mipmaps_dropped",
@@ -157,7 +158,7 @@ impl Fallback {
     /// filtered.
     pub fn allowed_by_default(self) -> bool {
         match self {
-            Fallback::TierCapped
+            Fallback::ShadingMethodCapped
             | Fallback::SkyboxToClearColour
             | Fallback::BilinearToNearest
             | Fallback::MipmapsDropped
@@ -203,10 +204,10 @@ impl fmt::Display for Fallback {
 }
 
 // =============================================================================
-// Target policy and profile parts
+// Target policy and software renderer config parts
 // =============================================================================
 
-/// What a target does with a requirement its profile cannot meet.
+/// What a target does with a requirement its software renderer config cannot meet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnsupportedPolicy {
@@ -228,7 +229,7 @@ impl UnsupportedPolicy {
     }
 }
 
-/// How a profile samples a texture.
+/// How a software renderer config samples a texture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filtering {
@@ -239,7 +240,7 @@ pub enum Filtering {
     Bilinear,
 }
 
-/// An offscreen colour format a profile can render into.
+/// An offscreen colour format a software renderer config can render into.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -251,11 +252,11 @@ pub enum OffscreenFormat {
     Rgba16f,
 }
 
-/// Where a profile keeps the bytes of an offscreen target.
+/// Where a software renderer config keeps the bytes of an offscreen target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OffscreenMemory {
-    /// The profile allows no offscreen target at all.
+    /// The software renderer config allows no offscreen target at all.
     #[default]
     Unavailable,
     /// The same internal RAM the framebuffer uses.
@@ -264,7 +265,7 @@ pub enum OffscreenMemory {
     Psram,
 }
 
-/// What a profile can do about double buffering the display.
+/// What a software renderer config can do about double buffering the display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DoubleBuffering {
@@ -279,7 +280,7 @@ pub enum DoubleBuffering {
     InternalStrips,
 }
 
-/// How well a profile can draw a sky.
+/// How well a software renderer config can draw a sky.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkyboxSupport {
@@ -290,7 +291,7 @@ pub enum SkyboxSupport {
     PerPixel,
 }
 
-/// The shader features a profile's hardware can run.
+/// The shader features a software renderer config's hardware can run.
 ///
 /// A shader that uses a feature its target lacks is what
 /// [`Fallback::DefaultShader`] exists for.
@@ -301,7 +302,7 @@ pub struct ShaderFeatures {
     /// They need a 2x2 block of pixels shaded together, which the
     /// single-threaded scanline rasterizer does not have.
     pub derivatives: bool,
-    /// `discard` (throwing a pixel away inside the shader), which the flat tier
+    /// `discard` (throwing a pixel away inside the shader), which the flat shading method
     /// cannot run: its loop drops pixels only when they fail the depth test.
     pub discard: bool,
     /// Read-only storage buffers a shader binds besides its uniforms.
@@ -309,18 +310,18 @@ pub struct ShaderFeatures {
 }
 
 // =============================================================================
-// ProfileOverride
+// SoftwareRendererConfigOverride
 // =============================================================================
 
-/// The individual limits a target may change on top of its profile.
+/// The individual limits a target may change on top of its software renderer config.
 ///
-/// An embedded device with more RAM than the profile assumes, or a display of another size,
-/// says so here instead of needing a profile of its own.
+/// An embedded device with more RAM than the software renderer config assumes, or a display of another size,
+/// says so here instead of needing a software renderer config of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ProfileOverride {
-    /// The tier a material without its own request draws at.
-    pub default_tier: Option<ShadingTier>,
+pub struct SoftwareRendererConfigOverride {
+    /// The shading method a material without its own request draws at.
+    pub default_shading_method: Option<ShadingMethod>,
     /// Free heap for everything the renderer keeps, in bytes.
     pub ram_budget_bytes: Option<u64>,
     /// The part of the RAM budget textures may use, in bytes.
@@ -338,12 +339,12 @@ pub struct ProfileOverride {
     pub double_buffering: Option<DoubleBuffering>,
 }
 
-impl ProfileOverride {
+impl SoftwareRendererConfigOverride {
     /// Builds the override these name-and-value pairs describe.
     ///
     /// Each pair holds one of this type's limits and its value as text. The
     /// name is the one the renderer's settings use for that limit. The value is
-    /// a tier's name, a byte count, `WxH` for a resolution, or a
+    /// a shading method's name, a byte count, `WxH` for a resolution, or a
     /// double-buffering mode's name.
     ///
     /// # Errors
@@ -357,10 +358,10 @@ impl ProfileOverride {
         for (name, value) in pairs {
             let unparsable_value_error = || format!("`{value}` is not a value `{name}` can take");
             match *name {
-                "default_tier" => {
-                    overrides.default_tier = Some(
-                        ShadingTier::from_name(value)
-                            .ok_or_else(|| format!("`{value}` is not a shading tier"))?,
+                "default_shading_method" => {
+                    overrides.default_shading_method = Some(
+                        ShadingMethod::from_name(value)
+                            .ok_or_else(|| format!("`{value}` is not a shading method"))?,
                     );
                 }
                 "ram_budget_bytes" => {
@@ -406,7 +407,7 @@ impl ProfileOverride {
                 }
                 unknown => {
                     return Err(format!(
-                        "`{unknown}` is not a profile limit a target may override"
+                        "`{unknown}` is not a software renderer config limit a target may override"
                     ));
                 }
             }
@@ -416,29 +417,29 @@ impl ProfileOverride {
 }
 
 // =============================================================================
-// RenderProfile
+// SoftwareRendererConfig
 // =============================================================================
 
 /// What one target can draw.
 ///
-/// A device build's profile is its embedded device config's renderer settings with the
-/// target's [`ProfileOverride`] applied. A target with no embedded device config keeps the
-/// renderer's own defaults. The renderer reads these values, reports them as
-/// its capabilities and follows them. It makes no capability decision of its
-/// own.
+/// A device build's config is its embedded device config's renderer settings
+/// with the target's [`SoftwareRendererConfigOverride`] applied. A target with
+/// no embedded device config keeps the renderer's own defaults. The renderer
+/// reads these values, reports them as its capabilities and follows them. It
+/// makes no capability decision of its own.
 ///
-/// The serde form is the resolved profile the settings tool writes. Every
-/// field is required and no other key is allowed, so a profile that is missing
-/// a field, or that names an unknown one, fails to read.
+/// The serde form is the resolved config the settings tool writes. Every field
+/// is required and no other key is allowed, so a config that is missing a
+/// field, or that names an unknown one, fails to read.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RenderProfile {
-    /// The profile's name, as a project's settings spell it.
+pub struct SoftwareRendererConfig {
+    /// The config's name, as a project's settings spell it.
     pub name: String,
-    /// The tiers the target can draw, cheapest first.
-    pub tiers: Vec<ShadingTier>,
-    /// The tier a material without its own request draws at.
-    pub default_tier: ShadingTier,
+    /// The shading methods the target can draw, cheapest first.
+    pub shading_methods: Vec<ShadingMethod>,
+    /// The shading method a material without its own request draws at.
+    pub default_shading_method: ShadingMethod,
     /// The kinds of pass the target can run.
     pub pass_kinds: Vec<pill_renderer_api::frame::PassKind>,
     /// How far a fullscreen pass may be downscaled, written as the divisor of
@@ -466,7 +467,7 @@ pub struct RenderProfile {
     /// memory capture taken when the display is ready, before the renderer asks
     /// for anything. A project that allocates memory before the renderer starts
     /// declares its own number through
-    /// [`ProfileOverride::surface_budget_bytes`].
+    /// [`SoftwareRendererConfigOverride::surface_budget_bytes`].
     pub surface_budget_bytes: Option<u64>,
     /// The share of the flash an image may take, in permille of the app
     /// partition: 900 for the 90% gate.
@@ -493,55 +494,69 @@ pub struct RenderProfile {
     pub ray_tracing: bool,
 }
 
-impl RenderProfile {
-    /// Returns the tier this profile allows that is nearest to `requested`.
+impl SoftwareRendererConfig {
+    /// Returns the shading method this config allows that is nearest to
+    /// `requested`.
     ///
-    /// A request the profile meets is answered unchanged. A request above its
-    /// limit becomes the limit, which is [`Fallback::TierCapped`]. A request
-    /// below every allowed tier becomes the cheapest allowed one, so a profile
-    /// that only draws per pixel still draws.
-    pub fn tier_within_limit(&self, requested: ShadingTier) -> ShadingTier {
-        let mut chosen = self.tiers.iter().copied().min().unwrap_or(requested);
-        for tier in self.tiers.iter().copied().filter(|tier| *tier <= requested) {
-            if tier > chosen {
-                chosen = tier;
+    /// A request the config meets is answered unchanged. A request above its
+    /// limit becomes the limit, which is [`Fallback::ShadingMethodCapped`]. A
+    /// request below every allowed shading method becomes the cheapest allowed
+    /// one, so a config that only draws per pixel still draws.
+    pub fn method_within_limit(&self, requested: ShadingMethod) -> ShadingMethod {
+        let mut chosen = self
+            .shading_methods
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(requested);
+        for shading_method in self
+            .shading_methods
+            .iter()
+            .copied()
+            .filter(|shading_method| *shading_method <= requested)
+        {
+            if shading_method > chosen {
+                chosen = shading_method;
             }
         }
         chosen
     }
 
-    /// Returns this profile with the override's limits applied.
+    /// Returns this config with the override's limits applied.
     ///
-    /// Only the limits the override names change. The copy keeps the profile's
-    /// own name, because two targets on one embedded device config are the same profile with
-    /// different numbers.
-    pub fn with_override(&self, overrides: &ProfileOverride) -> RenderProfile {
-        let mut profile = self.clone();
-        if let Some(tier) = overrides.default_tier {
-            profile.default_tier = tier;
+    /// Only the limits the override names change. The copy keeps the config's
+    /// own name, because two targets on one embedded device config are the same
+    /// config with different numbers.
+    pub fn with_override(
+        &self,
+        overrides: &SoftwareRendererConfigOverride,
+    ) -> SoftwareRendererConfig {
+        let mut software_renderer_config = self.clone();
+        if let Some(shading_method) = overrides.default_shading_method {
+            software_renderer_config.default_shading_method = shading_method;
         }
         if let Some(budget) = overrides.ram_budget_bytes {
-            profile.ram_budget_bytes = Some(budget);
+            software_renderer_config.ram_budget_bytes = Some(budget);
         }
         if let Some(budget) = overrides.texture_ram_budget_bytes {
-            profile.texture_ram_budget_bytes = Some(budget);
+            software_renderer_config.texture_ram_budget_bytes = Some(budget);
         }
         if let Some(budget) = overrides.surface_budget_bytes {
-            profile.surface_budget_bytes = Some(budget);
+            software_renderer_config.surface_budget_bytes = Some(budget);
         }
         if let Some(outputs) = overrides.max_extra_outputs {
-            profile.max_extra_outputs = outputs;
+            software_renderer_config.max_extra_outputs = outputs;
         }
         if let Some(bits) = overrides.depth_bits {
-            profile.depth_bits = bits;
+            software_renderer_config.depth_bits = bits;
         }
         if let Some(size) = overrides.max_resolution {
-            profile.max_resolution = size;
+            software_renderer_config.max_resolution = size;
         }
         if let Some(buffering) = overrides.double_buffering {
-            profile.double_buffering = buffering;
+            software_renderer_config.double_buffering = buffering;
         }
-        profile
+        software_renderer_config
     }
 }
 
@@ -590,18 +605,18 @@ pub struct CapabilityFinding {
 pub struct CapabilityReport {
     /// The target's name, as the project's settings spell it.
     pub target: String,
-    /// The profile that target resolved to.
-    pub profile: String,
+    /// The software renderer config that target resolved to.
+    pub software_renderer_config: String,
     /// One finding per requirement, and one for the surface.
     pub findings: Vec<CapabilityFinding>,
 }
 
 impl CapabilityReport {
-    /// An empty report for one target and its profile.
-    pub fn for_target(target: &str, profile: &RenderProfile) -> Self {
+    /// An empty report for one target and its software renderer config.
+    pub fn for_target(target: &str, software_renderer_config: &SoftwareRendererConfig) -> Self {
         Self {
             target: target.to_string(),
-            profile: profile.name.clone(),
+            software_renderer_config: software_renderer_config.name.clone(),
             findings: Vec::new(),
         }
     }
@@ -631,14 +646,14 @@ impl CapabilityReport {
 
 impl fmt::Display for CapabilityReport {
     /// Prints the report the way the editor and the build read it. The first
-    /// line names the target and its profile, each finding gets one aligned
+    /// line names the target and its software renderer config, each finding gets one aligned
     /// line, and a target that refused something ends with the count and a
     /// note that the build stopped.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             formatter,
-            "target {} (profile {})",
-            self.target, self.profile
+            "target {} (config {})",
+            self.target, self.software_renderer_config
         )?;
         let asset_width = self
             .findings
@@ -713,8 +728,8 @@ pub struct PassRequirement {
 pub struct MaterialRequirement {
     /// The material, as a project-relative path.
     pub asset: String,
-    /// The tier it asks for, or `None` for the profile's default.
-    pub tier: Option<ShadingTier>,
+    /// The shading method it asks for, or `None` for the software renderer config's default.
+    pub shading_method: Option<ShadingMethod>,
     /// The shader features its shader needs.
     pub shader_features: ShaderFeatures,
     /// Whether its shader is the project's own, which the software renderer
@@ -810,17 +825,17 @@ pub enum PassOutcome {
     /// It is skipped.
     Skipped,
     /// It is replaced by a clear colour, which is all that is left of a sky the
-    /// profile cannot draw.
+    /// software renderer config cannot draw.
     SkyboxToClearColour,
 }
 
-/// The tier one material draws at.
+/// The shading method one material draws at.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlannedMaterial {
     /// The material, as a project-relative path.
     pub asset: String,
-    /// The tier it draws at on this target.
-    pub tier: ShadingTier,
+    /// The shading method it draws at on this target.
+    pub shading_method: ShadingMethod,
 }
 
 /// What one pass does.
@@ -847,19 +862,19 @@ pub struct PlannedTexture {
 
 /// What the target draws, decided once and followed by everything downstream.
 ///
-/// It records the tier of each material, what each pass does, how each texture
+/// It records the shading method of each material, what each pass does, how each texture
 /// is stored, and which shaders to generate code for.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedPlan {
     /// The target's name.
     pub target: String,
-    /// The profile it resolved to, with the target's own limits already
+    /// The software renderer config it resolved to, with the target's own limits already
     /// applied.
     ///
-    /// The profile is stored here as a value, not as a name. A renderer that
+    /// The software renderer config is stored here as a value, not as a name. A renderer that
     /// follows the plan therefore draws with the numbers the check agreed to,
     /// and a target that overrode a limit keeps that limit.
-    pub profile: RenderProfile,
+    pub software_renderer_config: SoftwareRendererConfig,
     /// One entry per material.
     pub materials: Vec<PlannedMaterial>,
     /// One entry per pass.
@@ -874,12 +889,12 @@ pub struct ResolvedPlan {
 // The check
 // =============================================================================
 
-/// One target's answer to what a project uses: the profile, the fallbacks it
+/// One target's answer to what a project uses: the software renderer config, the fallbacks it
 /// accepts beyond the defaults, and what it does with the rest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetLimits {
     /// What the target can do.
-    pub profile: RenderProfile,
+    pub software_renderer_config: SoftwareRendererConfig,
     /// The fallbacks it accepts although they change the picture.
     pub accept_fallbacks: Vec<Fallback>,
     /// What it does with a requirement it cannot meet.
@@ -909,9 +924,9 @@ fn surface_bytes(width: u32, height: u32) -> u64 {
 impl TargetLimits {
     /// A target that takes every fallback allowed by default and records each
     /// one as a degraded finding.
-    pub fn new(profile: RenderProfile) -> Self {
+    pub fn new(software_renderer_config: SoftwareRendererConfig) -> Self {
         Self {
-            profile,
+            software_renderer_config,
             accept_fallbacks: Vec::new(),
             on_unsupported: UnsupportedPolicy::Degrade,
         }
@@ -953,10 +968,10 @@ impl TargetLimits {
     /// plan during the same pass over them, so the report and the plan can
     /// never disagree.
     pub fn check(&self, target: &str, requirements: &[Requirement]) -> CheckResult {
-        let mut report = CapabilityReport::for_target(target, &self.profile);
+        let mut report = CapabilityReport::for_target(target, &self.software_renderer_config);
         let mut plan = ResolvedPlan {
             target: target.to_string(),
-            profile: self.profile.clone(),
+            software_renderer_config: self.software_renderer_config.clone(),
             materials: Vec::new(),
             passes: Vec::new(),
             textures: Vec::new(),
@@ -981,27 +996,27 @@ impl TargetLimits {
     }
 
     /// Checks the surface the target draws: its two frame-sized buffers against
-    /// the profile's surface budget.
+    /// the software renderer config's surface budget.
     ///
     /// The renderer needs one packed RGB565 `u16` and one depth `u16` per
     /// pixel, and it allocates both at start-up. Both must therefore fit in one
     /// unbroken run of free memory. The budget is the largest such run an
-    /// embedded device measured before the renderer asked for anything. A profile nobody has
+    /// embedded device measured before the renderer asked for anything. A software renderer config nobody has
     /// measured carries none: the bytes are reported and nothing is refused.
     ///
     /// The rule errs on the safe side. Two separate allocations can sometimes
     /// fit in a fragmented heap that no single run could hold, so this can
     /// refuse a project that would have run. It never passes one that cannot.
     fn check_surface(&self, report: &mut CapabilityReport) {
-        let (width, height) = self.profile.max_resolution;
+        let (width, height) = self.software_renderer_config.max_resolution;
         let bytes = surface_bytes(width, height);
         let detail =
             format!("{width}x{height} needs {bytes} bytes for its framebuffer and depth buffer");
-        let Some(budget) = self.profile.surface_budget_bytes else {
+        let Some(budget) = self.software_renderer_config.surface_budget_bytes else {
             report.push(
                 "surface",
                 CapabilityOutcome::Supported,
-                format!("{detail}; the profile has no contiguous run measured"),
+                format!("{detail}; the software renderer config has no contiguous run measured"),
             );
             return;
         };
@@ -1009,18 +1024,18 @@ impl TargetLimits {
             report.push(
                 "surface",
                 CapabilityOutcome::Refused,
-                format!("{detail}; the profile's largest run is {budget}"),
+                format!("{detail}; the software renderer config's largest run is {budget}"),
             );
             return;
         }
         report.push(
             "surface",
             CapabilityOutcome::Supported,
-            format!("{detail}; the profile's largest run is {budget}"),
+            format!("{detail}; the software renderer config's largest run is {budget}"),
         );
     }
 
-    /// One pass: its kind, its offscreen target and how much of it the profile
+    /// One pass: its kind, its offscreen target and how much of it the software renderer config
     /// can hold.
     fn check_pass(
         &self,
@@ -1028,9 +1043,12 @@ impl TargetLimits {
         report: &mut CapabilityReport,
         plan: &mut ResolvedPlan,
     ) {
-        let kind_allowed = self.profile.pass_kinds.contains(&pass.kind);
+        let kind_allowed = self
+            .software_renderer_config
+            .pass_kinds
+            .contains(&pass.kind);
         if pass.kind == pill_renderer_api::frame::PassKind::Skybox
-            && (self.profile.skybox != SkyboxSupport::PerPixel || !kind_allowed)
+            && (self.software_renderer_config.skybox != SkyboxSupport::PerPixel || !kind_allowed)
         {
             let outcome = self.outcome_for(Fallback::SkyboxToClearColour);
             let fallback_taken =
@@ -1046,13 +1064,19 @@ impl TargetLimits {
             report.push(
                 &pass.asset,
                 outcome,
-                "skybox pass -> clear colour (profile draws no sky per pixel)".to_string(),
+                "skybox pass -> clear colour (software renderer config draws no sky per pixel)"
+                    .to_string(),
             );
             return;
         }
         if pass.kind == pill_renderer_api::frame::PassKind::Fullscreen {
-            let scale_ok =
-                pass.scale <= 1.0 / f32::from(self.profile.fullscreen_downscale_at_least.max(1));
+            let scale_ok = pass.scale
+                <= 1.0
+                    / f32::from(
+                        self.software_renderer_config
+                            .fullscreen_downscale_at_least
+                            .max(1),
+                    );
             if !kind_allowed || !scale_ok {
                 let outcome = self.outcome_for(Fallback::SkipFullscreenPass);
                 let skipped = outcome == CapabilityOutcome::Degraded(Fallback::SkipFullscreenPass);
@@ -1068,12 +1092,12 @@ impl TargetLimits {
                     &pass.asset,
                     outcome,
                     format!(
-                        "fullscreen pass at scale {:.2}; the profile runs {}",
+                        "fullscreen pass at scale {:.2}; the software renderer config runs {}",
                         pass.scale,
                         if kind_allowed {
                             format!(
                                 "them at 1/{} or less",
-                                self.profile.fullscreen_downscale_at_least
+                                self.software_renderer_config.fullscreen_downscale_at_least
                             )
                         } else {
                             "no fullscreen pass".to_string()
@@ -1092,13 +1116,13 @@ impl TargetLimits {
                 &pass.asset,
                 CapabilityOutcome::Refused,
                 format!(
-                    "{kind:?} pass, which the profile does not run",
+                    "{kind:?} pass, which the software renderer config does not run",
                     kind = pass.kind
                 ),
             );
             return;
         }
-        if pass.extra_outputs > self.profile.max_extra_outputs {
+        if pass.extra_outputs > self.software_renderer_config.max_extra_outputs {
             plan.passes.push(PlannedPass {
                 asset: pass.asset.clone(),
                 outcome: PassOutcome::Skipped,
@@ -1108,7 +1132,7 @@ impl TargetLimits {
                 CapabilityOutcome::Refused,
                 format!(
                     "{} extra outputs, limit {}",
-                    pass.extra_outputs, self.profile.max_extra_outputs
+                    pass.extra_outputs, self.software_renderer_config.max_extra_outputs
                 ),
             );
             return;
@@ -1154,7 +1178,7 @@ impl TargetLimits {
         );
     }
 
-    /// An offscreen target: its format against the profile's, and its bytes
+    /// An offscreen target: its format against the software renderer config's, and its bytes
     /// against the target's RAM budget.
     fn check_offscreen(
         &self,
@@ -1168,21 +1192,21 @@ impl TargetLimits {
             offscreen_target.height,
             offscreen_target.bytes() / 1024
         );
-        if self.profile.offscreen_memory == OffscreenMemory::Unavailable {
+        if self.software_renderer_config.offscreen_memory == OffscreenMemory::Unavailable {
             return Err((
                 CapabilityOutcome::Refused,
-                format!("{detail}; the profile has no offscreen memory"),
+                format!("{detail}; the software renderer config has no offscreen memory"),
             ));
         }
         let format_allowed = self
-            .profile
+            .software_renderer_config
             .offscreen_formats
             .contains(&offscreen_target.format);
         let mut outcome = CapabilityOutcome::Supported;
         if !format_allowed {
             if offscreen_target.format == OffscreenFormat::Rgba16f
                 && self
-                    .profile
+                    .software_renderer_config
                     .offscreen_formats
                     .contains(&OffscreenFormat::Rgba8)
             {
@@ -1191,7 +1215,7 @@ impl TargetLimits {
                     return Err((
                         outcome,
                         format!(
-                            "{detail}; the profile has no HDR target and {detail} is not accepted",
+                            "{detail}; the software renderer config has no HDR target and {detail} is not accepted",
                             detail = "hdr_to_ldr"
                         ),
                     ));
@@ -1199,11 +1223,11 @@ impl TargetLimits {
             } else {
                 return Err((
                     CapabilityOutcome::Refused,
-                    format!("{detail}; the profile allows no such format"),
+                    format!("{detail}; the software renderer config allows no such format"),
                 ));
             }
         }
-        if let Some(budget) = self.profile.ram_budget_bytes {
+        if let Some(budget) = self.software_renderer_config.ram_budget_bytes {
             if offscreen_target.bytes() > budget {
                 return Err((
                     CapabilityOutcome::Refused,
@@ -1214,7 +1238,7 @@ impl TargetLimits {
         Ok(outcome)
     }
 
-    /// One material: the tier it asks for, the shader features it needs and
+    /// One material: the shading method it asks for, the shader features it needs and
     /// whether its shader is the project's own.
     fn check_material(
         &self,
@@ -1225,13 +1249,15 @@ impl TargetLimits {
         let mut degradations: Vec<Fallback> = Vec::new();
         let mut refused = false;
 
-        // Step 1: the tier the material asks for.
-        let requested = material.tier.unwrap_or(self.profile.default_tier);
-        let tier = self.profile.tier_within_limit(requested);
-        if tier != requested {
-            let outcome = self.outcome_for(Fallback::TierCapped);
-            if outcome == CapabilityOutcome::Degraded(Fallback::TierCapped) {
-                degradations.push(Fallback::TierCapped);
+        // Step 1: the shading method the material asks for.
+        let requested = material
+            .shading_method
+            .unwrap_or(self.software_renderer_config.default_shading_method);
+        let shading_method = self.software_renderer_config.method_within_limit(requested);
+        if shading_method != requested {
+            let outcome = self.outcome_for(Fallback::ShadingMethodCapped);
+            if outcome == CapabilityOutcome::Degraded(Fallback::ShadingMethodCapped) {
+                degradations.push(Fallback::ShadingMethodCapped);
             } else {
                 refused = true;
             }
@@ -1249,9 +1275,13 @@ impl TargetLimits {
         // Step 3: the shader features the material needs.
         let shader_features = &material.shader_features;
         let lacks_feature = (shader_features.derivatives
-            && !self.profile.shader_features.derivatives)
-            || (shader_features.discard && !self.profile.shader_features.discard)
-            || (shader_features.storage_buffers && !self.profile.shader_features.storage_buffers);
+            && !self.software_renderer_config.shader_features.derivatives)
+            || (shader_features.discard && !self.software_renderer_config.shader_features.discard)
+            || (shader_features.storage_buffers
+                && !self
+                    .software_renderer_config
+                    .shader_features
+                    .storage_buffers);
         if lacks_feature {
             let outcome = self.outcome_for(Fallback::DefaultShader);
             if outcome == CapabilityOutcome::Degraded(Fallback::DefaultShader) {
@@ -1263,18 +1293,21 @@ impl TargetLimits {
         }
         // Step 4: report what the target will draw, and plan for it.
         let detail = if refused {
-            format!("asks for {requested}, which this target cannot draw (profile limit {tier})")
+            format!("asks for {requested}, which this target cannot draw (software renderer config limit {shading_method})")
         } else if degradations.is_empty() {
-            format!("draws at {tier} as asked")
+            format!("draws at {shading_method} as asked")
         } else {
             let applied_names: Vec<&str> = degradations.iter().map(|item| item.name()).collect();
-            if degradations.contains(&Fallback::TierCapped) {
+            if degradations.contains(&Fallback::ShadingMethodCapped) {
                 format!(
-                    "asks for {requested}, capped to {tier} ({})",
+                    "asks for {requested}, capped to {shading_method} ({})",
                     applied_names.join(", ")
                 )
             } else {
-                format!("draws at {tier} with {}", applied_names.join(", "))
+                format!(
+                    "draws at {shading_method} with {}",
+                    applied_names.join(", ")
+                )
             }
         };
         let outcome = if refused {
@@ -1287,7 +1320,7 @@ impl TargetLimits {
         };
         plan.materials.push(PlannedMaterial {
             asset: material.asset.clone(),
-            tier,
+            shading_method,
         });
         if !draws_with_default_shader {
             if let Some(shader) = &material.shader {
@@ -1308,7 +1341,8 @@ impl TargetLimits {
     ) {
         let mut degradations: Vec<Fallback> = Vec::new();
         let mut filtering = texture.filtering;
-        if texture.filtering == Filtering::Bilinear && self.profile.filtering == Filtering::Nearest
+        if texture.filtering == Filtering::Bilinear
+            && self.software_renderer_config.filtering == Filtering::Nearest
         {
             let outcome = self.outcome_for(Fallback::BilinearToNearest);
             if outcome == CapabilityOutcome::Degraded(Fallback::BilinearToNearest) {
@@ -1317,7 +1351,7 @@ impl TargetLimits {
             }
         }
         let mut mipmaps = texture.mipmaps;
-        if texture.mipmaps && !self.profile.mipmaps {
+        if texture.mipmaps && !self.software_renderer_config.mipmaps {
             let outcome = self.outcome_for(Fallback::MipmapsDropped);
             if outcome == CapabilityOutcome::Degraded(Fallback::MipmapsDropped) {
                 mipmaps = false;
@@ -1330,11 +1364,12 @@ impl TargetLimits {
             mipmaps,
             filtering,
         });
-        if texture.cubemap && !self.profile.cubemaps {
+        if texture.cubemap && !self.software_renderer_config.cubemaps {
             report.push(
                 &texture.asset,
                 CapabilityOutcome::Refused,
-                "sampled as a cubemap, which the profile cannot sample".to_string(),
+                "sampled as a cubemap, which the software renderer config cannot sample"
+                    .to_string(),
             );
             return;
         }
@@ -1361,19 +1396,19 @@ impl TargetLimits {
     /// One scene: its lights, its sky and whether it asks the target to trace
     /// rays.
     fn check_scene(&self, scene: &SceneRequirement, report: &mut CapabilityReport) {
-        if scene.traced_shadows && !self.profile.ray_tracing {
+        if scene.traced_shadows && !self.software_renderer_config.ray_tracing {
             report.push(
                 &scene.asset,
                 CapabilityOutcome::Refused,
-                "asks for traced shadows, which the profile has no ray tracing for".to_string(),
+                "asks for traced shadows, which the software renderer config has no ray tracing for".to_string(),
             );
             return;
         }
-        if scene.traced_reflections && !self.profile.ray_tracing {
+        if scene.traced_reflections && !self.software_renderer_config.ray_tracing {
             report.push(
                 &scene.asset,
                 CapabilityOutcome::Refused,
-                "asks for traced reflections, which the profile has no ray tracing for".to_string(),
+                "asks for traced reflections, which the software renderer config has no ray tracing for".to_string(),
             );
             return;
         }
@@ -1389,12 +1424,13 @@ impl TargetLimits {
             );
             return;
         }
-        if scene.skybox && self.profile.skybox != SkyboxSupport::PerPixel {
+        if scene.skybox && self.software_renderer_config.skybox != SkyboxSupport::PerPixel {
             let outcome = self.outcome_for(Fallback::SkyboxToClearColour);
             report.push(
                 &scene.asset,
                 outcome,
-                "skybox -> clear colour (profile draws no sky per pixel)".to_string(),
+                "skybox -> clear colour (software renderer config draws no sky per pixel)"
+                    .to_string(),
             );
             return;
         }
@@ -1435,11 +1471,11 @@ mod tests {
 
     /// An embedded device with no floating point unit: flat and Gouraud shading, geometry
     /// passes only, no offscreen target and small measured budgets.
-    fn limited_profile() -> RenderProfile {
-        RenderProfile {
+    fn limited_config() -> SoftwareRendererConfig {
+        SoftwareRendererConfig {
             name: "limited".to_string(),
-            tiers: vec![ShadingTier::Flat, ShadingTier::Gouraud],
-            default_tier: ShadingTier::Flat,
+            shading_methods: vec![ShadingMethod::Flat, ShadingMethod::Gouraud],
+            default_shading_method: ShadingMethod::Flat,
             pass_kinds: vec![pill_renderer_api::frame::PassKind::Geometry],
             fullscreen_downscale_at_least: 1,
             offscreen_formats: Vec::new(),
@@ -1461,27 +1497,27 @@ mod tests {
         }
     }
 
-    /// The limited embedded device with a floating point unit: every tier, bilinear
+    /// The limited embedded device with a floating point unit: every shading method, bilinear
     /// filtering, a second frame sent in bands of internal RAM and no measured
     /// budget. Nobody has captured this embedded device config yet.
-    fn floating_point_profile() -> RenderProfile {
-        RenderProfile {
+    fn floating_point_config() -> SoftwareRendererConfig {
+        SoftwareRendererConfig {
             name: "floating_point".to_string(),
-            tiers: ShadingTier::ALL.to_vec(),
-            default_tier: ShadingTier::Gouraud,
+            shading_methods: ShadingMethod::ALL.to_vec(),
+            default_shading_method: ShadingMethod::Gouraud,
             filtering: Filtering::Bilinear,
             double_buffering: DoubleBuffering::InternalStrips,
             ram_budget_bytes: None,
             texture_ram_budget_bytes: None,
             surface_budget_bytes: None,
-            ..limited_profile()
+            ..limited_config()
         }
     }
 
     /// An embedded device with PSRAM: an RGBA8 offscreen target in PSRAM, mipmaps, cubemaps
     /// and the three shader features.
-    fn psram_profile() -> RenderProfile {
-        RenderProfile {
+    fn psram_config() -> SoftwareRendererConfig {
+        SoftwareRendererConfig {
             name: "psram".to_string(),
             pass_kinds: vec![
                 pill_renderer_api::frame::PassKind::Geometry,
@@ -1500,22 +1536,22 @@ mod tests {
                 discard: true,
                 storage_buffers: true,
             },
-            ..floating_point_profile()
+            ..floating_point_config()
         }
     }
 
-    /// A generous profile: every tier, every pass kind, both offscreen
+    /// A generous software_renderer_config: every shading method, every pass kind, both offscreen
     /// formats, four extra outputs and a per-pixel sky.
     ///
     /// The checker's tests need a target that degrades nothing. No embedded device config folder
-    /// carries this profile: an embedded device config's numbers come from measuring a real
+    /// carries this software_renderer_config: an embedded device config's numbers come from measuring a real
     /// machine, and nobody measured this one. So the fixture lives here beside
     /// the tests.
-    fn permissive_profile() -> RenderProfile {
-        RenderProfile {
+    fn permissive_config() -> SoftwareRendererConfig {
+        SoftwareRendererConfig {
             name: "permissive".to_string(),
-            tiers: ShadingTier::ALL.to_vec(),
-            default_tier: ShadingTier::PerPixel,
+            shading_methods: ShadingMethod::ALL.to_vec(),
+            default_shading_method: ShadingMethod::PerPixel,
             pass_kinds: vec![
                 pill_renderer_api::frame::PassKind::Geometry,
                 pill_renderer_api::frame::PassKind::Fullscreen,
@@ -1545,13 +1581,13 @@ mod tests {
         }
     }
 
-    /// A target's overrides are read from name-and-value pairs: a tier, a
+    /// A target's overrides are read from name-and-value pairs: a shading method, a
     /// resolution written `WxH`, and byte counts. An unknown limit, or a value
     /// of the wrong shape, is refused by name.
     #[test]
     fn a_targets_overrides_are_read_from_name_and_value_pairs() {
-        let overrides = ProfileOverride::from_pairs(&[
-            ("default_tier", "gouraud"),
+        let overrides = SoftwareRendererConfigOverride::from_pairs(&[
+            ("default_shading_method", "gouraud"),
             ("max_resolution", "240x280"),
             ("texture_ram_budget_bytes", "65536"),
             ("surface_budget_bytes", "196608"),
@@ -1559,7 +1595,10 @@ mod tests {
         ])
         .expect("the pairs a bundle writes");
 
-        assert_eq!(overrides.default_tier, Some(ShadingTier::Gouraud));
+        assert_eq!(
+            overrides.default_shading_method,
+            Some(ShadingMethod::Gouraud)
+        );
         assert_eq!(overrides.max_resolution, Some((240, 280)));
         assert_eq!(overrides.texture_ram_budget_bytes, Some(65_536));
         assert_eq!(
@@ -1574,71 +1613,81 @@ mod tests {
         );
         assert_eq!(overrides.ram_budget_bytes, None, "unmentioned stays unset");
 
-        let unknown_limit_error = ProfileOverride::from_pairs(&[("colour_depth", "8")])
-            .expect_err("a limit nothing applies is refused");
+        let unknown_limit_error =
+            SoftwareRendererConfigOverride::from_pairs(&[("colour_depth", "8")])
+                .expect_err("a limit nothing applies is refused");
         assert!(
             unknown_limit_error.contains("colour_depth"),
             "{unknown_limit_error}"
         );
         assert!(
-            ProfileOverride::from_pairs(&[("default_tier", "sketchy")]).is_err(),
-            "a tier that does not exist is refused"
+            SoftwareRendererConfigOverride::from_pairs(&[("default_shading_method", "sketchy")])
+                .is_err(),
+            "a shading method that does not exist is refused"
         );
         assert!(
-            ProfileOverride::from_pairs(&[("max_resolution", "240")]).is_err(),
+            SoftwareRendererConfigOverride::from_pairs(&[("max_resolution", "240")]).is_err(),
             "a resolution needs both sides"
         );
     }
 
-    /// Every profile lists its tiers cheapest first and names a default it
+    /// Every software renderer config lists its shading methods cheapest first and names a default it
     /// allows, which is what makes capping a request a comparison.
     #[test]
-    fn a_requested_tier_is_capped_to_the_highest_the_profile_allows() {
-        for profile in [
-            limited_profile(),
-            floating_point_profile(),
-            psram_profile(),
-            permissive_profile(),
+    fn a_requested_shading_method_is_capped_to_the_highest_the_config_allows() {
+        for software_renderer_config in [
+            limited_config(),
+            floating_point_config(),
+            psram_config(),
+            permissive_config(),
         ] {
             assert!(
-                profile.tiers.windows(2).all(|pair| pair[0] < pair[1]),
-                "{} lists its tiers out of order",
-                profile.name
+                software_renderer_config
+                    .shading_methods
+                    .windows(2)
+                    .all(|pair| pair[0] < pair[1]),
+                "{} lists its shading methods out of order",
+                software_renderer_config.name
             );
             assert!(
-                profile.tiers.contains(&profile.default_tier),
-                "{} default is not among its tiers",
-                profile.name
+                software_renderer_config
+                    .shading_methods
+                    .contains(&software_renderer_config.default_shading_method),
+                "{} default is not among its shading methods",
+                software_renderer_config.name
             );
-            for requested in ShadingTier::ALL {
-                let chosen = profile.tier_within_limit(requested);
+            for requested in ShadingMethod::ALL {
+                let chosen = software_renderer_config.method_within_limit(requested);
                 assert!(
-                    profile.tiers.contains(&chosen),
+                    software_renderer_config.shading_methods.contains(&chosen),
                     "{} answered {chosen} for {requested}, which it does not allow",
-                    profile.name
+                    software_renderer_config.name
                 );
-                if profile.tiers.contains(&requested) {
+                if software_renderer_config
+                    .shading_methods
+                    .contains(&requested)
+                {
                     assert_eq!(
                         chosen, requested,
                         "{} capped a request it allows",
-                        profile.name
+                        software_renderer_config.name
                     );
                 } else {
                     assert!(
                         chosen < requested,
                         "{} did not cap {requested}",
-                        profile.name
+                        software_renderer_config.name
                     );
                 }
             }
         }
         assert_eq!(
-            limited_profile().tier_within_limit(ShadingTier::PerPixel),
-            ShadingTier::Gouraud
+            limited_config().method_within_limit(ShadingMethod::PerPixel),
+            ShadingMethod::Gouraud
         );
         assert_eq!(
-            limited_profile().tier_within_limit(ShadingTier::Flat),
-            ShadingTier::Flat
+            limited_config().method_within_limit(ShadingMethod::Flat),
+            ShadingMethod::Flat
         );
     }
 
@@ -1681,19 +1730,22 @@ mod tests {
     /// An override replaces the limits it names and leaves the rest alone.
     #[test]
     fn an_override_replaces_only_the_limits_it_names() {
-        let limited_embedded_device = limited_profile();
-        let overridden = limited_embedded_device.with_override(&ProfileOverride {
-            default_tier: Some(ShadingTier::Gouraud),
+        let limited_embedded_device = limited_config();
+        let overridden = limited_embedded_device.with_override(&SoftwareRendererConfigOverride {
+            default_shading_method: Some(ShadingMethod::Gouraud),
             ram_budget_bytes: Some(200 * 1024),
-            ..ProfileOverride::default()
+            ..SoftwareRendererConfigOverride::default()
         });
-        assert_eq!(overridden.default_tier, ShadingTier::Gouraud);
+        assert_eq!(overridden.default_shading_method, ShadingMethod::Gouraud);
         assert_eq!(overridden.ram_budget_bytes, Some(200 * 1024));
-        assert_eq!(overridden.tiers, limited_embedded_device.tiers);
+        assert_eq!(
+            overridden.shading_methods,
+            limited_embedded_device.shading_methods
+        );
         assert_eq!(overridden.name, "limited");
         assert_eq!(overridden.depth_bits, limited_embedded_device.depth_bits);
         assert_eq!(
-            limited_embedded_device.with_override(&ProfileOverride::default()),
+            limited_embedded_device.with_override(&SoftwareRendererConfigOverride::default()),
             limited_embedded_device
         );
     }
@@ -1702,7 +1754,7 @@ mod tests {
     /// refusal count.
     #[test]
     fn the_report_lists_every_finding_and_counts_its_refusals() {
-        let mut report = CapabilityReport::for_target("esp32_c6", &limited_profile());
+        let mut report = CapabilityReport::for_target("esp32_c6", &limited_config());
         report.push(
             "passes/bloom_prefilter.render_pass",
             CapabilityOutcome::Refused,
@@ -1710,20 +1762,20 @@ mod tests {
         );
         report.push(
             "materials/rock.material",
-            CapabilityOutcome::Degraded(Fallback::TierCapped),
-            "asks for per_pixel, capped to gouraud (profile limit)".to_string(),
+            CapabilityOutcome::Degraded(Fallback::ShadingMethodCapped),
+            "asks for per_pixel, capped to gouraud (software renderer config limit)".to_string(),
         );
         report.push(
             "shaders/lambert_fragment.hlsl",
             CapabilityOutcome::Supported,
-            "flat tier exact on flat faces, 21 float ops per pixel".to_string(),
+            "flat shading method exact on flat faces, 21 float ops per pixel".to_string(),
         );
         assert_eq!(report.refused_count(), 1);
         assert!(report.is_refused());
 
         let printed = report.to_string();
         let lines: Vec<&str> = printed.lines().collect();
-        assert_eq!(lines[0], "target esp32_c6 (profile limited)");
+        assert_eq!(lines[0], "target esp32_c6 (config limited)");
         assert_eq!(
             lines[1],
             format!(
@@ -1734,33 +1786,36 @@ mod tests {
         assert_eq!(
             lines[2],
             format!(
-                "  degraded  {:<36}asks for per_pixel, capped to gouraud (profile limit)",
+                "  degraded  {:<36}asks for per_pixel, capped to gouraud (software renderer config limit)",
                 "materials/rock.material"
             )
         );
         assert_eq!(
             lines[3],
             format!(
-                "  ok        {:<36}flat tier exact on flat faces, 21 float ops per pixel",
+                "  ok        {:<36}flat shading method exact on flat faces, 21 float ops per pixel",
                 "shaders/lambert_fragment.hlsl"
             )
         );
         assert_eq!(lines[4], "1 refused: build stopped");
 
-        let clean = CapabilityReport::for_target("desktop", &permissive_profile());
+        let clean = CapabilityReport::for_target("desktop", &permissive_config());
         assert!(!clean.is_refused());
-        assert_eq!(clean.to_string(), "target desktop (profile permissive)\n");
+        assert_eq!(
+            clean.to_string(),
+            "target desktop (software renderer config permissive)\n"
+        );
     }
 
-    /// A tier above the profile's limit is capped, and the plan draws at the
-    /// capped tier.
+    /// A shading method above the software renderer config's limit is capped, and the plan draws at the
+    /// capped shading method.
     #[test]
-    fn a_tier_above_the_profile_is_capped_in_the_plan() {
-        let result = TargetLimits::new(limited_profile()).check(
+    fn a_shading_method_above_the_config_is_capped_in_the_plan() {
+        let result = TargetLimits::new(limited_config()).check(
             "esp32_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/rock.material".to_string(),
-                tier: Some(ShadingTier::PerPixel),
+                shading_method: Some(ShadingMethod::PerPixel),
                 shader_features: ShaderFeatures::default(),
                 project_shader: false,
                 shader: Some("shaders/lambert_fragment.hlsl".to_string()),
@@ -1768,26 +1823,29 @@ mod tests {
         );
         assert_eq!(
             result.report.findings[0].outcome,
-            CapabilityOutcome::Degraded(Fallback::TierCapped)
+            CapabilityOutcome::Degraded(Fallback::ShadingMethodCapped)
         );
         assert!(result.report.findings[0]
             .detail
             .contains("capped to gouraud"));
-        assert_eq!(result.plan.materials[0].tier, ShadingTier::Gouraud);
+        assert_eq!(
+            result.plan.materials[0].shading_method,
+            ShadingMethod::Gouraud
+        );
         assert_eq!(
             result.plan.shaders,
             ["shaders/lambert_fragment.hlsl".to_string()]
         );
     }
 
-    /// A material that asks for nothing draws at the profile's default.
+    /// A material that asks for nothing draws at the software renderer config's default.
     #[test]
-    fn a_material_that_asks_for_nothing_draws_at_the_profile_default() {
-        let result = TargetLimits::new(limited_profile()).check(
+    fn a_material_that_asks_for_nothing_draws_at_the_config_default() {
+        let result = TargetLimits::new(limited_config()).check(
             "esp32_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/plain.material".to_string(),
-                tier: None,
+                shading_method: None,
                 shader_features: ShaderFeatures::default(),
                 project_shader: false,
                 shader: None,
@@ -1797,13 +1855,13 @@ mod tests {
             result.report.findings[0].outcome,
             CapabilityOutcome::Supported
         );
-        assert_eq!(result.plan.materials[0].tier, ShadingTier::Flat);
+        assert_eq!(result.plan.materials[0].shading_method, ShadingMethod::Flat);
         assert!(result.plan.shaders.is_empty());
     }
 
-    /// A skybox the profile cannot draw per pixel becomes a clear colour.
+    /// A skybox the software renderer config cannot draw per pixel becomes a clear colour.
     #[test]
-    fn a_skybox_a_profile_cannot_draw_becomes_a_clear_colour() {
+    fn a_skybox_a_config_cannot_draw_becomes_a_clear_colour() {
         let pass = Requirement::Pass(PassRequirement {
             asset: "passes/sky.render_pass".to_string(),
             kind: pill_renderer_api::frame::PassKind::Skybox,
@@ -1812,7 +1870,7 @@ mod tests {
             extra_outputs: 0,
         });
         let esp32_c6 =
-            TargetLimits::new(limited_profile()).check("esp32_c6", std::slice::from_ref(&pass));
+            TargetLimits::new(limited_config()).check("esp32_c6", std::slice::from_ref(&pass));
         assert_eq!(
             esp32_c6.report.findings[0].outcome,
             CapabilityOutcome::Degraded(Fallback::SkyboxToClearColour)
@@ -1823,7 +1881,7 @@ mod tests {
         );
 
         let desktop =
-            TargetLimits::new(permissive_profile()).check("desktop", std::slice::from_ref(&pass));
+            TargetLimits::new(permissive_config()).check("desktop", std::slice::from_ref(&pass));
         assert_eq!(
             desktop.report.findings[0].outcome,
             CapabilityOutcome::Supported
@@ -1831,7 +1889,7 @@ mod tests {
         assert_eq!(desktop.plan.passes[0].outcome, PassOutcome::Runs);
     }
 
-    /// A fullscreen pass the profile cannot run needs an opt-in to be skipped.
+    /// A fullscreen pass the software renderer config cannot run needs an opt-in to be skipped.
     #[test]
     fn a_fullscreen_pass_needs_an_opt_in_to_be_skipped() {
         let pass = Requirement::Pass(PassRequirement {
@@ -1842,14 +1900,14 @@ mod tests {
             extra_outputs: 0,
         });
         let refused =
-            TargetLimits::new(limited_profile()).check("esp32_c6", std::slice::from_ref(&pass));
+            TargetLimits::new(limited_config()).check("esp32_c6", std::slice::from_ref(&pass));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
         );
         assert!(refused.report.is_refused());
 
-        let accepted = TargetLimits::new(limited_profile())
+        let accepted = TargetLimits::new(limited_config())
             .accepting(vec![Fallback::SkipFullscreenPass])
             .check("esp32_c6", std::slice::from_ref(&pass));
         assert_eq!(
@@ -1863,11 +1921,11 @@ mod tests {
     /// the budget.
     #[test]
     fn an_offscreen_target_over_the_ram_budget_is_refused() {
-        let profile = RenderProfile {
+        let software_renderer_config = SoftwareRendererConfig {
             ram_budget_bytes: Some(64 * 1024),
-            ..permissive_profile()
+            ..permissive_config()
         };
-        let result = TargetLimits::new(profile).check(
+        let result = TargetLimits::new(software_renderer_config).check(
             "desktop",
             &[Requirement::Pass(PassRequirement {
                 asset: "passes/bloom_prefilter.render_pass".to_string(),
@@ -1894,7 +1952,7 @@ mod tests {
         assert_eq!(result.plan.passes[0].outcome, PassOutcome::Skipped);
     }
 
-    /// An HDR target needs an opt-in and becomes RGBA8 when the profile has it.
+    /// An HDR target needs an opt-in and becomes RGBA8 when the software renderer config has it.
     #[test]
     fn an_hdr_target_needs_an_opt_in() {
         let pass = Requirement::Pass(PassRequirement {
@@ -1909,14 +1967,15 @@ mod tests {
             scale: 0.5,
             extra_outputs: 0,
         });
-        let profile = psram_profile();
-        let refused = TargetLimits::new(profile).check("esp32_s3", std::slice::from_ref(&pass));
+        let software_renderer_config = psram_config();
+        let refused = TargetLimits::new(software_renderer_config)
+            .check("esp32_s3", std::slice::from_ref(&pass));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
         );
 
-        let accepted = TargetLimits::new(psram_profile())
+        let accepted = TargetLimits::new(psram_config())
             .accepting(vec![Fallback::HdrToLdr])
             .check("esp32_s3", std::slice::from_ref(&pass));
         assert_eq!(
@@ -1930,7 +1989,7 @@ mod tests {
     /// that has neither.
     #[test]
     fn bilinear_and_mipmaps_degrade_together_on_one_line() {
-        let result = TargetLimits::new(limited_profile()).check(
+        let result = TargetLimits::new(limited_config()).check(
             "esp32_c6",
             &[Requirement::Texture(TextureRequirement {
                 asset: "textures/rock.png".to_string(),
@@ -1953,13 +2012,13 @@ mod tests {
         assert_eq!(result.plan.textures[0].format, StoredTextureFormat::Rgb565);
     }
 
-    /// A shader feature the profile lacks needs an opt-in to fall back to the
+    /// A shader feature the software renderer config lacks needs an opt-in to fall back to the
     /// default shader.
     #[test]
-    fn a_shader_feature_the_profile_lacks_needs_an_opt_in() {
+    fn a_shader_feature_the_config_lacks_needs_an_opt_in() {
         let material = Requirement::Material(MaterialRequirement {
             asset: "materials/glass.material".to_string(),
-            tier: Some(ShadingTier::Flat),
+            shading_method: Some(ShadingMethod::Flat),
             shader_features: ShaderFeatures {
                 derivatives: true,
                 ..ShaderFeatures::default()
@@ -1968,13 +2027,13 @@ mod tests {
             shader: Some("shaders/glass_fragment.hlsl".to_string()),
         });
         let refused =
-            TargetLimits::new(limited_profile()).check("esp32_c6", std::slice::from_ref(&material));
+            TargetLimits::new(limited_config()).check("esp32_c6", std::slice::from_ref(&material));
         assert_eq!(
             refused.report.findings[0].outcome,
             CapabilityOutcome::Refused
         );
 
-        let accepted = TargetLimits::new(limited_profile())
+        let accepted = TargetLimits::new(limited_config())
             .accepting(vec![Fallback::DefaultShader])
             .check("esp32_c6", std::slice::from_ref(&material));
         assert_eq!(
@@ -1991,11 +2050,11 @@ mod tests {
     /// names that fallback.
     #[test]
     fn a_project_shader_falls_back_with_a_warning() {
-        let result = TargetLimits::new(limited_profile()).check(
+        let result = TargetLimits::new(limited_config()).check(
             "esp32_c6",
             &[Requirement::Material(MaterialRequirement {
                 asset: "materials/custom.material".to_string(),
-                tier: None,
+                shading_method: None,
                 shader_features: ShaderFeatures::default(),
                 project_shader: true,
                 shader: Some("shaders/custom_fragment.hlsl".to_string()),
@@ -2011,7 +2070,7 @@ mod tests {
     /// A cubemap and an extra output beyond the limit have no fallback.
     #[test]
     fn a_cubemap_and_extra_outputs_are_refused() {
-        let result = TargetLimits::new(limited_profile()).check(
+        let result = TargetLimits::new(limited_config()).check(
             "esp32_c6",
             &[
                 Requirement::Texture(TextureRequirement {
@@ -2046,7 +2105,7 @@ mod tests {
     /// A scene asks for traced shadows and for more lights than a frame holds.
     #[test]
     fn a_scene_is_refused_for_rays_and_for_too_many_lights() {
-        let result = TargetLimits::new(permissive_profile()).check(
+        let result = TargetLimits::new(permissive_config()).check(
             "desktop",
             &[
                 Requirement::Scene(SceneRequirement {
@@ -2091,13 +2150,13 @@ mod tests {
     /// A target set to refuse turns every degradation into a refusal.
     #[test]
     fn a_target_that_refuses_turns_degrades_into_refusals() {
-        let result = TargetLimits::new(limited_profile())
+        let result = TargetLimits::new(limited_config())
             .with_policy(UnsupportedPolicy::Refuse)
             .check(
                 "esp32_c6",
                 &[Requirement::Material(MaterialRequirement {
                     asset: "materials/rock.material".to_string(),
-                    tier: Some(ShadingTier::PerPixel),
+                    shading_method: Some(ShadingMethod::PerPixel),
                     shader_features: ShaderFeatures::default(),
                     project_shader: false,
                     shader: None,
@@ -2109,53 +2168,61 @@ mod tests {
         );
         assert!(result.report.is_refused());
         assert_eq!(
-            result.plan.materials[0].tier,
-            ShadingTier::Gouraud,
+            result.plan.materials[0].shading_method,
+            ShadingMethod::Gouraud,
             "the plan still says what the target would draw"
         );
     }
 
-    /// A plan carries the profile the target resolved, limits and all, so a
+    /// A plan carries the software renderer config the target resolved, limits and all, so a
     /// renderer that follows it draws with the target's numbers rather than
-    /// with the profile as it ships.
+    /// with the software renderer config as it ships.
     #[test]
-    fn a_plan_carries_the_profile_the_target_resolved() {
-        let overridden = limited_profile().with_override(&ProfileOverride {
+    fn a_plan_carries_the_config_the_target_resolved() {
+        let overridden = limited_config().with_override(&SoftwareRendererConfigOverride {
             max_resolution: Some((320, 240)),
             surface_budget_bytes: Some(196_608),
-            ..ProfileOverride::default()
+            ..SoftwareRendererConfigOverride::default()
         });
 
         let result = TargetLimits::new(overridden.clone()).check("esp32_c6", &[]);
 
-        assert_eq!(result.plan.profile, overridden);
+        assert_eq!(result.plan.software_renderer_config, overridden);
         assert_eq!(
-            result.plan.profile.max_resolution,
+            result.plan.software_renderer_config.max_resolution,
             (320, 240),
             "the target's own surface size is what the plan carries"
         );
         assert_eq!(
-            result.plan.profile.surface_budget_bytes,
+            result.plan.software_renderer_config.surface_budget_bytes,
             Some(196_608),
-            "the target's contiguous run replaces the profile's"
+            "the target's contiguous run replaces the software renderer config's"
         );
     }
 
     /// A plan survives a round trip through its serialized form with the whole
-    /// profile intact: that is how a bundle carries what the check decided.
+    /// software renderer config intact: that is how a bundle carries what the check decided.
     #[test]
-    fn a_plan_survives_a_round_trip_with_its_profile() {
-        let profile = psram_profile().with_override(&ProfileOverride {
-            default_tier: Some(ShadingTier::Flat),
-            ..ProfileOverride::default()
-        });
-        let plan = TargetLimits::new(profile).check("esp32_s3", &[]).plan;
+    fn a_plan_survives_a_round_trip_with_its_config() {
+        let software_renderer_config =
+            psram_config().with_override(&SoftwareRendererConfigOverride {
+                default_shading_method: Some(ShadingMethod::Flat),
+                ..SoftwareRendererConfigOverride::default()
+            });
+        let plan = TargetLimits::new(software_renderer_config)
+            .check("esp32_s3", &[])
+            .plan;
 
         let json = serde_json::to_string(&plan).expect("a plan as JSON");
         let restored_plan: ResolvedPlan = serde_json::from_str(&json).expect("the plan back");
 
         assert_eq!(restored_plan, plan);
-        assert_eq!(restored_plan.profile.name, "psram");
-        assert_eq!(restored_plan.profile.default_tier, ShadingTier::Flat);
+        assert_eq!(restored_plan.software_renderer_config.name, "psram");
+        assert_eq!(
+            restored_plan
+                .software_renderer_config
+                .default_shading_method,
+            ShadingMethod::Flat
+        );
     }
 }

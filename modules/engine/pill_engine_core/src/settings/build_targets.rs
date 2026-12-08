@@ -746,9 +746,9 @@ mod tests {
             SettingSpec::enabled(),
             SettingSpec::new(
                 "",
-                "default_tier",
+                "default_shading_method",
                 SettingDefault::Text("flat"),
-                "The tier a material without its own request draws at.",
+                "The shading method a material without its own request draws at.",
             )
             .with_timing(ApplyTiming::Build),
             SettingSpec::new(
@@ -760,9 +760,9 @@ mod tests {
             .with_timing(ApplyTiming::Build),
             SettingSpec::new(
                 "",
-                "tiers",
+                "shading_methods",
                 SettingDefault::List(&["flat"]),
-                "The tiers the hardware can shade.",
+                "The shading methods the hardware can run.",
             )
             .with_embedded_device_only()
             .with_timing(ApplyTiming::Build),
@@ -1054,12 +1054,12 @@ build_target_overrides:
       esp32_c6_gouraud:
         modules:
           pill_software_renderer:
-            default_tier: gouraud
+            default_shading_method: gouraud
 "#,
         )
         .expect("a valid file");
         let target = BuildTargetId::parse("embedded_device.esp32_c6_gouraud").expect("a spelling");
-        let embedded_device_document = embedded_device("tiers: [flat, gouraud]\n");
+        let embedded_device_document = embedded_device("shading_methods: [flat, gouraud]\n");
         let resolved = resolve_build(
             &file,
             None,
@@ -1068,12 +1068,12 @@ build_target_overrides:
         );
 
         assert_eq!(
-            resolved.value("pill_software_renderer", "default_tier"),
+            resolved.value("pill_software_renderer", "default_shading_method"),
             Some(&ResolvedValue {
                 value: SettingsValue::Text("gouraud".to_string()),
                 source: SettingSource::Target("embedded_device.esp32_c6_gouraud".to_string()),
             }),
-            "the target's tier wins over the declared default"
+            "the target's shading method wins over the declared default"
         );
         assert_eq!(
             resolved
@@ -1084,7 +1084,7 @@ build_target_overrides:
         );
         assert_eq!(
             resolved
-                .value("pill_software_renderer", "tiers")
+                .value("pill_software_renderer", "shading_methods")
                 .map(|value| value.source.clone()),
             Some(SettingSource::EmbeddedDevice(
                 "esp32_c6_devkitc_1_n8".to_string()
@@ -1100,14 +1100,14 @@ build_target_overrides:
 modules:
   pill_software_renderer:
     enabled: true
-    default_tier: flat
+    default_shading_method: flat
 build_target_overrides:
   embedded_device:
     targets:
       esp32_c6:
         modules:
           pill_software_renderer:
-            default_tier: gouraud
+            default_shading_method: gouraud
 "#,
         )
         .expect("a valid file");
@@ -1118,7 +1118,7 @@ build_target_overrides:
     general:
       modules:
         pill_software_renderer:
-          default_tier: flat
+          default_shading_method: flat
 "#,
         )
         .expect("a valid local file");
@@ -1127,7 +1127,7 @@ build_target_overrides:
         let shipping = resolve_build(&file, Some(&local), Some(&target), None);
         assert_eq!(
             shipping
-                .value("pill_software_renderer", "default_tier")
+                .value("pill_software_renderer", "default_shading_method")
                 .map(|value| value.source.clone()),
             Some(SettingSource::Local),
             "the local general section sits above the project's target"
@@ -1135,7 +1135,7 @@ build_target_overrides:
 
         let dev = resolve_build(&file, Some(&local), None, None);
         assert_eq!(
-            dev.value("pill_software_renderer", "default_tier"),
+            dev.value("pill_software_renderer", "default_shading_method"),
             Some(&ResolvedValue {
                 value: SettingsValue::Text("flat".to_string()),
                 source: SettingSource::Project,
@@ -1146,7 +1146,7 @@ build_target_overrides:
         let without_local = resolve_build(&file, None, Some(&target), None);
         assert_eq!(
             without_local
-                .value("pill_software_renderer", "default_tier")
+                .value("pill_software_renderer", "default_shading_method")
                 .map(|value| value.source.clone()),
             Some(SettingSource::Target(
                 "embedded_device.esp32_c6".to_string()
@@ -1235,7 +1235,7 @@ build_target_overrides:
 modules:
   pill_software_renderer:
     enabled: true
-    tiers: [flat, gouraud]
+    shading_methods: [flat, gouraud]
 "#,
         )
         .expect("a valid file");
@@ -1243,7 +1243,7 @@ modules:
 
         assert_eq!(
             resolved
-                .value("pill_software_renderer", "tiers")
+                .value("pill_software_renderer", "shading_methods")
                 .map(|value| value.source.clone()),
             Some(SettingSource::Default),
             "the declared default stays"
@@ -1268,7 +1268,7 @@ build_target_overrides:
       esp32_c6:
         modules:
           pill_software_renderer:
-            default_tierr: gouraud
+            default_shading_methodr: gouraud
 "#,
         )
         .expect("a valid file");
@@ -1284,7 +1284,7 @@ build_target_overrides:
             reported
                 .iter()
                 .any(|message| message.contains("embedded_device.esp32_c6")
-                    && message.contains("default_tierr")),
+                    && message.contains("default_shading_methodr")),
             "{reported:?}"
         );
     }

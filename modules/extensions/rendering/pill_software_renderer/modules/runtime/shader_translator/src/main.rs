@@ -5,7 +5,7 @@
 //!
 //! - Read a project's assets and shaders into requirements
 //!   (`pill_shader_translator::check::scan`).
-//! - Compare them with the target's profile, print the report and exit
+//! - Compare them with the target's config, print the report and exit
 //!   non-zero when the target refuses ([`run`]).
 //! - Write the resolved plan where a bundle can carry it. The bundle generates
 //!   code for the project shaders the plan keeps.
@@ -18,7 +18,7 @@
 //! exit, then runs `emit` for each shader the plan keeps. Both steps call this
 //! one binary, so the report and the shader code a build carries come from one
 //! answer. The device does not read the plan: it works out each material's
-//! tier from the render profile, which can differ from what the report says.
+//! shading method from the render config, which can differ from what the report says.
 //!
 //! The exit codes are the contract. 0 means everything runs as written or is
 //! degraded. 1 means the target refuses something. 2 means the command itself
@@ -146,7 +146,7 @@ fn emit(arguments: &[String]) -> Result<u8, String> {
 /// cannot be scanned, or when the resolved plan cannot be serialized or written.
 fn check(project_root: &Path, target_name: &str, plan_path: Option<&Path>) -> Result<u8, String> {
     let target = pill_shader_translator::check::target_limits(project_root, target_name)?;
-    let resolution = target.profile.max_resolution;
+    let resolution = target.config.max_resolution;
     let scan = pill_shader_translator::check::scan(project_root, resolution)?;
     for note in &scan.notes {
         println!("note: {note}");

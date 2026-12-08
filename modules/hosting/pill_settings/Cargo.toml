@@ -6,30 +6,21 @@ edition = "2021"
 [lints]
 workspace = true
 
-# The settings index and the one resolution, as a host-side tool. Plain library
-# code: a device build never links it, and the only thing that runs it is the
-# `pill_settings` binary below.
+# The settings index and resolution, as a host-side tool.
 [lib]
-# Named after the crate rather than `lib.rs`, like every other crate here, so a
-# panic's file-name fallback has one candidate.
+# Not `lib.rs`: a panic's file-name fallback then has one candidate.
 path = "src/pill_settings.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-# The model: the declared setting, the layers, the resolution and its
-# diagnostics. The index this crate scans is read *through* that model, so a
-# project file is checked by one implementation whether the entry it names is
-# loaded or only in source.
+# The settings model; project files are parsed through it.
 pill_engine_core = { path = "../../engine/pill_engine_core" }
-# The project's files and the embedded device config folder's renderer document are YAML; the
-# resolution reads them as the engine's settings documents.
+# Settings documents are YAML.
 serde_norway = "0.9"
 # `resolve --json` is what the Python tools read.
 serde_json = "1"
 
 [[bin]]
-# `pill_settings list` and `pill_settings resolve`, which the tooling runs
-# instead of keeping a reader of its own (`devops/core/settings_tool.py`, which
-# the build, the web build and the bundle generator call).
+# `pill_settings list` and `resolve`, run by the Python tooling.
 name = "pill_settings"
 path = "src/main.rs"

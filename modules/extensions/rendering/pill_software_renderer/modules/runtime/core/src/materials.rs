@@ -8,8 +8,8 @@
 //!   ([`base_colour`]), the map it multiplies ([`base_colour_texture`]) and the
 //!   roughness factor ([`roughness`]).
 //! - Read the two slots a processor renderer needs: whether to draw both sides
-//!   ([`double_sided`]) and the cheapest shading tier the material still looks
-//!   right at ([`softest_tier`]).
+//!   ([`double_sided`]) and the cheapest shading method the material still looks
+//!   right at ([`softest_shading_method`]).
 //!
 //! # Design
 //!
@@ -45,12 +45,12 @@ pub const BASE_COLOUR_TEXTURE_SLOT: &str = "base_color";
 /// it must not decode its texels as sRGB.
 pub const NORMAL_TEXTURE_SLOT: &str = "normal";
 
-/// The slot a material names the cheapest shading tier it still looks right at.
+/// The slot a material names the cheapest shading method it still looks right at.
 ///
 /// A processor renderer draws flat where it can and per pixel where it must, so
-/// a material says which it needs. The scalar it sets is the tier's position in
-/// [`ShadingTier::ALL`](pill_software_renderer_profile::ShadingTier::ALL).
-pub const SOFTWARE_TIER_SLOT: &str = "software_tier";
+/// a material says which it needs. The scalar it sets is the shading method's position in
+/// [`ShadingMethod::ALL`](pill_software_renderer_config::ShadingMethod::ALL).
+pub const SOFTWARE_SHADING_METHOD_SLOT: &str = "software_shading_method";
 
 /// The slot the pbr shader reads the roughness factor from.
 pub const ROUGHNESS_SLOT: &str = "pbr_roughness";
@@ -126,27 +126,30 @@ pub fn double_sided(material: &Material) -> bool {
     )
 }
 
-/// The cheapest shading tier the material still looks right at, when it names
+/// The cheapest shading method the material still looks right at, when it names
 /// one.
 ///
 /// A material that needs a normal map or a ramp cannot be drawn flat, and one
 /// that is a single colour needs nothing finer. The slot lets the material say
 /// which it needs instead of a renderer guessing from its shader. The value is
-/// [`SOFTWARE_TIER_SLOT`] as a scalar, holding the tier's position in
-/// [`ShadingTier::ALL`](pill_software_renderer_profile::ShadingTier::ALL). A
-/// number outside that range means the material named no tier.
-pub fn softest_tier(material: &Material) -> Option<pill_software_renderer_profile::ShadingTier> {
-    let Some(MaterialParameter::Scalar(tier_index)) = material.parameters.get(SOFTWARE_TIER_SLOT)
+/// [`SOFTWARE_SHADING_METHOD_SLOT`] as a scalar, holding the shading method's position in
+/// [`ShadingMethod::ALL`](pill_software_renderer_config::ShadingMethod::ALL). A
+/// number outside that range means the material named no shading method.
+pub fn softest_shading_method(
+    material: &Material,
+) -> Option<pill_software_renderer_config::ShadingMethod> {
+    let Some(MaterialParameter::Scalar(shading_method_index)) =
+        material.parameters.get(SOFTWARE_SHADING_METHOD_SLOT)
     else {
         return None;
     };
     // A negative number truncates towards zero the way `as` does, which would
-    // read as the first tier instead of as no answer.
-    if !tier_index.is_finite() || *tier_index < 0.0 {
+    // read as the first shading method instead of as no answer.
+    if !shading_method_index.is_finite() || *shading_method_index < 0.0 {
         return None;
     }
-    pill_software_renderer_profile::ShadingTier::ALL
-        .get(*tier_index as usize)
+    pill_software_renderer_config::ShadingMethod::ALL
+        .get(*shading_method_index as usize)
         .copied()
 }
 
@@ -243,40 +246,43 @@ mod tests {
         assert_eq!(roughness(&material), NEUTRAL_ROUGHNESS);
     }
 
-    /// A material names the cheapest tier it looks right at by the tier's
+    /// A material names the cheapest shading method it looks right at by the shading method's
     /// position in the list. An unset slot, a slot of another type and a number
-    /// no tier has all mean it names no tier.
+    /// no shading method has all mean it names no shading method.
     #[test]
-    fn a_material_names_the_cheapest_tier_it_looks_right_at() {
-        use pill_software_renderer_profile::ShadingTier;
+    fn a_material_names_the_cheapest_shading_method_it_looks_right_at() {
+        use pill_software_renderer_config::ShadingMethod;
 
-        assert_eq!(softest_tier(&material_builder("unstated").build()), None);
-        for (position, tier) in ShadingTier::ALL.into_iter().enumerate() {
+        assert_eq!(
+            softest_shading_method(&material_builder("unstated").build()),
+            None
+        );
+        for (position, shading_method) in ShadingMethod::ALL.into_iter().enumerate() {
             let stated = material_builder("stated")
-                .scalar_parameter(SOFTWARE_TIER_SLOT, position as f32)
+                .scalar_parameter(SOFTWARE_SHADING_METHOD_SLOT, position as f32)
                 .build();
-            assert_eq!(softest_tier(&stated), Some(tier));
+            assert_eq!(softest_shading_method(&stated), Some(shading_method));
         }
         assert_eq!(
-            softest_tier(
+            softest_shading_method(
                 &material_builder("past-the-end")
-                    .scalar_parameter(SOFTWARE_TIER_SLOT, 3.0)
+                    .scalar_parameter(SOFTWARE_SHADING_METHOD_SLOT, 3.0)
                     .build()
             ),
             None
         );
         assert_eq!(
-            softest_tier(
+            softest_shading_method(
                 &material_builder("nowhere")
-                    .scalar_parameter(SOFTWARE_TIER_SLOT, -1.0)
+                    .scalar_parameter(SOFTWARE_SHADING_METHOD_SLOT, -1.0)
                     .build()
             ),
             None
         );
         assert_eq!(
-            softest_tier(
+            softest_shading_method(
                 &material_builder("miswired")
-                    .bool_parameter(SOFTWARE_TIER_SLOT, true)
+                    .bool_parameter(SOFTWARE_SHADING_METHOD_SLOT, true)
                     .build()
             ),
             None

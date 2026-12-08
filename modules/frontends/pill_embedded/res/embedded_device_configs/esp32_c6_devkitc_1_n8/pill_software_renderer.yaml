@@ -9,8 +9,8 @@
 
 # No floating point unit, so a material is shaded once per triangle or once per
 # vertex, never once per pixel.
-tiers: [flat, gouraud]
-default_tier: flat
+shading_methods: [flat, gouraud]
+default_shading_method: flat
 # Geometry only: there is no RAM left over for an offscreen target, so a
 # fullscreen or skybox pass has nowhere to draw.
 pass_kinds: [Geometry]

@@ -8,7 +8,7 @@
 //! - `resolve` prints one project's resolved values with the source each came
 //!   from, as text or as JSON.
 //! - `baked` prints that resolution as the JSON a shipping bundle carries.
-//! - `profile` prints the render profile one build draws with, as JSON.
+//! - `software_renderer_config` prints the software renderer config one build draws with, as JSON.
 //! - Finds the checkout it reads from, so the tool runs from any folder.
 //!
 //! # Design
@@ -30,7 +30,7 @@ use pill_engine_core::{BakedSettings, BuildTargetId, SettingsValue};
 use pill_settings::index::SettingsIndex;
 use pill_settings::list;
 use pill_settings::resolve::{
-    profile_json, require_project, resolve_project, Resolution, ResolveRequest,
+    require_project, resolve_project, software_renderer_config_json, Resolution, ResolveRequest,
 };
 
 // =============================================================================
@@ -44,7 +44,7 @@ usage:
   pill_settings list
   pill_settings resolve --project <dir> [--build-target <frontend>[.<name>]] [--local] [--json]
   pill_settings baked --project <dir> [--build-target <frontend>[.<name>]] [--local]
-  pill_settings profile --project <dir> --build-target <frontend>[.<name>] [--local]
+  pill_settings software_renderer_config --project <dir> --build-target <frontend>[.<name>] [--local]
 
 `list` prints every setting a project's settings file accepts, with its default.
 `resolve` prints one project's resolved values and where each came from;
@@ -52,7 +52,7 @@ usage:
 base documents are read, which is what a development run sees.
 `baked` prints that resolution as the JSON a shipping bundle carries, and fails
 when the resolution reported anything a shipped build must not ship with.
-`profile` prints that build's render profile as JSON, in the shape the bundle's
+`software_renderer_config` prints that build's software renderer config as JSON, in the shape the bundle's
 literal and the capability check read; a build that names no embedded device config has none.";
 
 // =============================================================================
@@ -78,7 +78,7 @@ impl Arguments {
     /// Returns a message when the command line holds no command; when
     /// `--project` or `--build-target` has no value after it; when an option
     /// the tool does not take appears; when `list` is given a project, a build
-    /// target or `--local`; when `resolve`, `baked` or `profile` has no
+    /// target or `--local`; when `resolve`, `baked` or `software_renderer_config` has no
     /// `--project`; or when the first word is not a command.
     fn parse(arguments: &[String]) -> Result<Self, String> {
         let Some(command) = arguments.first() else {
@@ -120,7 +120,7 @@ impl Arguments {
                     return Err("`list` takes no project and no build target".to_string());
                 }
             }
-            "resolve" | "baked" | "profile" => {
+            "resolve" | "baked" | "software_renderer_config" => {
                 if parsed_arguments.project_directory.is_none() {
                     return Err(format!(
                         "`{}` needs `--project <dir>`",
@@ -180,7 +180,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
         }
         "resolve" => print_resolution(&repository_root, &settings_index, &parsed_arguments),
         "baked" => print_baked_settings(&repository_root, &settings_index, &parsed_arguments),
-        "profile" => print_profile(&repository_root, &settings_index, &parsed_arguments),
+        "software_renderer_config" => {
+            print_software_renderer_config(&repository_root, &settings_index, &parsed_arguments)
+        }
         other => Err(format!("`{other}` is not a command")),
     }
 }
@@ -218,20 +220,20 @@ fn resolve_from_arguments(
     )
 }
 
-/// Prints one build's render profile as JSON, and its warnings on stderr.
+/// Prints one build's software renderer config as JSON, and its warnings on stderr.
 ///
 /// # Errors
 ///
 /// Returns a message when the resolution fails; when the build names no embedded device config,
-/// because a build without one has no render profile; or when its
+/// because a build without one has no software renderer config; or when its
 /// `max_resolution` is not a `[width, height]` pair.
-fn print_profile(
+fn print_software_renderer_config(
     repository_root: &Path,
     settings_index: &SettingsIndex,
     arguments: &Arguments,
 ) -> Result<(), String> {
     let resolution = resolve_from_arguments(repository_root, settings_index, arguments)?;
-    println!("{}", profile_json(&resolution)?);
+    println!("{}", software_renderer_config_json(&resolution)?);
     for diagnostic in resolution.settings.diagnostics() {
         eprintln!("warning: {diagnostic}");
     }

@@ -7,8 +7,8 @@
 # a project that writes one is refused. A budget nobody has measured stays
 # empty, which is not the same number as a budget of zero.
 
-tiers: [flat, gouraud, per_pixel]
-default_tier: gouraud
+shading_methods: [flat, gouraud, per_pixel]
+default_shading_method: gouraud
 pass_kinds: [Geometry, Fullscreen]
 # Half resolution or less: a fullscreen pass reads the frame it replaces, and
 # this embedded device config cannot pay for a second full-size copy.

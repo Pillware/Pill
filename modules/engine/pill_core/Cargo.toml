@@ -7,80 +7,40 @@ edition = "2021"
 workspace = true
 
 [lib]
-# `dylib` makes this one shared library that the host executable and every
-# dynamically loaded module link against instead of each embedding a private
-# copy. That is what keeps the process-global state living here
-# single-instance across the DLL boundary, most importantly the `tracing`
-# dispatcher: a module linking its own copy has no subscriber installed, so
-# every log line it emits is silently dropped.
-#
-# `rlib` is kept so a monolithic release-profile build can link everything statically.
+# `dylib` gives every module and patch one copy of the process globals, the
+# `tracing` subscriber above all. `rlib` keeps a static release build possible.
 crate-type = ["rlib", "dylib"]
 
 [dependencies]
-# `bytemuck` is part of the feature pin below.
-# `approx` and `nostd-libm` are pinned here rather than left to whoever asks:
-# `pill_core.dll`'s symbol names hash the features of every crate below it, so
-# a module whose dependency graph requests `glam` with more features than the
-# host did gets a `glam` build of its own, and the host then refuses to load it
-# as an engine-dylib mismatch. `parry3d`/`glamx`, which a physics module pulls
-# in, request both, so the engine asks for them too and every posture resolves
-# one `glam`.
+# Feature pin: the union of features any host, module or project build enables,
+# so this dylib's symbol hashes match everywhere. None of these is used directly.
 glam = { version = "0.33", features = [
     "serde",
     "bytemuck",
     "approx",
     "nostd-libm",
 ] }
-# The companion pin. `glam`'s `approx` feature makes it implement `approx`
-# traits, so `approx` is in this crate's tree; a module that also pulls
-# `nalgebra` requests `approx` with `std`, and that alone gives the two `glam`
-# builds different inputs even with the features above equal. Naming it here
-# with the union keeps one build per posture.
+# Pin: `nalgebra`, pulled in by a module, requests `approx` with `std`.
 approx = { version = "0.5", features = ["std"] }
 pill_core_macros = { path = "../pill_core_macros" }
-# This crate is the one `dylib` every posture links - the shipping and browser
-# builds included - so it names no development-host crate. `notify` (the source
-# watcher) and `libloading` (the module loader) stood here for eight error
-# variants that carried their concrete types; those fields are boxed sources
-# now, and the crates that own the failed operation construct the concrete
-# error. Adding either back puts a watcher and a loader in every shipped binary
-# (W-0114).
-# `FixedString64` serializes through `#[serde(into/from)]`; glam pulls serde
-# in already, but naming it here is what lets this crate's own types derive.
-# `rc` is part of the feature pin below (the egui editor's stack turns it on).
+# No development-host crate belongs here: every posture links this dylib.
+# `rc` is part of the feature pin below; glam already pulls serde in.
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
 miette = { version = "7", features = ["derive"] }
-# The local date and time in log lines. `clock` reads the time zone on every
-# target; the web build adds `wasmbind` below to read it from the browser.
+# Local time for log lines; the web build adds `wasmbind` below.
 chrono = { version = "0.4", default-features = false, features = [
     "clock",
     "std",
 ] }
 tracing = "0.1"
 tracing-log = "0.2"
-# The one Rayon every DLL uses, re-exported as `pill_core::rayon`, for the
-# reason `tracing` lives here: a crate linked into `pill_core.dll` has a
-# single copy, statics and all. Rayon's global thread pool is such a
-# static. With a copy per DLL, every project generation started a pool of
-# its own whose idle workers stayed parked in that DLL's code, and the host
-# crashed when the reload graveyard unmapped it. A crate that names `rayon`
-# itself still gets this copy (rustc links a crate once, and this dylib
-# already holds it), but only while the versions match: keep a second
-# Rayon major version out of the graph.
+# The one Rayon every DLL uses: its global thread pool is a static, so a copy
+# per DLL leaves workers parked in code the reload unmaps.
 rayon = "1.10"
-# The default `tracing-log` feature would auto-bridge `log` inside
-# `SubscriberInitExt::init`; the bridge is owned explicitly in the telemetry
-# builder instead, so it is installed exactly once and its failure is reported
-# as a no-op rather than a panic.
-#
-# The filter is `Targets`, not `EnvFilter`: `LoggingConfig` holds typed levels
-# and turns them into targets directly, so nothing parses a directive string
-# and the regex engine (`regex-automata`, `regex-syntax`, `matchers`) that
-# `env-filter` needs is not compiled. `json` is off for the same reason: no
-# layer emits JSON and nothing here asks for it.
+# The `log` bridge is installed once in the telemetry builder, and the filter is
+# `Targets`, not `EnvFilter`, so no directive regex is compiled.
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "smallvec",
     "fmt",
@@ -92,24 +52,8 @@ tracing-tracy = { version = "0.11", optional = true }
 tracy-client = { version = "0.18", optional = true }
 metrics = { version = "0.24", optional = true }
 
-# Feature pin. pill_core is a `dylib`, and its exported symbol names hash the
-# features of every crate below it. Cargo enables features per build, so a
-# build that also contains, say, the renderer (whose graph turns on `glam/bytemuck`
-# and `smallvec/union`) would produce a `pill_core.dll` whose symbols a host
-# built without it cannot provide - modules then fail to load with "procedure
-# could not be found". Requesting here every feature any host, module or project
-# build adds keeps pill_core's resolution identical in all of them, so the host
-# does not need the renderer crates in its own graph. None of these crates is
-# used directly.
-#
-# A pin only stabilizes anything when another crate in the build asks for the
-# same crate; one nothing else reaches is compile cost and nothing else.
-# `test_engine_feature_drift.py` reports a pin that reaches nothing by any path
-# other than the one this manifest draws, and names the crate path that keeps
-# each live pin alive. The editor's stack unions `serde`'s `rc`, `smallvec`'s
-# four features and `ahash`'s `no-rng`+`serde`; the retired dioxus editor's
-# `either/std`, `proc-macro2`'s `span-locations`, `syn`'s `full`+`visit-mut`
-# and `time`'s `macros` pins reached nothing and are gone.
+# Feature pins: each keeps a crate every posture links resolved the same way.
+# `test_engine_feature_drift.py` reports a pin nothing else reaches.
 bytemuck = { version = "1", features = [
     "aarch64_simd",
     "derive",
@@ -117,35 +61,17 @@ bytemuck = { version = "1", features = [
     "min_const_generics",
     "wasm_simd",
 ] }
-# `ahash` stays because the egui editor's stack asks for `no-rng` + `serde`
-# while a module or game build reaches the same crate through `epaint` without
-# them. Removing this pin is measured, not guessed: with it gone the drift
-# check reports `ahash` differing in `pill_engine_core`, `pill_ui_frame` and
-# `pill_ui_theme` in 42 builds per posture.
+# Pin: the editor's stack asks for `no-rng` + `serde`; `epaint` reaches it
+# without them.
 ahash = { version = "0.8", features = ["no-rng", "serde"] }
-# `bitflags`, `miniz_oxide` and `simd-adler32` were pinned on 2026-11-06 after
-# a Linux-only drift, when `miette`'s `backtrace` and the UI stack reached them
-# differently in a host and a module build. Neither crate is in this dylib's
-# target-side tree any more - the graphical `miette` renderer left, and nothing
-# else here pulls them - so `dependency_survey.py pins` reports all three as
-# reaching nothing and cargo's own `unused_dependencies` lint names two of
-# them. They are removed rather than kept: a pin only stabilizes a symbol hash
-# for a crate that is in the tree by some other path.
 crossbeam-utils = "0.8"
 either = { version = "1", features = ["std", "use_std"] }
 libm = { version = "0.2", features = ["arch"] }
 memchr = "2"
 num-traits = { version = "0.2", features = ["i128", "libm", "std"] }
 serde_core = { version = "1", features = ["alloc"] }
-# `const_new` joined in W-0004 Stage 7, when `pill_ui`'s icon tree reached it
-# through `kurbo` and the host posture included `pill_ui` while a module build
-# did not (that crate retired in W-0043; the pin stays part of this set).
-#
-# `serde` joined on 2026-10-21: the windowed host's graph reaches it through
-# the rendering stack, while a module or project build does not, so the two
-# resolved `pill_engine_core` to different symbol hashes and every module
-# failed to load against the host ("built against a different engine dylib").
-# Requesting it here makes every posture resolve the one `smallvec`.
+# Pin: `const_new` and `serde` reach `smallvec` in the host posture but not in
+# a module build.
 smallvec = { version = "1", features = [
     "const_generics",
     "const_new",
@@ -153,30 +79,8 @@ smallvec = { version = "1", features = [
     "union",
 ] }
 
-# Three `windows-sys` pins (0.59, 0.60, 0.61) stood here until 2026-10-06;
-# they are gone for cost, not for drift: `test_engine_feature_drift.py` passes
-# with none of them, and 0.60 had no dependent left in this crate's tree at
-# all. Every hot patch links this crate's dylib, and each pinned version made
-# rustc generate one import library per DLL its features name - 68 per patch
-# link against 24 through the crates that genuinely use windows-sys
-# (nu-ansi-term and winapi-util -> 0.61). That
-# cost ~100-160 ms of `rustc` link setup on every patch. Before re-adding any
-# pin here, count the `_imports_indirect.lib` entries in a patch link and keep
-# it near 24.
-#
-# One feature of the 0.61 pin came back on 2026-10-26 (W-0114): removing
-# `notify` took `walkdir` and its `winapi-util` out of this crate's own graph,
-# so every other build still reached `Win32_System_SystemInformation` and this
-# one stopped, and the drift check failed. The feature alone costs nothing -
-# it names `kernel32`, which the rest of this tree already links - while the
-# whole version would cost the 68 import libraries above.
-#
-# Three more features joined for the same reason when the development host
-# moved to `notify` 8: its Windows watcher asks for `Win32_System_IO`,
-# `Win32_System_Threading` and `Win32_System_WindowsProgramming`, and without
-# them the host's `windows-sys` resolution drifted from a module build's (the
-# drift check named all three on `pill_core` and four dependents). They name
-# `kernel32` too.
+# Pin: `notify`'s watcher features plus `Win32_System_SystemInformation`, so
+# this resolution matches the other postures'.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
@@ -185,28 +89,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_WindowsProgramming",
 ] }
 
-# The platform layer (`src/platform`) on native: blocking on a future. The
-# rolling log file is written by this crate itself (`platform/log_output`), so
-# no logging appender and no second date library are compiled here.
+# Blocking on a future for the native platform layer. The rolling log file is
+# written in this crate, so no appender is compiled.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
 
-# The Unix half of the feature pin, added on 2026-11-06 for the Linux-only
-# drift that made every module fail to load with `undefined symbol`.
-#
-# A module build contains neither the renderer stack nor `nix`, while the host
-# contains both. `nix` - which `gilrs-core` pulls in only on
-# linux/dragonfly/freebsd - turns on `libc/extra_traits`, and `nix`/`terminal_size`
-# turn on most of `rustix`; `terminal_size` reaches this crate through
-# `miette`. Those features change the `-C metadata` of `libc`, `getrandom`,
-# `ahash`, `miette`, `pill_core` and `pill_engine_core`, so the module's imports
-# named symbols the host's copies do not export. Naming the union here makes
-# every Unix posture resolve the same build. None of these crates is used
-# directly.
-#
-# This table is `cfg(unix)` on purpose: the two crates are Linux's, and in the
-# `cfg(not(target_arch = "wasm32"))` table they were also built for Windows,
-# where they pin nothing and only cost compile time.
+# Pin: the features `nix` and `terminal_size` turn on in a host build, so a
+# module build resolves the same `libc` and `rustix`.
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", features = ["extra_traits"] }
 rustix = { version = "1", features = [
@@ -220,8 +109,7 @@ rustix = { version = "1", features = [
     "time",
 ] }
 
-# The platform layer on the web: `performance.now()`/`Date.now()` for the
-# clock, the browser console for logs, the browser's event loop for futures.
+# The web platform layer: browser clock, console logging and event loop.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
 web-time = "1"
@@ -236,8 +124,8 @@ log = "0.4"
 dev-logs = []
 tracy = ["dep:tracing-tracy", "dep:tracy-client"]
 metrics = ["dep:metrics"]
-# Full profiling: zones, text, plots, messages, threads, frame marks,
-# plus Tracy system-level features (sampling, context switches, CPU info).
+# Tracy zones, text, plots, messages, frame marks, plus sampling and context
+# switches.
 profiling = [
     "dep:tracy-client",
     "tracy-client/enable",
@@ -249,14 +137,14 @@ profiling = [
     "tracy-client/callstack-inlines",
     "tracy-client/crash-handler",
 ]
-# Investigative fine-grained zones (`profile_scope_fine!` -> profile::fine).
+# Fine-grained zones for `profile_scope_fine!`.
 profiling-fine = ["profiling"]
-# Minimal overhead: zones + frame marks only. No text, plots, messages, or threads.
+# Zones and frame marks only.
 profiling-minimal = [
     "dep:tracy-client",
     "tracy-client/enable",
     "tracy-client/sampling",
     "tracy-client/ondemand",
 ]
-# Debug: full profiling + instrumentation verification (~50% overhead).
+# Profiling plus instrumentation checks.
 profiling-verify = ["profiling", "tracy-client/verify"]

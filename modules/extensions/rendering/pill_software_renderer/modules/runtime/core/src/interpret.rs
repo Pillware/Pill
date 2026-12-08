@@ -413,7 +413,7 @@ mod tests {
         use crate::shaded::{self, Draw, Shading};
         use pill_renderer_api::lights::LightBlock;
         use pill_renderer_api::{CullMode, RenderViewport};
-        use pill_software_renderer_profile::ShadingTier;
+        use pill_software_renderer_config::ShadingMethod;
 
         let tint_line = "sampled_0.xyz * material_0.tint_0.xyz";
         let edited = UNLIT.replace(tint_line, "sampled_0.xyz");
@@ -465,7 +465,7 @@ mod tests {
                 CullMode::None,
                 true,
                 shading,
-                ShadingTier::PerPixel,
+                ShadingMethod::PerPixel,
                 &draw,
             );
             assert!(written_pixel_count > 0, "the triangle wrote no pixel");
@@ -509,7 +509,7 @@ mod tests {
         use pill_renderer_api::{CullMode, RenderViewport};
         use pill_shader_generated::GeneratedShader;
         use pill_shader_runtime::Texture2d;
-        use pill_software_renderer_profile::ShadingTier;
+        use pill_software_renderer_config::ShadingMethod;
 
         /// The one tolerance the corpus allows, measured in steps of an RGB565
         /// channel.
@@ -649,7 +649,7 @@ mod tests {
                     CullMode::None,
                     true,
                     shading,
-                    ShadingTier::PerPixel,
+                    ShadingMethod::PerPixel,
                     &draw,
                 );
                 assert!(written_pixel_count > 0, "the triangle wrote no pixel");

@@ -7,17 +7,11 @@ edition = "2021"
 workspace = true
 
 [lib]
-# The crate root is named after the crate rather than `lib.rs`. Every crate in
-# the dependency graph has a `src/lib.rs`, and the Windows debugger falls back
-# to matching a breakpoint by file name when the owning module is not mapped -
-# always true for a module the host loads at runtime - so a shared name gives
-# it hundreds of wrong candidates. `pill_hot_scan` reads this key to know
-# which file is the root and emits no module segment for it.
+# Own crate root, not `lib.rs`: the debugger matches breakpoints by file name for
+# runtime-loaded modules, and `pill_hot_scan` reads this key to find the root.
 path = "src/pill_spline.rs"
-# `rlib` only: the artifact the host loads is built by the generated
-# `host_module_pill_spline` wrapper, which links this crate as a library, and
-# another module or the project can depend on it directly to use the `Spline`
-# type. All of them compile one identical copy of the sources.
+# `rlib` only: the host loads a generated wrapper that links this crate, and a
+# project or another module depends on it directly to use the `Spline` type.
 crate-type = ["rlib"]
 
 [build-dependencies]
@@ -32,9 +26,6 @@ serde = { version = "1", features = ["derive"] }
 
 [features]
 default = []
-# Gates the demo observables the integration suites edit: the sampled height
-# offset, the mirrored sum shift and the hot-patchable colour offset. Off by
-# default, so a shipping crate carries no scaffolding to explain away. The
-# generated `host_module_pill_spline` wrapper enables every declared feature,
-# so the module build and the project build compute the same demo math.
+# Demo observables the integration suites edit. Off by default, so a shipping
+# crate carries no scaffolding; the generated wrapper turns it on in module builds.
 test-hooks = []

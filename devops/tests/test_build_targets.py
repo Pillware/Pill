@@ -26,7 +26,7 @@ DESCRIPTION
       - a build the project does not declare, a project still writing the old
         `targets:` shape, and a project setting a capability are each refused
         with a message naming what is wrong;
-      - the bundle's profile literal is built from the resolved profile;
+      - the bundle's config literal is built from the resolved profile;
       - the build picks the build's triple for cargo, swaps the name for it on
         the command line, and leaves a build that names no triple with no
         `--target` flag at all;
@@ -90,7 +90,7 @@ build_target_overrides:
           embedded_device: xiao_esp32s3_psram
         modules:
           pill_software_renderer:
-            default_tier: gouraud
+            default_shading_method: gouraud
             max_resolution: [240, 280]
             surface_budget_bytes: 262144
       esp32_c6:
@@ -215,7 +215,7 @@ def main() -> int:
             "build_target_overrides:\n  embedded_device:\n    targets:\n      esp32_c6:\n"
             "        device:\n          embedded_device: xiao_esp32c6\n"
             "        modules:\n          pill_software_renderer:\n"
-            "            tiers: [flat]\n",
+            "            shading_methods: [flat]\n",
         )
         report = build_targets.settings_tool.resolve_build(
             build_targets.repository_root(), capability_project, "embedded_device.esp32_c6"
@@ -224,38 +224,38 @@ def main() -> int:
         expect(
             failures,
             "a capability a project tries to set is refused, naming the key",
-            bool(refusals) and "tiers" in refusals[0],
+            bool(refusals) and "shading_methods" in refusals[0],
         )
         expect(
             failures,
             "the embedded device config's value stands over the project's",
-            report["settings"]["pill_software_renderer.tiers"]["value"] != ["flat"]
-            and report["settings"]["pill_software_renderer.tiers"]["source"].startswith("embedded_device"),
+            report["settings"]["pill_software_renderer.shading_methods"]["value"] != ["flat"]
+            and report["settings"]["pill_software_renderer.shading_methods"]["source"].startswith("embedded_device"),
         )
 
         # The bundle's profile comes from the same resolution: the literal it
         # builds is the resolved profile, with the build's own values on top of
         # the embedded device config's values.
-        literal = build_targets.profile_literal(
-            build_targets.resolved_render_profile(project, s3_psram)
+        literal = build_targets.config_literal(
+            build_targets.resolved_software_renderer_config(project, s3_psram)
         )
         expect(
             failures,
-            "the bundle's profile literal carries the build's own tier and size",
-            "default_tier: pill_software_renderer_profile::ShadingTier::Gouraud" in literal
+            "the bundle's config literal carries the build's own shading method and size",
+            "default_shading_method: pill_software_renderer_profile::ShadingMethod::Gouraud" in literal
             and "max_resolution: (240, 280)" in literal
             and "surface_budget_bytes: Some(262144)" in literal
             and "pill_software_renderer_profile::RenderProfile {" in literal,
         )
         expect(
             failures,
-            "the bundle's profile literal carries the embedded device config's own capabilities",
+            "the bundle's config literal carries the embedded device config's own capabilities",
             "pill_software_renderer_profile::DoubleBuffering::PsramFramebuffer" in literal,
         )
         expect(
             failures,
-            "a build that names no embedded device config carries no profile",
-            build_targets.resolved_render_profile(project, host) is None,
+            "a build that names no embedded device config carries no software renderer config",
+            build_targets.resolved_software_renderer_config(project, host) is None,
         )
 
         source = build_targets.build_build_target_source(s3)
@@ -289,7 +289,7 @@ def main() -> int:
             build_targets.repository_root() / "build" / "pill_shipping_bundle",
             build_targets.repository_root() / "modules",
             build_target=s3,
-            render_profile=build_targets.resolved_render_profile(project, s3),
+            software_renderer_config=build_targets.resolved_software_renderer_config(project, s3),
         )
         without_module = build_targets.build_library_source(
             "pill_shipping_bundle",

@@ -7,8 +7,8 @@
 # a project that writes one is refused. A budget nobody has measured stays
 # empty, which is not the same number as a budget of zero.
 
-tiers: [flat, gouraud, per_pixel]
-default_tier: gouraud
+shading_methods: [flat, gouraud, per_pixel]
+default_shading_method: gouraud
 pass_kinds: [Geometry]
 fullscreen_downscale_at_least: 1
 offscreen_formats: []

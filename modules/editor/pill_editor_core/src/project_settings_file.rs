@@ -670,7 +670,7 @@ build_target_overrides:
         let path = target_setting_path(
             "embedded_device",
             "esp32_s3",
-            "pill_software_renderer.default_tier",
+            "pill_software_renderer.default_shading_method",
         );
         let written = set_setting(FILE, &path, "gouraud").expect("the path writes");
 
@@ -684,7 +684,7 @@ build_target_overrides:
             "the other target keeps its embedded device config"
         );
         assert!(
-            written.contains("default_tier: gouraud"),
+            written.contains("default_shading_method: gouraud"),
             "the setting is written: {written}"
         );
     }

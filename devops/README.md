@@ -76,18 +76,7 @@ show.
 
 `test_coding_standards.py` lints every `.rs` file against the Pill comment and
 layout rules, and `test_examples.py` builds each example with the release
-profile and reports artifact sizes. The lint's eighth check refuses work-item ids, stage numbers,
-plan decisions, audit-finding ids, audit opportunity numbers, plan sections and
-construction-site paths in `modules/` comments, with no allowance: a
-reintroduced reference fails the check. The same check covers the managed
-sources under `modules/csharp/`, the three example projects' `src/` folders and
-the `devops/` Python tree, and it is strict there too - there is no baseline
-file, so every scope holds zero allowance and any reference fails. The
-`--write-comment-baseline` flag still exists for a future sweep that needs to
-record debt before paying it down; a missing baseline allows zero. The `devops/`
-tree is covered the same way - full-line `#` comments and module, class and
-function docstrings - while `TIER:` and `PROTECTS:` docstring lines stay
-untouched. Formatting, clippy and the
+profile and reports artifact sizes. Formatting, clippy and the
 cargo test lanes are `verify.py`
 steps; those two lanes run through `cargo-nextest` (`modules/.config/nextest.toml`)
 when it is installed and through `cargo test` when it is not, and always run

@@ -54,7 +54,7 @@
 //!
 //! An offscreen target costs `width * height * 4` bytes in `RGBA8` and
 //! `width * height * 8` in `RGBA16F`, sized from the display and the scale of the
-//! pass that names it. On an embedded device whose profile allows no offscreen memory,
+//! pass that names it. On an embedded device whose config allows no offscreen memory,
 //! nothing is allocated for one; see [`targets`].
 //!
 //! [`PillRenderer`]: pill_renderer_api::PillRenderer
@@ -79,7 +79,7 @@ pub mod materials;
 /// The C ABI a host drives this renderer through when it loads it as a module.
 pub mod module_entry;
 
-/// The tiers finer than flat, where a material's generated shader runs on the
+/// The shading methods finer than flat, where a material's generated shader runs on the
 /// processor, per pixel or per corner.
 pub mod shaded;
 
@@ -125,7 +125,7 @@ pub mod components {
 pub use cubemap::{CachedCubemap, CubemapCache};
 pub use framebuffer::{pack_rgb565, unpack_rgb565, Framebuffer};
 pub use renderer::{
-    set_build_plan, set_build_profile, DisplaySize, SoftwareRenderer, DEFAULT_DISPLAY_SIZE,
+    set_build_config, set_build_plan, DisplaySize, SoftwareRenderer, DEFAULT_DISPLAY_SIZE,
 };
 pub use targets::{offscreen_allowance, RenderTarget, TargetAllowance, TargetStore};
 pub use texture_cache::{CachedTexture, TextureCache};
@@ -214,7 +214,7 @@ pub unsafe fn attach(
 ///
 /// This is the [`attach`] a bundle uses. A project shader has no generated code
 /// in `pill_shader_generated`, so without this table an instance drawn with one
-/// falls back to the flat tier. Every other build attaches with [`attach`] and
+/// falls back to the flat shading method. Every other build attaches with [`attach`] and
 /// leaves the table empty.
 ///
 /// # Errors
@@ -245,7 +245,7 @@ pub unsafe fn attach_with_project_shaders(
 // Tests
 // =============================================================================
 
-/// Test-only fixtures: the profiles the renderer's tests draw under.
+/// Test-only fixtures: the configs the renderer's tests draw under.
 #[cfg(test)]
 mod test_support;
 

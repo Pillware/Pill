@@ -18,10 +18,10 @@ modules:
 # chooses, because the ESP32-S3 with and without PSRAM build for one triple.
 # `device.embedded_device` names the folder under
 # `modules/frontends/pill_embedded/res/embedded_device_configs/` the build takes its
-# settings and its render profile from.
+# settings and its software renderer config from.
 # `pill_shader_check check --project <this folder> --target embedded_device.esp32_c6` is what
 # a build asks before it compiles: the report says whether the C6 can draw what
-# this project uses. The device follows the render profile, not the plan.
+# this project uses. The device follows the software renderer config, not the plan.
 build_target_overrides:
   embedded_device:
     targets:

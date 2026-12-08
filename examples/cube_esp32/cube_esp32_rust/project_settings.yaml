@@ -50,7 +50,7 @@ build_target_overrides:
         modules:
           pill_software_renderer:
             max_resolution: [240, 280]
-            default_tier: gouraud
+            default_shading_method: gouraud
       # The same embedded device handing the frame over in bands instead of whole, for the
       # comparison against the whole-frame path.
       esp32_c6_strips:

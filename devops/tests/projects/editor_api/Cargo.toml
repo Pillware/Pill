@@ -4,14 +4,14 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-# `cdylib` for a hot-reloading build, where the host loads this as a DLL.
-# `rlib` so a shipping build can link the project straight into the binary.
+# `cdylib` for hot reload: the host loads this as a DLL. `rlib` so a shipping build
+# can link it straight in; a cdylib cannot be a Rust library dependency.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pill_engine = { path = "../../../../modules/engine/pill_engine" }
-# The master renderer's data only - components, assets, pipelines. The GPU
-# renderer is the host's, so this project does not carry wgpu in its own DLL.
+# Renderer data only (components, assets, pipelines); the GPU renderer is the host's.
+# `default-features = false` keeps its module exports out of this project's DLL.
 pill_rendering = { path = "../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false }
 serde = { version = "1", features = ["derive"] }
 

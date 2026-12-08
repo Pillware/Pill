@@ -646,9 +646,9 @@ DEFAULT_EMBEDDED_DEVICE_CONFIG = "esp32_c6_devkitc_1_n8"
 # that names the variant, so the bundle builds the profile as a literal instead
 # of parsing it on the device.
 PROFILE_VARIANTS = {
-    "tiers": ("ShadingTier", {"flat": "Flat", "gouraud": "Gouraud", "per_pixel": "PerPixel"}),
-    "default_tier": (
-        "ShadingTier",
+    "shading_methods": ("ShadingMethod", {"flat": "Flat", "gouraud": "Gouraud", "per_pixel": "PerPixel"}),
+    "default_shading_method": (
+        "ShadingMethod",
         {"flat": "Flat", "gouraud": "Gouraud", "per_pixel": "PerPixel"},
     ),
     "offscreen_formats": ("OffscreenFormat", {"rgba8": "Rgba8", "rgba16f": "Rgba16f"}),
@@ -831,7 +831,7 @@ def selected_build_target(project_root: Path, name: str):
     return resolve_build_target(project_root, name)
 
 
-def resolved_render_profile(project_root: Path, build_target):
+def resolved_software_renderer_config(project_root: Path, build_target):
     """The profile the bundle carries for the selected target, or None.
 
     The resolver has already applied the embedded device config and the target's own limits, and
@@ -841,17 +841,17 @@ def resolved_render_profile(project_root: Path, build_target):
     """
     if build_target is None or build_target["triple"] is None:
         return None
-    text = settings_tool.render_profile(
+    text = settings_tool.software_renderer_config(
         repository_root(), project_root, build_target["name"], INCLUDE_LOCAL_SETTINGS
     )
     try:
         return json.loads(text)
     except json.JSONDecodeError as error:
-        raise ValueError(f"the resolved render profile does not read: {error}")
+        raise ValueError(f"the resolved software renderer config does not read: {error}")
 
 
-def profile_literal(profile: dict) -> str:
-    """One render profile as the `RenderProfile` literal a bundle builds.
+def config_literal(profile: dict) -> str:
+    """One software renderer config as the `RenderProfile` literal a bundle builds.
 
     Every field is written out in the order `RenderProfile` declares them, and
     each variant is spelled with its own type, fully qualified: the bundle names
@@ -876,8 +876,8 @@ def profile_literal(profile: dict) -> str:
     width, height = profile["max_resolution"]
     fields = [
         f'name: "{profile["name"]}".to_string()',
-        f"tiers: vec![{variants('tiers')}]",
-        f"default_tier: {variant('default_tier', profile['default_tier'])}",
+        f"shading_methods: vec![{variants('shading_methods')}]",
+        f"default_shading_method: {variant('default_shading_method', profile['default_shading_method'])}",
         "pass_kinds: vec!["
         + ", ".join(
             f"pill_renderer_api::frame::PassKind::{kind}"
@@ -926,7 +926,7 @@ def build_build_target_source(build_target) -> str:
         [
             "/// The build target this bundle was generated for.",
             "///",
-            "/// The render profile itself is the value the renderer is handed,",
+            "/// The software renderer config itself is the value the renderer is handed,",
             "/// so a profile's limits are written in one place only: its embedded device config.",
             "pub mod build_target {",
             "    /// The name the project gave this target.",
@@ -1037,7 +1037,7 @@ def build_resolved_plan_source(plan_json) -> str:
     `plan_json` is the text the capability check wrote, or None when the build
     ran no check. The plan travels as JSON, exactly as the check wrote it. The
     software renderer reads it when it attaches, through `set_build_plan`, so
-    each material draws at the tier the check agreed to. The plan also names
+    each material draws at the shading method the check agreed to. The plan also names
     the project shaders this build generates code for (`plan_shader_names`). A
     raw string carries it, and a plan with `"#` in it is refused rather than
     emitted broken.
@@ -1052,7 +1052,7 @@ def build_resolved_plan_source(plan_json) -> str:
             "///",
             "/// What the check planned for each material, pass and texture, as",
             "/// JSON. The software renderer reads it when it attaches, so every",
-            "/// material draws at the tier the check agreed to.",
+            "/// material draws at the shading method the check agreed to.",
             "pub mod resolved_plan {",
             "    /// The plan, as the check wrote it.",
             '    pub const JSON: &str = r#"' + plan_json + '"#;',
@@ -1122,7 +1122,7 @@ def build_project_shaders_source(shader_modules):
         "/// The code this build generated for the project's own shaders.",
         "///",
         "/// The renderer draws an instance through the entry whose name matches",
-        "/// its shader asset, and leaves a shader with no entry to the flat tier.",
+        "/// its shader asset, and leaves a shader with no entry to the flat shading method.",
         "pub mod project_shaders {",
     ]
     for module, shader_name in shader_modules:
@@ -1486,7 +1486,7 @@ def build_cargo_manifest(
     renderer_features=None,
     packs_assets: bool = False,
     shader_modules=None,
-    has_profile_literal: bool = False,
+    has_config_literal: bool = False,
     names_renderer_api=None,
 ) -> str:
     """Builds the generated bundle's Cargo.toml text.
@@ -1497,8 +1497,8 @@ def build_cargo_manifest(
     `renderer_features` is the feature names this build turns on in it, from
     `renderer_features_for_link`.
     `packs_assets` adds the asset packer the bundle's build script runs.
-    `has_profile_literal` says the build writes the target's profile into its
-    source, from `resolved_render_profile`.
+    `has_config_literal` says the build writes the target's profile into its
+    source, from `resolved_software_renderer_config`.
     `names_renderer_api` adds the contract crate the generated profile literal
     and the project-shader table are written against. It defaults to whether
     this build has either, so a caller cannot forget it.
@@ -1506,7 +1506,7 @@ def build_cargo_manifest(
     build generated code for; the bundle then depends on the crate its table is
     typed with.
     """
-    profile_literal = has_profile_literal
+    config_literal = has_config_literal
     if names_renderer_api is None:
         names_renderer_api = bool(shader_modules)
     lines = [
@@ -1533,7 +1533,7 @@ def build_cargo_manifest(
             "pill_shader_runtime = { path = "
             f'"{manifest_relative_path(bundle_directory, root / SHADER_RUNTIME_CRATE_DIRECTORY)}" }}'
         )
-    if profile_literal:
+    if config_literal:
         # The crate the profile literal's values are typed with: the renderer that
         # draws under a profile owns its vocabulary, so the bundle names that crate.
         lines.append(
@@ -1742,7 +1742,7 @@ def build_library_source(
     startup_scene: str = "",
     web: bool = False,
     build_target=None,
-    render_profile=None,
+    software_renderer_config=None,
     resolved_plan_json: str = "",
     resolved_settings_json: str = "",
     shader_modules=None,
@@ -1760,13 +1760,13 @@ def build_library_source(
     `frame_breakdown` is the `frame_breakdown:` key, from `load_frame_breakdown`.
     `web` emits the browser posture's asset fields: a fetched pack instead of
     an embedded one.
-    `render_profile` is the selected build's render profile with the embedded device config and
-    the target's own limits already applied, from `resolved_render_profile`, or
+    `software_renderer_config` is the selected build's software renderer config with the embedded device config and
+    the target's own limits already applied, from `resolved_software_renderer_config`, or
     None when the build names no embedded device config; the bundle then hands it to
     the renderer it links, which configures itself from it.
     `resolved_plan_json` is the plan the capability check wrote, or "" when the
     build ran no check; the bundle carries it and hands it to the renderer,
-    which draws each material at the tier the check planned.
+    which draws each material at the shading method the check planned.
     `resolved_settings_json` is the resolution the build starts with, from
     `pill_settings baked`, or "" for a build that carries none; the bundle then
     embeds it and the game applies the project's values at startup.
@@ -1920,8 +1920,8 @@ def build_library_source(
         # hands it over once, before anything attaches, and the frontend never
         # names it. A GPU renderer reads its own limits from its device and takes
         # none.
-        if render_profile is not None and renderer == PROJECT_SHADER_RENDERER:
-            lines.append(f"    {renderer}::set_build_profile({profile_literal(render_profile)});")
+        if software_renderer_config is not None and renderer == PROJECT_SHADER_RENDERER:
+            lines.append(f"    {renderer}::set_build_config({config_literal(software_renderer_config)});")
         # The plan is the check's answer for each material, pass and texture.
         # The renderer reads it when it attaches, so an embedded device draws what the
         # check agreed to instead of working the answer out again from the
@@ -2573,7 +2573,7 @@ def main() -> int:
     )
     # The build the line selected was resolved above; the profile it draws with
     # is the renderer's, with the embedded device config's own numbers already applied.
-    render_profile = resolved_render_profile(project_root, selected_target)
+    software_renderer_config = resolved_software_renderer_config(project_root, selected_target)
     cargo_manifest = build_cargo_manifest(
         bundle_directory,
         project_root,
@@ -2586,7 +2586,7 @@ def main() -> int:
         renderer_features=link_features,
         packs_assets=packs_assets,
         shader_modules=shader_modules,
-        has_profile_literal=render_profile is not None,
+        has_config_literal=software_renderer_config is not None,
     )
     library_source = build_library_source(
         package_name,
@@ -2607,7 +2607,7 @@ def main() -> int:
         startup_scene=load_startup_scene(project_root),
         web=web,
         build_target=selected_target,
-        render_profile=render_profile,
+        software_renderer_config=software_renderer_config,
         resolved_plan_json=resolved_plan_json,
         resolved_settings_json=resolved_settings_json,
         shader_modules=shader_modules,

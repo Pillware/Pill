@@ -6,13 +6,7 @@ edition = "2021"
 [lints]
 workspace = true
 
-# The renderer contract: the backend trait, the frame and its vocabulary, the
-# camera and viewport, and window handles as data. Linked by the host in every
-# posture, by every renderer and (through a renderer's data crate) by projects,
-# so it must never depend on wgpu or winit. Renderer-specific data lives in each
-# renderer's data crate (`extensions/rendering/pill_rendering_core/modules/runtime/data`), and the
-# dependencies are limited to what the contract itself needs (rule 3 of the
-# renderer data split).
+# Linked by the host, every renderer and projects: keep it free of wgpu and winit.
 [lib]
 crate-type = ["rlib"]
 
@@ -21,33 +15,21 @@ pill_core = { path = "../../engine/pill_core" }
 # `#[engine_error]`, which expands to the `thiserror` and `miette` derives below.
 pill_core_macros = { path = "../../engine/pill_core_macros" }
 pill_engine = { path = "../../engine/pill_engine" }
-# The UI draw data the frame carries (plan decision: the frame carries UI
-# draw lists per surface, Stage 12; W-0032 moved the types out of `pill_ui`
-# so this contract never names the UI library). A shared `dylib`, like
-# `pill_core`, so the lists are one type identity across every artifact that
-# builds or draws them.
+# The UI draw lists the frame carries.
+# Shared dylib: one copy per process, so statics and type identities agree across modules.
 pill_ui_frame = { path = "../pill_ui_frame" }
 
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 miette = { version = "7", features = ["derive"] }
-# Window handles as plain data (`RawWindowData`): the standard the windowing
-# crates (winit, tao) and wgpu share, with no windowing crate behind it.
-#
-# The features are pinned because this crate is shared: the host links `wgpu`
-# (which asks for `alloc` and `std`) while a module build never does, so
-# without the pin the two resolves compile two differently featured copies of
-# this crate and the module's artifact cannot import against the host's
-# (`devops/tests/test_engine_feature_drift.py`).
+# Window handles as plain data, with no windowing crate behind them.
+
+# Feature pin: keeps `raw-window-handle`'s features identical in every posture.
 raw-window-handle = { version = "0.6", features = ["alloc", "std"] }
-# The gizmo declarations an artifact publishes: collected per artifact, so a
-# reload replaces every pointer of the image that loaded. Any 0.3 release:
-# the workspace patches `inventory` with its 0.3.24 fork
-# (`forks/inventory/README.pill.md`), so a newer minimum would conflict with
-# the patch.
+# Gizmo declarations. 0.3 only: the workspace patches `inventory` with its
+# 0.3.24 fork, so a newer minimum would conflict with the patch.
 inventory = "0.3"
 
 [dev-dependencies]
-# The plan a check resolves is carried as JSON by a shipping bundle; a test
-# reads one back to prove the profile survives the trip.
+# A test reads a shipping plan back as JSON and checks its profile survives.
 serde_json = "1"
