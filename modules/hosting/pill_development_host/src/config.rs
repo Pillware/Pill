@@ -266,11 +266,10 @@ const PROJECT_ASSET_DIRECTORY: &str = "res";
 /// none and the file is there.
 const DEFAULT_EDITOR_THEME: &str = "editor/editor.theme";
 
-/// The renderer the editor requires a project to list, and the data crate that
-/// renderer draws with. Used in the refusal message only: the editor needs a
-/// GPU renderer for its viewports, and it says which two entries to add.
+/// The renderer the editor requires a project to list. Used in the refusal
+/// message only: the editor needs a GPU renderer for its viewports, and it says
+/// which entry to add.
 const EDITOR_RENDERER: &str = "pill_renderer";
-const EDITOR_RENDERER_DATA: &str = "pill_rendering";
 
 /// The `host.renderer` value that selects no renderer at all: neither its data
 /// crate nor its GPU module loads.
@@ -727,7 +726,7 @@ impl HostConfig {
         let settings = ProjectSettings::read(&project_root)?;
         let csharp_configuration =
             csharp_build_configuration(settings.csharp_profile(), &settings_path)?;
-        let project = ProjectModuleConfig::from_path(&project_path, csharp_configuration)?;
+        let mut project = ProjectModuleConfig::from_path(&project_path, csharp_configuration)?;
 
         // Step 3: Resolve the required project name and binary name. The name
         // is the window title. The build binary name is the artifact file base
@@ -774,23 +773,38 @@ impl HostConfig {
                 "the editor ignores the project's renderer setting and follows the enabled modules"
             );
         }
-        let renderer = Self::resolve_renderer(
+        // A renderer names the data crate it draws with in its own manifest, so
+        // a project lists the renderer and gets the crate with it. Listing the
+        // crate too stays legal and changes nothing.
+        let enabled_module_names = Self::effective_enabled_modules(
             renderer_setting,
             &settings.enabled_modules,
+            &settings.disabled_modules,
             &extensions_root,
         )?;
+        let renderer =
+            Self::resolve_renderer(renderer_setting, &enabled_module_names, &extensions_root)?;
         if load_editor_crates && renderer.is_none() {
             return Err(ConfigError::EditorRendererRequired {
                 name: EDITOR_RENDERER.to_string(),
-                data_crate: EDITOR_RENDERER_DATA.to_string(),
             });
         }
         let module_names_with_data_crate = Self::module_names_with_renderer_data(
             renderer
                 .as_ref()
                 .map(|selection| selection.data_crate.as_str()),
-            &settings.enabled_modules,
+            &enabled_module_names,
         );
+        // A C# build compiles the mirrors of exactly these modules, so it is
+        // told the effective set: the props cannot see a renderer's data crate
+        // in the settings file, because the pairing lives in the manifest. The
+        // names are `|`-separated: MSBuild reads `;` in a `-p:` value as the
+        // start of another property.
+        if matches!(&project.backend, ProjectModuleBackend::CSharp(_)) {
+            project
+                .build_command
+                .push(format!("-p:PillModules={}", enabled_module_names.join("|")));
+        }
         // The renderer itself is loaded only by a windowed host, through the
         // renderer module; a headless host builds its wrapper and loads
         // nothing. Its data crate stays in the list, first.
@@ -993,7 +1007,8 @@ impl HostConfig {
     /// A renderer is an enabled module whose manifest names the data crate it
     /// draws with ([`RENDERER_DATA_TAG`]). One renderer is the answer; two is
     /// an error naming both; none means headless. A named renderer must be
-    /// listed and enabled, and its data crate must be too.
+    /// listed and enabled; its data crate need not be, because
+    /// [`Self::effective_enabled_modules`] adds it.
     ///
     /// # Errors
     ///
@@ -1002,9 +1017,8 @@ impl HostConfig {
     /// renderer is not in the enabled list,
     /// [`ConfigError::ExtensionDirectoryMissing`] when a crate has no folder,
     /// [`ConfigError::RendererDataTagMissing`] when the renderer
-    /// names no data crate, [`ConfigError::MultipleRenderers`] when the project
-    /// enables two, and [`ConfigError::RendererDataCrateNotEnabled`] when the
-    /// renderer's data crate is missing from the enabled list.
+    /// names no data crate, and [`ConfigError::MultipleRenderers`] when the
+    /// project enables two.
     fn resolve_renderer(
         setting: Option<&str>,
         enabled_modules: &[String],
@@ -1065,16 +1079,68 @@ impl HostConfig {
         .ok_or_else(|| ConfigError::RendererDataTagMissing {
             name: renderer_name.to_string(),
         })?;
-        if !is_module_enabled(&data_crate) {
-            return Err(ConfigError::RendererDataCrateNotEnabled {
-                name: renderer_name.to_string(),
-                data_crate,
-            });
-        }
         Ok(Some(RendererSelection {
             renderer: renderer_name.to_string(),
             data_crate,
         }))
+    }
+
+    /// The modules a run actually loads: the ones the project lists, plus the
+    /// data crate each listed module declares in its own manifest.
+    ///
+    /// A renderer names the crate it draws with ([`RENDERER_DATA_TAG`]), so a
+    /// project lists the renderer and gets that crate with it. Listing the
+    /// crate too stays legal: it is already in the list and is not added twice.
+    /// `host.renderer: none` adds nothing, because a run that draws with no
+    /// renderer has no use for one.
+    ///
+    /// A name that no extension folder holds is left for
+    /// [`Self::resolve_extensions`] to refuse with its own error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::RendererDataCrateDisabled`] when a listed module
+    /// draws with a crate the project turns off.
+    fn effective_enabled_modules(
+        renderer_setting: Option<&str>,
+        enabled_modules: &[String],
+        disabled_modules: &[String],
+        extensions_root: &Path,
+    ) -> Result<Vec<String>, ConfigError> {
+        if renderer_setting.map(str::trim) == Some(NO_RENDERER) {
+            return Ok(enabled_modules.to_vec());
+        }
+        let mut effective_modules = enabled_modules.to_vec();
+        for module_name in enabled_modules {
+            let Some(location) = find_extension_crate(extensions_root, module_name) else {
+                continue;
+            };
+            let Some(data_crate) = declared_pill_tag(
+                &location.directory_under(extensions_root),
+                RENDERER_DATA_TAG,
+            ) else {
+                continue;
+            };
+            if data_crate == module_name.trim() {
+                continue;
+            }
+            if disabled_modules
+                .iter()
+                .any(|disabled_name| disabled_name.trim() == data_crate)
+            {
+                return Err(ConfigError::RendererDataCrateDisabled {
+                    name: module_name.clone(),
+                    data_crate,
+                });
+            }
+            if !effective_modules
+                .iter()
+                .any(|name| name.trim() == data_crate)
+            {
+                effective_modules.push(data_crate);
+            }
+        }
+        Ok(effective_modules)
     }
 
     /// The module load order: the renderer's data crate first, when a renderer
@@ -3322,18 +3388,116 @@ serde = { version = "1", features = ["derive"] }
         );
     }
 
-    /// A renderer that is enabled while its data crate is not is refused,
-    /// naming the crate to list.
+    /// A project lists the renderer; the crate it draws with comes with it.
     #[test]
-    fn a_renderer_without_its_enabled_data_crate_is_refused() {
-        let root =
-            extensions_root_with_renderer("renderer_data_off", "pill_renderer", "pill_rendering");
-        let error =
-            HostConfig::resolve_renderer(None, &["pill_renderer".to_string()], &root).unwrap_err();
+    fn a_listed_renderer_brings_its_data_crate() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_implicit",
+            "pill_renderer",
+            "pill_rendering",
+        );
+        assert_eq!(
+            HostConfig::effective_enabled_modules(None, &["pill_renderer".to_string()], &[], &root)
+                .unwrap(),
+            ["pill_renderer", "pill_rendering"]
+        );
+    }
+
+    /// The rule is the tag, not the crate name, so the software renderer gets
+    /// the same treatment.
+    #[test]
+    fn the_software_renderer_brings_its_data_crate_too() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_software",
+            "pill_software_renderer",
+            "pill_rendering",
+        );
+        assert_eq!(
+            HostConfig::effective_enabled_modules(
+                None,
+                &["pill_software_renderer".to_string()],
+                &[],
+                &root
+            )
+            .unwrap(),
+            ["pill_software_renderer", "pill_rendering"]
+        );
+    }
+
+    /// The effective list is what the renderer resolution sees, so a
+    /// renderer-only project still resolves the crate it draws with.
+    #[test]
+    fn a_renderer_only_project_resolves_its_data_crate() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_resolved",
+            "pill_renderer",
+            "pill_rendering",
+        );
+        let enabled_module_names =
+            HostConfig::effective_enabled_modules(None, &["pill_renderer".to_string()], &[], &root)
+                .unwrap();
+        assert_eq!(
+            HostConfig::resolve_renderer(None, &enabled_module_names, &root).unwrap(),
+            Some(RendererSelection {
+                renderer: "pill_renderer".to_string(),
+                data_crate: "pill_rendering".to_string(),
+            })
+        );
+    }
+
+    /// Listing the data crate too keeps the list as written, and adds it once.
+    #[test]
+    fn an_explicit_data_crate_entry_is_kept_once() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_explicit",
+            "pill_renderer",
+            "pill_rendering",
+        );
+        let listed_module_names = ["pill_rendering".to_string(), "pill_renderer".to_string()];
+        assert_eq!(
+            HostConfig::effective_enabled_modules(None, &listed_module_names, &[], &root).unwrap(),
+            listed_module_names
+        );
+    }
+
+    /// Turning off the crate a listed renderer draws with is refused, naming
+    /// both the renderer and the crate.
+    #[test]
+    fn a_disabled_data_crate_is_refused() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_disabled",
+            "pill_renderer",
+            "pill_rendering",
+        );
+        let error = HostConfig::effective_enabled_modules(
+            None,
+            &["pill_renderer".to_string()],
+            &["pill_rendering".to_string()],
+            &root,
+        )
+        .unwrap_err();
         assert!(
-            matches!(&error, ConfigError::RendererDataCrateNotEnabled { name, data_crate }
+            matches!(&error, ConfigError::RendererDataCrateDisabled { name, data_crate }
                 if name == "pill_renderer" && data_crate == "pill_rendering"),
             "{error:?}"
+        );
+    }
+
+    /// `host.renderer: none` adds nothing: a run that draws with no renderer
+    /// needs no crate for one.
+    #[test]
+    fn renderer_none_adds_no_data_crate() {
+        let root =
+            extensions_root_with_renderer("renderer_data_none", "pill_renderer", "pill_rendering");
+        assert_eq!(
+            HostConfig::effective_enabled_modules(
+                Some("none"),
+                &["pill_renderer".to_string()],
+                &[],
+                &root
+            )
+            .unwrap(),
+            ["pill_renderer"]
         );
     }
 

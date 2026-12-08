@@ -523,7 +523,40 @@ def settings_section(project_root: Path, entry: str) -> dict:
 
 
 def load_module_list(project_root: Path) -> list:
-    """Loads the enabled modules, in the order the file lists them."""
+    """Loads the modules this build links: the enabled ones, plus the data
+    crate each enabled module declares in its own manifest.
+
+    A renderer names the crate it draws with (`renderer_data`), so a project
+    lists the renderer and gets that crate with it. Listing the crate too stays
+    legal: it is already in the list and is not added twice. `host.renderer:
+    none` adds nothing, because a build that draws with no renderer needs no
+    crate for one.
+    """
+    enabled = load_listed_module_list(project_root)
+    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
+    requested = str(settings_section(project_root, "host").get("renderer") or "").strip()
+    if requested == NO_RENDERER:
+        return enabled
+    disabled = load_disabled_module_list(project_root)
+    root = repository_root()
+    modules = list(enabled)
+    for name in enabled:
+        data_crate = declared_renderer_data(module_crate_directory(root, name))
+        if data_crate is None or data_crate == name:
+            continue
+        if data_crate in disabled:
+            raise ValueError(
+                f"{settings_path}: renderer {name} draws with {data_crate}, which the "
+                "project lists with `enabled: false`: drop that entry, because the "
+                "renderer brings the crate"
+            )
+        if data_crate not in modules:
+            modules.append(data_crate)
+    return modules
+
+
+def load_listed_module_list(project_root: Path) -> list:
+    """Loads the modules the file turns on, in the order it lists them."""
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
     modules = load_settings(project_root).get("modules") or {}
     if not isinstance(modules, dict):
@@ -539,13 +572,28 @@ def load_module_list(project_root: Path) -> list:
     return enabled
 
 
+def load_disabled_module_list(project_root: Path) -> list:
+    """Loads the modules the file turns off, in the order it lists them."""
+    modules = load_settings(project_root).get("modules") or {}
+    if not isinstance(modules, dict):
+        raise ValueError(
+            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `modules:` must be a mapping "
+            "of module entries"
+        )
+    return [
+        str(name)
+        for name, entry in modules.items()
+        if isinstance(entry, dict) and entry.get("enabled") is False
+    ]
+
+
 def load_renderer(project_root: Path):
     """Returns the renderer the enabled modules select, or None for headless.
 
     A renderer is an enabled module whose manifest names the data crate it
     draws with (`renderer_data`). `host.renderer: none` selects none; a
-    `host.renderer` name must be an enabled module, and a renderer's data crate
-    must be enabled too.
+    `host.renderer` name must be an enabled module. Its data crate need not be
+    listed: `load_module_list` adds it.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
     root = repository_root()
@@ -580,11 +628,6 @@ def load_renderer(project_root: Path):
             f"renderer {renderer} does not name its data crate: add "
             f'`{RENDERER_DATA_TAG} = "<crate>"` under [package.metadata.pill] '
             "in its manifest"
-        )
-    if data_crate not in enabled:
-        raise ValueError(
-            f"{settings_path}: renderer {renderer} draws with {data_crate}, which the "
-            "project does not list with `enabled: true`: list it too"
         )
     return renderer
 

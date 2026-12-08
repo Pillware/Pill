@@ -480,6 +480,68 @@ def main() -> int:
             generator.load_renderer_features(project) == ["ray_tracing", "another"],
         )
 
+    # A renderer brings the data crate it draws with, so a project lists one.
+    with tempfile.TemporaryDirectory() as temporary:
+        project = Path(temporary)
+        settings = project / generator.PROJECT_SETTINGS_FILE_NAME
+        settings.write_text(
+            'name: "P"\nbuild_binary_name: "P"\n'
+            "modules:\n"
+            "  pill_renderer:\n    enabled: true\n",
+            encoding="utf-8",
+        )
+        expect(
+            "a renderer-only project still lists the crate it draws with",
+            generator.load_module_list(project) == [RENDERER, DATA_CRATE_NAME],
+        )
+        expect(
+            "a renderer-only project's bundle list is the data crate alone",
+            generator.modules_with_renderer_data(
+                REPOSITORY_ROOT,
+                generator.load_renderer(project),
+                generator.load_module_list(project),
+            )
+            == [DATA_CRATE_NAME],
+        )
+        settings.write_text(
+            'name: "P"\nbuild_binary_name: "P"\n'
+            "modules:\n"
+            "  pill_rendering:\n    enabled: true\n"
+            "  pill_renderer:\n    enabled: true\n",
+            encoding="utf-8",
+        )
+        expect(
+            "listing the data crate too keeps the list as written",
+            generator.load_module_list(project) == [DATA_CRATE_NAME, RENDERER],
+        )
+        settings.write_text(
+            'name: "P"\nbuild_binary_name: "P"\n'
+            "host:\n  renderer: none\n"
+            "modules:\n"
+            "  pill_renderer:\n    enabled: true\n",
+            encoding="utf-8",
+        )
+        expect(
+            "host.renderer: none adds no data crate",
+            generator.load_module_list(project) == [RENDERER],
+        )
+        settings.write_text(
+            'name: "P"\nbuild_binary_name: "P"\n'
+            "modules:\n"
+            "  pill_renderer:\n    enabled: true\n"
+            "  pill_rendering:\n    enabled: false\n",
+            encoding="utf-8",
+        )
+        try:
+            generator.load_module_list(project)
+        except ValueError as error:
+            expect(
+                "a disabled data crate is refused, naming the renderer",
+                RENDERER in str(error) and DATA_CRATE_NAME in str(error),
+            )
+        else:
+            expect("a disabled data crate is refused, naming the renderer", False)
+
     linked_source = generator.build_library_source(
         "bundle_package",
         "Bundle Project",

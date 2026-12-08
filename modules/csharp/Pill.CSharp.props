@@ -160,6 +160,14 @@
        nothing about which crate plays which part. Property functions return
        escaped text, which is why the results are unescaped before they become
        paths. -->
+  <!-- The module list the host passes comes first: it is the host's effective
+       set, with each renderer's declared data crate already added, so a build
+       the host starts and an IDE build of the same project cannot disagree
+       about which mirrors to compile when the host says what it means. -->
+  <PropertyGroup Condition="'$(PillModules)' != ''">
+    <_PillModules>$(PillModules.Replace('|', ';'))</_PillModules>
+  </PropertyGroup>
+
   <PropertyGroup Condition="'$(PillExtensionMirrors)' == 'true' And Exists('$(PillProjectSettings)')">
     <_PillSettingsText>$([System.IO.File]::ReadAllText('$(PillProjectSettings)'))</_PillSettingsText>
 
@@ -172,7 +180,7 @@
     <_PillModuleNames>$([System.Text.RegularExpressions.Regex]::Replace($(_PillModuleSection), '(?m)^  ([A-Za-z0-9_-]+):[ \t]*\r?\n    enabled:[ \t]*true[ \t]*\r?$', '$1;'))</_PillModuleNames>
     <_PillModuleNames>$([System.Text.RegularExpressions.Regex]::Replace($(_PillModuleNames), '(?m)^modules:[^\r\n]*\r?\n?|[\r\n]+|;\z', ''))</_PillModuleNames>
 
-    <_PillModules>$([MSBuild]::Unescape($(_PillModuleNames)))</_PillModules>
+    <_PillModules Condition="'$(_PillModules)' == ''">$([MSBuild]::Unescape($(_PillModuleNames)))</_PillModules>
 
     <_PillExtensions>$(PillEngineRoot)extensions/</_PillExtensions>
     <!-- A mirror is `<crate>/generated/<module>_Components.g.cs`, and the

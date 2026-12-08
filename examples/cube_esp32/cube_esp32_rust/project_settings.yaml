@@ -14,8 +14,6 @@ engine:
 # a build links is the module list's answer, so every build links the same pair;
 # the targets below say which embedded device config each one is for.
 modules:
-  pill_rendering:
-    enabled: true
   pill_software_renderer:
     enabled: true
 

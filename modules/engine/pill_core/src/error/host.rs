@@ -337,25 +337,24 @@ pub enum ConfigError {
     )]
     RendererNotEnabled { name: String },
 
-    /// The renderer is enabled but the data crate it draws with is not.
+    /// The renderer is enabled but the project turns off the data crate it
+    /// draws with.
     #[message(
         "renderer ",
         value(name),
         " draws with ",
         value(data_crate),
-        ", which the project does not list with `enabled: true`: list it too"
+        ", which the project lists with `enabled: false`: drop that entry, because the renderer brings the crate"
     )]
-    RendererDataCrateNotEnabled { name: String, data_crate: String },
+    RendererDataCrateDisabled { name: String, data_crate: String },
 
     /// An editor host needs a renderer, and the project enables none.
     #[message(
         "the editor draws every viewport through a renderer, so the project must list ",
         value(name),
-        " and ",
-        value(data_crate),
         " with `enabled: true`"
     )]
-    EditorRendererRequired { name: String, data_crate: String },
+    EditorRendererRequired { name: String },
 
     /// A project turns on a build option its module's manifest does not declare.
     #[message(
