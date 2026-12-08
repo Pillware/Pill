@@ -2824,6 +2824,7 @@ dependencies = [
  "pill_shader_runtime",
  "pill_software_renderer_profile",
  "pill_ui_frame",
+ "serde_json",
 ]
 
 [[package]]

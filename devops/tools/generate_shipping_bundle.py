@@ -1039,12 +1039,12 @@ def build_resolved_plan_source(plan_json) -> str:
     """Renders the `resolved_plan` module a bundle carries, or "" for none.
 
     `plan_json` is the text the capability check wrote, or None when the build
-    ran no check. The plan travels as JSON, exactly as the check wrote it.
-    Nothing on the device reads it: the software renderer works out each
-    material's tier from the render profile, which can differ from the plan.
-    The plan's one effect on the image is the list of project shaders this
-    build generates code for (`plan_shader_names`). A raw string carries it,
-    and a plan with `"#` in it is refused rather than emitted broken.
+    ran no check. The plan travels as JSON, exactly as the check wrote it. The
+    software renderer reads it when it attaches, through `set_build_plan`, so
+    each material draws at the tier the check agreed to. The plan also names
+    the project shaders this build generates code for (`plan_shader_names`). A
+    raw string carries it, and a plan with `"#` in it is refused rather than
+    emitted broken.
     """
     if not plan_json:
         return ""
@@ -1055,8 +1055,8 @@ def build_resolved_plan_source(plan_json) -> str:
             "/// The plan the capability check resolved for this target.",
             "///",
             "/// What the check planned for each material, pass and texture, as",
-            "/// JSON. Nothing on the device reads it: the renderer works out each",
-            "/// material's tier from the render profile, which can differ.",
+            "/// JSON. The software renderer reads it when it attaches, so every",
+            "/// material draws at the tier the check agreed to.",
             "pub mod resolved_plan {",
             "    /// The plan, as the check wrote it.",
             '    pub const JSON: &str = r#"' + plan_json + '"#;',
@@ -1769,7 +1769,8 @@ def build_library_source(
     None when the build names no board that draws; the bundle then hands it to
     the renderer it links, which configures itself from it.
     `resolved_plan_json` is the plan the capability check wrote, or "" when the
-    build ran no check.
+    build ran no check; the bundle carries it and hands it to the renderer,
+    which draws each material at the tier the check planned.
     `resolved_settings_json` is the resolution the build starts with, from
     `pill_settings baked`, or "" for a build that carries none; the bundle then
     embeds it and the game applies the project's values at startup.
@@ -1925,6 +1926,12 @@ def build_library_source(
         # none.
         if render_profile is not None and renderer == PROJECT_SHADER_RENDERER:
             lines.append(f"    {renderer}::set_build_profile({profile_literal(render_profile)});")
+        # The plan is the check's answer for each material, pass and texture.
+        # The renderer reads it when it attaches, so a board draws what the
+        # check agreed to instead of working the answer out again from the
+        # profile alone.
+        if resolved_plan_json and renderer == PROJECT_SHADER_RENDERER:
+            lines.append(f"    {renderer}::set_build_plan(resolved_plan::JSON);")
         lines += [
             "    Some(StaticRenderer {",
             f"        init: {renderer}::register,",

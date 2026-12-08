@@ -31,6 +31,8 @@ import sys
 from pathlib import Path
 from typing import List
 
+from .command_steps import CommandStep, print_steps
+
 # Locations, relative to the repository root.
 WORKSPACE_DIRECTORY = Path("modules")
 GENERATOR_SCRIPT = Path("devops") / "tools" / "generate_shipping_bundle.py"
@@ -165,7 +167,17 @@ def main(argv=None) -> int:
     if flags["csharp_profile"] is not None:
         environment[CSHARP_PROFILE_VARIABLE] = flags["csharp_profile"]
     if flags["print_command"]:
-        print(describe_command(command, environment))
+        print_steps(
+            [
+                CommandStep(
+                    "Start the development host.",
+                    root / WORKSPACE_DIRECTORY,
+                    command,
+                    environment,
+                )
+            ],
+            root,
+        )
         return 0
     print("$ " + describe_command(command, environment), flush=True)
     launch_environment = dict(os.environ)

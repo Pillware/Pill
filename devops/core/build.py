@@ -161,6 +161,8 @@ import yaml
 
 # The settings bridge beside this module: one resolver for every tool.
 from . import settings_tool
+# A step of the build's command sequence, which `--print-command` shows in full.
+from .command_steps import CommandStep, print_steps
 
 # The analysis report uses box-drawing glyphs and a check mark; Windows
 # defaults stdout to the ANSI codepage (cp1252), which cannot encode them, so
@@ -1623,6 +1625,48 @@ def extract_csharp_profile(arguments: List[str]) -> Tuple[bool, str, List[str]]:
     return requested, profile, remaining
 
 
+def resolved_plan_path(request: BuildRequest) -> Path:
+    """The file the capability check writes its plan to."""
+    return request.repository_root / "build" / "build_meta" / RESOLVED_PLAN_FILE
+
+
+def capability_check_command(request: BuildRequest) -> List[str]:
+    """The `pill_shader_check` command for the build's target."""
+    return [
+        "cargo",
+        "run",
+        "--quiet",
+        "--manifest-path",
+        str(request.repository_root / SHADER_CHECK_MANIFEST),
+        "--package",
+        SHADER_CHECK_PACKAGE,
+        "--bin",
+        SHADER_CHECK_BIN,
+        "--",
+        "check",
+        "--project",
+        str(request.project_root),
+        "--target",
+        request.build_target,
+        "--plan",
+        str(resolved_plan_path(request)),
+    ]
+
+
+def settings_bake_command(request: BuildRequest) -> List[str]:
+    """The `pill_settings baked` command the build runs first."""
+    return settings_tool.settings_tool_command(
+        [
+            "baked",
+            "--project",
+            str(request.project_root),
+            *settings_tool.build_target_arguments(
+                request.build_target or None, request.local_project_settings
+            ),
+        ]
+    )
+
+
 def run_capability_check(request: BuildRequest) -> int:
     """Runs the target's capability check, returning its exit code.
 
@@ -1643,27 +1687,8 @@ def run_capability_check(request: BuildRequest) -> int:
     """
     if not request.board or request.project_root is None:
         return 0
-    plan = request.repository_root / "build" / "build_meta" / RESOLVED_PLAN_FILE
-    plan.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        "cargo",
-        "run",
-        "--quiet",
-        "--manifest-path",
-        str(request.repository_root / SHADER_CHECK_MANIFEST),
-        "--package",
-        SHADER_CHECK_PACKAGE,
-        "--bin",
-        SHADER_CHECK_BIN,
-        "--",
-        "check",
-        "--project",
-        str(request.project_root),
-        "--target",
-        request.build_target,
-        "--plan",
-        str(plan),
-    ]
+    resolved_plan_path(request).parent.mkdir(parents=True, exist_ok=True)
+    command = capability_check_command(request)
     print(f"$ {' '.join(command)}")
     try:
         completed = subprocess.run(command, cwd=str(request.workspace_directory))
@@ -1671,6 +1696,53 @@ def run_capability_check(request: BuildRequest) -> int:
         print(f"error: the capability check did not run: {error}", file=sys.stderr)
         return 1
     return completed.returncode
+
+
+def baked_settings_file(request: BuildRequest) -> Path:
+    """The file the build writes its resolved settings to."""
+    return request.repository_root / "build" / "build_meta" / BAKED_SETTINGS_FILE
+
+
+def generator_command(request: BuildRequest) -> List[str]:
+    """The `generate_shipping_bundle.py` command a shipping build runs."""
+    generator_script = (
+        request.repository_root / "devops" / "tools" / "generate_shipping_bundle.py"
+    )
+    # The generator resolves the path against the repository root, so a
+    # cwd-relative PROJECT_PATH cannot leak `..` into the generated bundle.
+    generator_project_path = os.path.relpath(
+        request.project_root, request.repository_root
+    )
+    command = [sys.executable, str(generator_script), generator_project_path]
+    if request.aot:
+        command += ["--csharp-aot", "--rid", dotnet_rid()]
+    if request.managed:
+        # The bundle names the directories the managed side is loaded from,
+        # and the configuration is part of those paths.
+        command += ["--csharp-configuration", request.csharp_configuration]
+    for feature in sorted(request.requested_features):
+        command += ["--feature", feature]
+    if request.local_project_settings:
+        command.append("--local_project_settings")
+    command += [
+        "--resolved-settings",
+        os.path.relpath(baked_settings_file(request), request.repository_root),
+    ]
+    if request.build_target:
+        # The target the build chose by name; the bundle carries it as constants
+        # beside the logging section.
+        command += ["--build-target", request.build_target]
+    if request.board:
+        # The plan the check resolved for that target, which only a build that
+        # names a board has: the check ran above and has just written it. A
+        # host build names no plan, so a plan an earlier embedded build left
+        # behind never reaches it. The bundle carries the plan and generates
+        # code for the project shaders it keeps.
+        command += [
+            "--resolved-plan",
+            os.path.relpath(resolved_plan_path(request), request.repository_root),
+        ]
+    return command
 
 
 def generate_bundle(request: BuildRequest) -> int:
@@ -1705,50 +1777,12 @@ def generate_bundle(request: BuildRequest) -> int:
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    settings_file = request.repository_root / "build" / "build_meta" / BAKED_SETTINGS_FILE
+    settings_file = baked_settings_file(request)
     settings_file.parent.mkdir(parents=True, exist_ok=True)
     settings_file.write_text(baked + "\n", encoding="utf-8")
-    generator_script = (
-        request.repository_root / "devops" / "tools" / "generate_shipping_bundle.py"
+    generated = subprocess.run(
+        generator_command(request), cwd=str(request.repository_root)
     )
-    # The generator resolves the path against the repository root, so a
-    # cwd-relative PROJECT_PATH cannot leak `..` into the generated bundle.
-    generator_project_path = os.path.relpath(
-        request.project_root, request.repository_root
-    )
-    command = [sys.executable, str(generator_script), generator_project_path]
-    if request.aot:
-        command += ["--csharp-aot", "--rid", dotnet_rid()]
-    if request.managed:
-        # The bundle names the directories the managed side is loaded from,
-        # and the configuration is part of those paths.
-        command += ["--csharp-configuration", request.csharp_configuration]
-    for feature in sorted(request.requested_features):
-        command += ["--feature", feature]
-    if request.local_project_settings:
-        command.append("--local_project_settings")
-    command += [
-        "--resolved-settings",
-        os.path.relpath(settings_file, request.repository_root),
-    ]
-    if request.build_target:
-        # The target the build chose by name; the bundle carries it as constants
-        # beside the logging section.
-        command += ["--build-target", request.build_target]
-    if request.board:
-        # The plan the check resolved for that target, which only a build that
-        # names a board has: the check ran above and has just written it. A
-        # host build names no plan, so a plan an earlier embedded build left
-        # behind never reaches it. The bundle carries the plan and generates
-        # code for the project shaders it keeps.
-        command += [
-            "--resolved-plan",
-            os.path.relpath(
-                request.repository_root / "build" / "build_meta" / RESOLVED_PLAN_FILE,
-                request.repository_root,
-            ),
-        ]
-    generated = subprocess.run(command, cwd=str(request.repository_root))
     if generated.returncode != 0:
         return generated.returncode
     emitted = emit_project_shaders(request)
@@ -1828,57 +1862,60 @@ def emit_project_shaders(request: BuildRequest) -> int:
     return 0
 
 
+def managed_command(request: BuildRequest) -> List[str]:
+    """The `dotnet` command that builds a managed project."""
+    engine_root_property = (
+        f"-p:PillEngineRoot={(request.repository_root / 'modules').as_posix()}/"
+    )
+    manifest = request.managed_manifest
+    configuration = request.csharp_configuration
+    if request.aot:
+        return [
+            "dotnet",
+            "publish",
+            str(manifest),
+            "-c",
+            configuration,
+            "-r",
+            dotnet_rid(),
+            "-p:EnablePillAot=true",
+            engine_root_property,
+            "--nologo",
+        ]
+    return [
+        "dotnet",
+        "build",
+        str(manifest),
+        "-c",
+        configuration,
+        engine_root_property,
+        "--nologo",
+    ]
+
+
 def build_managed_side(request: BuildRequest) -> int:
     """Builds the project assembly, or publishes it with NativeAOT."""
     if not request.managed:
         return 0
-    engine_root_property = (
-        f"-p:PillEngineRoot={(request.repository_root / 'modules').as_posix()}/"
-    )
     if shutil.which("dotnet") is None:
         print(
             "error: a C# shipping build needs the .NET SDK (dotnet) on PATH",
             file=sys.stderr,
         )
         return 1
-    manifest = request.managed_manifest
     configuration = request.csharp_configuration
     if request.aot:
         print(
             "Publishing the managed project with NativeAOT "
             f"(dotnet publish -c {configuration} -r {dotnet_rid()} -p:PublishAot=true)."
         )
-        completed = subprocess.run(
-            [
-                "dotnet",
-                "publish",
-                str(manifest),
-                "-c",
-                configuration,
-                "-r",
-                dotnet_rid(),
-                "-p:EnablePillAot=true",
-                engine_root_property,
-                "--nologo",
-            ],
-            cwd=str(request.repository_root),
-        )
     else:
         print(
             f"Building the managed project assembly (dotnet build -c {configuration})."
         )
-        completed = subprocess.run(
-            [
-                "dotnet",
-                "build",
-                str(manifest),
-                "-c",
-                configuration,
-                engine_root_property,
-                "--nologo",
-            ],
-            cwd=str(request.repository_root),
-        )
+    completed = subprocess.run(
+        managed_command(request), cwd=str(request.repository_root)
+    )
     return completed.returncode
 
 
@@ -2089,11 +2126,7 @@ def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
     embedded_target = is_embedded_target(request.target)
     # An embedded build runs in the frontend's own workspace, which excludes it
     # from `modules/`: `-p` cannot name an excluded package from the host root.
-    build_directory = (
-        embedded_crate_directory(request.repository_root)
-        if embedded_target
-        else request.workspace_directory
-    )
+    build_directory = cargo_build_directory(request)
     rustflags = shipping_rustflags(request)
     print(f"Building the release profile with RUSTFLAGS=\"{rustflags}\".")
     print(f"  workspace: {build_directory}")
@@ -2117,10 +2150,98 @@ def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
                 request.profile_name,
             )
         )
+    return subprocess.run(
+        cargo_build_command(request), cwd=str(build_directory), env=environment
+    )
+
+
+def cargo_build_directory(request: BuildRequest) -> Path:
+    """The folder the cargo build runs in."""
+    if is_embedded_target(request.target):
+        return embedded_crate_directory(request.repository_root)
+    return request.workspace_directory
+
+
+def cargo_build_command(request: BuildRequest) -> List[str]:
+    """The cargo command a build runs, with the embedded std flag added."""
     command = cargo_command(request)
-    if embedded_target:
+    if is_embedded_target(request.target):
         command.append("-Zbuild-std=std,panic_abort")
-    return subprocess.run(command, cwd=str(build_directory), env=environment)
+    return command
+
+
+def cargo_print_environment(request: BuildRequest) -> Dict[str, str]:
+    """The variables the cargo step adds, without preparing anything on disk.
+
+    `--print-command` must not write the ESP-IDF overlay or drop another
+    board's builds the way a real build does, so this repeats only the
+    variables and leaves the files for the build itself. A board's chip and
+    sdkconfig path are read from the same places the build reads them.
+    """
+    environment: Dict[str, str] = {"RUSTFLAGS": shipping_rustflags(request)}
+    if request.target_directory is not None:
+        environment["CARGO_TARGET_DIR"] = str(request.target_directory)
+    if is_embedded_target(request.target):
+        board = embedded_board()
+        if board:
+            environment[EMBEDDED_BOARD_ENV] = board
+        identity = board_identity(request.repository_root, board)
+        mcu = identity.get("chip") if identity.get("triple") == request.target else None
+        if mcu and "MCU" not in os.environ:
+            environment["MCU"] = mcu
+        triple_key = request.target.upper().replace("-", "_")
+        environment[f"CARGO_TARGET_{triple_key}_LINKER"] = "ldproxy"
+        overlay = os.environ.get("ESP_IDF_SDKCONFIG_DEFAULTS")
+        if overlay is None and request.target_directory is not None:
+            overlay = str(request.target_directory / "pill-sdkconfig.defaults")
+        if overlay:
+            environment["ESP_IDF_SDKCONFIG_DEFAULTS"] = overlay
+    return environment
+
+
+def build_command_steps(request: BuildRequest) -> List[CommandStep]:
+    """Every command a build runs, in order, for `--print-command`."""
+    steps: List[CommandStep] = []
+    if request.shipping:
+        if request.board:
+            steps.append(
+                CommandStep(
+                    "Check that the target can draw what the project uses.",
+                    request.workspace_directory,
+                    capability_check_command(request),
+                )
+            )
+        steps.append(
+            CommandStep(
+                "Bake the project's settings.",
+                request.workspace_directory,
+                settings_bake_command(request),
+            )
+        )
+        steps.append(
+            CommandStep(
+                "Generate the shipping bundle.",
+                request.repository_root,
+                generator_command(request),
+            )
+        )
+    if request.managed:
+        steps.append(
+            CommandStep(
+                "Build the project's C# code.",
+                request.repository_root,
+                managed_command(request),
+            )
+        )
+    steps.append(
+        CommandStep(
+            "Build the shipping program.",
+            cargo_build_directory(request),
+            cargo_build_command(request),
+            cargo_print_environment(request),
+        )
+    )
+    return steps
 
 
 def copy_and_prune_artifacts(
@@ -2422,7 +2543,7 @@ def main(argv=None, print_command: bool = False) -> int:
         return 1
 
     if print_command:
-        print(" ".join(cargo_command(request)))
+        print_steps(build_command_steps(request), request.repository_root)
         return 0
 
     generated = generate_bundle(request)

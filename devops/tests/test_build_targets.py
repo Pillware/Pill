@@ -637,6 +637,23 @@ def main() -> int:
             "pub mod resolved_plan {" in with_plan
             and 'pub const JSON: &str = r#"{"target": "embedded.board_c6"' in with_plan,
         )
+        with_renderer = build_targets.build_library_source(
+            "pill_shipping_bundle",
+            "Board C6",
+            [],
+            "native",
+            "p",
+            build_targets.repository_root() / "build" / "pill_shipping_bundle",
+            build_targets.repository_root() / "modules",
+            renderer="pill_software_renderer",
+            resolved_plan_json=plan_json,
+        )
+        expect(
+            failures,
+            "the renderer is handed the plan its build resolved",
+            "pill_software_renderer::set_build_plan(resolved_plan::JSON);"
+            in with_renderer,
+        )
 
         # Each board is built from the shared SDK settings plus its own: both S3
         # XIAO folders move the console to USB, only the PSRAM one turns PSRAM

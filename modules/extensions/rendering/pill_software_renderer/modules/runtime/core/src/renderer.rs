@@ -59,7 +59,7 @@ use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_core::frame::consumed_component_names;
 use pill_shader_generated::GeneratedShader;
 use pill_shader_runtime::{Texture2d, Vec3, Vec4};
-use pill_software_renderer_profile::{DoubleBuffering, SkyboxSupport};
+use pill_software_renderer_profile::{DoubleBuffering, RenderProfile, SkyboxSupport};
 
 // Current crate
 use crate::debug_draw;
@@ -181,6 +181,27 @@ pub fn display_size_for_attach(window: RawWindowData, width: u32, height: u32) -
     }
 }
 
+/// Caps `display` at the largest surface `profile` allows.
+///
+/// The display's driver decides how big the panel is, and that size can be
+/// larger than the surface the board's profile budgets for. The renderer then
+/// draws the capped surface instead of allocating buffers the profile never
+/// measured. An absent profile, or one that names no limit, leaves the display
+/// unchanged.
+fn display_within_profile(display: DisplaySize, profile: Option<&RenderProfile>) -> DisplaySize {
+    let Some(profile) = profile else {
+        return display;
+    };
+    let (max_width, max_height) = profile.max_resolution;
+    if max_width == 0 || max_height == 0 {
+        return display;
+    }
+    DisplaySize {
+        width: display.width.min(max_width),
+        height: display.height.min(max_height),
+    }
+}
+
 // =============================================================================
 // SoftwareRenderer
 // =============================================================================
@@ -234,6 +255,14 @@ pub struct SoftwareRenderer {
 /// renderer keeps its own defaults there.
 static BUILD_PROFILE: OnceLock<pill_software_renderer_profile::RenderProfile> = OnceLock::new();
 
+/// The plan this binary's build resolved, as the JSON the bundle carries.
+///
+/// A shipped build calls [`set_build_plan`] once, before anything attaches.
+/// The plan is the check's answer for each material, pass and texture, so a
+/// renderer that reads it draws what the check agreed to rather than working
+/// the answer out again from the profile.
+static BUILD_PLAN: OnceLock<&'static str> = OnceLock::new();
+
 /// Gives every renderer built after this call the profile its build resolved.
 ///
 /// Only the first call counts. The profile describes the binary as a whole, not
@@ -241,6 +270,14 @@ static BUILD_PROFILE: OnceLock<pill_software_renderer_profile::RenderProfile> = 
 /// another board's.
 pub fn set_build_profile(profile: pill_software_renderer_profile::RenderProfile) {
     let _ = BUILD_PROFILE.set(profile);
+}
+
+/// Gives every renderer built after this call the plan its build resolved.
+///
+/// Only the first call counts, for the reason [`set_build_profile`] gives. A
+/// build that ran no capability check has no plan and calls nothing.
+pub fn set_build_plan(plan_json: &'static str) {
+    let _ = BUILD_PLAN.set(plan_json);
 }
 
 impl SoftwareRenderer {
@@ -261,6 +298,10 @@ impl SoftwareRenderer {
     /// with too little heap for the pair reports that instead of ending the
     /// process, which is what a plain `vec!` would do.
     pub fn try_new(display: DisplaySize) -> Result<Self, RendererError> {
+        // The board's profile says how large a surface it budgets for. A
+        // display driver that reports more than that gets the profile's size,
+        // so the buffers allocated here are the ones the check measured.
+        let display = display_within_profile(display, BUILD_PROFILE.get());
         let display = DisplaySize {
             width: display.width.max(1),
             height: display.height.max(1),
@@ -330,12 +371,14 @@ impl SoftwareRenderer {
     /// Draws every frame afterwards under the plan a target's check chose.
     ///
     /// The plan carries the profile the target offered and the tier each
-    /// material draws at, so the renderer no longer decides either one. It caps
-    /// every request to the profile and takes the texture budget from the same
-    /// numbers. A renderer given no plan keeps its own tier, which is what a
-    /// host without a target does.
+    /// material draws at, so the renderer no longer decides either one. Its
+    /// default tier becomes the profile's, it caps every request to the
+    /// profile, and it takes the texture budget from the same numbers. A
+    /// renderer given no plan keeps its own tier, which is what a host without
+    /// a target does.
     pub fn set_plan(&mut self, plan: &pill_software_renderer_profile::ResolvedPlan) {
         self.rasterizer.set_plan(plan);
+        self.set_shading_tier(plan.profile.tier_within_limit(plan.profile.default_tier));
         let (ram_budget, mipmaps) = self.texture_settings();
         self.set_texture_settings(ram_budget, mipmaps);
     }
@@ -365,6 +408,33 @@ impl SoftwareRenderer {
     /// leave all come from the board's own settings, so the renderer stops using
     /// its own defaults and the frontend passes no profile.
     pub fn configure_from_build(&mut self) {
+        // The plan is what the capability check agreed to, so it decides each
+        // material's tier and the profile the frame draws under. A build that
+        // ran no check carries none, and one whose plan does not read keeps the
+        // profile the bundle also carries.
+        if let Some(plan_json) = BUILD_PLAN.get() {
+            match serde_json::from_str::<pill_software_renderer_profile::ResolvedPlan>(plan_json) {
+                Ok(plan) => {
+                    info!(
+                        target: telemetry_target::RENDERING,
+                        target = %plan.target,
+                        profile = %plan.profile.name,
+                        tier = plan.profile.default_tier.name(),
+                        double_buffering = ?plan.profile.double_buffering,
+                        "[display] drawing under the target's plan"
+                    );
+                    self.set_plan(&plan);
+                    let uses_second_framebuffer =
+                        plan.profile.double_buffering == DoubleBuffering::PsramFramebuffer;
+                    self.enable_double_buffering(uses_second_framebuffer);
+                    return;
+                }
+                Err(error) => warn!(
+                    target: telemetry_target::RENDERING,
+                    "the resolved plan does not read, drawing under the profile alone: {error}"
+                ),
+            }
+        }
         let Some(profile) = BUILD_PROFILE.get() else {
             return;
         };
@@ -1384,6 +1454,54 @@ mod tests {
             "the two tiers drew the same picture, so this test proves nothing"
         );
         assert_ne!(flat, vec![0_u16; flat.len()], "the flat tier drew nothing");
+    }
+
+    /// A plan's tier is the check's answer for that material, so the renderer's
+    /// own lower default does not lower it again. This is the C6 case: a board
+    /// that defaults to flat still draws a material the check planned at
+    /// Gouraud.
+    #[test]
+    fn a_planned_tier_is_not_lowered_to_the_renderers_default_tier() {
+        let (planned_gouraud, _) = planned_scene(
+            ShadingTier::Flat,
+            narrow_profile(),
+            ShadingTier::Gouraud,
+            None,
+        );
+        let (rendered_at_gouraud, _) = planned_scene(
+            ShadingTier::PerPixel,
+            narrow_profile(),
+            ShadingTier::Gouraud,
+            None,
+        );
+        let (planned_flat, _) =
+            planned_scene(ShadingTier::Flat, narrow_profile(), ShadingTier::Flat, None);
+
+        assert_eq!(
+            planned_gouraud, rendered_at_gouraud,
+            "the plan's Gouraud tier was lowered to the renderer's flat default"
+        );
+        assert_ne!(
+            planned_gouraud, planned_flat,
+            "the plan's two tiers drew the same picture, so this test proves nothing"
+        );
+    }
+
+    /// The profile's `max_resolution` is the largest surface the renderer
+    /// allocates, whatever size the project's display driver reports.
+    #[test]
+    fn the_profile_caps_the_display_size() {
+        let profile = narrow_profile();
+        let display = |width, height| DisplaySize { width, height };
+        let capped = |width, height| display_within_profile(display(width, height), Some(&profile));
+
+        assert_eq!(capped(320, 240), display(240, 240));
+        assert_eq!(capped(240, 280), display(240, 240));
+        assert_eq!(capped(160, 120), display(160, 120));
+        assert_eq!(
+            display_within_profile(display(320, 240), None),
+            display(320, 240)
+        );
     }
 
     /// The profile caps a material's request. A Lambert material that asks for

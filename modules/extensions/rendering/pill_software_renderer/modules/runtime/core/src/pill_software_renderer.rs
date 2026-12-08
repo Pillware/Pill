@@ -124,7 +124,9 @@ pub mod components {
 // renderer, its display and the rest without the module path.
 pub use cubemap::{CachedCubemap, CubemapCache};
 pub use framebuffer::{pack_rgb565, unpack_rgb565, Framebuffer};
-pub use renderer::{DisplaySize, SoftwareRenderer, DEFAULT_DISPLAY_SIZE};
+pub use renderer::{
+    set_build_plan, set_build_profile, DisplaySize, SoftwareRenderer, DEFAULT_DISPLAY_SIZE,
+};
 pub use targets::{offscreen_allowance, RenderTarget, TargetAllowance, TargetStore};
 pub use texture_cache::{CachedTexture, TextureCache};
 pub use ui::UiRasterizer;

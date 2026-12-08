@@ -39,6 +39,10 @@ pill_ui_frame = { path = "../../../../../../rendering/pill_ui_frame" }
 # per-pixel material runs its shader from here instead of from a GPU pipeline.
 pill_shader_generated = { path = "../shader_generated" }
 pill_shader_runtime = { path = "../shader_runtime" }
+# The plan a build's capability check resolved, which the bundle carries as
+# JSON. The renderer reads it once, when it attaches, so every material draws
+# at the tier the check agreed to.
+serde_json = "1"
 # Half floats: an offscreen target in `RGBA16F` stores linear light as halves,
 # the same eight bytes per pixel the GPU's `Rgba16Float` target takes.
 half = "2"

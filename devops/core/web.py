@@ -54,6 +54,7 @@ from pathlib import Path
 
 # Current package
 from . import settings_tool
+from .command_steps import CommandStep, print_steps
 
 # Locations, relative to the repository root.
 GENERATOR = Path("devops") / "tools" / "generate_shipping_bundle.py"
@@ -86,6 +87,54 @@ RESOLVED_SETTINGS_FILE = Path("build") / "build_meta" / "resolved_settings.json"
 def repository_root() -> Path:
     """The repository root, located from this script."""
     return Path(__file__).resolve().parent.parent.parent
+
+
+def wasm_pack_command(
+    package_directory: Path, development: bool, wasm_opt: bool
+) -> list:
+    """The `wasm-pack` command that builds the page's module."""
+    command = [
+        "wasm-pack",
+        "build",
+        "--target",
+        "web",
+        "--no-typescript",
+        "--no-pack",
+        "--out-dir",
+        str(package_directory),
+        "--dev" if development else "--release",
+    ]
+    if not development and not wasm_opt:
+        command.append("--no-opt")
+    return command
+
+
+def web_build_environment(root: Path) -> dict:
+    """The variables the browser build adds to the caller's environment.
+
+    `RUSTC_WRAPPER` is cleared because sccache cannot spawn `web-sys`'s very
+    long command line on Windows, and `RUSTFLAGS` because the engine
+    workspace's `-C prefer-dynamic` cannot be linked into wasm.
+    """
+    return {
+        "RUSTC_WRAPPER": "",
+        "RUSTFLAGS": "",
+        "CARGO_TARGET_DIR": str(root / WEB_TARGET_DIRECTORY),
+    }
+
+
+def settings_bake_command(
+    root: Path, project_root: Path, build_target, read_local: bool
+) -> list:
+    """The `pill_settings baked` command this page's build starts with."""
+    return settings_tool.settings_tool_command(
+        [
+            "baked",
+            "--project",
+            str(project_root),
+            *settings_tool.build_target_arguments(build_target, read_local),
+        ]
+    )
 
 
 def run(command: list, working_directory: Path, environment=None) -> int:
@@ -168,18 +217,28 @@ def main(
         generator_command += ["--editor", "--editor-frontend", editor_frontend]
     generator_command += ["--resolved-settings", str(RESOLVED_SETTINGS_FILE)]
     generator_command.append(project_path)
+    package_directory = output_directory / "pkg"
     if print_command:
-        # The two commands a web build runs, in the order it runs them.
-        print(" ".join(str(part) for part in generator_command))
-        print(
-            " ".join(
-                [
-                    "wasm-pack",
-                    "build",
-                    "--dev" if development else "--release",
-                    str(output_directory),
-                ]
-            )
+        print_steps(
+            [
+                CommandStep(
+                    "Bake the project's settings.",
+                    root / "modules",
+                    settings_bake_command(root, project_root, build_target, read_local),
+                ),
+                CommandStep(
+                    "Generate the shipping bundle and the web app crate.",
+                    root,
+                    generator_command,
+                ),
+                CommandStep(
+                    "Build the page's module.",
+                    root / WEB_APP_DIRECTORY,
+                    wasm_pack_command(package_directory, development, wasm_opt),
+                    web_build_environment(root),
+                ),
+            ],
+            root,
         )
         return 0
     # The resolution this page starts with is written beside the build's
@@ -205,27 +264,9 @@ def main(
 
     # Step 3: build for the browser. The output lands straight in the caller's
     # folder; the page is copied next to it.
-    package_directory = output_directory / "pkg"
     package_directory.mkdir(parents=True, exist_ok=True)
-    environment = dict(
-        os.environ,
-        RUSTC_WRAPPER="",
-        RUSTFLAGS="",
-        CARGO_TARGET_DIR=str(root / WEB_TARGET_DIRECTORY),
-    )
-    command = [
-        "wasm-pack",
-        "build",
-        "--target",
-        "web",
-        "--no-typescript",
-        "--no-pack",
-        "--out-dir",
-        str(package_directory),
-        "--dev" if development else "--release",
-    ]
-    if not development and not wasm_opt:
-        command.append("--no-opt")
+    environment = dict(os.environ, **web_build_environment(root))
+    command = wasm_pack_command(package_directory, development, wasm_opt)
     status = run(command, web_app_directory, environment)
     if status != 0:
         return status

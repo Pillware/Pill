@@ -172,8 +172,10 @@ def check_flags_choose_the_posture(failures: list) -> None:
     check(
         page.returncode == 0
         and "--web" in page.stdout
-        and "wasm-pack build --dev" in page.stdout,
-        f"run --web builds the page in development mode: {page.stdout.strip()}",
+        and "wasm-pack build --target web" in page.stdout
+        and "--out-dir" in page.stdout
+        and "--dev" in page.stdout,
+        f"run --web prints the real wasm-pack line in development mode: {page.stdout.strip()}",
         failures,
     )
 
@@ -186,6 +188,14 @@ def check_build_defaults_to_standalone(failures: list) -> None:
         and "cargo build --offline" in built.stdout
         and "--features shipping" in built.stdout,
         f"a build with no target prints a shipping cargo build line: {built.stdout.strip()}",
+        failures,
+    )
+    check(
+        "# from modules/" in built.stdout
+        and "pill_settings -- baked" in built.stdout
+        and "--resolved-settings" in built.stdout
+        and "RUSTFLAGS" in built.stdout,
+        f"a build prints every step, its folder and its environment: {built.stdout.strip()}",
         failures,
     )
     local = cli(

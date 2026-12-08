@@ -526,8 +526,17 @@ impl SceneRasterizer {
                 .find(|(asset, _)| *asset == material.name)
                 .map(|(_, tier)| *tier)
         });
-        let requested_tier = planned_tier.or_else(|| material.and_then(materials::softest_tier));
-        match requested_tier {
+        // A planned tier is the check's answer for this material, so the
+        // renderer's own tier does not lower it again. That is what lets a
+        // board whose default is flat draw, say, Gouraud for the one material
+        // the check planned higher.
+        if let Some(planned_tier) = planned_tier {
+            return match &self.profile {
+                Some(profile) => profile.tier_within_limit(planned_tier),
+                None => planned_tier,
+            };
+        }
+        match material.and_then(materials::softest_tier) {
             Some(requested_tier) => {
                 let allowed_tier = match &self.profile {
                     Some(profile) => profile.tier_within_limit(requested_tier),
