@@ -68,7 +68,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libasound2-dev libudev-dev \
-            libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev
+            libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            xvfb mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 libx11-xcb1
 
       - name: Install slangc
         env:
@@ -108,7 +109,20 @@ jobs:
         # verify.py prints each check as a collapsible log group and writes
         # its PASS/FAIL table to the job summary; --keep-going reports every
         # failing check, not only the first.
-        run: python devops/ci_cd/verify.py --keep-going --quick
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a python devops/ci_cd/verify.py --keep-going --quick
+          else
+            python devops/ci_cd/verify.py --keep-going --quick
+          fi
+
+      - name: Upload editor validation logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: editor-validation-${{ matrix.os }}
+          path: local/editor-validation/
+          if-no-files-found: ignore
 
 
   web-size:

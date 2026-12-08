@@ -166,7 +166,7 @@ ACCESS_VIOLATION_TOKEN = "STATUS_ACCESS_VIOLATION"
 # Timeouts (seconds)
 # =============================================================================
 
-STARTUP_TIMEOUT = 90
+STARTUP_TIMEOUT = 150
 RELOAD_TIMEOUT = 60
 PROBE_TIMEOUT = 25
 COUNTER_TICK_TIMEOUT = 15

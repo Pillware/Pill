@@ -234,12 +234,14 @@ pub fn init(engine: &mut Engine) -> u32 {
         Ok(assets) => assets,
         Err(error) => {
             pill_engine::tracing::error!(target: "project", error = %error, "[project] asset loading failed");
+            eprintln!("[project] asset loading failed: {error}");
             return 1;
         }
     };
 
     if let Err(error) = scene::create(engine.world_mut(), assets) {
         pill_engine::tracing::error!(target: "project", error = %error, "[project] scene creation failed");
+        eprintln!("[project] scene creation failed: {error}");
         return 1;
     }
 

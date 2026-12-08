@@ -89,7 +89,7 @@ pub(crate) const ENGINE_DYLIB_STEMS: [&str; 6] = [
 /// `std::env::consts` spells it, and every path built for an engine dylib goes
 /// through here - the build output, the host's copy, the staged copy and the
 /// two paths a mismatch report names - so all of them always agree.
-fn engine_dylib_file_name(stem: &str) -> String {
+pub(crate) fn engine_dylib_file_name(stem: &str) -> String {
     format!(
         "{}{stem}{}",
         std::env::consts::DLL_PREFIX,
