@@ -1205,6 +1205,13 @@ mod tests {
     fn capture_ring() -> pill_core::telemetry::capture::LogBuffer {
         CAPTURE
             .get_or_init(|| {
+                // The stack installs the engine's metrics recorder, and a
+                // process keeps only the recorder installed first. The metrics
+                // tests need the counting one, so it goes first here - whichever
+                // test asks for the stack installs it - and the engine's install
+                // then yields to it by design.
+                #[cfg(feature = "metrics")]
+                let _ = metric_sample_counts();
                 let buffer = pill_core::telemetry::capture::LogBuffer::with_capacity(1024);
                 crate::telemetry::init_telemetry_with_capture(None, Some(buffer.clone()))
                     .expect("the engine's default filter builds");

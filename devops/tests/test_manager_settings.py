@@ -47,6 +47,7 @@ EXAMPLE USAGE
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 # Standalone-runnable: `devops/` holds `core`, and the suites sit beside it.
@@ -61,6 +62,7 @@ from core.suite_common import (  # noqa: E402
     HOST_DEV_RENDERING,
     MODULES_ROOT,
     add_common_suite_arguments,
+    atomic_write_bytes,
     ensure_host_lock,
     host_command,
     launch_process,
@@ -99,6 +101,11 @@ STRICT_ERROR_TOKEN = "do not resolve; every module keeps the values it has"
 RELOAD_STARTED_TOKEN = "building project module"
 RELOAD_COMPLETE_TOKEN = "hot reload complete"
 
+# A stopped host can still be letting go of the files it read and watched, so a
+# write to one is retried this many times, pausing between the attempts.
+FILE_WRITE_ATTEMPTS = 40
+FILE_WRITE_PAUSE_SECONDS = 0.05
+
 # The host builds the project DLL on its first run; a cold one is slow.
 STARTUP_TIMEOUT_SECONDS = 240
 # A settings apply is milliseconds; this is slack for the file stamp's frame.
@@ -127,6 +134,26 @@ def report(checks: list) -> int:
     return failures
 
 
+def write_file(path: Path, content: bytes) -> None:
+    """Writes a project file the host read or watched, waiting out a stopped host.
+
+    Windows can still refuse the write for a moment after the host exits. The
+    bytes go through a temporary file, so a retried write never leaves half a
+    document behind for the next host to read.
+    """
+    attempt = 0
+    while True:
+        try:
+            atomic_write_bytes(path, content)
+            return
+        except OSError:
+            attempt += 1
+            if attempt >= FILE_WRITE_ATTEMPTS:
+                raise
+            # The stopped host releases the file it still had open.
+            time.sleep(FILE_WRITE_PAUSE_SECONDS)
+
+
 def rewrite_settings(settings_text: str, old: str, new: str) -> str:
     """`settings_text` with `old` replaced by `new`, refusing a no-op."""
     if old not in settings_text:
@@ -142,10 +169,11 @@ def strict_run_reports(settings_text: str, scale: float) -> list:
     run reports the error and keeps the values it has instead of tearing down a
     live world; the check is that the error is reported and named.
     """
-    SETTINGS_FILE.write_text(
-        settings_text.replace(EDITED_LABEL, EDITED_LABEL + UNKNOWN_KEY, 1),
-        encoding="utf-8",
-        newline="",
+    write_file(
+        SETTINGS_FILE,
+        settings_text.replace(EDITED_LABEL, EDITED_LABEL + UNKNOWN_KEY, 1).encode(
+            "utf-8"
+        ),
     )
     environment = dict(
         os.environ,
@@ -239,10 +267,9 @@ def main() -> int:
         # Step 2: Edit the value while the host runs. The manager takes it with
         # no restart.
         start = monitor.line_count
-        SETTINGS_FILE.write_text(
-            rewrite_settings(settings_text, PROJECT_GAIN, EDITED_GAIN),
-            encoding="utf-8",
-            newline="",
+        write_file(
+            SETTINGS_FILE,
+            rewrite_settings(settings_text, PROJECT_GAIN, EDITED_GAIN).encode("utf-8"),
         )
         if not monitor.wait_for(
             MANAGER_APPLIED_TOKEN, SETTINGS_TIMEOUT_SECONDS * scale, start
@@ -270,10 +297,9 @@ def main() -> int:
         # Step 3: A key nobody declares is reported by its path.
         start = monitor.line_count
         edited = rewrite_settings(settings_text, PROJECT_GAIN, EDITED_GAIN)
-        SETTINGS_FILE.write_text(
-            edited.replace(EDITED_LABEL, EDITED_LABEL + UNKNOWN_KEY, 1),
-            encoding="utf-8",
-            newline="",
+        write_file(
+            SETTINGS_FILE,
+            edited.replace(EDITED_LABEL, EDITED_LABEL + UNKNOWN_KEY, 1).encode("utf-8"),
         )
         if not monitor.wait_for(
             UNUSED_SETTING_TOKEN, SETTINGS_TIMEOUT_SECONDS * scale, start
@@ -301,8 +327,8 @@ def main() -> int:
         # manager takes the project's value again. The anchor is taken before
         # either write, so nothing the host reports in between is lost.
         start = monitor.line_count
-        SETTINGS_FILE.write_text(edited, encoding="utf-8", newline="")
-        RELOAD_SOURCE.write_bytes(source_bytes + RELOAD_EDIT.encode("utf-8"))
+        write_file(SETTINGS_FILE, edited.encode("utf-8"))
+        write_file(RELOAD_SOURCE, source_bytes + RELOAD_EDIT.encode("utf-8"))
         if not monitor.wait_for(
             RELOAD_STARTED_TOKEN, RELOAD_TIMEOUT_SECONDS * scale, start
         ):
@@ -335,10 +361,9 @@ def main() -> int:
         # Step 5: A value the manager cannot use is refused, and the manager
         # keeps what it had.
         start = monitor.line_count
-        SETTINGS_FILE.write_text(
-            rewrite_settings(edited, EDITED_GAIN, REFUSED_GAIN),
-            encoding="utf-8",
-            newline="",
+        write_file(
+            SETTINGS_FILE,
+            rewrite_settings(edited, EDITED_GAIN, REFUSED_GAIN).encode("utf-8"),
         )
         if not monitor.wait_for(
             MANAGER_REFUSED_TOKEN, SETTINGS_TIMEOUT_SECONDS * scale, start
@@ -365,8 +390,8 @@ def main() -> int:
             ]
         )
     finally:
-        SETTINGS_FILE.write_bytes(settings_bytes)
-        RELOAD_SOURCE.write_bytes(source_bytes)
+        write_file(SETTINGS_FILE, settings_bytes)
+        write_file(RELOAD_SOURCE, source_bytes)
         if process is not None and monitor is not None:
             print("\n  [CLEANUP] Stopping the host...")
             terminate_process(process, monitor)
@@ -376,7 +401,7 @@ def main() -> int:
     # check is that the report arrives and the host still refuses nothing it
     # could apply - see the stage's record for the follow-up.
     failures += report(strict_run_reports(settings_text, scale))
-    SETTINGS_FILE.write_bytes(settings_bytes)
+    write_file(SETTINGS_FILE, settings_bytes)
 
     if failures:
         print("\n  [FAIL] {} check(s) failed".format(failures))

@@ -2,11 +2,11 @@
 """
 Enforces the commit policy on the tree, or on the files a branch changed.
 
-PROTECTS: Only the documented example projects live under `examples/`, no file a
-branch changed is larger than the policy allows, nothing in the shipping
-bundle's scratch folder is tracked but the stub, and no commit credits an AI
-tool - the same rules the commit hooks apply, so a clone that never enabled the
-hooks is still caught by the gate and by CI.
+PROTECTS: Only the documented example projects live under `examples/`, no binary
+file a branch added or changed is larger than the policy allows, nothing in the
+shipping bundle's scratch folder is tracked but the stub, and no commit credits
+an AI tool - the same rules the commit hooks apply, so a clone that never
+enabled the hooks is still caught by the gate and by CI.
 TIER: build
 
 REQUIREMENTS
@@ -29,12 +29,11 @@ DESCRIPTION
     whichever project was generated last. The hook checks the index, which also
     catches a path that is staged and then deleted before the gate runs.
 
-    File size: every file the branch *added*, relative to the merge base with
-    the base branch, must be at or under the limit. Added only: a changed file
-    is usually an existing one being edited, and refusing those would block
-    every improvement to a large source file or to the lock file. The stricter
-    per-commit rule (any staged file) lives in the pre-commit hook, where the
-    author can see what is about to be committed.
+    File size: every binary file the branch *added or changed*, relative to the
+    merge base with the base branch, must be at or under the limit. Binary is
+    decided by the extension list in the policy, not by content: text diffs and
+    merges, so a large source file is no cost to the tree, while a large image,
+    model or sound cannot be reviewed at all. Deletions are never measured.
 
     Commit messages: no commit reachable from HEAD may credit an AI tool, as a
     `Co-Authored-By:` trailer or as a "Generated with" line. A commit is
@@ -143,27 +142,46 @@ def resolve_base() -> Optional[str]:
     return None
 
 
-def size_violations(base: str, limit_bytes: int) -> Optional[List[str]]:
-    """Added files above the limit, or None when the base cannot be resolved.
+def is_binary_path(path: str, extensions: List[str]) -> bool:
+    """Whether a path's last extension is one the policy treats as binary.
 
-    Only files the branch *added* are measured. A changed file is usually one
-    that already existed and was edited, and refusing those would block every
-    improvement to a large source file or the lock file; the pre-commit hook
-    applies the stricter rule per commit, where the author can see the intent.
+    A path with no extension, or whose last dot is in a folder name
+    (`my.dir/file`), counts as text and is never size-limited.
+    """
+    suffix = Path(path).suffix.lower().lstrip(".")
+    return bool(suffix) and suffix in extensions
+
+
+def size_violations(
+    base: str, limit_bytes: int, binary_extensions: List[str]
+) -> Optional[List[str]]:
+    """Binary files above the limit that the branch added or changed, or None.
+
+    Only files the branch *added or changed* are measured, and only the ones the
+    policy calls binary. A deletion carries no blob and stays possible; a text
+    file has no limit at all, because it can still be read in a diff.
     """
     merge_base = run_git("merge-base", base, "HEAD")
     if merge_base.returncode != 0:
         return None
     changed = run_git(
-        "diff", "--name-only", "--diff-filter=A", merge_base.stdout.strip(), "HEAD"
+        "diff", "--name-only", "--diff-filter=AM", merge_base.stdout.strip(), "HEAD"
     )
     if changed.returncode != 0:
         return None
     violations = []
     for path in changed.stdout.splitlines():
-        file_path = REPOSITORY_ROOT / path
-        if file_path.is_file() and file_path.stat().st_size > limit_bytes:
-            violations.append(f"{path} ({file_path.stat().st_size} bytes)")
+        if not is_binary_path(path, binary_extensions):
+            continue
+        # The size the commit stores, not the working tree's file, which may
+        # have been touched since.
+        measured = run_git("cat-file", "-s", f"HEAD:{path}")
+        size_text = measured.stdout.strip()
+        if measured.returncode != 0 or not size_text.isdigit():
+            continue
+        size = int(size_text)
+        if size > limit_bytes:
+            violations.append(f"{path} ({size} bytes)")
     return violations
 
 
@@ -217,7 +235,11 @@ def attribution_violations(pattern: "re.Pattern") -> List[str]:
 
 
 def self_test() -> int:
-    """Checks the rule against a planted trailer and the shapes it must keep."""
+    """Checks the rules against planted cases and the shapes they must keep.
+
+    The attribution rule is fed a planted log; the binary rule is fed the paths a
+    commit is expected to measure and the ones it must leave alone.
+    """
     policy = {
         "AI_ATTRIBUTION_VENDORS": "claude copilot",
         "AI_ATTRIBUTION_VERBS": "generated written made",
@@ -261,10 +283,22 @@ def self_test() -> int:
         print(f"  [FAIL] the log scan found {violations}")
         passed = False
 
+    extensions = ["png", "jpg", "obj", "mp3"]
+    measured = ["res/texture.PNG", "res/models/pill.obj", "audio/theme.mp3"]
+    ignored = ["src/lib.rs", "modules/Cargo.lock", "res/README", "my.dir/png"]
+    for path in measured:
+        if not is_binary_path(path, extensions):
+            print(f"  [FAIL] not measured as binary: {path}")
+            passed = False
+    for path in ignored:
+        if is_binary_path(path, extensions):
+            print(f"  [FAIL] wrongly measured as binary: {path}")
+            passed = False
+
     if passed:
         print(
-            "  [PASS] a trailer and a 'Generated with' line are caught, and a "
-            "human co-author is kept"
+            "  [PASS] a trailer and a 'Generated with' line are caught, a "
+            "human co-author is kept, and only asset extensions are size-checked"
         )
         return 0
     return 1
@@ -276,14 +310,22 @@ def main() -> int:
         print(f"[FAIL] the commit policy file {POLICY_FILE} is missing")
         return 1
     policy = read_policy()
-    limit_bytes = int(policy.get("SIZE_LIMIT_BYTES", "0"))
+    limit_bytes = int(policy.get("BINARY_SIZE_LIMIT_BYTES", "0"))
+    binary_extensions = policy.get("BINARY_EXTENSIONS", "").split()
     allowed = policy.get("EXAMPLE_PROJECTS", "").split()
     bundle_directory = policy.get("BUNDLE_DIRECTORY", "").strip("/")
     bundle_stub_files = policy.get("BUNDLE_STUB_FILES", "").split()
-    if limit_bytes <= 0 or not allowed or not bundle_directory or not bundle_stub_files:
+    if (
+        limit_bytes <= 0
+        or not binary_extensions
+        or not allowed
+        or not bundle_directory
+        or not bundle_stub_files
+    ):
         print(
-            f"[FAIL] {POLICY_FILE} does not name a size limit, example projects "
-            "and the shipping bundle's folder and stub"
+            f"[FAIL] {POLICY_FILE} does not name a binary size limit with its "
+            "extensions, the example projects and the shipping bundle's folder "
+            "and stub"
         )
         return 1
 
@@ -306,15 +348,17 @@ def main() -> int:
             "(set PILL_BASE_REF, or fetch origin)"
         )
     else:
-        over = size_violations(base, limit_bytes)
+        over = size_violations(base, limit_bytes, binary_extensions)
         if over is None:
             print(f"[SKIP] the file size half: {base} has no merge base with HEAD")
         else:
             print(
-                f"[RUN] file size: files added against {base}, limit {limit_bytes} bytes"
+                f"[RUN] binary file size: files added or changed against {base}, "
+                f"limit {limit_bytes} bytes"
             )
             failures += [
-                f"{entry} is over the {limit_bytes}-byte limit" for entry in over
+                f"{entry} is a binary file over the {limit_bytes}-byte limit"
+                for entry in over
             ]
 
     pattern = attribution_pattern(policy)

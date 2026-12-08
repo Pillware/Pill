@@ -267,9 +267,11 @@ runs. Every suite puts its files back when it finishes, including when it fails.
   original, so the host's watcher never sees a half-written file. Suites that
   must preserve line endings exactly (`test_hot_patch_coverage`,
   `test_patch_bookkeeping`, `test_reload_edit_during_build`,
-  `test_hot_reload_assets`) write raw bytes instead: Python's text mode
-  turns LF into CRLF on Windows, and the host would then see the whole file
-  as changed.
+  `test_hot_reload_assets`) use `atomic_write_bytes`: the same rename, with the
+  bytes written as they are, because Python's text mode turns LF into CRLF on
+  Windows and the host would then see the whole file as changed. Both replace
+  the target rather than truncating it, so a file a host still holds open just
+  after it exits is written once it lets go.
 - **Backups.** `BackupRegistry.capture(path)` records a file's bytes and
   modification time the first time it is called for that path. Later calls do
   nothing, so the saved copy is always the state before the suite started.
@@ -356,7 +358,7 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_editor_egui.py` | editor | editor | The egui editor: startup, shell patch and reload, dock and viewports, selection and gizmo, inspector and assets, systems and preferences, theme layers, game view, toolbox and grid, recovery and clean exit. |
 | `test_editor_reload_eviction.py` | editor | editor | The editor keeps drawing across repeated project reloads: every entity, component, gizmo declaration, system and resource a generation records still resolves after the next generation arrives, and no image is unloaded while the process runs. |
 | `test_editor_tools.py` | editor | editor | The editor's tools layer end to end - the spline tool editing a `Spline` (points and tangents as elements, the tool's own coordinate frame, a drag written back and undone as one step, insert from the context menu, delete through the tool, an extension's kind and row attaching by a component) and the collider tool editing a `ColliderComponent` (six face handles, a face drag that changes `dimensions`, and a ball's single radius handle). |
-| `test_commit_policy.py` | build |  | Only the documented example projects live under `examples/`, no file a branch changed is over the size limit, nothing in the shipping bundle's folder is tracked but the stub, and no commit credits an AI tool as a co-author. |
+| `test_commit_policy.py` | build |  | Only the documented example projects live under `examples/`, no binary file a branch added or changed is over the size limit, nothing in the shipping bundle's folder is tracked but the stub, and no commit credits an AI tool as a co-author. |
 | `test_csharp_analyzer.py` | build |  | The PILL Roslyn analyzer rules: the C# project builds clean and a rule-breaking probe fails. |
 | `test_embedded_build.py` | build |  | The shipping binary still compiles, links and fits its size budget |
 | `test_engine_exports.py` | build |  | Each engine dylib stays below the Windows limit of 65,535 exported symbols. |
