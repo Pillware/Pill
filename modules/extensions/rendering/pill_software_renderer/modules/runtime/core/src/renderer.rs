@@ -89,12 +89,6 @@ pub const DEFAULT_DISPLAY_SIZE: DisplaySize = DisplaySize {
 /// takes sRGB values as stored.
 const BACKGROUND_SRGB: [f32; 3] = [35.0 / 255.0, 40.0 / 255.0, 47.0 / 255.0];
 
-/// The variable that sets the display's width in pixels.
-const DISPLAY_WIDTH_VARIABLE: &str = "PILL_DISPLAY_WIDTH";
-
-/// The variable that sets the display's height in pixels.
-const DISPLAY_HEIGHT_VARIABLE: &str = "PILL_DISPLAY_HEIGHT";
-
 /// The breakdown section the framebuffer clear is reported under.
 ///
 /// This renderer reports four sections. They are recorded inside the section
@@ -144,40 +138,22 @@ impl Default for DisplaySize {
     }
 }
 
-/// Reads the display's resolution from the environment, defaulting to
-/// [`DEFAULT_DISPLAY_SIZE`].
-///
-/// A preview or a device frontend sets `PILL_DISPLAY_WIDTH` and
-/// `PILL_DISPLAY_HEIGHT` to describe the display it drives. A value that is not a
-/// positive whole number is ignored, so a typo leaves the default display rather
-/// than a buffer of no pixels.
-pub fn display_from_environment() -> DisplaySize {
-    let read_display_dimension = |variable: &str| -> Option<u32> {
-        std::env::var(variable)
-            .ok()
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .filter(|value| *value > 0)
-    };
-    DisplaySize {
-        width: read_display_dimension(DISPLAY_WIDTH_VARIABLE).unwrap_or(DEFAULT_DISPLAY_SIZE.width),
-        height: read_display_dimension(DISPLAY_HEIGHT_VARIABLE)
-            .unwrap_or(DEFAULT_DISPLAY_SIZE.height),
-    }
-}
-
 /// The display an attach to `window` draws into.
 ///
 /// When the attach has no window ([`RawWindowKind::Display`]), the frontend
 /// drives the display itself, so the `width` and `height` passed here are the
 /// display's resolution. A window only shows the frame scaled up, so its size
-/// says nothing about the display. That display then comes from the environment.
+/// says nothing about the display. That display starts at
+/// [`DEFAULT_DISPLAY_SIZE`], and the frontend sets the size the project's
+/// `engine.display_size` names afterwards
+/// ([`PillRenderer::set_display_frame_size`]).
 ///
 /// [`RawWindowKind::Display`]: pill_renderer_api::RawWindowKind::Display
 pub fn display_size_for_attach(window: RawWindowData, width: u32, height: u32) -> DisplaySize {
     if window.kind == RawWindowKind::Display {
         DisplaySize { width, height }
     } else {
-        display_from_environment()
+        DEFAULT_DISPLAY_SIZE
     }
 }
 
@@ -342,6 +318,44 @@ impl SoftwareRenderer {
     /// The display's resolution.
     pub fn display_size(&self) -> DisplaySize {
         self.display
+    }
+
+    /// Draws every frame afterwards at `display`, within the largest surface
+    /// the build's profile allows.
+    ///
+    /// The framebuffers are allocated at the new size before the old ones are
+    /// dropped, and the depth buffer and the offscreen targets follow on the
+    /// next frame. Pixels already drawn are not kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RendererError::Other`] naming the buffer when a framebuffer
+    /// cannot be allocated at the new size. The renderer then keeps drawing
+    /// at the size it had.
+    pub fn try_resize_display(&mut self, display: DisplaySize) -> Result<(), RendererError> {
+        // Step 1: Cap the size the way an attach does, and skip a size the
+        // renderer already draws at.
+        let display = display_within_profile(display, BUILD_PROFILE.get());
+        let display = DisplaySize {
+            width: display.width.max(1),
+            height: display.height.max(1),
+        };
+        if display == self.display {
+            return Ok(());
+        }
+        // Step 2: Resize the second framebuffer first, so a failure on either
+        // one leaves the two at the same size.
+        if let Some(second_framebuffer) = &mut self.second_framebuffer {
+            second_framebuffer.try_resize(display.width, display.height)?;
+        }
+        if let Err(error) = self.framebuffer.try_resize(display.width, display.height) {
+            if let Some(second_framebuffer) = &mut self.second_framebuffer {
+                second_framebuffer.resize(self.display.width, self.display.height);
+            }
+            return Err(error);
+        }
+        self.display = display;
+        Ok(())
     }
 
     /// Draws every frame afterwards at `tier`.
@@ -831,6 +845,25 @@ impl PillRenderer for SoftwareRenderer {
             self.window_size = (width, height);
         }
     }
+
+    fn set_display_frame_size(&mut self, width: u32, height: u32) {
+        match self.try_resize_display(DisplaySize { width, height }) {
+            Ok(()) => info!(
+                target: telemetry_target::RENDERING,
+                width = self.display.width,
+                height = self.display.height,
+                "[display] drawing at the size engine.display_size names"
+            ),
+            Err(error) => warn!(
+                target: telemetry_target::RENDERING,
+                width,
+                height,
+                "[display] the size engine.display_size names could not be allocated, drawing at {}x{}: {error}",
+                self.display.width,
+                self.display.height
+            ),
+        }
+    }
     fn set_surface_viewport(&mut self, id: SurfaceId, viewport: Option<RenderViewport>) {
         if id == SurfaceId::PRIMARY {
             self.viewport = viewport;
@@ -1029,7 +1062,7 @@ mod tests {
     use crate::test_support::{desktop_reference, narrow_profile, psram_profile};
 
     /// An attach with no window draws at the size it was given, and an attach
-    /// to a window keeps the display from the environment whatever the window's
+    /// to a window starts at the default display whatever the window's
     /// size.
     #[test]
     fn a_display_attach_takes_its_size_and_a_window_attach_does_not() {
@@ -1046,7 +1079,7 @@ mod tests {
         };
         assert_eq!(
             display_size_for_attach(window, 1920, 1080),
-            display_from_environment()
+            DEFAULT_DISPLAY_SIZE
         );
     }
 

@@ -73,9 +73,10 @@
 #   Every other board (`xiao_esp32c6`, `xiao_esp32s3`, `xiao_esp32s3_psram`) adds
 #   what it changes over them and carries its own partition layout. A build
 #   names its board with `device.board` in
-#   `build_target_overrides.embedded`, and `PILL_EMBEDDED_BOARD` overrides the
-#   target's board for one build. An embedded target that names no board is
-#   refused: without a board there is no triple to build for.
+#   `build_target_overrides.embedded`, and nothing else chooses it: the build
+#   passes the board to the project's build script as `PILL_EMBEDDED_BOARD`
+#   and ignores a value set by hand. An embedded target that names no board
+#   is refused: without a board there is no triple to build for.
 #
 #   A shipping host build also writes the third-party license notices into
 #   `licenses/` beside the binary (devops/tools/generate_third_party_licenses.py:
@@ -274,16 +275,22 @@ BOARD_IDENTITY_FILE_NAME = "board.yaml"
 #
 # `esp32_c6_devkitc_1_n8` is the C6 board this project is written for and the
 # default, so its `sdk_config` holds the shared settings, including the 8 MB
-# flash and UART console they assume. Another board names its folder in
-# `PILL_EMBEDDED_BOARD`: its own `sdk_config` is layered over the shared settings
-# and its own layout replaces the default board's. Chip settings such as the S3's
+# flash and UART console they assume. Another board is named by a build
+# target's `device.board`: its own `sdk_config` is layered over the shared
+# settings and its own layout replaces the default board's. Chip settings such as the S3's
 # PSRAM live in the board files of that chip, because a board without PSRAM must
 # not be built with it turned on.
 EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
     Path("modules") / "frontends" / "pill_embedded" / "res" / "board_configs"
 )
+# The variable the build writes the selected board into, for the project's
+# own build script; a value a person set is discarded (`discard_hand_set_board`).
 EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
 EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
+
+# The board this process last wrote into `PILL_EMBEDDED_BOARD`, so a value the
+# build itself left behind is not mistaken for one a person set by hand.
+_board_written_by_build: Optional[str] = None
 
 # The embedded build's shared SDK config defaults: the default board's own file.
 EMBEDDED_SDKCONFIG_DEFAULTS = (
@@ -300,7 +307,9 @@ ESP_IDF_PATH_ALIAS_ENV = "ESP_IDF_PATH"
 
 
 def embedded_board() -> str:
-    """The board folder an embedded build reads its settings from."""
+    """The board folder an embedded build reads its settings from: the one
+    `select_board` wrote for the build target, or the default board.
+    """
     return os.environ.get(EMBEDDED_BOARD_ENV, "").strip() or EMBEDDED_DEFAULT_BOARD
 
 
@@ -709,12 +718,14 @@ def embedded_cargo_environment(
     plus the partition table.
     """
     environment: Dict[str, str] = {}
-    # A triple that fits more than one chip needs the chip named; an explicit
-    # `MCU` in the environment wins. The chip is the board's, and only a board
-    # that builds for this triple can name it.
+    # A triple that fits more than one chip needs the chip named. The chip is
+    # the board's, and only a board that builds for this triple can name it;
+    # it wins over an `MCU` left in the environment, which would build the
+    # image for another chip.
     identity = board_identity(repository_root, embedded_board())
     mcu = identity.get("chip") if identity.get("triple") == target else None
-    if mcu and "MCU" not in os.environ:
+    if mcu:
+        report_replaced_mcu(mcu)
         environment["MCU"] = mcu
     # An espidf image links through `ldproxy`, which rewrites the linker
     # arguments for ESP-IDF and then calls the toolchain's gcc. The toolchain's
@@ -1437,6 +1448,8 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         raise BuildRequestError(f"no workspace at {workspace_directory}")
 
     arguments = list(argv)
+    # The board is the build target's; a value set by hand is not read.
+    discard_hand_set_board()
     analyze_size = ANALYZE_SIZE_FLAG in arguments
     arguments = [argument for argument in arguments if argument != ANALYZE_SIZE_FLAG]
     aot = "--csharp-aot" in arguments
@@ -2187,7 +2200,7 @@ def cargo_print_environment(request: BuildRequest) -> Dict[str, str]:
             environment[EMBEDDED_BOARD_ENV] = board
         identity = board_identity(request.repository_root, board)
         mcu = identity.get("chip") if identity.get("triple") == request.target else None
-        if mcu and "MCU" not in os.environ:
+        if mcu:
             environment["MCU"] = mcu
         triple_key = request.target.upper().replace("-", "_")
         environment[f"CARGO_TARGET_{triple_key}_LINKER"] = "ldproxy"
@@ -2319,27 +2332,47 @@ def resolved_build_target(
     }
 
 
+def discard_hand_set_board() -> None:
+    """Drops a `PILL_EMBEDDED_BOARD` a person set by hand, and says so.
+
+    The board comes from the build target's `device.board` alone. The
+    variable is how the build hands that board to the project's own build
+    script, and a value left in a shell would build one board's image with
+    another board's settings and pins.
+    """
+    named = os.environ.get(EMBEDDED_BOARD_ENV, "").strip()
+    if named and named != _board_written_by_build:
+        print(
+            f"  board: ignoring {EMBEDDED_BOARD_ENV}={named}; a build target's "
+            "`device.board` names the board"
+        )
+        os.environ.pop(EMBEDDED_BOARD_ENV, None)
+
+
+def report_replaced_mcu(mcu: str) -> None:
+    """Says so when the board's chip replaces a different `MCU` in the
+    environment, which ESP-IDF's tools would otherwise build for.
+    """
+    named = os.environ.get("MCU", "").strip()
+    if named and named != mcu:
+        print(f"  chip: ignoring MCU={named}; the board builds for {mcu}")
+
+
 def select_board(selected: Dict[str, object]) -> None:
-    """Points the build at the board a target names, unless the caller named one.
+    """Points the build at the board a target names.
 
     A target's board is the folder under
     `modules/frontends/pill_embedded/res/board_configs/` whose `sdk_config` and
     layout the image is built with, and whose name reaches the project's own
     build script as `PILL_EMBEDDED_BOARD` - that is how the project knows which
-    pins its panel is wired to. The environment wins over the target, because it
-    is the caller's deliberate override for one build.
+    pins its panel is wired to.
     """
+    global _board_written_by_build
     board = selected.get("board")
     if not isinstance(board, str) or not board.strip():
         return
-    board = board.strip()
-    named = os.environ.get(EMBEDDED_BOARD_ENV, "").strip()
-    if named and named != board:
-        print(
-            f"  board: {named} from {EMBEDDED_BOARD_ENV}, over the target's '{board}'"
-        )
-        return
-    os.environ[EMBEDDED_BOARD_ENV] = board
+    _board_written_by_build = board.strip()
+    os.environ[EMBEDDED_BOARD_ENV] = _board_written_by_build
 
 
 def replace_target_argument(arguments: List[str], target: Optional[str]) -> List[str]:

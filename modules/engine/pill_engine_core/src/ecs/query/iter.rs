@@ -631,8 +631,9 @@ where
     /// statistics.
     ///
     /// Each slice holds at most `with_batch_size` rows, or else the count
-    /// `default_entities_per_slice` returns: `ECS_SLICE_SIZE` overrides it, and
-    /// otherwise it stays within 256 to 4096 rows. The groups are handed to
+    /// `default_entities_per_slice` returns: the project's
+    /// `engine.parallel_slice_size` overrides it, and otherwise it stays within
+    /// 256 to 4096 rows. The groups are handed to
     /// [`rayon::scope`] once, and the pool's threads take them as they become
     /// free.
     fn execute_untracked<Func>(&self, visit_row: &Func, plan: ParallelPlan)

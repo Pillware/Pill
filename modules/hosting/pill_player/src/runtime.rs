@@ -173,6 +173,10 @@ pub struct Runtime {
     /// links no renderer.
     #[cfg(any(feature = "rendering", feature = "display"))]
     static_renderer: Option<(crate::StaticRenderer, pill_engine::SystemOwner)>,
+    /// The `engine` values a frontend applies itself: the present mode and
+    /// display size a renderer attach repeats, and the two process-wide
+    /// switches ([`Self::set_engine_settings`]).
+    engine_settings: crate::EngineSettings,
     /// Collapses repeated frame errors, separately for each message.
     frame_error_reporter: FrameErrorReporter,
     /// Frames per second, measured over a reporting window.
@@ -210,6 +214,7 @@ impl Runtime {
             _project_guard: None,
             #[cfg(any(feature = "rendering", feature = "display"))]
             static_renderer: None,
+            engine_settings: crate::EngineSettings::default(),
             frame_error_reporter: FrameErrorReporter::new(),
             frame_statistics: FrameStatistics::new(),
             #[cfg(feature = "metrics")]
@@ -227,6 +232,24 @@ impl Runtime {
     /// Mutable engine access for frontend-owned, frame-boundary work.
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.engine
+    }
+
+    /// The `engine` values a frontend applies itself, as the project's
+    /// settings name them.
+    pub fn engine_settings(&self) -> crate::EngineSettings {
+        self.engine_settings
+    }
+
+    /// Takes the `engine` values the project's settings name, and applies the
+    /// two that hold for the whole process at once.
+    ///
+    /// A frontend calls it before its renderer attaches: the attach reads
+    /// whether to time the renderer's passes, and a windowed attach
+    /// (`attach_renderer`) hands the present mode and the display size to the
+    /// new renderer.
+    pub fn set_engine_settings(&mut self, engine_settings: crate::EngineSettings) {
+        engine_settings.apply_process_wide();
+        self.engine_settings = engine_settings;
     }
 
     /// The linked renderer and its owner, when a windowed or display shipping
@@ -913,6 +936,9 @@ pub fn setup_with_asset_database(
     runtime
         .engine_mut()
         .set_frame_breakdown(project.frame_breakdown);
+    // The `engine` values no module owns: the slice size has to be set
+    // before the first frame, and GPU profiling before the renderer attaches.
+    runtime.set_engine_settings(crate::settings::baked_engine_settings(project.settings));
 
     let logging_settings_applied = project
         .logging

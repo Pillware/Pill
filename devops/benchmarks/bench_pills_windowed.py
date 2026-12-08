@@ -11,16 +11,17 @@ DESCRIPTION
     The windowed twin of `pills_iteration`: the same 100,000 pills, with the
     renderer drawing every one. The shipping binary is built with
     `rendering,metrics` in a release profile - the project and its renderer
-    linked in, no development host - and started with an uncapped present mode
-    (`PILL_PRESENT_MODE=immediate`), so a frame is the update plus the draw and
-    nothing waits for vsync.
+    linked in, no development host - with an uncapped present mode baked in
+    (`PILL__ENGINE__PRESENT_MODE=immediate` given to the build), so a frame is
+    the update plus the draw and nothing waits for vsync.
 
     From the engine's metrics export, every window of frames records the loop's
     period (one frame's start to the next: the rate the demo runs at), the
     engine frame and the engine pass inside it, the draw and the present the
     windowed driver times after the frame, the percentiles and the worst of
-    both the period and the engine frame, and the world's counts. With
-    `PILL_GPU_PROFILE=1` set, the renderer also times each GPU
+    both the period and the engine frame, and the world's counts. The build
+    also bakes in `engine.gpu_profiling` (`PILL__ENGINE__GPU_PROFILING=1`), so
+    the renderer times each GPU
     pass and prints a report every 120 frames; every report that arrives while
     frames are recorded is one sample of each pass, plus their sum, laid out
     as the GPU passes breakdown. The surface size the frames were drawn at is

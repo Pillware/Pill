@@ -428,6 +428,19 @@ impl PillRenderer for ModuleRenderer {
     fn set_frame_byte_order(&mut self, byte_order: pill_renderer_api::PixelByteOrder) {
         self.module_backend_mut().set_frame_byte_order(byte_order);
     }
+
+    fn set_surface_present(
+        &mut self,
+        id: pill_renderer_api::SurfaceId,
+        present: pill_renderer_api::PresentPreference,
+    ) {
+        self.module_backend_mut().set_surface_present(id, present);
+    }
+
+    fn set_display_frame_size(&mut self, width: u32, height: u32) {
+        self.module_backend_mut()
+            .set_display_frame_size(width, height);
+    }
 }
 
 impl Drop for ModuleRenderer {

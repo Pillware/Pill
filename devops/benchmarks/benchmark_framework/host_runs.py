@@ -212,6 +212,7 @@ def build_shipping_binary(
     artifacts_directory: Optional[Path] = None,
     timeout_seconds: float = DEFAULT_BUILD_TIMEOUT_SECONDS,
     echo: bool = False,
+    settings_overrides: Optional[Dict[str, str]] = None,
 ) -> Path:
     """Builds the shipping binary for `project` and returns the executable.
 
@@ -225,6 +226,11 @@ def build_shipping_binary(
     `artifacts_directory` receives the copied binary and its sidecars instead
     of `build/<date>` in the project, so a measurement leaves no build output
     in the example.
+
+    `settings_overrides` holds `PILL__<ENTRY>__<KEY>` variables for the build
+    only. A shipped binary carries the settings its build resolved and reads
+    no settings variable when it runs, so a value such as
+    `PILL__ENGINE__PRESENT_MODE` has to reach the build to count.
     """
     command = [
         sys.executable,
@@ -238,6 +244,8 @@ def build_shipping_binary(
     environment = dict(os.environ)
     if artifacts_directory is not None:
         environment["PILL_ARTIFACTS_DIR"] = str(artifacts_directory)
+    # The overrides join the resolution the build bakes into the binary.
+    environment.update(settings_overrides or {})
     print(f"  [BUILD] pill_standalone ({profile}, shipping): {' '.join(command[1:])}", flush=True)
     started = time.perf_counter()
     try:

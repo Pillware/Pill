@@ -337,7 +337,7 @@ def main() -> int:
         },
     )
     session.start(
-        extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"},
+        preferences={"editor.continuous_redraw": True},
         preflight=concurrent_workspace_build_refusal,
     )
     state = StepState()

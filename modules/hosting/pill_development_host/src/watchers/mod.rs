@@ -49,6 +49,8 @@ pub(crate) use asset::AssetWatcher;
 /// queues the results.
 #[cfg(feature = "rendering")]
 pub(crate) use shader::ShaderWatcher;
+/// Sets how long every watcher waits for a burst of file events to stop.
+pub(crate) use shared::set_debounce_milliseconds;
 /// Spawns the worker that watches one tree and adds one to the reload
 /// generation on an edit.
 pub(crate) use shared::spawn_source_watcher;

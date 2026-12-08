@@ -153,9 +153,6 @@ use element_tools::SceneHandle;
 // Constants
 // =============================================================================
 
-/// The environment variable that forces the window-surface posture.
-pub const NO_OVERLAY_ENV: &str = "PILL_EDITOR_NO_OVERLAY";
-
 /// The environment variable that keeps the editor on the native Wayland
 /// backend.
 ///
@@ -163,9 +160,6 @@ pub const NO_OVERLAY_ENV: &str = "PILL_EDITOR_NO_OVERLAY";
 /// be moved to X11, so the name exists where that choice does.
 #[cfg(not(windows))]
 pub const WAYLAND_ENV: &str = "PILL_EDITOR_WAYLAND";
-
-/// The environment variable that keeps a scene view in a top-level window.
-pub const DETACHED_SCENE_ENV: &str = "PILL_EDITOR_DETACHED_SCENE";
 
 /// The shell module's crate name. It is the editor module under `editor/` that
 /// draws the docked UI.
@@ -275,14 +269,23 @@ const EDITOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 // Overlay Surface
 // =============================================================================
 
-/// Whether [`NO_OVERLAY_ENV`] asks for the window-surface posture.
+/// The switches the preferences file sets for this run: continuous redraw,
+/// the UI overlay and detached view windows.
 ///
-/// As with the continuous-redraw switch, any value except an empty string or
-/// `0` turns this on, so `PILL_EDITOR_NO_OVERLAY=1` in a shell is enough.
+/// The file is read the first time a switch is asked for, before the first
+/// window, and the answer holds for the whole run: each switch decides how
+/// a window is built or how the frame loop runs, so an edit to the file
+/// takes effect at the next start.
+fn startup_preferences() -> preferences::StartupPreferences {
+    static STARTUP_PREFERENCES: std::sync::OnceLock<preferences::StartupPreferences> =
+        std::sync::OnceLock::new();
+    *STARTUP_PREFERENCES.get_or_init(|| preferences::read_startup_preferences(&layout_directory()))
+}
+
+/// Whether the preferences turn the UI overlay off, which puts the UI on the
+/// window's own surface.
 fn no_overlay_requested() -> bool {
-    std::env::var(NO_OVERLAY_ENV)
-        .map(|value| !value.is_empty() && value != "0")
-        .unwrap_or(false)
+    !startup_preferences().ui_overlay
 }
 
 /// Picks the display backend the editor's windows need.
@@ -356,7 +359,7 @@ fn create_overlay(
     if no_overlay {
         warn!(
             target: telemetry_target::EDITOR,
-            variable = NO_OVERLAY_ENV,
+            preference = preferences::UI_OVERLAY_KEY,
             "no overlay posture: the UI is drawn on the window surface"
         );
         return create_window_overlay(instance, adapter, device, window, surface_size);
@@ -4695,7 +4698,7 @@ impl SurfaceWindow {
         // Step 1: prefer a child window, so the view is composited inside
         // the editor's content area. winit takes the parent as a raw
         // handle; without one there is no child to try.
-        let detached_forced = std::env::var_os(DETACHED_SCENE_ENV).is_some();
+        let detached_forced = startup_preferences().detached_views;
         let child_attributes = (!detached_forced).then(|| {
             main.window_handle().ok().map(|handle| {
                 // SAFETY: `main` is alive - the caller passes it by reference
@@ -4715,6 +4718,7 @@ impl SurfaceWindow {
         if detached_forced {
             warn!(
                 target: telemetry_target::EDITOR,
+                preference = preferences::DETACHED_VIEWS_KEY,
                 "child {kind} window forced off; using the detached fallback"
             );
         }

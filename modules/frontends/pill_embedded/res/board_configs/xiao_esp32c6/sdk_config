@@ -1,8 +1,8 @@
 # Embedded build settings for the Seeed Studio XIAO ESP32C6.
 #
 # The C6's own settings are `../esp32_c6_devkitc_1_n8/sdk_config`, layered under this file;
-# this one changes the two things the board changes. Build for it with
-# `PILL_EMBEDDED_BOARD=xiao_esp32c6`.
+# this one changes the two things the board changes. Build for it with a
+# build target whose `board:` names `xiao_esp32c6`.
 
 # The board's flash chip: 4 MB, where the DevKitC-1 has 8. The layout beside this
 # file is sized for it, because the chip's own layout ends past 4 MB.

@@ -83,7 +83,7 @@ pub enum OverlayMode {
     /// viewport; a window of its own can.
     #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
     Floating,
-    /// The window's own surface, with no composition: `PILL_EDITOR_NO_OVERLAY`
+    /// The window's own surface, with no composition: `editor.ui_overlay: false`
     /// asked for it, or a refused overlay fell back to it. The UI is opaque,
     /// and a scene view window is always drawn above its parent, so the view
     /// hides whatever the UI draws under it.
@@ -223,7 +223,7 @@ impl OverlaySurface {
     /// Create the overlay in the window posture: the UI's frames go to the
     /// window's own surface, with no composition and no transparency.
     ///
-    /// This is the posture `PILL_EDITOR_NO_OVERLAY` asks for, and the one a
+    /// This is the posture `editor.ui_overlay: false` asks for, and the one a
     /// refused overlay falls back to. It needs neither composition nor
     /// transparency, so any backend can provide it.
     ///

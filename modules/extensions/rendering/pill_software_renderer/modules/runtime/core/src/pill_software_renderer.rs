@@ -180,9 +180,11 @@ pub fn init(engine: &mut Engine) -> u32 {
 ///
 /// A host that loads this crate as a module reaches the same renderer through
 /// the blocking `pill_renderer_attach` export instead. A window is accepted but
-/// nothing is drawn into it, and the display's resolution comes from the
-/// environment. An attach with no window ([`RawWindowData::display`]) draws at
-/// `width` by `height` instead ([`renderer::display_size_for_attach`]).
+/// nothing is drawn into it: the display starts at its default resolution, and
+/// the frontend sets the one the project names afterwards
+/// ([`PillRenderer::set_display_frame_size`]). An attach with no window
+/// ([`RawWindowData::display`]) draws at `width` by `height` instead
+/// ([`renderer::display_size_for_attach`]).
 ///
 /// # Errors
 ///

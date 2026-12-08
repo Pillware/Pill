@@ -636,13 +636,9 @@ EMBEDDED_BOARD_CONFIGS_DIRECTORY = (
     Path("modules") / "frontends" / "pill_embedded" / "res" / "board_configs"
 )
 
-# The board an embedded build uses when neither the project nor the caller
-# names one, as `devops/core/build.py` spells it.
-EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
-EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
-
-# The board an embedded build uses when neither the project nor the caller
-# names one, as `devops/core/build.py` spells it.
+# The variable `devops/core/build.py` writes the target's board into, and the
+# board an embedded build uses when its target names none, as that file
+# spells them.
 EMBEDDED_BOARD_ENV = "PILL_EMBEDDED_BOARD"
 EMBEDDED_DEFAULT_BOARD = "esp32_c6_devkitc_1_n8"
 

@@ -18,7 +18,7 @@ DESCRIPTION
       crates rebuilt by cargo: pill_spline 370ms | host_module_pill_spline 340ms
       Total cascaded reload duration: 3.52s (3516ms)
       attaching the engine renderer to the window surface | width=1280 height=720
-      GPU timestamps                (PILL_GPU_PROFILE=1, every 120 frames)
+      GPU timestamps                (engine.gpu_profiling, every 120 frames)
       │ shadow                  :  0.412 ms
 
     plus the startup analytics table under
@@ -51,7 +51,7 @@ CRATES_REBUILT_PATTERN = re.compile(r"crates rebuilt by cargo:\s*(.*)$")
 TOTAL_RELOAD_PATTERN = re.compile(r"Total (cascaded )?reload duration:.*?\((\d+)ms\)")
 ANALYTICS_SUMMARY_PATTERN = re.compile(r"elapsed:\s*([0-9.]+)s\s+builds:\s*(\d+)\s+reloads:\s*(\d+)")
 HOST_MEMORY_PATTERN = re.compile(r"host RSS\s*([0-9.]+)MB")
-# The renderer's GPU profile block (`PILL_GPU_PROFILE=1`): a heading, then one
+# The renderer's GPU profile block (`engine.gpu_profiling`): a heading, then one
 # `label : 1.234 ms` line per timed pass, each line led by the block's bar.
 GPU_TIMESTAMPS_HEADING_TOKEN = "GPU timestamps"
 GPU_PASS_LINE_PATTERN = re.compile(r"^[│|]\s*(.+?)\s*:\s*([0-9.]+)\s*ms$")
@@ -124,7 +124,7 @@ def parse_total_reload_milliseconds(text: str) -> Optional[float]:
 def parse_gpu_timestamp_blocks(lines: Iterable[str]) -> List[Dict[str, float]]:
     """Every `GPU timestamps` block among `lines`: one `{pass: milliseconds}` per report.
 
-    The renderer prints the block every 120 frames when `PILL_GPU_PROFILE=1`
+    The renderer prints the block every 120 frames when `engine.gpu_profiling`
     is set, one `label : 1.234 ms` line per timed pass under the heading.
     """
     reports: List[Dict[str, float]] = []

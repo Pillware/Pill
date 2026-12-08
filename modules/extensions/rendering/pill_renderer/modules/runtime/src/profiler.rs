@@ -57,9 +57,6 @@ pub(crate) const GPU_PROFILE_FEATURES: Features = Features::TIMESTAMP_QUERY
     .union(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     .union(Features::PIPELINE_STATISTICS_QUERY);
 
-/// Environment variable that turns GPU profiling on (`PILL_GPU_PROFILE=1`).
-const GPU_PROFILE_ENVIRONMENT_VARIABLE: &str = "PILL_GPU_PROFILE";
-
 /// How many frames can be waiting for their results at once.
 ///
 /// The ring must be deeper than the GPU can fall behind the CPU. A frame whose
@@ -882,11 +879,10 @@ struct ResolveSlot {
 // Free Functions
 // =============================================================================
 
-/// Whether `PILL_GPU_PROFILE` asks for GPU profiling. Off by default: the
-/// queries cost GPU time on every frame that records them.
+/// Whether the project's `engine.gpu_profiling` asks for GPU profiling. Off
+/// by default: the queries cost GPU time on every frame that records them.
 pub(crate) fn gpu_profiling_requested() -> bool {
-    std::env::var(GPU_PROFILE_ENVIRONMENT_VARIABLE)
-        .is_ok_and(|environment_value| environment_value != "0" && !environment_value.is_empty())
+    pill_core::profiling::gpu_profiling_requested()
 }
 
 /// The first `count` 64-bit values of a mapped readback's bytes.
@@ -900,7 +896,7 @@ fn first_u64_values(bytes: &[u8], count: usize) -> Vec<u64> {
 fn warn_readback(measurement: &str) {
     warn!(
         target: telemetry_target::RENDERING,
-        "PILL_GPU_PROFILE: the {measurement} readback could not be read, so this frame reports none"
+        "GPU profiling: the {measurement} readback could not be read, so this frame reports none"
     );
 }
 

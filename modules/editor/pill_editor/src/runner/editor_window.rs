@@ -929,11 +929,11 @@ impl EditorWindow {
             test_seconds: test_channel::seconds_from_environment(),
             quit: false,
             cadence: {
-                let cadence = Cadence::from_environment();
+                let cadence = Cadence::new(super::startup_preferences().continuous_redraw);
                 if cadence.continuous() {
                     info!(
                         target: telemetry_target::EDITOR,
-                        variable = pill_editor_core::cadence::CONTINUOUS_REDRAW_ENV,
+                        preference = pill_editor_core::preferences::CONTINUOUS_REDRAW_KEY,
                         "redraw continuous"
                     );
                 } else {

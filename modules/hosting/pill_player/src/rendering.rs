@@ -72,8 +72,9 @@ struct SurfaceRecord {
     surface_size: (u32, u32),
     /// The region drawn to, or `None` for the whole surface.
     viewport: Option<RenderViewport>,
-    /// How the surface presents; `None` for the primary, which takes the
-    /// backend's default.
+    /// How the surface presents. `None` for a primary surface no one has
+    /// asked about yet ([`AttachedRenderer::apply_engine_settings`]), which
+    /// keeps the backend's default.
     surface_options: Option<SurfaceOptions>,
     /// Whether the surface may present, as the frontend last asked.
     ready: bool,
@@ -113,6 +114,10 @@ pub struct AttachedRenderer {
     /// Every surface attached after the primary window, by surface id.
     /// Declared after `renderer`, so the backend drops first.
     extra_surfaces: BTreeMap<u32, SurfaceRecord>,
+    /// The size a processor renderer draws its display frames at, as the
+    /// project's `engine.display_size` names it. `None` keeps the backend's
+    /// own size.
+    display_frame_size: Option<(u32, u32)>,
 }
 
 impl AttachedRenderer {
@@ -193,6 +198,31 @@ impl AttachedRenderer {
             last_reported_pass_count: 0,
             detached: false,
             extra_surfaces: BTreeMap::new(),
+            display_frame_size: None,
+        }
+    }
+
+    /// Hands the backend the `engine` values that concern its surfaces: how
+    /// the primary surface presents, and the size a processor renderer draws
+    /// at. Both are kept, so a backend that replaces this one - a renderer
+    /// reload, or a move to another window - is told the same.
+    pub fn apply_engine_settings(&mut self, engine_settings: &crate::EngineSettings) {
+        self.primary_surface.surface_options = Some(SurfaceOptions {
+            present: engine_settings.present,
+        });
+        self.display_frame_size = engine_settings.display_frame_size;
+        self.replay_engine_settings();
+    }
+
+    /// Tells the backend the present mode and the display size this renderer
+    /// keeps, when it keeps them.
+    fn replay_engine_settings(&mut self) {
+        if let Some(surface_options) = self.primary_surface.surface_options {
+            self.renderer
+                .set_surface_present(SurfaceId::PRIMARY, surface_options.present);
+        }
+        if let Some((width, height)) = self.display_frame_size {
+            self.renderer.set_display_frame_size(width, height);
         }
     }
 
@@ -264,6 +294,7 @@ impl AttachedRenderer {
         // to the backend.
         let viewport = self.primary_surface.viewport;
         let ready = self.primary_surface.ready;
+        let surface_options = self.primary_surface.surface_options;
         self.renderer = renderer;
         // The old blit draws into the old window, which is about to be
         // released, so it cannot be kept.
@@ -277,7 +308,7 @@ impl AttachedRenderer {
             window_data,
             surface_size: (width, height),
             viewport,
-            surface_options: None,
+            surface_options,
             ready,
         };
         // Step 2: Give the new backend the same surface state the old one had.
@@ -312,15 +343,16 @@ impl AttachedRenderer {
         self.replay_surfaces();
     }
 
-    /// Tell a new backend what the one it replaced was told: the primary
-    /// surface's viewport and whether it may present first, then every extra
-    /// surface.
+    /// Tell a new backend what the one it replaced was told: the present mode
+    /// and the display size, the primary surface's viewport and whether it
+    /// may present, then every extra surface.
     ///
     /// Whether a surface may present is easy to forget. Without it, a window
     /// the frontend asked to hold would start presenting again on the first
     /// frame after a renderer reload. The primary keeps it in its surface
     /// record for the same reason the extra surfaces do.
     fn replay_surfaces(&mut self) {
+        self.replay_engine_settings();
         let viewport = self.primary_surface.viewport;
         let ready = self.primary_surface.ready;
         self.renderer
@@ -797,10 +829,13 @@ pub async fn attach_renderer<W: RendererWindow>(
         detail: format!("the renderer failed to initialize with status {status}"),
     })?;
     // Step 3: Build it on the window through the bundle's function pointer.
-    let attached_renderer = AttachedRenderer::attach_async(window, width, height, |window_data| {
-        attach_linked_renderer(renderer, window_data, width, height)
-    })
-    .await?;
+    let mut attached_renderer =
+        AttachedRenderer::attach_async(window, width, height, |window_data| {
+            attach_linked_renderer(renderer, window_data, width, height)
+        })
+        .await?;
+    // The present mode and the display size the project's settings name.
+    attached_renderer.apply_engine_settings(&runtime.engine_settings());
     // Step 4: Let the renderer drain the world's debug drawing, which it does
     // once a frame, so drawings a system made before the renderer attached
     // still reach the frame. A build that never gets here, such as a headless

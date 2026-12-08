@@ -17,6 +17,9 @@
 //!   when the file says nothing usable.
 //! - [`gizmo_hit_radius`], [`gizmo_icon_size`]: one clamped number each, with
 //!   the default a missing key falls back to.
+//! - [`StartupPreferences`], [`read_startup_preferences`]: the three switches
+//!   the editor reads once, before its first window: continuous redraw, the
+//!   UI overlay and detached view windows.
 //! - [`update`]: reads, edits and writes the document in one step, for a caller
 //!   that updates only the keys it owns.
 //!
@@ -77,6 +80,20 @@ pub const GIZMO_HIT_RADIUS_RANGE: (f32, f32) = (0.01, 0.35);
 /// The preference key the scene badges' icon size lives under.
 pub const GIZMO_ICON_SIZE_KEY: &str = "editor.gizmo_icon_size";
 
+/// The preference key that makes the editor draw every frame, instead of only
+/// the frames something asks for. A profile or a suite that measures the
+/// frame loop turns it on.
+pub const CONTINUOUS_REDRAW_KEY: &str = "editor.continuous_redraw";
+
+/// The preference key that decides whether the UI is drawn on an overlay
+/// above the scene views. `false` draws it on the window's own surface, the
+/// posture for a machine whose compositor refuses the overlay.
+pub const UI_OVERLAY_KEY: &str = "editor.ui_overlay";
+
+/// The preference key that opens every scene and game view in a top-level
+/// window of its own instead of a child window inside the dock.
+pub const DETACHED_VIEWS_KEY: &str = "editor.detached_views";
+
 /// The icon size used when the file says nothing, in points.
 ///
 /// It matches the Preferences row's fallback text, so a file without the key
@@ -88,7 +105,7 @@ pub const GIZMO_ICON_SIZE_DEFAULT: f32 = 20.0;
 pub const GIZMO_ICON_SIZE_RANGE: (f32, f32) = (8.0, 64.0);
 
 /// The editable rows, in the order the tab draws them.
-pub const PREFERENCE_FIELDS: [PreferenceField; 12] = [
+pub const PREFERENCE_FIELDS: [PreferenceField; 15] = [
     PreferenceField {
         key: KEYMAP_PRESET_KEY,
         label: "keymap preset",
@@ -150,6 +167,23 @@ pub const PREFERENCE_FIELDS: [PreferenceField; 12] = [
         key: THEME_PREFERENCE_KEY,
         label: "theme file",
         fallback: "",
+    },
+    // The three switches below are read once, before the first window, so a
+    // change takes effect at the next start.
+    PreferenceField {
+        key: CONTINUOUS_REDRAW_KEY,
+        label: "continuous redraw (restart)",
+        fallback: "false",
+    },
+    PreferenceField {
+        key: UI_OVERLAY_KEY,
+        label: "UI overlay (restart)",
+        fallback: "true",
+    },
+    PreferenceField {
+        key: DETACHED_VIEWS_KEY,
+        label: "detached views (restart)",
+        fallback: "false",
     },
 ];
 
@@ -326,6 +360,76 @@ pub fn gizmo_icon_size(document: &Map<String, Value>) -> f32 {
         .filter(|size| size.is_finite())
         .unwrap_or(GIZMO_ICON_SIZE_DEFAULT)
         .clamp(GIZMO_ICON_SIZE_RANGE.0, GIZMO_ICON_SIZE_RANGE.1)
+}
+
+/// The switches the editor reads once, before its first window.
+///
+/// Each one decides how a window is built or how the frame loop runs, so
+/// a change to the file takes effect at the next start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartupPreferences {
+    /// Whether every frame is drawn ([`CONTINUOUS_REDRAW_KEY`]).
+    pub continuous_redraw: bool,
+    /// Whether the UI is drawn on an overlay above the scene views
+    /// ([`UI_OVERLAY_KEY`]).
+    pub ui_overlay: bool,
+    /// Whether every view opens in a top-level window of its own
+    /// ([`DETACHED_VIEWS_KEY`]).
+    pub detached_views: bool,
+}
+
+impl Default for StartupPreferences {
+    fn default() -> Self {
+        Self {
+            continuous_redraw: false,
+            ui_overlay: true,
+            detached_views: false,
+        }
+    }
+}
+
+impl StartupPreferences {
+    /// Reads the three switches from one parsed document. A missing key, or
+    /// one that is not a flag, keeps its default.
+    pub fn from_document(document: &Map<String, Value>) -> Self {
+        let defaults = Self::default();
+        Self {
+            continuous_redraw: flag(document, CONTINUOUS_REDRAW_KEY)
+                .unwrap_or(defaults.continuous_redraw),
+            ui_overlay: flag(document, UI_OVERLAY_KEY).unwrap_or(defaults.ui_overlay),
+            detached_views: flag(document, DETACHED_VIEWS_KEY).unwrap_or(defaults.detached_views),
+        }
+    }
+}
+
+/// Reads the switches the editor starts with from the preferences file in
+/// `directory`.
+///
+/// A missing file gives the defaults. So does one that does not read, which
+/// the editor reports once its preferences watch reads the same file.
+pub fn read_startup_preferences(directory: &Path) -> StartupPreferences {
+    read_document(directory)
+        .map(|document| StartupPreferences::from_document(&document))
+        .unwrap_or_default()
+}
+
+/// Reads `key` as a flag: a boolean, the text `true` or `false`, or the
+/// number `1` or `0`. Returns `None` for a missing key or any other value.
+fn flag(document: &Map<String, Value>, key: &str) -> Option<bool> {
+    match lookup(document, key)? {
+        Value::Bool(enabled) => Some(*enabled),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(number) => match number.as_i64()? {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Follows a dotted key through the document.
@@ -508,6 +612,35 @@ mod tests {
             let view = PreferencesView::from_document(&document, None);
             assert_eq!(view.text(field.key), "probe", "{} has no row", field.key);
         }
+    }
+
+    /// The startup switches keep their defaults in an empty document, and read
+    /// booleans, text and numbers.
+    #[test]
+    fn the_startup_switches_read_flags_and_keep_their_defaults() {
+        let mut document = Map::new();
+        assert_eq!(
+            StartupPreferences::from_document(&document),
+            StartupPreferences::default()
+        );
+        set_key(&mut document, CONTINUOUS_REDRAW_KEY, Value::Bool(true)).unwrap();
+        set_key(&mut document, UI_OVERLAY_KEY, Value::String("false".into())).unwrap();
+        set_key(&mut document, DETACHED_VIEWS_KEY, serde_json::json!(1)).unwrap();
+        assert_eq!(
+            StartupPreferences::from_document(&document),
+            StartupPreferences {
+                continuous_redraw: true,
+                ui_overlay: false,
+                detached_views: true,
+            }
+        );
+        set_key(
+            &mut document,
+            UI_OVERLAY_KEY,
+            Value::String("sometimes".into()),
+        )
+        .unwrap();
+        assert!(StartupPreferences::from_document(&document).ui_overlay);
     }
 
     #[test]

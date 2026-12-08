@@ -5,8 +5,8 @@
 //! - Build the GPU bootstrap in the one order that works: instance, surface,
 //!   adapter, device, queue, configuration ([`Surface::create`]).
 //! - Keep the surface configured at startup, on a resize, and on the recovery
-//!   path a lost or outdated swapchain needs. Its present mode is vsync unless
-//!   the caller or `PILL_PRESENT_MODE` asked for another mode.
+//!   path a lost or outdated swapchain needs. Its present mode is vsync until
+//!   the frontend asks for another one ([`Surface::set_present_preference`]).
 //! - Hand out frames ([`Surface::acquire`]), and own the colour format every
 //!   pipeline that renders to it declares.
 //!
@@ -31,13 +31,6 @@ use pill_renderer_api::RawWindowData;
 
 // Current crate
 use crate::error::{captured, captured_now, CapturedErrors, RendererError, Result};
-
-// =============================================================================
-// Constants
-// =============================================================================
-
-/// Environment variable that asks for a present mode other than vsync.
-const PRESENT_MODE_VARIABLE: &str = "PILL_PRESENT_MODE";
 
 // =============================================================================
 // Surface
@@ -223,15 +216,11 @@ impl Surface {
                 detail: "the surface offers no alpha mode to present with".to_owned(),
             }
         })?;
-        // `Fifo` is the one present mode a surface is required to support, and
-        // a mode listed by `Surface::get_capabilities` is not necessarily one
-        // the driver can create: the NVIDIA Vulkan driver on Windows
-        // advertises `Mailbox` and then fails the flip-model swapchain with
-        // "Not enough memory left". A refused mode is retried as `Fifo` below,
-        // so an uncapped mode stays opt-in for a driver known to create one
-        // (`PILL_PRESENT_MODE`, see `requested_present_mode`).
-        let environment_present_mode = requested_present_mode(&surface_capabilities.present_modes);
-        let present_mode = environment_present_mode.unwrap_or(wgpu::PresentMode::Fifo);
+        // `Fifo` is the one present mode a surface is required to support, so
+        // the surface starts with it. A frontend that wants another mode asks
+        // for it after the attach ([`Self::set_present_preference`]), which
+        // falls back to `Fifo` when the driver refuses the mode.
+        let present_mode = wgpu::PresentMode::Fifo;
         let mut surface_configuration = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: color_format,
@@ -243,20 +232,7 @@ impl Surface {
             alpha_mode,
             view_formats: vec![render_format],
         };
-        // A requested mode that the driver refuses falls back to `Fifo` instead
-        // of failing the renderer: the request is a development knob, and vsync
-        // can always be created.
-        if let Err(error) = configure_first(&surface, &device, &mut surface_configuration).await {
-            if surface_configuration.present_mode == wgpu::PresentMode::Fifo {
-                return Err(error);
-            }
-            warn!(
-                target: telemetry_target::RENDERING,
-                "present mode {:?} was refused ({error}); falling back to Fifo", surface_configuration.present_mode
-            );
-            surface_configuration.present_mode = wgpu::PresentMode::Fifo;
-            configure_first(&surface, &device, &mut surface_configuration).await?;
-        }
+        configure_first(&surface, &device, &mut surface_configuration).await?;
         info!(target: telemetry_target::RENDERING, present_mode = ?surface_configuration.present_mode, "present mode chosen");
         Ok((
             Self {
@@ -477,6 +453,65 @@ impl Surface {
         }
     }
 
+    /// Presents the way `present_preference` names from the next frame on.
+    ///
+    /// The mode is used when `adapter` lists it for this surface and the driver
+    /// creates it. A mode listed by `Surface::get_capabilities` is not
+    /// necessarily one the driver can create: the NVIDIA Vulkan driver on
+    /// Windows advertises `Mailbox` and then fails the flip-model swapchain
+    /// with "Not enough memory left". A refused mode is logged and the surface
+    /// keeps the configuration it had, so the request never fails the renderer.
+    pub fn set_present_preference(
+        &mut self,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        present_preference: pill_renderer_api::PresentPreference,
+    ) {
+        // Step 1: Choose the mode the surface lists, or vsync.
+        let available_present_modes = self.surface.get_capabilities(adapter).present_modes;
+        let present_mode = preferred_present_mode(present_preference, &available_present_modes);
+        if present_mode == self.surface_configuration.present_mode {
+            return;
+        }
+        if present_mode == wgpu::PresentMode::Fifo
+            && present_preference != pill_renderer_api::PresentPreference::Vsync
+        {
+            warn!(
+                target: telemetry_target::RENDERING,
+                requested = ?present_preference,
+                available = %available_present_modes
+                    .iter()
+                    .map(|mode| format!("{mode:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "the window does not offer the present mode engine.present_mode asks for; presenting with Fifo"
+            );
+        }
+        // Step 2: Configure the surface with it, and keep the previous
+        // configuration when the driver refuses the mode.
+        let mut candidate_configuration = self.surface_configuration.clone();
+        candidate_configuration.present_mode = present_mode;
+        match configure(&self.surface, device, &mut candidate_configuration) {
+            Ok(()) => {
+                self.surface_configuration = candidate_configuration;
+                info!(target: telemetry_target::RENDERING, present_mode = ?present_mode, "present mode chosen");
+            }
+            Err(error) => {
+                warn!(
+                    target: telemetry_target::RENDERING,
+                    "present mode {present_mode:?} was refused ({error}); keeping {:?}",
+                    self.surface_configuration.present_mode
+                );
+                if let Err(error) = self.reconfigure(device) {
+                    warn!(
+                        target: telemetry_target::RENDERING,
+                        "the surface could not be configured again after a refused present mode: {error}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Reconfigures the surface from its current settings.
     ///
     /// The recovery path for a lost or outdated swapchain: the configuration is
@@ -495,49 +530,6 @@ impl Surface {
 // =============================================================================
 // Free Functions
 // =============================================================================
-
-/// The present mode `PILL_PRESENT_MODE` asks for, when the surface supports
-/// it.
-///
-/// `immediate` presents without waiting, so the picture can tear. `mailbox`
-/// also presents without waiting, but replaces a queued frame instead of
-/// tearing. `fifo` is vsync, and is the default. Returns `None` when the
-/// variable is unset, when it names an unknown mode, and when the surface does
-/// not support the mode it names; both rejections are logged.
-fn requested_present_mode(
-    available_present_modes: &[wgpu::PresentMode],
-) -> Option<wgpu::PresentMode> {
-    let present_mode_variable_text = std::env::var(PRESENT_MODE_VARIABLE).ok()?;
-    let present_mode = match present_mode_variable_text
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "immediate" => wgpu::PresentMode::Immediate,
-        "mailbox" => wgpu::PresentMode::Mailbox,
-        "fifo" => wgpu::PresentMode::Fifo,
-        _ => {
-            warn!(
-                target: telemetry_target::RENDERING,
-                "{PRESENT_MODE_VARIABLE}={present_mode_variable_text} is not a present mode (immediate, mailbox, fifo); using Fifo"
-            );
-            return None;
-        }
-    };
-    if !available_present_modes.contains(&present_mode) {
-        warn!(
-            target: telemetry_target::RENDERING,
-            available = %available_present_modes
-                .iter()
-                .map(|mode| format!("{mode:?}"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            "{PRESENT_MODE_VARIABLE} asked for {present_mode:?}, which this surface does not offer; using Fifo"
-        );
-        return None;
-    }
-    Some(present_mode)
-}
 
 /// The present mode to give a surface that asks for `present_preference`: that
 /// mode when the surface lists it, and vsync otherwise.

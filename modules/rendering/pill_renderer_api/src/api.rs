@@ -29,8 +29,8 @@ use pill_engine::AssetManager;
 
 // Current crate
 use crate::{
-    FrameHandover, RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId,
-    SurfaceOptions,
+    FrameHandover, PresentPreference, RawWindowData, RenderFrame, RenderViewport, RendererError,
+    SurfaceId, SurfaceOptions,
 };
 
 // =============================================================================
@@ -429,6 +429,19 @@ pub trait PillRenderer {
     /// surface starts ready, and the primary surface is paced the same way.
     fn set_surface_ready(&mut self, _id: SurfaceId, _ready: bool) {}
 
+    /// Asks surface `id` to present the way `present` names, from the next
+    /// frame on.
+    ///
+    /// A frontend calls it for the primary surface after the attach, with the
+    /// mode the project's `engine.present_mode` setting names. An extra surface
+    /// takes its mode from the [`SurfaceOptions`] it was attached with, and
+    /// this call changes it later. A mode the surface does not offer, or one
+    /// the driver refuses, presents with vsync instead, and the renderer says
+    /// so. The default ignores it, for a renderer with no swapchain of its own.
+    fn set_surface_present(&mut self, id: SurfaceId, present: PresentPreference) {
+        let _ = (id, present);
+    }
+
     /// Takes every snapshot the GPU has finished since the last call.
     ///
     /// A snapshot is read back a few frames after it was asked, like a preview.
@@ -465,6 +478,22 @@ pub trait PillRenderer {
     /// order.
     fn set_frame_byte_order(&mut self, byte_order: PixelByteOrder) {
         let _ = byte_order;
+    }
+
+    /// Asks a renderer that draws on the processor to draw its display frames
+    /// at `width` by `height` pixels, from the next frame on.
+    ///
+    /// A frontend whose window only shows the frames scaled up calls it after
+    /// the attach, with the size the project's `engine.display_size` setting
+    /// names, so a development run draws at the resolution of the display a
+    /// build ships to. A frontend that drives a display itself does not call
+    /// it: the attach already passed the display's own resolution. A size
+    /// whose buffers cannot be allocated leaves the frames at the size they
+    /// had, and the renderer says so. The default ignores it, which is every
+    /// renderer that presents through a graphics device: it draws at its
+    /// surface's size.
+    fn set_display_frame_size(&mut self, width: u32, height: u32) {
+        let _ = (width, height);
     }
 }
 

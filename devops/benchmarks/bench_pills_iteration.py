@@ -12,7 +12,8 @@ DESCRIPTION
     by default: the headless loop has no frame pacing, so a frame is the
     engine's update work (the curl noise system, the camera, the queries over
     every pill) and nothing else. `--windowed` adds the renderer, uncapped through
-    `PILL_PRESENT_MODE=immediate`, so a frame includes drawing every pill.
+    the `engine.present_mode: immediate` setting the build bakes in, so a frame
+    includes drawing every pill.
 
     What runs is the shipping binary, built by `pill.py build` in a release
     profile: the project is linked in, there is no development
@@ -104,8 +105,13 @@ DEFAULT_PROJECT = repository_relative(ECS_PERFORMANCE_PROJECT_ROOT)
 STARTUP_TIMEOUT_SECONDS = 900.0
 # A Heartbeat window is about three seconds; a missing one means a stall.
 HEARTBEAT_TIMEOUT_SECONDS = 60.0
-# The renderer's switch for timing every GPU pass.
-GPU_PROFILE_ENVIRONMENT_VARIABLE = "PILL_GPU_PROFILE"
+# The settings a windowed build bakes in: an uncapped present mode, and the
+# renderer timing every GPU pass. A shipped binary reads its settings from its
+# build, so these reach the build, not the run.
+WINDOWED_SETTINGS_OVERRIDES = {
+    "PILL__ENGINE__PRESENT_MODE": "immediate",
+    "PILL__ENGINE__GPU_PROFILING": "1",
+}
 # The scope recorder's switch and its span stream.
 SCOPE_PROFILING_ENVIRONMENT_VARIABLE = "PILL__ENGINE__SCOPE_PROFILING__LEVEL"
 SPAN_EXPORT_ENVIRONMENT_VARIABLE = "PILL_SPAN_EXPORT"
@@ -649,8 +655,9 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
     # The shipping build copies its artifacts here instead of into the example.
     artifacts_directory = scratch_directory / "artifacts"
     artifacts_directory.mkdir(parents=True, exist_ok=True)
-    # A windowed run draws uncapped and has the renderer time every GPU pass.
-    extra = {"PILL_PRESENT_MODE": "immediate", GPU_PROFILE_ENVIRONMENT_VARIABLE: "1"} if windowed else {}
+    # A windowed build draws uncapped and has the renderer time every GPU pass
+    # (`WINDOWED_SETTINGS_OVERRIDES`, given to the build below).
+    extra: Dict[str, str] = {}
     if use_metrics:
         export_path.unlink(missing_ok=True)
         extra[EXPORT_ENVIRONMENT_VARIABLE] = str(export_path)
@@ -678,6 +685,7 @@ def run_pills(context: runner.BenchmarkContext, windowed: bool, scratch_name: st
                     arguments.profile,
                     artifacts_directory,
                     echo=context.verbose,
+                    settings_overrides=WINDOWED_SETTINGS_OVERRIDES if windowed else None,
                 )
 
             # A shipping binary has no development host, so no line announces

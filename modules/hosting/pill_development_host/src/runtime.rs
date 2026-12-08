@@ -1591,6 +1591,8 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     // it is silent, so every start says it out loud.
     let switches = crate::switches::HostSwitches::from_settings(&host_config.settings);
     switches.log();
+    // Every watcher started below waits this long for a burst of events.
+    crate::watchers::set_debounce_milliseconds(host_config.settings.watch_debounce_milliseconds());
     // The settings as they stand, and the wrappers they produced: a later edit
     // to either file is compared against these.
     let settings_watch = SettingsWatch {
@@ -1623,6 +1625,12 @@ pub fn setup(host_config: impl Into<HostConfig>) -> Result<DevHost, HostError> {
     runtime
         .engine_mut()
         .set_frame_breakdown(host_config.settings.frame_breakdown());
+    // The `engine` values no module owns: the parallel slice size and GPU
+    // profiling apply now, before the renderer module attaches, and the
+    // present mode and display size wait for that attach.
+    runtime.set_engine_settings(pill_player::EngineSettings::from_resolved(
+        host_config.settings.resolved(),
+    ));
     // The settings' startup scene is queued here, before any artifact loads.
     // The project's entry point takes it between component registration and
     // its own `init`, so a project that seeds its world finds the scene
@@ -2347,7 +2355,7 @@ fn attach_renderer_module<W: RendererWindow>(
     // device, pipelines, surfaces) takes long enough that the splash could not
     // draw during it, so it gets a frame between the two calls.
     crate::startup_progress::tick();
-    let attached_renderer = AttachedRenderer::attach(window, width, height, |window_data| {
+    let mut attached_renderer = AttachedRenderer::attach(window, width, height, |window_data| {
         if renderer_module.slot().is_none() {
             // Already logged by the failed load.
             return Ok(Box::new(pill_renderer_api::HeadlessRenderer));
@@ -2364,6 +2372,9 @@ fn attach_renderer_module<W: RendererWindow>(
             ),
         )
     })?;
+    // The present mode and the display size the project's settings name. The
+    // attached renderer repeats them to the backend each renderer reload builds.
+    attached_renderer.apply_engine_settings(&host.runtime.engine_settings());
     // A renderer now drains the world's debug drawing once a frame, so the
     // drawings a system makes reach the frame instead of piling up.
     if let Some(debug_draw) = host

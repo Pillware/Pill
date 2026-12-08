@@ -65,8 +65,9 @@ partition, console on USB-Serial-JTAG), `s3_xiao` the S3 XIAO (8 MB, a 4 MB app
 and 3 MB of project space, and the PSRAM profile whose second buffer draws whole
 frames rather than bands). The S3 XIAO has two folders: `xiao_esp32s3` leaves its
 PSRAM off and `xiao_esp32s3_psram` turns it on. `s3` builds the first, `s3_psram`
-and `s3_xiao` the second. A new board is a `board:` line plus its own folder;
-`PILL_EMBEDDED_BOARD` set by hand overrides the target for one build.
+and `s3_xiao` the second. A new board is a `board:` line plus its own folder.
+The build sets `PILL_EMBEDDED_BOARD` from the target and ignores a value set
+by hand, so a board left in a shell never builds another board's image.
 
 The bundle lands in the project's `build/<date>/`, or where
 `PILL_ARTIFACTS_DIR` points: `CubeEsp32Rust.elf`, `bootloader.bin`,

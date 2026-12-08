@@ -940,6 +940,18 @@ impl PillRenderer for Renderer {
         }
     }
 
+    fn set_surface_present(
+        &mut self,
+        id: SurfaceId,
+        present: pill_renderer_api::PresentPreference,
+    ) {
+        if let Some(target) = self.surface_targets.get_mut(&id.0) {
+            target
+                .surface
+                .set_present_preference(&self.state.adapter, &self.state.device, present);
+        }
+    }
+
     fn take_snapshot_results(&mut self) -> Vec<pill_renderer_api::editor::SnapshotResult> {
         self.state.snapshot.collect(&self.state.device)
     }
@@ -983,8 +995,8 @@ pub struct State {
     pub(crate) depth_format: wgpu::TextureFormat,
     /// Records the geometry passes and holds the instance buffer they read.
     mesh_drawer: MeshDrawer,
-    /// GPU timestamps and pipeline statistics, when `PILL_GPU_PROFILE` asked
-    /// for them and the device has the features.
+    /// GPU timestamps and pipeline statistics, when `engine.gpu_profiling`
+    /// asked for them and the device has the features.
     gpu_profiler: Option<Profiler>,
     /// Frames rendered since the GPU profiler last logged its numbers.
     frames_since_gpu_report: u32,
@@ -2533,7 +2545,7 @@ fn draw_scene_snapshot(
     Ok(())
 }
 
-/// The GPU profiler `PILL_GPU_PROFILE` asks for, or `None` when it was not
+/// The GPU profiler `engine.gpu_profiling` asks for, or `None` when it was not
 /// asked for or the device lacks the features.
 fn create_gpu_profiler(
     device: &wgpu::Device,
@@ -2549,7 +2561,7 @@ fn create_gpu_profiler(
     {
         pill_core::warn!(
             target: telemetry_target::RENDERING,
-            "PILL_GPU_PROFILE is set, but this device has no timestamp or pipeline statistics queries"
+            "engine.gpu_profiling is on, but this device has no timestamp or pipeline statistics queries"
         );
         return None;
     }

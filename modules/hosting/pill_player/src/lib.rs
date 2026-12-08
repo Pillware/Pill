@@ -36,6 +36,9 @@
 /// the project's display output.
 #[cfg(feature = "display")]
 mod display_rendering;
+/// The `engine` settings a frontend applies itself, because no module owns
+/// them.
+mod engine_settings;
 /// Errors of a windowed runtime.
 #[cfg(feature = "rendering")]
 mod error;
@@ -87,6 +90,10 @@ pub use pill_renderer_api::{
     CameraBinding, CameraComponent, DisplayFrame, PresentPreference, RenderViewport, RendererError,
     SurfaceCameras, SurfaceId, SurfaceOptions,
 };
+
+/// The `engine` settings a frontend applies itself: the present mode, the
+/// display size, GPU profiling and the parallel slice size.
+pub use engine_settings::EngineSettings;
 
 /// Engine start-up, the asset pack a shipped build mounts, the resources and
 /// camera bindings a frame reads, and the frame driver - [`FrameDriver`] and,

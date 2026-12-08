@@ -51,12 +51,13 @@ use pill_core::{info, warn};
 /// editor writes, renames and touches file metadata - and without the wait
 /// each one would start its own rebuild. A burst of them lasts a few
 /// milliseconds, so this wait only has to be longer than that, and it is far
-/// below what a developer would notice. Set `PILL_WATCH_DEBOUNCE_MS` to use a
-/// different value when an editor's save pattern needs more time.
+/// below what a developer would notice. The project's `host.watch_debounce_ms`
+/// setting replaces it when an editor's save pattern needs more time.
 const DEFAULT_DEBOUNCE_MILLISECONDS: u64 = 60;
 
-/// Name of the environment variable that overrides the debounce wait.
-const DEBOUNCE_OVERRIDE_VARIABLE: &str = "PILL_WATCH_DEBOUNCE_MS";
+/// The debounce wait this run uses, in milliseconds. The host sets it from the
+/// project's settings before any watcher starts.
+static DEBOUNCE_MILLISECONDS: AtomicU64 = AtomicU64::new(DEFAULT_DEBOUNCE_MILLISECONDS);
 
 /// Names of build output directories, which are skipped at the top of a
 /// watched tree.
@@ -165,17 +166,16 @@ impl TriggerLog {
 // Free Functions
 // =============================================================================
 
-/// Returns how long a burst of file events is collected into one signal. The
-/// environment variable is read once per process; later calls reuse the value.
+/// Returns how long a burst of file events is collected into one signal.
 pub(crate) fn debounce_duration() -> Duration {
-    static RESOLVED_DEBOUNCE_DURATION: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *RESOLVED_DEBOUNCE_DURATION.get_or_init(|| {
-        let milliseconds = std::env::var(DEBOUNCE_OVERRIDE_VARIABLE)
-            .ok()
-            .and_then(|override_text| override_text.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_DEBOUNCE_MILLISECONDS);
-        Duration::from_millis(milliseconds)
-    })
+    Duration::from_millis(DEBOUNCE_MILLISECONDS.load(Ordering::Relaxed))
+}
+
+/// Sets how long every watcher collects a burst of file events, from the
+/// project's `host.watch_debounce_ms`. The host calls it once at startup,
+/// before the first watcher starts.
+pub(crate) fn set_debounce_milliseconds(milliseconds: u64) {
+    DEBOUNCE_MILLISECONDS.store(milliseconds, Ordering::Relaxed);
 }
 
 /// Whether an event kind is a source change worth rebuilding for.

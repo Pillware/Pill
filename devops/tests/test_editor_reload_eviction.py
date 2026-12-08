@@ -122,7 +122,7 @@ def run_reload_steps(binary: Path) -> None:
         binary=binary,
     )
     session.start(
-        extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"},
+        preferences={"editor.continuous_redraw": True},
         preflight=concurrent_workspace_build_refusal,
     )
     original_source = SCENE_PROJECT_SCENE_RS.read_bytes()

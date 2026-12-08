@@ -164,6 +164,14 @@ pub(crate) const HOST_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::new
         .with_timing(ApplyTiming::Live),
         SettingSpec::new(
             "",
+            "watch_debounce_ms",
+            SettingDefault::Integer(60),
+            "How many milliseconds a burst of file events is collected before it counts \
+             as one change. Raise it when an editor's save arrives in pieces.",
+        )
+        .with_minimum(0.0),
+        SettingSpec::new(
+            "",
             "strict_settings",
             SettingDefault::Bool(false),
             "Whether a settings problem stops the run instead of warning.",
@@ -232,6 +240,38 @@ pub(crate) const ENGINE_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchema::n
             SettingDefault::Text(""),
             "The `.scene` the project starts with, as a path below `res`.",
         ),
+        SettingSpec::new(
+            "",
+            "present_mode",
+            SettingDefault::Text("vsync"),
+            "How the window presents its frames: `vsync`, which waits for the display; \
+             `low_latency`, which replaces a queued frame instead of waiting; or `immediate`, \
+             which presents at once and may tear. A mode the window or its driver refuses \
+             presents with vsync instead.",
+        ),
+        SettingSpec::new(
+            "",
+            "display_size",
+            SettingDefault::List(&[]),
+            "The resolution a renderer that draws on the processor draws at when a window \
+             shows its frames, as `[width, height]`. Empty keeps the renderer's own size. A \
+             build that drives a display itself takes the display's resolution instead.",
+        ),
+        SettingSpec::new(
+            "",
+            "gpu_profiling",
+            SettingDefault::Bool(false),
+            "Whether the renderer times each pass on the graphics device and reports the \
+             timings. Needs a device with timestamp queries.",
+        ),
+        SettingSpec::new(
+            "",
+            "parallel_slice_size",
+            SettingDefault::Integer(0),
+            "How many entities one slice of a parallel query holds. 0 sizes each slice from \
+             the size of the components the query reads.",
+        )
+        .with_minimum(0.0),
         SettingSpec::new(
             "scope_profiling",
             "level",
@@ -684,6 +724,13 @@ impl ProjectSettings {
     /// Whether the asset and shader trees are watched.
     pub(crate) fn assets_hot_reloading(&self) -> bool {
         self.resolved.boolean("host", "assets_hot_reloading", true)
+    }
+
+    /// How many milliseconds the file watchers collect a burst of events
+    /// before reporting it as one change. A negative value counts as zero.
+    pub(crate) fn watch_debounce_milliseconds(&self) -> u64 {
+        let milliseconds = self.resolved.integer("host", "watch_debounce_ms", 60);
+        u64::try_from(milliseconds).unwrap_or(0)
     }
 
     /// The `host.csharp_profile:` value, trimmed: the build profile a C#

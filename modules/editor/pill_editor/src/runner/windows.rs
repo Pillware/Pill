@@ -1188,7 +1188,7 @@ impl EditorWindow {
     /// frames.
     ///
     /// The window-surface posture is never retried: either
-    /// `PILL_EDITOR_NO_OVERLAY` asked for it, or it was already taken as the
+    /// `editor.ui_overlay: false` asked for it, or it was already taken as the
     /// fallback. The composition overlay is the posture that failed, so it is
     /// the one worth another attempt - and it only exists where
     /// DirectComposition does, which is Windows.

@@ -5,7 +5,9 @@
 //!
 //! - Defines the tunable constants for parallel iteration, entity builders,
 //!   queries and allocation profiling.
-//! - Provides `default_entities_per_slice` to size parallel work slices.
+//! - Provides `default_entities_per_slice` to size parallel work slices, and
+//!   holds the slice size a project's `engine.parallel_slice_size` sets
+//!   ([`set_entities_per_slice_override`]).
 //! - Reports the parallel-execution configuration when the engine starts.
 //!
 //! # Design
@@ -23,6 +25,9 @@
 //! it has warmed the pool. The hardware report itself lives in `pill_player`
 //! (its `startup_report` module), which keeps `sysinfo` out of the shared
 //! engine dylib.
+
+// Standard library
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // External crates
 use pill_core::info;
@@ -151,6 +156,10 @@ impl QueryConfig {
 // Free Functions
 // =============================================================================
 
+/// The number of entities one parallel work slice holds when the project set
+/// one, or `0` when the slice size is computed from the query's components.
+static ENTITIES_PER_SLICE_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+
 /// Returns the number of entities in one parallel work slice, scaled down for
 /// components with large rows.
 ///
@@ -158,8 +167,9 @@ impl QueryConfig {
 /// the query. The result falls as that size grows, so each slice carries
 /// roughly the same number of bytes. Without an override the result stays
 /// between `ParallelProcessingConfig::MINIMUM_SLICE_SIZE` (256) and
-/// `ParallelProcessingConfig::DEFAULT_ITERATOR_SLICE_SIZE` (4096). A positive
-/// `ECS_SLICE_SIZE` environment variable replaces the computed value.
+/// `ParallelProcessingConfig::DEFAULT_ITERATOR_SLICE_SIZE` (4096). A slice
+/// size the project set ([`set_entities_per_slice_override`]) replaces the
+/// computed value.
 ///
 /// # Examples
 ///
@@ -172,14 +182,10 @@ impl QueryConfig {
 /// assert!(large_components <= small_components);
 /// ```
 pub fn default_entities_per_slice(bytes_per_entity: usize) -> usize {
-    // Step 1: Use the `ECS_SLICE_SIZE` override when it is set to a positive
-    // number.
-    if let Ok(slice_size_override_text) = std::env::var("ECS_SLICE_SIZE") {
-        if let Ok(override_slice_entity_count) = slice_size_override_text.parse::<usize>() {
-            if override_slice_entity_count > 0 {
-                return override_slice_entity_count;
-            }
-        }
+    // Step 1: Use the slice size the project set, when it set one.
+    let override_slice_entity_count = ENTITIES_PER_SLICE_OVERRIDE.load(Ordering::Relaxed);
+    if override_slice_entity_count > 0 {
+        return override_slice_entity_count;
     }
 
     // Step 2: Otherwise scale the default by the bytes per entity and clamp it
@@ -191,6 +197,24 @@ pub fn default_entities_per_slice(bytes_per_entity: usize) -> usize {
     // cannot divide by zero.
     (default_slice_entity_count * 8 / bytes_per_entity)
         .clamp(minimum_slice_entity_count, default_slice_entity_count)
+}
+
+/// Sets how many entities one parallel work slice holds from now on, as the
+/// project's `engine.parallel_slice_size` asks. `0` goes back to the size
+/// [`default_entities_per_slice`] computes.
+///
+/// A frontend calls it once at startup, before the first frame. The value is
+/// process-wide: the engine core is one shared library, so every module's
+/// queries read the same one.
+pub fn set_entities_per_slice_override(entity_count: usize) {
+    ENTITIES_PER_SLICE_OVERRIDE.store(entity_count, Ordering::Relaxed);
+    if entity_count > 0 {
+        info!(
+            target: telemetry_target::SYSTEM,
+            entities_per_slice = entity_count,
+            "parallel slices hold the number of entities the project set"
+        );
+    }
 }
 
 /// Reports the active parallel-iterator settings through the telemetry stack.

@@ -3,7 +3,8 @@
 //!
 //! # Responsibilities
 //!
-//! - Read the resolution a bundle baked ([`apply`]).
+//! - Read the resolution a bundle baked ([`apply`]), and the `engine` values
+//!   a frontend applies itself ([`baked_engine_settings`]).
 //! - Say what a build starts with, and where each value came from.
 //! - Refuse a value the linked build does not declare when the project asked
 //!   for `host.strict_settings`, and warn about it otherwise.
@@ -32,6 +33,9 @@ use pill_core::telemetry::telemetry_target;
 use pill_core::{info, warn};
 use pill_engine::settings::{unknown_paths, BakedSettings, SettingsOutcome};
 use pill_engine::Engine;
+
+// Current crate
+use crate::EngineSettings;
 
 // =============================================================================
 // Applying
@@ -118,6 +122,19 @@ pub(crate) fn apply(
         }
     }
     Ok(())
+}
+
+/// The `engine` values a frontend applies itself, read from the resolution a
+/// bundle baked.
+///
+/// A build that carries no resolution, or one that does not read, gets the
+/// defaults. [`apply`] reports a resolution that does not read, a moment
+/// later, as the configuration error it is.
+pub(crate) fn baked_engine_settings(baked_settings_json: Option<&str>) -> EngineSettings {
+    baked_settings_json
+        .and_then(|baked_settings_json| BakedSettings::from_json(baked_settings_json).ok())
+        .map(|baked_settings| EngineSettings::from_resolved(&baked_settings.to_resolved()))
+        .unwrap_or_default()
 }
 
 // =============================================================================
