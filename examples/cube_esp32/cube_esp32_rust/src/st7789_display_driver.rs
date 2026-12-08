@@ -5,7 +5,7 @@
 //!
 //! - Start SPI2, the control pins and the display for the board this image was
 //!   built for ([`St7789Display::take`]).
-//! - Register as the project's panel output and put the frames it is handed on
+//! - Register as the project's display output and put the frames it is handed on
 //!   the glass.
 //! - Report the heap the renderer's buffers come from ([`free_heap`]).
 //!
@@ -15,13 +15,13 @@
 //!
 //! - **Queued** (the default): the frame goes to the SPI DMA in a few large
 //!   transfers and `begin_present` returns at once, so the engine draws the next
-//!   frame while the panel receives this one.
+//!   frame while the display receives this one.
 //! - **Blocking**: the same transfers waited for one by one, for a bus without
 //!   DMA or memory the DMA cannot read.
 //! - **Swapped**: a frame in the wrong byte order is copied a pixel at a time
 //!   into the staging buffer, bytes swapped, and sent from there.
 //!
-//! The constants below say which one a board uses. Another panel or chip changes
+//! The constants below say which one a board uses. Another display or chip changes
 //! them, never the renderer.
 //!
 //! The file exists only in the device build (`target_os = "espidf"`); a desktop
@@ -37,7 +37,7 @@
 //!
 //! **ESP32-C6-DevKitC-1-N8** (the default), by GPIO:
 //!
-//! | Panel | ESP32-C6 | Role                 |
+//! | Display | ESP32-C6 | Role                 |
 //! | ----- | -------- | -------------------- |
 //! | VCC   | 3V3      | Power                |
 //! | GND   | GND      | Ground               |
@@ -48,11 +48,11 @@
 //! | RST   | GPIO 8   | Reset                |
 //! | BL    | GPIO 5   | Backlight            |
 //!
-//! **Both XIAO boards** use the same six `D` pads. On each of them the panel's
+//! **Both XIAO boards** use the same six `D` pads. On each of them the display's
 //! clock and data land on UART0's pins, so that board's image puts its console
 //! on USB-Serial-JTAG instead:
 //!
-//! | Panel | XIAO | ESP32-C6 | ESP32-S3 | Role                 |
+//! | Display | XIAO | ESP32-C6 | ESP32-S3 | Role                 |
 //! | ----- | ---- | -------- | -------- | -------------------- |
 //! | VCC   | 3V3  | —        | —        | Power                |
 //! | GND   | GND  | —        | —        | Ground               |
@@ -78,13 +78,13 @@ use esp_idf_hal::sys::{
     spi_transaction_t__bindgen_ty_1, EspError,
 };
 use esp_idf_hal::units::Hertz;
-use pill_rendering::{PanelFrame, PanelOutput, PixelByteOrder};
+use pill_rendering::{DisplayFrame, DisplayOutput, PixelByteOrder};
 
 // =============================================================================
-// Settings: what another panel, bus or chip may need changed
+// Settings: what another display, bus or chip may need changed
 // =============================================================================
 
-/// The order the panel reads each pixel's two bytes in. The renderer stores its
+/// The order the display reads each pixel's two bytes in. The renderer stores its
 /// pixels in this order, so a frame needs no copy.
 ///
 /// `HighByteFirst` is the ST7789's own order and works with every module.
@@ -93,7 +93,7 @@ use pill_rendering::{PanelFrame, PanelOutput, PixelByteOrder};
 /// on it over SPI.
 pub const DISPLAY_BYTE_ORDER: PixelByteOrder = PixelByteOrder::HighByteFirst;
 
-/// How a frame is sent to the panel.
+/// How a frame is sent to the display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentMode {
     /// Every transfer is waited for, so the frame is on the glass before the
@@ -106,10 +106,10 @@ pub enum PresentMode {
     Queued,
 }
 
-/// How this panel sends its frames.
+/// How this display sends its frames.
 ///
 /// The S3 XIAO sends blocking: its renderer allocates frames in PSRAM, which the
-/// SPI DMA cannot read - it transfers zeros and the panel stays dark.
+/// SPI DMA cannot read - it transfers zeros and the display stays dark.
 #[cfg(not(board_xiao_s3))]
 pub const PRESENT_MODE: PresentMode = PresentMode::Queued;
 #[cfg(board_xiao_s3)]
@@ -120,7 +120,7 @@ pub const PRESENT_MODE: PresentMode = PresentMode::Blocking;
 const SPI_CLOCK_HERTZ: u32 = 64_000_000;
 
 /// 20 MHz on the XIAO ESP32C6, whose bus pins go through the GPIO matrix. 40 MHz
-/// there corrupted the start-up sequence and left the panel backlit and blank.
+/// there corrupted the start-up sequence and left the display backlit and blank.
 ///
 /// A frame is 134,400 bytes, about 54 ms on the wire here; that transfer sets
 /// the frame rate, drawing costs 6 ms. Raise it in steps and watch for a blank
@@ -130,7 +130,7 @@ const SPI_CLOCK_HERTZ: u32 = 20_000_000;
 
 /// 10 MHz on the XIAO ESP32S3, whose clock pin is D6/GPIO 43 and so also goes
 /// through the GPIO matrix. Raise it in steps; too fast a clock corrupts the
-/// start-up sequence and leaves the panel backlit and empty.
+/// start-up sequence and leaves the display backlit and empty.
 #[cfg(board_xiao_s3)]
 const SPI_CLOCK_HERTZ: u32 = 10_000_000;
 
@@ -156,19 +156,19 @@ const STAGING_BYTES: usize = 4096;
 // The display's geometry and commands
 // =============================================================================
 
-/// The panel's width in pixels.
+/// The display's width in pixels.
 pub const DISPLAY_WIDTH: u32 = 240;
 
-/// The panel's height in pixels.
+/// The display's height in pixels.
 pub const DISPLAY_HEIGHT: u32 = 280;
 
-/// The first controller column on the glass; this panel shows all 240.
+/// The first controller column on the glass; this display shows all 240.
 const COLUMN_OFFSET: u16 = 0;
 
 /// The first controller row on the glass, out of the controller's 320.
 const ROW_OFFSET: u16 = 20;
 
-/// Frames between two failure reports, so a dead panel does not flood the log.
+/// Frames between two failure reports, so a dead display does not flood the log.
 const FAILURE_REPORT_FRAMES: u32 = 300;
 
 // The ST7789 commands this driver sends, by their datasheet names.
@@ -177,7 +177,7 @@ const FAILURE_REPORT_FRAMES: u32 = 300;
 const SOFTWARE_RESET: u8 = 0x01;
 /// SLPOUT: leaves sleep mode.
 const SLEEP_OUT: u8 = 0x11;
-/// NORON: normal display mode, the whole panel active.
+/// NORON: normal display mode, the whole display active.
 const NORMAL_MODE_ON: u8 = 0x13;
 /// INVON: inverts every pixel, which IPS glass needs for true colours.
 const INVERSION_ON: u8 = 0x21;
@@ -201,7 +201,7 @@ const PORTRAIT_RGB: u8 = 0x00;
 /// COLMOD value: 16-bit RGB565 pixels.
 const RGB565: u8 = 0x55;
 /// RAMCTRL values: the reset defaults (`0x00`, `0xF0`) with ENDIAN set, so the
-/// panel reads each pixel's low byte first.
+/// display reads each pixel's low byte first.
 const RAM_CONTROL_LOW_BYTE_FIRST: [u8; 2] = [0x00, 0xF8];
 
 // =============================================================================
@@ -261,12 +261,12 @@ impl TransferQueue {
 
 /// A 240x280 ST7789 on SPI2, with its command/data, reset and backlight pins.
 pub struct St7789Display {
-    /// The panel on the SPI bus; the driver toggles chip select per
+    /// The display on the SPI bus; the driver toggles chip select per
     /// transfer.
     spi: SpiDeviceDriver<'static, SpiDriver<'static>>,
     /// Low while a command byte is sent, high while data is.
     data_command: PinDriver<'static, AnyOutputPin, Output>,
-    /// Held high once the panel is reset; kept so it stays driven.
+    /// Held high once the display is reset; kept so it stays driven.
     _reset: PinDriver<'static, AnyOutputPin, Output>,
     /// Held high to keep the backlight on; kept so it stays driven.
     _backlight: PinDriver<'static, AnyOutputPin, Output>,
@@ -286,13 +286,13 @@ pub struct St7789Display {
 }
 
 impl St7789Display {
-    /// Takes the peripherals, starts the SPI bus and the panel, and turns the
+    /// Takes the peripherals, starts the SPI bus and the display, and turns the
     /// backlight on.
     ///
     /// # Errors
     ///
     /// Returns the ESP-IDF error when the peripherals were taken, or a pin or the
-    /// bus cannot be configured. An absent panel does not fail: SPI writes are
+    /// bus cannot be configured. An absent display does not fail: SPI writes are
     /// not acknowledged.
     pub fn take() -> Result<Self, EspError> {
         // Step 1: the bus and this board's pins; `build.rs` picked one wiring.
@@ -384,7 +384,7 @@ impl St7789Display {
     }
 
     /// Blinks the backlight `count` times and leaves it on - the one output whose
-    /// effect is visible without the panel cooperating, so it shows whether this
+    /// effect is visible without the display cooperating, so it shows whether this
     /// driver's pin writes reach the board.
     ///
     /// # Errors
@@ -400,7 +400,7 @@ impl St7789Display {
         Ok(())
     }
 
-    /// Fills the panel with one RGB565 colour, without the renderer: the bluntest
+    /// Fills the display with one RGB565 colour, without the renderer: the bluntest
     /// wiring check. The colour means the lines work, garbage means the bytes
     /// arrive but are framed wrongly, nothing means they do not arrive.
     /// `0xF800` is red, `0x07E0` green, `0x001F` blue.
@@ -509,18 +509,18 @@ impl St7789Display {
         self.data_command.set_high()
     }
 
-    /// Sends a frame already in the panel's byte order, copying it through the
+    /// Sends a frame already in the display's byte order, copying it through the
     /// staging buffer and waiting for each write.
     ///
     /// The copy is what makes it safe: the SPI DMA cannot read a frame allocated
-    /// in PSRAM - it sends zeros and the panel stays dark - while the staging
+    /// in PSRAM - it sends zeros and the display stays dark - while the staging
     /// buffer stays in internal RAM.
     ///
     /// # Errors
     ///
     /// Returns the ESP-IDF error of the first write that failed; the rest of
     /// the frame is not sent.
-    fn send_frame_blocking(&mut self, frame: PanelFrame<'_>) -> Result<(), EspError> {
+    fn send_frame_blocking(&mut self, frame: DisplayFrame<'_>) -> Result<(), EspError> {
         self.start_memory_write(frame.first_row, frame.height)?;
         if self.staging.is_empty() {
             self.staging = vec![0; STAGING_BYTES / 4];
@@ -534,7 +534,7 @@ impl St7789Display {
         Ok(())
     }
 
-    /// Queues a frame already in the panel's byte order for DMA, straight from
+    /// Queues a frame already in the display's byte order for DMA, straight from
     /// its memory, and returns without waiting.
     ///
     /// If the driver refuses a transfer, the queued ones are waited for, the rest
@@ -549,7 +549,7 @@ impl St7789Display {
     ///
     /// `pixels` stays allocated and unchanged until
     /// [`Self::collect_transfers`] has returned.
-    unsafe fn queue_frame(&mut self, frame: PanelFrame<'_>) -> Result<(), EspError> {
+    unsafe fn queue_frame(&mut self, frame: DisplayFrame<'_>) -> Result<(), EspError> {
         self.start_memory_write(frame.first_row, frame.height)?;
         let bytes: &[u8] = bytemuck::cast_slice(frame.pixels);
         let mut transfers = bytes.chunks(self.transfer_bytes);
@@ -580,7 +580,7 @@ impl St7789Display {
     ///
     /// Returns the ESP-IDF error of the first write that failed; the rest of
     /// the frame is not sent.
-    fn send_frame_swapped(&mut self, frame: PanelFrame<'_>) -> Result<(), EspError> {
+    fn send_frame_swapped(&mut self, frame: DisplayFrame<'_>) -> Result<(), EspError> {
         self.start_memory_write(frame.first_row, frame.height)?;
         if self.staging.is_empty() {
             self.staging = vec![0; STAGING_BYTES / 4];
@@ -680,7 +680,7 @@ impl St7789Display {
     }
 }
 
-impl PanelOutput for St7789Display {
+impl DisplayOutput for St7789Display {
     fn size(&self) -> (u32, u32) {
         (DISPLAY_WIDTH, DISPLAY_HEIGHT)
     }
@@ -689,14 +689,14 @@ impl PanelOutput for St7789Display {
         DISPLAY_BYTE_ORDER
     }
 
-    fn present(&mut self, frame: PanelFrame<'_>) {
+    fn present(&mut self, frame: DisplayFrame<'_>) {
         // SAFETY: `frame` is borrowed for this whole call, and its transfers
         // are collected before the call returns.
         unsafe { self.begin_present(frame) };
         self.finish_present();
     }
 
-    unsafe fn begin_present(&mut self, frame: PanelFrame<'_>) {
+    unsafe fn begin_present(&mut self, frame: DisplayFrame<'_>) {
         // Step 1: a frame of another width, or rows off the glass, is refused.
         if frame.width != DISPLAY_WIDTH
             || frame.height == 0

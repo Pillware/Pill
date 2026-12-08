@@ -1,4 +1,4 @@
-//! Drawing the frame's UI into the panel.
+//! Drawing the frame's UI into the display.
 //!
 //! # Responsibilities
 //!
@@ -13,9 +13,9 @@
 //!
 //! The lists are plain data from `pill_ui_frame`, the same lists the GPU
 //! renderer paints, so a game builds its UI once and either renderer draws it.
-//! The list's positions are in logical pixels. They are mapped onto the panel
-//! with one factor per surface, `scale_factor * panel_width / window_width`,
-//! so a layout built for a window keeps its shape on a 240-pixel panel, only
+//! The list's positions are in logical pixels. They are mapped onto the display
+//! with one factor per surface, `scale_factor * display_width / window_width`,
+//! so a layout built for a window keeps its shape on a 240-pixel display, only
 //! smaller.
 //!
 //! The cache keeps each texture as the shared [`Arc`] the producer built, and
@@ -106,7 +106,7 @@ impl CachedUiTexture {
 // UiRasterizer
 // =============================================================================
 
-/// Draws the frame's UI draw lists into the panel.
+/// Draws the frame's UI draw lists into the display.
 #[derive(Default)]
 pub struct UiRasterizer {
     /// The textures the draw lists sample.
@@ -159,7 +159,7 @@ impl UiRasterizer {
     /// Draws one surface's list into `framebuffer`.
     ///
     /// `window_size` is the surface's size in physical pixels, which is what
-    /// turns the list's logical pixels into panel pixels; only its width is
+    /// turns the list's logical pixels into display pixels; only its width is
     /// read, since one scale is used on both axes. Returns whether any pixel
     /// reached the framebuffer.
     pub fn render(
@@ -267,12 +267,12 @@ impl UiRasterizer {
 // ScreenVertex
 // =============================================================================
 
-/// One UI triangle corner in panel pixels.
+/// One UI triangle corner in display pixels.
 #[derive(Clone, Copy)]
 struct ScreenVertex {
-    /// Horizontal position in panel pixels.
+    /// Horizontal position in display pixels.
     x: f32,
-    /// Vertical position in panel pixels, growing down.
+    /// Vertical position in display pixels, growing down.
     y: f32,
     /// Texture coordinate across the image, 0 at the left edge.
     u: f32,
@@ -288,7 +288,7 @@ struct ScreenVertex {
 
 /// Fills one UI triangle, blended over the framebuffer and cut to `clip_rect`.
 ///
-/// `clip_rect` is `[min_x, min_y, max_x, max_y]` in panel pixels. UI geometry
+/// `clip_rect` is `[min_x, min_y, max_x, max_y]` in display pixels. UI geometry
 /// is flat, so the vertex values interpolate in screen space with no
 /// perspective division. Returns whether any pixel was written.
 fn rasterize_ui_triangle(
@@ -309,7 +309,7 @@ fn rasterize_ui_triangle(
     }
     let [first, second, third] = screen_triangle;
 
-    // Step 2: Find the box of pixels the triangle, the clip and the panel all
+    // Step 2: Find the box of pixels the triangle, the clip and the display all
     // allow.
     let minimum_x = first
         .x
@@ -353,7 +353,7 @@ fn rasterize_ui_triangle(
             }
 
             // Step 3: Mix the sampled texel with the vertex colour and blend
-            // the result over the panel.
+            // the result over the display.
             let u = weight_first * first.u + weight_second * second.u + weight_third * third.u;
             let v = weight_first * first.v + weight_second * second.v + weight_third * third.v;
             let mut texel = texture.sample(u, v);
@@ -546,7 +546,7 @@ mod tests {
         );
     }
 
-    /// The texture the list samples decides the colour on the panel: the left
+    /// The texture the list samples decides the colour on the display: the left
     /// half of a two-coloured image draws red, the right half green.
     #[test]
     fn a_textured_quad_samples_the_cached_image() {

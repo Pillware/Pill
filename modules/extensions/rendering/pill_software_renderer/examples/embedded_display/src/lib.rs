@@ -1,5 +1,5 @@
 //! The software renderer's proof project: a textured quad, a light, a UI panel
-//! and debug lines, drawn on the processor at panel resolution.
+//! and debug lines, drawn on the processor at display resolution.
 //!
 //! # Responsibilities
 //!
@@ -7,7 +7,7 @@
 //!   that looks straight at them.
 //! - Publish a small UI panel into the world's UI slot and draw two debug lines
 //!   every update.
-//! - Report `[embedded_panel] ready` once the scene exists, so a headless run
+//! - Report `[embedded_display] ready` once the scene exists, so a headless run
 //!   can be checked without a window.
 //!
 //! # Design
@@ -45,7 +45,7 @@ use pill_ui_frame::{
 /// Where the camera stands: on `+Z`, looking down `-Z` at the quad.
 const CAMERA_TRANSLATION: [f32; 3] = [0.0, 0.0, 3.0];
 
-/// The green bar's rectangle: near the top edge, across most of the panel.
+/// The green bar's rectangle: near the top edge, across most of the display.
 const PANEL_BAR: ([f32; 2], [f32; 2]) = ([20.0, 16.0], [220.0, 40.0]);
 
 // =============================================================================
@@ -69,11 +69,11 @@ pub fn init(engine: &mut Engine) -> u32 {
 pub fn register(engine: &mut Engine) -> u32 {
     match build_scene(engine.world_mut()) {
         Ok(()) => {
-            pill_engine::tracing::info!("[embedded_panel] ready panel=240x240");
+            pill_engine::tracing::info!("[embedded_display] ready display=240x240");
             0
         }
         Err(error) => {
-            pill_engine::tracing::error!("[embedded_panel] scene not built: {error}");
+            pill_engine::tracing::error!("[embedded_display] scene not built: {error}");
             1
         }
     }
@@ -87,7 +87,7 @@ pub fn register(engine: &mut Engine) -> u32 {
 ///
 /// The frame is rebuilt each update because the renderer drains the slot every
 /// frame. It is two quads: the bar and a lighter block inside it.
-#[system(name = "embedded_panel_ui")]
+#[system(name = "embedded_display_ui")]
 fn publish_ui(mut slot: ResMut<UiFrameSlot>) -> Result<(), SystemError> {
     let Some(mut ui_frame_slot) = slot.get_mut() else {
         return Ok(());
@@ -97,7 +97,7 @@ fn publish_ui(mut slot: ResMut<UiFrameSlot>) -> Result<(), SystemError> {
 }
 
 /// Draws the example's debug lines again every update.
-#[system(name = "embedded_panel_debug")]
+#[system(name = "embedded_display_debug")]
 fn draw_debug(mut debug_draw: ResMut<DebugDraw>) -> Result<(), SystemError> {
     if let Some(mut debug_draw) = debug_draw.get_mut() {
         debug_draw.line(
@@ -223,7 +223,7 @@ fn build_quad_assets(
         .map_err(|error| error.to_string())?;
 
     // Step 2: The quad is 2.8 world units on a side, which nearly fills the
-    // camera's 60-degree view at its distance, so it covers most of the panel.
+    // camera's 60-degree view at its distance, so it covers most of the display.
     let corner = |x: f32, y: f32, u: f32| MeshVertex {
         position: [x, y, 0.0],
         texture_coordinates: [u, 0.0],

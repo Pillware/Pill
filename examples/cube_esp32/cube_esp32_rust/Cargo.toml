@@ -11,25 +11,25 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 # Draw a rotating cube with the linked renderer and send every frame to a
-# 240x280 ST7789 panel over SPI (`src/lib.rs` draws it,
+# 240x280 ST7789 display over SPI (`src/lib.rs` draws it,
 # `src/st7789_display_driver.rs` puts it on the glass). Every device target
-# drives a panel; a desktop build compiles the scene and nothing shows it.
+# drives a display; a desktop build compiles the scene and nothing shows it.
 # `pill.py build --features rendering` turns this on together with the
 # embedded frontend's own `rendering` feature.
 rendering = ["dep:pill_rendering", "dep:glam", "dep:bytemuck", "dep:esp-idf-hal"]
 
 [dependencies]
 pill_engine = { path = "../../../modules/engine/pill_engine" }
-# The renderer's data only - components, assets and the panel output contract.
+# The renderer's data only - components, assets and the display output contract.
 # The renderer is the frontend's; `default-features = false`, as for every
 # extension, keeps the data crate's module exports out of this project.
 pill_rendering = { path = "../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false, optional = true }
 # The cube's rotation.
 glam = { version = "0.33", optional = true }
-# A view of the panel's word-aligned staging buffer as bytes, without `unsafe`.
+# A view of the display's word-aligned staging buffer as bytes, without `unsafe`.
 bytemuck = { version = "1", optional = true }
 
-# The ESP32-C6's SPI bus and pins, for the panel. The device's own SDK crate, so
+# The ESP32-C6's SPI bus and pins, for the display. The device's own SDK crate, so
 # only the device build resolves it.
 [target.'cfg(target_os = "espidf")'.dependencies]
 esp-idf-hal = { version = "0.44", optional = true }

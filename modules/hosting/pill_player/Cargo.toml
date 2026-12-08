@@ -41,9 +41,9 @@ metrics = { version = "0.24", optional = true }
 # Without it the player names no renderer attach path at all.
 rendering = []
 # A windowless runtime: a renderer that draws into its own pixel buffer,
-# attached with no window, its frames handed to the panel output the project
+# attached with no window, its frames handed to the display output the project
 # registered. What a board's frontend uses; it compiles no window code.
-panel = []
+display = []
 # Route profiling spans to Tracy through the shared telemetry stack.
 profiling = ["pill_engine/profiling", "pill_core/tracy"]
 # Investigative fine-grained profiling zones.

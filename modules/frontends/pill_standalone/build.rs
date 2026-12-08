@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Stage the std dylib through the shared `frontends/build_support` staging
-//!   code.
+//!   code, for a development build only.
 //! - Refuse a non-debug build that enables `development`.
 //! - Leave a staging failure as a `cargo:warning`, so the build still finishes.
 //!
@@ -17,6 +17,8 @@
 //! executable. Without it Windows fails the start with `STATUS_DLL_NOT_FOUND`;
 //! on Unix the `$ORIGIN` run path finds the staged copy. A cross build stages
 //! nothing, because the executable then imports the target toolchain's dylib.
+//! A shipping build stages nothing either: it links the standard library into
+//! the executable, so a staged copy would only be an unused file beside it.
 //!
 //! Only `debug` may carry `development`: every release profile is a shipping
 //! build, which links the standard library into the binary. A dev-lineage
@@ -42,6 +44,9 @@ fn main() {
         );
     }
 
-    // Step 2: copy the toolchain's std dylib next to the built executable.
-    stage_std_dylib::stage();
+    // Step 2: copy the toolchain's std dylib next to the built executable,
+    // which only a development build imports.
+    if development_enabled {
+        stage_std_dylib::stage();
+    }
 }

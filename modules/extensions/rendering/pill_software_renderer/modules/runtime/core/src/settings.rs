@@ -64,7 +64,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             "",
             "max_resolution",
             SettingDefault::List(&[]),
-            "The largest surface the renderer draws, as `[width, height]`. Empty takes the panel's own size.",
+            "The largest surface the renderer draws, as `[width, height]`. Empty takes the display's own size.",
         )
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(
@@ -92,7 +92,7 @@ pub const SOFTWARE_RENDERER_SETTINGS: ModuleSettingsSchema = ModuleSettingsSchem
             "",
             "double_buffering",
             SettingDefault::Text("unavailable"),
-            "How the panel is fed: `psram_framebuffer` for a second whole frame, `internal_strips` for staging bands, or `unavailable`.",
+            "How the display is fed: `psram_framebuffer` for a second whole frame, `internal_strips` for staging bands, or `unavailable`.",
         )
         .with_timing(pill_engine::ApplyTiming::Build),
         SettingSpec::new(

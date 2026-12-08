@@ -59,7 +59,7 @@
 #   `modules/` because a host build cannot resolve its SDK. The profile defaults
 #   to `release-embedded` (`panic = "abort"`, defined by that workspace), std is
 #   built from source with the espup `esp` toolchain, the linked ELF is the
-#   artifact, and the host's DLL sidecars and PE size report do not apply.
+#   artifact, and the PE size report does not apply.
 #   Cargo's target directory moves to a short top-level path
 #   (`PILL_EMBEDDED_TARGET_DIR`, `<drive>:\p` by default) because `esp-idf-sys`
 #   refuses an output directory longer than 88 characters on Windows; the
@@ -73,8 +73,9 @@
 #   Every other board (`xiao_esp32c6`, `xiao_esp32s3`, `xiao_esp32s3_psram`) adds
 #   what it changes over them and carries its own partition layout. A build
 #   names its board with `device.board` in
-#   `build_target_overrides.embedded`, and `PILL_EMBEDDED_BOARD` names one for a
-#   build with no target or overrides the target's.
+#   `build_target_overrides.embedded`, and `PILL_EMBEDDED_BOARD` overrides the
+#   target's board for one build. An embedded target that names no board is
+#   refused: without a board there is no triple to build for.
 #
 #   A shipping host build also writes the third-party license notices into
 #   `licenses/` beside the binary (devops/tools/generate_third_party_licenses.py:
@@ -106,7 +107,7 @@
 #                              For a managed C# project, the configuration
 #                              the managed side is built in: `release`
 #                              (`Release`, the default) or `debug` (`Debug`)
-#          --analyze_size      After a successful shipping build, print a
+#          --analyze-size      After a successful shipping build, print a
 #                              detailed size analysis of the executable: the
 #                              PE section layout (always), then per-crate and
 #                              top-function attribution via cargo-bloat when
@@ -117,8 +118,8 @@
 #                              `pill_embedded`'s workspace through the `esp`
 #                              toolchain with `-Zbuild-std=std,panic_abort`, the
 #                              profile defaults to `release-embedded`, the
-#                              linked ELF is copied instead of the host binary
-#                              and its DLL sidecars, and a C# project or
+#                              linked ELF is copied instead of the host binary,
+#                              and a C# project or
 #                              `--csharp-aot` is refused (no CLR on the board).
 #          --csharp-aot        For a managed C# project, ship the NativeAOT
 #                              posture: `dotnet publish -p:PublishAot=true`
@@ -174,8 +175,8 @@ if hasattr(sys.stdout, "reconfigure"):
 # a debugger attaches or a crash dump is symbolicated, and import/export
 # libraries only matter when other code links against the DLL by name. They
 # are safe to drop because every shipping build regenerates them from source;
-# deleting them keeps the bundle to just the shipping binary, the std
-# sidecars, and (for C# projects) the managed assemblies. Keep this True for
+# deleting them keeps the bundle to just the shipping binary and (for C#
+# projects) the managed assemblies. Keep this True for
 # a lean artifact folder; set it False to preserve full debugging support in
 # the shipped output (e.g. when collecting a symbolicated crash dump from a
 # customer machine).
@@ -184,6 +185,10 @@ REMOVE_MISC_ARTIFACTS = True
 # File extensions a shipped bundle never needs at runtime (see the constant
 # above). Matched case-insensitively against the copied artifact names.
 MISC_ARTIFACT_SUFFIXES = (".pdb", ".exp", ".lib")
+
+# The flag that asks for the size analysis after a shipping build. `pill.py`
+# forwards it unchanged, so both spell it the same way.
+ANALYZE_SIZE_FLAG = "--analyze-size"
 
 # The `pill_standalone` feature that selects the shipping posture: the runtime
 # and the generated bundle, and no development host.
@@ -243,6 +248,15 @@ ARTIFACTS_DIR_ENV = "PILL_ARTIFACTS_DIR"
 # spells them. A `--target` value that starts with one of these names a build
 # rather than a triple.
 BUILD_FRONTENDS = ("standalone", "web", "embedded")
+
+# The frontend whose build targets make an image for a board.
+EMBEDDED_FRONTEND = "embedded"
+
+# A desktop shipping build on a Windows MSVC host links the C runtime into the
+# executable, so the shipped program does not need the Visual C++
+# Redistributable (see `shipping_rustflags`).
+WINDOWS_MSVC_TRIPLE_SUFFIX = "-windows-msvc"
+STATIC_C_RUNTIME_RUSTFLAGS = "-C target-feature=+crt-static"
 
 # The chip each embedded triple builds for lives in the board's own
 # `board.yaml`: `riscv32imac-esp-espidf` fits the ESP32-H2, -C5 and -C6, so
@@ -400,8 +414,9 @@ EMBEDDED_FLASH_BINARIES = ("bootloader.bin", "partition-table.bin")
 EMBEDDED_SIZE_BUDGET = {"flash_bytes": 1_800_000, "ram_bytes": 100_000}
 
 # How much of the factory app partition the flash budget allows the image to
-# use. The rest is slack the partition needs at flash time (segment padding,
-# the image header) and room to grow on the board.
+# use when the build target's `device.flash_use_limit_percent` sets nothing.
+# The rest is slack the partition needs at flash time (segment padding, the
+# image header) and room to grow on the board.
 EMBEDDED_FLASH_BUDGET_PERCENT = 90
 
 # A partition-table entry is magic (2 bytes), type, subtype, offset, size, label
@@ -789,16 +804,18 @@ def copy_shipping_artifacts(
     target: Optional[str] = None,
     partition_csv: Optional[Path] = None,
 ) -> list:
-    """Copies the built shipping binary and its sidecars into a dated directory.
+    """Copies the built shipping binary into a dated directory.
 
-    The binary and PDB are renamed to the project's `build_binary_name`;
-    sidecars keep theirs. Cargo writes each release profile into a directory
+    The binary and PDB are renamed to the project's `build_binary_name`.
+    A shipping build links the standard library into the binary, so the
+    std dylib a development build needs is never copied. Cargo writes each
+    release profile into a directory
     of its own name (`release`, `release-fast`, `release-with-debug`), so the
     profile picks where to look, and a cross target adds a directory named
     after the triple. A cross build ships the ELF and the flash layout ESP-IDF
     generated beside it - its bootloader, its partition table and, when given,
-    the CSV behind that table - because the host's `std-*.dll` sidecars are a
-    Windows convention and a bare board needs the layout to boot at all.
+    the CSV behind that table - because a bare board needs the layout to boot
+    at all.
     Returns the names copied (empty when the build produced nothing to copy).
     """
     release_directory = target_directory / profile_name
@@ -826,8 +843,6 @@ def copy_shipping_artifacts(
         f"{build_binary_name}{extension}",
     )
     copy_renamed(release_directory / "pill_standalone.pdb", f"{build_binary_name}.pdb")
-    for sidecar in sorted(release_directory.glob("std-*.dll")):
-        copy_renamed(sidecar, sidecar.name)
     return copied
 
 
@@ -1084,7 +1099,7 @@ def render_tree_lines(root_label: str, branches: list) -> list:
 
 
 # =============================================================================
-# Artifact size analysis (--analyze_size)
+# Artifact size analysis (--analyze-size)
 # =============================================================================
 
 # Crate families for the size report's grouping, matched against cargo bloat's
@@ -1158,16 +1173,21 @@ def read_pe_sections(executable: Path) -> list:
 
 
 def run_cargo_bloat_json(
-    workspace_directory: Path, target_directory: Path, features: list, extra: list
+    workspace_directory: Path,
+    target_directory: Path,
+    features: list,
+    extra: list,
+    rustflags: str,
 ) -> tuple:
     """Runs `cargo bloat` with JSON output and returns (data, error).
 
-    RUSTFLAGS is cleared exactly as for the build itself, otherwise the
-    internal `cargo build` fails on `-C prefer-dynamic` with fat LTO. Returns
+    `rustflags` is the build's own `RUSTFLAGS`: otherwise the internal
+    `cargo build` fails on `-C prefer-dynamic` with fat LTO, or rebuilds
+    every crate in the shared target directory with other flags. Returns
     (None, message) when cargo bloat is missing, its build fails, or its
     output is not JSON.
     """
-    environment = dict(os.environ, RUSTFLAGS="")
+    environment = dict(os.environ, RUSTFLAGS=rustflags)
     command = [
         "cargo",
         "bloat",
@@ -1266,6 +1286,7 @@ def analyze_artifact_size(
     workspace_directory: Path,
     target_directory: Path,
     features: list,
+    rustflags: str,
 ) -> None:
     """Prints the detailed size analysis of a built executable.
 
@@ -1316,6 +1337,7 @@ def analyze_artifact_size(
         target_directory,
         features,
         ["--crates", "--split-std", "-n", "0", "--message-format", "json"],
+        rustflags,
     )
     if crates_data is None:
         print()
@@ -1340,6 +1362,7 @@ def analyze_artifact_size(
         target_directory,
         features,
         ["-n", "20", "--message-format", "json"],
+        rustflags,
     )
     if functions_data is not None:
         function_items = functions_data.get("functions") or []
@@ -1385,6 +1408,9 @@ class BuildRequest:
     # The board the selected build names, or None for a build that has no
     # profile to check: a host build draws with no board's limits.
     board: Optional[str] = None
+    # How much of the board's factory app partition the image may fill, from
+    # the target's `device.flash_use_limit_percent`; 90 when it sets none.
+    flash_use_limit_percent: int = EMBEDDED_FLASH_BUDGET_PERCENT
     # The C# build profile (`debug` or `release`) and the MSBuild configuration
     # it builds; only a C# project's build reads them.
     csharp_profile: str = DEFAULT_SHIPPING_CSHARP_PROFILE
@@ -1409,8 +1435,8 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         raise BuildRequestError(f"no workspace at {workspace_directory}")
 
     arguments = list(argv)
-    analyze_size = "--analyze_size" in arguments
-    arguments = [argument for argument in arguments if argument != "--analyze_size"]
+    analyze_size = ANALYZE_SIZE_FLAG in arguments
+    arguments = [argument for argument in arguments if argument != ANALYZE_SIZE_FLAG]
     aot = "--csharp-aot" in arguments
     arguments = [argument for argument in arguments if argument != "--csharp-aot"]
     csharp_profile_requested, csharp_profile, arguments = extract_csharp_profile(arguments)
@@ -1441,12 +1467,28 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
     # and chip it is.
     build_target_name = ""
     build_target_board: Optional[str] = None
+    flash_use_limit_percent = EMBEDDED_FLASH_BUDGET_PERCENT
     if target and project_root is not None and names_a_build_target(target):
         selected = resolved_build_target(repository_root, project_root, target)
         build_target_name = target
         selected_board = selected.get("board")
         if isinstance(selected_board, str) and selected_board.strip():
             build_target_board = selected_board.strip()
+        # An embedded target builds for its board's triple. Without a board
+        # there is no triple, and the build would quietly make a desktop
+        # executable under the embedded target's name instead of an image.
+        if target.split(".", 1)[0] == EMBEDDED_FRONTEND and build_target_board is None:
+            raise BuildRequestError(
+                f"`{target}` names no board, so there is nothing to build the "
+                "image for: set `device.board` under the target in "
+                "`build_target_overrides.embedded.targets`, or under "
+                "`build_target_overrides.embedded.general` for every embedded "
+                "target; the boards are the folders under "
+                "modules/frontends/pill_embedded/res/board_configs/"
+            )
+        selected_limit = selected.get("flash_use_limit_percent")
+        if isinstance(selected_limit, int) and not isinstance(selected_limit, bool):
+            flash_use_limit_percent = selected_limit
         target = selected["triple"]
         arguments = replace_target_argument(arguments, target)
         select_board(selected)
@@ -1542,6 +1584,7 @@ def resolve_build_request(argv: List[str]) -> BuildRequest:
         target=target,
         build_target=build_target_name,
         board=build_target_board,
+        flash_use_limit_percent=flash_use_limit_percent,
         csharp_profile=csharp_profile,
         csharp_configuration=CSHARP_PROFILE_CONFIGURATIONS[csharp_profile],
     )
@@ -1583,12 +1626,12 @@ def extract_csharp_profile(arguments: List[str]) -> Tuple[bool, str, List[str]]:
 def run_capability_check(request: BuildRequest) -> int:
     """Runs the target's capability check, returning its exit code.
 
-    The check is `pill_shader_check`, the same command the editor runs on save,
-    so the build, the editor and the device give one answer per project and
-    target. Its report goes straight to the console: a refusal must be readable
-    where the build was started. A build that names no board has no profile to
-    check against - a host build draws with no board's limits - and nothing to
-    decide, so it passes.
+    The check is `pill_shader_check`, which can also be run by hand on a
+    project and a target, so a build and a manual check give one answer. Its
+    report goes straight to the console: a refusal must be readable where the
+    build was started. A build that names no board has no profile to check
+    against - a host build draws with no board's limits - and nothing to
+    decide, so it passes and writes no plan.
 
     The target's limits come from the one settings resolution, which is the same
     one the bundle is generated from: the check is told the project and the
@@ -1692,8 +1735,12 @@ def generate_bundle(request: BuildRequest) -> int:
         # The target the build chose by name; the bundle carries it as constants
         # beside the logging section.
         command += ["--build-target", request.build_target]
-        # The plan the check resolved for that target. The bundle carries it and
-        # generates code for the project shaders it keeps.
+    if request.board:
+        # The plan the check resolved for that target, which only a build that
+        # names a board has: the check ran above and has just written it. A
+        # host build names no plan, so a plan an earlier embedded build left
+        # behind never reaches it. The bundle carries the plan and generates
+        # code for the project shaders it keeps.
         command += [
             "--resolved-plan",
             os.path.relpath(
@@ -1894,13 +1941,20 @@ def factory_partition(partition_table: Path) -> Optional[int]:
     return None
 
 
-def report_embedded_size(request: BuildRequest, elf_path: Path) -> int:
+def report_embedded_size(
+    request: BuildRequest, elf_path: Path, partition_table: Path
+) -> int:
     """Prints the embedded image's flash and RAM cost, and enforces the budget.
 
     The flash budget is a share of the factory partition the build declares, so
     a layout change moves it: a budget fixed by hand could sit above the very
-    partition it was meant to protect. The RAM budget stays absolute - it is
+    partition it was meant to protect. The share is the build target's
+    `device.flash_use_limit_percent`. The RAM budget stays absolute - it is
     about the chip, not about a partition.
+
+    `elf_path` and `partition_table` are the files cargo left in its target
+    directory: the check runs before anything is copied, so an image over
+    budget never reaches the output folder.
 
     Returns 1 when either budget is exceeded, 0 otherwise (including when the
     `size` tool is missing: a missing tool must not fail a build).
@@ -1922,7 +1976,7 @@ def report_embedded_size(request: BuildRequest, elf_path: Path) -> int:
         return 0
     budget = dict(EMBEDDED_SIZE_BUDGET)
     notes = {"flash_bytes": "", "ram_bytes": ""}
-    room = factory_partition(request.artifacts_directory / "partition-table.bin")
+    room = factory_partition(partition_table)
     if room is None:
         print(
             "embedded flash budget: no partition table in the bundle, falling "
@@ -1930,13 +1984,13 @@ def report_embedded_size(request: BuildRequest, elf_path: Path) -> int:
             file=sys.stderr,
         )
     else:
-        budget["flash_bytes"] = room * EMBEDDED_FLASH_BUDGET_PERCENT // 100
+        budget["flash_bytes"] = room * request.flash_use_limit_percent // 100
         notes["flash_bytes"] = (
-            f" = {EMBEDDED_FLASH_BUDGET_PERCENT}% of the "
+            f" = {request.flash_use_limit_percent}% of the "
             f"{human_readable_size(room)} factory partition"
         )
     print()
-    print(f"embedded size: {elf_path.name}")
+    print(f"embedded size: {request.build_binary_name}.elf")
     for key, label in (("flash_bytes", "flash image"), ("ram_bytes", "internal RAM")):
         print(
             f"  {label:<13} {human_readable_size(sections[key]):>10}  "
@@ -1946,7 +2000,8 @@ def report_embedded_size(request: BuildRequest, elf_path: Path) -> int:
     if over:
         print(
             "error: the embedded image exceeds its size budget in: "
-            + ", ".join(f"{key}{notes[key]}" for key in over),
+            + ", ".join(f"{key}{notes[key]}" for key in over)
+            + "; nothing was copied to the output folder",
             file=sys.stderr,
         )
         return 1
@@ -2009,8 +2064,28 @@ def cargo_command(request: BuildRequest) -> List[str]:
     ]
 
 
+def shipping_rustflags(request: BuildRequest) -> str:
+    """The `RUSTFLAGS` a build through this module compiles with.
+
+    Empty, which drops the workspace's `-C prefer-dynamic`, so the standard
+    library is linked into the binary. A desktop shipping build on Windows
+    with the MSVC toolchain also links the C runtime into it
+    (`+crt-static`): otherwise the executable imports `VCRUNTIME140.dll`,
+    which a machine without the Visual C++ Redistributable does not have, and
+    the shipped program does not start there.
+    """
+    host_triple = host_target_triple() or ""
+    if (
+        request.shipping
+        and not is_embedded_target(request.target)
+        and host_triple.endswith(WINDOWS_MSVC_TRIPLE_SUFFIX)
+    ):
+        return STATIC_C_RUNTIME_RUSTFLAGS
+    return ""
+
+
 def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
-    """Runs the release profile build with `RUSTFLAGS` cleared."""
+    """Runs the release profile build with the workspace's `RUSTFLAGS` replaced."""
     embedded_target = is_embedded_target(request.target)
     # An embedded build runs in the frontend's own workspace, which excludes it
     # from `modules/`: `-p` cannot name an excluded package from the host root.
@@ -2019,13 +2094,15 @@ def run_cargo(request: BuildRequest) -> subprocess.CompletedProcess:
         if embedded_target
         else request.workspace_directory
     )
-    print("Building the release profile with RUSTFLAGS cleared.")
+    rustflags = shipping_rustflags(request)
+    print(f"Building the release profile with RUSTFLAGS=\"{rustflags}\".")
     print(f"  workspace: {build_directory}")
     if request.target_directory is not None:
         print(f"  target: {request.target_directory}")
-    # An empty RUSTFLAGS replaces `build.rustflags` outright rather than
-    # merging with it, which is what removing `-C prefer-dynamic` requires.
-    environment = dict(os.environ, RUSTFLAGS="")
+    # A set RUSTFLAGS, even an empty one, replaces `build.rustflags` outright
+    # rather than merging with it, which is what removing `-C prefer-dynamic`
+    # requires.
+    environment = dict(os.environ, RUSTFLAGS=rustflags)
     if request.target_directory is not None:
         environment["CARGO_TARGET_DIR"] = str(request.target_directory)
     if embedded_target:
@@ -2117,6 +2194,7 @@ def resolved_build_target(
         "board": report.get("board"),
         "triple": report.get("triple"),
         "chip": report.get("chip"),
+        "flash_use_limit_percent": report.get("flash_use_limit_percent"),
     }
 
 
@@ -2296,7 +2374,7 @@ def analyze_size(
         return
     if is_embedded_target(request.target):
         print(
-            "--analyze_size skipped: the analysis reads PE sections, and the "
+            f"{ANALYZE_SIZE_FLAG} skipped: the analysis reads PE sections, and the "
             "embedded ELF gets its own section report with the size baseline.",
             file=sys.stderr,
         )
@@ -2311,23 +2389,25 @@ def analyze_size(
                 request.workspace_directory,
                 request.target_directory,
                 sorted(request.requested_features),
+                shipping_rustflags(request),
             )
         else:
             print(
-                "--analyze_size: no executable was copied in this build; "
+                f"{ANALYZE_SIZE_FLAG}: no executable was copied in this build; "
                 "nothing to analyze.",
                 file=sys.stderr,
             )
     else:
         print(
-            "--analyze_size skipped: this build produced no shipping "
+            f"{ANALYZE_SIZE_FLAG} skipped: this build produced no shipping "
             "artifacts (only shipping host builds are analyzed).",
             file=sys.stderr,
         )
 
 
 def main(argv=None, print_command: bool = False) -> int:
-    """Runs the cargo build in the release profile with `RUSTFLAGS` cleared.
+    """Runs the cargo build in the release profile with the workspace's
+    `RUSTFLAGS` replaced (see `shipping_rustflags`).
 
     With `print_command`, it prints the `cargo build` it would run and stops
     before generating or compiling anything.
@@ -2360,6 +2440,21 @@ def main(argv=None, print_command: bool = False) -> int:
 
     completed = run_cargo(request)
 
+    # An embedded image is measured where cargo left it, before the copy: an
+    # image over its budget must not land in the output folder, where it
+    # looks like a finished build and could be flashed.
+    if completed.returncode == 0 and is_embedded_target(request.target):
+        release_directory = (
+            request.target_directory / request.target / request.profile_name
+        )
+        image = release_directory / EMBEDDED_BINARY_NAME
+        if image.is_file():
+            over_budget = report_embedded_size(
+                request, image, release_directory / "partition-table.bin"
+            )
+            if over_budget != 0:
+                return over_budget
+
     copied_artifacts = copy_and_prune_artifacts(request, completed)
 
     license_notices = write_license_notices(request, completed)
@@ -2374,13 +2469,6 @@ def main(argv=None, print_command: bool = False) -> int:
 
     if completed.returncode == 0:
         print_build_report(request, copied_artifacts)
-        elf_names = [name for name in copied_artifacts if name.endswith(".elf")]
-        if is_embedded_target(request.target) and elf_names:
-            over_budget = report_embedded_size(
-                request, request.artifacts_directory / elf_names[0]
-            )
-            if over_budget != 0:
-                return over_budget
 
     analyze_size(request, completed, copied_artifacts)
     return completed.returncode

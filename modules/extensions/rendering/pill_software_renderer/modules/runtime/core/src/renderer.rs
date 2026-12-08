@@ -1,35 +1,35 @@
-//! The software renderer's [`PillRenderer`] implementation and the panel it
+//! The software renderer's [`PillRenderer`] implementation and the display it
 //! draws into. The crate root's header describes the crate as a whole.
 //!
 //! # Responsibilities
 //!
-//! - Own the panel's framebuffer and the rasterizer that fills it
+//! - Own the display's framebuffer and the rasterizer that fills it
 //!   ([`SoftwareRenderer`]).
 //! - Turn the frame's primary camera into the matrices the rasterizer draws
-//!   through, at the panel's aspect ratio.
+//!   through, at the display's aspect ratio.
 //! - Implement the renderer contract: resize, viewport, frame submission,
 //!   asset invalidation, capabilities and the frame's statistics.
-//! - Hold the panel's resolution ([`PanelSize`], [`DEFAULT_PANEL_SIZE`]).
+//! - Hold the display's resolution ([`DisplaySize`], [`DEFAULT_DISPLAY_SIZE`]).
 //!
 //! # Design
 //!
-//! The renderer draws at the panel's resolution, never at the window's. The
+//! The renderer draws at the display's resolution, never at the window's. The
 //! window only shows the finished frame, scaled up. A frame therefore looks the
-//! same on a 240x240 panel and in a 960x960 window, which is what a preview
+//! same on a 240x240 display and in a 960x960 window, which is what a preview
 //! needs.
 //!
 //! A project's chain may also draw into offscreen colour targets
-//! ([`crate::targets`]) before its last pass writes the panel. The panel and
+//! ([`crate::targets`]) before its last pass writes the display. The display and
 //! the pass that names a target decide its size, and the target holds `RGBA8`
 //! or `RGBA16F` pixels. A profile that allows no offscreen memory allocates
-//! none of them. The panel is the only surface the renderer shows; the targets
+//! none of them. The display is the only surface the renderer shows; the targets
 //! are where the passes in front of it draw.
 //!
 //! `resize_surface` records the window's size, because a surface the frontend
-//! minimized draws nothing, but it never changes the panel. The panel comes
+//! minimized draws nothing, but it never changes the display. The display comes
 //! from [`SoftwareRenderer::new`], which defaults to the 240x240 ST7789 the
-//! first device build targets. An attach with no window takes the panel from
-//! the size that attach was given instead ([`panel_for_attach`]).
+//! first device build targets. An attach with no window takes the display from
+//! the size that attach was given instead ([`display_size_for_attach`]).
 //!
 //! Nothing here has to keep track of the assets. A mesh is read from the store
 //! every frame, and [`crate::texture_cache`] converts a texture once per
@@ -75,9 +75,9 @@ use crate::ui::UiRasterizer;
 // Constants
 // =============================================================================
 
-/// The resolution of the panel the first device build targets: a 240x240
+/// The resolution of the display the first device build targets: a 240x240
 /// ST7789.
-pub const DEFAULT_PANEL_SIZE: PanelSize = PanelSize {
+pub const DEFAULT_DISPLAY_SIZE: DisplaySize = DisplaySize {
     width: 240,
     height: 240,
 };
@@ -85,98 +85,99 @@ pub const DEFAULT_PANEL_SIZE: PanelSize = PanelSize {
 /// The colour an empty frame clears to, as sRGB channel values in
 /// `0.0..=1.0`.
 ///
-/// The dark blue-grey `#23282F`. Nothing is converted to linear: the panel
+/// The dark blue-grey `#23282F`. Nothing is converted to linear: the display
 /// takes sRGB values as stored.
 const BACKGROUND_SRGB: [f32; 3] = [35.0 / 255.0, 40.0 / 255.0, 47.0 / 255.0];
 
-/// The variable that sets the panel's width in pixels.
-const PANEL_WIDTH_VARIABLE: &str = "PILL_PANEL_WIDTH";
+/// The variable that sets the display's width in pixels.
+const DISPLAY_WIDTH_VARIABLE: &str = "PILL_DISPLAY_WIDTH";
 
-/// The variable that sets the panel's height in pixels.
-const PANEL_HEIGHT_VARIABLE: &str = "PILL_PANEL_HEIGHT";
+/// The variable that sets the display's height in pixels.
+const DISPLAY_HEIGHT_VARIABLE: &str = "PILL_DISPLAY_HEIGHT";
 
 /// The breakdown section the framebuffer clear is reported under.
 ///
 /// This renderer reports four sections. They are recorded inside the section
 /// the frontend uses for the whole draw, so a reader sees the draw's total and
 /// what it was spent on.
-const CLEAR_SECTION: &str = "panel clear";
+const CLEAR_SECTION: &str = "display clear";
 
 /// The breakdown section the scene's meshes are reported under.
-const SCENE_SECTION: &str = "panel scene";
+const SCENE_SECTION: &str = "display scene";
 
 /// The breakdown section the frame's UI draw lists are reported under.
-const UI_SECTION: &str = "panel ui";
+const UI_SECTION: &str = "display ui";
 
 /// The breakdown section the debug lines and labels are reported under.
-const DEBUG_SECTION: &str = "panel debug";
+const DEBUG_SECTION: &str = "display debug";
 
 /// The colour an offscreen target is cleared to before a frame's first pass
 /// draws into it, as linear channel values.
 ///
-/// A target is a picture the chain builds, not a panel, so it starts black
-/// rather than at the panel's background. A pass that adds light, such as a
+/// A target is a picture the chain builds, not a display, so it starts black
+/// rather than at the display's background. A pass that adds light, such as a
 /// bloom or a depth-of-field sum, adds onto what is already there, so a tinted
 /// start would show through the result.
 const OFFSCREEN_CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 // =============================================================================
-// PanelSize
+// DisplaySize
 // =============================================================================
 
-/// The panel's pixel resolution.
+/// The display's pixel resolution.
 ///
 /// The device's display decides it. A 240x240 ST7789 is the default because it
-/// is the smallest panel the first device build targets. A larger panel costs
+/// is the smallest display the first device build targets. A larger display costs
 /// memory in proportion, since the framebuffer and the depth buffer are two
 /// bytes per pixel each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PanelSize {
+pub struct DisplaySize {
     /// Pixels across.
     pub width: u32,
     /// Pixels down.
     pub height: u32,
 }
 
-impl Default for PanelSize {
+impl Default for DisplaySize {
     fn default() -> Self {
-        DEFAULT_PANEL_SIZE
+        DEFAULT_DISPLAY_SIZE
     }
 }
 
-/// Reads the panel's resolution from the environment, defaulting to
-/// [`DEFAULT_PANEL_SIZE`].
+/// Reads the display's resolution from the environment, defaulting to
+/// [`DEFAULT_DISPLAY_SIZE`].
 ///
-/// A preview or a device frontend sets `PILL_PANEL_WIDTH` and
-/// `PILL_PANEL_HEIGHT` to describe the display it drives. A value that is not a
-/// positive whole number is ignored, so a typo leaves the default panel rather
+/// A preview or a device frontend sets `PILL_DISPLAY_WIDTH` and
+/// `PILL_DISPLAY_HEIGHT` to describe the display it drives. A value that is not a
+/// positive whole number is ignored, so a typo leaves the default display rather
 /// than a buffer of no pixels.
-pub fn panel_from_environment() -> PanelSize {
-    let read_panel_dimension = |variable: &str| -> Option<u32> {
+pub fn display_from_environment() -> DisplaySize {
+    let read_display_dimension = |variable: &str| -> Option<u32> {
         std::env::var(variable)
             .ok()
             .and_then(|value| value.trim().parse::<u32>().ok())
             .filter(|value| *value > 0)
     };
-    PanelSize {
-        width: read_panel_dimension(PANEL_WIDTH_VARIABLE).unwrap_or(DEFAULT_PANEL_SIZE.width),
-        height: read_panel_dimension(PANEL_HEIGHT_VARIABLE).unwrap_or(DEFAULT_PANEL_SIZE.height),
+    DisplaySize {
+        width: read_display_dimension(DISPLAY_WIDTH_VARIABLE).unwrap_or(DEFAULT_DISPLAY_SIZE.width),
+        height: read_display_dimension(DISPLAY_HEIGHT_VARIABLE)
+            .unwrap_or(DEFAULT_DISPLAY_SIZE.height),
     }
 }
 
-/// The panel an attach to `window` draws into.
+/// The display an attach to `window` draws into.
 ///
-/// When the attach has no window ([`RawWindowKind::Panel`]), the frontend
+/// When the attach has no window ([`RawWindowKind::Display`]), the frontend
 /// drives the display itself, so the `width` and `height` passed here are the
-/// panel's resolution. A window only shows the frame scaled up, so its size
-/// says nothing about the panel. That panel then comes from the environment.
+/// display's resolution. A window only shows the frame scaled up, so its size
+/// says nothing about the display. That display then comes from the environment.
 ///
-/// [`RawWindowKind::Panel`]: pill_renderer_api::RawWindowKind::Panel
-pub fn panel_for_attach(window: RawWindowData, width: u32, height: u32) -> PanelSize {
-    if window.kind == RawWindowKind::Panel {
-        PanelSize { width, height }
+/// [`RawWindowKind::Display`]: pill_renderer_api::RawWindowKind::Display
+pub fn display_size_for_attach(window: RawWindowData, width: u32, height: u32) -> DisplaySize {
+    if window.kind == RawWindowKind::Display {
+        DisplaySize { width, height }
     } else {
-        panel_from_environment()
+        display_from_environment()
     }
 }
 
@@ -186,11 +187,11 @@ pub fn panel_for_attach(window: RawWindowData, width: u32, height: u32) -> Panel
 
 /// Draws a frame's meshes into an RGB565 framebuffer, on the processor.
 pub struct SoftwareRenderer {
-    /// The panel's resolution, which the framebuffer is sized to.
-    panel: PanelSize,
+    /// The display's resolution, which the framebuffer is sized to.
+    display: DisplaySize,
     /// The frame being drawn.
     framebuffer: Framebuffer,
-    /// The second framebuffer, which exists when the panel can be fed from one
+    /// The second framebuffer, which exists when the display can be fed from one
     /// buffer while the next frame is drawn into the other.
     second_framebuffer: Option<Framebuffer>,
     /// The triangle rasterizer and its depth buffer.
@@ -204,9 +205,9 @@ pub struct SoftwareRenderer {
     /// The size of the window the frame is presented in, in physical pixels.
     ///
     /// A zero on either axis means the surface is minimized and no frame is
-    /// drawn. The value never changes the panel.
+    /// drawn. The value never changes the display.
     window_size: (u32, u32),
-    /// The part of the panel the frame draws into, when the frontend asked for
+    /// The part of the display the frame draws into, when the frontend asked for
     /// one.
     viewport: Option<RenderViewport>,
     /// The statistics of the most recent frame that drew.
@@ -243,14 +244,14 @@ pub fn set_build_profile(profile: pill_software_renderer_profile::RenderProfile)
 }
 
 impl SoftwareRenderer {
-    /// Builds a renderer for a panel of the given resolution.
+    /// Builds a renderer for a display of the given resolution.
     ///
     /// An axis of zero is raised to one pixel, because the framebuffer and the
-    /// depth buffer are sized from the panel and an empty one cannot be
-    /// allocated. A frontend that has no display yet takes the panel from the
-    /// attach instead ([`panel_for_attach`]).
+    /// depth buffer are sized from the display and an empty one cannot be
+    /// allocated. A frontend that has no display yet takes the display from the
+    /// attach instead ([`display_size_for_attach`]).
     ///
-    /// The window starts as the panel, so a frame can be drawn before a frontend
+    /// The window starts as the display, so a frame can be drawn before a frontend
     /// reports a resize.
     ///
     /// # Errors
@@ -259,19 +260,19 @@ impl SoftwareRenderer {
     /// when the framebuffer or the depth buffer cannot be allocated. A board
     /// with too little heap for the pair reports that instead of ending the
     /// process, which is what a plain `vec!` would do.
-    pub fn try_new(panel: PanelSize) -> Result<Self, RendererError> {
-        let panel = PanelSize {
-            width: panel.width.max(1),
-            height: panel.height.max(1),
+    pub fn try_new(display: DisplaySize) -> Result<Self, RendererError> {
+        let display = DisplaySize {
+            width: display.width.max(1),
+            height: display.height.max(1),
         };
         // Allocate the framebuffer and then the depth buffer, before any smaller
         // one, so fragmentation cannot leave either of the two large buffers
         // without a block big enough for it.
-        let framebuffer = Framebuffer::try_new(panel.width, panel.height)?;
+        let framebuffer = Framebuffer::try_new(display.width, display.height)?;
         let rasterizer = SceneRasterizer::try_for_framebuffer(&framebuffer)?;
         let window_size = (framebuffer.width(), framebuffer.height());
         Ok(Self {
-            panel,
+            display,
             framebuffer,
             second_framebuffer: None,
             rasterizer,
@@ -287,19 +288,19 @@ impl SoftwareRenderer {
         })
     }
 
-    /// Builds a renderer for a panel of the given resolution.
+    /// Builds a renderer for a display of the given resolution.
     ///
     /// # Panics
     ///
     /// Panics when a surface buffer cannot be allocated. The attach paths use
     /// [`Self::try_new`], which reports the failure.
-    pub fn new(panel: PanelSize) -> Self {
-        Self::try_new(panel).unwrap_or_else(|error| panic!("{error}"))
+    pub fn new(display: DisplaySize) -> Self {
+        Self::try_new(display).unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// The panel's resolution.
-    pub fn panel_size(&self) -> PanelSize {
-        self.panel
+    /// The display's resolution.
+    pub fn display_size(&self) -> DisplaySize {
+        self.display
     }
 
     /// Draws every frame afterwards at `tier`.
@@ -372,7 +373,7 @@ impl SoftwareRenderer {
             profile = %profile.name,
             tier = profile.default_tier.name(),
             double_buffering = ?profile.double_buffering,
-            "[panel] drawing under the target's profile"
+            "[display] drawing under the target's profile"
         );
         self.apply_profile(profile);
         let uses_second_framebuffer = profile.double_buffering == DoubleBuffering::PsramFramebuffer;
@@ -382,7 +383,7 @@ impl SoftwareRenderer {
     /// Keeps a second framebuffer from now on, or gives the second one back.
     ///
     /// With two buffers the renderer alternates between them, so the frame it
-    /// hands out is never the one the panel was handed last. A frontend can
+    /// hands out is never the one the display was handed last. A frontend can
     /// then start the next draw while the previous frame is still on its way to
     /// the display. A target whose profile allows this ([`DoubleBuffering`])
     /// turns it on. A target that cannot keeps one buffer, and the frame loop
@@ -459,11 +460,11 @@ impl SoftwareRenderer {
         &mut self.framebuffer
     }
 
-    /// The part of the panel this frame drew into.
+    /// The part of the display this frame drew into.
     fn drawing_viewport(&self) -> RenderViewport {
-        let full = RenderViewport::full(self.panel.width, self.panel.height);
+        let full = RenderViewport::full(self.display.width, self.display.height);
         self.viewport
-            .and_then(|viewport| viewport.clamped_to(self.panel.width, self.panel.height))
+            .and_then(|viewport| viewport.clamped_to(self.display.width, self.display.height))
             .unwrap_or(full)
     }
 
@@ -675,7 +676,7 @@ impl SoftwareRenderer {
         })
     }
 
-    /// Wipes the target a pass names to the panel's background colour, which is
+    /// Wipes the target a pass names to the display's background colour, which is
     /// what a profile with no per-pixel sky shows in place of one.
     fn clear_target_to_background(&mut self, target: &PassTarget) {
         match target {
@@ -712,7 +713,7 @@ impl SoftwareRenderer {
         );
     }
 
-    /// Clears the panel to the background colour.
+    /// Clears the display to the background colour.
     fn clear(&mut self) {
         let [red, green, blue] = BACKGROUND_SRGB;
         self.framebuffer.clear(pack_rgb565(red, green, blue));
@@ -721,7 +722,7 @@ impl SoftwareRenderer {
 
 impl Default for SoftwareRenderer {
     fn default() -> Self {
-        Self::new(DEFAULT_PANEL_SIZE)
+        Self::new(DEFAULT_DISPLAY_SIZE)
     }
 }
 
@@ -729,7 +730,7 @@ impl PillRenderer for SoftwareRenderer {
     fn capabilities(&self) -> RenderCapabilities {
         RenderCapabilities {
             // A processor reads a texture straight from memory, so its only
-            // limit is the panel's own size, and the limit fields keep their
+            // limit is the display's own size, and the limit fields keep their
             // defaults. The host only compares the consumed components, which
             // is what a frontend uses to warn about a component this renderer
             // ignores.
@@ -745,13 +746,13 @@ impl PillRenderer for SoftwareRenderer {
         self.metrics
     }
 
-    fn panel_handover(&self) -> pill_renderer_api::PanelHandover {
+    fn frame_handover(&self) -> pill_renderer_api::FrameHandover {
         match self.profile() {
-            Some(profile) => pill_renderer_api::PanelHandover::new(
+            Some(profile) => pill_renderer_api::FrameHandover::new(
                 profile.double_buffering == DoubleBuffering::PsramFramebuffer,
                 profile.double_buffering == DoubleBuffering::InternalStrips,
             ),
-            None => pill_renderer_api::PanelHandover::SINGLE,
+            None => pill_renderer_api::FrameHandover::SINGLE,
         }
     }
 
@@ -782,20 +783,20 @@ impl PillRenderer for SoftwareRenderer {
 
         // Step 2: With a second framebuffer, draw into the other one this
         // frame. The buffer handed out last frame is the one still on its way
-        // to the panel, and it is not the one written now.
+        // to the display, and it is not the one written now.
         if let Some(mut second_framebuffer) = self.second_framebuffer.take() {
             std::mem::swap(&mut self.framebuffer, &mut second_framebuffer);
             self.second_framebuffer = Some(second_framebuffer);
         }
 
-        // Step 3: Build the camera's matrices at the panel's aspect ratio, not
-        // the window's, because the panel is what the frame is drawn into.
+        // Step 3: Build the camera's matrices at the display's aspect ratio, not
+        // the window's, because the display is what the frame is drawn into.
         let prepare_started = Instant::now();
         let mut camera = CameraParameters::new();
         camera.update(
             &surface_view.camera,
             &surface_view.transform,
-            self.panel.width as f32 / self.panel.height as f32,
+            self.display.width as f32 / self.display.height as f32,
         );
         let viewport = self.drawing_viewport();
 
@@ -809,7 +810,7 @@ impl PillRenderer for SoftwareRenderer {
                 .passes
                 .iter()
                 .chain(frame.append_passes.iter().map(|appended| &appended.pass)),
-            (self.panel.width, self.panel.height),
+            (self.display.width, self.display.height),
             allowance,
         ) {
             warn!(
@@ -820,7 +821,7 @@ impl PillRenderer for SoftwareRenderer {
             );
         }
 
-        // Step 5: Clear the panel and run the chain. Each geometry pass draws
+        // Step 5: Clear the display and run the chain. Each geometry pass draws
         // every instance into the target it names, with its own cull and depth
         // settings, in chain order. The pass that writes the surface is what the
         // frontend presents. Each part is timed separately, so the frame
@@ -892,8 +893,8 @@ impl PillRenderer for SoftwareRenderer {
         self.textures.clear();
     }
 
-    fn panel_frame(&self) -> Option<pill_renderer_api::PanelFrame<'_>> {
-        Some(pill_renderer_api::PanelFrame {
+    fn display_frame(&self) -> Option<pill_renderer_api::DisplayFrame<'_>> {
+        Some(pill_renderer_api::DisplayFrame {
             width: self.framebuffer.width(),
             height: self.framebuffer.height(),
             pixels: self.framebuffer.pixels(),
@@ -902,11 +903,11 @@ impl PillRenderer for SoftwareRenderer {
         })
     }
 
-    fn set_panel_byte_order(&mut self, byte_order: pill_renderer_api::PixelByteOrder) {
+    fn set_frame_byte_order(&mut self, byte_order: pill_renderer_api::PixelByteOrder) {
         // Every write goes through a framebuffer, and each one converts its own
         // pixels, so the order belongs to the framebuffer alone. The second
         // buffer is set the same way, or a frame drawn into it would reach the
-        // panel with its bytes swapped.
+        // display with its bytes swapped.
         self.framebuffer.set_byte_order(byte_order);
         if let Some(second_framebuffer) = self.second_framebuffer.as_mut() {
             second_framebuffer.set_byte_order(byte_order);
@@ -958,40 +959,40 @@ mod tests {
     use crate::test_support::{desktop_reference, narrow_profile, psram_profile};
 
     /// An attach with no window draws at the size it was given, and an attach
-    /// to a window keeps the panel from the environment whatever the window's
+    /// to a window keeps the display from the environment whatever the window's
     /// size.
     #[test]
-    fn a_panel_attach_takes_its_size_and_a_window_attach_does_not() {
+    fn a_display_attach_takes_its_size_and_a_window_attach_does_not() {
         assert_eq!(
-            panel_for_attach(RawWindowData::panel(), 240, 280),
-            PanelSize {
+            display_size_for_attach(RawWindowData::display(), 240, 280),
+            DisplaySize {
                 width: 240,
                 height: 280,
             }
         );
         let window = RawWindowData {
             kind: RawWindowKind::Win32,
-            ..RawWindowData::panel()
+            ..RawWindowData::display()
         };
         assert_eq!(
-            panel_for_attach(window, 1920, 1080),
-            panel_from_environment()
+            display_size_for_attach(window, 1920, 1080),
+            display_from_environment()
         );
     }
 
-    /// The panel's background as one packed pixel.
+    /// The display's background as one packed pixel.
     fn background() -> u16 {
         let [red, green, blue] = BACKGROUND_SRGB;
         pack_rgb565(red, green, blue)
     }
 
-    /// The colour channels of one panel pixel.
+    /// The colour channels of one display pixel.
     fn channels(renderer: &SoftwareRenderer, x: u32, y: u32) -> (f32, f32, f32) {
         crate::framebuffer::unpack_rgb565(
             renderer
                 .framebuffer()
                 .pixel(x, y)
-                .unwrap_or_else(|| panic!("({x}, {y}) is on the panel")),
+                .unwrap_or_else(|| panic!("({x}, {y}) is on the display")),
         )
     }
 
@@ -1157,7 +1158,7 @@ mod tests {
             .build()
     }
 
-    /// The simple-lit scene's pixels drawn onto the panel at `tier`.
+    /// The simple-lit scene's pixels drawn onto the display at `tier`.
     ///
     /// The material names `softest` as the cheapest tier it still looks right
     /// at. It carries a base colour map with a different texel at each corner,
@@ -1552,12 +1553,12 @@ mod tests {
         assert_eq!(
             renderer.framebuffer().pixel(120, 120),
             Some(background()),
-            "a chain that draws off screen leaves the panel at its background"
+            "a chain that draws off screen leaves the display at its background"
         );
     }
 
     /// The pass that writes the surface is what the frontend presents; a chain
-    /// that writes only a target leaves the panel alone.
+    /// that writes only a target leaves the display alone.
     #[test]
     fn the_pass_that_writes_the_surface_is_the_one_presented() {
         let (assets, mesh, material) = lit_assets(None);
@@ -1579,7 +1580,7 @@ mod tests {
         assert_ne!(
             presented.framebuffer().pixel(120, 120),
             Some(background()),
-            "the surface pass is the one the panel shows"
+            "the surface pass is the one the display shows"
         );
     }
 
@@ -1732,7 +1733,7 @@ mod tests {
     }
 
     /// A pass that samples an offscreen target reads what the geometry pass drew
-    /// into it: the unlit shader copies the target it is bound to onto the panel.
+    /// into it: the unlit shader copies the target it is bound to onto the display.
     #[test]
     fn a_fullscreen_pass_reads_the_target_it_samples() {
         let mut assets = AssetManager::new();
@@ -1770,10 +1771,10 @@ mod tests {
             drawn[0] > 0.2,
             "the geometry pass drew nothing into its target: {drawn:?}"
         );
-        let (panel_red, _, _) = channels(&renderer, 120, 120);
+        let (display_red, _, _) = channels(&renderer, 120, 120);
         assert!(
-            (panel_red - drawn[0]).abs() < 0.05,
-            "the fullscreen pass showed {panel_red} where its input target holds {}",
+            (display_red - drawn[0]).abs() < 0.05,
+            "the fullscreen pass showed {display_red} where its input target holds {}",
             drawn[0]
         );
     }
@@ -1897,7 +1898,7 @@ mod tests {
 
     /// With a second framebuffer the renderer alternates between them. The frame
     /// it hands out is never the one it handed out last, so the draw that follows
-    /// cannot write into pixels the panel is still reading. Both buffers hold the
+    /// cannot write into pixels the display is still reading. Both buffers hold the
     /// same picture, which is what makes the swap invisible.
     #[test]
     fn a_second_framebuffer_alternates_so_the_last_frame_can_still_be_read() {
@@ -1907,9 +1908,9 @@ mod tests {
         assert!(renderer.double_buffering());
 
         let first = draw_lit(&mut renderer, &assets, mesh, material);
-        let first_pixels = renderer.panel_frame().expect("a frame").pixels.as_ptr();
+        let first_pixels = renderer.display_frame().expect("a frame").pixels.as_ptr();
         let second = draw_lit(&mut renderer, &assets, mesh, material);
-        let second_pixels = renderer.panel_frame().expect("a frame").pixels.as_ptr();
+        let second_pixels = renderer.display_frame().expect("a frame").pixels.as_ptr();
 
         assert_ne!(
             first_pixels, second_pixels,
@@ -1924,23 +1925,23 @@ mod tests {
         );
     }
 
-    /// The second buffer reads its pixels in the panel's byte order too. The
+    /// The second buffer reads its pixels in the display's byte order too. The
     /// order is set once, before the first frame, and the buffer drawn after a
     /// swap is the one that swap put there.
     #[test]
-    fn the_second_framebuffer_reads_its_pixels_in_the_panels_order() {
+    fn the_second_framebuffer_reads_its_pixels_in_display_order() {
         let (assets, mesh, material) = lit_assets(None);
         let mut renderer = SoftwareRenderer::default();
         renderer.enable_double_buffering(true);
-        renderer.set_panel_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
+        renderer.set_frame_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
 
         draw_lit(&mut renderer, &assets, mesh, material);
         draw_lit(&mut renderer, &assets, mesh, material);
 
         assert_eq!(
-            renderer.panel_frame().expect("a frame").byte_order,
+            renderer.display_frame().expect("a frame").byte_order,
             pill_renderer_api::PixelByteOrder::HighByteFirst,
-            "the second buffer kept the processor's order and would reach the panel swapped"
+            "the second buffer kept the processor's order and would reach the display swapped"
         );
     }
 
@@ -2025,7 +2026,7 @@ mod tests {
         // Inside the triangle, the material's white is lit but not pure white.
         let (red, green, _) = channels(&renderer, 120, 130);
         assert!(red > 0.5 && green > 0.5, "the triangle should be drawn");
-        // Outside it, the panel keeps the background colour.
+        // Outside it, the display keeps the background colour.
         assert_eq!(renderer.framebuffer().pixel(10, 10), Some(background()));
         assert_eq!(renderer.framebuffer().pixel(230, 220), Some(background()));
         assert_eq!(renderer.metrics().passes_with_draws, 1);
@@ -2033,7 +2034,7 @@ mod tests {
 
     /// The per-pixel tier runs a material's generated shader for every pixel.
     /// The unlit built-in paints a white mesh white through its own fragment
-    /// stage, and the panel outside the triangle keeps the background.
+    /// stage, and the display outside the triangle keeps the background.
     #[test]
     fn a_per_pixel_material_draws_with_its_generated_shader() {
         let mut assets = AssetManager::new();
@@ -2428,12 +2429,12 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_stays_at_its_resolution_whatever_the_window_size() {
+    fn the_display_stays_at_its_resolution_whatever_the_window_size() {
         let mut renderer = SoftwareRenderer::default();
 
         renderer.resize_surface(SurfaceId::PRIMARY, 960, 720);
 
-        assert_eq!(renderer.panel_size(), DEFAULT_PANEL_SIZE);
+        assert_eq!(renderer.display_size(), DEFAULT_DISPLAY_SIZE);
         assert_eq!(renderer.framebuffer().width(), 240);
         assert_eq!(renderer.framebuffer().height(), 240);
     }
@@ -2522,7 +2523,7 @@ mod tests {
 
         let outcome = renderer.render(&frame, &assets).expect("a skipped frame");
         assert_eq!(outcome, FrameOutcome::Skipped);
-        // Nothing is drawn into a minimized surface, so the panel keeps what
+        // Nothing is drawn into a minimized surface, so the display keeps what
         // it had: the black it started with.
         assert_eq!(renderer.framebuffer().pixel(120, 130), Some(0x0000));
     }
@@ -2639,7 +2640,7 @@ mod tests {
         let (turned_red, _, _) = channels(&renderer, 180, 120);
         assert!(facing_red > 0.5, "the face-on triangle is drawn");
         assert!(turned_red > 0.05, "the turned triangle is drawn");
-        // The panel holds sRGB, which compresses the top of the range, so the
+        // The display holds sRGB, which compresses the top of the range, so the
         // two faces are compared by the light they carry rather than by their
         // encodings.
         let linear = pill_rendering::color_space::srgb_to_linear;
@@ -2837,7 +2838,7 @@ mod tests {
             ui_red > 0.9 && ui_green < 0.1,
             "the UI quad drew over the scene"
         );
-        // The debug line crosses the panel's middle in green.
+        // The debug line crosses the display's middle in green.
         let (_, line_green, _) = channels(&renderer, 120, 120);
         assert!(line_green > 0.5, "the debug line drew over the scene");
         // The label is drawn near its anchor.
@@ -2865,7 +2866,7 @@ mod tests {
                 renderer
                     .framebuffer()
                     .pixel(index % 240, index / 240)
-                    .expect("on the panel")
+                    .expect("on the display")
             })
             .collect();
         let (textures, ui_textures, clip_capacity) = (
@@ -2883,7 +2884,7 @@ mod tests {
                 renderer
                     .framebuffer()
                     .pixel(index % 240, index / 240)
-                    .expect("on the panel")
+                    .expect("on the display")
             })
             .collect();
         assert_eq!(first, second, "the same frame draws the same pixels");
@@ -2894,7 +2895,7 @@ mod tests {
 
     /// A renderer told to store its pixels high byte first draws the same picture
     /// (scene, texture, UI and debug lines), with each pixel's bytes the other
-    /// way round. Its panel frame says which order they are in.
+    /// way round. Its display frame says which order they are in.
     #[test]
     fn a_renderer_draws_the_same_picture_in_either_byte_order() {
         let mut assets = AssetManager::new();
@@ -2932,7 +2933,7 @@ mod tests {
         for frame in &frames {
             let mut native = SoftwareRenderer::default();
             let mut high_byte_first = SoftwareRenderer::default();
-            high_byte_first.set_panel_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
+            high_byte_first.set_frame_byte_order(pill_renderer_api::PixelByteOrder::HighByteFirst);
             native
                 .render(frame, &assets)
                 .expect("a frame from a camera");
@@ -2940,8 +2941,8 @@ mod tests {
                 .render(frame, &assets)
                 .expect("a frame from a camera");
 
-            let native_frame = native.panel_frame().expect("a panel frame");
-            let swapped_frame = high_byte_first.panel_frame().expect("a panel frame");
+            let native_frame = native.display_frame().expect("a display frame");
+            let swapped_frame = high_byte_first.display_frame().expect("a display frame");
             assert_eq!(
                 native_frame.byte_order,
                 pill_renderer_api::PixelByteOrder::native()
@@ -2966,11 +2967,11 @@ mod tests {
     }
 
     /// A surface no machine can allocate is reported, not a process end. The
-    /// framebuffer and the depth buffer are sized from the panel, so a failed
+    /// framebuffer and the depth buffer are sized from the display, so a failed
     /// allocation has to come back as an error the attach can log.
     #[test]
     fn a_surface_that_cannot_be_allocated_is_reported() {
-        let outcome = SoftwareRenderer::try_new(PanelSize {
+        let outcome = SoftwareRenderer::try_new(DisplaySize {
             width: u32::MAX,
             height: u32::MAX,
         });

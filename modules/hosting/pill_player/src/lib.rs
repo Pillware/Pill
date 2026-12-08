@@ -32,16 +32,16 @@
 // Module Declarations
 // =============================================================================
 
+/// A renderer attached with no window, and the runtime that hands its frames to
+/// the project's display output.
+#[cfg(feature = "display")]
+mod display_rendering;
 /// Errors of a windowed runtime.
 #[cfg(feature = "rendering")]
 mod error;
 /// Showing a processor renderer's pixels in the frontend's window.
 #[cfg(all(feature = "rendering", not(target_arch = "wasm32")))]
-mod panel_blit;
-/// A renderer attached with no window, and the runtime that hands its frames to
-/// the project's panel output.
-#[cfg(feature = "panel")]
-mod panel_rendering;
+mod frame_blit;
 /// The owner a module, the renderer or the project registers its ECS systems
 /// under.
 pub mod registration;
@@ -79,11 +79,12 @@ pub use pill_engine::common_components::TransformComponent;
 pub use pill_engine::declarations::DeclarationBaseline;
 
 /// The renderer contract's types that appear in this crate's API: surfaces,
-/// cameras and presentation. The editor's own types - picking, previews and the
-/// scene grid - are reached through `pill_renderer_api::editor`, so a frontend
-/// that is not an editor does not see them.
+/// cameras, presentation, and the pixels a processor renderer hands a frontend
+/// to show. The editor's own types - picking, previews and the scene grid - are
+/// reached through `pill_renderer_api::editor`, so a frontend that is not an
+/// editor does not see them.
 pub use pill_renderer_api::{
-    CameraBinding, CameraComponent, PresentPreference, RenderViewport, RendererError,
+    CameraBinding, CameraComponent, DisplayFrame, PresentPreference, RenderViewport, RendererError,
     SurfaceCameras, SurfaceId, SurfaceOptions,
 };
 
@@ -113,10 +114,10 @@ pub use telemetry::{
     install_report_handler, report_failure, run_failure_report, LoggingSettings,
 };
 
-/// Attaching a renderer with no window to the project's panel output, and the
+/// Attaching a renderer with no window to the project's display output, and the
 /// runtime that draws for it.
-#[cfg(feature = "panel")]
-pub use panel_rendering::{attach_panel_renderer, PanelAttachment, PanelRuntime};
+#[cfg(feature = "display")]
+pub use display_rendering::{attach_display_renderer, DisplayAttachment, DisplayRuntime};
 
 /// The windowed runtime's error.
 #[cfg(feature = "rendering")]

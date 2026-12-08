@@ -92,9 +92,9 @@ pub struct AttachedRenderer {
     /// Declared first, so it drops before the windows it draws on.
     renderer: Box<dyn PillRenderer>,
     /// The blit that shows a processor renderer's pixels in the window,
-    /// created once the backend answers [`PillRenderer::panel_frame`].
+    /// created once the backend answers [`PillRenderer::display_frame`].
     #[cfg(not(target_arch = "wasm32"))]
-    panel_blit: Option<crate::panel_blit::PanelBlit>,
+    frame_blit: Option<crate::frame_blit::FrameBlit>,
     /// The primary window, kept in the same record as every extra surface. A
     /// per-surface operation is then one lookup instead of a branch, and a
     /// backend swap repeats the same steps for all of them. Declared after
@@ -180,7 +180,7 @@ impl AttachedRenderer {
         Self {
             renderer,
             #[cfg(not(target_arch = "wasm32"))]
-            panel_blit: None,
+            frame_blit: None,
             primary_surface: SurfaceRecord {
                 window,
                 window_data,
@@ -269,7 +269,7 @@ impl AttachedRenderer {
         // released, so it cannot be kept.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.panel_blit = None;
+            self.frame_blit = None;
         }
         self.detached = false;
         self.primary_surface = SurfaceRecord {
@@ -306,7 +306,7 @@ impl AttachedRenderer {
         // frame, so it must not carry that frame into the new backend.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.panel_blit = None;
+            self.frame_blit = None;
         }
         self.detached = false;
         self.replay_surfaces();
@@ -590,7 +590,7 @@ impl AttachedRenderer {
         // Step 2: Show the pixels a processor renderer drew, when it drew them
         // itself instead of on a surface.
         #[cfg(not(target_arch = "wasm32"))]
-        self.show_panel_frame();
+        self.show_display_frame();
         // Step 3: Hand back the picks and previews the GPU finished meanwhile.
         self.deliver_snapshot_results(world);
         Ok(())
@@ -598,23 +598,23 @@ impl AttachedRenderer {
 
     /// Shows a processor renderer's most recent frame in the primary window.
     ///
-    /// A renderer that presents through a graphics device answers no panel
-    /// frame, and nothing happens. The frame keeps the panel's resolution and
+    /// A renderer that presents through a graphics device answers no display
+    /// frame, and nothing happens. The frame keeps the display's resolution and
     /// is stretched to fill the window, so the window shows an enlarged copy
-    /// of what a device panel would show.
+    /// of what a device display would show.
     #[cfg(not(target_arch = "wasm32"))]
-    fn show_panel_frame(&mut self) {
-        let Some(frame) = self.renderer.panel_frame() else {
+    fn show_display_frame(&mut self) {
+        let Some(frame) = self.renderer.display_frame() else {
             return;
         };
-        if self.panel_blit.is_none() {
-            self.panel_blit =
-                crate::panel_blit::PanelBlit::new(self.primary_surface.window_data.window);
+        if self.frame_blit.is_none() {
+            self.frame_blit =
+                crate::frame_blit::FrameBlit::new(self.primary_surface.window_data.window);
         }
-        let Some(panel_blit) = &mut self.panel_blit else {
+        let Some(frame_blit) = &mut self.frame_blit else {
             return;
         };
-        panel_blit.present(frame, self.primary_surface.surface_size);
+        frame_blit.present(frame, self.primary_surface.surface_size);
     }
 
     /// Move the snapshot answers the renderer has read back since the last

@@ -359,7 +359,7 @@ impl ModuleRenderer {
 
 impl PillRenderer for ModuleRenderer {
     // Almost every method of the trait is forwarded, including the ones with
-    // defaults; `panel_handover` keeps the trait's default instead. A method
+    // defaults; `frame_handover` keeps the trait's default instead. A method
     // left out runs the trait's default instead of the answer the module's
     // renderer gives, and nothing reports the omission.
     fn capabilities(&self) -> RenderCapabilities {
@@ -421,12 +421,12 @@ impl PillRenderer for ModuleRenderer {
         self.module_backend_mut().take_snapshot_results()
     }
 
-    fn panel_frame(&self) -> Option<pill_renderer_api::PanelFrame<'_>> {
-        self.module_backend().panel_frame()
+    fn display_frame(&self) -> Option<pill_renderer_api::DisplayFrame<'_>> {
+        self.module_backend().display_frame()
     }
 
-    fn set_panel_byte_order(&mut self, byte_order: pill_renderer_api::PixelByteOrder) {
-        self.module_backend_mut().set_panel_byte_order(byte_order);
+    fn set_frame_byte_order(&mut self, byte_order: pill_renderer_api::PixelByteOrder) {
+        self.module_backend_mut().set_frame_byte_order(byte_order);
     }
 }
 

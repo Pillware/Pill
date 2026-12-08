@@ -99,9 +99,11 @@ def resolve_build(
 ) -> dict:
     """One project's settings, resolved, as the tool's JSON report.
 
-    The keys are `board`, `triple`, `chip`, `renderer`, `settings` (each value
-    with its `source`) and `diagnostics`. A target that names no board - a host
-    build - reports `null` for all four build fields.
+    The keys are `board`, `triple`, `chip`, `renderer`,
+    `flash_use_limit_percent` (the share of the app partition an embedded image
+    may fill, 90 unless the target sets it), `settings` (each value with its
+    `source`) and `diagnostics`. A target that names no board - a host build -
+    reports `null` for `board`, `triple` and `chip`.
     """
     arguments = [
         "resolve",

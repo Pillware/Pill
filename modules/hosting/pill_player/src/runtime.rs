@@ -168,10 +168,10 @@ pub struct Runtime {
     /// gone. Declared after `engine`, so the engine - and every system the
     /// backend registered - drops first.
     _project_guard: Option<Box<dyn Any>>,
-    /// The renderer a windowed or panel shipping build links, paired with the
+    /// The renderer a windowed or display shipping build links, paired with the
     /// owner its `rendering` system registers under; `None` when the build
     /// links no renderer.
-    #[cfg(any(feature = "rendering", feature = "panel"))]
+    #[cfg(any(feature = "rendering", feature = "display"))]
     static_renderer: Option<(crate::StaticRenderer, pill_engine::SystemOwner)>,
     /// Collapses repeated frame errors, separately for each message.
     frame_error_reporter: FrameErrorReporter,
@@ -208,7 +208,7 @@ impl Runtime {
         Self {
             engine: Box::new(Engine::new()),
             _project_guard: None,
-            #[cfg(any(feature = "rendering", feature = "panel"))]
+            #[cfg(any(feature = "rendering", feature = "display"))]
             static_renderer: None,
             frame_error_reporter: FrameErrorReporter::new(),
             frame_statistics: FrameStatistics::new(),
@@ -229,9 +229,9 @@ impl Runtime {
         &mut self.engine
     }
 
-    /// The linked renderer and its owner, when a windowed or panel shipping
+    /// The linked renderer and its owner, when a windowed or display shipping
     /// build has one.
-    #[cfg(any(feature = "rendering", feature = "panel"))]
+    #[cfg(any(feature = "rendering", feature = "display"))]
     pub(crate) fn static_renderer(
         &self,
     ) -> Option<(crate::StaticRenderer, pill_engine::SystemOwner)> {
@@ -948,10 +948,10 @@ pub fn setup_with_asset_database(
     // Step 3: Register every module, then the project, in the order and under
     // the owners the reloading host uses.
     runtime._project_guard = project.initialize(runtime.engine_mut())?;
-    // The renderer registers when a window attaches it, or a panel does, like
+    // The renderer registers when a window attaches it, or a display does, like
     // the loaded module. It takes the engine's reserved renderer owner, the
     // same one the reloading host gives that module.
-    #[cfg(any(feature = "rendering", feature = "panel"))]
+    #[cfg(any(feature = "rendering", feature = "display"))]
     {
         runtime.static_renderer = project
             .renderer

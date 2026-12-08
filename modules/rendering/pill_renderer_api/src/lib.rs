@@ -17,7 +17,7 @@
 //!   spacing ([`editor::SceneGrid`]) as plain data.
 //! - Carry debug drawing between the world and any renderer ([`DebugDraw`]).
 //! - Define where a processor renderer's frames go when no window shows them
-//!   ([`PanelOutput`], held by the [`PanelOutputSlot`] resource).
+//!   ([`DisplayOutput`], held by the [`DisplayOutputSlot`] resource).
 //! - Carry the editor's own inputs - its views and grid, the selection it
 //!   outlines, picking, snapshots and previews - between an editor and any
 //!   renderer, inside [`editor`].
@@ -61,7 +61,7 @@ pub mod gizmos;
 pub mod lights;
 
 /// Where a processor renderer's frames go when no window shows them.
-pub mod panel_output;
+pub mod display_output;
 
 /// A window's platform handles as plain data, so a renderer can create a
 /// surface on a window another crate owns.
@@ -80,7 +80,7 @@ pub mod shadows;
 
 // Current crate
 pub use api::{
-    AttachFuture, FrameOutcome, HeadlessRenderer, PanelFrame, PillRenderer, PixelByteOrder,
+    AttachFuture, DisplayFrame, FrameOutcome, HeadlessRenderer, PillRenderer, PixelByteOrder,
     RenderCapabilities, RenderMetrics, RENDER_SECTION_LIMIT,
 };
 pub use components::*;
@@ -89,6 +89,7 @@ pub use debug_draw::{
     DebugStyle, GizmoLine, GizmoPoint, GizmoPointShape, GizmoTriangle, HiddenLook, LabelAlign,
     LabelAnchor,
 };
+pub use display_output::{DisplayOutput, DisplayOutputSlot, FrameHandover, StripHandover};
 pub use error::RendererError;
 pub use frame::{
     AppendPass, AssetKey, ChainSource, CullMode, MaterialParameter, PassKind, PassSettings,
@@ -100,7 +101,6 @@ pub use gizmos::{
     GizmoSelection, GizmoVisibility, GizmoWhen,
 };
 pub use lights::{DirectionalLightBlock, LightBlock, DIRECTIONAL_LIGHT_CAPACITY};
-pub use panel_output::{PanelHandover, PanelOutput, PanelOutputSlot, StripHandover};
 pub use raw_window::{RawWindowData, RawWindowKind};
 pub use reflections::RayTracedReflections;
 pub use shadows::RayTracedShadows;
@@ -189,8 +189,8 @@ mod tests {
             Some("pill_renderer_api::GizmoSelection")
         );
         assert_eq!(
-            PanelOutputSlot::shared_name(),
-            Some("pill_renderer_api::PanelOutputSlot")
+            DisplayOutputSlot::shared_name(),
+            Some("pill_renderer_api::DisplayOutputSlot")
         );
     }
 }

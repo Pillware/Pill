@@ -17,7 +17,7 @@ ram_budget_bytes: null
 texture_ram_budget_bytes: null
 surface_budget_bytes: null
 # No PSRAM to hold a second frame, so the overlap this board can have is the
-# banded one: the frame is copied into two strip buffers and the panel drains
+# banded one: the frame is copied into two strip buffers and the display drains
 # one while the next is filled.
 double_buffering: internal_strips
 max_extra_outputs: 0

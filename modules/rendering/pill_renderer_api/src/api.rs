@@ -29,7 +29,7 @@ use pill_engine::AssetManager;
 
 // Current crate
 use crate::{
-    PanelHandover, RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId,
+    FrameHandover, RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId,
     SurfaceOptions,
 };
 
@@ -172,7 +172,7 @@ pub struct RenderMetrics {
 pub type AttachFuture = Pin<Box<dyn Future<Output = Result<Box<dyn PillRenderer>, RendererError>>>>;
 
 // =============================================================================
-// PanelFrame
+// DisplayFrame
 // =============================================================================
 
 /// The pixels of one frame a processor renderer drew, for a frontend that
@@ -191,7 +191,7 @@ pub type AttachFuture = Pin<Box<dyn Future<Output = Result<Box<dyn PillRenderer>
 /// that shows the pixels in a window reads each one back through that order,
 /// widens it and scales the result to fill the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PanelFrame<'a> {
+pub struct DisplayFrame<'a> {
     /// Pixels across.
     pub width: u32,
     /// Pixel rows.
@@ -201,7 +201,7 @@ pub struct PanelFrame<'a> {
     pub pixels: &'a [u16],
     /// The order each pixel's two bytes are stored in.
     pub byte_order: PixelByteOrder,
-    /// The panel row these pixels start at, for a frame handed over in bands.
+    /// The display row these pixels start at, for a frame handed over in bands.
     ///
     /// It is zero for a whole frame, which is what every output that sends a
     /// frame in one go sees. A frame sent in bands carries the height of its
@@ -210,18 +210,18 @@ pub struct PanelFrame<'a> {
     pub first_row: u32,
 }
 
-impl<'a> PanelFrame<'a> {
+impl<'a> DisplayFrame<'a> {
     /// The rows from `first_row` to `first_row + rows` of this frame, as a
     /// frame of their own.
     ///
     /// The result ends at the frame's last row, so a range that runs past it
     /// comes back shorter. A band of a band is a band of the frame it came from:
     /// the row it starts at is added to the one this frame already carries.
-    pub fn band(&self, first_row: u32, rows: u32) -> PanelFrame<'a> {
+    pub fn band(&self, first_row: u32, rows: u32) -> DisplayFrame<'a> {
         let band_row_count = rows.min(self.height.saturating_sub(first_row));
         let start_pixel_index = (first_row as usize * self.width as usize).min(self.pixels.len());
         let end_pixel_index = start_pixel_index + band_row_count as usize * self.width as usize;
-        PanelFrame {
+        DisplayFrame {
             width: self.width,
             height: band_row_count,
             pixels: &self.pixels[start_pixel_index..end_pixel_index.min(self.pixels.len())],
@@ -311,18 +311,18 @@ pub trait PillRenderer {
         RenderCapabilities::default()
     }
 
-    /// How this renderer hands its frames to the panel output the project
+    /// How this renderer hands its frames to the display output the project
     /// registered.
     ///
     /// A processor renderer works this out from the profile its build carries,
     /// so the profile stays inside the renderer and its own crate. The frontend
     /// only needs two answers: whether it may hand over the next frame before
-    /// the previous one has been sent, and whether the renderer wants the panel
+    /// the previous one has been sent, and whether the renderer wants the display
     /// to take the frame in bands. The default hands over one whole frame at a
     /// time and waits for its transfer, which is what every renderer with a
     /// graphics device behind it does: its frames are already on their surface.
-    fn panel_handover(&self) -> PanelHandover {
-        PanelHandover::SINGLE
+    fn frame_handover(&self) -> FrameHandover {
+        FrameHandover::SINGLE
     }
 
     /// Returns the statistics of the most recent frame that drew.
@@ -449,7 +449,7 @@ pub trait PillRenderer {
     /// default answers `None`, which is every renderer that presents through a
     /// graphics device: its frames are already on the surface it was attached
     /// to.
-    fn panel_frame(&self) -> Option<PanelFrame<'_>> {
+    fn display_frame(&self) -> Option<DisplayFrame<'_>> {
         None
     }
 
@@ -458,12 +458,12 @@ pub trait PillRenderer {
     /// them in.
     ///
     /// A windowless frontend calls it once, after the attach, with the order
-    /// its panel output declares, and [`Self::panel_frame`] then reports the
+    /// its display output declares, and [`Self::display_frame`] then reports the
     /// same order. Pixels already drawn are converted, so the picture on
     /// screen does not change. The default ignores it, which is every renderer
     /// that presents through a graphics device: it has no pixels of its own to
     /// order.
-    fn set_panel_byte_order(&mut self, byte_order: PixelByteOrder) {
+    fn set_frame_byte_order(&mut self, byte_order: PixelByteOrder) {
         let _ = byte_order;
     }
 }
@@ -477,7 +477,7 @@ pub trait PillRenderer {
 /// Nothing reaches a GPU. Resize, viewport, surface readiness and asset
 /// invalidation do nothing, and [`PillRenderer::render`] returns
 /// [`FrameOutcome::Skipped`]. The default methods answer with zeroed
-/// capabilities, zeroed metrics, and no snapshots or panel frame.
+/// capabilities, zeroed metrics, and no snapshots or display frame.
 /// [`PillRenderer::attach_surface`] keeps its default, which refuses a second
 /// surface. A headless frame loop therefore runs unchanged.
 #[derive(Default)]

@@ -25,17 +25,19 @@ DESCRIPTION
     Refused, each with a message saying what to write instead:
 
       * `build --editor` - the editor is not a shipped artifact;
-      * `run --editor` with an embedded target - the editor runs on this
-        machine;
       * a switch outside the commands that read it, such as `--web` on
-        `build`, `--headless` on `build` or `--no-wasm-opt` on `run` - a mode
-        that is asked for must never be ignored;
+        `build`, `--headless` on `build`, `--no-wasm-opt` on `run` or
+        `--build-target` on `run` - a mode that is asked for must never be
+        ignored, and a development run always uses the base settings;
+      * `--headless` or `--local_project_settings` on `run --web` - the page
+        always draws, and it carries the base settings only;
       * a target named `general` - `general:` is the frontend's shared
         settings, spelled as the frontend alone;
       * a cargo `--target <triple>` - a build is named with
         `--build-target <frontend>[.<name>]`, and its triple comes from the
         board;
-      * a C# project for `web` or `embedded` - neither has a CLR;
+      * a C# project for `web` or `embedded`, or for `run --web` - neither
+        has a CLR;
       * `--csharp-profile` for a Rust project - there is no C# to build;
       * `run --rust-profile` - a development run starts the host in the
         profile `cargo run` was given, so pick it with `cargo run --profile`;
@@ -47,7 +49,7 @@ DESCRIPTION
     variable that overrides `host.csharp_profile` for one run.
 
 USAGE
-  python devops/tools/pill.py run      <project> [--build-target T] [--editor]
+  python devops/tools/pill.py run      <project> [--editor]
                                                  [--web] [--headless]
                                                  [--csharp-profile debug|release]
   python devops/tools/pill.py build    <project> [--build-target T]
@@ -148,6 +150,15 @@ def read_flags(command: str, rest: List[str]) -> Tuple[dict, List[str]]:
     while index < len(rest):
         argument = rest[index]
         if takes_value(argument, "--build-target"):
+            # A development run reads the base settings and no overlay, so a
+            # target named here would change nothing.
+            if command == "run":
+                raise UsageError(
+                    "`run` takes no --build-target: a development run always uses "
+                    "the base settings; build a target with `pill.py build <project> "
+                    "--build-target <T>`, and see its values with `pill.py settings "
+                    "<project> --build-target <T>`"
+                )
             flags["build_target"], index = value_after(rest, index, "--build-target")
         elif takes_value(argument, "--profile"):
             # One `--profile` cannot say which language it means, so each
@@ -282,17 +293,30 @@ def refuse(line: dict, frontend: str, project: Path) -> None:
             "`build --editor` is refused: the editor is a development posture, not "
             "a shipped artifact; run the editor with `pill.py run --editor`"
         )
-    if line["command"] == "run" and line["editor"] and frontend == "embedded":
+    page_run = line["command"] == "run" and line["web"]
+    # The page always draws, and it carries the base settings only, so these
+    # two would be ignored.
+    if page_run and line["headless"]:
         raise UsageError(
-            "`run --editor` with an embedded target is refused: the editor runs on "
-            "this machine, so run it with `--build-target standalone` and build the "
-            "image with `pill.py build`"
+            "`run --web` takes no --headless: the page always draws; a headless "
+            "development run is `pill.py run <project> --headless`"
+        )
+    if page_run and line["local_project_settings"]:
+        raise UsageError(
+            "`run --web` takes no --local_project_settings: the page carries the "
+            "base settings only; a shipped page reads the local file with "
+            "`pill.py build <project> --build-target web --local_project_settings`"
         )
     managed = build.project_is_managed(project)
-    if frontend in RUST_ONLY_FRONTENDS and managed:
+    target_frontend = "web" if page_run else frontend
+    if target_frontend in RUST_ONLY_FRONTENDS and managed:
         raise UsageError(
-            f"a C# project cannot be built for {frontend}: it has no CLR; use a Rust "
-            "project, or build it with `--build-target standalone`"
+            f"a C# project cannot be built for {target_frontend}: it has no CLR; use "
+            + (
+                "a Rust project, or run it without --web"
+                if page_run
+                else "a Rust project, or build it with `--build-target standalone`"
+            )
         )
     if line["csharp_profile"] is not None and not managed:
         raise UsageError(

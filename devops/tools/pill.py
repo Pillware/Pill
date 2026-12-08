@@ -30,7 +30,7 @@
 #   `cli.py` (this command line), `run.py`, `build.py`, `web.py` and the
 #   settings bridge `settings_tool.py`.
 
-# USAGE: python devops/tools/pill.py run      <project> [--build-target T] [--editor]
+# USAGE: python devops/tools/pill.py run      <project> [--editor]
 #                                                      [--web] [--headless]
 #                                                      [--csharp-profile debug|release]
 #        python devops/tools/pill.py build    <project> [--build-target T]

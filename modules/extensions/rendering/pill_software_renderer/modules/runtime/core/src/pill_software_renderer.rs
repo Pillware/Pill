@@ -1,5 +1,5 @@
 //! The software renderer: a [`PillRenderer`] with no graphics device behind it,
-//! which draws a frame's meshes into an RGB565 framebuffer at the panel's
+//! which draws a frame's meshes into an RGB565 framebuffer at the display's
 //! resolution.
 //!
 //! # Responsibilities
@@ -9,7 +9,7 @@
 //!   submission, asset invalidation, capabilities and statistics.
 //! - Draw the frame's instances flat-shaded and textured, depth-tested, into
 //!   packed RGB565 pixels ([`rasterizer::SceneRasterizer`]).
-//! - Own the panel's framebuffer and its byte view ([`framebuffer`]).
+//! - Own the display's framebuffer and its byte view ([`framebuffer`]).
 //! - Hold the offscreen colour targets a chain renders into
 //!   ([`targets`]).
 //! - Project an environment texture into the cube a sky is sampled from
@@ -41,7 +41,7 @@
 //!
 //! # Memory budget
 //!
-//! At the default 240x240 panel the renderer holds:
+//! At the default 240x240 display the renderer holds:
 //!
 //! - the framebuffer: `240 * 240 * 2` bytes = 112.5 KiB of packed RGB565,
 //!   plus the same again while [`Framebuffer::as_rgb565_le`] fills the byte
@@ -53,7 +53,7 @@
 //! samples, and the byte view exists only while a driver is reading it.
 //!
 //! An offscreen target costs `width * height * 4` bytes in `RGBA8` and
-//! `width * height * 8` in `RGBA16F`, sized from the panel and the scale of the
+//! `width * height * 8` in `RGBA16F`, sized from the display and the scale of the
 //! pass that names it. On a board whose profile allows no offscreen memory,
 //! nothing is allocated for one; see [`targets`].
 //!
@@ -89,7 +89,7 @@ pub mod rasterizer;
 /// The offscreen colour targets a chain renders into.
 pub mod targets;
 
-/// The software renderer itself: the contract implementation and the panel's
+/// The software renderer itself: the contract implementation and the display's
 /// resolution.
 pub mod renderer;
 
@@ -121,10 +121,10 @@ pub mod components {
 }
 
 // Re-exported so a caller (a preview, a device frontend, a test) can name the
-// renderer, its panel and the rest without the module path.
+// renderer, its display and the rest without the module path.
 pub use cubemap::{CachedCubemap, CubemapCache};
 pub use framebuffer::{pack_rgb565, unpack_rgb565, Framebuffer};
-pub use renderer::{PanelSize, SoftwareRenderer, DEFAULT_PANEL_SIZE};
+pub use renderer::{DisplaySize, SoftwareRenderer, DEFAULT_DISPLAY_SIZE};
 pub use targets::{offscreen_allowance, RenderTarget, TargetAllowance, TargetStore};
 pub use texture_cache::{CachedTexture, TextureCache};
 pub use ui::UiRasterizer;
@@ -178,9 +178,9 @@ pub fn init(engine: &mut Engine) -> u32 {
 ///
 /// A host that loads this crate as a module reaches the same renderer through
 /// the blocking `pill_renderer_attach` export instead. A window is accepted but
-/// nothing is drawn into it, and the panel's resolution comes from the
-/// environment. An attach with no window ([`RawWindowData::panel`]) draws at
-/// `width` by `height` instead ([`renderer::panel_for_attach`]).
+/// nothing is drawn into it, and the display's resolution comes from the
+/// environment. An attach with no window ([`RawWindowData::display`]) draws at
+/// `width` by `height` instead ([`renderer::display_size_for_attach`]).
 ///
 /// # Errors
 ///
@@ -199,7 +199,7 @@ pub unsafe fn attach(
 ) -> pill_renderer_api::AttachFuture {
     Box::pin(async move {
         let mut renderer =
-            SoftwareRenderer::try_new(renderer::panel_for_attach(window, width, height))?;
+            SoftwareRenderer::try_new(renderer::display_size_for_attach(window, width, height))?;
         renderer.configure_from_build();
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
     })
@@ -230,7 +230,7 @@ pub unsafe fn attach_with_project_shaders(
 ) -> pill_renderer_api::AttachFuture {
     Box::pin(async move {
         let mut renderer =
-            SoftwareRenderer::try_new(renderer::panel_for_attach(window, width, height))?;
+            SoftwareRenderer::try_new(renderer::display_size_for_attach(window, width, height))?;
         renderer.configure_from_build();
         renderer.set_project_shaders(shaders);
         Ok(Box::new(renderer) as Box<dyn PillRenderer>)
@@ -294,11 +294,11 @@ mod tests {
     /// the whole point of the attach returning a future of a `Result`.
     #[test]
     fn an_attach_that_cannot_allocate_its_surface_reports_it() {
-        // SAFETY: a panel window names no window, so there is nothing that has
+        // SAFETY: a display window names no window, so there is nothing that has
         // to outlive the renderer.
         let attached_renderer = pill_core::platform::futures::block_on(unsafe {
             attach(
-                pill_renderer_api::RawWindowData::panel(),
+                pill_renderer_api::RawWindowData::display(),
                 u32::MAX,
                 u32::MAX,
             )

@@ -18,7 +18,7 @@
 //! writes depth the order the instances arrive in changes nothing on screen.
 //!
 //! Shading is flat, per triangle, from the triangle's own face normal. That is
-//! enough for the panels this renderer targets and costs one dot product per
+//! enough for the displays this renderer targets and costs one dot product per
 //! triangle instead of one per pixel. The face is shaded from the side the
 //! camera sees, so a mesh whose winding points inward still draws lit.
 //!
@@ -123,7 +123,7 @@ const EDGE_WALKING_ROW_SETUP: bool = true;
 /// The fraction bits of an edge's position on a row while it is walked.
 ///
 /// Sixteen bits keep a row's step exact to a sixty-thousandth of a pixel, and
-/// the position lives in an `i64`, so a corner projected far off the panel
+/// the position lives in an `i64`, so a corner projected far off the display
 /// cannot overflow it.
 const POSITION_FRACTION_BITS: u32 = 16;
 
@@ -138,13 +138,13 @@ const POSITION_HALF: i64 = POSITION_ONE / 2;
 // ScreenVertex
 // =============================================================================
 
-/// One triangle corner after projection: where it sits on the panel, and what
+/// One triangle corner after projection: where it sits on the display, and what
 /// the pixel loop interpolates from it.
 #[derive(Clone, Copy)]
 struct ScreenVertex {
-    /// Horizontal position in panel pixels.
+    /// Horizontal position in display pixels.
     x: f32,
-    /// Vertical position in panel pixels, growing down.
+    /// Vertical position in display pixels, growing down.
     y: f32,
     /// Normalised depth: `0.0` at the near plane, `1.0` at the far one.
     depth: f32,
@@ -158,7 +158,7 @@ struct ScreenVertex {
 }
 
 impl ScreenVertex {
-    /// Projects one clip-space corner into panel pixels.
+    /// Projects one clip-space corner into display pixels.
     fn from_clip(clip: [f32; 4], uv: [f32; 2], viewport: RenderViewport) -> Self {
         let inverse_w = 1.0 / clip[3];
         Self {
@@ -1032,7 +1032,7 @@ impl SceneRasterizer {
         //
         // The projection puts the face the camera sees on the negative side: a
         // mesh wound counter-clockwise as seen from outside, drawn with `y`
-        // growing down the panel, comes out that way. A positive area is
+        // growing down the display, comes out that way. A positive area is
         // therefore a face turned away, and a pass that culls back faces skips
         // it here, before walking pixels the depth test would only reject. A
         // pass that culls front faces drops the face the camera sees instead,
@@ -1470,7 +1470,7 @@ impl SceneRasterizer {
 /// The mip level a triangle samples: how many texels of `texture` one screen
 /// pixel covers, given as a power of two.
 ///
-/// `screen` are the triangle's corners on the panel and `area` is its area in
+/// `screen` are the triangle's corners on the display and `area` is its area in
 /// pixels; their UVs say which part of the texture it spans. A triangle that
 /// covers one texel per pixel reads level 0, and one that covers four reads
 /// level 1. A triangle that magnifies the texture also reads level 0, because
@@ -1704,7 +1704,7 @@ fn row_span(first_x: u32, last_x: u32, edges: [(f32, f32); 3]) -> Option<(u32, u
     (start < end).then_some((start, end))
 }
 
-/// The three corners ordered from the top of the panel down.
+/// The three corners ordered from the top of the display down.
 ///
 /// Corners at the same height keep their order; the edge between them is
 /// level, crosses no row's centres and is never walked.
@@ -1746,8 +1746,8 @@ fn first_pixel_at_or_right_of(x: i64) -> i64 {
     x.saturating_add(POSITION_HALF - 1) >> POSITION_FRACTION_BITS
 }
 
-/// Converts a panel position, or a change of one, to the walked edges' fixed
-/// point. The cast saturates, so a corner projected absurdly far off the panel
+/// Converts a display position, or a change of one, to the walked edges' fixed
+/// point. The cast saturates, so a corner projected absurdly far off the display
 /// pins at the limit instead of wrapping.
 #[inline]
 fn position_to_fixed(position: f32) -> i64 {
@@ -2034,7 +2034,7 @@ mod tests {
     }
 
     /// The counters say what the loop looked at and what it wrote, so the
-    /// renderer can report how much of the pixel loop's work reached the panel.
+    /// renderer can report how much of the pixel loop's work reached the display.
     #[test]
     fn the_stats_count_the_pixels_the_loop_visited_covered_and_wrote() {
         for (walks_edges, setup) in ROW_SETUPS {
@@ -2575,7 +2575,7 @@ mod tests {
     }
 
     /// A triangle behind the camera is clipped away instead of wrapping across
-    /// the panel.
+    /// the display.
     #[test]
     fn a_triangle_behind_the_camera_is_clipped_away() {
         let behind = [ClipVertex {

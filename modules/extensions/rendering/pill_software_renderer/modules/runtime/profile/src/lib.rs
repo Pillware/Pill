@@ -264,17 +264,17 @@ pub enum OffscreenMemory {
     Psram,
 }
 
-/// What a profile can do about double buffering the panel.
+/// What a profile can do about double buffering the display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DoubleBuffering {
-    /// One framebuffer: the draw and the panel's transfer take turns.
+    /// One framebuffer: the draw and the display's transfer take turns.
     #[default]
     Unavailable,
     /// A second framebuffer in PSRAM. It is used when the DMA controller that
-    /// streams it to the panel is fast enough for the panel's refresh rate.
+    /// streams it to the display is fast enough for the display's refresh rate.
     PsramFramebuffer,
-    /// Horizontal strips of a second buffer in internal RAM, sent to the panel
+    /// Horizontal strips of a second buffer in internal RAM, sent to the display
     /// while the next strip is drawn.
     InternalStrips,
 }
@@ -314,7 +314,7 @@ pub struct ShaderFeatures {
 
 /// The individual limits a target may change on top of its profile.
 ///
-/// A board with more RAM than the profile assumes, or a panel of another size,
+/// A board with more RAM than the profile assumes, or a display of another size,
 /// says so here instead of needing a profile of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -334,7 +334,7 @@ pub struct ProfileOverride {
     pub depth_bits: Option<u8>,
     /// The largest surface the target draws, in pixels.
     pub max_resolution: Option<(u32, u32)>,
-    /// How the panel is fed: a second frame, staging bands, or neither.
+    /// How the display is fed: a second frame, staging bands, or neither.
     pub double_buffering: Option<DoubleBuffering>,
 }
 
@@ -399,7 +399,7 @@ impl ProfileOverride {
                         "internal_strips" => DoubleBuffering::InternalStrips,
                         "unavailable" => DoubleBuffering::Unavailable,
                         other => {
-                            return Err(format!("`{other}` is not a way to feed a panel"));
+                            return Err(format!("`{other}` is not a way to feed a display"));
                         }
                     };
                     overrides.double_buffering = Some(buffering);
@@ -463,7 +463,7 @@ pub struct RenderProfile {
     /// The surface is two `u16` buffers of [`Self::max_resolution`], one for
     /// colour and one for depth. The renderer asks for both at start-up, so
     /// both must fit in one unbroken run of memory. That run is measured from a
-    /// memory capture taken when the panel is ready, before the renderer asks
+    /// memory capture taken when the display is ready, before the renderer asks
     /// for anything. A project that allocates memory before the renderer starts
     /// declares its own number through
     /// [`ProfileOverride::surface_budget_bytes`].
@@ -471,7 +471,7 @@ pub struct RenderProfile {
     /// The share of the flash an image may take, in permille of the app
     /// partition: 900 for the 90% gate.
     pub flash_use_limit_permille: u16,
-    /// Whether the panel can be fed from a second buffer.
+    /// Whether the display can be fed from a second buffer.
     pub double_buffering: DoubleBuffering,
     /// How many colour outputs a pass may write beside its target.
     pub max_extra_outputs: u8,
@@ -1570,7 +1570,7 @@ mod tests {
         assert_eq!(
             overrides.double_buffering,
             Some(DoubleBuffering::InternalStrips),
-            "a target may choose how its panel is fed, which is the measurement's answer"
+            "a target may choose how its display is fed, which is the measurement's answer"
         );
         assert_eq!(overrides.ram_budget_bytes, None, "unmentioned stays unset");
 

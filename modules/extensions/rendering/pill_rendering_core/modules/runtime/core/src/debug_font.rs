@@ -14,7 +14,7 @@
 //! Debug labels need to be readable, not pretty, and they must not depend on a
 //! font file being found at runtime. So the glyphs live in the source. One
 //! table serves both renderers. The GPU renderer builds a texture atlas from
-//! it, and the software renderer draws the rows straight into the panel's
+//! it, and the software renderer draws the rows straight into the display's
 //! framebuffer, so a label looks the same on either.
 //!
 //! A lowercase letter draws as its uppercase form.

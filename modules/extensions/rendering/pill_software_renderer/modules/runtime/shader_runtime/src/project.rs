@@ -50,7 +50,7 @@ pub struct FragmentInput<'a> {
     pub normal: Vec3,
     /// Where the point is in the world.
     pub world_position: Vec3,
-    /// The pixel's own position on the panel.
+    /// The pixel's own position on the display.
     pub position: Vec4,
     /// Where the camera is, which fog and specular light measure from.
     pub camera_position: Vec3,

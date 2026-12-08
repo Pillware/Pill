@@ -34,7 +34,7 @@ use pill_core::telemetry::telemetry_target;
 use pill_renderer_api::{PillRenderer, RawWindowData};
 
 // Current crate
-use crate::renderer::{panel_for_attach, SoftwareRenderer};
+use crate::renderer::{display_size_for_attach, SoftwareRenderer};
 
 /// Builds a renderer for the window `window` describes.
 ///
@@ -42,10 +42,10 @@ use crate::renderer::{panel_for_attach, SoftwareRenderer};
 /// when `window` is null, when the framebuffer or the depth buffer cannot be
 /// allocated, or when attaching panicked. Every failure is logged here.
 ///
-/// The renderer draws its frames at the panel's resolution and never shows
+/// The renderer draws its frames at the display's resolution and never shows
 /// them in a window itself. The size of a window is therefore ignored. Only an
-/// attach with no window ([`RawWindowData::panel`]) uses `width` and `height`
-/// as the panel's resolution.
+/// attach with no window ([`RawWindowData::display`]) uses `width` and `height`
+/// as the display's resolution.
 ///
 /// # Safety
 ///
@@ -73,7 +73,7 @@ pub unsafe extern "C" fn attach_to_window(
     // handle numbers.
     let window_data = unsafe { *window };
     let attach_attempt = catch_unwind(AssertUnwindSafe(|| {
-        SoftwareRenderer::try_new(panel_for_attach(window_data, width, height))
+        SoftwareRenderer::try_new(display_size_for_attach(window_data, width, height))
     }));
     // Step 3: Hand the renderer back as an opaque pointer, or log and return
     // null. Two things fail: a framebuffer or depth buffer that could not be

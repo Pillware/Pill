@@ -7,11 +7,11 @@
 # `PILL_EMBEDDED_BOARD=xiao_esp32s3_psram`, or with a target whose `board:`
 # names it.
 
-# The console on the chip's own USB-Serial-JTAG rather than UART0. The panel is
+# The console on the chip's own USB-Serial-JTAG rather than UART0. The display is
 # wired to the D6 and D7 pads, which are GPIO 43 and 44 - UART0's pins on this
-# board - so every log byte sent there would arrive on the panel's clock line.
+# board - so every log byte sent there would arrive on the display's clock line.
 # The board has one USB-C, which carries both the flash and this console; ROM
-# messages still go out on UART0 at boot, while the panel is held in reset.
+# messages still go out on UART0 at boot, while the display is held in reset.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 
 # PSRAM, which this board has and the C6 does not. It is the octal part at

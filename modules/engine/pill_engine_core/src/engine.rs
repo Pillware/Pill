@@ -741,7 +741,7 @@ impl Engine {
     /// Adds time a frontend spent outside the engine frame to the breakdown,
     /// under a name of its own.
     ///
-    /// A panel's draw, or a window's present, belongs to no frame step,
+    /// A display's draw, or a window's present, belongs to no frame step,
     /// because both run between two [`Engine::process_frame`] calls. Repeated
     /// calls with one name add up into one row. Does nothing while the
     /// breakdown is off.

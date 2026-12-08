@@ -62,7 +62,7 @@ pub fn init(engine: &mut Engine) -> u32 {
 pub const SPIN_RATES_RADIANS_PER_SECOND: [f32; 3] = [0.6, 1.0, 0.3];
 
 /// Where the camera stands: on +Z, looking down -Z, close enough to fill a
-/// small panel.
+/// small display.
 #[cfg(feature = "rendering")]
 const CAMERA_TRANSLATION: [f32; 3] = [0.0, 0.0, 3.0];
 
@@ -122,7 +122,7 @@ pub fn setup(engine: &mut Engine) -> Result<(), String> {
         let transfer_bytes = display.transfer_bytes();
         engine
             .world_mut()
-            .insert_resource(pill_rendering::PanelOutputSlot::new(display));
+            .insert_resource(pill_rendering::DisplayOutputSlot::new(display));
         // The renderer allocates its buffers next, each needing one free block
         // of `width * height * 2` bytes: the heap below says whether it fits.
         let (free_bytes, largest_free_block_bytes) = free_heap();

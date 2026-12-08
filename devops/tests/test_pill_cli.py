@@ -30,10 +30,12 @@ DESCRIPTION
       a run that names none leaves the host to its `debug` default.
 
     These command lines are refused, each for a reason the person needs to
-    hear: `build --editor`, `run --editor` with an embedded target, a target
-    named `general`, cargo's `--target`, a C# project for `web` or `embedded`,
-    a bare `--profile`, `run --rust-profile`, `--csharp-profile` for a Rust
-    project, and a C# profile that is neither `debug` nor `release`.
+    hear: `build --editor`, `run --build-target` (a development run always
+    uses the base settings), `run --web` with `--headless` or
+    `--local_project_settings`, a target named `general`, cargo's `--target`,
+    a C# project for `web`, `embedded` or `run --web`, a bare `--profile`,
+    `run --rust-profile`, `--csharp-profile` for a Rust project, and a C#
+    profile that is neither `debug` nor `release`.
 
     The module features are deliberately absent from a run command: the host
     writes each module's wrapper and its feature list comes from
@@ -259,8 +261,28 @@ def check_the_refusals(failures: list) -> None:
         "embedded.c6",
     )
     check(
-        "embedded target is refused" in message,
-        f"run --editor with an embedded target is refused: {message}",
+        "takes no --build-target" in message and "pill.py build" in message,
+        f"run --build-target is refused: a development run uses the base settings: {message}",
+        failures,
+    )
+    message = refused("run", str(RENDERING_PROJECT), "--web", "--headless", "--print-command")
+    check(
+        "`run --web` takes no --headless" in message,
+        f"run --web --headless is refused: the page always draws: {message}",
+        failures,
+    )
+    message = refused(
+        "run", str(RENDERING_PROJECT), "--web", "--local_project_settings", "--print-command"
+    )
+    check(
+        "`run --web` takes no --local_project_settings" in message,
+        f"run --web --local_project_settings is refused: the page carries the base settings: {message}",
+        failures,
+    )
+    message = refused("run", str(MANAGED_PROJECT), "--web", "--print-command")
+    check(
+        "has no CLR" in message and "without --web" in message,
+        f"a C# project for run --web is refused: {message}",
         failures,
     )
     message = refused("build", str(RENDERING_PROJECT), "--build-target", "embedded.general")

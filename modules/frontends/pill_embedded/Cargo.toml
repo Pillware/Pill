@@ -49,10 +49,10 @@ default = []
 espidf = ["dep:esp-idf-sys", "dep:embuild"]
 # Draw the project on the display it registered. Once the project is set up,
 # the linked renderer is attached without a window, and every frame goes to the
-# project's panel output. A project that registered no display still runs
+# project's display output. A project that registered no display still runs
 # headless. `pill.py build --features rendering` turns this on, together
 # with the project's own `rendering` feature when the project has one.
-rendering = ["pill_player/panel"]
+rendering = ["pill_player/display"]
 
 # One binary per SDK, each needing its own feature. A build therefore names the
 # SDK it runs on, and a missing feature fails right away instead of at link

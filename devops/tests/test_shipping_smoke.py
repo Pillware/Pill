@@ -190,8 +190,8 @@ def build_shipping_binary(timeout: int) -> str:
     """Builds the shipping binary, returning an error message or "" on success.
 
     The build goes through `pill.py build`, the one command a ship uses: it
-    regenerates the bundle from the project's settings, clears `RUSTFLAGS` for
-    the reason a plain release build cannot work here (the workspace sets
+    regenerates the bundle from the project's settings, replaces `RUSTFLAGS`
+    for the reason a plain release build cannot work here (the workspace sets
     `-C prefer-dynamic`, which rustc refuses to combine with the release
     profile's `lto = "fat"`), and copies the artifacts into the build's folder.
     """

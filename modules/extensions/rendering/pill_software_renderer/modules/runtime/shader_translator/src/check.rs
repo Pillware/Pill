@@ -66,7 +66,7 @@ const ASSET_FOLDER: &str = "res";
 
 /// Walks `project_root`'s assets into the requirements a target must meet.
 ///
-/// `resolution` is the panel size the project draws at on that target; an
+/// `resolution` is the display size the project draws at on that target; an
 /// offscreen target's size is computed from it.
 ///
 /// A project with no `res` folder has no assets to ask a target about, since a

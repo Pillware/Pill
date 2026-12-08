@@ -39,10 +39,10 @@ move the console to USB-Serial-JTAG: read the log over the same USB-C cable you 
 ## Build the image
 
 Needs ESP-IDF 5.1.3 with its environment exported, its compiler for the chip, and
-the espup `esp` toolchain. Without the export `esp-idf-sys` downloads an ESP-IDF
-of its own and then fails the version check, and the RISC-V compiler that
-`idf_tools.py` does not add has to go on `PATH` by hand. From the repository
-root:
+the espup `esp` toolchain. Without the export the build stops and asks for it,
+because `esp-idf-sys` would otherwise download an ESP-IDF of its own and fail
+its version check. The RISC-V compiler that `idf_tools.py` does not add has to
+go on `PATH` by hand. From the repository root:
 
 ```powershell
 . "C:\Users\<you>\.espressif\esp-idf\v5.1.3\export.ps1"
@@ -52,7 +52,7 @@ python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-ta
 python devops/tools/pill.py build examples/cube_esp32/cube_esp32_rust --build-target embedded.c6 --features rendering
 ```
 
-The same line with `--target embedded.c6_xiao` or `--target embedded.s3_xiao` builds the cube for
+The same line with `--build-target embedded.c6_xiao` or `--build-target embedded.s3_xiao` builds the cube for
 the XIAOs. `--features rendering` turns on two features of that name: the
 project's, which builds the cube and registers the panel, and the embedded
 frontend's, which attaches the renderer with no window and hands it every frame.
@@ -69,8 +69,9 @@ and `s3_xiao` the second. A new board is a `board:` line plus its own folder;
 `PILL_EMBEDDED_BOARD` set by hand overrides the target for one build.
 
 The bundle lands in the project's `build/<date>/`, or where
-`PILL_ARTIFACTS_DIR` points: `CubeEsp32Rust.elf`, `bootloader.bin` and
-`memory_partitions_config.csv`.
+`PILL_ARTIFACTS_DIR` points: `CubeEsp32Rust.elf`, `bootloader.bin`,
+`partition-table.bin` and `memory_partitions_config.csv`. An image larger than
+its share of the app partition stops the build before anything is copied.
 
 ### The S3 is Xtensa
 
@@ -117,7 +118,7 @@ ready` reports the heap just before the renderer takes its two 134,400-byte
 buffers. A refused queued transfer logs `queued display transfer refused` once,
 and every frame goes blocking from then on.
 
-`[panel] frame timings` is gone: the project turns on the engine's frame
+The project turns on the engine's frame
 breakdown (`engine.frame_breakdown: true`), which logs one block every few
 seconds - `engine frame` with its six steps, `panel transfer wait`, `panel draw`
 and `panel hand-over`, `pacing sleep` (the rest of the 16.7 ms budget, at least
@@ -128,11 +129,13 @@ projects; turn it on with `engine.frame_breakdown: true`, or for one run with
 
 ## Frame rate
 
-About 50 frames a second on the C6 DevKitC-1, 16 on the C6 XIAO, 8 on the S3
-XIAO. Drawing takes 5 to 6 ms; nearly all of the rest of the frame is the picture
-on the wire - 8 ms at 64 MHz, 54 ms at the C6 XIAO's 20 MHz, 106 ms at the S3's
-10 MHz. The spin is scaled by each frame's time, so the cube turns as fast on all
-three. The project also runs in the desktop headless host
+Drawing is most of the frame. The C6 has no floating-point unit, and the first
+frame's `draw_micros` above is about 156 ms, so the cube runs at a few frames a
+second; the frame breakdown's `panel draw` line shows where the draw goes. The
+picture on the wire, 134,400 bytes, takes about 17 ms at the DevKitC-1's 64 MHz,
+54 ms at the C6 XIAO's 20 MHz and 108 ms at the S3's 10 MHz. With `Queued` the
+transfer runs while the next frame is drawn. The spin is scaled by each frame's
+time, so the cube turns as fast on all three. The project also runs in the desktop headless host
 (`PROJECT_PATH=../examples/cube_esp32/cube_esp32_rust`, `cargo run --package
 pill_standalone` from `modules/`), where nothing paces the updates.
 
@@ -167,5 +170,6 @@ ST7789 panels differ in a few settings, all constants in
 
 A framebuffer and a depth buffer at the panel's size, two bytes a pixel each: 263
 KB at 240x280, out of the roughly 336 KB of heap free after start-up. The driver
-adds one 4 KB staging buffer and sends every frame through it, so no frame is
-ever copied whole.
+adds one 4 KB staging buffer, which only the `Blocking` and byte-swapping paths
+copy the frame through; a `Queued` frame goes to the DMA straight from the
+framebuffer.

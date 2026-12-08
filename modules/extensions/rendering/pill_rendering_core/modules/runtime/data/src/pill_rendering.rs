@@ -59,7 +59,7 @@ pub use pill_renderer_api::gizmos::{
 };
 
 pub use pill_renderer_api::{
-    PanelFrame, PanelOutput, PanelOutputSlot, PixelByteOrder, RayTracedReflections,
+    DisplayFrame, DisplayOutput, DisplayOutputSlot, PixelByteOrder, RayTracedReflections,
     RayTracedShadows,
 };
 

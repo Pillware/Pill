@@ -32,7 +32,7 @@
 //!
 //! The cache stores the texels sRGB-encoded, as the file and the display both
 //! are. Sampling decodes them to linear light, because the lighting that reads
-//! them multiplies in linear light. The pack that writes the panel encodes the
+//! them multiplies in linear light. The pack that writes the display encodes the
 //! result again.
 //!
 //! A mip chain is a third of the base picture again. Only a profile that asks

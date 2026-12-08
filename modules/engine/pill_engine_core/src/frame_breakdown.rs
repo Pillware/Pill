@@ -125,7 +125,7 @@ pub struct FrameSectionTiming {
     /// The section's total time over the window, in nanoseconds.
     pub total_nanos: u64,
     /// The section this one is a part of, for a frontend that splits a section
-    /// it reported: a panel's draw can name the clear, the scene, the UI and
+    /// it reported: a display's draw can name the clear, the scene, the UI and
     /// the debug lines inside it.
     ///
     /// A part is not counted again in the block's named work, because its

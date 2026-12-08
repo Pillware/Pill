@@ -5,7 +5,7 @@
 //! - Run a statically linked project on an embedded target: the shared
 //!   start-up, the declaration check, the project setup and the frame loop.
 //! - When built with the `rendering` feature, draw the project on the display it
-//!   registered, through `pill_player`'s panel runtime (rendering without a
+//!   registered, through `pill_player`'s display runtime (rendering without a
 //!   window). Without the feature, the project runs headless.
 //! - Define [`Sdk`], the four methods each SDK's binary supplies: the worker
 //!   pool, the frame pacing, the heap probe and the time one float operation
@@ -103,7 +103,7 @@ pub trait Sdk {
 // =============================================================================
 
 /// Runs the linked project until the process ends. With the `rendering` feature
-/// it draws on the panel output the project registered; without it, it runs
+/// it draws on the display output the project registered; without it, it runs
 /// headless.
 ///
 /// Most of the start-up comes from `pill_player`, the same as every game
@@ -115,7 +115,7 @@ pub trait Sdk {
 /// Returns a report when:
 /// - the image registered no components or no systems;
 /// - the project cannot be set up;
-/// - the renderer cannot be attached to the panel the project registered.
+/// - the renderer cannot be attached to the display the project registered.
 ///
 /// Once the frame loop starts, the function never returns. A failed frame is
 /// logged instead of ending the run.
@@ -152,12 +152,12 @@ pub fn run<S: Sdk>() -> miette::Result<()> {
     // Step 7: with the `rendering` feature, draw on the display the project
     // registered. Without the feature, or without a display, run headless.
     #[cfg(feature = "rendering")]
-    return run_on_panel::<S>(runtime);
+    return run_on_display::<S>(runtime);
     #[cfg(not(feature = "rendering"))]
     run_frames::<S, _>(runtime)
 }
 
-/// Attaches the linked renderer to the panel output the project registered,
+/// Attaches the linked renderer to the display output the project registered,
 /// then runs the frames through it. Runs headless when the project registered
 /// no output.
 ///
@@ -167,16 +167,16 @@ pub fn run<S: Sdk>() -> miette::Result<()> {
 /// draw on it: the build links no renderer for the target, the renderer's
 /// registration reports a non-zero status, or the renderer's attach fails.
 #[cfg(feature = "rendering")]
-fn run_on_panel<S: Sdk>(runtime: pill_player::Runtime) -> miette::Result<()> {
-    let panel_attachment = pill_player::attach_panel_renderer(runtime).map_err(|error| {
-        miette::miette!("the renderer could not attach to the project's panel: {error}")
+fn run_on_display<S: Sdk>(runtime: pill_player::Runtime) -> miette::Result<()> {
+    let display_attachment = pill_player::attach_display_renderer(runtime).map_err(|error| {
+        miette::miette!("the renderer could not attach to the project's display: {error}")
     })?;
-    match panel_attachment {
-        pill_player::PanelAttachment::Attached(driver) => run_frames::<S, _>(driver),
-        pill_player::PanelAttachment::NoOutput(runtime) => {
+    match display_attachment {
+        pill_player::DisplayAttachment::Attached(driver) => run_frames::<S, _>(driver),
+        pill_player::DisplayAttachment::NoOutput(runtime) => {
             pill_core::info!(
                 target: telemetry_target::SYSTEM,
-                "[embedded] the project registered no panel output; running headless"
+                "[embedded] the project registered no display output; running headless"
             );
             run_frames::<S, _>(runtime)
         }

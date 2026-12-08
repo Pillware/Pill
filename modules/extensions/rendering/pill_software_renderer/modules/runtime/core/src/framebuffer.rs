@@ -32,7 +32,7 @@
 //! # Colour
 //!
 //! The stored pixels are sRGB-encoded, like the display and every texture and
-//! UI colour the panel shows. Lighting runs in linear light, so the drawing
+//! UI colour the display shows. Lighting runs in linear light, so the drawing
 //! path decodes what it samples, multiplies in linear, and encodes the result
 //! before it packs. Blending does the same: [`Framebuffer::blend_pixel`] and
 //! [`Framebuffer::blend_span`] decode both the stored pixel and the source
@@ -100,7 +100,7 @@ fn encode_table() -> &'static [f32; SRGB_ENCODE_STEPS] {
 /// broken value cannot put a wild bit pattern into the buffer.
 ///
 /// An offscreen target's `RGBA8` storage encodes the same way, through this
-/// same table, so eight bits mean the same value on the panel and in a target.
+/// same table, so eight bits mean the same value on the display and in a target.
 #[inline]
 pub(crate) fn encode_channel(linear_channel: f32) -> f32 {
     let last_step = SRGB_ENCODE_STEPS - 1;
@@ -176,7 +176,7 @@ impl Framebuffer {
     /// # Panics
     ///
     /// Panics when the allocation fails. An offscreen target's surface allocates
-    /// through this constructor; the panel's framebuffers use [`Self::try_new`],
+    /// through this constructor; the display's framebuffers use [`Self::try_new`],
     /// which reports the failure.
     pub fn new(width: u32, height: u32) -> Self {
         Self::try_new(width, height).unwrap_or_else(|error| panic!("{error}"))
@@ -464,7 +464,7 @@ pub(crate) fn surface_allocation_failed(
 ///
 /// A core without wide stores writes 16 bits per instruction, so a plain fill
 /// over halfwords costs one instruction for every two buffer bytes. Filling two
-/// halfwords per 32-bit store halves that. On the ESP32-C6, for a 240x280 panel,
+/// halfwords per 32-bit store halves that. On the ESP32-C6, for a 240x280 display,
 /// that is the difference between about 2.5 ms and about 1 ms per frame.
 ///
 /// A slice's first and last bytes need not fall on a word boundary, and a
@@ -486,7 +486,7 @@ pub fn fill_halfwords(pixels: &mut [u16], halfword: u16) {
 ///
 /// A plain `fill` on a `u32` slice spends more instructions on its loop than on
 /// the stores. On a core with no wide stores, that loop is most of what a clear
-/// costs. Four stores between the loop's own instructions take a 240x280 panel
+/// costs. Four stores between the loop's own instructions take a 240x280 display
 /// from about 1.3 ms to about 0.5 ms.
 #[inline]
 fn fill_words(words: &mut [u32], pattern: u32) {
@@ -560,7 +560,7 @@ pub fn unpack_rgb565_linear(pixel: u16) -> [f32; 3] {
 /// Packs linear-light channels into one RGB565 pixel, encoded as sRGB first.
 ///
 /// This is what a lit pixel goes through: lighting multiplies in linear light,
-/// and the panel shows the sRGB encoding of the result, as the GPU's sRGB
+/// and the display shows the sRGB encoding of the result, as the GPU's sRGB
 /// surface does.
 #[inline]
 pub fn pack_rgb565_linear(red: f32, green: f32, blue: f32) -> u16 {
@@ -754,7 +754,7 @@ mod tests {
         }
     }
 
-    /// A lit midtone goes to the panel as its sRGB encoding: half the light is
+    /// A lit midtone goes to the display as its sRGB encoding: half the light is
     /// stored near code 0.735, not 0.5, which is what the GPU's sRGB surface
     /// stores for the same value.
     #[test]

@@ -49,8 +49,8 @@ fn sample_window() -> FrameBreakdown {
     breakdown_state.record_step(FrameStep::PostProject, 96_000_000);
     breakdown_state.record_frame(100_000_000);
     breakdown_state.record_frame(60_000_000);
-    breakdown_state.record_section("panel draw", 100_000_000);
-    breakdown_state.record_section("panel hand-over", 20_000_000);
+    breakdown_state.record_section("display draw", 100_000_000);
+    breakdown_state.record_section("display hand-over", 20_000_000);
 
     let mut breakdown = breakdown_state.take();
     breakdown.mark_phase_batches_overlapping(RunPhase::PostProject);
@@ -88,7 +88,7 @@ fn a_window_accumulates_frames_steps_and_sections_and_starts_again_when_taken() 
     // Nothing is recorded while the breakdown is off.
     breakdown_state.record_step(FrameStep::Project, 5);
     breakdown_state.record_frame(10);
-    breakdown_state.record_section("panel draw", 20);
+    breakdown_state.record_section("display draw", 20);
     assert!(breakdown_state.take().is_empty());
 
     breakdown_state.set_enabled(true);
@@ -96,7 +96,7 @@ fn a_window_accumulates_frames_steps_and_sections_and_starts_again_when_taken() 
     breakdown_state.record_step(FrameStep::PreProject, 4_000_000);
     breakdown_state.record_frame(10_000_000);
     breakdown_state.record_frame(20_000_000);
-    breakdown_state.record_section("panel draw", 3_000_000);
+    breakdown_state.record_section("display draw", 3_000_000);
 
     let window = breakdown_state.take();
     assert_eq!(window.frame_count(), 2);
@@ -117,9 +117,9 @@ fn a_window_accumulates_frames_steps_and_sections_and_starts_again_when_taken() 
 fn a_section_recorded_twice_under_one_name_becomes_one_row() {
     let mut breakdown_state = FrameBreakdownState::new();
     breakdown_state.set_enabled(true);
-    breakdown_state.record_section("panel draw", 1_000_000);
-    breakdown_state.record_section("panel hand-over", 500_000);
-    breakdown_state.record_section("panel draw", 2_000_000);
+    breakdown_state.record_section("display draw", 1_000_000);
+    breakdown_state.record_section("display hand-over", 500_000);
+    breakdown_state.record_section("display draw", 2_000_000);
     breakdown_state.record_frame(10_000_000);
 
     let window = breakdown_state.take();
@@ -127,12 +127,12 @@ fn a_section_recorded_twice_under_one_name_becomes_one_row() {
         window.sections(),
         [
             FrameSectionTiming {
-                name: "panel draw".to_string(),
+                name: "display draw".to_string(),
                 total_nanos: 3_000_000,
                 parent: None,
             },
             FrameSectionTiming {
-                name: "panel hand-over".to_string(),
+                name: "display hand-over".to_string(),
                 total_nanos: 500_000,
                 parent: None,
             },
@@ -145,7 +145,7 @@ fn turning_the_breakdown_off_discards_the_window_in_progress() {
     let mut breakdown_state = FrameBreakdownState::new();
     breakdown_state.set_enabled(true);
     breakdown_state.record_frame(10_000_000);
-    breakdown_state.record_section("panel draw", 1_000_000);
+    breakdown_state.record_section("display draw", 1_000_000);
 
     breakdown_state.set_enabled(false);
     breakdown_state.set_enabled(true);
@@ -222,8 +222,8 @@ fn the_block_lists_every_row_slowest_first_with_the_time_nothing_named() {
         "│  ├─ scripts                  2.0 ms   1.0%\n",
         "│  ├─ second command flush     0.0 ms   0.0%\n",
         "│  └─ post-project phase      48.0 ms  24.0%  (parallel batches: these rows add up to more than the phase)\n",
-        "├─ panel draw              50.0 ms  25.0%\n",
-        "├─ panel hand-over         10.0 ms   5.0%\n",
+        "├─ display draw            50.0 ms  25.0%\n",
+        "├─ display hand-over       10.0 ms   5.0%\n",
         "├─ other                   60.0 ms  30.0%\n",
         "└─ systems: 2 ran, 1 did not run, slowest first\n",
         "   ├─ render_scene               48.0 ms  24.0%  2 runs  project, post_project\n",
@@ -259,22 +259,22 @@ fn a_section_split_into_parts_prints_them_under_it_and_counts_them_once() {
     let mut breakdown_state = FrameBreakdownState::new();
     breakdown_state.set_enabled(true);
     breakdown_state.record_frame(20_000_000);
-    breakdown_state.record_section("panel draw", 60_000_000);
-    breakdown_state.record_subsection("panel draw", "panel scene", 50_000_000);
-    breakdown_state.record_subsection("panel draw", "panel clear", 10_000_000);
+    breakdown_state.record_section("display draw", 60_000_000);
+    breakdown_state.record_subsection("display draw", "display scene", 50_000_000);
+    breakdown_state.record_subsection("display draw", "display clear", 10_000_000);
 
     let lines = breakdown_state.take().lines(100_000_000);
     let parent = lines
         .iter()
-        .position(|line| line.contains("panel draw"))
+        .position(|line| line.contains("display draw"))
         .expect("the section the parts belong to is a row of its own");
     assert!(
-        lines[parent + 1].starts_with("│  ├─ panel scene"),
+        lines[parent + 1].starts_with("│  ├─ display scene"),
         "the parts follow their section, slowest first: {}",
         lines[parent + 1]
     );
     assert!(
-        lines[parent + 2].starts_with("│  └─ panel clear"),
+        lines[parent + 2].starts_with("│  └─ display clear"),
         "the last part closes the branch: {}",
         lines[parent + 2]
     );
@@ -299,11 +299,13 @@ fn a_part_whose_section_was_never_recorded_is_a_row_of_its_own() {
     let mut breakdown_state = FrameBreakdownState::new();
     breakdown_state.set_enabled(true);
     breakdown_state.record_frame(20_000_000);
-    breakdown_state.record_subsection("panel draw", "panel scene", 5_000_000);
+    breakdown_state.record_subsection("display draw", "display scene", 5_000_000);
 
     let lines = breakdown_state.take().lines(100_000_000);
     assert!(
-        lines.iter().any(|line| line.starts_with("├─ panel scene")),
+        lines
+            .iter()
+            .any(|line| line.starts_with("├─ display scene")),
         "a part with no parent row is shown, not hidden: {lines:?}"
     );
 }
@@ -323,7 +325,7 @@ fn rows_overlap_only_with_a_multi_system_batch_and_a_second_thread() {
 fn a_window_without_frames_has_no_lines() {
     let mut breakdown_state = FrameBreakdownState::new();
     breakdown_state.set_enabled(true);
-    breakdown_state.record_section("panel draw", 1_000_000);
+    breakdown_state.record_section("display draw", 1_000_000);
 
     assert!(breakdown_state.take().lines(0).is_empty());
 }

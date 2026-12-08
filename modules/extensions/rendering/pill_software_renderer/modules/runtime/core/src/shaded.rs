@@ -110,13 +110,13 @@ pub struct Varyings {
     pub normal: Vec3,
 }
 
-/// Where a corner sits on the panel. The pixel loop interpolates its position
+/// Where a corner sits on the display. The pixel loop interpolates its position
 /// and depth from these values.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Screen {
-    /// Horizontal position in panel pixels.
+    /// Horizontal position in display pixels.
     pub x: f32,
-    /// Vertical position in panel pixels, growing down.
+    /// Vertical position in display pixels, growing down.
     pub y: f32,
     /// Normalised depth: `0.0` at the near plane, `1.0` at the far one.
     pub depth: f32,
@@ -125,7 +125,7 @@ pub struct Screen {
     pub inv_w: f32,
 }
 
-/// One triangle corner: where it sits on the panel and what varyings it
+/// One triangle corner: where it sits on the display and what varyings it
 /// carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Corner {
@@ -202,7 +202,7 @@ pub fn place(
     Placed { clip, varyings }
 }
 
-/// Projects a placed corner onto the panel.
+/// Projects a placed corner onto the display.
 pub fn project(placed: Placed, viewport: RenderViewport) -> Corner {
     let clip = placed.clip;
     let inverse_w = 1.0 / clip[3];
@@ -221,7 +221,7 @@ pub fn project(placed: Placed, viewport: RenderViewport) -> Corner {
 /// polygon to draw and how many of them there are.
 ///
 /// A corner behind the camera has a `w` at or below zero, and dividing by it
-/// would put the corner on the wrong side of the panel, so the triangle is cut
+/// would put the corner on the wrong side of the display, so the triangle is cut
 /// at the plane and the piece the camera can see is drawn. The varyings are
 /// mixed along the cut edge, in clip space, which is where they are linear.
 fn clip_to_near(corners: [Placed; 3]) -> (usize, [Placed; 4]) {
@@ -1691,7 +1691,7 @@ mod tests {
         (framebuffer, depth)
     }
 
-    /// A viewport covering a whole panel of the same size.
+    /// A viewport covering a whole display of the same size.
     fn viewport(width: u32, height: u32) -> RenderViewport {
         RenderViewport {
             x: 0,
@@ -1719,7 +1719,7 @@ mod tests {
         }
     }
 
-    /// A corner at a panel position of a `width` by `height` panel, in clip
+    /// A corner at a display position of a `width` by `height` display, in clip
     /// space with the view projection at the identity, carrying the varyings a
     /// flat, unlit triangle has and the texture coordinate `uv`.
     fn placed_at(x: f32, y: f32, width: f32, height: f32, uv: Vec2) -> Placed {
@@ -1871,10 +1871,10 @@ mod tests {
 
     /// The vertex stage places a corner. With the view projection at the identity,
     /// the middle of the viewport is the clip-space origin, a mesh x of 0.5 puts
-    /// the corner three quarters across the panel, and a mesh y of 0.5 puts it a
+    /// the corner three quarters across the display, and a mesh y of 0.5 puts it a
     /// quarter down.
     #[test]
-    fn the_vertex_stage_places_a_corner_on_the_panel() {
+    fn the_vertex_stage_places_a_corner_on_the_display() {
         let texels = [0xFFFF_u16];
         let texture = Texture2d::new(1, 1, &texels);
         let lights = LightBlock::default();
@@ -1958,7 +1958,7 @@ mod tests {
     }
 
     /// A triangle entirely behind the camera writes nothing, rather than
-    /// dividing by a negative `w` and painting the panel with the result.
+    /// dividing by a negative `w` and painting the display with the result.
     #[test]
     fn a_triangle_entirely_behind_the_camera_draws_nothing() {
         let (mut framebuffer, mut depth) = target(16, 16);

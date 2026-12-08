@@ -1,4 +1,4 @@
-//! Drawing the frame's debug geometry into the panel: lines and labels.
+//! Drawing the frame's debug geometry into the display: lines and labels.
 //!
 //! # Responsibilities
 //!
@@ -42,11 +42,11 @@ use crate::framebuffer::Framebuffer;
 
 /// How far each side of a line quad is moved from the segment, in pixels. A
 /// line is therefore one and a half pixels wide, which reads as one pixel plus
-/// a soft edge on a small panel.
+/// a soft edge on a small display.
 const LINE_HALF_WIDTH: f32 = 0.75;
 
-/// How many panel pixels one font pixel covers. The panel draws the shared font
-/// at its own size, so one glyph pixel is one panel pixel.
+/// How many display pixels one font pixel covers. The display draws the shared font
+/// at its own size, so one glyph pixel is one display pixel.
 const GLYPH_SCALE: u32 = 1;
 
 /// The width of one character cell in font pixels: the glyph and one column of
@@ -59,7 +59,7 @@ const GLYPH_ADVANCE: u32 = GLYPH_WIDTH + 1;
 
 /// Draws the frame's debug lines and labels into `framebuffer`.
 ///
-/// `depth` is the scene's depth buffer, one entry per panel pixel, or an empty
+/// `depth` is the scene's depth buffer, one entry per display pixel, or an empty
 /// slice when there is none; a drawing that asks for a depth test against an
 /// empty buffer is drawn. Drawings marked editor-only are skipped, because this
 /// renderer draws no editor overlay. Returns whether anything reached the
@@ -108,9 +108,9 @@ fn draw_line(
         return false;
     };
 
-    // Step 1: Turn the six clip-space corners into panel pixels. The shared
+    // Step 1: Turn the six clip-space corners into display pixels. The shared
     // projection counts pixels from the viewport's centre with y growing up;
-    // the panel counts from its top-left corner with y growing down.
+    // the display counts from its top-left corner with y growing down.
     let centre = [
         viewport.x as f32 + viewport.width as f32 * 0.5,
         viewport.y as f32 + viewport.height as f32 * 0.5,
@@ -292,9 +292,9 @@ fn draw_label(
     // Step 2: Place the text's cell around the anchor by its alignment, and
     // draw the plate behind it.
     let scale = label.scale.max(0.1);
-    let to_panel_pixels = |value: u32| (value as f32 * scale) as u32;
+    let to_display_pixels = |value: u32| (value as f32 * scale) as u32;
     let column_count = label.text.chars().count() as u32;
-    let text_width = column_count * to_panel_pixels(GLYPH_ADVANCE);
+    let text_width = column_count * to_display_pixels(GLYPH_ADVANCE);
     let start_x = match label.align {
         LabelAlign::Left => origin_x,
         LabelAlign::Center => origin_x - text_width as f32 * 0.5,
@@ -307,7 +307,7 @@ fn draw_label(
             start_x,
             origin_y,
             text_width,
-            to_panel_pixels(GLYPH_ROWS as u32),
+            to_display_pixels(GLYPH_ROWS as u32),
             background,
         );
     }
@@ -317,7 +317,7 @@ fn draw_label(
         let Some(glyph) = glyph_rows(character) else {
             continue;
         };
-        let cell_x = start_x + (index as u32 * to_panel_pixels(GLYPH_ADVANCE)) as f32;
+        let cell_x = start_x + (index as u32 * to_display_pixels(GLYPH_ADVANCE)) as f32;
         drew |= draw_glyph(framebuffer, glyph, cell_x, origin_y, color, scale);
     }
     drew
@@ -424,7 +424,7 @@ mod tests {
         );
 
         assert!(drew);
-        // The segment crosses the middle of the panel: its ends sit about
+        // The segment crosses the middle of the display: its ends sit about
         // 35 pixels either side of the centre.
         let lit = |x: u32| framebuffer.pixel(x, 120) != Some(0x0000);
         assert!(lit(86), "the left end of the line is drawn");
@@ -509,7 +509,7 @@ mod tests {
     }
 
     /// A line behind the camera draws nothing instead of a streak across the
-    /// panel.
+    /// display.
     #[test]
     fn a_line_behind_the_camera_draws_nothing() {
         let mut framebuffer = Framebuffer::new(240, 240);
@@ -530,7 +530,7 @@ mod tests {
         assert_eq!(framebuffer.pixel(120, 120), Some(0x0000));
     }
 
-    /// A line's own colour is what reaches the panel, mixed with alpha.
+    /// A line's own colour is what reaches the display, mixed with alpha.
     #[test]
     fn a_line_blends_its_colour_over_the_scene() {
         let mut framebuffer = Framebuffer::new(240, 240);

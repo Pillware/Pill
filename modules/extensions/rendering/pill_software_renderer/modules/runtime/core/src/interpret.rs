@@ -381,15 +381,15 @@ mod tests {
         Value::Struct(vec![Value::Vector(vec![0.5, 0.6, 0.7]), Value::Float(0.0)])
     }
 
-    /// A panel to draw a triangle into, and the depth buffer the triangle is
+    /// A display to draw a triangle into, and the depth buffer the triangle is
     /// tested against.
-    fn panel(width: u32, height: u32) -> (crate::framebuffer::Framebuffer, Vec<u16>) {
+    fn display(width: u32, height: u32) -> (crate::framebuffer::Framebuffer, Vec<u16>) {
         let framebuffer = crate::framebuffer::Framebuffer::new(width, height);
         let depth_buffer = vec![u16::MAX; (width * height) as usize];
         (framebuffer, depth_buffer)
     }
 
-    /// A corner at a pixel position on a `width` by `height` panel, carrying the
+    /// A corner at a pixel position on a `width` by `height` display, carrying the
     /// varyings an unlit triangle has and the texture coordinate `uv`.
     fn corner(x: f32, y: f32, width: f32, height: f32, uv: Vec2) -> crate::shaded::Placed {
         crate::shaded::Placed {
@@ -456,7 +456,7 @@ mod tests {
             height: 16,
         };
         let draw_and_read_pixel = |shading| {
-            let (mut framebuffer, mut depth_buffer) = panel(16, 16);
+            let (mut framebuffer, mut depth_buffer) = display(16, 16);
             let written_pixel_count = shaded::draw_triangle(
                 &mut framebuffer,
                 &mut depth_buffer,
@@ -514,13 +514,13 @@ mod tests {
         /// The one tolerance the corpus allows, measured in steps of an RGB565
         /// channel.
         ///
-        /// The panel stores 5 bits of red and blue and 6 bits of green, so one
+        /// The display stores 5 bits of red and blue and 6 bits of green, so one
         /// step is the smallest difference the picture can show. The two
         /// implementations run different code for the same maths: the
         /// translator's emitted statements on one side, the interpreter's
         /// evaluation of the text on the other. Float rounding can differ in the
         /// last bit, and a difference that survives the quantisation to RGB565 is
-        /// either invisible on the panel or a real disagreement.
+        /// either invisible on the display or a real disagreement.
         const TOLERANCE_STEPS: i32 = 1;
 
         /// Splits a packed RGB565 pixel into its red, green and blue channels,
@@ -542,13 +542,13 @@ mod tests {
                 && (left_blue - right_blue).abs() <= TOLERANCE_STEPS
         }
 
-        /// Returns the first pixel where the two panels disagree, described so a
+        /// Returns the first pixel where the two displays disagree, described so a
         /// failure names the pixel and both colours, or a note about their sizes
-        /// when the panels are not the same size. `None` when they agree.
+        /// when the displays are not the same size. `None` when they agree.
         fn first_disagreement(generated: &[u16], interpreted: &[u16]) -> Option<String> {
             if generated.len() != interpreted.len() {
                 return Some(format!(
-                    "the panels differ in size: {} against {}",
+                    "the displays differ in size: {} against {}",
                     generated.len(),
                     interpreted.len()
                 ));
@@ -595,7 +595,7 @@ mod tests {
         }
 
         /// Draws one triangle of `base`'s shader through both implementations and
-        /// returns the two panels' pixels: the generated stage's first, the
+        /// returns the two displays' pixels: the generated stage's first, the
         /// interpreted text's second.
         ///
         /// The first draw runs the code the translator generated for the
@@ -639,8 +639,8 @@ mod tests {
                 width: 16,
                 height: 16,
             };
-            let draw_panel = |shading| {
-                let (mut framebuffer, mut depth_buffer) = panel(16, 16);
+            let draw_display = |shading| {
+                let (mut framebuffer, mut depth_buffer) = display(16, 16);
                 let written_pixel_count = shaded::draw_triangle(
                     &mut framebuffer,
                     &mut depth_buffer,
@@ -655,9 +655,9 @@ mod tests {
                 assert!(written_pixel_count > 0, "the triangle wrote no pixel");
                 framebuffer
             };
-            let generated = draw_panel(Shading::generated(base));
+            let generated = draw_display(Shading::generated(base));
             let interpreted_draw = shaded::InterpretedDraw::new(base, program.as_ref(), &draw);
-            let interpreted = draw_panel(Shading::Interpreted(&interpreted_draw));
+            let interpreted = draw_display(Shading::Interpreted(&interpreted_draw));
             assert!(
                 is_informative(&generated),
                 "the draw painted one colour ({}), so a disagreement could not show",
@@ -666,10 +666,10 @@ mod tests {
             (generated.pixels().to_vec(), interpreted.pixels().to_vec())
         }
 
-        /// Whether a drawn panel is worth comparing: it holds at least one pixel
+        /// Whether a drawn display is worth comparing: it holds at least one pixel
         /// that is not black, and at least one pixel that differs from the first.
-        fn is_informative(panel: &crate::framebuffer::Framebuffer) -> bool {
-            let pixels = panel.pixels();
+        fn is_informative(display: &crate::framebuffer::Framebuffer) -> bool {
+            let pixels = display.pixels();
             pixels.iter().any(|pixel| *pixel != 0) && pixels.iter().any(|pixel| *pixel != pixels[0])
         }
 

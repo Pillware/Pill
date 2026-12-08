@@ -9,7 +9,7 @@
 //!   refuse the ones a profile has no room for ([`Refusal`]).
 //! - Encode and decode a target's pixels: encoding goes through the
 //!   framebuffer's colour table, so a pixel costs the same conversion as the
-//!   panel, and decoding converts directly.
+//!   display, and decoding converts directly.
 //!
 //! # Design
 //!
@@ -24,7 +24,7 @@
 //! C6) allows no format, so a chain that names a target costs nothing there
 //! beyond one log line, and the pass that wanted it is skipped.
 //!
-//! `RGBA8` holds sRGB-encoded channels, like the framebuffer and the panel, so
+//! `RGBA8` holds sRGB-encoded channels, like the framebuffer and the display, so
 //! eight bits go as far as they do in a texture. `RGBA16F` holds linear light as
 //! halves, because a chain that adds passes up - a bloom summing bright pixels -
 //! needs values above 1.0, which eight encoded bits cannot hold. A pass samples
@@ -282,7 +282,7 @@ impl RenderTarget {
     /// Carries what a pass drew on the surface into the target's own picture.
     ///
     /// `RGBA8` stores the surface's own sRGB-encoded channels, so the picture a
-    /// target hands on is the one a panel would have shown. `RGBA16F` stores it
+    /// target hands on is the one a display would have shown. `RGBA16F` stores it
     /// in linear light, the form a lighting chain adds up; until a tier shades in
     /// floats, the values it holds are the ones eight bits could carry.
     pub fn publish(&mut self) {

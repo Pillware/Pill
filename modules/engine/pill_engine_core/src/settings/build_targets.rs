@@ -749,7 +749,7 @@ mod tests {
                 "",
                 "max_resolution",
                 SettingDefault::List(&[]),
-                "The largest panel the renderer draws.",
+                "The largest display the renderer draws.",
             )
             .with_timing(ApplyTiming::Build),
             SettingSpec::new(
@@ -1049,7 +1049,7 @@ build_target_overrides:
                 .value("pill_software_renderer", "max_resolution")
                 .map(|value| value.source.clone()),
             Some(SettingSource::Project),
-            "the general section's panel replaces the base file's"
+            "the general section's display replaces the base file's"
         );
         assert_eq!(
             resolved

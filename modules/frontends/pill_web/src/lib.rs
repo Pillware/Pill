@@ -9,6 +9,8 @@
 //!   asynchronously, and run one frame per browser animation frame.
 //! - Feed the canvas's keyboard and mouse events to the engine. The canvas is
 //!   focusable and focused at start, so keys reach the game without a click.
+//! - Show a processor renderer's frames on the canvas (`canvas_presenter`): the
+//!   software renderer draws into its own pixel buffer, not on a surface.
 //! - Provide the browser editor frontend (`pill_web_editor`) with the start-up
 //!   and canvas helpers it shares with this one.
 //!
@@ -31,6 +33,9 @@
 
 #![cfg(target_arch = "wasm32")]
 
+// Showing a processor renderer's frames on the canvas.
+mod canvas_presenter;
+
 // Standard library
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -52,6 +57,9 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys};
 use winit::window::{Window, WindowId};
 
+// Current crate
+use canvas_presenter::CanvasPresenter;
+
 // =============================================================================
 // WebApplication
 // =============================================================================
@@ -68,6 +76,9 @@ struct WebApplication {
     /// its renderer together. The attach future on the browser's event loop
     /// fills it in.
     frame_driver: Rc<RefCell<Option<RenderingRuntime>>>,
+    /// What shows a processor renderer's frames on the canvas. A renderer
+    /// that draws on the canvas itself never hands it a frame.
+    canvas_presenter: CanvasPresenter,
 }
 
 impl WebApplication {
@@ -85,7 +96,13 @@ impl WebApplication {
             return;
         };
         match frame_driver.run_frame() {
-            Ok(()) => window.request_redraw(),
+            Ok(()) => {
+                // A processor renderer leaves its frame in its own buffer
+                // instead of on the canvas, so it is put there here.
+                self.canvas_presenter
+                    .show(frame_driver.display_mut().renderer().display_frame());
+                window.request_redraw();
+            }
             Err(error) => report_failure("frame render", &error),
         }
     }
@@ -116,6 +133,7 @@ impl ApplicationHandler for WebApplication {
         // only learns the canvas's size when its resize observer reports,
         // which can happen after the attach below.
         let canvas_laid_out_size = canvas_physical_size(&canvas);
+        self.canvas_presenter.set_canvas(canvas.clone());
         // Keyboard events only reach an element that can hold focus. Focusing
         // the canvas now saves the player a click before the first key works.
         let focus_target = canvas.clone();
@@ -235,6 +253,7 @@ pub fn run(project: StaticProject, canvas_id: &str) {
             runtime: Some(runtime),
             window: None,
             frame_driver: Rc::new(RefCell::new(None)),
+            canvas_presenter: CanvasPresenter::new(),
         });
     });
 }

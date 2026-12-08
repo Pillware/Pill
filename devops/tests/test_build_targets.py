@@ -30,10 +30,13 @@ DESCRIPTION
       - the build picks the build's triple for cargo, swaps the name for it on
         the command line, and leaves a build that names no triple with no
         `--target` flag at all;
+      - an embedded target that names no board is refused, and a build
+        carries its target's flash use limit;
       - the chip an embedded build names is its board's, and a board that
         builds for another triple names none;
       - the capability check is asked about the project's own build, with no
-        board folder named, and writes the plan where the bundle reads it.
+        board folder named, and writes the plan where the bundle reads it;
+        a desktop build runs no check and names no plan.
 
 USAGE
   python devops/tests/test_build_targets.py
@@ -93,6 +96,23 @@ build_target_overrides:
       board_c6:
         device:
           board: xiao_esp32c6
+          flash_use_limit_percent: 75
+"""
+
+# A project whose one embedded target names no board, here or in `general:`.
+NO_BOARD_PROJECT = """\
+modules:
+  pill_rendering:
+    enabled: true
+  pill_software_renderer:
+    enabled: true
+build_target_overrides:
+  embedded:
+    targets:
+      bare:
+        modules:
+          pill_software_renderer:
+            on_unsupported: refuse
 """
 
 
@@ -375,6 +395,37 @@ def main() -> int:
                 argument.startswith("--target=") for argument in host_request.arguments
             ),
         )
+        expect(
+            failures,
+            "an embedded build carries its target's flash use limit, and a host build the default",
+            request.flash_use_limit_percent == 75
+            and host_request.flash_use_limit_percent
+            == build_module.EMBEDDED_FLASH_BUDGET_PERCENT,
+        )
+
+        # An embedded target with no board has no triple. Built anyway, it
+        # would make a desktop executable under the embedded target's name.
+        no_board_project = write_project(root / "no-board", NO_BOARD_PROJECT)
+        try:
+            build_module.resolve_build_request(
+                [
+                    "--project",
+                    str(no_board_project),
+                    "--no-default-features",
+                    "--features",
+                    "shipping",
+                    "--target",
+                    "embedded.bare",
+                ]
+            )
+            no_board_message = ""
+        except build_module.BuildRequestError as error:
+            no_board_message = str(error)
+        expect(
+            failures,
+            "an embedded target that names no board is refused, naming `device.board`",
+            "names no board" in no_board_message and "device.board" in no_board_message,
+        )
 
         # The chip is the board's: `riscv32imac-esp-espidf` fits three chips, and
         # `esp-idf-sys` refuses to guess, so the board that builds for the triple
@@ -468,6 +519,17 @@ def main() -> int:
                 "embedded.board_c6",
             ]
         )
+        shipped_host = build_module.resolve_build_request(
+            [
+                "--project",
+                str(shipped_project),
+                "--no-default-features",
+                "--features",
+                "shipping",
+                "--target",
+                "standalone",
+            ]
+        )
         real_run = build_module.subprocess.run
         build_module.subprocess.run = fake_run
         try:
@@ -510,6 +572,21 @@ def main() -> int:
                 and "--resolved-plan" in commands[2]
                 and build_module.RESOLVED_PLAN_FILE
                 in commands[2][commands[2].index("--resolved-plan") + 1],
+            )
+
+            # A desktop build names a target but no board, so no check runs and
+            # no plan is written. Naming the plan anyway would hand the generator
+            # a file an earlier embedded build left, or a missing one.
+            commands.clear()
+            answers[:] = [1]
+            build_module.generate_bundle(shipped_host)
+            expect(
+                failures,
+                "a desktop build runs no check and hands the generator no plan",
+                len(commands) == 2
+                and build_module.SHADER_CHECK_PACKAGE not in commands[0]
+                and "--build-target" in commands[1]
+                and "--resolved-plan" not in commands[1],
             )
         finally:
             build_module.subprocess.run = real_run

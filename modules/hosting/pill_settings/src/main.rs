@@ -321,8 +321,9 @@ fn print_resolution(
 
 /// Builds the JSON report a script reads.
 ///
-/// The report holds the build's board, triple, chip and renderer, every setting
-/// with the source it came from, and the diagnostics.
+/// The report holds the build's board, triple, chip and renderer, the share of
+/// the app partition its image may fill, every setting with the source it came
+/// from, and the diagnostics.
 fn to_json_text(resolution: &pill_settings::resolve::Resolution) -> String {
     let mut settings_by_path = serde_json::Map::new();
     for (path, resolved) in resolution.settings.all_values() {
@@ -345,6 +346,7 @@ fn to_json_text(resolution: &pill_settings::resolve::Resolution) -> String {
         "triple": resolution.triple,
         "chip": resolution.chip,
         "renderer": resolution.renderer,
+        "flash_use_limit_percent": resolution.flash_use_limit_percent,
         "settings": settings_by_path,
         "diagnostics": diagnostics,
     });
