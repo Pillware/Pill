@@ -1,22 +1,26 @@
-//! Errors of the standalone frontend. [`FrontendError`] holds the `winit`
-//! failures, and [`RunError`] is what a run can end with.
+//! Errors of the standalone frontend. [`WindowedFrontendError`] holds the failures of
+//! the `winit` event loop and of the native window, and [`RunError`] is the
+//! error a run can end with.
 //!
 //! # Responsibilities
 //!
-//! - Declares [`FrontendError`], the failures of creating or running the
-//!   `winit` event loop and of creating the native window.
-//! - Declares [`RunError`], what a run can end with: a setup failure, a
-//!   frontend failure, or a renderer failure.
+//! - Declares [`WindowedFrontendError`], the failures a windowed build reports when the
+//!   `winit` event loop cannot be created or run, or when the native window
+//!   cannot be created.
+//! - Declares [`RunError`], the error a run ends with: the host or the runtime
+//!   failed to start, the frontend failed, or the renderer failed.
 //!
 //! # Design
 //!
 //! Both types live in the crate that owns the event loop. `pill_core` is the
-//! shared dylib that every module, project and hot patch imports, so a
-//! `winit` type placed there would add the windowing library to all of their
-//! dependency graphs, for an error only this binary constructs.
+//! shared dylib that every module, project and hot patch imports, so a `winit`
+//! type placed there would add the windowing library to all of their
+//! dependency graphs, for an error that only this binary constructs.
+//!
 //! `pill_player::RenderingError` already combines the windowed runtime's setup
-//! and renderer failures. [`RunError`] adds the frontend arm, and a build
-//! without the `rendering` feature has neither that arm nor the renderer arm.
+//! failure and its renderer failure. [`RunError`] adds the frontend arm, and a
+//! build without the `rendering` feature has neither that arm nor the renderer
+//! arm.
 
 // Standard library
 use std::convert::Infallible;
@@ -28,22 +32,21 @@ use pill_core_macros::engine_error;
 // Frontend Errors
 // =============================================================================
 
-/// Failures of the windowed frontend, all reported by `winit`.
+/// Failures of the windowed frontend. Every one of them comes from `winit`.
 ///
-/// Only a build with the `rendering` feature has this type. It is raised while
-/// the event loop is created or run, or while the native standalone window is
-/// created.
+/// Only a build with the `rendering` feature has this type. The run reports one
+/// while the event loop is created or run, or while the main window is created.
 #[cfg(feature = "rendering")]
 #[engine_error(namespace = host::frontend, runtime = ::pill_core::error)]
-pub enum FrontendError {
+pub enum WindowedFrontendError {
     /// The `winit` event loop could not be created, or failed while running.
-    #[message("failed to create the event loop")]
-    EventLoopCreation {
+    #[message("failed to create or run the event loop")]
+    EventLoopFailure {
         #[source]
         source: winit::error::EventLoopError,
     },
 
-    /// The native window could not be created.
+    /// The main window could not be created.
     #[message("failed to create the standalone host window")]
     WindowCreation {
         #[source]
@@ -69,10 +72,11 @@ pub enum RunError {
     /// created.
     #[cfg(feature = "rendering")]
     #[transparent]
-    Frontend(#[from] FrontendError),
+    Frontend(#[from] WindowedFrontendError),
 
-    /// The renderer failed: it could not create a GPU surface or device, a
-    /// resource it needed is missing, or it could not draw a frame.
+    /// The renderer failed. It could not create the GPU surface or device, a
+    /// resource the call named is missing, it cannot draw into the requested
+    /// surface, or it could not draw a frame.
     #[cfg(feature = "rendering")]
     #[transparent]
     Renderer(#[from] pill_player::RendererError),
@@ -80,12 +84,12 @@ pub enum RunError {
 
 #[cfg(feature = "rendering")]
 impl From<pill_player::RenderingError> for RunError {
-    /// `pill_player::RenderingError` is this enum without the frontend arm, so
-    /// each of its arms goes into the matching arm here.
+    /// `pill_player::RenderingError` has the same two arms as this enum, minus
+    /// the frontend one, so each of its arms goes into the matching arm here.
     fn from(error: pill_player::RenderingError) -> Self {
         match error {
-            pill_player::RenderingError::Host(error) => Self::Host(error),
-            pill_player::RenderingError::Renderer(error) => Self::Renderer(error),
+            pill_player::RenderingError::Host(host_error) => Self::Host(host_error),
+            pill_player::RenderingError::Renderer(renderer_error) => Self::Renderer(renderer_error),
         }
     }
 }
@@ -106,8 +110,8 @@ impl From<Infallible> for RunError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // `code()` is a method of the diagnostic trait that `#[engine_error]`
-    // implements.
+    // `code()` is a method of `miette::Diagnostic`, and `#[engine_error]`
+    // derives that trait for the error types in this file.
     use miette::Diagnostic as _;
 
     /// The `Host` arm passes through to the error it carries, so it reports

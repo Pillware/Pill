@@ -123,6 +123,50 @@ impl TextureType {
 }
 
 // =============================================================================
+// TexturePlacement
+// =============================================================================
+
+/// Where a texture's packed copy lives on a target with a small RAM budget.
+///
+/// Serialized by variant name (`"Auto"`, `"Ram"`, `"Flash"`) in a texture's
+/// metadata file, so a project can pin a texture to one side of the budget.
+/// Renaming a variant changes that on-disk format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, PillMirror)]
+#[repr(u8)]
+pub enum TexturePlacement {
+    /// The profile's texture budget decides, by size.
+    #[default]
+    Auto,
+    /// Always kept in RAM, whatever the budget says.
+    Ram,
+    /// Always read from its stored texels, whatever the budget says.
+    Flash,
+}
+
+impl TexturePlacement {
+    /// The lowercase name of this placement, which [`Self::from_name`] reads
+    /// back.
+    pub fn name(self) -> &'static str {
+        match self {
+            TexturePlacement::Auto => "auto",
+            TexturePlacement::Ram => "ram",
+            TexturePlacement::Flash => "flash",
+        }
+    }
+
+    /// The placement this name means, or `None` when it is not one.
+    pub fn from_name(name: &str) -> Option<TexturePlacement> {
+        [
+            TexturePlacement::Auto,
+            TexturePlacement::Ram,
+            TexturePlacement::Flash,
+        ]
+        .into_iter()
+        .find(|placement| placement.name() == name)
+    }
+}
+
+// =============================================================================
 // Texture
 // =============================================================================
 
@@ -155,6 +199,9 @@ pub struct Texture {
     pub height: u32,
     /// How a shader should read the texels.
     pub texture_type: TextureType,
+    /// Where a target with a small RAM budget keeps the packed copy: its own
+    /// `.meta` choice, or the budget's by size.
+    pub placement: TexturePlacement,
 }
 
 #[pill_mirror_impl]
@@ -194,17 +241,17 @@ impl Texture {
     /// crate can decode.
     fn decode(name: String, texture_type: TextureType, bytes: &[u8]) -> AssetLoadResult<Self> {
         // Step 1: Decode the file, keeping the texture's name for the error.
-        let decoded =
+        let decoded_image =
             super::image_decode::decode_image(bytes).map_err(|detail| AssetLoadError::Decode {
                 label: name.clone(),
                 detail,
             })?;
         // Step 2: An 8-bit colour or normal map is stored as RGBA8 texels.
-        // An environment is stored as linear half floats: an 8-bit image holds
+        // An environment is stored as linear half floats. An 8-bit image holds
         // sRGB-encoded values, and reading those as linear light would
-        // brighten every midtone, so its colour channels are converted; a
-        // Radiance file already holds linear values.
-        match decoded {
+        // brighten every midtone, so its colour channels are converted. A
+        // Radiance file already holds linear values, so it is kept as it is.
+        match decoded_image {
             super::image_decode::DecodedImage::Rgba8 {
                 pixels,
                 width,
@@ -282,7 +329,18 @@ impl Texture {
             width,
             height,
             texture_type,
+            placement: TexturePlacement::Auto,
         })
+    }
+
+    /// Where the packed copy lives, as the texture's `.meta` asks.
+    ///
+    /// A texture built in code is [`TexturePlacement::Auto`], so the profile's
+    /// budget decides; a project that writes `placement: Flash` beside the
+    /// image pins it to the flash side.
+    pub fn with_placement(mut self, placement: TexturePlacement) -> Self {
+        self.placement = placement;
+        self
     }
 
     /// Builds an environment texture from linear RGBA float texels of an
@@ -351,7 +409,10 @@ impl ImportedAsset for Texture {
         source_bytes: &[u8],
         settings: &TextureImportSettings,
     ) -> AssetLoadResult<Self> {
-        Self::decode(name.to_owned(), settings.texture_type, source_bytes)
+        Ok(
+            Self::decode(name.to_owned(), settings.texture_type, source_bytes)?
+                .with_placement(settings.placement),
+        )
     }
 }
 
@@ -359,8 +420,8 @@ impl ImportedAsset for Texture {
 // TextureImportSettings
 // =============================================================================
 
-/// How to read an image file as a texture: what the `.meta` file beside it
-/// holds.
+/// How to read an image file as a texture, as the `.meta` file beside it
+/// says.
 ///
 /// Every field is part of the metadata file format, so renaming one breaks
 /// existing files. `#[serde(default)]` lets a file that leaves a field out
@@ -373,12 +434,16 @@ pub struct TextureImportSettings {
     /// `Equirect` and `Cubemap` read the image as a panorama, usually a
     /// Radiance `.hdr` sky.
     pub texture_type: TextureType,
+    /// Where a target with a small RAM budget keeps the packed copy. A file
+    /// that leaves it out lets the budget decide by size.
+    pub placement: TexturePlacement,
 }
 
 impl Default for TextureImportSettings {
     fn default() -> Self {
         Self {
             texture_type: TextureType::Color,
+            placement: TexturePlacement::Auto,
         }
     }
 }
@@ -473,22 +538,22 @@ fn sample_bilinear(panorama: &[f32], width: u32, height: u32, u: f32, v: f32) ->
         &panorama[start..start + 4]
     };
 
-    let mut result = [0.0; 4];
-    for (channel, value) in result.iter_mut().enumerate() {
+    let mut sampled_texel = [0.0; 4];
+    for (channel, value) in sampled_texel.iter_mut().enumerate() {
         let top = texel(column(0), row(0))[channel] * (1.0 - x_blend)
             + texel(column(1), row(0))[channel] * x_blend;
         let bottom = texel(column(0), row(1))[channel] * (1.0 - x_blend)
             + texel(column(1), row(1))[channel] * x_blend;
         *value = top * (1.0 - y_blend) + bottom * y_blend;
     }
-    result
+    sampled_texel
 }
 
 /// Decodes a texture the module ships, read from `path` under its `res` root.
 ///
-/// The renderer's stand-in textures are content like the default material: a
-/// file the module declares. They are read here because this crate's store is
-/// the one that knows the module's roots. A caller that cannot use the result,
+/// The renderer's stand-in textures are content like the default material:
+/// files the module declares. They are read through the asset store, which
+/// knows the roots this crate declares. A caller that cannot use the result,
 /// because the build has no such file or the image will not decode, falls back
 /// to the texel it builds in code.
 ///
@@ -548,10 +613,12 @@ mod tests {
 
     #[test]
     fn import_reads_the_texture_type_from_the_settings() {
-        let settings = TextureImportSettings {
+        let import_settings = TextureImportSettings {
+            placement: TexturePlacement::Auto,
             texture_type: TextureType::Normal,
         };
-        let texture = Texture::import("textures/n.png", &one_pixel_png(), &settings).unwrap();
+        let texture =
+            Texture::import("textures/n.png", &one_pixel_png(), &import_settings).unwrap();
         assert_eq!(texture.texture_type, TextureType::Normal);
         assert_eq!(texture.name, "textures/n.png");
         assert_eq!(texture.rgba, [10, 20, 30, 255]);
@@ -571,15 +638,34 @@ mod tests {
     /// missing field.
     #[test]
     fn settings_serialize_by_variant_name() {
-        let settings = TextureImportSettings {
+        let import_settings = TextureImportSettings {
+            placement: TexturePlacement::Flash,
             texture_type: TextureType::Cubemap,
         };
         assert_eq!(
-            serde_json::to_string(&settings).unwrap(),
-            r#"{"texture_type":"Cubemap"}"#
+            serde_json::to_string(&import_settings).unwrap(),
+            r#"{"texture_type":"Cubemap","placement":"Flash"}"#
         );
         let defaulted: TextureImportSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(defaulted.texture_type, TextureType::Color);
+        assert_eq!(
+            defaulted.placement,
+            TexturePlacement::Auto,
+            "a file that names no placement lets the budget decide"
+        );
+    }
+
+    /// A `.meta` placement reaches the texture the loader builds, so the
+    /// renderer reads the choice from the asset it holds.
+    #[test]
+    fn import_keeps_the_placement_the_meta_names() {
+        let import_settings = TextureImportSettings {
+            placement: TexturePlacement::Flash,
+            texture_type: TextureType::Color,
+        };
+        let texture = Texture::import("textures/grid.png", &one_pixel_png(), &import_settings)
+            .expect("a colour image imports");
+        assert_eq!(texture.placement, TexturePlacement::Flash);
     }
 
     /// An 8-bit image read as an environment is converted to linear light and
@@ -587,10 +673,11 @@ mod tests {
     /// the alpha channel is stored as it is.
     #[test]
     fn an_eight_bit_image_imports_as_a_linear_equirect() {
-        let settings = TextureImportSettings {
+        let import_settings = TextureImportSettings {
+            placement: TexturePlacement::Auto,
             texture_type: TextureType::Equirect,
         };
-        let texture = Texture::import("sky.png", &one_pixel_png(), &settings).unwrap();
+        let texture = Texture::import("sky.png", &one_pixel_png(), &import_settings).unwrap();
 
         assert_eq!(texture.rgba.len(), 8);
         let channel = |index: usize| {
@@ -605,11 +692,12 @@ mod tests {
     #[test]
     fn a_radiance_file_keeps_its_range() {
         let bytes = super::super::image_decode::encode_radiance(&[[8.0, 0.5, 0.25]; 2], 2, 1);
-        let settings = TextureImportSettings {
+        let import_settings = TextureImportSettings {
+            placement: TexturePlacement::Auto,
             texture_type: TextureType::Equirect,
         };
 
-        let texture = Texture::import("sky.hdr", &bytes, &settings).unwrap();
+        let texture = Texture::import("sky.hdr", &bytes, &import_settings).unwrap();
 
         let red = half::f16::from_le_bytes([texture.rgba[0], texture.rgba[1]]).to_f32();
         assert!((red - 8.0).abs() < 0.1, "red {red}");

@@ -9,12 +9,11 @@
 //!
 //! # Design
 //!
-//! A preview is asked for through the world, the same way a pick is: the
-//! editor writes a request into [`PreviewRequests`], the renderer draws one
-//! request per frame into its own small target and reads the pixels back over
-//! the following frames, and the frontend moves them into
-//! [`PreviewResults`]. Nothing is written to disk, and the editor needs no GPU
-//! device of its own.
+//! A preview is asked for through the world, the same way a pick is. The
+//! editor writes a request into [`PreviewRequests`]. The renderer draws one
+//! request per frame into a small target of its own and reads the pixels back
+//! over the next frames. The editor then moves them into [`PreviewResults`].
+//! Nothing is written to disk, and the editor needs no GPU device of its own.
 
 // External crates
 use pill_engine::{Resource, World};
@@ -28,10 +27,10 @@ use pill_engine::{Resource, World};
 pub enum PreviewAsset {
     /// A 2D texture file, drawn as a quad that keeps its aspect.
     ///
-    /// The file is named instead of looked up as an asset. A project imports
-    /// its textures under names of its own and may not have loaded one at
-    /// all, so a guid cannot lead to the pixels of a tile. Decoding the file
-    /// also means a texture that was imported again shows its new pixels.
+    /// The preview names the file instead of looking up an asset, because a
+    /// project imports its textures under names of its own and may not have
+    /// loaded one at all. Decoding the file also means a texture that was
+    /// imported again shows its new pixels.
     Texture {
         /// The file to decode, as the frontend resolves it (absolute).
         path: String,
@@ -41,12 +40,14 @@ pub enum PreviewAsset {
         /// The asset's guid, in hex.
         guid: String,
     },
-    /// A mesh, drawn with the renderer's own default shading.
+    /// A mesh, drawn from the asset store with the neutral preview material.
     ///
-    /// Named by its file for the same reason a texture is: the project may
-    /// have loaded it under a name of its own, or not at all.
+    /// The mesh is named the way the store names it: its file path below the
+    /// root that resolves it. The caller loads that file when the store does
+    /// not hold the mesh yet, so the name must be the one the importer gave it.
     Mesh {
-        /// The file to decode, as the frontend resolves it (absolute).
+        /// The mesh's file path below the root that resolves it, which is the
+        /// name the asset store holds it under.
         path: String,
     },
 }
@@ -105,10 +106,11 @@ impl Resource for PreviewRequests {
 
 /// How many renderer generations have installed preview drawing.
 ///
-/// A frontend keeps the generation its tiles were drawn by and drops the
-/// pictures when the number moves: a reloaded renderer keeps the same assets
-/// but draws them through new code - a new framing, a new chain, a new shader -
-/// so a picture that survived the swap may show what the old generation drew.
+/// A reloaded renderer keeps the same assets but draws them with new code: a
+/// new framing, a new chain, a new shader. A picture drawn before the swap may
+/// therefore not match what the new code draws. An editor records the
+/// generation each picture was drawn by and drops the pictures when this
+/// number changes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewGeneration(pub u64);
 
@@ -142,14 +144,15 @@ pub struct PreviewImage {
 }
 
 impl PreviewImage {
-    /// The answer to a request that was taken but could not be drawn: the id,
-    /// and no pixels.
+    /// The answer to a request the renderer could not draw: the id, and no
+    /// pixels.
     ///
-    /// Every taken request is answered. A caller that waits for an answer
-    /// which never comes - an undecodable file, a frame that drew nothing, a
-    /// renderer that was still busy - waits forever, and an editor that asks
-    /// one question at a time stops asking. A refusal says "no preview for
-    /// this", so the caller forgets the request and takes the next one.
+    /// Every request the renderer takes is answered. An editor asks for one
+    /// preview at a time, so a request that never came back would stop the grid
+    /// for good. A file that cannot be decoded, a renderer that is still busy
+    /// with another picture and a readback that fails all answer this way. A
+    /// refusal says "no preview for this", so the caller forgets the request and
+    /// takes the next one.
     pub fn refused(id: u64) -> Self {
         Self {
             id,
@@ -199,8 +202,9 @@ impl Resource for PreviewResults {
 // Free Functions
 // =============================================================================
 
-/// Inserts [`PreviewRequests`] and [`PreviewResults`] unless the world already
-/// has them, so a reload keeps the requests and answers already waiting.
+/// Inserts [`PreviewRequests`], [`PreviewResults`] and [`PreviewGeneration`]
+/// unless the world already has them, so a reload keeps the requests and
+/// answers already waiting.
 pub fn ensure_preview_resources(world: &mut World) {
     if !world.has_resource::<PreviewRequests>() {
         world.insert_resource(PreviewRequests::default());

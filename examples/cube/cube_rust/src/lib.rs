@@ -5,7 +5,8 @@
 //! - Load `res/models/cube.obj` and `res/materials/cube.material` through the
 //!   project's asset store, so the editor's Assets tab lists them and its
 //!   Inspector edits the material's parameters.
-//! - Place the camera and the cube, then spin it around X, Y and Z.
+//! - Place the camera, the light and the cube, then spin the cube around X, Y
+//!   and Z.
 //!
 //! # Design
 //!
@@ -28,7 +29,10 @@ use pill_engine::{
     pill_project, system, AssetLoader, AssetManager, Engine, Handle, Query, Res, SystemError, Time,
     World,
 };
-use pill_rendering::{CameraComponent, Material, Mesh, MeshRendererComponent, TransformComponent};
+use pill_rendering::{
+    AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
+    MeshRendererComponent, TransformComponent,
+};
 
 /// The path to the cube's model, relative to `res`.
 const CUBE_MESH_PATH: &str = "models/cube.obj";
@@ -41,6 +45,14 @@ pub const SPIN_RATES_RADIANS_PER_SECOND: [f32; 3] = [0.6, 1.0, 0.3];
 
 /// Where the camera stands: on +Z, looking down -Z at the cube.
 const CAMERA_TRANSLATION: [f32; 3] = [0.0, 0.0, 5.0];
+
+/// The direction the scene's light travels: down and toward the camera, which
+/// is the key light the shaders used to hard-code.
+const LIGHT_TRAVEL_DIRECTION: [f32; 3] = [-0.5, -0.6, -1.0];
+
+/// How strong the scene's fill light is: the flat ambient term the shaders used
+/// to add by themselves.
+const AMBIENT_INTENSITY: f32 = 0.05;
 
 /// Registers the renderer's data, loads the cube's files and builds the scene.
 ///
@@ -111,11 +123,11 @@ fn load_assets(world: &mut World) -> Result<(Handle<Mesh>, Handle<Material>), St
     Ok((mesh_handle, material_handle))
 }
 
-/// Adds the camera and the cube, unless the world already has them.
+/// Adds the camera, the light and the cube, unless the world already has them.
 ///
-/// There is no light entity: every shipped pass writes its own lights into
-/// its shader, so a `DirectionalLightComponent` would be saved with the scene
-/// and never read.
+/// A scene is lit only by what it declares, so the light entity is what makes
+/// the cube visible: its rotation aims the light, which shines along the
+/// entity's forward axis.
 ///
 /// # Errors
 ///
@@ -157,6 +169,45 @@ fn create_scene(
                     .material(material_handle)
                     .build(),
             )
+            .build()
+            .map_err(|error| error.to_string())?;
+    }
+
+    // Step 3: Add the light and the fill light, unless the world already has
+    // them. The light's rotation is what aims it: it shines along its own
+    // forward axis, which is `-Z` turned by the rotation.
+    if Query::<&DirectionalLightComponent>::new(world)
+        .iter_mut()
+        .next()
+        .is_none()
+    {
+        let travel_direction = glam::Vec3::from_array(LIGHT_TRAVEL_DIRECTION).normalize();
+        let rotation = glam::Quat::from_rotation_arc(glam::Vec3::NEG_Z, travel_direction);
+        world
+            .create_entity()
+            .with(TransformComponent {
+                rotation: rotation.to_array(),
+                ..Default::default()
+            })
+            .with(DirectionalLightComponent {
+                color: [1.0, 0.97, 0.92],
+                intensity: 3.0,
+                casts_shadows: true,
+            })
+            .build()
+            .map_err(|error| error.to_string())?;
+    }
+    if Query::<&AmbientLightComponent>::new(world)
+        .iter_mut()
+        .next()
+        .is_none()
+    {
+        world
+            .create_entity()
+            .with(AmbientLightComponent {
+                color: [1.0; 3],
+                intensity: AMBIENT_INTENSITY,
+            })
             .build()
             .map_err(|error| error.to_string())?;
     }

@@ -18,11 +18,14 @@
 //! queues them with
 //! [`Engine::push_input_event`](crate::engine::Engine::push_input_event). The
 //! engine applies the queue at the top of the next frame, just after it
-//! advances [`Time`](crate::time::Time). Both happen there for the same reason:
-//! the scheduler orders systems on its own, without regard to registration
-//! order, so a separate "input system" could run after the systems that read
-//! its data. Applying the queue at the frame start means every system sees the
-//! same input.
+//! advances [`Time`](crate::time::Time).
+//!
+//! The clock and the input queue are handled there for the same reason. The
+//! scheduler keeps systems that conflict in registration order, so a system
+//! registered earlier runs first. A separate "input system" would therefore
+//! run after the systems a project registered before it that read input, and
+//! those systems would see the previous frame's input. Applying the queue
+//! before any system runs means every system in a frame sees the same input.
 //!
 //! The type lives in the engine core, the one shared dylib every artifact
 //! links. A project DLL therefore reads the host's instance through
@@ -34,12 +37,12 @@
 //! bindings want. Text arrives separately, through `InputEvent::TextInput`,
 //! `ImeCommit` and `ImePreedit`.
 //!
-//! In frame terms, `*_held` was down at the start of the frame, and `*_pressed`
-//! and `*_released` changed since the previous frame. A press and a release
-//! inside one frame report both edges, so a short tap is never lost. Operating
-//! system key repeat reports no new press. Motion, scroll and committed text
-//! add up over the frame. The cursor position, modifier state and IME
-//! composition are the latest reported values.
+//! In frame terms, `*_held` says the key is down, and every system in the frame
+//! sees the same value. `*_pressed` and `*_released` changed since the previous
+//! frame. A press and a release inside one frame report both edges, so a short
+//! tap is never lost. Operating system key repeat reports no new press. Motion,
+//! scroll and committed text add up over the frame. The cursor position,
+//! modifier state and IME composition are the latest reported values.
 
 // Standard library
 use std::time::Duration;
@@ -74,7 +77,8 @@ const KEY_SET_WORD_COUNT: usize = 4;
 /// Declares [`KeyCode`] with each key's W3C `KeyboardEvent.code` name.
 ///
 /// One list produces the enum, [`KeyCode::ALL`], [`KeyCode::code_name`] and
-/// [`KeyCode::from_code_name`], so the four cannot drift apart.
+/// the main arm of [`KeyCode::from_code_name`], so they cannot disagree about
+/// a key's name.
 macro_rules! key_codes {
     ($($variant:ident => $code_name:literal),* $(,)?) => {
         /// A physical key, named after its position on a US layout.
@@ -389,11 +393,11 @@ pub struct Modifiers {
 ///
 /// Cursor positions and wheel amounts are in physical pixels. A cursor position
 /// is measured from the top-left corner of the area the game is drawn in. Raw
-/// mouse motion has no pixel unit: the platform reports it in the device's own
+/// mouse motion has no pixel unit. The platform reports it in the device's own
 /// units and does not scale it.
 ///
-/// The text variants carry owned strings, so the enum is not `Copy`. Every
-/// event is still plain data, safe to pass across a module boundary.
+/// The text variants carry owned strings, so the enum is not `Copy`. Even so,
+/// every event is plain data and safe to pass across a module boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     /// A key went down or came up.
@@ -405,10 +409,10 @@ pub enum InputEvent {
     },
     /// A held key repeated, as the operating system reports it.
     ///
-    /// A repeat is not a new press or release. [`Input`] leaves the held and
-    /// edge state alone. Frontends deliver repeats so text fields and
-    /// navigation can respond to a held key. A game that ignores this event
-    /// sees no change.
+    /// A repeat is not a new press or release, so [`Input`] does not change
+    /// what it reports for that key. Frontends deliver repeats so that text
+    /// fields and navigation can respond to a held key. A game that ignores
+    /// this event sees no change.
     KeyRepeat {
         /// Which key.
         key: KeyCode,
@@ -465,8 +469,9 @@ pub enum InputEvent {
         /// How far.
         delta: ScrollDelta,
     },
-    /// The game lost keyboard focus. Everything held is released, because the
-    /// matching release events will go to another window.
+    /// The game lost keyboard focus. Every key and mouse button that is held is
+    /// released, because the matching release events will go to another
+    /// window.
     FocusLost,
     /// A gamepad connected and took a slot.
     GamepadConnected {
@@ -545,7 +550,7 @@ impl KeySet {
 struct GamepadState {
     /// Whether a gamepad holds this slot.
     connected: bool,
-    /// [`GamepadButton`] bits down at the start of the frame.
+    /// [`GamepadButton`] bits down this frame.
     buttons_held: u32,
     /// Button bits that went down since the previous frame.
     buttons_pressed: u32,
@@ -655,18 +660,18 @@ impl EdgeBits for u32 {
 /// }
 /// ```
 ///
-/// Every value describes the frame being processed and stays fixed for the
-/// whole frame. Headless runs never receive events, so nothing is held,
-/// nothing accumulates, and there is no cursor.
+/// Every value describes the frame being processed and does not change during
+/// it. Headless runs never receive events, so nothing is held, nothing
+/// accumulates, and there is no cursor.
 #[derive(Debug, Default)]
 pub struct Input {
-    /// Keys down at the start of the frame.
+    /// Keys down this frame.
     keys_held: KeySet,
     /// Keys that went down since the previous frame.
     keys_pressed: KeySet,
     /// Keys that came up since the previous frame.
     keys_released: KeySet,
-    /// [`MouseButton`] bits down at the start of the frame.
+    /// [`MouseButton`] bits down this frame.
     mouse_held: u8,
     /// Mouse button bits that went down since the previous frame.
     mouse_pressed: u8,
@@ -856,8 +861,8 @@ impl Input {
     /// Ask the frontend to rumble `player`'s gamepad.
     ///
     /// Both strengths are clamped to `0.0..=1.0`. The frontend that owns the
-    /// gamepads plays the request after the frame. It is ignored when no such
-    /// frontend exists (headless, the browser) or when the gamepad cannot
+    /// gamepads plays the request after the frame. Nothing plays it when no
+    /// such frontend exists (headless, the browser) or when the gamepad cannot
     /// rumble.
     pub fn request_rumble(&mut self, player: PlayerId, weak: f32, strong: f32, duration: Duration) {
         self.rumble_requests.push(RumbleRequest {
@@ -951,8 +956,7 @@ impl Input {
             InputEvent::FocusLost => {
                 // A composition cannot outlive the focus that owned it. The
                 // platform also stops reporting modifier state while it has no
-                // focus, so the state is reset. The next report sets both
-                // again.
+                // focus, so the state is reset. Later reports set both again.
                 self.modifiers = Modifiers::default();
                 self.ime_preedit = None;
                 self.ime_cursor = None;
@@ -986,12 +990,12 @@ impl Input {
                 axis,
                 value,
             } => {
-                let value = if value.abs() < GAMEPAD_AXIS_DEADZONE {
+                let deadzoned_value = if value.abs() < GAMEPAD_AXIS_DEADZONE {
                     0.0
                 } else {
                     value
                 };
-                self.gamepads[player.index()].axes[axis as usize] = value;
+                self.gamepads[player.index()].axes[axis as usize] = deadzoned_value;
             }
         }
     }
@@ -1291,9 +1295,9 @@ mod tests {
     fn rumble_requests_are_clamped_and_taken_once() {
         let mut input = Input::new();
         input.request_rumble(PlayerId::Player1, 2.0, -1.0, Duration::from_millis(200));
-        let requests = input.take_rumble_requests();
+        let rumble_requests = input.take_rumble_requests();
         assert_eq!(
-            requests,
+            rumble_requests,
             [RumbleRequest {
                 player: PlayerId::Player1,
                 weak: 1.0,
@@ -1489,13 +1493,13 @@ mod tests {
                 },
             ],
         );
-        let first = (
+        let press_edges = (
             input.key_pressed(KeyCode::KeyW),
             input.mouse_button_pressed(MouseButton::Left),
             input.gamepad_button_pressed(PlayerId::Player1, GamepadButton::A),
         );
         assert_eq!(
-            first,
+            press_edges,
             (true, true, true),
             "a press is an edge on every kind"
         );

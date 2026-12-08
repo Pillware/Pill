@@ -1,31 +1,33 @@
-//! Script components, their lifecycle methods and the declaration behind them.
+//! Script components: the lifecycle methods the engine calls on them, the
+//! declaration that says which of those methods a script defines, and the
+//! restricted view of the world a script works through.
 //!
 //! # Responsibilities
 //!
-//! - Defines [`ScriptComponent`] - the five lifecycle methods the engine calls,
-//!   and the information each one receives about why it ran.
-//! - Defines [`ScriptDeclaration`] and [`ScriptDeclarationData`], what
+//! - Defines [`ScriptComponent`], the five lifecycle methods the engine calls,
+//!   and what each one is told about why it ran.
+//! - Defines [`ScriptDeclaration`] and [`ScriptDeclarationData`], the values
 //!   `#[script]` reads from an implementation block.
-//! - Provides [`ScriptContext`] - a restricted view of the ECS that queues
-//!   every structural change.
+//! - Provides [`ScriptContext`], a restricted view of the ECS that queues every
+//!   structural change.
 //!
 //! # Design
 //!
-//! A script gets a [`ScriptContext`], never the [`crate::Engine`] itself. The
-//! context has no way to add or remove a component, or to destroy an entity,
-//! except by queueing the command. So a script cannot move its own row out of
+//! A script gets a [`ScriptContext`] and never the [`crate::Engine`] itself.
+//! The context cannot add a component, remove one or destroy an entity; it can
+//! only queue a command that does. So a script cannot move its own row out of
 //! the storage its `&mut self` points into, which would leave that reference
-//! dangling.
+//! pointing at memory the entity no longer owns.
 //!
-//! A script declares its lifecycle methods instead of announcing them at
-//! registration: `#[script]` on the implementation block reads which lifecycle
-//! methods the block defines, each lifecycle method's `#[order(n)]`, and
-//! whether the script also runs while editing, and writes them into
+//! A script states its lifecycle methods in its own code instead of naming them
+//! in the registration call. `#[script]` on the implementation block reads
+//! which methods the block defines, each method's `#[order(n)]`, and whether
+//! the script also runs while editing, and writes them into
 //! [`ScriptDeclaration::DECLARATION`]. The world reads that value once per
-//! registration, so a reload points every lifecycle method at the arriving
-//! image.
+//! registration, so after a reload every lifecycle method points at the
+//! arriving image.
 //!
-//! Every lifecycle method has a no-op default, so a script implements only the
+//! Every lifecycle method does nothing by default, so a script defines only the
 //! ones it needs. The engine calls `on_create` when the component starts
 //! existing, `on_start` when the script starts running, `on_update` once per
 //! frame while it runs, `on_stop` when it stops running, and `on_destroy` when
@@ -47,23 +49,24 @@ use crate::Resource;
 // ScriptContext
 // =============================================================================
 
-/// A restricted view of the ECS for script components.
+/// The view of the ECS a script component works through.
 ///
-/// The context gives a script:
-/// - read-only world queries: a component's value, an entity's existence, and
-///   the first entity that carries a component type;
-/// - a mutable borrow of a component on any entity;
-/// - read-only access to resources;
-/// - deferred structural changes: create or destroy an entity, add or remove
-///   a component.
+/// A script can use the context to:
+/// - read a component, check that an entity exists, and find the first entity
+///   that carries a component type;
+/// - borrow any entity's component mutably;
+/// - read a resource;
+/// - ask for structural changes - create or destroy an entity, add or remove a
+///   component - which are queued instead of applied straight away.
 ///
-/// In an archetype-based ECS, adding or removing a component moves the entity's
-/// row into another archetype. A script that did that through `&mut World`
-/// while holding `&mut self` would be left with a reference into storage the
-/// entity has left. This type never hands out `&mut World`, and every
-/// structural change it offers is queued, so a script cannot do that.
+/// The queueing is what makes this type safe. In an archetype-based ECS, adding
+/// or removing a component moves the entity's row into a different archetype. A
+/// script that did that through `&mut World` while it still held `&mut self`
+/// would keep a reference into storage the entity has already left. This type
+/// never hands out `&mut World`, and it queues every structural change, so that
+/// cannot happen.
 pub struct ScriptContext<'a> {
-    /// Mutable access to the world for component queries
+    /// The world this context queries and borrows components from
     world: &'a mut World,
     /// The command queue the deferred structural changes go into
     commands: &'a mut CommandQueue,
@@ -109,29 +112,32 @@ impl<'a> ScriptContext<'a> {
     ///
     /// Returns `None` if the entity does not exist or does not carry `T`.
     ///
-    /// The reference can point at the script's own component. If the script
-    /// asks for its own type, `&mut self` and the returned `&mut T` alias,
-    /// which Rust calls undefined behaviour. The API accepts that because it
-    /// cannot break in practice. The only thing that can invalidate either
-    /// reference is a structural change to the entity, and this context only
-    /// queues those.
+    /// The reference may point at the script's own component. Asking for the
+    /// script's own type therefore makes `&mut self` and the returned `&mut T`
+    /// refer to the same value, which Rust calls undefined behaviour. The API
+    /// allows it because nothing here can break it: the only thing that would
+    /// invalidate either reference is a structural change to the entity, and
+    /// this context only queues those.
     pub fn get_component_mut<T>(&mut self, entity: Entity) -> Option<&mut T>
     where
         T: Component,
     {
-        // Step 1: Get a raw pointer to the component's storage slot. The
-        // lookup returns `None` when the entity is missing or does not carry `T`.
+        // Step 1: Ask the world for a raw pointer to the component's storage
+        // slot. The lookup finds nothing when the entity is missing or does not
+        // carry `T`.
         let component_pointer = self.world.get_component_ptr_mut::<T>(entity)?;
 
         // Step 2: Turn the raw pointer back into a `&mut T` reference.
-        // SAFETY: `World::get_component_ptr_mut` either returns `None` (already
-        // handled by `?`) or a valid, aligned, non-null pointer to a live `T`
-        // component. The `&mut self` borrow lasts for the whole lifetime of the
-        // returned reference, and every structural change (add/remove
-        // component, destroy entity) is queued, so the storage slot cannot be
-        // moved or freed while the reference is alive. A second `&mut T` for
-        // the script's own component type is what the API is for, as the doc
-        // comment above says.
+        //
+        // The borrow of `self` lasts as long as the returned reference, and
+        // every structural change (adding or removing a component, destroying
+        // the entity) is queued, so the slot cannot move or be freed while the
+        // reference is alive. A second `&mut T` for the script's own component
+        // type is what the API is for, as the doc comment above says.
+        //
+        // SAFETY: `World::get_component_ptr_mut` answers either `None`, which
+        // `?` has already handled, or a valid, aligned, non-null pointer to a
+        // live `T`, and the reasons above keep it valid for the whole borrow.
         Some(unsafe { &mut *component_pointer })
     }
 
@@ -152,12 +158,13 @@ impl<'a> ScriptContext<'a> {
 
     /// Finds the first entity that carries `T`.
     ///
-    /// This is the one lookup the methods above cannot express: a component on
-    /// an entity the script neither owns nor holds a handle to - the first path
-    /// in the world, say. It walks the archetypes and takes the first entity of
-    /// the first one that carries `T`, so it answers `None` when nothing does
-    /// and the same entity every frame while the world's structure holds. It is
-    /// read-only: nothing it finds can be changed without the queued commands.
+    /// The lookups above need a handle to the entity they read. This one is for
+    /// a component on an entity the script has no handle to, such as the one
+    /// entity that carries a marker component. It walks the archetypes and takes
+    /// the first entity of the first one that carries `T`. So it answers `None`
+    /// when nothing carries `T`, and the same entity every frame as long as the
+    /// world's structure stays the same. It only reads: anything it finds has to
+    /// be changed through the queued commands.
     pub fn find_first<T: Component>(&self) -> Option<Entity> {
         self.world
             .archetypes_iter()
@@ -175,7 +182,7 @@ impl<'a> ScriptContext<'a> {
     /// The entity id is allocated now, and the entity joins the world when the
     /// queued commands run, after every script in the frame has returned. The
     /// returned [`crate::commands::DeferredEntityBuilder`] adds components to
-    /// it.
+    /// the new entity.
     pub fn create_entity(&mut self) -> crate::commands::DeferredEntityBuilder<'_> {
         crate::commands::DeferredEntityBuilder::new(self.commands, self.world)
     }
@@ -219,10 +226,10 @@ impl<'a> ScriptContext<'a> {
 // Lifecycle Method Information
 // =============================================================================
 
-/// Everything [`ScriptComponent::on_create`] is told about why it ran.
+/// What [`ScriptComponent::on_create`] is told about why it ran.
 ///
-/// The editor, the scene loader and the play session all produce the same
-/// `on_create` call; only [`CreateInfo::cause`] says which one did.
+/// The editor, the scene loader and the play session all make the same
+/// `on_create` call, and only [`CreateInfo::cause`] says which one made it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CreateInfo {
@@ -257,7 +264,7 @@ pub enum CreateCause {
     Duplicated,
 }
 
-/// Everything [`ScriptComponent::on_start`] is told about why it ran.
+/// What [`ScriptComponent::on_start`] is told about why it ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StartInfo {
@@ -277,7 +284,7 @@ pub enum StartCause {
     SpawnedDuringPlay,
 }
 
-/// Everything [`ScriptComponent::on_stop`] is told about why it ran.
+/// What [`ScriptComponent::on_stop`] is told about why it ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StopInfo {
@@ -295,7 +302,7 @@ pub enum StopCause {
     Removed,
 }
 
-/// Everything [`ScriptComponent::on_destroy`] is told about why it ran.
+/// What [`ScriptComponent::on_destroy`] is told about why it ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DestroyInfo {
@@ -325,14 +332,14 @@ pub enum DestroyCause {
 
 /// What one `#[script]` implementation block declares.
 ///
-/// The engine reads this once per registration: which lifecycle methods the
-/// block defines, the order each one runs in, and whether the script also runs
-/// while editing. A lifecycle method that is not implemented has no order the
-/// engine would ever read.
+/// The engine reads this once per registration. It learns which lifecycle
+/// methods the block defines, the order each one runs in, and whether the script
+/// also runs while editing. The order of a method the block does not implement
+/// is never read.
 ///
-/// `#[script]` writes the value; a hand-written implementation is only for the
-/// engine's own tests, which cannot reach the facade the attribute expands
-/// against. The builders below keep such an implementation short.
+/// `#[script]` writes the value. A hand-written implementation exists only for
+/// the engine's own tests, which cannot reach the facade the attribute expands
+/// against, and the builders below keep such an implementation short.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScriptDeclarationData {
@@ -534,13 +541,14 @@ pub trait ScriptComponent: Component + ScriptDeclaration {
 
     /// Runs when the component stops existing.
     ///
-    /// This is Unity's `OnDestroy`. It fires for a removal or a destroy the
-    /// command queue applies - which is every removal game code, a script and
-    /// the editor make - and for the running copy a play session discards when
-    /// it stops. A direct [`crate::World::remove_component`] or
-    /// [`crate::World::destroy_entity`] call is the tooling path and reports
-    /// nothing, because there is no command queue to hand the lifecycle method.
-    /// The component is still readable during the call.
+    /// This is Unity's `OnDestroy`. It fires when the command queue removes the
+    /// component or destroys its entity, which covers every removal that game
+    /// code, a script or the editor makes. It also fires for the running copy a
+    /// play session throws away when it stops. A direct
+    /// [`crate::World::remove_component`] or [`crate::World::destroy_entity`]
+    /// call is the tooling path and reports nothing, because there is no
+    /// command queue to hand the lifecycle method. The component is still
+    /// readable during the call.
     fn on_destroy(&mut self, _script_context: &mut ScriptContext, _destroy_info: &DestroyInfo) {}
 }
 
@@ -571,30 +579,40 @@ mod find_first_tests {
         let mut world = World::new();
         world.register_component::<Marker>();
         world.register_component::<Absent>();
-        let first = world.create_entity().build().expect("the entity builds");
+        let first_entity = world.create_entity().build().expect("the entity builds");
         world
-            .add_component(first, Marker)
+            .add_component(first_entity, Marker)
             .expect("the marker attaches");
-        let second = world.create_entity().build().expect("the entity builds");
+        let second_entity = world.create_entity().build().expect("the entity builds");
         world
-            .add_component(second, Marker)
+            .add_component(second_entity, Marker)
             .expect("the marker attaches");
         let mut commands = CommandQueue::new();
 
         // Step 2: The lookup answers the first carrier, nothing for a type
         // nobody carries, and stays the same when asked again.
         {
-            let context = ScriptContext::new(&mut world, &mut commands, first);
-            assert_eq!(context.find_first::<Marker>(), Some(first));
-            assert_eq!(context.find_first::<Marker>(), Some(first));
-            assert_eq!(context.find_first::<Absent>(), None);
+            let first_entity_context = ScriptContext::new(&mut world, &mut commands, first_entity);
+            assert_eq!(
+                first_entity_context.find_first::<Marker>(),
+                Some(first_entity)
+            );
+            assert_eq!(
+                first_entity_context.find_first::<Marker>(),
+                Some(first_entity)
+            );
+            assert_eq!(first_entity_context.find_first::<Absent>(), None);
         }
 
-        // Step 3: Removing it from the first entity moves the answer on.
+        // Step 3: Removing the marker from the first entity makes the lookup
+        // answer the second one.
         world
-            .remove_component::<Marker>(first)
+            .remove_component::<Marker>(first_entity)
             .expect("the marker detaches");
-        let context = ScriptContext::new(&mut world, &mut commands, second);
-        assert_eq!(context.find_first::<Marker>(), Some(second));
+        let second_entity_context = ScriptContext::new(&mut world, &mut commands, second_entity);
+        assert_eq!(
+            second_entity_context.find_first::<Marker>(),
+            Some(second_entity)
+        );
     }
 }

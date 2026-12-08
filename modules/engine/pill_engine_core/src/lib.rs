@@ -3,8 +3,9 @@
 //!
 //! # Responsibilities
 //!
-//! - Declares all public modules that compose the engine: world, queries,
-//!   scheduler, assets, persistence, hot-patch machinery.
+//! - Declares the public module groups that compose the engine: the ECS, the
+//!   systems and their scheduler, the assets, the reflection and scene layers,
+//!   the hot-reload and persistence machinery, and the settings.
 //! - Re-exports the public types at the crate root.
 //! - Configures the Tracy profiled allocator when the `profiling-memory`
 //!   feature is active.
@@ -42,7 +43,7 @@ extern crate self as pill_engine;
 /// [`crate::config::PROFILING_MEMORY_ALLOCATIONS_SAMPLING_FREQUENCY`].
 ///
 /// It is declared here and not in the `profiling` module because it is
-/// generic: every DLL that links it creates its own copy, and that copy calls
+/// generic. Every DLL that links it creates its own copy, and that copy calls
 /// Tracy's C entry points directly. Those entry points exist only inside
 /// `pill_core.dll`, which exports Rust symbols alone, so a separate extension
 /// DLL fails to link with "undefined symbol ___tracy_emit_memory_*".
@@ -99,6 +100,10 @@ pub mod engine;
 /// Typed error system for the ECS engine.
 pub mod error;
 
+/// The console frame breakdown: one report window's frame time, its steps and
+/// every system's share of it, formatted as one block.
+pub mod frame_breakdown;
+
 /// The hot-reload group: the dispatch slots a patch redirects, and the
 /// component persistence that keeps data readable across a swap. Its modules
 /// keep their old crate-root paths through the re-exports below.
@@ -114,14 +119,14 @@ pub mod reflection;
 /// crate-root paths through the re-exports below.
 pub mod scene;
 
-/// The services group: the clock and the input the frame was given, the debug
-/// drawing and the diagnostics a system reports with, and the profiling API.
-/// Its modules keep their old crate-root paths through the re-exports below.
+/// The services group: the clock and the input the frame was given, the
+/// periodic ECS report, and the profiling API. Its modules keep their old
+/// crate-root paths through the re-exports below.
 pub mod services;
 
-/// The settings group: the settings asset a manager resource reads its tuning
-/// from, and the bindings that point it at one. Its modules keep their old
-/// crate-root paths through the re-exports below.
+/// The settings group: the project's declared settings, the per-build
+/// overrides, and the resolution a shipped build carries. Its modules keep
+/// their old crate-root paths through the re-exports below.
 pub mod settings;
 
 /// The systems group: how a function becomes a system, how the frame orders and
@@ -136,9 +141,10 @@ pub mod systems;
 // Core engine types, re-exported so one `use` reaches them.
 //
 // The modules in the `ecs`, `systems`, `reflection`, `assets`, `scene`,
-// `services` and `settings` groups also keep their old crate-root paths, so a
+// `services` and `settings` groups also keep their old crate-root paths. A
 // caller that names `crate::entity`, `pill_engine_core::world`,
-// `crate::scripting`, `crate::asset_store` or `crate::input` still resolves.
+// `crate::scripting`, `crate::asset_store` or `crate::input` therefore still
+// resolves.
 pub use abi::api::EngineApi;
 
 // The abi group's modules, under the names callers have always used:
@@ -174,9 +180,9 @@ pub use assets::{
 
 // The scene, settings and services groups' modules, under the names callers
 // have always used. `scene::scene` and `settings::settings` share their group's
-// name, so each group re-exports its own module's items (`crate::scene::Scene`,
-// `crate::settings::SettingsOutcome`) and only the sibling modules need an
-// alias here.
+// name, so each group re-exports its own module's items instead
+// (`crate::scene::Scene`, `crate::settings::SettingsOutcome`). Only the sibling
+// modules need a re-export here.
 pub use scene::{saved_references, startup_scene};
 pub use services::{diagnostics, input, profiling, time};
 
@@ -197,6 +203,10 @@ pub use ecs::resource::{
 pub use ecs::{archetype, commands, common_components, component, entity, query, resource, world};
 pub use engine::{Engine, PlayRefusal, RunMode, SystemOptions, SystemOwner, SystemSnapshot};
 pub use error::{EngineError, SystemError, SystemFailure};
+pub use frame_breakdown::{
+    phase_rows_overlap, FrameBreakdown, FrameBreakdownState, FrameSectionTiming, FrameStep,
+    FrameStepTiming, SystemTiming,
+};
 pub use hot_reload::hot_patch::{HotPatchError, HotPatchRegistry, HotSlot, PlainSlot};
 pub use hot_reload::persistence::{PersistResourceManifestEntry, ResourceSnapshot};
 pub use pill_core::DynamicBuffer;
@@ -218,13 +228,21 @@ pub use services::input::{
     PlayerId, RumbleRequest, ScrollDelta,
 };
 pub use services::time::Time;
+pub use settings::baked::{unknown_paths, BakedSettings, BakedValue};
+pub use settings::build_targets::{
+    BuildTargetId, BuildTargetOverrides, DeviceSettings, Frontend, FrontendOverrides, Overlay,
+    ProjectSettingsDocument, BUILD_TARGET_OVERRIDES_KEY, DEVICE_ENTRY, GENERAL_SECTION,
+    LEGACY_TARGETS_KEY,
+};
 pub use settings::project::{
-    apply_module_settings, parse_environment_value, register_settings, resolve, ApplyTiming,
-    DeclaredSettings, ModuleSettings, ModuleSettingsRegistration, ModuleSettingsSchema,
-    ResolvedSettings, ResolvedValue, SettingDefault, SettingKind, SettingSource, SettingSpec,
-    SettingsDiagnostic, SettingsDocument, SettingsDocumentError, SettingsEnvironment,
-    SettingsErrors, SettingsOutcome, SettingsResolutionInput, SettingsValue, ENABLED_KEY,
-    ENVIRONMENT_PREFIX, ENVIRONMENT_SEPARATOR, PROJECT_METADATA_KEYS,
+    apply_module_settings, build_layers, parse_environment_value, register_settings, resolve,
+    resolve_layers, ApplyTiming, BuildLayers, DeclaredSchema, DeclaredSettings,
+    LayeredResolutionInput, ModuleSettings, ModuleSettingsRegistration, ModuleSettingsSchema,
+    OwnedSettingSpec, OwnedSettingsSchema, ProjectMetadataKey, ResolvedSettings, ResolvedValue,
+    SettingDefault, SettingKind, SettingSource, SettingSpec, SettingView, SettingsDiagnostic,
+    SettingsDocument, SettingsDocumentError, SettingsEnvironment, SettingsErrors, SettingsLayer,
+    SettingsOutcome, SettingsResolutionInput, SettingsValue, ENABLED_KEY, ENVIRONMENT_PREFIX,
+    ENVIRONMENT_SEPARATOR, PROJECT_METADATA_KEYS,
 };
 pub use systems::scheduler::{RunPhase, SystemAccess, SystemScheduler, TypeKey};
 pub use systems::scripting::{
@@ -233,16 +251,17 @@ pub use systems::scripting::{
 };
 pub use systems::{scheduler, scripting, system};
 
-// Serde, re-exported so downstream components derive serialization without a
-// direct dependency: the two derive names, and the crate itself, which is what
-// a generated `#[serde(crate = "::pill_engine::serde")]` resolves through.
+// Serde re-exported so a downstream component can derive serialization without
+// a direct dependency: the two derive names, and the crate itself. A generated
+// `#[serde(crate = "::pill_engine::serde")]` resolves through that crate name.
 pub use serde;
 pub use serde::{Deserialize, Serialize};
 
-// The type-map crate an asset type implements `TraitAccessible` from, re-exported
-// so a project or module declaring an asset needs no dependency of its own: the
-// macro is reached as `pill_engine::trait_type_map::impl_trait_accessible!`, and
-// its expansion resolves through this path.
+// The type-map crate an asset type implements `TraitAccessible` from. It is
+// re-exported so a project or module that declares an asset needs no dependency
+// of its own. The macro is reached as
+// `pill_engine::trait_type_map::impl_trait_accessible!`, and its expansion
+// resolves through this path.
 pub use trait_type_map;
 
 // Tracing re-exported to keep telemetry under a single flat namespace.

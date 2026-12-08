@@ -2,27 +2,27 @@
 //!
 //! # Responsibilities
 //!
-//! - Hold, per imported asset type, its metadata type name, the source
-//!   extensions it accepts and type-erased entry points
+//! - Keep one entry per imported asset type: its metadata type name, the
+//!   source extensions it accepts, and type-erased entry points
 //!   ([`ImportRegistry`]).
 //! - Import, reimport and read or check the settings of a file by its
 //!   extension or type name, for code that sees only paths: the `res` scan,
 //!   the file watcher, an editor.
 //! - Import every known source under a directory in one call
 //!   ([`ImportRegistry::scan`]), reporting what it did.
-//! - Hold standalone asset types too - files that are the asset, such as a
+//! - Store standalone asset types too - files that are the asset, such as a
 //!   `.material` - with the default document a new file of each starts from.
 //! - Refuse a second type claiming an extension another type already has.
-//! - Never call into a binary that is gone: entries whose registering
-//!   generation was retired are skipped and pruned.
+//! - Never call into a DLL that is gone: a registration whose generation was
+//!   retired is skipped, then pruned.
 //!
 //! # Design
 //!
 //! [`AssetManager::import`] is generic, so the type is fixed where it is called.
 //! A caller holding only `textures/a.png` needs the step from an extension to a
-//! type. That step is what [`World::register_imported_asset`] records: each
-//! registration stores function pointers monomorphized for that type, in the
-//! binary that registered it.
+//! type. That step is what [`World::register_imported_asset`] records: for each
+//! type it stores function pointers built for that type, in the binary that
+//! registered it.
 //!
 //! Those pointers are code from the registering DLL. The DLL is unmapped some
 //! time after a reload retires it, so each registration holds only a weak
@@ -396,7 +396,7 @@ where
     assets.guid_of(handle)
 }
 
-/// The name a `T` with `guid` is loaded under, with the handle's raw parts.
+/// The content version of the `T` loaded under `guid`, if it is loaded.
 fn content_version_of<T>(assets: &AssetManager, guid: AssetGuid) -> Option<u64>
 where
     T: Asset + TraitAccessible<dyn Asset>,
@@ -404,6 +404,8 @@ where
     assets.content_version(assets.handle_by_guid::<T>(guid)?)
 }
 
+/// The name the store holds for the `T` with `guid`, with the handle's raw
+/// parts.
 fn loaded_by_guid_of<T>(assets: &AssetManager, guid: AssetGuid) -> Option<(String, u32, u32)>
 where
     T: Asset + TraitAccessible<dyn Asset>,
@@ -568,8 +570,8 @@ struct ImportedTypeEntry {
     /// The type's metadata type name, owned: a `&'static str` would point
     /// into the registering binary.
     type_name: String,
-    /// The names the type was stored under before this one, as its declaration
-    /// lists them, owned for the same reason.
+    /// The names the type was stored under before its current name, as its
+    /// declaration lists them, owned for the same reason.
     former_names: Vec<String>,
     registrations: Vec<Registration>,
 }
@@ -586,10 +588,10 @@ impl ImportedTypeEntry {
 
 /// How one field of an asset's settings document draws in the Inspector.
 ///
-/// Plain data on purpose: a declaration crosses the registry, which outlives
-/// the crate that made it, so it holds no function pointer and no borrow. The
-/// editor turns a decorator into a widget; anything that does not read it draws
-/// the row exactly as it would without one.
+/// Deliberately plain data: a declaration is stored in the registry, which
+/// outlives the crate that made it, so it holds no function pointer and
+/// borrows nothing. The editor turns a decorator into a widget; code that does
+/// not read it draws the row as if it had none.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldDecorator {
     /// The value is a number between `min` and `max`, so the row draws as a
@@ -615,13 +617,13 @@ pub enum FieldDecorator {
 /// Cloning is cheap: the type holds a few entries of weak references and
 /// function pointers. Host code clones it to call it against the world's
 /// [`AssetManager`](crate::AssetManager), which is another resource of the
-/// same world. A clone keeps the same rule: it skips a registration that is
-/// retired after the clone was taken.
+/// same world. A clone behaves the same way: it skips any registration that
+/// is retired after the clone was taken.
 #[derive(Default, Clone)]
 pub struct ImportRegistry {
     /// One entry per imported asset type, in the order the type was first
     /// registered.
-    entries: Vec<ImportedTypeEntry>,
+    type_entries: Vec<ImportedTypeEntry>,
     /// The reference fields each type declares, by owner type name. Each pair
     /// is the field key a settings document uses and the type name it points
     /// at. A key that ends in `.*` covers a whole family: `textures.*` is every
@@ -721,12 +723,12 @@ impl ImportRegistry {
             functions,
         };
         match self
-            .entries
+            .type_entries
             .iter_mut()
             .find(|entry| entry.type_name == type_name)
         {
             Some(entry) => entry.registrations.push(registration),
-            None => self.entries.push(ImportedTypeEntry {
+            None => self.type_entries.push(ImportedTypeEntry {
                 type_name: type_name.to_owned(),
                 former_names: former_names.iter().map(|name| (*name).to_owned()).collect(),
                 registrations: vec![registration],
@@ -738,11 +740,11 @@ impl ImportRegistry {
     /// The type name a stored name belongs to: the current name of the type
     /// that declares `stored` as a former name, when one does.
     ///
-    /// The asset index uses it to record a file under the name its type has
-    /// today, so a `.meta` written before a rename lists beside the others
-    /// instead of under a type nothing declares any more.
+    /// The asset index uses it to file a source under the name its type has
+    /// today, so a `.meta` written before a rename appears with the others
+    /// instead of under a type that nothing declares any more.
     pub fn current_type_name(&self, stored: &str) -> Option<&str> {
-        self.entries
+        self.type_entries
             .iter()
             .find(|entry| {
                 entry.type_name == stored || entry.former_names.iter().any(|name| name == stored)
@@ -753,29 +755,32 @@ impl ImportRegistry {
     /// Drop every registration whose generation is gone, and every entry left
     /// with none.
     pub fn prune(&mut self) {
-        for entry in &mut self.entries {
+        for entry in &mut self.type_entries {
             entry.registrations.retain(Registration::is_alive);
         }
-        self.entries.retain(|entry| !entry.registrations.is_empty());
+        self.type_entries
+            .retain(|entry| !entry.registrations.is_empty());
         // A reference declaration belongs to the type that made it. When no
         // generation registers a type any more, its declarations are dropped
         // too.
         let live: std::collections::BTreeSet<String> = self
-            .entries
+            .type_entries
             .iter()
             .map(|entry| entry.type_name.clone())
             .collect();
-        self.references.retain(|owner, _| live.contains(owner));
-        self.decorators.retain(|owner, _| live.contains(owner));
+        self.references
+            .retain(|owner_type, _| live.contains(owner_type));
+        self.decorators
+            .retain(|owner_type, _| live.contains(owner_type));
     }
 
     /// Record how `owner_type`'s document fields draw, as `(document key,
     /// decorator)` pairs.
     ///
-    /// This is how a settings asset states that a value is a range or carries
-    /// a tooltip, without the Inspector knowing the type: the manager's crate
-    /// declares it where the document is defined, and the editor reads it back
-    /// through [`Self::field_decorators`].
+    /// This is how a settings asset says that a value is a range or carries a
+    /// tooltip without the Inspector knowing the type: the crate that defines
+    /// the document declares it, and the editor reads it back through
+    /// [`Self::field_decorators`].
     pub fn declare_field_decorators(
         &mut self,
         owner_type: &str,
@@ -851,11 +856,11 @@ impl ImportRegistry {
             .next()
     }
 
-    /// The type that imports `extension` (without the dot, any case), if a
-    /// live registration claims it.
+    /// The type that imports `extension` (with or without a leading dot, in
+    /// any case), if a live registration claims it.
     pub fn type_for_extension(&self, extension: &str) -> Option<&str> {
         let extension = extension.trim_start_matches('.').to_ascii_lowercase();
-        self.entries.iter().find_map(|entry| {
+        self.type_entries.iter().find_map(|entry| {
             let current = entry.current()?;
             current
                 .extensions
@@ -867,7 +872,7 @@ impl ImportRegistry {
     /// The live types and the extensions each imports, sorted by type name.
     pub fn registered_types(&self) -> Vec<(String, Vec<String>)> {
         let mut types: Vec<(String, Vec<String>)> = self
-            .entries
+            .type_entries
             .iter()
             .filter_map(|entry| {
                 let current = entry.current()?;
@@ -882,7 +887,7 @@ impl ImportRegistry {
     /// one extension each is stored under, sorted by type name.
     pub fn standalone_types(&self) -> Vec<(String, String)> {
         let mut types: Vec<(String, String)> = self
-            .entries
+            .type_entries
             .iter()
             .filter_map(|entry| {
                 let current = entry.current()?;
@@ -897,7 +902,7 @@ impl ImportRegistry {
     /// Whether files with `extension` are standalone assets of a live type.
     pub fn is_standalone_extension(&self, extension: &str) -> bool {
         let extension = extension.trim_start_matches('.').to_ascii_lowercase();
-        self.entries.iter().any(|entry| {
+        self.type_entries.iter().any(|entry| {
             entry.current().is_some_and(|current| {
                 current.functions.default_document.is_some()
                     && current.extensions.contains(&extension)
@@ -945,7 +950,7 @@ impl ImportRegistry {
                 path: path_text.clone(),
             })?
             .to_ascii_lowercase();
-        self.entries
+        self.type_entries
             .iter()
             .filter_map(ImportedTypeEntry::current)
             .find(|registration| registration.extensions.contains(&extension))
@@ -958,7 +963,7 @@ impl ImportRegistry {
 
     /// The entry points registered under `type_name`.
     fn functions_for_type(&self, type_name: &str) -> Result<ImportFunctions, ErasedImportError> {
-        self.entries
+        self.type_entries
             .iter()
             .find(|entry| entry.type_name == type_name)
             .and_then(ImportedTypeEntry::current)
@@ -987,8 +992,8 @@ impl ImportRegistry {
     }
 
     /// What the handle `index`/`generation` of the asset type `type_name`
-    /// addresses - its guid and name - for a tool that holds only a field
-    /// value; `None` when the type is not registered or the handle is stale.
+    /// addresses - its guid and its name - for a tool that holds only a field
+    /// value. `None` when the type is not registered or the handle is stale.
     pub fn asset_identity(
         &self,
         assets: &AssetManager,
@@ -1023,7 +1028,7 @@ impl ImportRegistry {
         assets: &AssetManager,
         guid: AssetGuid,
     ) -> Option<(String, String, u32, u32)> {
-        self.entries.iter().find_map(|entry| {
+        self.type_entries.iter().find_map(|entry| {
             let registration = entry.current()?;
             (registration.functions.loaded_by_guid)(assets, guid)
                 .map(|(name, index, generation)| (entry.type_name.clone(), name, index, generation))
@@ -1033,12 +1038,11 @@ impl ImportRegistry {
     /// The content version of the asset `guid` names, whichever type holds it;
     /// `None` when nothing live holds that guid.
     ///
-    /// A version moves whenever the asset's value is written, so an editor reads
-    /// it to know when a picture of that asset is out of date - without naming
-    /// the asset's type, which is what lets a frontend that links no data crate
-    /// ask the question.
+    /// A version changes whenever the asset's value is written, so an editor
+    /// reads it to know when a picture of that asset is out of date. The call
+    /// names no type, so a frontend that links no data crate can ask it too.
     pub fn content_version(&self, assets: &AssetManager, guid: AssetGuid) -> Option<u64> {
-        self.entries.iter().find_map(|entry| {
+        self.type_entries.iter().find_map(|entry| {
             let registration = entry.current()?;
             (registration.functions.content_version)(assets, guid)
         })
@@ -1051,7 +1055,7 @@ impl ImportRegistry {
     /// tool to name and may have no guid, so its name in the store is the one
     /// identity it always has.
     pub fn loaded_by_name(&self, assets: &AssetManager, name: &str) -> Option<(String, u32, u32)> {
-        self.entries.iter().find_map(|entry| {
+        self.type_entries.iter().find_map(|entry| {
             let registration = entry.current()?;
             (registration.functions.loaded_by_name)(assets, name)
                 .map(|(index, generation)| (entry.type_name.clone(), index, generation))
@@ -1066,7 +1070,7 @@ impl ImportRegistry {
     /// exist.
     pub fn loaded_assets(&self, assets: &AssetManager) -> Vec<(String, Option<AssetGuid>, String)> {
         let mut loaded = Vec::new();
-        for entry in &self.entries {
+        for entry in &self.type_entries {
             let Some(registration) = entry.current() else {
                 continue;
             };
@@ -1143,9 +1147,8 @@ impl ImportRegistry {
     /// [`Self::load_by_path`] for a caller that knows the asset's type, which
     /// gets the typed handle back.
     ///
-    /// The game-code shape of loading an asset by name, recorded with its
-    /// guid the way any import is: `world.load_asset::<Mesh>("models/x.obj")`
-    /// wraps it.
+    /// This is the call behind `world.load_asset::<Mesh>("models/x.obj")`,
+    /// the way game code loads an asset by name.
     ///
     /// # Errors
     ///
@@ -1205,9 +1208,10 @@ impl ImportRegistry {
         }
     }
 
-    /// Give every source under `root` that a registered sourced type imports
-    /// a metadata file, where it has none. Nothing is decoded or loaded.
-    /// Returns the files written (as their sources' paths) and the failures.
+    /// Write a metadata file for every source under `root` that a registered
+    /// sourced type imports, where it has none. Nothing is decoded or loaded.
+    /// Returns the paths written, which are the sources' own paths, and the
+    /// failures.
     pub fn ensure_all_metadata(
         &self,
         assets: &AssetManager,
@@ -1272,8 +1276,8 @@ impl ImportRegistry {
         Ok((functions.settings_json)(path)?)
     }
 
-    /// `settings` read as `type_name`'s import settings and written back:
-    /// missing fields defaulted, unknown ones dropped.
+    /// `settings_json` read as `type_name`'s import settings and written back:
+    /// missing fields get their defaults and unknown ones are dropped.
     ///
     /// # Errors
     ///
@@ -1281,10 +1285,10 @@ impl ImportRegistry {
     pub fn normalize_settings_json(
         &self,
         type_name: &str,
-        settings: serde_json::Value,
+        settings_json: serde_json::Value,
     ) -> Result<serde_json::Value, ErasedImportError> {
         let functions = self.functions_for_type(type_name)?;
-        Ok((functions.normalize_settings)(settings)?)
+        Ok((functions.normalize_settings)(settings_json)?)
     }
 }
 
@@ -1731,7 +1735,7 @@ mod tests {
         world.register_imported_asset::<Text>();
         world.get_resource_mut::<ImportRegistry>().unwrap().prune();
         assert_eq!(
-            world.get_resource::<ImportRegistry>().unwrap().entries[0]
+            world.get_resource::<ImportRegistry>().unwrap().type_entries[0]
                 .registrations
                 .len(),
             1
@@ -1754,7 +1758,7 @@ mod tests {
         assert!(world
             .get_resource::<ImportRegistry>()
             .unwrap()
-            .entries
+            .type_entries
             .is_empty());
     }
 
@@ -1884,13 +1888,13 @@ mod tests {
             (index, generation),
             (file_handle.index(), file_handle.generation())
         );
-        let (type_name, name, index, generation) = registry
+        let (built_type_name, built_name, built_index, built_generation) = registry
             .loaded_by_guid(&assets, built)
             .expect("an asset built in code answers too");
-        assert_eq!(type_name, Text::metadata_type_name());
-        assert_eq!(name, "notes/built.txt");
+        assert_eq!(built_type_name, Text::metadata_type_name());
+        assert_eq!(built_name, "notes/built.txt");
         assert_eq!(
-            (index, generation),
+            (built_index, built_generation),
             (built_handle.index(), built_handle.generation())
         );
         assert_eq!(
@@ -1902,12 +1906,12 @@ mod tests {
 
         // A name answers with the type and the handle, which is what a picker
         // writes for an asset that no guid names.
-        let (type_name, index, generation) = registry
+        let (named_type_name, named_index, named_generation) = registry
             .loaded_by_name(&assets, "notes/built.txt")
             .expect("the name answers");
-        assert_eq!(type_name, Text::metadata_type_name());
+        assert_eq!(named_type_name, Text::metadata_type_name());
         assert_eq!(
-            (index, generation),
+            (named_index, named_generation),
             (built_handle.index(), built_handle.generation())
         );
         assert_eq!(registry.loaded_by_name(&assets, "notes/missing.txt"), None);

@@ -11,14 +11,17 @@
 //! # Design
 //!
 //! Only what every renderer must understand lives here. A renderer's own
-//! components - the master renderer's mesh renderer and directional light, for
-//! instance - live in that renderer's data crate, which registers these first
+//! components, such as the master renderer's mesh renderer and directional
+//! light, live in that renderer's data crate. That crate registers these first
 //! and its own after.
 //!
-//! **The camera sets its shared name explicitly.** The `PillComponent` derive
-//! would otherwise build the name from `module_path!()`. A name built that way
-//! registers a *different* component, and the world would no longer find the
-//! columns it already holds for this one.
+//! **The camera pins its shared name.** Without the pin, the `PillComponent`
+//! derive builds the name from the crate that compiles the type plus the type's
+//! own name, which here gives `pill_renderer_api::CameraComponent`. The
+//! renderers and the stored scenes know the camera as
+//! `pill_rendering::CameraComponent`, so a name built that way is a *different*
+//! component: the world would no longer find the columns it already holds for
+//! this one.
 
 mod camera;
 mod viewport;
@@ -30,8 +33,8 @@ use pill_engine::World;
 pub use camera::CameraComponent;
 pub use viewport::RenderViewport;
 
-/// Registers the contract's components - the engine's transform and the
-/// camera - with the world, and records each component's field layout.
+/// Registers the contract's components with the world and records their field
+/// layouts. The components are the engine's transform and the camera.
 ///
 /// A renderer's data crate calls this before registering its own components.
 pub fn register_contract_components(world: &mut World) {
@@ -59,8 +62,8 @@ mod tests {
                 .unwrap_or(0)
         };
         assert_eq!(field_count(ComponentId::of::<TransformComponent>()), 3);
-        // Enabled, priority, the field of view, the two clip planes and the two
-        // orthographic terms.
+        // Enabled, priority, the field of view, the two clip planes, whether
+        // the view is orthographic and the orthographic height.
         assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 7);
         assert_eq!(
             CameraComponent::shared_name(),

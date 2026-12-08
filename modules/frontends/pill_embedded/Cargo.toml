@@ -1,0 +1,70 @@
+[package]
+name = "pill_embedded"
+version = "0.1.0"
+edition = "2021"
+
+# Own workspace, excluded from the host's: the only code here links an embedded
+# SDK, and no host build may resolve `esp-idf-sys`.
+[workspace]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[lints]
+workspace = true
+
+# Shipping code only: this frontend has no development build.
+[dependencies]
+pill_core = { path = "../../engine/pill_core" }
+# The frame driver and the start-up every frontend shares.
+pill_player = { path = "../../hosting/pill_player" }
+# The generated project bundle, at the path the desktop frontend uses. The
+# committed stub refuses to compile until `generate_shipping_bundle.py` writes it.
+pill_shipping_bundle = { path = "../../../build/pill_shipping_bundle" }
+miette = { version = "7", features = ["derive"] }
+# The ESP-IDF runtime: `app_main` and the free-heap query. A plain optional
+# dependency, because this crate is never built for a host.
+esp-idf-sys = { version = "0.35", features = ["binstart"], optional = true }
+
+# Passes on the link arguments `esp-idf-sys` publishes.
+[build-dependencies]
+embuild = { version = "0.32", features = ["espidf"], optional = true }
+
+[features]
+# No SDK by default; each binary states which one it needs.
+default = []
+# The ESP-IDF SDK: its entry point, its runtime and its build script.
+espidf = ["dep:esp-idf-sys", "dep:embuild"]
+# Draw on the display the project registered: the renderer is attached
+# windowless and every frame goes to the display output.
+rendering = ["pill_player/display"]
+
+# One binary per SDK, each requiring its own feature, so a missing feature fails
+# before link time.
+[[bin]]
+name = "espidf"
+path = "src/bin/espidf_target.rs"
+required-features = ["espidf"]
+
+# `panic = "abort"`: the ESP-IDF runtime ships no unwinder. Profiles are read
+# only from a workspace root, so the host's release settings are repeated.
+[profile.release-embedded-device]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# The Xtensa backend cannot compile `image` at `opt-level = "s"`
+# (esp-rs/rust#275), so that crate is built unoptimised. Remove when fixed.
+[profile.release-embedded-device.package."image"]
+opt-level = 0
+
+# The fork adds `espidf` to `inventory`'s `target_os` list, without which an
+# embedded image registers no components. See `forks/inventory/README.pill.md`.
+[patch.crates-io]
+inventory = { path = "../../forks/inventory" }

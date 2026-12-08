@@ -1,0 +1,48 @@
+[package]
+name = "pill_software_renderer"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+# `rlib` only: the host loads it through a generated `host_module_*` wrapper, and
+# a shipping build links it statically.
+[lib]
+# Named after the crate so the debugger's file-name fallback has one candidate.
+path = "src/pill_software_renderer.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+pill_core = { path = "../../../../../../engine/pill_core" }
+pill_engine = { path = "../../../../../../engine/pill_engine" }
+pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
+
+# The tiers and budgets a build resolved for its embedded device config.
+pill_software_renderer_config = { path = "../config" }
+pill_rendering_core = { path = "../../../../pill_rendering_core/modules/runtime/core" }
+pill_rendering = { path = "../../../../pill_rendering_core/modules/runtime/data" }
+pill_ui_frame = { path = "../../../../../../rendering/pill_ui_frame" }
+pill_shader_generated = { path = "../shader_generated" }
+pill_shader_runtime = { path = "../shader_runtime" }
+serde_json = "1"
+half = "2"
+glam = { version = "0.33", features = ["serde", "bytemuck"] }
+# Optional: reading WGSL means linking naga, which a device build must not carry.
+pill_dev_interpreter = { path = "../dev_interpreter", optional = true }
+
+[features]
+default = []
+# Runs a shader whose text was edited instead of its generated code.
+interpreter = ["dep:pill_dev_interpreter"]
+
+[package.metadata.pill.settings.build]
+# A row's name is the cargo feature it turns on.
+interpreter = { default = false, description = "Interpret edited shaders on the processor" }
+
+[package.metadata.pill]
+# The data crate this renderer draws with; the tag, not the renderer name, identifies it.
+renderer_data = "pill_rendering"
+# The builds this renderer is written for, as a cfg expression. It only lets an
+# embedded device build refuse a renderer that does not name `espidf`.
+renderer_target = 'cfg(target_os = "espidf")'

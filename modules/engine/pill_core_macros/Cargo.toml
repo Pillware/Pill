@@ -11,10 +11,8 @@ workspace = true
 proc-macro = true
 
 [dependencies]
-# `span-locations` for the same reason as in `pill_engine_macros`: the
-# editor's macro graph unifies it onto proc-macro2, and proc-macro deps
-# resolve separately from the target ones, so it must be requested here for
-# module builds to carry the editor's macro-host metadata.
+# Feature pin: the editor's macro metadata needs `span-locations`, and
+# proc-macro dependencies resolve separately from the target ones.
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 syn = { version = "2", features = ["full", "extra-traits"] }

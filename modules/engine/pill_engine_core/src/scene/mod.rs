@@ -11,22 +11,21 @@
 //!
 //! # Design
 //!
-//! Each module keeps its old crate-root path: the crate re-exports every one of
-//! them (`pub use scene::{saved_references, startup_scene}` in `lib.rs`), so
-//! moving a file into this group changes no caller.
+//! Each module here is also re-exported from the crate root
+//! (`pub use scene::{saved_references, startup_scene}` in `lib.rs`). Moving a
+//! file into this group therefore changes no caller.
 //!
-//! This group and the scene module inside it share a name, so the items of
-//! [`scene`] are re-exported here as well: `crate::scene::Scene` is the path
-//! callers have always used, and `crate::scene::scene::Scene` is the same type
-//! by its new path.
+//! This group and the `scene` module inside it share a name, so the items of
+//! [`scene`] are re-exported here as well. `crate::scene::Scene` resolves, and
+//! `crate::scene::scene::Scene` names the same type.
 
 /// The saved form of asset and entity references: a guid and a stable id, plus
 /// what a later run needs to find the target again.
 pub mod saved_references;
 
-// The group is named after the module callers look for: the scene is what this
-// folder is about, and `crate::scene::Scene` must resolve while the module sits
-// in `scene/`. Clippy reads the repetition as an accident; it is deliberate.
+// This folder and the `scene` module inside it have the same name, which is
+// what lets `crate::scene::Scene` resolve. Clippy's `module_inception` lint
+// reads that repetition as a mistake, so the allow below is deliberate.
 #[allow(clippy::module_inception)]
 /// A scene: a world's entities, components and references as one standalone
 /// asset that loads back into a world.

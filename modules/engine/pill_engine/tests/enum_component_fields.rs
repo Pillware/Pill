@@ -1,12 +1,14 @@
-//! `#[derive(PillMirror)]` enum fields of a derived component.
+//! How a component reads and writes a field holding a `#[derive(PillMirror)]`
+//! enum, and how the resolver reads that enum's declaration back.
 //!
 //! # Responsibilities
 //!
-//! - Show that a component registered through `register_all_components`
-//!   reads a field of a mirrored fieldless enum as an enum value, with the
-//!   variants the derive declared, and writes a picked variant into the row.
-//! - Show that the facade's resolver reads an enum's declaration back from
-//!   the mirror rows, explicit discriminants included.
+//! - Show that a field of a mirrored fieldless enum reads as an enum value with
+//!   the variants the derive declared, and that a picked variant writes back
+//!   into the row. The component is registered through
+//!   `register_all_components`, which the entry point calls.
+//! - Show that the facade's resolver reads an enum's declaration back from the
+//!   mirror rows, explicit discriminants included.
 
 // External crates
 use pill_engine::component_registry::{register_all_components, resolve_enum_layout};
@@ -32,13 +34,13 @@ struct KindCarrier {
 }
 
 /// The resolver finds the enum by the name a field spells and returns every
-/// variant with its discriminant.
+/// variant with its discriminant; a component's name resolves to nothing.
 #[test]
 fn the_resolver_reads_an_enum_declaration_back() {
-    let layout = resolve_enum_layout("ProbeKind").expect("the enum is declared");
-    assert_eq!(layout.representation, "u8");
+    let enum_layout = resolve_enum_layout("ProbeKind").expect("the enum is declared");
+    assert_eq!(enum_layout.representation, "u8");
     assert_eq!(
-        layout.variants,
+        enum_layout.variants,
         [("Still", 0), ("Moving", 1), ("Spinning", 7)]
     );
     assert!(resolve_enum_layout("KindCarrier").is_none());
@@ -48,8 +50,8 @@ fn the_resolver_reads_an_enum_declaration_back() {
 /// declared variant.
 #[test]
 fn an_enum_field_reads_and_writes_when_registered_through_the_loop() {
-    // Step 1: Register every component this test binary declares and spawn
-    // one carrier.
+    // Step 1: Register every component this test binary declares, spawn one
+    // carrier and find the name it is stored under.
     let mut world = World::new();
     register_all_components(&mut world).expect("registration succeeds");
     let entity = world
@@ -62,10 +64,15 @@ fn an_enum_field_reads_and_writes_when_registered_through_the_loop() {
         .expect("entity builds");
     let component_name = world
         .entity_component_names(entity)
-        .and_then(|names| names.into_iter().find(|name| name.ends_with("KindCarrier")))
+        .and_then(|component_names| {
+            component_names
+                .into_iter()
+                .find(|name| name.ends_with("KindCarrier"))
+        })
         .expect("the entity carries KindCarrier");
 
-    // Step 2: The field reads as the variant it holds.
+    // Step 2: The field reads as the variant it holds; its type tag is kept for
+    // the write below.
     let read_value = world
         .read_component_field(entity, &component_name, "kind")
         .expect("the enum field reads");

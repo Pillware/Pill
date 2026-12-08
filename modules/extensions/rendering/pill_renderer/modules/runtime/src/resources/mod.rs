@@ -2,15 +2,16 @@
 //!
 //! # Responsibilities
 //!
-//! - One module per resource the renderer keeps - shaders, materials, meshes,
+//! - One module per resource the renderer keeps: shaders, materials, meshes,
 //!   textures, cameras and the engine parameters. The folder also holds the GPU
-//!   side of a pass, the storage that owns every handle's slot map, and the
-//!   bind-group builder a pass and a material share.
+//!   side of a pass, the storage that owns the slot maps behind every handle,
+//!   and the bind-group builder a pass and a material share.
 //! - Define each resource's handle beside the resource itself, so a handle and
 //!   the type it stores are changed together.
 //! - Re-export the resources flat, so the renderer and the `drawers` module
-//!   reach a resource by name rather than by path. The data crate's
-//!   `RenderingManager` - the pipeline a game picks - is re-exported here too.
+//!   reach a resource by name rather than by path. `RenderingManager`, where a
+//!   game picks the pipeline the renderer runs, comes from `pill_rendering` and
+//!   is re-exported here too.
 
 mod engine_parameters;
 mod renderer_camera;
@@ -34,8 +35,8 @@ pub use renderer_shader::{RendererShader, UniformGroups};
 pub use renderer_texture::RendererTexture;
 
 // The handles are keys into the renderer's own slot maps, and `check_slot_shape`
-// checks that a texture's shape matches the slot it binds to. Both stay
-// internal: reachable anywhere in the crate, exported nowhere.
+// checks that a texture's shape matches the slot it binds to. Both are
+// `pub(crate)`: any code in this crate can reach them, nothing outside can.
 pub(crate) use renderer_camera::RendererCameraHandle;
 pub(crate) use renderer_material::RendererMaterialHandle;
 pub(crate) use renderer_mesh::RendererMeshHandle;

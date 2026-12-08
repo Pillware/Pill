@@ -10,12 +10,14 @@
 //!
 //! # Design
 //!
-//! Every subsystem variant carries one `#[message(...)]` definition. The
-//! `#[engine_error]` macro turns that definition into the plain `Display`
-//! text, a stable `namespace::variant` code, and the [`EngineMessage`]
-//! implementation that renders the same definition with semantic roles. No
-//! variant names a colour, a glyph or any other way of showing a message.
+//! Every variant of a subsystem error carries one `#[message(...)]`
+//! definition. The `#[engine_error]` macro turns that definition into the
+//! plain `Display` text, a stable `namespace::variant` code, and the
+//! [`EngineMessage`] implementation that renders the same definition with
+//! semantic roles. No variant names a colour, a glyph or any other way of
+//! showing a message.
 
+// Current crate
 use super::*;
 
 // =============================================================================
@@ -24,9 +26,9 @@ use super::*;
 
 /// Setup and configuration failures for a project and its modules.
 ///
-/// Every one of them except the asset-pack failure is raised before any build
-/// work starts, so a bad setup stops the host at once with a precise message
-/// instead of a confusing error much later.
+/// All of them except the asset-pack failure are raised before any build work
+/// starts. A bad setup therefore stops the host at once with a precise
+/// message, instead of failing much later with a confusing error.
 #[engine_error(namespace = host::config)]
 pub enum ConfigError {
     /// The configured module name is empty.
@@ -45,29 +47,13 @@ pub enum ConfigError {
     #[message("required environment variable ", value(variable), " is not set")]
     MissingEnvironmentVariable { variable: &'static str },
 
-    /// A configuration environment variable holds a value the host does not
-    /// accept.
-    #[message(
-        "environment variable ",
-        value(variable),
-        " is set to ",
-        value(value),
-        "; expected ",
-        value(expected)
-    )]
-    InvalidEnvironmentVariable {
-        variable: &'static str,
-        value: String,
-        expected: &'static str,
-    },
-
     /// The directory the engine workspace lives in could not be determined.
     ///
     /// The host finds it from the build location of its own crate, which is
     /// fixed at compile time, and resolves every stored relative path against
-    /// it. The process's working directory is not used: the two agree only
+    /// it. The process's working directory plays no part. The two agree only
     /// when the host is started from the workspace root, and a launcher that
-    /// sets a working directory of its own would resolve `extensions/` to a
+    /// sets its own working directory would resolve `extensions/` to a
     /// directory that does not exist.
     #[message("engine workspace root could not be determined from the host build")]
     EngineWorkspaceRootUndetermined,
@@ -76,7 +62,8 @@ pub enum ConfigError {
     #[message("project directory does not exist: ", name_style(path))]
     ProjectDirectoryMissing { path: String },
 
-    /// The project directory contains no Cargo.toml or .csproj manifest.
+    /// The project directory holds no usable manifest: no Cargo.toml and no
+    /// .csproj, or a .csproj file name with no stem to name the assembly after.
     #[message(
         "no project manifest (Cargo.toml or .csproj) found in ",
         name_style(path)
@@ -131,9 +118,9 @@ pub enum ConfigError {
     /// that exists, once the host has rewritten it for the generated workspace
     /// member.
     ///
-    /// Reported instead of writing the member: Cargo refuses the whole
-    /// workspace when one member cannot load, which stops every build,
-    /// including the one that would replace that member.
+    /// The host reports this instead of writing the member. Cargo refuses the
+    /// whole workspace when one member cannot load, so the bad path would stop
+    /// every build, including the one that would replace that member.
     #[message(
         "project manifest ",
         name_style(manifest_path),
@@ -169,7 +156,8 @@ pub enum ConfigError {
     )]
     ProjectSettingsFileParseFailed { path: String, details: String },
 
-    /// A strict run found settings it cannot use.
+    /// Settings the host cannot use. A strict run raises it for a setting it
+    /// rejects, and a shipped build raises it for settings it cannot read back.
     #[message(
         "project settings file ",
         name_style(path),
@@ -226,6 +214,17 @@ pub enum ConfigError {
         " (use off, standard or detailed)"
     )]
     InvalidScopeProfilingLevel { path: String, level: String },
+
+    /// The settings' `host.csharp_profile:` names no C# build profile. The
+    /// value may come from the file or from `PILL__HOST__CSHARP_PROFILE`.
+    #[message(
+        "project settings file ",
+        name_style(path),
+        " sets `host.csharp_profile:` to ",
+        value(profile),
+        " (use debug or release)"
+    )]
+    InvalidCSharpProfile { path: String, profile: String },
 
     /// One entry of the settings file's `engine.scope_profiling.targets:`
     /// table does not name a module path or a level.
@@ -338,25 +337,24 @@ pub enum ConfigError {
     )]
     RendererNotEnabled { name: String },
 
-    /// The renderer is enabled but the data crate it draws with is not.
+    /// The renderer is enabled but the project turns off the data crate it
+    /// draws with.
     #[message(
         "renderer ",
         value(name),
         " draws with ",
         value(data_crate),
-        ", which the project does not list with `enabled: true`: list it too"
+        ", which the project lists with `enabled: false`: drop that entry, because the renderer brings the crate"
     )]
-    RendererDataCrateNotEnabled { name: String, data_crate: String },
+    RendererDataCrateDisabled { name: String, data_crate: String },
 
     /// An editor host needs a renderer, and the project enables none.
     #[message(
         "the editor draws every viewport through a renderer, so the project must list ",
         value(name),
-        " and ",
-        value(data_crate),
         " with `enabled: true`"
     )]
-    EditorRendererRequired { name: String, data_crate: String },
+    EditorRendererRequired { name: String },
 
     /// A project turns on a build option its module's manifest does not declare.
     #[message(
@@ -381,9 +379,13 @@ pub enum ConfigError {
 /// Project-module build execution failures.
 ///
 /// One variant for each step of running the external command that builds a
-/// project module: starting it, waiting for it, its exit status, its deadline
-/// and its cancellation. Two more cover the artifact it should have written:
-/// one that never appeared, and one that was staged and then changed on disk.
+/// project module: an empty command list, starting it, waiting for it, its exit
+/// status, its deadline and its cancellation.
+///
+/// The rest cover the files the build works with: the artifact never appeared
+/// at the expected path, the built library could not be copied into its
+/// hot-load directory, the generated wrapper the build needs is missing, and a
+/// staged artifact changed on disk after the build that produced it finished.
 #[engine_error(namespace = host::build)]
 pub enum BuildError {
     /// The build command list is empty.
@@ -528,11 +530,12 @@ pub enum LibraryError {
     /// the crate that uses it, and that hash is part of every symbol name
     /// `pill_core` exports. Two builds that resolved different feature sets
     /// therefore produce two copies of the dylib with different symbols, and an
-    /// artifact built against one cannot load against the other. Neither loader
-    /// names the cause: Windows reports `LoadLibrary` error 127, "The specified
-    /// procedure could not be found", and a Unix loader reports
-    /// `undefined symbol: <one mangled name>`. Both name neither the dylib nor
-    /// the feature that moved.
+    /// artifact built against one cannot load against the other.
+    ///
+    /// Neither loader names the cause. Windows reports `LoadLibrary` error 127,
+    /// "The specified procedure could not be found", and a Unix loader reports
+    /// `undefined symbol: <one mangled name>`. Neither message names the dylib
+    /// or the feature that moved.
     ///
     /// Copying the matching dylib beside the artifact does not help on its own.
     /// The loader uses the copy already mapped in the process, whatever
@@ -564,7 +567,7 @@ pub enum LibraryError {
     /// A named import the module needs is not exported by the copy of the
     /// imported dylib the loader would use.
     ///
-    /// A loader names neither the dylib nor the symbol: Windows reports a
+    /// A loader names neither the dylib nor the symbol. Windows reports a
     /// missing named import as `LoadLibrary` error 127, "The specified procedure
     /// could not be found", and a Unix loader reports
     /// `undefined symbol: <name>` for one symbol only. Comparing the module's
@@ -605,7 +608,8 @@ pub enum LibraryError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    /// `pill_module_init` reported a failed generation.
+    /// The project module's entry point returned a non-zero status, so it did
+    /// not initialize.
     #[message("project module initialization failed with status ", value(status))]
     InitializationFailed { status: u32 },
 }
@@ -641,7 +645,8 @@ pub enum ModuleError {
     #[diagnostic(help("an extension must export pill_module_abi_version and pill_module_init"))]
     AbiVersionMissing { module: String },
 
-    /// The module's registration entry point reported a failed generation.
+    /// The extension's entry point returned a non-zero status while it
+    /// initialized.
     #[message(
         "extension ",
         name_style(module),
@@ -653,10 +658,10 @@ pub enum ModuleError {
     /// A module registered components or resources, although a failed load of
     /// it clears only its systems.
     ///
-    /// When a failed load keeps the world and removes just the module's
-    /// systems, that is sound only if the module owns no data: the components
-    /// and resources it uses were registered by someone else. A module that
-    /// registers its own is refused instead of trusted.
+    /// Keeping the world and removing only the module's systems is sound only
+    /// if the module owns no data: the components and resources it uses were
+    /// registered by someone else. A module that registers its own is refused
+    /// instead of trusted.
     #[message(
         "extension ",
         name_style(module),
@@ -909,8 +914,8 @@ pub enum CSharpError {
     /// A reflected access references a resource the host never registered.
     ///
     /// In almost every case the resource struct is missing `[EcsResource]`, so
-    /// the manifest never told the host about it, even though a system asks
-    /// for it through `Res<T>` or `ResMut<T>`.
+    /// the manifest never told the host about it. The system still asks for it
+    /// through `Res<T>` or `ResMut<T>`.
     #[message("C# system references unregistered resource key ", value(key))]
     UnregisteredResource { key: String },
 

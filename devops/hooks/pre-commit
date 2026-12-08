@@ -1,0 +1,272 @@
+#!/bin/sh
+# Refuses a commit that would break the commit policy.
+#
+# # Responsibilities
+#
+# - Refuses a staged path in the shipping bundle's folder, except the stub's own
+#   two files, and a stub file a generation has overwritten.
+# - Refuses a binary file the commit adds or changes that is over the size
+#   limit.
+# - Refuses a file under examples/ that is not in an allowed example project.
+#
+# # Design
+#
+# The rules live in policy.env beside this file, which the gate's commit-policy
+# step reads too. Every check reads the index, not the working tree, so staged
+# work commits cleanly while a generation sits in the tree. A refusal prints the
+# file, the rule, why it exists and the fix, then exits non-zero and git drops
+# the commit.
+#
+# Enable it once per clone:
+#   git config --local core.hooksPath devops/hooks
+
+set -e
+
+# =============================================================================
+# Constants
+# =============================================================================
+
+# Text only the stub carries, so a generated file is refused whatever it holds.
+# The file paths come from `BUNDLE_DIRECTORY` and `BUNDLE_STUB_FILES`.
+BUNDLE_LIBRARY_MARKER="committed stub"
+BUNDLE_MANIFEST_MARKER="committed face of the shipping bundle"
+
+# The policy beside this hook. It defines BINARY_SIZE_LIMIT_BYTES,
+# BINARY_EXTENSIONS and EXAMPLE_PROJECTS.
+POLICY_FILE_NAME="policy.env"
+
+# =============================================================================
+# State
+# =============================================================================
+
+# Set when a check refuses, so the closing line fires.
+bundle_path_refused=0
+stub_refused=0
+binary_size_refused=0
+examples_refused=0
+
+# =============================================================================
+# Policy
+# =============================================================================
+
+hooks_directory=$(dirname "$0")
+
+# Sources the policy the checks read. A missing file stops the commit: running
+# with defaults nobody chose would quietly weaken every rule.
+load_policy() {
+    policy_file="$hooks_directory/$POLICY_FILE_NAME"
+    if [ ! -f "$policy_file" ]; then
+        cat >&2 <<'MISSING'
+commit refused: devops/hooks/policy.env is missing.
+  The hook reads the binary size limit, the binary extensions and the allowed
+  example projects from that file, so it cannot check anything without it.
+  fix: restore the file from the repository (it is tracked), then commit again.
+MISSING
+        exit 1
+    fi
+    . "$policy_file"
+}
+
+# =============================================================================
+# Refusals
+# =============================================================================
+
+# Names a path in the bundle folder that is not the stub, and how to fix it.
+refuse_bundle_path() {
+    cat >&2 <<EOF
+commit refused: $1 is in $BUNDLE_DIRECTORY, which is build output.
+  Nothing in that folder is committed except the project-agnostic stub the
+  shipping frontends declare as a path dependency ($BUNDLE_STUB_FILES). A
+  generation is the build artifact of one project, so committing it would let a
+  shipping build type-check - and ship - against whichever project happened to
+  be generated last, and the tree would carry that project's dependencies.
+  fix: python devops/tools/generate_shipping_bundle.py --restore-stub
+       git restore --staged "$1"
+EOF
+}
+
+# Names a generated bundle file, and how to restore the stub.
+refuse_bundle() {
+    cat >&2 <<EOF
+commit refused: $1 is a generated shipping bundle, not the stub.
+  Only the project-agnostic stub may be committed. A generation is the build
+  artifact of one project, so committing it would let a shipping build
+  type-check - and ship - against whichever project happened to be generated
+  last, and the tree would carry that project's dependencies.
+  fix: python devops/tools/generate_shipping_bundle.py --restore-stub
+EOF
+}
+
+# Names an oversized binary file, its size and the ways out.
+refuse_binary_size() {
+    cat >&2 <<EOF
+commit refused: $1 is a binary file of $2 bytes, over the $BINARY_SIZE_LIMIT_BYTES-byte limit for the files a commit adds or changes.
+  A binary file does not diff or merge, so a large one stays in every clone and
+  every future diff without anybody being able to review it. Text has no size
+  limit, because it can still be read in a diff.
+  fix: shrink the asset, keep it out of the tree and fetch it at build time, or
+  raise BINARY_SIZE_LIMIT_BYTES in devops/hooks/policy.env and commit that
+  change first.
+EOF
+}
+
+# Names a folder outside the allowlist, and how to allow it.
+refuse_examples() {
+    cat >&2 <<EOF
+commit refused: $1 is in examples/$2, which is not an allowed example project.
+  Allowed projects: $EXAMPLE_PROJECTS
+  These are the examples the suites, the docs and the build scripts refer to;
+  anything else under examples/ is a scratch or one-off project that would look
+  maintained without being it.
+  fix: move the folder out of examples/, or add its name to EXAMPLE_PROJECTS in
+  devops/hooks/policy.env and commit that change first.
+EOF
+}
+
+# =============================================================================
+# Checks
+# =============================================================================
+
+# Refuses a staged path in the bundle folder that is not a stub file.
+#
+# Rename detection is off, so a move into or out of the folder shows the side
+# inside it and a deletion stays a deletion.
+check_bundle_folder() {
+    # Step 1: list what the commit would add, change or remove.
+    staged=$(git diff --cached --no-renames --name-only)
+
+    # Step 2: refuse anything there but a stub file; the stubs themselves are
+    # checked against their markers below.
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        case "$path" in
+            "$BUNDLE_DIRECTORY"/*)
+                rest=${path#"$BUNDLE_DIRECTORY"/}
+                case " $BUNDLE_STUB_FILES " in
+                    *" $rest "*) ;;
+                    *)
+                        refuse_bundle_path "$path"
+                        bundle_path_refused=1
+                        ;;
+                esac
+                ;;
+        esac
+    done <<EOF
+$staged
+EOF
+}
+
+# Refuses a bundle file that is a generation, and a stub being deleted.
+#
+# `path` and `marker` name the staged file and the text its stub carries. A path
+# missing from the index is in this commit only when it is leaving the tree,
+# which would take a stub the frontends depend on.
+check_stub() {
+    path="$1"
+    marker="$2"
+
+    # Step 1: refuse a stub leaving the tree as well as a generated one: the
+    # shipping frontends cannot resolve without it.
+    if ! git cat-file -e ":$path" 2>/dev/null; then
+        if git cat-file -e "HEAD:$path" 2>/dev/null; then
+            refuse_bundle_path "$path"
+            bundle_path_refused=1
+        fi
+        return 0
+    fi
+
+    # Step 2: the marker is in the stub and gone from a generation.
+    if ! git cat-file -p ":$path" | grep -q "$marker"; then
+        refuse_bundle "$path"
+        stub_refused=1
+    fi
+}
+
+# Whether a path's extension is one the policy treats as binary.
+#
+# A path without a dot, or one whose last dot is in a folder name
+# (`my.dir/file`), yields something that is not in the list, so it counts as
+# text and is never size-limited.
+is_binary_path() {
+    extension=${1##*.}
+    extension=$(printf '%s' "$extension" | tr '[:upper:]' '[:lower:]')
+    case " $BINARY_EXTENSIONS " in
+        *" $extension "*) return 0 ;;
+    esac
+    return 1
+}
+
+# Refuses a staged binary file larger than the policy allows.
+#
+# Added and changed files only: a deletion stages no blob, so removing a large
+# asset always stays possible.
+check_binary_size() {
+    # Step 1: list what the commit adds or changes.
+    staged=$(git diff --cached --name-only --diff-filter=AM)
+
+    # Step 2: measure each binary blob, by the size the commit would store.
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if ! is_binary_path "$path"; then
+            continue
+        fi
+        size=$(git cat-file -s ":$path" 2>/dev/null || echo 0)
+        if [ "$size" -gt "$BINARY_SIZE_LIMIT_BYTES" ]; then
+            refuse_binary_size "$path" "$size"
+            binary_size_refused=1
+        fi
+    done <<EOF
+$staged
+EOF
+}
+
+# Refuses a staged path in an examples/ folder that is not on the allowlist.
+#
+# A file directly in examples/ (the README) is not a project, and anything under
+# an allowed folder is fine.
+check_examples() {
+    # Step 1: list what the commit adds or changes.
+    staged=$(git diff --cached --name-only --diff-filter=AM)
+
+    # Step 2: compare the folder of each path against the allowlist.
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        case "$path" in
+            examples/*/*)
+                rest=${path#examples/}
+                project=${rest%%/*}
+                allowed=0
+                for name in $EXAMPLE_PROJECTS; do
+                    if [ "$project" = "$name" ]; then
+                        allowed=1
+                    fi
+                done
+                if [ "$allowed" -eq 0 ]; then
+                    refuse_examples "$path" "$project"
+                    examples_refused=1
+                fi
+                ;;
+        esac
+    done <<EOF
+$staged
+EOF
+}
+
+# =============================================================================
+# Run
+# =============================================================================
+
+load_policy
+BUNDLE_LIBRARY="$BUNDLE_DIRECTORY/src/lib.rs"
+BUNDLE_MANIFEST="$BUNDLE_DIRECTORY/Cargo.toml"
+check_bundle_folder
+check_stub "$BUNDLE_LIBRARY" "$BUNDLE_LIBRARY_MARKER"
+check_stub "$BUNDLE_MANIFEST" "$BUNDLE_MANIFEST_MARKER"
+check_binary_size
+check_examples
+
+if [ "$bundle_path_refused" -ne 0 ] || [ "$stub_refused" -ne 0 ] \
+    || [ "$binary_size_refused" -ne 0 ] || [ "$examples_refused" -ne 0 ]; then
+    printf '\nNothing was committed. Every rule comes from devops/hooks/policy.env.\n' >&2
+    exit 1
+fi

@@ -1,34 +1,35 @@
-//! Acceleration structures: one bottom-level structure per mesh and one
-//! top-level structure for the frame.
+//! Acceleration structures: one bottom-level structure per mesh, plus one
+//! top-level structure for each frame in flight.
 //!
 //! # Responsibilities
 //!
 //! - Build a bottom-level structure for every mesh the frame draws, from the
 //!   vertex and index buffers wgpu already uploaded ([`RayTracingScene`]).
-//! - Rebuild the structure of a mesh whose buffers moved, and forget the one of
-//!   a mesh that is gone.
+//! - Rebuild a mesh's structure when its buffers change, and forget the
+//!   structure of a mesh that is gone.
 //! - Build the frame's top-level structure over the frame's instances, from the
 //!   instance matrices the renderer already built for its draws.
 //! - Destroy every raw object it owns, before the device it was made on.
 //!
 //! # Design
 //!
-//! The structures are raw because wgpu keeps the Vulkan handle of a structure it
-//! built private, so a structure wgpu built cannot be bound into a pipeline of
-//! our own. wgpu still owns the geometry: a build reads the same `vk::Buffer`s,
-//! through the device addresses wgpu enabled when ray tracing was asked for.
+//! The structures are raw because wgpu keeps the Vulkan handle of a structure
+//! it built private, so a structure wgpu built cannot be bound into a pipeline
+//! of our own. wgpu still owns the geometry: a build reads the same
+//! `vk::Buffer`s, through the device addresses wgpu enabled when ray tracing
+//! was asked for.
 //!
 //! A frame's builds are recorded into one command buffer taken from one of
-//! wgpu's own encoders, so the raw work travels in wgpu's submission stream and
-//! the queue orders it against the uploads that came before it. A mesh structure
-//! is built when its mesh appears or changes, which is rare; the top-level
-//! structure is built once per frame.
+//! wgpu's own encoders. The raw work then travels in wgpu's submission stream,
+//! and the queue keeps it in order with the uploads that came before it. A mesh
+//! structure is built when its mesh appears or changes, which is rare. The
+//! top-level structure is built once per frame.
 //!
 //! The top-level structures live in one of [FRAMES_IN_FLIGHT] slots and the
-//! ring advances every frame, so a slot is rewritten only after the frames that
-//! read it have been submitted. A structure a mesh build replaced waits the
-//! same number of frames before it is destroyed: wgpu does not track raw reads,
-//! so it would otherwise free memory the GPU is still reading.
+//! ring moves on every frame, so a slot is rewritten only after the frames that
+//! read it have been submitted. A mesh structure that a build replaced waits
+//! the same number of frames before it is destroyed: wgpu does not track raw
+//! reads, so it would otherwise free memory the GPU is still reading.
 
 // Standard library
 use std::collections::{HashMap, HashSet};
@@ -53,16 +54,18 @@ use crate::{
 // Constants
 // =============================================================================
 
-/// How many frames' top-level structures are kept alive at once.
+/// The number of top-level structures kept alive at once, one per frame in
+/// flight.
 ///
-/// A slot is rewritten only after this many frames, which is what keeps the GPU
-/// from reading instance records the CPU has already overwritten.
+/// The frame ring has this many slots and moves on by one every frame, so a
+/// slot is reused only after this many frames. That keeps the CPU from
+/// overwriting instance records the GPU is still reading.
 pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
 
 /// The build flags every structure is built with.
 ///
-/// `PREFER_FAST_TRACE` trades build time for traversal speed, which suits a
-/// structure built when a mesh appears and then read every frame.
+/// `PREFER_FAST_TRACE` spends more time on the build to make traversal faster,
+/// which suits structures that are read every frame.
 const BUILD_FLAGS: vk::BuildAccelerationStructureFlagsKHR =
     vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE;
 
@@ -76,12 +79,12 @@ const MINIMUM_BUFFER_SIZE: vk::DeviceSize = 1;
 // Instance record
 // =============================================================================
 
-/// One instance of the frame's top-level structure, laid out as
+/// One instance of the frame's top-level structure, laid out the way
 /// `VkAccelerationStructureInstanceKHR` expects.
 ///
-/// The record is plain bytes rather than the `ash` struct, because its layout is
-/// what the renderer already has: the three row-major model rows its vertex
-/// shader reads, two packed 32-bit fields, and the address of the mesh's
+/// The record is plain bytes rather than the `ash` struct, because the renderer
+/// already has the values in this shape: the three row-major model rows its
+/// vertex shader reads, two packed 32-bit fields, and the address of the mesh's
 /// structure.
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -98,7 +101,8 @@ struct InstanceRecord {
 }
 
 impl InstanceRecord {
-    /// Lays one instance of `mesh_address` out as instance number `index`.
+    /// Builds the record for instance number `index` of the mesh at
+    /// `mesh_address`.
     fn new(index: usize, model_rows: [[f32; 4]; 3], mesh_address: vk::DeviceAddress) -> Self {
         let mut transform = [0.0_f32; 12];
         for (row, values) in model_rows.iter().enumerate() {
@@ -117,23 +121,24 @@ impl InstanceRecord {
 // Reflection tables
 // =============================================================================
 
-/// What the reflection closest-hit reads: the pools a mesh's vertices and
-/// indices live in, and one entry per frame draw.
+/// What the reflection closest-hit shader reads: the pools that hold every
+/// mesh's vertices and indices, and one entry per draw of the frame.
 ///
-/// The shadows never needed this. A closest-hit has no vertex buffer bound for
-/// the mesh it hit and no material bind group, so the frame hands it both: a
-/// slice of a shared pool for the geometry, and the material's values in the
-/// instance record.
+/// The shadow pass does not need any of this. A closest-hit has no vertex
+/// buffer bound for the mesh it hit and no material bind group, so the frame
+/// gives it both: a slice of a shared pool for the geometry, and the material
+/// values in the instance record.
 struct ReflectionTables {
-    /// The pool: two `float4`s per vertex, the object-space position then the
-    /// object-space normal, every drawn mesh appended in queue order.
+    /// The vertex pool: two `float4`s per vertex, the object-space position
+    /// then the object-space normal. Every drawn mesh is appended in queue
+    /// order.
     vertices: wgpu::Buffer,
     /// The pool's indices, every drawn mesh appended in the same order.
     indices: wgpu::Buffer,
     /// One entry per draw; the top-level structure's custom index is the draw's
     /// index in the frame.
     instances: wgpu::Buffer,
-    /// How many entries `instances` holds.
+    /// How many entries `instances` can hold.
     instance_capacity: usize,
     /// Where each mesh's vertices start (in `float4`s) and its indices start
     /// (in indices).
@@ -165,9 +170,9 @@ struct MeshStructure {
     storage: RawBuffer,
     /// The address the top-level structure refers to it by.
     address: vk::DeviceAddress,
-    /// The vertex buffer the build read, kept alive while the structure refers
-    /// to it: wgpu does not see the raw build, so it would free a replaced
-    /// buffer the GPU still reads.
+    /// The vertex buffer the build read. It is held here, even though nothing
+    /// reads it, so wgpu cannot free a replaced buffer the GPU still reads:
+    /// wgpu does not see the raw build.
     #[expect(
         dead_code,
         reason = "held so wgpu cannot free a buffer a raw build still reads"
@@ -200,9 +205,9 @@ impl MeshStructure {
 /// A mesh structure to build, with everything the recording step needs.
 struct PendingMesh {
     /// The mesh the structure belongs to.
-    handle: RendererMeshHandle,
+    mesh_handle: RendererMeshHandle,
     /// The structure, created but not built yet.
-    built: MeshStructure,
+    unbuilt_structure: MeshStructure,
     /// The geometry the build reads.
     geometry: vk::AccelerationStructureGeometryKHR<'static>,
     /// How many triangles the geometry holds.
@@ -234,8 +239,8 @@ struct FrameStructure {
 impl FrameStructure {
     /// Builds an empty slot sized for `capacity` instances.
     fn new(raw: &RawDevice, capacity: u32) -> Result<Self, String> {
-        let capacity = capacity.max(1);
-        let sizes = top_level_sizes(raw, capacity);
+        let clamped_capacity = capacity.max(1);
+        let sizes = top_level_sizes(raw, clamped_capacity);
         let storage = RawBuffer::new(
             raw,
             sizes.acceleration_structure_size,
@@ -252,7 +257,7 @@ impl FrameStructure {
         )?;
         let instances = RawBuffer::new(
             raw,
-            instance_records_size(capacity),
+            instance_records_size(clamped_capacity),
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             "frame instances",
             MemoryUse::Upload,
@@ -269,21 +274,21 @@ impl FrameStructure {
             storage,
             scratch,
             instances,
-            capacity,
+            capacity: clamped_capacity,
         })
     }
 
-    /// Makes the slot hold `instances` records, replacing it when the frame
+    /// Makes the slot hold `instance_count` records, replacing it when the frame
     /// outgrew it.
-    fn ensure_capacity(&mut self, raw: &RawDevice, instances: u32) -> Result<(), String> {
-        if self.capacity >= instances.max(1) {
+    fn ensure_capacity(&mut self, raw: &RawDevice, instance_count: u32) -> Result<(), String> {
+        if self.capacity >= instance_count.max(1) {
             return Ok(());
         }
-        let replacement = Self::new(raw, instances)?;
-        let old = std::mem::replace(self, replacement);
+        let replacement = Self::new(raw, instance_count)?;
+        let previous_structure = std::mem::replace(self, replacement);
         // SAFETY: the frame that read the old structure was submitted before
         // this one, and nothing reads the structure between builds.
-        unsafe { old.destroy(raw) };
+        unsafe { previous_structure.destroy(raw) };
         Ok(())
     }
 
@@ -308,27 +313,28 @@ impl FrameStructure {
 // Scene
 // =============================================================================
 
-/// Every acceleration structure the renderer holds: one per mesh, plus the
-/// frame's top-level structure.
+/// Every acceleration structure the renderer holds: one per mesh, plus one
+/// top-level structure per frame in flight.
 pub(crate) struct RayTracingScene {
     /// The raw device every structure is made on.
     raw: RawDevice,
     /// The offset alignment a build's scratch region needs.
     scratch_alignment: vk::DeviceSize,
-    /// One bottom-level structure per mesh, keyed the way the mesh storage keys
-    /// its meshes.
+    /// One bottom-level structure per mesh, keyed by the same handle the mesh
+    /// storage uses.
     meshes: HashMap<RendererMeshHandle, MeshStructure>,
-    /// The meshes whose buffers moved since their structure was built.
+    /// The meshes whose buffers changed since their structure was built.
     changed: HashSet<RendererMeshHandle>,
-    /// The ring of top-level structures, one per frame in flight, so a
-    /// submitted frame's instance records are not rewritten under it.
+    /// The ring of top-level structures, one per frame in flight, so the
+    /// instance records of a frame that was already submitted are not rewritten
+    /// under it.
     frames: Vec<FrameStructure>,
     /// Which slot of the ring the next frame uses.
     next_frame: usize,
     /// The frame's instance records, kept between frames.
-    records: Vec<InstanceRecord>,
-    /// Build scratch memory for the mesh structures, sized to the largest build
-    /// seen.
+    instance_records: Vec<InstanceRecord>,
+    /// Build scratch memory for the mesh structures, grown to fit every build
+    /// of one frame at once.
     mesh_scratch: RawBuffer,
     /// How many bytes `mesh_scratch` holds.
     mesh_scratch_size: vk::DeviceSize,
@@ -337,12 +343,12 @@ pub(crate) struct RayTracingScene {
     retired: Vec<(MeshStructure, usize)>,
     /// The shadow pass: the raw pipeline its dispatch is recorded with. It is
     /// built by the first frame that traces.
-    pass: Option<shadow_pass::ShadowPass>,
+    shadow_pass: Option<shadow_pass::ShadowPass>,
     /// The reflection pass, built the same way and for the same reason.
     reflection_pass: Option<reflection_pass::ReflectionPass>,
-    /// What the reflection closest-hit reads: the pools a mesh's vertices and
-    /// indices live in, and one entry per frame draw naming its slice and its
-    /// material. Built by the first frame that traces reflections.
+    /// The reflection tables: the pools a mesh's vertices and indices live in,
+    /// and one entry per frame draw naming its slice and its material. Built by
+    /// the first frame that traces reflections.
     reflection: Option<ReflectionTables>,
     /// Which slot of the ring the current frame's structure lives in.
     current_slot: Option<usize>,
@@ -378,11 +384,11 @@ impl RayTracingScene {
             changed: HashSet::new(),
             frames: Vec::with_capacity(FRAMES_IN_FLIGHT),
             next_frame: 0,
-            records: Vec::new(),
+            instance_records: Vec::new(),
             mesh_scratch,
             mesh_scratch_size,
             retired: Vec::new(),
-            pass: None,
+            shadow_pass: None,
             reflection_pass: None,
             reflection: None,
             current_slot: None,
@@ -404,12 +410,13 @@ impl RayTracingScene {
         }
     }
 
-    /// Builds whatever the frame needs and reports what it built.
+    /// Builds whatever this frame's ray tracing needs and reports what it
+    /// built.
     ///
-    /// `queue_items` and `instances` are the frame's draws in queue order: one
-    /// instance per item, so the two line up. Every mesh the frame draws whose
-    /// structure is missing or stale is built first; then the frame's top-level
-    /// structure is built over every instance whose mesh has one.
+    /// `queue_items` and `instances` are the frame's draws in queue order, one
+    /// instance per item, so the two lists line up. The mesh structures that are
+    /// missing or stale are built first. Then the frame's top-level structure is
+    /// built over every instance whose mesh has one.
     ///
     /// # Errors
     ///
@@ -427,13 +434,13 @@ impl RayTracingScene {
         // Step 1: Create the structures of the meshes that need one, in queue
         // order and once each.
         let mut pending: Vec<PendingMesh> = Vec::new();
-        let mut seen: Vec<RendererMeshHandle> = Vec::new();
+        let mut seen_meshes: Vec<RendererMeshHandle> = Vec::new();
         for item in queue_items {
             let stale = self.changed.contains(&item.mesh) || !self.meshes.contains_key(&item.mesh);
-            if !stale || seen.contains(&item.mesh) {
+            if !stale || seen_meshes.contains(&item.mesh) {
                 continue;
             }
-            seen.push(item.mesh);
+            seen_meshes.push(item.mesh);
             if let Some(mesh) = storage.meshes.get(item.mesh) {
                 pending.push(self.plan_mesh(item.mesh, mesh)?);
             }
@@ -441,33 +448,36 @@ impl RayTracingScene {
 
         // Step 2: Give every build its own region of the shared scratch memory.
         let mut scratch_end = 0;
-        for build in &mut pending {
-            build.scratch_offset = align_up(scratch_end, self.scratch_alignment);
-            scratch_end = build.scratch_offset + build.scratch_size;
+        for pending_mesh in &mut pending {
+            pending_mesh.scratch_offset = align_up(scratch_end, self.scratch_alignment);
+            scratch_end = pending_mesh.scratch_offset + pending_mesh.scratch_size;
         }
         self.grow_mesh_scratch(scratch_end)?;
 
-        // Step 3: Fill the frame's instance records, from the structures that
-        // exist and the ones about to.
-        self.records.clear();
+        // Step 3: Fill the frame's instance records from the structures that
+        // exist and the ones about to be built.
+        self.instance_records.clear();
         for (index, (item, instance)) in queue_items.iter().zip(instances).enumerate() {
             let address = match self.meshes.get(&item.mesh) {
                 Some(structure) => Some(structure.address),
                 None => pending
                     .iter()
-                    .find(|build| build.handle == item.mesh)
-                    .map(|build| build.built.address),
+                    .find(|pending_mesh| pending_mesh.mesh_handle == item.mesh)
+                    .map(|pending_mesh| pending_mesh.unbuilt_structure.address),
             };
             if let Some(address) = address {
-                self.records
-                    .push(InstanceRecord::new(index, instance.model_rows, address));
+                self.instance_records.push(InstanceRecord::new(
+                    index,
+                    instance.model_rows,
+                    address,
+                ));
             }
         }
         let report = BuildReport {
             meshes: pending.len() as u32,
-            instances: self.records.len() as u32,
+            instances: self.instance_records.len() as u32,
         };
-        let instance_count = self.records.len().max(1) as u32;
+        let instance_count = self.instance_records.len().max(1) as u32;
         while self.frames.len() < FRAMES_IN_FLIGHT {
             self.frames
                 .push(FrameStructure::new(&self.raw, instance_count)?);
@@ -476,7 +486,7 @@ impl RayTracingScene {
         self.next_frame = self.next_frame.wrapping_add(1);
         let frame = &mut self.frames[slot];
         frame.ensure_capacity(&self.raw, instance_count)?;
-        let record_bytes: Vec<u8> = bytemuck::cast_slice(&self.records).to_vec();
+        let record_bytes: Vec<u8> = bytemuck::cast_slice(&self.instance_records).to_vec();
         frame.instances.write(&self.raw, &record_bytes)?;
         // The dispatch of this frame binds this slot's structure.
         let current_structure = frame.structure;
@@ -489,15 +499,18 @@ impl RayTracingScene {
         // Step 5: Install the new mesh structures. What they replace is retired
         // rather than destroyed: the frame submitted before this one may still
         // read it through its own top-level structure.
-        for build in pending {
-            if let Some(old) = self.meshes.insert(build.handle, build.built) {
-                self.retired.push((old, FRAMES_IN_FLIGHT));
+        for pending_mesh in pending {
+            if let Some(previous_structure) = self
+                .meshes
+                .insert(pending_mesh.mesh_handle, pending_mesh.unbuilt_structure)
+            {
+                self.retired.push((previous_structure, FRAMES_IN_FLIGHT));
             }
-            self.changed.remove(&build.handle);
+            self.changed.remove(&pending_mesh.mesh_handle);
         }
-        // A structure is destroyed only once this many frames have been built
-        // since it was replaced: wgpu cannot wait for the raw reads it never
-        // saw, so the frame that referred to it has to be finished first.
+        // A structure is destroyed only after the frames that could have read
+        // it are done with it. wgpu cannot wait for raw reads it never saw, so
+        // the frame that used the structure has to finish first.
         let mut still_waiting = Vec::with_capacity(self.retired.len());
         for (structure, frames_left) in self.retired.drain(..) {
             if frames_left <= 1 {
@@ -510,9 +523,9 @@ impl RayTracingScene {
         }
         self.retired = still_waiting;
 
-        // Step 6: The tables the reflection pass's closest-hit reads. A frame
-        // that cannot upload them still draws: the dispatch then reports that it
-        // has nothing to trace against, which is one line, not a lost frame.
+        // Step 6: Upload the tables the reflection closest-hit reads. A frame
+        // that cannot upload them still draws: the reflection dispatch then
+        // finds no tables and is skipped.
         if let Err(error) = self.upload_reflection_tables(device, queue, storage, queue_items) {
             self.reflection = None;
             pill_core::debug!(
@@ -542,6 +555,7 @@ impl RayTracingScene {
         mask: &wgpu::Buffer,
         size: (u32, u32),
         inverse_view_projection: [[f32; 4]; 4],
+        lights: shadow_pass::RayTracingLights,
     ) -> Result<(), String> {
         let slot = self
             .current_slot
@@ -552,13 +566,13 @@ impl RayTracingScene {
         // SAFETY: the mask is alive for the submission this encoder becomes.
         let raw_mask = unsafe {
             mask.as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|guard| guard.raw_handle())
+                .map(|hal_buffer| hal_buffer.raw_handle())
         }
         .ok_or_else(|| "the shadow mask has no Vulkan handle".to_string())?;
 
         // The pass is taken out and put back, so the scene's own fields can be
         // read while it is used.
-        let mut pass = match self.pass.take() {
+        let mut pass = match self.shadow_pass.take() {
             Some(pass) => pass,
             None => shadow_pass::ShadowPass::new(&self.raw)?,
         };
@@ -580,6 +594,7 @@ impl RayTracingScene {
                     inverse_view_projection,
                     surface,
                     slot,
+                    lights,
                 };
                 if let Err(error) = pass.record(raw, command_buffer, dispatch) {
                     failure = Some(error);
@@ -588,7 +603,7 @@ impl RayTracingScene {
                 record_visibility_barrier(raw, command_buffer);
             });
         }
-        self.pass = Some(pass);
+        self.shadow_pass = Some(pass);
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -613,6 +628,7 @@ impl RayTracingScene {
         colour: &wgpu::Buffer,
         size: (u32, u32),
         inverse_view_projection: [[f32; 4]; 4],
+        lights: shadow_pass::RayTracingLights,
     ) -> Result<(), String> {
         let slot = self
             .current_slot
@@ -624,11 +640,11 @@ impl RayTracingScene {
             return Err("this frame uploaded no reflection tables".to_string());
         };
         // SAFETY: every buffer is alive for the submission this encoder
-        // becomes, and both were built on the Vulkan backend.
+        // becomes, and all of them were built on the Vulkan backend.
         let raw_colour = unsafe {
             colour
                 .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|guard| guard.raw_handle())
+                .map(|hal_buffer| hal_buffer.raw_handle())
         }
         .ok_or_else(|| "the reflection buffer has no Vulkan handle".to_string())?;
         // SAFETY: as above.
@@ -636,7 +652,7 @@ impl RayTracingScene {
             tables
                 .instances
                 .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|guard| guard.raw_handle())
+                .map(|hal_buffer| hal_buffer.raw_handle())
         }
         .ok_or_else(|| "the reflection instance table has no Vulkan handle".to_string())?;
         // SAFETY: as above.
@@ -644,7 +660,7 @@ impl RayTracingScene {
             tables
                 .vertices
                 .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|guard| guard.raw_handle())
+                .map(|hal_buffer| hal_buffer.raw_handle())
         }
         .ok_or_else(|| "the reflection vertex pool has no Vulkan handle".to_string())?;
         // SAFETY: as above.
@@ -652,7 +668,7 @@ impl RayTracingScene {
             tables
                 .indices
                 .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|guard| guard.raw_handle())
+                .map(|hal_buffer| hal_buffer.raw_handle())
         }
         .ok_or_else(|| "the reflection index pool has no Vulkan handle".to_string())?;
 
@@ -681,6 +697,7 @@ impl RayTracingScene {
                     inverse_view_projection,
                     surface,
                     slot,
+                    lights,
                 };
                 if let Err(error) = pass.record(raw, command_buffer, dispatch) {
                     failure = Some(error);
@@ -698,12 +715,12 @@ impl RayTracingScene {
     }
 
     /// Uploads what the reflection closest-hit reads for this frame: the pools
-    /// every mesh's vertices and indices live in, and one entry per draw.
+    /// that hold every mesh's vertices and indices, and one entry per draw.
     ///
     /// The pools are rebuilt whenever the frame draws a mesh the last build did
     /// not, because a mesh's slice is its position in the buffer. The instance
-    /// table is rewritten every frame: a draw's material can change without the
-    /// geometry moving.
+    /// table is rewritten every frame, because a draw's material can change
+    /// without the geometry moving.
     ///
     /// # Errors
     ///
@@ -716,25 +733,27 @@ impl RayTracingScene {
         queue_items: &[RenderQueueItem],
     ) -> Result<(), String> {
         // Step 1: Which meshes this frame draws, in queue order and once each.
-        let mut drawn: Vec<RendererMeshHandle> = Vec::new();
+        let mut drawn_meshes: Vec<RendererMeshHandle> = Vec::new();
         for item in queue_items {
-            if !drawn.contains(&item.mesh) {
-                drawn.push(item.mesh);
+            if !drawn_meshes.contains(&item.mesh) {
+                drawn_meshes.push(item.mesh);
             }
         }
 
-        // Step 2: The pools, rebuilt when the drawn set changed. A frame that
-        // draws a mesh the pools do not hold would read another mesh's slice.
-        let rebuild_pools = self
-            .reflection
-            .as_ref()
-            .is_none_or(|tables| !drawn.iter().all(|mesh| tables.slices.contains_key(mesh)));
+        // Step 2: The pools, rebuilt when the set of drawn meshes changed. A
+        // frame that draws a mesh the pools do not hold would read another
+        // mesh's slice.
+        let rebuild_pools = self.reflection.as_ref().is_none_or(|tables| {
+            !drawn_meshes
+                .iter()
+                .all(|mesh| tables.slices.contains_key(mesh))
+        });
         if rebuild_pools {
             let mut vertices: Vec<[f32; 4]> = Vec::new();
             let mut indices: Vec<u32> = Vec::new();
-            let mut slices: Vec<(RendererMeshHandle, u32, u32)> = Vec::new();
-            for handle in &drawn {
-                let Some(mesh) = storage.meshes.get(*handle) else {
+            let mut mesh_slices: Vec<(RendererMeshHandle, u32, u32)> = Vec::new();
+            for mesh_handle in &drawn_meshes {
+                let Some(mesh) = storage.meshes.get(*mesh_handle) else {
                     continue;
                 };
                 if mesh.reflection_vertices.is_empty() {
@@ -744,7 +763,7 @@ impl RayTracingScene {
                 let index_offset = indices.len() as u32;
                 vertices.extend_from_slice(&mesh.reflection_vertices);
                 indices.extend_from_slice(&mesh.reflection_indices);
-                slices.push((*handle, vertex_offset, index_offset));
+                mesh_slices.push((*mesh_handle, vertex_offset, index_offset));
             }
             if vertices.is_empty() || indices.is_empty() {
                 return Err("no mesh in this frame carries reflection geometry".to_string());
@@ -763,24 +782,26 @@ impl RayTracingScene {
                 mapped_at_creation: false,
             });
             queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&indices));
-            // The instance table survives a pool rebuild: only its contents
-            // change with the frame's draws.
+            // The instance table is kept across a pool rebuild. Only its
+            // contents change with the frame's draws.
             let (instances, instance_capacity) = match self.reflection.take() {
                 Some(tables) => (tables.instances, tables.instance_capacity),
                 None => {
                     let capacity = queue_items.len().max(1);
-                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("reflection_instances"),
                         size: (capacity * std::mem::size_of::<ReflectionInstance>()) as u64,
                         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     });
-                    (buffer, capacity)
+                    (instance_buffer, capacity)
                 }
             };
-            let slices: HashMap<RendererMeshHandle, (u32, u32)> = slices
+            let slices: HashMap<RendererMeshHandle, (u32, u32)> = mesh_slices
                 .into_iter()
-                .map(|(handle, vertex, index)| (handle, (vertex, index)))
+                .map(|(mesh_handle, vertex_offset, index_offset)| {
+                    (mesh_handle, (vertex_offset, index_offset))
+                })
                 .collect();
             self.reflection = Some(ReflectionTables {
                 vertices: vertex_buffer,
@@ -793,7 +814,8 @@ impl RayTracingScene {
 
         // Step 3: One entry per draw, in the frame's order, because the
         // top-level structure's custom index is the draw's index.
-        let mut entries: Vec<ReflectionInstance> = Vec::with_capacity(queue_items.len());
+        let mut reflection_instances: Vec<ReflectionInstance> =
+            Vec::with_capacity(queue_items.len());
         for item in queue_items {
             let Some(tables) = self.reflection.as_ref() else {
                 return Err("the reflection tables went missing".to_string());
@@ -805,7 +827,7 @@ impl RayTracingScene {
                 .map_or(([0.8, 0.8, 0.8, 1.0], 0.0, 1.0), |material| {
                     (material.base_color, material.metallic, material.roughness)
                 });
-            entries.push(ReflectionInstance {
+            reflection_instances.push(ReflectionInstance {
                 vertex_offset,
                 index_offset,
                 padding: [0, 0],
@@ -817,26 +839,30 @@ impl RayTracingScene {
 
         // Step 4: Grow the table when the frame draws more than it holds, then
         // write this frame's entries.
-        let needed = entries.len().max(1);
+        let needed_capacity = reflection_instances.len().max(1);
         if self
             .reflection
             .as_ref()
-            .is_none_or(|tables| tables.instance_capacity < needed)
+            .is_none_or(|tables| tables.instance_capacity < needed_capacity)
         {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            let larger_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("reflection_instances"),
-                size: (needed * std::mem::size_of::<ReflectionInstance>()) as u64,
+                size: (needed_capacity * std::mem::size_of::<ReflectionInstance>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             if let Some(tables) = self.reflection.as_mut() {
-                tables.instances = buffer;
-                tables.instance_capacity = needed;
+                tables.instances = larger_instance_buffer;
+                tables.instance_capacity = needed_capacity;
             }
         }
         if let Some(tables) = self.reflection.as_ref() {
-            if !entries.is_empty() {
-                queue.write_buffer(&tables.instances, 0, bytemuck::cast_slice(&entries));
+            if !reflection_instances.is_empty() {
+                queue.write_buffer(
+                    &tables.instances,
+                    0,
+                    bytemuck::cast_slice(&reflection_instances),
+                );
             }
         }
         Ok(())
@@ -845,7 +871,7 @@ impl RayTracingScene {
     /// Creates the structure of one mesh, sized and ready to build.
     fn plan_mesh(
         &self,
-        handle: RendererMeshHandle,
+        mesh_handle: RendererMeshHandle,
         mesh: &RendererMesh,
     ) -> Result<PendingMesh, String> {
         // Step 1: Copy the raw handles out and drop the guards: they hold
@@ -855,14 +881,14 @@ impl RayTracingScene {
         let vertex_handle = unsafe {
             mesh.vertex_buffer
                 .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|guard| guard.raw_handle())
+                .map(|hal_buffer| hal_buffer.raw_handle())
         }
         .ok_or_else(|| format!("mesh `{}` has no Vulkan vertex buffer", mesh.name))?;
         // SAFETY: as above.
         let index_handle = unsafe {
             mesh.index_buffer
                 .as_hal::<wgpu::hal::api::Vulkan>()
-                .map(|guard| guard.raw_handle())
+                .map(|hal_buffer| hal_buffer.raw_handle())
         }
         .ok_or_else(|| format!("mesh `{}` has no Vulkan index buffer", mesh.name))?;
         // SAFETY: both handles were just read from live buffers.
@@ -937,8 +963,8 @@ impl RayTracingScene {
         };
 
         Ok(PendingMesh {
-            handle,
-            built: MeshStructure {
+            mesh_handle,
+            unbuilt_structure: MeshStructure {
                 structure,
                 storage,
                 address,
@@ -1030,16 +1056,38 @@ impl RayTracingScene {
             MemoryUse::DeviceOnly,
         )?;
         self.mesh_scratch_size = replacement.size();
-        let old = std::mem::replace(&mut self.mesh_scratch, replacement);
+        let previous_scratch = std::mem::replace(&mut self.mesh_scratch, replacement);
         // SAFETY: every build that used the old memory was submitted before this
         // frame.
-        unsafe { old.destroy(&self.raw) };
+        unsafe { previous_scratch.destroy(&self.raw) };
         Ok(())
     }
 }
 
+impl Drop for RayTracingScene {
+    /// Releases both traced passes with the scene.
+    ///
+    /// The scene is dropped before the wgpu device it was made on, which is
+    /// what makes destroying a raw pipeline here safe. The structures a frame
+    /// still holds are released with the device, because a device is created
+    /// for one renderer image and never outlives it.
+    fn drop(&mut self) {
+        let shadow_pass = self.shadow_pass.take();
+        let reflection_pass = self.reflection_pass.take();
+        // SAFETY: the scene is dropped before the device it was built on.
+        unsafe {
+            if let Some(shadow_pass) = shadow_pass {
+                shadow_pass.destroy(&self.raw);
+            }
+            if let Some(reflection_pass) = reflection_pass {
+                reflection_pass.destroy(&self.raw);
+            }
+        }
+    }
+}
+
 // =============================================================================
-// Free Functions
+// Frame Build
 // =============================================================================
 
 /// The addresses and handles one frame's builds are recorded against.
@@ -1058,13 +1106,17 @@ struct FrameBuild<'a> {
     instance_count: u32,
 }
 
+// =============================================================================
+// Free Functions
+// =============================================================================
+
 /// Records the barriers and the builds themselves.
 ///
-/// The first barrier waits for everything recorded before it - the frame's
-/// buffer uploads, the CPU's instance records and any earlier build - before a
-/// build reads it. The second orders the mesh builds before the top-level build
-/// that refers to them, and the third makes the finished structures visible to
-/// the ray tracing shaders that will read them.
+/// The first barrier waits for everything recorded before it (the frame's
+/// buffer uploads, the CPU's instance records, any earlier build) before a
+/// build reads it. The second puts the mesh builds before the top-level build
+/// that refers to them. The third makes the finished structures visible to the
+/// ray tracing shaders that read them next.
 ///
 /// # Safety
 ///
@@ -1113,33 +1165,33 @@ unsafe fn record_commands(
 
     // The mesh structures, one build per mesh.
     if !pending.is_empty() {
-        let mut infos = Vec::with_capacity(pending.len());
+        let mut mesh_build_infos = Vec::with_capacity(pending.len());
         let mut ranges = Vec::with_capacity(pending.len());
-        for build in pending {
-            let mut info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+        for pending_mesh in pending {
+            let mut mesh_build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                 .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
                 .flags(BUILD_FLAGS)
                 .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-                .dst_acceleration_structure(build.built.structure)
-                .geometries(std::slice::from_ref(&build.geometry))
+                .dst_acceleration_structure(pending_mesh.unbuilt_structure.structure)
+                .geometries(std::slice::from_ref(&pending_mesh.geometry))
                 .scratch_data(vk::DeviceOrHostAddressKHR {
-                    device_address: scratch_address + build.scratch_offset,
+                    device_address: scratch_address + pending_mesh.scratch_offset,
                 });
-            info.geometry_count = 1;
-            infos.push(info);
+            mesh_build_info.geometry_count = 1;
+            mesh_build_infos.push(mesh_build_info);
             ranges.push(
                 vk::AccelerationStructureBuildRangeInfoKHR::default()
-                    .primitive_count(build.triangle_count),
+                    .primitive_count(pending_mesh.triangle_count),
             );
         }
-        let range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+        let mesh_range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
             ranges.iter().map(std::slice::from_ref).collect();
         // SAFETY: every build names a live structure over readable geometry.
         unsafe {
             raw.structures().cmd_build_acceleration_structures(
                 command_buffer,
-                &infos,
-                &range_slices,
+                &mesh_build_infos,
+                &mesh_range_slices,
             );
         }
         // The top-level build reads these, so it waits for them.
@@ -1167,7 +1219,7 @@ unsafe fn record_commands(
         .geometry_type(vk::GeometryTypeKHR::INSTANCES)
         .geometry(vk::AccelerationStructureGeometryDataKHR { instances })
         .flags(vk::GeometryFlagsKHR::OPAQUE);
-    let mut info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+    let mut frame_build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
         .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
         .flags(BUILD_FLAGS)
         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
@@ -1176,18 +1228,18 @@ unsafe fn record_commands(
         .scratch_data(vk::DeviceOrHostAddressKHR {
             device_address: frame_scratch_address,
         });
-    info.geometry_count = 1;
+    frame_build_info.geometry_count = 1;
     let range =
         vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(instance_count);
-    let range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+    let top_level_range_slices: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
         vec![std::slice::from_ref(&range)];
     // SAFETY: the structure and its instance buffer are alive, and the geometry
     // outlives the call.
     unsafe {
         raw.structures().cmd_build_acceleration_structures(
             command_buffer,
-            std::slice::from_ref(&info),
-            &range_slices,
+            std::slice::from_ref(&frame_build_info),
+            &top_level_range_slices,
         );
     }
 
@@ -1235,13 +1287,13 @@ unsafe fn record_visibility_barrier(raw: &RawDevice, command_buffer: vk::Command
 }
 
 /// Orders the reflection dispatch's colour writes before the fragment shaders
-/// that read them and the copy that reads them back.
+/// that read them and before the copy that reads them back.
 ///
 /// The lit pass reads the colours as a storage buffer, which the shadow pass's
-/// barrier already covers, but the evidence line copies the buffer to a staging
-/// one - a transfer, which needs its own destination stage and access. Without
-/// it the copy may read the buffer's cleared contents instead of what the
-/// dispatch wrote.
+/// barrier already covers. The evidence line, however, copies the buffer to a
+/// staging one (a transfer, which needs its own destination stage and access).
+/// Without this barrier the copy may read the buffer's cleared contents instead
+/// of what the dispatch wrote.
 ///
 /// # Safety
 ///
@@ -1269,39 +1321,17 @@ unsafe fn record_reflection_barrier(raw: &RawDevice, command_buffer: vk::Command
     }
 }
 
-impl Drop for RayTracingScene {
-    /// Releases the shadow pass with the scene.
-    ///
-    /// The scene is dropped before the wgpu device it was made on, which is
-    /// what makes destroying a raw pipeline here safe. The structures a frame
-    /// still holds are released with the device, because a device is created
-    /// for one renderer image and never outlives it.
-    fn drop(&mut self) {
-        let pass = self.pass.take();
-        let reflection_pass = self.reflection_pass.take();
-        // SAFETY: the scene is dropped before the device it was built on.
-        unsafe {
-            if let Some(pass) = pass {
-                pass.destroy(&self.raw);
-            }
-            if let Some(pass) = reflection_pass {
-                pass.destroy(&self.raw);
-            }
-        }
-    }
-}
-
-/// Rounds `value` up to the next multiple of `alignment`.
-fn align_up(value: vk::DeviceSize, alignment: vk::DeviceSize) -> vk::DeviceSize {
-    let alignment = alignment.max(1);
-    value.div_ceil(alignment) * alignment
+/// Rounds `value_to_align` up to the next multiple of `alignment`.
+fn align_up(value_to_align: vk::DeviceSize, alignment: vk::DeviceSize) -> vk::DeviceSize {
+    let clamped_alignment = alignment.max(1);
+    value_to_align.div_ceil(clamped_alignment) * clamped_alignment
 }
 
 /// How many bytes `capacity` instance records take.
 fn instance_records_size(capacity: u32) -> vk::DeviceSize {
-    let records =
+    let record_bytes =
         capacity as vk::DeviceSize * std::mem::size_of::<InstanceRecord>() as vk::DeviceSize;
-    records.max(MINIMUM_BUFFER_SIZE)
+    record_bytes.max(MINIMUM_BUFFER_SIZE)
 }
 
 /// Creates an acceleration structure over `size` bytes of `storage`.
@@ -1309,13 +1339,13 @@ fn create_structure(
     raw: &RawDevice,
     storage: vk::Buffer,
     size: vk::DeviceSize,
-    kind: vk::AccelerationStructureTypeKHR,
+    structure_type: vk::AccelerationStructureTypeKHR,
 ) -> Result<vk::AccelerationStructureKHR, String> {
     let create_info = vk::AccelerationStructureCreateInfoKHR::default()
         .buffer(storage)
         .offset(0)
         .size(size.max(MINIMUM_BUFFER_SIZE))
-        .ty(kind);
+        .ty(structure_type);
     // SAFETY: the storage is live and at least `size` bytes long.
     unsafe {
         raw.structures()

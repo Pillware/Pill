@@ -118,9 +118,9 @@ use winit::window::{Window, WindowId};
 
 // Current crate
 use crate::frontend::EditorError;
-/// The overlay's error, which only the floating posture produces: the
-/// composition one reports through the same type on Windows, so the import is
-/// needed where that posture is built.
+
+// The floating overlay's error type. Only the branch that builds that posture
+// uses it, so the import is compiled only there.
 #[cfg(all(unix, not(target_os = "macos")))]
 use crate::overlay::OverlayError;
 use crate::overlay::OverlayMode;
@@ -130,9 +130,8 @@ use crate::test_channel::{self, TestChannel};
 // the method modules read them through `use super::*`.
 use editor_window::{EditorWindow, FontSource, MarqueeDrag, ScriptedDrag, ScriptedDragStage};
 
-// One module per concern: the asset pipeline, the window's state, the frame,
-// the scripted channel, the transform gizmo, the windows and the window's own
-// frame. The window's state itself stays in this file.
+// Each module below owns one concern. The window's state itself stays in this
+// file.
 mod assets_pipeline;
 mod editor_window;
 mod element_tools;
@@ -154,22 +153,15 @@ use element_tools::SceneHandle;
 // Constants
 // =============================================================================
 
-/// The environment variable that forces the window-surface posture.
-pub const NO_OVERLAY_ENV: &str = "PILL_EDITOR_NO_OVERLAY";
-
 /// The environment variable that keeps the editor on the native Wayland
 /// backend.
-/// The environment switch that keeps the native Wayland backend.
 ///
 /// Only a non-Windows session chooses a display backend, and only that one can
 /// be moved to X11, so the name exists where that choice does.
 #[cfg(not(windows))]
 pub const WAYLAND_ENV: &str = "PILL_EDITOR_WAYLAND";
 
-/// The environment variable that keeps a scene view in a top-level window.
-pub const DETACHED_SCENE_ENV: &str = "PILL_EDITOR_DETACHED_SCENE";
-
-/// The shell module's crate name: the editor module under `editor/` that
+/// The shell module's crate name. It is the editor module under `editor/` that
 /// draws the docked UI.
 const SHELL_MODULE_NAME: &str = "pill_editor_shell";
 
@@ -193,9 +185,10 @@ const INITIAL_SCENE_SIZE: LogicalSize<f64> = LogicalSize::new(640.0, 480.0);
 /// from there.
 const POPOUT_INITIAL_SIZE: LogicalSize<f64> = LogicalSize::new(520.0, 720.0);
 
-/// The scene view's rectangle before the shell reports its first scene rect:
-/// the center of the dock's default layout, in logical pixels. The measured
-/// rect replaces it on the first frame.
+/// The margins of the scene view's rectangle while no shell module reports the
+/// dock's own: the safe-mode fallback posture, in logical pixels. Only the
+/// first view is placed there, and the other views stay hidden until their
+/// tabs show.
 const SCENE_DEFAULT_TOP_MARGIN: f64 = 32.0;
 const SCENE_DEFAULT_MARGIN: f64 = 4.0;
 
@@ -203,10 +196,12 @@ const SCENE_DEFAULT_MARGIN: f64 = 4.0;
 /// the composition overlay draws the UI above it.
 ///
 /// The overlay paints every panel pixel over the child window, so the window is
-/// grown to run under the tab body's padding and outline: without that, whatever
-/// is behind the viewport shows around its edge. Only that posture may grow it.
-/// The window-surface posture has no overlay - the child window is drawn above
-/// the UI - so there the extra margin covers the tab bar and the panels beside
+/// grown to run under the tab body's padding and outline. Without that, whatever
+/// is behind the viewport shows around its edge. Only the composition posture
+/// grows it.
+///
+/// The window-surface posture has no overlay: the child window is drawn above
+/// the UI, so there the extra margin covers the tab bar and the panels beside
 /// the view, which is what a view that is "too large" looks like.
 const COMPOSITION_VIEW_OVERSHOOT: f64 = 16.0;
 
@@ -274,14 +269,23 @@ const EDITOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 // Overlay Surface
 // =============================================================================
 
-/// Whether [`NO_OVERLAY_ENV`] asks for the window-surface posture.
+/// The switches the preferences file sets for this run: continuous redraw,
+/// the UI overlay and detached view windows.
 ///
-/// As with the continuous-redraw switch, any value except an empty string or
-/// `0` turns this on, so `PILL_EDITOR_NO_OVERLAY=1` in a shell is enough.
+/// The file is read the first time a switch is asked for, before the first
+/// window, and the answer holds for the whole run: each switch decides how
+/// a window is built or how the frame loop runs, so an edit to the file
+/// takes effect at the next start.
+fn startup_preferences() -> preferences::StartupPreferences {
+    static STARTUP_PREFERENCES: std::sync::OnceLock<preferences::StartupPreferences> =
+        std::sync::OnceLock::new();
+    *STARTUP_PREFERENCES.get_or_init(|| preferences::read_startup_preferences(&layout_directory()))
+}
+
+/// Whether the preferences turn the UI overlay off, which puts the UI on the
+/// window's own surface.
 fn no_overlay_requested() -> bool {
-    std::env::var(NO_OVERLAY_ENV)
-        .map(|value| !value.is_empty() && value != "0")
-        .unwrap_or(false)
+    !startup_preferences().ui_overlay
 }
 
 /// Picks the display backend the editor's windows need.
@@ -289,9 +293,9 @@ fn no_overlay_requested() -> bool {
 /// Every scene and game view is a child window of the editor window, placed in
 /// the dock's rectangle and moved with the editor: the shell reports the
 /// rectangle, and the view window is then told where to be. Wayland allows
-/// neither half of that - a client cannot choose a window's position, and a
-/// window cannot be made a child of another - so the compositor puts each view
-/// wherever it likes and no placement is ever applied. A view would float
+/// neither half of that. A client cannot choose a window's position, and a
+/// window cannot be made a child of another. The compositor puts each view
+/// wherever it likes and no placement is ever applied, so a view would float
 /// outside the dock and stay there while the editor moves.
 ///
 /// The editor therefore runs as an X11 client: through XWayland when the
@@ -339,8 +343,9 @@ fn choose_display_backend() {
 /// window's own surface is the fallback. A refusal is logged once and the
 /// editor keeps running, with the UI on the window surface.
 ///
-/// `event_loop` is what the floating overlay is created from, so Windows - whose
-/// overlay is a composition visual - has nothing to do with it.
+/// `event_loop` is only used to create the floating overlay, so it goes unused
+/// on the platforms whose overlay is not a window of its own (Windows and
+/// macOS).
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(unused_variables))]
 fn create_overlay(
     event_loop: &ActiveEventLoop,
@@ -349,32 +354,32 @@ fn create_overlay(
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
     window: Arc<Window>,
-    size: (u32, u32),
+    surface_size: (u32, u32),
 ) -> Option<OverlaySurface> {
     if no_overlay {
         warn!(
             target: telemetry_target::EDITOR,
-            variable = NO_OVERLAY_ENV,
+            preference = preferences::UI_OVERLAY_KEY,
             "no overlay posture: the UI is drawn on the window surface"
         );
-        return create_window_overlay(instance, adapter, device, window, size);
+        return create_window_overlay(instance, adapter, device, window, surface_size);
     }
-    // The overlay that paints above the scene exists on both platforms but is
-    // not the same thing there: Windows uses a DirectComposition visual over
-    // the editor window, and Unix uses a transparent window of its own, posted
+    // The overlay that paints above the scene exists on both platforms, but it
+    // is not the same thing there. Windows uses a DirectComposition visual over
+    // the editor window; Unix uses a transparent window of its own, posted
     // above the editor. Both are transparent where the shell drew nothing, and
-    // both take no input of their own, so the two postures read alike from the
-    // frontend's side. The line naming the posture is worth keeping on both.
+    // neither takes input of its own, so the two postures look alike from the
+    // frontend's side.
     //
-    // Each platform's branch is the body's tail expression, because on that
+    // Each platform's branch is the body's last expression, because on that
     // platform the other branches are compiled out.
     #[cfg(target_os = "macos")]
     {
-        create_window_overlay(instance, adapter, device, window, size)
+        create_window_overlay(instance, adapter, device, window, surface_size)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        match create_floating_overlay(event_loop, instance, adapter, device, size) {
+        match create_floating_overlay(event_loop, instance, adapter, device, surface_size) {
             Ok(overlay) => Some(overlay),
             Err(error) => {
                 warn!(
@@ -382,7 +387,7 @@ fn create_overlay(
                     error = %error,
                     "the floating overlay was refused; drawing the UI on the window surface"
                 );
-                create_window_overlay(instance, adapter, device, window, size)
+                create_window_overlay(instance, adapter, device, window, surface_size)
             }
         }
     }
@@ -393,7 +398,7 @@ fn create_overlay(
         device,
         Arc::clone(&window),
         EDITOR_FORMAT,
-        size,
+        surface_size,
     ) {
         Ok(overlay) => Some(overlay),
         Err(error) => {
@@ -402,7 +407,7 @@ fn create_overlay(
                 error = %error,
                 "composition overlay unavailable; drawing the UI on the window surface"
             );
-            create_window_overlay(instance, adapter, device, window, size)
+            create_window_overlay(instance, adapter, device, window, surface_size)
         }
     }
 }
@@ -427,25 +432,28 @@ fn create_floating_overlay(
     instance: &wgpu::Instance,
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
-    size: (u32, u32),
+    surface_size: (u32, u32),
 ) -> Result<OverlaySurface, OverlayError> {
     // Step 1: the window. It starts hidden so the first frame can place it
     // before it is ever shown, and it is transparent so the scene shows
     // through wherever the shell drew nothing.
-    let attributes = Window::default_attributes()
+    let window_attributes = Window::default_attributes()
         .with_title("Pill overlay")
         .with_transparent(true)
         .with_decorations(false)
         .with_active(false)
         .with_visible(false)
-        .with_inner_size(LogicalSize::new(size.0 as f64, size.1 as f64));
-    let attributes = {
+        .with_inner_size(LogicalSize::new(
+            surface_size.0 as f64,
+            surface_size.1 as f64,
+        ));
+    let override_attributes = {
         use winit::platform::x11::WindowAttributesExtX11;
-        attributes.with_override_redirect(true)
+        window_attributes.with_override_redirect(true)
     };
     let window = Arc::new(
         event_loop
-            .create_window(attributes)
+            .create_window(override_attributes)
             .map_err(|error| format!("the floating window was refused: {error}"))?,
     );
     // Step 2: no input of its own. Without this the overlay would swallow
@@ -455,7 +463,14 @@ fn create_floating_overlay(
         .map_err(|error| format!("the floating window cannot ignore the pointer: {error}"))?;
     // Step 3: the surface, which must carry premultiplied alpha; the posture
     // refuses to exist without it.
-    OverlaySurface::new_floating(instance, adapter, device, window, EDITOR_FORMAT, size)
+    OverlaySurface::new_floating(
+        instance,
+        adapter,
+        device,
+        window,
+        EDITOR_FORMAT,
+        surface_size,
+    )
 }
 
 /// Build the window-surface overlay, logging the refusal that stops it.
@@ -464,9 +479,16 @@ fn create_window_overlay(
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
     window: Arc<Window>,
-    size: (u32, u32),
+    surface_size: (u32, u32),
 ) -> Option<OverlaySurface> {
-    match OverlaySurface::new_window(instance, adapter, device, window, EDITOR_FORMAT, size) {
+    match OverlaySurface::new_window(
+        instance,
+        adapter,
+        device,
+        window,
+        EDITOR_FORMAT,
+        surface_size,
+    ) {
         Ok(overlay) => Some(overlay),
         Err(error) => {
             warn!(
@@ -485,8 +507,8 @@ fn create_window_overlay(
 
 /// Run the editor until the last window closes.
 ///
-/// `log_buffer` is the console's capture ring: every frame the editor folds
-/// the lines it has not seen into the Console tab's history.
+/// `log_buffer` is the console's capture ring. Every frame the editor copies
+/// the lines it has not seen yet into the Console tab's history.
 ///
 /// # Errors
 ///
@@ -604,10 +626,10 @@ impl ApplicationHandler for EditorApplication {
                 // A module's unsaved work holds the close back and opens the
                 // quit prompt; the prompt's answer quits through the frame.
                 //
-                // The window is not closed here: the quit flag ends the next
+                // The window is not closed here. The quit flag ends the next
                 // frame, and `about_to_wait` runs the shutdown while the loop is
-                // still turning. Closing the window straight away would take the
-                // surface the closing splash draws its release into.
+                // still turning. Closing the window straight away would destroy
+                // the surface the closing splash draws the release into.
                 if is_main && !editor.hold_quit_for_unsaved_work() {
                     editor.quit = true;
                 }
@@ -693,7 +715,7 @@ impl ApplicationHandler for EditorApplication {
                     editor.focused = focused;
                     // The floating overlay is a window of its own and is
                     // stacked above every window, so it has to go with the
-                    // focus at once: waiting for the next frame would leave it
+                    // focus at once. Waiting for the next frame would leave it
                     // over whatever the person switched to, and an unfocused
                     // editor may not draw a frame for a while.
                     editor.sync_floating_overlay();
@@ -741,10 +763,11 @@ impl ApplicationHandler for EditorApplication {
                     }
                     return;
                 }
-                // A release over the editor's own UI still finishes a gizmo
-                // drag or a navigation that left its viewport's window.
-                // Pointer capture is not available on every platform, so the
-                // release is accepted wherever it arrives.
+                // A release the main window reports still finishes a gizmo drag
+                // or a navigation that left its viewport's window, which is the
+                // case while the pointer is over the editor's own UI. Pointer
+                // capture is not available on every platform, so the release is
+                // accepted whichever window it comes through.
                 if let WindowEvent::MouseInput { state, button, .. } = &other {
                     if is_main
                         && *button == winit::event::MouseButton::Left
@@ -822,12 +845,11 @@ impl ApplicationHandler for EditorApplication {
     /// Run before the loop sleeps: the editor's shutdown, or a wake if its
     /// deadline has passed.
     ///
-    /// The closing splash draws the host releasing its modules, and it draws
-    /// through the window's own surface, so the shutdown runs here - inside a
-    /// turning loop, with the window still there - rather than after
-    /// `run_app` has returned and the window is being taken down with it. That
-    /// is why every way out sets the quit flag instead of exiting the loop
-    /// itself.
+    /// The closing splash draws the host releasing its modules into the
+    /// window, so the shutdown runs here - inside a turning loop, with the
+    /// window still there - rather than after `run_app` has returned and the
+    /// window is being taken down with it. That is why every way out sets the
+    /// quit flag instead of exiting the loop itself.
     ///
     /// The timed wake is what keeps an idle editor's Console tab and notices
     /// current without drawing frames the display never sees.
@@ -1005,21 +1027,16 @@ impl EditorWindow {
     fn request_scene_pick(&mut self, view: usize, x: f32, y: f32) {
         let physical_x = x.max(0.0).round() as u32;
         let physical_y = y.max(0.0).round() as u32;
-        let Some(id) = self.queue_scene_pick_at(view, physical_x, physical_y) else {
+        let Some(request_id) = self.queue_scene_pick_at(view, physical_x, physical_y) else {
             return;
         };
-        self.press_pick = Some(PressPick {
-            view,
-            x: physical_x as f32,
-            y: physical_y as f32,
-            request_id: id,
-        });
+        self.press_pick = Some(PressPick { request_id });
         info!(
             target: telemetry_target::EDITOR,
             view,
             x = physical_x,
             y = physical_y,
-            id,
+            id = request_id,
             path = "pick",
             "pick requested"
         );
@@ -1168,12 +1185,12 @@ impl EditorWindow {
         if self.gizmo_drag.is_some() || self.camera_drag.is_some() {
             return;
         }
-        let hit = self
+        let hovered_handle = self
             .scene_handle_at(view, point.0, point.1)
-            .map(|hit| match hit {
+            .map(|scene_handle| match scene_handle {
                 SceneHandle::Element(handle) | SceneHandle::Gizmo(handle) => handle,
             });
-        self.set_hovered_handle(view, hit);
+        self.set_hovered_handle(view, hovered_handle);
     }
 
     /// The handle under one pixel of one view, by the CPU ray test.
@@ -1330,89 +1347,34 @@ impl EditorWindow {
     /// answer arrives in [`Self::drain_scene_picks`]. This is the half the
     /// click pick and the scripted gizmo grab share.
     fn queue_scene_pick_at(&mut self, view: usize, x: u32, y: u32) -> Option<u64> {
-        self.views.get(view)?.as_ref()?;
+        let (width, height) = self.views.get(view)?.as_ref()?.window.size();
         let world = self.host.host_mut().engine_mut().world_mut();
         if world.get_resource::<PickRequests>().is_none() {
             world.insert_resource(PickRequests::default());
         }
         let requests = world.get_resource_mut::<PickRequests>()?;
-        Some(requests.request(scene_surface(view), x, y))
+        Some(requests.request(scene_surface(view), width, height, x, y))
     }
 
     /// Apply the answers to scene picks. An entity moves the shared selection
-    /// to it, empty space clears the selection, and a handle starts a gizmo
-    /// drag. The next publish derives the outline and the handles from the new
-    /// selection.
+    /// to it, and empty space clears the selection. The next publish derives
+    /// the outline and the handles from the new selection.
     fn drain_scene_picks(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(pick_results_resource) = world.get_resource_mut::<PickResults>() else {
             return;
         };
         let pick_results = pick_results_resource.take();
-        // A handle press starts a drag through methods that borrow all of
-        // `self`, but the world borrow below is still alive here. The press is
-        // collected into this tuple and acted on once the borrow ends. The
-        // tuple is the view, the handle, the press pixel and the scripted
-        // delta.
-        type HandlePress = (usize, u32, f32, f32, Option<(f32, f32)>);
-        let mut handle_press: Option<HandlePress> = None;
-        // An element handle's answer selects the element it names, and that
-        // also needs `&mut self`, so it is collected the same way.
-        let mut element_press: Option<gizmo::ElementHandleTarget> = None;
         for result in pick_results {
-            // A scripted press accepts an answer from any pixel near it: the
-            // first answer that names a handle starts the drag, and only an
-            // answer that names nothing refuses it.
-            if let Some(index) = self
-                .synthetic_press_ids
-                .iter()
-                .position(|id| *id == result.request.id)
-            {
-                self.synthetic_press_ids.remove(index);
-                if let PickHit::Handle(handle) = result.hit {
-                    let delta = self.synthetic_gizmo_pending.take();
-                    // A `gizmo press` holds the drag open for the following
-                    // `gizmo move`/`gizmo release`; a `gizmo drag` carries
-                    // its own delta and finishes in this answer.
-                    if delta.is_some() || self.synthetic_gizmo_hold {
-                        let view = self.synthetic_gizmo_view.take().unwrap_or(0);
-                        info!(
-                            target: telemetry_target::EDITOR,
-                            handle,
-                            "scene pick handle"
-                        );
-                        self.synthetic_gizmo_press =
-                            Some((result.request.x as f32, result.request.y as f32));
-                        handle_press = Some((
-                            view,
-                            handle,
-                            result.request.x as f32,
-                            result.request.y as f32,
-                            delta,
-                        ));
-                    }
-                } else if self.synthetic_press_ids.is_empty()
-                    && (self.synthetic_gizmo_pending.is_some() || self.synthetic_gizmo_hold)
-                {
-                    self.synthetic_gizmo_pending = None;
-                    self.synthetic_gizmo_hold = false;
-                    self.synthetic_gizmo_view = None;
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        "gizmo drag refused: the press point hit no handle"
-                    );
-                }
-                continue;
-            }
-            let Some(press) = self
+            let is_this_press = self
                 .press_pick
                 .as_ref()
-                .filter(|press| press.request_id == result.request.id)
-                .map(|press| (press.view, press.x, press.y))
-            else {
+                .is_some_and(|press| press.request_id == result.request.id);
+            if !is_this_press {
                 continue;
-            };
-            let (view, press_x, press_y) = press;
+            }
+            // The press pixel belonged to this answer, so a later answer must
+            // not apply it again.
             self.press_pick = None;
             match result.hit {
                 PickHit::Entity(entity) => {
@@ -1473,64 +1435,6 @@ impl EditorWindow {
                         selection.clear_elements();
                     }
                 }
-                PickHit::Handle(handle) => {
-                    // An element handle answers with its own band's id: the
-                    // press selects the element the tool reported instead of
-                    // starting a gizmo drag. The click is collected and applied
-                    // once the world borrow above ends.
-                    if let Some(target) = self.element_map.target(handle).cloned() {
-                        info!(
-                            target: telemetry_target::EDITOR,
-                            handle,
-                            element = target.element,
-                            kind = target.kind.as_str(),
-                            "scene pick element"
-                        );
-                        element_press = Some(target);
-                        continue;
-                    }
-                    info!(
-                        target: telemetry_target::EDITOR,
-                        handle,
-                        "scene pick handle"
-                    );
-                    // The drag begins while the button is still held: the
-                    // press asked the pick, and the answer starts the
-                    // manipulation, not the release. A click that began and
-                    // ended before the answer arrived (the scripted channel's
-                    // one-command click) manipulates nothing.
-                    if self.left_down[view] {
-                        handle_press = Some((view, handle, press_x, press_y, None));
-                    } else {
-                        info!(
-                            target: telemetry_target::EDITOR,
-                            handle,
-                            "gizmo drag skipped: the press was released"
-                        );
-                    }
-                }
-            }
-        }
-        if let Some(target) = element_press {
-            // A pick has no modifiers of its own: a press that reaches this
-            // far is the plain click the CPU test did not catch, so it resets
-            // the element selection.
-            self.apply_element_click(target, SelectionClick::Reset);
-        }
-        if let Some((view, handle, press_x, press_y, scripted)) = handle_press {
-            self.begin_gizmo_drag(view, handle, press_x, press_y);
-            if let Some((delta_x, delta_y)) = scripted {
-                if self.gizmo_drag.is_some() {
-                    // One frame's press, move and release, through the same
-                    // projections a real drag uses.
-                    self.update_gizmo_drag(press_x + delta_x, press_y + delta_y);
-                    self.end_gizmo_drag();
-                } else {
-                    warn!(
-                        target: telemetry_target::EDITOR,
-                        "gizmo drag refused the scripted press"
-                    );
-                }
             }
         }
     }
@@ -1557,15 +1461,15 @@ impl EditorWindow {
         let badges_by_entity = self.badge_marks();
         let selected = self.selected_entities();
         // The state the shell reported on its last pass. The renderer builds the
-        // frame before the shell runs, so a hover or a press lands on the next
-        // publish rather than this one.
+        // frame before the shell runs, so a hover or a press shows up in the
+        // next publish rather than this one.
         let (hot_badge, pressed_badge) = self.badge_states();
-        let state = BadgeState {
+        let badge_state = BadgeState {
             hot: hot_badge,
             pressed: pressed_badge,
         };
         let badge_size_pixels = self.badge_size_pixels();
-        self.report_badge_state(&state, &selected);
+        self.report_badge_state(&badge_state, &selected);
         let mut quads: std::collections::BTreeMap<SurfaceId, Vec<IconQuad>> =
             std::collections::BTreeMap::new();
         for view in 0..self.views.len() {
@@ -1575,16 +1479,16 @@ impl EditorWindow {
             if !scene.window.visible {
                 continue;
             }
-            let surface = scene.surface_id;
+            let surface_id = scene.surface_id;
             // The view's camera terms, taken once for every entity it places.
             let Some(projection) = self.screen_projection(view) else {
                 continue;
             };
             let (width, height) = projection.size();
             let (origin_x, origin_y) = self.view_origin(view);
-            let mut drawn = 0usize;
+            let mut drawn_count = 0usize;
             for &(entity, translation) in &entity_translations {
-                if drawn >= pill_editor_core::boundary::BADGES_PER_VIEW_MAX {
+                if drawn_count >= pill_editor_core::boundary::BADGES_PER_VIEW_MAX {
                     break;
                 }
                 let Some((x, y)) = projection.project(translation) else {
@@ -1601,8 +1505,8 @@ impl EditorWindow {
                 });
                 if let Some(mark) = badges_by_entity.get(&entity) {
                     let (tint, brightness) =
-                        badge_style(&state, entity, selected.contains(&entity));
-                    quads.entry(surface).or_default().push(IconQuad {
+                        badge_style(&badge_state, entity, selected.contains(&entity));
+                    quads.entry(surface_id).or_default().push(IconQuad {
                         world_position: translation,
                         size_pixels: badge_size_pixels,
                         uv: mark.uv,
@@ -1611,7 +1515,7 @@ impl EditorWindow {
                         brightness,
                     });
                 }
-                drawn += 1;
+                drawn_count += 1;
             }
         }
         self.publish_icon_quads(quads);
@@ -1640,7 +1544,7 @@ impl EditorWindow {
     }
 
     /// The mark each badged entity shows: the icon its types resolve to, or the
-    /// plain dot an entity no declaration covers gets.
+    /// plain dot an entity gets when no declaration covers it.
     fn badge_marks(&self) -> std::collections::HashMap<Entity, BadgeMark> {
         let world = self.host.host().engine().world();
         let Some(snapshot) = world.get_resource::<pill_editor_core::editor_state::EditorSnapshot>()
@@ -1693,14 +1597,15 @@ impl EditorWindow {
     /// the style gives the mark it names.
     ///
     /// The state reaches the icons a frame after the shell sees it, so this is
-    /// the line that says when a hover or a press landed - and the brightness
-    /// says what it did, which is what a suite asserts instead of a pixel.
+    /// the line that says when a hover or a press reached them - and the
+    /// brightness says what it did, which is what a suite asserts instead of a
+    /// pixel.
     fn report_badge_state(
         &mut self,
-        state: &BadgeState,
+        badge_state: &BadgeState,
         selected: &std::collections::HashSet<Entity>,
     ) {
-        let published = (state.hot, state.pressed);
+        let published = (badge_state.hot, badge_state.pressed);
         if self.published_badge_state == Some(published) {
             return;
         }
@@ -1712,14 +1617,14 @@ impl EditorWindow {
         };
         let brightness = |entity: Option<Entity>| {
             entity
-                .map(|entity| badge_style(state, entity, selected.contains(&entity)).1)
+                .map(|entity| badge_style(badge_state, entity, selected.contains(&entity)).1)
                 .unwrap_or(1.0)
         };
         pill_core::info!(
             target: telemetry_target::EDITOR,
-            hot = %label(state.hot),
-            hot_brightness = brightness(state.hot),
-            pressed = %label(state.pressed),
+            hot = %label(badge_state.hot),
+            hot_brightness = brightness(badge_state.hot),
+            pressed = %label(badge_state.pressed),
             "badge state"
         );
     }
@@ -1754,21 +1659,21 @@ impl EditorWindow {
                 pixels: sheet.pixel_arc(),
                 filter: pill_ui_frame::UiTextureFilter::Linear,
             });
-        let surfaces = quads.len();
-        let count: usize = quads.values().map(Vec::len).sum();
+        let surface_count = quads.len();
+        let quad_count: usize = quads.values().map(Vec::len).sum();
         let world = self.host.host_mut().engine_mut().world_mut();
         let icons = editor_icons_mut(world);
         icons.sheet = sheet;
         icons.quads = quads;
-        let published = (surfaces, count);
+        let published = (surface_count, quad_count);
         if self.published_icons == Some(published) {
             return;
         }
         self.published_icons = Some(published);
         pill_core::debug!(
             target: telemetry_target::EDITOR,
-            surfaces,
-            quads = count,
+            surfaces = surface_count,
+            quads = quad_count,
             sheet = self.icon_sheet.is_some(),
             "icon quads"
         );
@@ -1779,7 +1684,7 @@ impl EditorWindow {
     ///
     /// The transform's component id and the `translation` field's place in its
     /// row are resolved once, and each entity's three floats are then read
-    /// straight from its row bytes. That keeps the walk cheap for a world of
+    /// straight from its row bytes. That keeps the loop cheap for a world of
     /// thousands of entities, which the editor repeats every frame. The field
     /// layout is the one the generic field path reads, so the executable still
     /// needs no query of its own outside a frame. A transform whose
@@ -1826,7 +1731,8 @@ impl EditorWindow {
     /// own default or saved dock when it loads, and the recovered arrangement
     /// replaces it before that frame draws. The selection is restored from
     /// display handles looked up in the live entity table: a recovered run
-    /// spawns the same entities, and a run that does not simply selects less.
+    /// spawns the same entities, and a run that does not spawn them selects
+    /// fewer.
     fn apply_recovered_state(&mut self) {
         let Some(recovered) = self.recovered.take() else {
             return;
@@ -1837,7 +1743,7 @@ impl EditorWindow {
             self.recovered = Some(recovered);
             return;
         };
-        let surfaces = recovered.dock.state().surfaces_count();
+        let surface_count = recovered.dock.state().surfaces_count();
         session.dock = recovered.dock.clone();
         let selection = world
             .get_resource::<EditorSelection>()
@@ -1858,7 +1764,7 @@ impl EditorWindow {
         }
         info!(
             target: telemetry_target::EDITOR,
-            surfaces,
+            surfaces = surface_count,
             entities = restored_entity_count,
             "recovered editor state after an unclean exit"
         );
@@ -1937,9 +1843,9 @@ impl EditorWindow {
     }
 
     /// Publish the shared selection as the entity set the engine's gizmo pass
-    /// draws for: what a component's own gizmo sees as selected, whether the
-    /// Entities tab or a scene pick moved the selection. One resource write per
-    /// change, before the frame that draws it.
+    /// draws for. This is what a component's own gizmo sees as selected, no
+    /// matter whether the Entities tab or a scene pick moved the selection. One
+    /// resource write per change, before the frame that draws it.
     fn publish_gizmo_selection(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let selected: Vec<Entity> = world
@@ -1949,13 +1855,13 @@ impl EditorWindow {
         if world.get_resource::<GizmoSelection>().is_none() {
             world.insert_resource(GizmoSelection::default());
         }
-        // The pointer's entity is not tracked yet, so a gizmo sees no hovered
-        // entity: the field exists for the pick that fills it.
-        let changed = world
+        // The pointer's entity is never published, so a gizmo sees no hovered
+        // entity: the pass takes `None` for it.
+        let selection_changed = world
             .get_resource_mut::<GizmoSelection>()
             .map(|selection| selection.replace(selected.clone(), None))
             .unwrap_or(false);
-        if changed {
+        if selection_changed {
             info!(
                 target: telemetry_target::EDITOR,
                 count = selected.len(),
@@ -1969,15 +1875,14 @@ impl EditorWindow {
     ///
     /// The registry is the only source of chords, so a preset or a keybindings
     /// override changes what a key does without a restart and without a second
-    /// table in this executable. A chord bound to a command this executable
-    /// does not implement is found, logs `[editor] shortcut has no action
-    /// yet`, and does nothing.
+    /// table in this executable. An id this executable does not implement is
+    /// handed to the modules through [`Self::invoke_command`], which logs
+    /// `[editor] command invoked`.
     fn run_bound_command(&mut self, key: KeyCode, modifiers: EngineModifiers) -> bool {
         // Nothing is bound until the keybindings document has been read once.
         // A key that arrives during the first frames would otherwise run the
-        // build-in preset's binding - which is how a stray Space at window
-        // creation used to pause the engine before the project's own file
-        // replaced the table.
+        // built-in preset's binding, so a stray Space at window creation would
+        // pause the engine before the project's own file replaced the table.
         if !self.keybindings_applied {
             return false;
         }
@@ -2052,6 +1957,7 @@ impl EditorWindow {
             .map_err(|_| format!("'{component}' has no field '{field}'"))?;
         Ok((entity, component, current))
     }
+
     /// Queue the recorded step that writes `patched` over `path`'s settings.
     fn queue_settings_value(&mut self, path: &str, key: &str, patched: serde_json::Value) {
         let (edit, label) = inspector::settings_edit(path, patched, key);
@@ -2083,7 +1989,7 @@ impl EditorWindow {
             .find(|row| row.path == path || row.key() == path)
             .map(|row| row.kind.text().to_string())
             .unwrap_or_default();
-        let nested = self
+        let is_nested = self
             .asset_reference_fields(&asset_kind, &Some(document.clone()))
             .into_iter()
             .find(|field| field.key == key)
@@ -2093,7 +1999,7 @@ impl EditorWindow {
             // shape. Otherwise the document would gain an object the renderer
             // does not read.
             .unwrap_or_else(|| !key.starts_with("textures."));
-        let reference_value = if nested {
+        let reference_value = if is_nested {
             serde_json::json!({ "guid": guid })
         } else {
             serde_json::Value::String(guid.to_owned())
@@ -2123,10 +2029,10 @@ impl EditorWindow {
 
     /// Apply the command sets the loaded modules queued.
     ///
-    /// A set is plain data, but its rows must go with the module that
-    /// registered it: each owner is bound to that module's liveness marker and
+    /// A set is plain data, but its rows must be dropped with the module that
+    /// registered them. Each owner is tied to that module's liveness marker, and
     /// a module-owned set whose marker is gone is forgotten, so a menu never
-    /// offers a command nothing answers.
+    /// offers a command that nothing answers.
     fn sync_commands(&mut self) {
         // Step 1: register what the modules queued, replacing their old sets.
         let (registrations, draw_requests) = {
@@ -2142,7 +2048,7 @@ impl EditorWindow {
             self.module_markers
                 .entry(registration.owner.clone())
                 .or_default();
-            let count = registration.commands.len();
+            let command_count = registration.commands.len();
             let world = self.host.host_mut().engine_mut().world_mut();
             let Some(registry) = world.get_resource_mut::<CommandRegistry>() else {
                 continue;
@@ -2151,7 +2057,7 @@ impl EditorWindow {
             info!(
                 target: telemetry_target::EDITOR,
                 owner = registration.owner.as_str(),
-                commands = count,
+                commands = command_count,
                 "command registered"
             );
         }
@@ -2181,11 +2087,11 @@ impl EditorWindow {
             self.module_markers.keys().cloned().collect();
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(draws) = world.get_resource_mut::<CommandDraws>() {
-            let dropped = draws.prune();
-            if dropped > 0 {
+            let dropped_count = draws.prune();
+            if dropped_count > 0 {
                 info!(
                     target: telemetry_target::EDITOR,
-                    dropped,
+                    dropped = dropped_count,
                     "command draw dropped"
                 );
             }
@@ -2215,14 +2121,14 @@ impl EditorWindow {
     /// nobody takes ages out there.
     fn invoke_command(&mut self, invocation: CommandInvocation) {
         let target = command_target_label(&invocation.target);
-        let id = invocation.id.clone();
+        let command_id = invocation.id.clone();
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(inbox) = world.get_resource_mut::<CommandInbox>() {
             inbox.push(invocation);
         }
         info!(
             target: telemetry_target::EDITOR,
-            command = id.as_str(),
+            command = command_id.as_str(),
             target = target.as_str(),
             "command invoked"
         );
@@ -2484,11 +2390,11 @@ impl EditorWindow {
             // The command invocations age the same way: a module that never
             // takes one (it unloaded, or the row outlived it) leaves nothing.
             if let Some(inbox) = world.get_resource_mut::<CommandInbox>() {
-                let dropped = inbox.age();
-                if dropped > 0 {
+                let dropped_count = inbox.age();
+                if dropped_count > 0 {
                     info!(
                         target: telemetry_target::EDITOR,
-                        dropped,
+                        dropped = dropped_count,
                         "command invocation dropped"
                     );
                 }
@@ -2708,9 +2614,6 @@ impl EditorWindow {
             self.gizmo_project.as_deref(),
         );
         snapshot.project_settings = project_settings_view;
-        // The theme the shell installs. The executable owns the layers, so the
-        // merged theme travels on the snapshot together with the generation
-        // number that tells the shell whether to install it again.
         // The project's switch for the Game tab focus, read from the
         // settings' `editor:` entry and defaulting to on when it says
         // nothing.
@@ -2721,6 +2624,9 @@ impl EditorWindow {
             .and_then(|settings| settings.as_ref().ok())
             .map(|settings| settings.focus_game_on_play)
             .unwrap_or(true);
+        // The theme the shell installs. The executable owns the layers, so the
+        // merged theme travels on the snapshot together with the generation
+        // number that tells the shell whether to install it again.
         snapshot.theme = self.theme.clone();
         snapshot.theme_generation = self.theme_generation;
         snapshot.theme_layers = self.theme_layers.clone();
@@ -2733,13 +2639,11 @@ impl EditorWindow {
         snapshot.undo_depth = undo_depth;
         snapshot.redo_depth = redo_depth;
         // Step 3: Compare this frame's capture with the stored snapshot,
-        // field by field, and store it. The frame index is not compared
-        // because it belongs to this frame, and neither are the two tiers a
-        // frame fills itself: its own log lines reach the console, so
-        // treating them as a reason to draw would make every frame owe the
-        // next one. They are bounded-latency data instead, and the idle poll
-        // draws them within its interval, which is what keeps an idle editor
-        // idle while its console still fills.
+        // field by field, and store it. The frame index is left out because it
+        // belongs to this frame. So are the two tiers a frame fills itself: its
+        // own log lines reach the console anyway, so counting them would make
+        // every frame owe the next one. They are drawn by the idle poll instead,
+        // which is what keeps an idle editor idle while its console still fills.
         let changed_fields = engine
             .world()
             .get_resource::<EditorSnapshot>()
@@ -2879,7 +2783,7 @@ impl EditorWindow {
     }
 
     /// Moves every view whose smooth view is still running toward its target,
-    /// and finishes the ones that landed.
+    /// and finishes the ones that reached it.
     ///
     /// The progress comes from the clock rather than a frame count, so a slow
     /// frame does not stretch the animation and a fast one does not cut it short.
@@ -2945,7 +2849,7 @@ impl EditorWindow {
     ///
     /// The shell knows the project-relative path, while this side knows where
     /// the project lives and which file manager the OS has. The request
-    /// therefore crosses as a path, and the answer is an OS process. A refusal
+    /// therefore carries only a path, and the answer is an OS process. A refusal
     /// (no mounted directory, a path that left the root, a path that no longer
     /// exists) becomes a console line, never a panic.
     fn apply_reveals(&mut self) {
@@ -2959,7 +2863,7 @@ impl EditorWindow {
         if reveal_paths.is_empty() {
             return;
         }
-        let Some(root) = self
+        let Some(asset_root) = self
             .host
             .host_mut()
             .asset_directory()
@@ -2982,7 +2886,7 @@ impl EditorWindow {
                 .map(|root| (root.module, root.directory))
                 .collect();
         for path in reveal_paths {
-            match assets::reveal_target_in(&root, &module_roots, &path) {
+            match assets::reveal_target_in(&asset_root, &module_roots, &path) {
                 Ok(target) => {
                     open_in_file_manager(&target);
                     info!(
@@ -3068,12 +2972,12 @@ impl EditorWindow {
         if self.gizmo_hidden_persisted.as_ref() == Some(&hidden_types) {
             return;
         }
-        let first_read = self.gizmo_hidden_persisted.is_none();
+        let is_first_read = self.gizmo_hidden_persisted.is_none();
         self.gizmo_hidden_persisted = Some(hidden_types.clone());
         // The first observation is the empty registry the session starts with,
         // before `watch_preferences` applied the file; writing it back would
         // erase the list the file holds.
-        if first_read && hidden_types.is_empty() {
+        if is_first_read && hidden_types.is_empty() {
             return;
         }
         let directory = layout_directory();
@@ -3094,10 +2998,10 @@ impl EditorWindow {
     /// Read the preferences file and apply its settings whenever its text
     /// changes.
     ///
-    /// The applied settings are the camera keymap, the gizmo's hit radius and
-    /// snapping steps, the asset previews and the history limits. The parsed
-    /// document that the snapshot's preferences view and the dump read is
-    /// refreshed here too.
+    /// The applied settings are the camera keymap, the gizmo's hit radius,
+    /// snapping steps and hidden component types, the asset previews and the
+    /// history limits. The parsed document that the snapshot's preferences view
+    /// and the dump read is refreshed here too.
     ///
     /// The file is read when its metadata moved, and once per
     /// [`STATE_FILE_POLL_FRAMES`] regardless, so a coarse or unchanged
@@ -3230,16 +3134,16 @@ impl EditorWindow {
         let hidden_types = preferences::hidden_gizmo_types(&self.preferences_document);
         if self.gizmo_hidden_persisted.as_ref() != Some(&hidden_types) {
             if let Some(gizmo_registry) = world.get_resource_mut::<GizmoRegistry>() {
-                // Step 1: read the registered types first, so the loops below
-                // do not borrow the registry while it changes.
+                // Read the registered types first, so the loop below does not
+                // borrow the registry while it changes.
                 let registered: Vec<String> = gizmo_registry
                     .entries()
                     .iter()
                     .map(|entry| entry.type_name.clone())
                     .collect();
-                // Step 2: every registered type takes the file's answer, which
-                // also clears a hide the file no longer holds. Each real change
-                // logs the same line the Preferences tab's own switch does.
+                // Every registered type takes the file's answer, which also
+                // clears a hide the file no longer holds. Each real change logs
+                // the same line the Preferences tab's own switch does.
                 for type_name in &registered {
                     let visible = !hidden_types.iter().any(|hidden| hidden == type_name);
                     if gizmo_registry.is_type_visible(type_name) == visible {
@@ -3261,12 +3165,11 @@ impl EditorWindow {
     /// Resolve the editor's theme layers again, and record a new generation
     /// when the result changed.
     ///
-    /// Two layers sit over the code default: the user's file, named by the
-    /// `theme` preference and read from disk, and the project's, named by
-    /// the settings' `editor.theme` and loaded through the project's
-    /// asset store so
-    /// the host's watcher reimports an edited file. Where both name the same
-    /// item, the project wins.
+    /// Two layers sit over the code default. The user's layer is the file the
+    /// `theme` preference names, read from disk. The project's layer is the file
+    /// the settings' `editor.theme` names, loaded through the project's asset
+    /// store so the host's watcher reimports an edited file. Where both name the
+    /// same item, the project wins.
     ///
     /// A layer that cannot be read, loaded or merged logs a warning and is
     /// skipped, so one broken file never costs the other layers' values. A
@@ -3278,12 +3181,13 @@ impl EditorWindow {
         let state_directory = layout_directory();
         // Step 1: the user layer. The preferences reader ran before this, so
         // the document is this frame's.
-        let value = preferences::lookup(
+        let theme_preference = preferences::lookup(
             &self.preferences_document,
             preferences::THEME_PREFERENCE_KEY,
         )
         .and_then(|value| value.as_str().map(str::to_string));
-        let selection = UserThemeSelection::from_preference(value.as_deref(), &state_directory);
+        let selection =
+            UserThemeSelection::from_preference(theme_preference.as_deref(), &state_directory);
         let user_stamp = match &selection {
             UserThemeSelection::File(path) => FileStamp::of(path),
             _ => FileStamp::default(),
@@ -3514,7 +3418,7 @@ impl EditorWindow {
     /// One `stat` per family per poll; a moved stamp makes the poll run the
     /// merge, which re-reads the fonts and installs them again.
     fn stamp_fonts(&mut self) -> bool {
-        let mut moved = false;
+        let mut font_moved = false;
         for (index, source) in self.theme_watch.font_sources.iter().enumerate() {
             let stamp = match source {
                 Some(FontSource::Project(path)) => self
@@ -3527,11 +3431,11 @@ impl EditorWindow {
                 None => FileStamp::default(),
             };
             if stamp != self.theme_watch.font_stamps[index] {
-                moved = true;
+                font_moved = true;
             }
             self.theme_watch.font_stamps[index] = stamp;
         }
-        moved
+        font_moved
     }
 
     /// Load the fonts the applied layers name, as the bytes the UI kit
@@ -3812,7 +3716,7 @@ impl EditorWindow {
         let Some(file) = problem.problem.file.clone() else {
             return;
         };
-        let target = match problem.problem.line {
+        let file_location = match problem.problem.line {
             Some(line) => format!("{file}:{line}"),
             None => file,
         };
@@ -3829,13 +3733,13 @@ impl EditorWindow {
         };
         match std::process::Command::new(&program)
             .args(command_parts)
-            .arg(&target)
+            .arg(&file_location)
             .spawn()
         {
             Ok(_child) => info!(
                 target: telemetry_target::EDITOR,
                 command = command.as_str(),
-                target = target.as_str(),
+                target = file_location.as_str(),
                 "problem opened"
             ),
             Err(error) => warn!(
@@ -3910,14 +3814,15 @@ impl EditorWindow {
 
     /// Hand one asset to the OS as a file drag.
     ///
-    /// The shell reports the asset's project-relative path; the target needs a
-    /// file on disk, so it is resolved through the host's asset directory
-    /// first. A drag the pointer started then blocks in OLE's modal loop, which
-    /// is why nothing else happens on this thread until the person drops or
-    /// cancels; `driven_by_pointer` is false for the scripted channel, whose
-    /// input never reaches the pointer, and that drag stops before the loop.
+    /// The shell reports the asset's project-relative path, and the target needs
+    /// a file on disk, so the path is resolved through the host's asset
+    /// directory first. A drag the pointer started then blocks in OLE's modal
+    /// loop, so nothing else happens on this thread until the person drops or
+    /// cancels. The scripted channel passes `driven_by_pointer` as false,
+    /// because its input never reaches the pointer, and that drag stops before
+    /// the loop.
     fn start_drag_out(&mut self, path: &str, driven_by_pointer: bool) {
-        let Some(root) = self
+        let Some(asset_directory) = self
             .host
             .host_mut()
             .asset_directory()
@@ -3933,35 +3838,35 @@ impl EditorWindow {
         // The listing's paths are relative to `res`; the file on disk is not.
         // An absolute path is already what the OS needs (the scripted channel
         // names one), so only a relative path is resolved through the root.
-        let relative = path.strip_prefix("res/").unwrap_or(path);
-        let absolute = if std::path::Path::new(relative).is_absolute() {
-            std::path::PathBuf::from(relative)
+        let relative_path = path.strip_prefix("res/").unwrap_or(path);
+        let absolute_path = if std::path::Path::new(relative_path).is_absolute() {
+            std::path::PathBuf::from(relative_path)
         } else {
-            root.join(relative)
+            asset_directory.join(relative_path)
         };
-        match crate::drag_out::start(&absolute.to_string_lossy(), driven_by_pointer) {
+        match crate::drag_out::start(&absolute_path.to_string_lossy(), driven_by_pointer) {
             crate::drag_out::DragOutOutcome::Dropped(effect) => info!(
                 target: telemetry_target::EDITOR,
-                path = %absolute.display(),
+                path = %absolute_path.display(),
                 effect = effect.code(),
                 "drag out finished"
             ),
             crate::drag_out::DragOutOutcome::Cancelled => info!(
                 target: telemetry_target::EDITOR,
-                path = %absolute.display(),
+                path = %absolute_path.display(),
                 "drag out cancelled"
             ),
             // A drag needs the pointer's button down; without it the modal
             // loop would never see the input that ends it.
             crate::drag_out::DragOutOutcome::NoButtonHeld => info!(
                 target: telemetry_target::EDITOR,
-                path = %absolute.display(),
+                path = %absolute_path.display(),
                 "drag out skipped: no button held"
             ),
             // Only the Windows shell hands a file to the OS as a drag source.
             crate::drag_out::DragOutOutcome::Unsupported => info!(
                 target: telemetry_target::EDITOR,
-                path = %absolute.display(),
+                path = %absolute_path.display(),
                 "drag out skipped: this platform has no file drag source"
             ),
             crate::drag_out::DragOutOutcome::Failed => {}
@@ -4197,10 +4102,10 @@ impl EditorWindow {
 
     /// Drain what the shell pass asked for, from the frame it left.
     ///
-    /// The pass raises its asks while it draws and `settle_pass` moves them
-    /// onto [`EditorShellFrame`]; this phase answers them after the pass and
-    /// before presentation: undo and redo through the scripted channel's own
-    /// walk, a dock tab through the shared activation, a Problems row through
+    /// The pass raises its asks while it draws, and `settle_pass` moves them
+    /// onto [`EditorShellFrame`]. This phase answers them after the pass and
+    /// before presentation: undo and redo through the scripted channel, a dock
+    /// tab through the shared activation, a Problems row through
     /// [`Self::open_problem`], and a quit through the frame's flag.
     fn drain_shell_requests(&mut self) {
         let (requests, quit_requested) = {
@@ -4252,17 +4157,18 @@ impl EditorWindow {
     /// Applies the window controls the caption strip asked for.
     ///
     /// The shell draws the title strip, but the window is this executable's, so
-    /// each press arrives here: a drag starts the platform's own move loop,
-    /// which follows the pointer until the button is released; a resize starts
-    /// a drag the frame loop steps instead, so the UI keeps drawing while the
-    /// window changes size; and the three buttons minimize, maximize or
-    /// restore, and close.
+    /// each press arrives here.
+    ///
+    /// A drag starts the platform's own move loop, which follows the pointer
+    /// until the button is released. A resize starts a drag that the frame loop
+    /// steps instead, so the UI keeps drawing while the window changes size. The
+    /// three buttons minimize the window, maximize or restore it, or close it.
     ///
     /// Close takes the same path as File > Quit Editor: unsaved module work
     /// opens the quit prompt instead of ending the session.
     fn apply_window_controls(&mut self, controls: &[WindowControl]) {
-        // The platform's move loop swallows the pointer until it is released,
-        // so only the first drag of a frame can be applied; a second would
+        // The platform's move loop takes the pointer until it is released, so
+        // only the first drag of a frame can be applied. A second one would
         // start a second loop in the same press.
         let mut pointer_handed_over = false;
         for control in controls {
@@ -4443,11 +4349,11 @@ impl EditorWindow {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(state) = world.get_resource_mut::<EditorShellState>() {
             state.dock.set_panel_ids(panel_ids);
-            let surfaces = state.dock.state().surfaces_count();
+            let surface_count = state.dock.state().surfaces_count();
             pill_editor_core::layout::save(&state.dock);
             info!(
                 target: telemetry_target::EDITOR,
-                surfaces,
+                surfaces = surface_count,
                 "layout saved"
             );
         }
@@ -4458,7 +4364,7 @@ impl EditorWindow {
 }
 
 // =============================================================================
-// Scene Views
+// Badges
 // =============================================================================
 
 /// The mark one badged entity shows.
@@ -4490,21 +4396,21 @@ const HOVERED_BADGE_BRIGHTNESS: f32 = 1.0;
 /// the press is the brightest the mark ever is.
 const PRESSED_BADGE_BRIGHTNESS: f32 = 1.25;
 
-/// The style one badge is drawn in: the colour of its mark and how much of that
-/// colour it keeps.
+/// The style one badge is drawn in: the colour of its mark, and how much of
+/// that colour it keeps.
 ///
-/// A selected entity keeps the theme's danger colour whatever the pointer does;
-/// otherwise a press takes the accent, a hover the strong text colour and the
-/// rest the ordinary one. The brightness carries the rest of the state - an idle
-/// mark is the faintest, a hovered one full, a pressed one stronger still - so
-/// the pointer's answer reads even where two of those colours are close. The
-/// covered pass dims whichever it is.
-fn badge_style(state: &BadgeState, entity: Entity, selected: bool) -> ([f32; 4], f32) {
+/// A selected entity keeps the theme's danger colour whatever the pointer does.
+/// Otherwise a press takes the accent colour, a hover the strong text colour and
+/// the rest the ordinary one. The brightness carries the rest of the state: an
+/// idle mark is the faintest, a hovered one full and a pressed one stronger
+/// still, so the pointer's answer still reads where two of those colours are
+/// close. The covered pass dims whichever it is.
+fn badge_style(badge_state: &BadgeState, entity: Entity, selected: bool) -> ([f32; 4], f32) {
     let (colour, brightness) = if selected {
         (pill_editor_core::style::danger(), 1.0)
-    } else if state.pressed == Some(entity) {
+    } else if badge_state.pressed == Some(entity) {
         (pill_editor_core::style::accent(), PRESSED_BADGE_BRIGHTNESS)
-    } else if state.hot == Some(entity) {
+    } else if badge_state.hot == Some(entity) {
         (
             pill_editor_core::style::text_strong(),
             HOVERED_BADGE_BRIGHTNESS,
@@ -4514,6 +4420,10 @@ fn badge_style(state: &BadgeState, entity: Entity, selected: bool) -> ([f32; 4],
     };
     (pill_editor_core::style::linear(colour), brightness)
 }
+
+// =============================================================================
+// Scene Views
+// =============================================================================
 
 /// One scene view: its child window and its renderer surface.
 struct SceneView {
@@ -4634,8 +4544,8 @@ fn scene_surface(view: usize) -> SurfaceId {
 /// Whether one frame's shell events carry a paste chord.
 ///
 /// The clipboard commands stay un-global while a widget holds the focus, so
-/// this is what makes Ctrl+V reach a text field: the chord is recognised here
-/// and the OS clipboard's text rides the frame's input.
+/// this is what makes Ctrl+V reach a text field. The chord is recognised here,
+/// and the OS clipboard's text travels in the frame's input.
 fn paste_chord(events: &[InputEvent]) -> bool {
     events.iter().any(|event| match event {
         InputEvent::Key { key, state } => *key == KeyCode::KeyV && *state == ButtonState::Pressed,
@@ -4788,8 +4698,8 @@ impl SurfaceWindow {
         // Step 1: prefer a child window, so the view is composited inside
         // the editor's content area. winit takes the parent as a raw
         // handle; without one there is no child to try.
-        let force_detached = std::env::var_os(DETACHED_SCENE_ENV).is_some();
-        let child_attributes = (!force_detached).then(|| {
+        let detached_forced = startup_preferences().detached_views;
+        let child_attributes = (!detached_forced).then(|| {
             main.window_handle().ok().map(|handle| {
                 // SAFETY: `main` is alive - the caller passes it by reference
                 // and the editor owns it for the whole run - so the raw handle
@@ -4805,9 +4715,10 @@ impl SurfaceWindow {
             })
         });
         let child_attributes = child_attributes.flatten();
-        if force_detached {
+        if detached_forced {
             warn!(
                 target: telemetry_target::EDITOR,
+                preference = preferences::DETACHED_VIEWS_KEY,
                 "child {kind} window forced off; using the detached fallback"
             );
         }
@@ -4835,12 +4746,12 @@ impl SurfaceWindow {
         }
         // Step 2: the detached fallback is a required, working path on
         // every platform.
-        let detached_attributes = Window::default_attributes()
+        let detached_window_attributes = Window::default_attributes()
             .with_title(format!("{title} (detached)"))
             .with_inner_size(INITIAL_SCENE_SIZE)
             .with_visible(false);
         let window = event_loop
-            .create_window(detached_attributes)
+            .create_window(detached_window_attributes)
             .map_err(|source| EditorError::WindowCreation { source })?;
         Ok(SurfaceWindow {
             window: Arc::new(window),
@@ -4856,13 +4767,13 @@ impl SurfaceWindow {
     /// Place the window at a rectangle in physical pixels, showing it if it
     /// was hidden and skipping redundant moves.
     ///
-    /// `screen_owned` is a popped-out view's window: the pop-out owns a screen
-    /// rectangle on whatever monitor it is on, so the position always applies
-    /// and the client origin is read back after the move, because decorations
-    /// make it differ from the outer position. A docked view instead ignores
-    /// the position when the platform forced it to the detached fallback - it
-    /// is its own top-level window then - and a docked child takes its origin
-    /// from the rectangle's own corner.
+    /// `screen_owned` is a popped-out view's window. The pop-out owns a screen
+    /// rectangle on whatever monitor it is on, so the position always applies,
+    /// and the client origin is read back after the move because decorations
+    /// make it differ from the outer position. A docked view ignores the
+    /// position when the platform forced it to the detached fallback: it is its
+    /// own top-level window then. A docked child takes its origin from the
+    /// rectangle's own corner.
     fn place(
         &mut self,
         x: i32,
@@ -4909,8 +4820,9 @@ impl SurfaceWindow {
         self.placed = Some(screen_rect);
     }
 
-    /// Show or hide the window. A macOS child is ordered without becoming
-    /// key and re-attached, because winit's `set_visible` does neither.
+    /// Show or hide the window. A macOS child is ordered without becoming key
+    /// and attached to its parent, because winit's `set_visible` makes the
+    /// child key and detaches it instead.
     fn set_shown(&self, shown: bool) {
         #[cfg(target_os = "macos")]
         if let (Some(parent), Some(child)) = (
@@ -4938,12 +4850,12 @@ impl SurfaceWindow {
         event_loop: &ActiveEventLoop,
         title: &str,
     ) -> Result<SurfaceWindow, EditorError> {
-        let attributes = Window::default_attributes()
+        let window_attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(INITIAL_SCENE_SIZE)
             .with_visible(false);
         let window = event_loop
-            .create_window(attributes)
+            .create_window(window_attributes)
             .map_err(|source| EditorError::WindowCreation { source })?;
         Ok(SurfaceWindow {
             window: Arc::new(window),
@@ -5161,11 +5073,11 @@ fn resolve_component_name(world: &pill_engine_core::World, name: &str) -> Option
         .into_iter()
         .filter(|(registered, _)| registered == name || registered.ends_with(&suffix))
         .map(|(registered, _)| registered);
-    let first = matches.next()?;
-    if matches.any(|candidate| candidate != first) {
+    let first_match = matches.next()?;
+    if matches.any(|candidate| candidate != first_match) {
         return None;
     }
-    Some(first)
+    Some(first_match)
 }
 
 // =============================================================================
@@ -5212,10 +5124,10 @@ fn parse_gizmo_axis(name: &str) -> Option<usize> {
 /// not alive, carries no transform, or a field does not read back as floats.
 fn read_transform(world: &pill_engine_core::World, entity: Entity) -> Option<TransformComponent> {
     let read = |field: &str| -> Option<Vec<f32>> {
-        let value = world
+        let field_value = world
             .read_component_field(entity, TRANSFORM_SHARED_NAME, field)
             .ok()?;
-        let FieldValue::Array(elements) = value else {
+        let FieldValue::Array(elements) = field_value else {
             return None;
         };
         elements
@@ -5393,21 +5305,21 @@ fn command_target_label(target: &CommandTarget) -> String {
 /// has to stay one argument, or the spawn looks for `C:\Program`.
 fn split_command(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    let mut current = String::new();
+    let mut current_part = String::new();
     let mut quoted = false;
     for character in text.chars() {
         match character {
             '"' => quoted = !quoted,
             whitespace if whitespace.is_whitespace() && !quoted => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
+                if !current_part.is_empty() {
+                    parts.push(std::mem::take(&mut current_part));
                 }
             }
-            other => current.push(other),
+            other => current_part.push(other),
         }
     }
-    if !current.is_empty() {
-        parts.push(current);
+    if !current_part.is_empty() {
+        parts.push(current_part);
     }
     parts
 }
@@ -5458,10 +5370,11 @@ type FileStamp = pill_editor_core::state_watch::FileStamp;
 ///
 /// The press records where the drag started: the axis parameter, ring angle or
 /// in-plane coordinates the cursor ray named, the transform it began from, and
-/// the basis its handles were built in. Every move then applies a delta to
-/// those recorded values, so nothing jumps on the first pixel. The start pivot
-/// stays fixed for the displacement line while the current pivot follows the
-/// object.
+/// the basis its handles were built in.
+///
+/// Every move then applies a delta to those recorded values, so nothing jumps on
+/// the first pixel. The start pivot stays fixed for the displacement line, while
+/// the current pivot follows the object.
 #[derive(Clone, Debug)]
 struct GizmoDrag {
     /// The scene view the drag belongs to: every move re-reads that view's
@@ -5507,7 +5420,7 @@ struct GizmoDrag {
 ///
 /// A drag over an element selection moves those elements, and the tool writes
 /// them back; with no tool that writes elements, the same press moves the
-/// entity, exactly as it did before tools could own elements.
+/// entity.
 #[derive(Clone, Debug)]
 enum DragSubject {
     /// The entity's transform component.
@@ -5524,17 +5437,9 @@ enum DragSubject {
     },
 }
 
-/// The pick a scene press asked: the view and press pixel it happened at,
-/// and the request id its answer will carry.
+/// The pick a scene press asked, named by the request id its answer will
+/// carry.
 struct PressPick {
-    /// The view the press landed in.
-    view: usize,
-    /// The press pixel's horizontal coordinate, in the view's physical surface
-    /// pixels.
-    x: f32,
-    /// The press pixel's vertical coordinate, in the view's physical surface
-    /// pixels.
-    y: f32,
     /// The pick request the answer is matched by.
     request_id: u64,
 }
@@ -5548,8 +5453,8 @@ fn gizmo_drag_mode(kind: HandleKind) -> GizmoMode {
 }
 
 /// The display name of a plane handle, as the axis pair it spans.
-fn gizmo_plane_name(first: usize, second: usize) -> &'static str {
-    match (first, second) {
+fn gizmo_plane_name(first_axis: usize, second_axis: usize) -> &'static str {
+    match (first_axis, second_axis) {
         (0, 1) => "xy",
         (0, 2) => "xz",
         _ => "yz",
@@ -5650,15 +5555,15 @@ fn engine_asset_rows(
         .collect()
 }
 
-/// The Project Settings tab's rows: every setting the host, the engine, the
-/// editor and the loaded modules declare, with the value each source holds.
+/// The Project Settings tab's rows. Each row is one declared setting, with the
+/// value every source holds.
 ///
-/// The declarations come from the host (`host`, `engine`, `editor`) and from
-/// the engine's registry (every module that registered a settings surface), and
-/// the values come from three places at once: the two settings documents the
-/// host read, the process environment, and the resolved values the run applies.
-/// A row is built even for an entry the run has not loaded - its declared
-/// default is still worth showing - so the tab lists a module the project
+/// The declarations come from the host (`host`, `engine`, `editor`) and from the
+/// engine's registry, which every module with a settings surface registers in.
+/// The values come from three places: the two settings documents the host read,
+/// the process environment, and the resolved values the run applies. A row is
+/// built even for an entry the run has not loaded, because its declared default
+/// is still worth showing. That is why the tab lists a module the project
 /// disables too, marked by its `enabled` row.
 fn capture_project_settings(host: &pill_development_host::DevHost) -> ProjectSettingsView {
     let Some(directory) = host.project_directory() else {
@@ -5685,25 +5590,25 @@ fn capture_project_settings(host: &pill_development_host::DevHost) -> ProjectSet
     for schema in &schemas {
         for spec in schema.settings {
             let path = spec.path();
-            let entry = schema.module;
-            let imported = resolved.value(entry, path.as_str());
+            let module_name = schema.module;
+            let imported = resolved.value(module_name, path.as_str());
             let project_text = settings
                 .project_document()
-                .value_at(entry, path.as_str())
+                .value_at(module_name, path.as_str())
                 .map(pill_editor_core::project_settings::describe_value);
             let local_text = settings
                 .local_document()
-                .value_at(entry, path.as_str())
+                .value_at(module_name, path.as_str())
                 .map(pill_editor_core::project_settings::describe_value);
-            let variable = spec.environment_variable(entry);
-            let environment = std::env::var(variable.as_str())
+            let environment_variable = spec.environment_variable(module_name);
+            let environment = std::env::var(environment_variable.as_str())
                 .ok()
-                .map(|value| format!("{variable}={value}"));
+                .map(|variable_value| format!("{environment_variable}={variable_value}"));
             rows.push(pill_editor_core::project_settings::ProjectSettingRow {
-                entry: entry.to_string(),
+                entry: module_name.to_string(),
                 group: spec.group.to_string(),
                 path: path.clone(),
-                full_path: spec.full_path(entry),
+                full_path: spec.full_path(module_name),
                 description: spec.description.to_string(),
                 kind: spec.kind(),
                 minimum: spec.minimum,
@@ -5720,11 +5625,21 @@ fn capture_project_settings(host: &pill_development_host::DevHost) -> ProjectSet
                         .map(|value| value.value.clone())
                         .unwrap_or_else(|| spec.default.value()),
                 ),
-                provenance: match imported.map(|value| value.source) {
+                embedded_device_only: spec.embedded_device_only,
+                provenance: match imported.map(|value| value.source.clone()) {
                     Some(pill_engine_core::SettingSource::Project) => SettingProvenance::Project,
                     Some(pill_engine_core::SettingSource::Local) => SettingProvenance::Local,
                     Some(pill_engine_core::SettingSource::Environment) => {
                         SettingProvenance::Environment
+                    }
+                    // The resolver reports an embedded device config's and a build target's own
+                    // values by name; the tab shows which embedded device or target set
+                    // the value in effect.
+                    Some(pill_engine_core::SettingSource::EmbeddedDevice(name)) => {
+                        SettingProvenance::EmbeddedDevice(name.clone())
+                    }
+                    Some(pill_engine_core::SettingSource::Target(name)) => {
+                        SettingProvenance::Target(name.clone())
                     }
                     Some(pill_engine_core::SettingSource::Default) | None => {
                         SettingProvenance::Default
@@ -5735,6 +5650,13 @@ fn capture_project_settings(host: &pill_development_host::DevHost) -> ProjectSet
     }
     ProjectSettingsView {
         directory: Some(directory.display().to_string()),
+        layers: pill_editor_core::project_settings::offered_layers(
+            settings.project_overrides(),
+            settings.local_overrides(),
+        ),
+        embedded_device_configs: pill_editor_core::project_settings::embedded_device_config_names(
+            host.workspace_root(),
+        ),
         rows,
         refusal: None,
     }
@@ -5772,10 +5694,10 @@ fn open_in_file_manager(target: &std::path::Path) {
         if target.is_dir() {
             command.arg(&native_target);
         } else {
-            // Explorer parses `/select,<path>` itself and wants the *path*
-            // quoted, not the whole token: a token quoted whole is rejected and
-            // explorer falls back to the default folder. A raw argument is the
-            // only way to put exactly that text on the command line, since
+            // Explorer parses `/select,<path>` itself and wants the path quoted,
+            // not the whole token. A token quoted whole is rejected, and
+            // Explorer falls back to the default folder. A raw argument is the
+            // only way to put exactly that text on the command line, because
             // Rust would otherwise quote the token as one word.
             command.raw_arg(format!("/select,\"{}\"", native_target.display()));
         }
@@ -5792,8 +5714,10 @@ fn open_in_file_manager(target: &std::path::Path) {
     {
         // The FreeDesktop helper takes a folder: a file's parent is what a
         // select-in-place request shows on a desktop without `-R`.
-        let folder = target.parent().unwrap_or(target);
-        let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+        let parent_directory = target.parent().unwrap_or(target);
+        let _ = std::process::Command::new("xdg-open")
+            .arg(parent_directory)
+            .spawn();
     }
 }
 
@@ -5801,13 +5725,13 @@ fn open_in_file_manager(target: &std::path::Path) {
 /// own separators.
 ///
 /// A reveal target is joined from a `/`-separated relative path, and
-/// `Path::display` prints the string the path was built from. That is why the
-/// same path can read `res/materials/unlit.material` on Windows, where
-/// Explorer's `/select,` rejects it and opens the user's Documents folder
+/// `Path::display` prints the string the path was built from. On Windows the
+/// same path can therefore read `res/materials/unlit.material`, which
+/// Explorer's `/select,` rejects before opening the user's Documents folder
 /// instead.
 ///
-/// Only the Windows reveal path and its test build the string, so the helper
-/// is compiled there and under `test`.
+/// Only the Windows reveal path and its test build the string, so the helper is
+/// compiled there and under `test`.
 #[cfg(any(windows, test))]
 fn native_path(target: &std::path::Path) -> std::path::PathBuf {
     target.components().collect()

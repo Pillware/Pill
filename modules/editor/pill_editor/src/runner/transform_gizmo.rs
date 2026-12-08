@@ -1142,11 +1142,9 @@ impl EditorWindow {
             );
             return;
         };
-        // Step 3: record the scripted press and queue its picks.
-        self.synthetic_gizmo_pending = delta;
-        self.synthetic_gizmo_hold = delta.is_none();
-        self.synthetic_gizmo_press = None;
-        self.synthetic_gizmo_view = Some(view);
+        // Step 3: press the handle the CPU hit test finds at the grab pixel,
+        // then run the drag. A scripted grab needs no GPU pick: the CPU test is
+        // the one a real press uses, and it answers without waiting a frame.
         match kind.plane() {
             Some((first, second)) => info!(
                 target: telemetry_target::EDITOR,
@@ -1163,23 +1161,45 @@ impl EditorWindow {
                 "gizmo drag press"
             ),
         }
-        // The press pixel projects onto the handle's own geometry, but a
-        // one-pixel line straddles pixel rows. The press therefore asks for
-        // the exact pixel and its four neighbours, and the first answer that
-        // names a handle wins.
-        let (centre_x, centre_y) = (x.round() as i64, y.round() as i64);
-        self.synthetic_press_ids.clear();
-        for (pixel_x, pixel_y) in [
-            (centre_x, centre_y),
-            (centre_x - 1, centre_y),
-            (centre_x + 1, centre_y),
-            (centre_x, centre_y - 1),
-            (centre_x, centre_y + 1),
-        ] {
-            if let Some(id) =
-                self.queue_scene_pick_at(view, pixel_x.max(0) as u32, pixel_y.max(0) as u32)
-            {
-                self.synthetic_press_ids.push(id);
+        // The grab pixel projects onto the handle's own geometry. The CPU hit
+        // test answers with the handle a real press would grab, so the scripted
+        // press and a click reach the same handle.
+        if !matches!(self.scene_handle_at(view, x, y), Some(SceneHandle::Gizmo(grabbed)) if grabbed == handle)
+        {
+            warn!(
+                target: telemetry_target::EDITOR,
+                handle,
+                x,
+                y,
+                "gizmo drag refused: the grab pixel hit no handle"
+            );
+            return;
+        }
+        info!(
+            target: telemetry_target::EDITOR,
+            handle,
+            "scene pick handle"
+        );
+        info!(
+            target: telemetry_target::EDITOR,
+            view,
+            handle,
+            path = "handle",
+            "gizmo press"
+        );
+        self.set_hovered_handle(view, Some(handle));
+        self.begin_gizmo_drag(view, handle, x, y);
+        if let Some((delta_x, delta_y)) = delta {
+            if self.gizmo_drag.is_some() {
+                // One frame's press, move and release, through the same
+                // projections a real drag uses.
+                self.update_gizmo_drag(x + delta_x, y + delta_y);
+                self.end_gizmo_drag();
+            } else {
+                warn!(
+                    target: telemetry_target::EDITOR,
+                    "gizmo drag refused the scripted press"
+                );
             }
         }
     }

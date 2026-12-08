@@ -9,8 +9,6 @@ description: "A spline path edited by the spline tool, with room for an extensio
 # extension - are loaded by an editor host and never listed here, because a game
 # build does not build them.
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_spline:

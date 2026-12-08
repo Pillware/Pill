@@ -1,11 +1,11 @@
-//! The project's assets as an editor or another tool sees them: the `res`
+//! The project's assets, as the editor or another tool sees them: the `res`
 //! tree, plus each file's asset type, load state and guid.
 //!
 //! # Responsibilities
 //!
-//! - List the project's `res` and every module root as a tree ([`list_assets`]):
-//!   the `.meta` sidecars are hidden, and every file carries its type, load
-//!   state and guid.
+//! - List the project's `res` and every module root as a tree ([`list_assets`]).
+//!   `.meta` sidecars are hidden, and every file carries its type, load state
+//!   and guid.
 //! - Read and save an asset's import settings as JSON, or a standalone asset's
 //!   own document ([`asset_settings`], [`save_asset_settings`]), and move an
 //!   asset together with its `.meta` ([`move_asset`]).
@@ -16,14 +16,16 @@
 //!
 //! # Design
 //!
-//! Nothing in this module names an asset type. Every asset type is handled
-//! through the world's [`ImportRegistry`](pill_engine::ImportRegistry), so a
-//! type that a module registers later is listed and edited without a change
-//! here or in the editor. Each call imports at most once: saving writes the
-//! file (and imports a sourced asset whose `.meta` is still missing), and a
-//! move renames files. The dev host's asset watcher then sees the change - or
-//! follows the move - and reimports at the next frame boundary, just as it
-//! does for an edit made in another program.
+//! Nothing in this module names an asset type. Every type goes through the
+//! world's [`ImportRegistry`](pill_engine::ImportRegistry), so a type that a
+//! module registers later is listed and edited without a change here or in the
+//! editor.
+//!
+//! Each call imports at most once. Saving writes the file, and imports a
+//! sourced asset whose `.meta` is still missing. A move renames files. After
+//! either one, the dev host's asset watcher sees the change (or follows the
+//! move) and reimports at the next frame boundary. That is the same path an
+//! edit made in another program takes.
 
 // Standard library
 use std::path::{Path, PathBuf};
@@ -36,8 +38,9 @@ use pill_engine::{AssetGuid, AssetManager, ImportRegistry, MetadataPolicy, World
 // Re-exports
 // =============================================================================
 
-// These two rules for asset names and paths belong to the asset format. Every
-// writer uses them; the editor core's asset commands call the same pair.
+// These two functions check asset names and paths, and both belong to the
+// asset format. Every writer uses them, and the editor core's asset commands
+// call the same pair.
 pub use pill_engine::asset_metadata::{checked_relative, standalone_file_name};
 
 // =============================================================================
@@ -54,19 +57,20 @@ const METADATA_SUFFIX: &str = ".meta";
 /// One row of an asset tree listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetEntry {
-    /// The root the entry came from: empty for the project's own `res`, or
-    /// otherwise the name of the module whose resources it is.
+    /// The name of the root the entry came from. It is empty for the project's
+    /// own `res`; otherwise it is the name of the module whose resources the
+    /// entry belongs to.
     pub root: String,
-    /// Whether the entry belongs to a module's resources: it is listed and
-    /// shown, but never written.
+    /// Whether the entry belongs to a module's resources. Such an entry is
+    /// listed and shown, but never written.
     pub read_only: bool,
     /// The path relative to its root, with `/` separators. A folder's path has
     /// no trailing slash.
     pub path: String,
     /// The last component of [`Self::path`].
     pub name: String,
-    /// How many folders deep the entry is: `0` for an entry directly in its
-    /// root.
+    /// How many folders deep the entry is. An entry directly in its root has
+    /// `0`.
     pub depth: usize,
     /// Whether the entry is a folder.
     pub is_directory: bool,
@@ -103,38 +107,39 @@ pub struct StandaloneType {
 /// loaded module's resources ([`pill_engine::asset_store::module_roots`]), and
 /// every entry names its root so a UI can tell the trees apart.
 pub fn list_assets(world: &World, asset_directory: &Path) -> Vec<AssetEntry> {
-    // Step 1: List the project's own tree first; it is the only one a tool may
+    // Step 1: List the project's own tree first. It is the only tree a tool may
     // write.
-    let mut entries = Vec::new();
-    append_root(world, "", asset_directory, false, &[], &mut entries);
+    let mut asset_entries = Vec::new();
+    append_root(world, "", asset_directory, false, &[], &mut asset_entries);
     // Step 2: Add one read-only tree for each module root. Every entry carries
-    // the module's name, so a UI can group the files one module declared.
-    for root in pill_engine::asset_store::module_roots() {
+    // the module's name, so a UI can group the files by the module that
+    // declared them.
+    for module_root in pill_engine::asset_store::module_roots() {
         append_root(
             world,
-            &root.module,
-            &root.directory,
+            &module_root.module,
+            &module_root.directory,
             true,
-            &root.hidden,
-            &mut entries,
+            &module_root.hidden,
+            &mut asset_entries,
         );
     }
-    entries
+    asset_entries
 }
 
-/// Walks one root and pushes its entries, naming the root and marking whether
-/// the entries are read-only.
+/// Lists one root and adds its entries to `asset_entries`, labelling each with
+/// the root and marking whether it is read-only.
 ///
-/// `hidden` names the extensions the root leaves out of its tree, such as a
-/// module's cooked output beside its sources. The store still answers those
-/// files by name.
+/// `hidden` holds the extensions this root leaves out of its tree, such as a
+/// module's cooked output that sits beside its sources. The store still
+/// answers those files by name.
 fn append_root(
     world: &World,
     root_label: &str,
     directory: &Path,
     read_only: bool,
     hidden: &[String],
-    entries: &mut Vec<AssetEntry>,
+    asset_entries: &mut Vec<AssetEntry>,
 ) {
     let registry = world.get_resource::<ImportRegistry>();
     let asset_manager = world.get_resource::<AssetManager>();
@@ -149,7 +154,7 @@ fn append_root(
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let mut entry = AssetEntry {
+            let mut asset_entry = AssetEntry {
                 root: root_label.to_owned(),
                 read_only,
                 path,
@@ -166,8 +171,8 @@ fn append_root(
                     .extension()
                     .and_then(|extension| extension.to_str())
                     .unwrap_or_default();
-                // A cooked file beside its source is a build product: the
-                // store reads it by name, but the tree does not show it.
+                // A cooked file beside its source is build output. The store
+                // reads it by name, but the tree does not show it.
                 if hidden
                     .iter()
                     .any(|hidden| hidden.eq_ignore_ascii_case(extension))
@@ -175,35 +180,37 @@ fn append_root(
                     return;
                 }
                 if let Some(registry) = registry {
-                    entry.type_name = registry.type_for_extension(extension).map(str::to_owned);
-                    entry.standalone = registry.is_standalone_extension(extension);
-                    entry.loaded = asset_manager
+                    asset_entry.type_name =
+                        registry.type_for_extension(extension).map(str::to_owned);
+                    asset_entry.standalone = registry.is_standalone_extension(extension);
+                    asset_entry.loaded = asset_manager
                         .is_some_and(|asset_manager| registry.is_loaded(asset_manager, relative));
                 }
-                // The asset database knows every guid it indexed. Reading the
-                // file that carries the guid - a standalone's own header or a
-                // source's `.meta` - also covers a host without a database and
-                // a file that was indexed late.
-                entry.guid = database
-                    .and_then(|database| database.by_path(&entry.path))
+                // The asset database knows every guid it indexed. When it has no
+                // record, the guid is read from the file that carries it: a
+                // standalone's own header, or a source's `.meta`. That fallback
+                // also covers a host without a database and a file that was
+                // indexed late.
+                asset_entry.guid = database
+                    .and_then(|database| database.by_path(&asset_entry.path))
                     .map(|record| record.guid.to_string())
                     .or_else(|| {
-                        let header = if entry.standalone {
+                        let guid_file_path = if asset_entry.standalone {
                             directory.join(relative)
                         } else {
                             directory.join(format!("{}{METADATA_SUFFIX}", relative.display()))
                         };
-                        read_guid(&header)
+                        read_guid(&guid_file_path)
                     });
             }
-            entries.push(entry);
+            asset_entries.push(asset_entry);
         },
     );
 }
 
-/// Walks `directory/relative` recursively and calls `visit_entry(relative,
-/// is_directory, depth)` for each folder and file, in the order
-/// [`list_assets`] promises.
+/// Reads the folder `directory/relative` recursively and calls
+/// `visit_entry(relative, is_directory, depth)` once for each folder and file,
+/// in the order [`list_assets`] promises.
 fn visit(
     directory: &Path,
     relative: &Path,
@@ -231,9 +238,9 @@ fn visit(
             _ => {}
         }
     }
-    // Step 2: Report each folder and then descend into it, then report the
-    // files. This keeps folders before files at every level, and both are
-    // sorted by name.
+    // Step 2: Report each folder and then descend into it, and report the files
+    // last. Both lists are sorted by name, so folders come before files at
+    // every level.
     folders.sort();
     files.sort();
     for folder in folders {
@@ -280,7 +287,7 @@ pub fn asset_settings(world: &World, path: &str) -> Result<serde_json::Value, St
 /// standalone asset's own document, and returns the normalized value that was
 /// written.
 ///
-/// The value is checked against the type first: missing fields get their
+/// The value is checked against the type first. Missing fields get their
 /// defaults and unknown ones are dropped, so a malformed edit is refused
 /// before anything is written. A sourced asset without a `.meta` is imported
 /// first, which writes one. The file is replaced atomically, and the asset
@@ -290,8 +297,9 @@ pub fn asset_settings(world: &World, path: &str) -> Result<serde_json::Value, St
 ///
 /// A message when the path leaves `res`, when no asset types are registered,
 /// when no type imports the file, when the settings do not fit the type, when
-/// the source cannot be imported (which is what creates a missing `.meta`), or
-/// when the file cannot be read, parsed or written.
+/// the source cannot be imported (which is what creates a missing `.meta`),
+/// when the world has no [`AssetManager`] to import into, or when the file
+/// cannot be read, parsed or written.
 pub fn save_asset_settings(
     world: &mut World,
     asset_directory: &Path,
@@ -320,11 +328,12 @@ pub fn save_asset_settings(
         .normalize_settings_json(&type_name, settings)
         .map_err(|error| error.to_string())?;
 
-    // Step 3: Choose where the settings are stored: the standalone file's own
-    // document, or the `.meta` beside its source. A missing `.meta` is created
-    // by importing the source once.
-    let standalone = registry.is_standalone_extension(&extension);
-    let (settings_file, body_field) = if standalone {
+    // Step 3: Choose where the settings are stored. A standalone asset keeps
+    // them in its own document; a sourced asset keeps them in the `.meta`
+    // beside its source. A missing `.meta` is created by importing the source
+    // once.
+    let is_standalone = registry.is_standalone_extension(&extension);
+    let (settings_file, body_field) = if is_standalone {
         (asset_directory.join(&relative), "asset")
     } else {
         (
@@ -332,9 +341,9 @@ pub fn save_asset_settings(
             "settings",
         )
     };
-    if !standalone && !settings_file.is_file() {
+    if !is_standalone && !settings_file.is_file() {
         // The import writes a `.meta` with the type's defaults and a guid. The
-        // settings written below replace the defaults; the guid stays.
+        // settings written below replace the defaults, and the guid stays.
         let asset_manager = world
             .get_resource_mut::<AssetManager>()
             .ok_or("the engine has no AssetManager")?;
@@ -353,9 +362,9 @@ pub fn save_asset_settings(
         .as_object_mut()
         .ok_or_else(|| format!("`{}` is not a YAML mapping", settings_file.display()))?;
     settings_object.insert(body_field.to_owned(), normalized.clone());
-    // The save is also when a file written before a rename picks up the type's
-    // current name: the header is otherwise kept as it was, and the next load
-    // reads either name.
+    // A save is also where a file written under an earlier type name picks up
+    // the current one. The rest of the header is kept as it was, and the next
+    // load accepts either name.
     settings_object.insert(
         "asset_type".to_owned(),
         serde_json::Value::String(type_name.clone()),
@@ -397,17 +406,20 @@ fn replace_atomically(target_file: &Path, bytes: &[u8]) -> Result<(), String> {
 /// # Errors
 ///
 /// A message when either path leaves `res`, when the move is refused (the
-/// source is missing or is a `.meta` file, or the target exists), or when a
-/// rename fails.
+/// source is missing or is a `.meta` file, or the target exists), or when
+/// creating the destination's folder or a rename fails.
 pub fn move_asset(asset_directory: &Path, from: &str, to: &str) -> Result<(), String> {
-    let from = checked_relative(from)?;
-    let to = checked_relative(to)?;
-    pill_assets::move_asset(&asset_directory.join(from), &asset_directory.join(to))
-        .map_err(|error| error.to_string())
+    let source_path = checked_relative(from)?;
+    let destination_path = checked_relative(to)?;
+    pill_assets::move_asset(
+        &asset_directory.join(source_path),
+        &asset_directory.join(destination_path),
+    )
+    .map_err(|error| error.to_string())
 }
 
-/// Returns the live standalone types, sorted by display name: the list a
-/// "create asset" dropdown offers.
+/// Returns the live standalone types, sorted by display name. This is the list
+/// a "create asset" dropdown offers.
 ///
 /// Sourced types (textures, meshes, sounds) are not listed, because they come
 /// from adding a source file to `res`.
@@ -432,16 +444,16 @@ pub fn standalone_types(world: &World) -> Vec<StandaloneType> {
     types
 }
 
-/// Creates a new standalone asset of `type_name` called `name` in `folder`
-/// (relative to `res`; empty for `res` itself) and loads it. Returns its path
-/// relative to `res`.
+/// Creates a new standalone asset of `type_name` called `name` in `folder`,
+/// then loads it. `folder` is relative to `res`, and an empty `folder` means
+/// `res` itself. Returns the new file's path relative to `res`.
 ///
 /// The file holds the standard header (format version, type name and a new
 /// random guid) and the type's default document, which is a valid asset on its
 /// own. It is written with [`pill_engine::asset_store::write_new`], so an
-/// existing file is never replaced, and then imported through the registry, so
-/// the caller gets a loaded asset at once. When the asset watcher sees the new
-/// file later, it finds the asset already loaded and reimports it in place.
+/// existing file is never replaced. It is then imported through the registry,
+/// so the caller holds a loaded asset at once. When the asset watcher sees the
+/// new file later, it finds the asset already loaded and reimports it in place.
 ///
 /// # Errors
 ///
@@ -458,7 +470,7 @@ pub fn create_standalone_asset(
     folder: &str,
     name: &str,
 ) -> Result<String, String> {
-    // Step 1: Find the extension of the type being created; only a live
+    // Step 1: Find the extension of the type being created. Only a live
     // standalone type has one.
     let registry = world
         .get_resource::<ImportRegistry>()
@@ -467,19 +479,19 @@ pub fn create_standalone_asset(
     let (_, extension) = registry
         .standalone_types()
         .into_iter()
-        .find(|(registered, _)| registered == type_name)
+        .find(|(registered_type_name, _)| registered_type_name == type_name)
         .ok_or_else(|| format!("`{type_name}` is not a standalone asset type"))?;
 
     // Step 2: Check the folder, the name and the target before anything is
     // written, so a refusal leaves `res` untouched.
-    let folder = folder.trim().trim_matches('/');
-    let relative_folder = if folder.is_empty() {
+    let trimmed_folder = folder.trim().trim_matches('/');
+    let relative_folder = if trimmed_folder.is_empty() {
         PathBuf::new()
     } else {
-        checked_relative(folder)?
+        checked_relative(trimmed_folder)?
     };
-    let directory = asset_directory.join(&relative_folder);
-    if !directory.is_dir() {
+    let folder_directory = asset_directory.join(&relative_folder);
+    if !folder_directory.is_dir() {
         return Err(format!(
             "the folder `res/{}` does not exist",
             slash_path(&relative_folder)
@@ -487,15 +499,15 @@ pub fn create_standalone_asset(
     }
     let file_name = standalone_file_name(name, &extension)?;
     let relative = relative_folder.join(&file_name);
-    let destination = asset_directory.join(&relative);
-    if destination.exists() {
+    let destination_path = asset_directory.join(&relative);
+    if destination_path.exists() {
         return Err(format!("`res/{}` already exists", slash_path(&relative)));
     }
 
     // Step 3: Write the standard header and the type's default document.
-    // `write_new` creates the file in one step and never replaces an existing
-    // one.
-    let document = registry
+    // `write_new` puts the whole file in place at once and never replaces an
+    // existing one.
+    let default_document = registry
         .default_document(type_name)
         .map_err(|error| error.to_string())?;
     let guid =
@@ -504,11 +516,12 @@ pub fn create_standalone_asset(
         "format_version": METADATA_FORMAT_VERSION,
         "asset_type": type_name,
         "guid": guid,
-        "asset": document,
+        "asset": default_document,
     });
     let bytes =
         pill_engine::asset_document::render(&asset_document).map_err(|error| error.to_string())?;
-    pill_engine::asset_store::write_new(&destination, &bytes).map_err(|error| error.to_string())?;
+    pill_engine::asset_store::write_new(&destination_path, &bytes)
+        .map_err(|error| error.to_string())?;
 
     // Step 4: Import the finished file, so the caller holds a loaded asset
     // instead of waiting for the watcher to notice it.
@@ -634,16 +647,16 @@ mod tests {
             &["overlay/grid.wgsl"],
         );
 
-        let entries = list_assets(&world, &root);
+        let asset_entries = list_assets(&world, &root);
 
         assert!(
-            entries
+            asset_entries
                 .iter()
                 .filter(|entry| entry.root.is_empty())
                 .all(|entry| !entry.read_only),
             "the project's own assets stay editable"
         );
-        let module_entries: Vec<&AssetEntry> = entries
+        let module_entries: Vec<&AssetEntry> = asset_entries
             .iter()
             .filter(|entry| entry.root == "pill_test_module")
             .collect();
@@ -689,8 +702,8 @@ mod tests {
             &["pipeline/fragment.hlsl"],
         );
 
-        let entries = list_assets(&world, &root);
-        let paths: Vec<&str> = entries
+        let asset_entries = list_assets(&world, &root);
+        let paths: Vec<&str> = asset_entries
             .iter()
             .filter(|entry| entry.root == "pill_two_roots" && !entry.is_directory)
             .map(|entry| entry.path.as_str())
@@ -725,8 +738,8 @@ mod tests {
             &["wgsl"],
         );
 
-        let entries = list_assets(&world, &root);
-        let paths: Vec<&str> = entries
+        let asset_entries = list_assets(&world, &root);
+        let paths: Vec<&str> = asset_entries
             .iter()
             .filter(|entry| entry.root == "pill_hidden_module")
             .map(|entry| entry.path.as_str())
@@ -746,7 +759,7 @@ mod tests {
         let _mounted = mount_lock();
         let (mut world, root) = create_fixture("create");
 
-        let first = create_standalone_asset(
+        let folder_asset_path = create_standalone_asset(
             &mut world,
             &root,
             Note::metadata_type_name(),
@@ -754,7 +767,7 @@ mod tests {
             "todo",
         )
         .unwrap();
-        let second = create_standalone_asset(
+        let root_asset_path = create_standalone_asset(
             &mut world,
             &root,
             Note::metadata_type_name(),
@@ -763,9 +776,9 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(first, "notes/todo.note");
+        assert_eq!(folder_asset_path, "notes/todo.note");
         assert_eq!(
-            second, "idea.note",
+            root_asset_path, "idea.note",
             "an extension the user typed is not doubled"
         );
         let file_document = pill_engine::asset_document::parse(
@@ -849,7 +862,8 @@ mod tests {
     #[derive(Debug)]
     struct Swatch;
     impl pill_engine::Asset for Swatch {
-        /// The name the type was stored under before it moved to this crate.
+        /// The name `.meta` files written by another crate store for this type,
+        /// so the importer still reads them.
         fn former_shared_names() -> &'static [&'static str] {
             &["pill_legacy::asset_browser::tests::Swatch"]
         }
@@ -931,14 +945,14 @@ mod tests {
 
         // A second save replaces the settings in place and keeps the guid.
         save_asset_settings(&mut world, &root, "a.swatch", serde_json::json!({})).unwrap();
-        let meta_document =
+        let resaved_meta_document =
             pill_engine::asset_document::parse(&std::fs::read(root.join("a.swatch.meta")).unwrap())
                 .expect("the sidecar is YAML");
         assert_eq!(
-            meta_document["settings"],
+            resaved_meta_document["settings"],
             serde_json::json!({"bright": false})
         );
-        assert_eq!(meta_document["guid"], guid);
+        assert_eq!(resaved_meta_document["guid"], guid);
 
         move_asset(&root, "a.swatch", "moved/b.swatch").unwrap();
         assert!(
@@ -1028,8 +1042,8 @@ mod tests {
         std::fs::write(root.join(".hidden"), b"x").unwrap();
         let world = World::new();
 
-        let entries = list_assets(&world, &root);
-        let paths: Vec<(&str, usize, bool)> = entries
+        let asset_entries = list_assets(&world, &root);
+        let paths: Vec<(&str, usize, bool)> = asset_entries
             .iter()
             .map(|entry| (entry.path.as_str(), entry.depth, entry.is_directory))
             .collect();
@@ -1043,7 +1057,7 @@ mod tests {
                 ("readme.txt", 0, false),
             ]
         );
-        let texture = entries
+        let texture = asset_entries
             .iter()
             .find(|entry| entry.path == "textures/a.png")
             .unwrap();

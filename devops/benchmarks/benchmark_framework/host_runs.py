@@ -1,7 +1,7 @@
 """
 Building and launching the host and the editor for a benchmark.
 
-REQUIREMENTS: Python 3.8+; the Rust toolchain on PATH.
+REQUIREMENTS: Python 3.11+ and PyYAML (for the shipping bundle generator); the Rust toolchain on PATH.
 
 DESCRIPTION
     The host-driving benchmarks share the functional suites' discipline,
@@ -27,6 +27,7 @@ DESCRIPTION
 import contextlib
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Dict, Iterator, Optional, Sequence
@@ -39,6 +40,15 @@ from .processes import BenchmarkFailure
 PROFILE_DIRECTORIES = {"dev": "debug", "release": "release"}
 # The workspace's optimized development profile: hot reload at full speed.
 OPTIMIZED_DEVELOPMENT_PROFILE = "development-optimized"
+# The cargo profiles a shipping build can use. Both are release profiles: the
+# development host is a development tool and never ships, and a release build
+# cannot host hot reload (fat LTO refuses `-C prefer-dynamic`).
+SHIPPING_PROFILES = ("release", "release-fast")
+# The commands a shipping build runs: `pill.py build` regenerates the bundle
+# from the project and clears the RUSTFLAGS the release profile cannot use, and
+# the generator puts the committed stub back afterwards.
+PILL = REPOSITORY_ROOT / "devops" / "tools" / "pill.py"
+SHIPPING_GENERATOR = REPOSITORY_ROOT / "devops" / "tools" / "generate_shipping_bundle.py"
 DEFAULT_BUILD_TIMEOUT_SECONDS = 3600.0
 
 # The three startup switches that decide which watchers a host starts; all
@@ -162,3 +172,129 @@ def build_package(
     if not binary.is_file():
         raise BenchmarkFailure(f"the build reported success but {repository_relative(binary)} is missing")
     return binary
+
+
+def shipping_environment(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The environment a shipping binary gets: this process's, plus `extra`.
+
+    A shipping build links the project in, so there is no `PROJECT_PATH` to
+    name and no hot reload watcher to turn off: the reload machinery is not
+    compiled into the binary at all.
+    """
+    environment = dict(os.environ)
+    environment.update(extra or {})
+    return environment
+
+
+def shipping_artifact(artifacts_directory: Optional[Path], profile: str = "release") -> Optional[Path]:
+    """The runnable binary a shipping build copied into `artifacts_directory`.
+
+    The shipping build renames the binary to the project's own name
+    (`build/build_meta/build_binary_name.txt`, e.g. `PillsRust.exe`) and copies
+    it beside the sidecars it needs, so that folder is the bundle a player
+    would run. Falls back to the cargo output when the copy is not there.
+    """
+    name_file = REPOSITORY_ROOT / "build" / "build_meta" / "build_binary_name.txt"
+    if artifacts_directory is not None and name_file.is_file():
+        name = name_file.read_text(encoding="utf-8").strip()
+        if name:
+            binary = artifacts_directory / f"{name}{executable_suffix()}"
+            if binary.is_file():
+                return binary
+    binary = cargo_binary("pill_standalone", profile)
+    return binary if binary.is_file() else None
+
+
+def build_shipping_binary(
+    project: Path,
+    feature_arguments: Sequence[str] = (),
+    profile: str = "release",
+    artifacts_directory: Optional[Path] = None,
+    timeout_seconds: float = DEFAULT_BUILD_TIMEOUT_SECONDS,
+    echo: bool = False,
+    settings_overrides: Optional[Dict[str, str]] = None,
+) -> Path:
+    """Builds the shipping binary for `project` and returns the executable.
+
+    The build goes through `pill.py build`, never plain `cargo build
+    --release`: the workspace sets `-C prefer-dynamic`, which rustc refuses to
+    combine with the release profile's fat LTO, and only the build clears the
+    flag. It also regenerates the shipping bundle from the project's settings,
+    forwarding the requested features, so `rendering` links the project's
+    renderer components and `metrics` exports the numbers.
+
+    `artifacts_directory` receives the copied binary and its sidecars instead
+    of `build/<date>` in the project, so a measurement leaves no build output
+    in the example.
+
+    `settings_overrides` holds `PILL__<ENTRY>__<KEY>` variables for the build
+    only. A shipped binary carries the settings its build resolved and reads
+    no settings variable when it runs, so a value such as
+    `PILL__ENGINE__PRESENT_MODE` has to reach the build to count.
+    """
+    command = [
+        sys.executable,
+        str(PILL),
+        "build",
+        str(project),
+        "--rust-profile",
+        profile,
+        *feature_arguments,
+    ]
+    environment = dict(os.environ)
+    if artifacts_directory is not None:
+        environment["PILL_ARTIFACTS_DIR"] = str(artifacts_directory)
+    # The overrides join the resolution the build bakes into the binary.
+    environment.update(settings_overrides or {})
+    print(f"  [BUILD] pill_standalone ({profile}, shipping): {' '.join(command[1:])}", flush=True)
+    started = time.perf_counter()
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(REPOSITORY_ROOT),
+            env=environment,
+            capture_output=not echo,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise BenchmarkFailure(f"the shipping build timed out after {timeout_seconds:.0f} s") from error
+    except OSError as error:
+        raise BenchmarkFailure(f"cannot run the shipping build: {error}") from error
+    elapsed_milliseconds = (time.perf_counter() - started) * 1000.0
+    if completed.returncode != 0:
+        tail = "" if echo else (completed.stdout or "")[-3000:]
+        raise BenchmarkFailure(f"the shipping build failed (exit {completed.returncode})\n{tail}")
+    print(f"  [BUILD] done in {elapsed_milliseconds / 1000.0:.1f} s", flush=True)
+    binary = shipping_artifact(artifacts_directory, profile)
+    if binary is None:
+        raise BenchmarkFailure(
+            "the shipping build reported success but no runnable binary is in "
+            f"{repository_relative(artifacts_directory) if artifacts_directory else 'the build output'}"
+        )
+    return binary
+
+
+def restore_shipping_bundle_stub() -> None:
+    """Puts the committed shipping bundle stub back after a build generated it.
+
+    The bundle is build output: the committed files are a project-agnostic stub
+    so no shipping build can compile against another project's generation. A
+    measurement restores the stub before it runs, so an interrupted run never
+    leaves a generation for the next build to pick up.
+    """
+    command = [sys.executable, str(SHIPPING_GENERATOR), "--restore-stub"]
+    completed = subprocess.run(
+        command,
+        cwd=str(REPOSITORY_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=DEFAULT_BUILD_TIMEOUT_SECONDS,
+    )
+    if completed.returncode != 0:
+        tail = (completed.stdout or "") + (completed.stderr or "")
+        raise BenchmarkFailure(f"the shipping bundle stub could not be restored (exit {completed.returncode})\n{tail[-3000:]}")

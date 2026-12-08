@@ -4,7 +4,8 @@
 //!
 //! - Prove a declared condition decides whether its system runs: every one has
 //!   to hold, and a false answer skips the system entirely.
-//! - Prove the skip leaves no trace a later frame could read as a run.
+//! - Prove the skip leaves the system registered, so a later frame can still
+//!   run it.
 //!
 //! # Design
 //!
@@ -14,7 +15,7 @@
 //! `pill_engine` copy linked into this test binary, the same shape a project or
 //! a module has, so `run_artifact_registration` exercises the real path.
 
-// Current crate
+// External crates
 use pill_engine::component_registry;
 use pill_engine::system;
 use pill_engine::Engine;
@@ -28,7 +29,7 @@ struct Gate {
     /// Whether the first condition holds.
     open: bool,
     /// Whether the second condition holds.
-    even: bool,
+    second_condition_holds: bool,
 }
 
 impl Resource for Gate {}
@@ -36,51 +37,54 @@ impl Resource for Gate {}
 /// How many times the gated system ran.
 #[derive(Default)]
 struct RunLog {
-    /// One count per run.
-    runs: u32,
+    /// How many runs the log has recorded.
+    run_count: u32,
 }
 
 impl Resource for RunLog {}
 
-/// The first condition: it only reads the gate.
+/// The first condition. It only reads the gate.
 fn gate_is_open(gate: Res<Gate>) -> bool {
     gate.get().is_some_and(|gate| gate.open)
 }
 
-/// The second condition: it reads the same resource and must hold too.
-fn gate_is_even(gate: Res<Gate>) -> bool {
-    gate.get().is_some_and(|gate| gate.even)
+/// The second condition. It reads the same resource and must hold too.
+fn gate_second_condition_holds(gate: Res<Gate>) -> bool {
+    gate.get().is_some_and(|gate| gate.second_condition_holds)
 }
 
 /// Declares a system that runs only while both conditions hold.
-#[system(name = "gated", run_if = gate_is_open, run_if = gate_is_even)]
+#[system(name = "gated", run_if = gate_is_open, run_if = gate_second_condition_holds)]
 fn gated_system(mut run_log: ResMut<RunLog>) {
     if let Some(mut run_log) = run_log.get_mut() {
-        run_log.runs += 1;
+        run_log.run_count += 1;
     }
 }
 
 /// Builds an engine with the artifact's declarations, a gate and a log.
-fn engine_with_gate(open: bool, even: bool) -> Engine {
+fn engine_with_gate(open: bool, second_condition_holds: bool) -> Engine {
     let mut engine = Engine::new();
-    let status = component_registry::run_artifact_registration(
+    let registration_status = component_registry::run_artifact_registration(
         &mut engine,
         component_registry::no_registration,
     );
-    assert_eq!(status, 0, "registration reported a failure");
-    engine.world_mut().insert_resource(Gate { open, even });
+    assert_eq!(registration_status, 0, "registration reported a failure");
+    engine.world_mut().insert_resource(Gate {
+        open,
+        second_condition_holds,
+    });
     engine.world_mut().insert_resource(RunLog::default());
     engine
 }
 
 /// Sets the gate between frames.
-fn set_gate(engine: &mut Engine, open: bool, even: bool) {
+fn set_gate(engine: &mut Engine, open: bool, second_condition_holds: bool) {
     let gate = engine
         .world_mut()
         .get_resource_mut::<Gate>()
         .expect("the gate is a resource of the world");
     gate.open = open;
-    gate.even = even;
+    gate.second_condition_holds = second_condition_holds;
 }
 
 /// The number of runs the log recorded.
@@ -89,7 +93,7 @@ fn run_count(engine: &Engine) -> u32 {
         .world()
         .get_resource::<RunLog>()
         .expect("the log is a resource of the world")
-        .runs
+        .run_count
 }
 
 /// Both conditions hold, so the system runs - once per frame.
@@ -117,23 +121,22 @@ fn one_false_condition_skips_the_system() {
     assert_eq!(run_count(&engine), 1, "both conditions held again");
 }
 
-/// A skipped system is not run later in the same frame: the conditions are
-/// checked once per dispatch, and a skip leaves the change-detection baseline
-/// alone.
+/// A false condition skips the system for the whole frame. The skip changes
+/// nothing else: the system stays registered, so a later frame can run it.
 #[test]
 fn a_skipped_system_does_not_run_in_its_phase() {
     let mut engine = engine_with_gate(false, true);
     engine.process_frame().expect("the frame reports no errors");
     assert_eq!(run_count(&engine), 0);
 
-    // The system is still registered: a condition never removes it.
-    let names: Vec<String> = engine
+    // The system is still registered. A condition never removes it.
+    let system_names: Vec<String> = engine
         .system_snapshots()
         .into_iter()
         .map(|snapshot| snapshot.name)
         .collect();
     assert!(
-        names.iter().any(|name| name == "gated"),
-        "the gated system stays registered while it is skipped: {names:?}"
+        system_names.iter().any(|name| name == "gated"),
+        "the gated system stays registered while it is skipped: {system_names:?}"
     );
 }

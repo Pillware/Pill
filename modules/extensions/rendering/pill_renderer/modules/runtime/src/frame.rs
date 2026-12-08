@@ -1,10 +1,10 @@
-//! The renderer's frame system: it gathers what the world holds and hands it to
+//! The renderer's frame system. It gathers what the world holds and hands it to
 //! `pill_rendering_core`, which builds the frame.
 //!
 //! # Responsibilities
 //!
-//! - Declare the post-update `rendering` system, and register it under the
-//!   renderer's own owner (decision 7: a renderer declares its own systems).
+//! - Declare the post-update `rendering` system and register it under the
+//!   renderer's own owner, because a renderer declares its own systems.
 //! - Read every resource and query the frame needs, turn each into a plain
 //!   value, and call [`pill_rendering_core::frame::update_frame`].
 //! - Ask the UI producer for its textures again the first time this renderer
@@ -13,11 +13,10 @@
 //!
 //! # Design
 //!
-//! Nothing in this module decides what the frame contains. The chain
-//! resolution, the camera choice, the instances and the clocks live in
-//! `pill_rendering_core`, shared with every other renderer; this module is the
-//! half that knows about *this* world - which resources exist, and how a query
-//! hands its rows over.
+//! Nothing here decides what the frame contains. `pill_rendering_core` resolves
+//! the pass chain, picks the camera, builds the instances and keeps the clocks,
+//! and every renderer shares it. This module is the half that knows about
+//! *this* world: which resources exist, and how a query hands its rows over.
 //!
 //! [`RenderFrame`], [`RenderInstance`] and [`ResolvedPass`] are plain data from
 //! `pill_renderer_api`, re-exported here.
@@ -33,7 +32,10 @@ pub use pill_renderer_api::frame::{
 
 // Current crate
 use crate::{
-    components::{CameraComponent, MeshRendererComponent, TransformComponent},
+    components::{
+        AmbientLightComponent, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
+        TransformComponent,
+    },
     resources::RenderingManager,
 };
 
@@ -56,22 +58,22 @@ static UI_TEXTURES_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The resources [`rendering_system`] reads besides the frame, the assets and
 /// the rendering manager.
 ///
-/// They share one parameter because a system function takes at most seven.
-/// They include the world's only UI producer: the slot a game's own UI
-/// publishes into ([`UiFrameSlot`](pill_ui_frame::UiFrameSlot)). A world that
-/// never installed a slot has no UI.
+/// They share one parameter because a system function can take at most seven,
+/// and this system already has six others. One of them is the world's only UI
+/// producer, the slot a game's own UI publishes into
+/// ([`UiFrameSlot`](pill_ui_frame::UiFrameSlot)); a world that never installed
+/// a slot has no UI.
 type RenderingExtras<'w> = (
     Res<'w, pill_engine::Time>,
     Res<'w, pill_renderer_api::SurfaceCameras>,
     ResMut<'w, pill_renderer_api::DebugDraw>,
     Res<'w, pill_renderer_api::editor::SelectionOutlines>,
-    ResMut<'w, pill_renderer_api::editor::PickRequests>,
     ResMut<'w, pill_ui_frame::UiFrameSlot>,
     (
-        ResMut<'w, pill_renderer_api::editor::PreviewRequests>,
         Res<'w, pill_renderer_api::RayTracedShadows>,
         Res<'w, pill_renderer_api::RayTracedReflections>,
         Res<'w, pill_renderer_api::editor::icons::EditorIcons>,
+        ResMut<'w, pill_renderer_api::editor::SnapshotRequests>,
     ),
 );
 
@@ -79,19 +81,19 @@ type RenderingExtras<'w> = (
 // Free Functions
 // =============================================================================
 
-/// Returns the shared names of the components this renderer's frame system
-/// reads.
+/// The shared names of the components this renderer's frame system reads,
+/// taken from `pill_rendering_core`.
 ///
 /// The names come from the component types themselves rather than from string
-/// literals, so they cannot drift from the types. Keep the list in step with
-/// the system's query parameters.
+/// literals, so they cannot drift from the types. The list names every
+/// component the system's queries read.
 pub(crate) use pill_rendering_core::frame::consumed_component_names;
 
 /// Fills the frame from the current world, once per update.
 ///
 /// It runs as the post-update `rendering` system, so gameplay has already
 /// written the components it reads. A world missing the frame resource or the
-/// asset store is not an error: the system returns and draws nothing.
+/// asset store is not an error; the system then returns and draws nothing.
 #[system(
     name = "rendering",
     run_phase = "post_project",
@@ -100,19 +102,24 @@ pub(crate) use pill_rendering_core::frame::consumed_component_names;
 pub fn rendering_system(
     mut frame: ResMut<RenderFrame>,
     assets: Res<AssetManager>,
-    manager: Res<RenderingManager>,
+    rendering_manager: Res<RenderingManager>,
     (
         time,
         surface_cameras,
         mut debug_draw,
         outlines,
-        mut pick_requests,
         mut ui_slot,
-        (mut preview_requests, ray_traced_shadows, ray_traced_reflections, editor_icons),
+        (ray_traced_shadows, ray_traced_reflections, editor_icons, mut snapshot_requests),
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
+    mut lights: (
+        Query<(Entity, &TransformComponent, &DirectionalLightComponent)>,
+        Query<&AmbientLightComponent>,
+    ),
 ) -> Result<(), SystemError> {
+    // Step 1: Return early when the world has no frame resource or no asset
+    // store.
     let Some(mut frame) = frame.get_mut() else {
         return Ok(());
     };
@@ -120,15 +127,16 @@ pub fn rendering_system(
         return Ok(());
     };
 
-    // The inputs the frame is built from, gathered from the world's resources
-    // into plain values before the builder runs.
+    // Step 2: Gather this frame's inputs from the world's resources into
+    // plain values before the builder runs.
     let inputs_zone = pill_core::profile_scope!("frame: gather inputs");
-    // The debug geometry systems drew, with the timed items aged by this
-    // frame's step. Empty while debug drawing is off, and when the world has no
-    // debug drawing resource. A world with no clock keeps the step the frame
-    // already carries.
+
+    // The debug geometry the systems drew. Items with a timed lifetime are aged
+    // by this frame's step, so a world with no clock keeps the step the frame
+    // already carries. Empty while debug drawing is off, and in a world with no
+    // debug drawing resource.
     let delta_seconds = time.get().map(|time| time.delta_seconds());
-    let debug = debug_draw
+    let debug_frame = debug_draw
         .get_mut()
         .map(|mut debug_draw| {
             debug_draw.collect_frame(delta_seconds.unwrap_or(frame.delta_seconds))
@@ -140,22 +148,17 @@ pub fn rendering_system(
         .get()
         .cloned()
         .unwrap_or_else(pill_renderer_api::editor::SelectionOutlines::default);
-    // Pick requests queued since the last frame. The renderer answers them
-    // after it draws.
-    let pick_requests = pick_requests
-        .get_mut()
-        .map(|mut requests| std::mem::take(&mut requests.pending))
-        .unwrap_or_default();
-    // Preview requests, taken the same way. The renderer draws at most one per
-    // frame, oldest first, and refuses the rest.
-    let preview_requests = preview_requests
+    // The snapshot requests an editor left in its resource, taken the same way.
+    // The renderer draws a pick snapshot in the frame it arrives, and at most
+    // one colour snapshot per frame.
+    let snapshot_requests = snapshot_requests
         .get_mut()
         .map(|mut requests| std::mem::take(&mut requests.pending))
         .unwrap_or_default();
     // The frame's UI comes from the world's only producer. A rebuilt painter
-    // starts with an empty texture map, while the producer, which outlives this
-    // image, has already sent every image once: ask for all of them again the
-    // first time this image finds a slot.
+    // starts with an empty texture map, while the producer outlives this image
+    // and has already sent every texture once. So the first frame of this image
+    // that finds a slot asks for all of them again.
     let ui = match ui_slot.get_mut() {
         Some(mut slot) => {
             if !UI_TEXTURES_REQUESTED.swap(true, Ordering::Relaxed) {
@@ -166,51 +169,76 @@ pub fn rendering_system(
         None => None,
     };
 
-    // The pipelines owners appended after every surface's chain. A world with
-    // no manager appends nothing, so the frame carries the chain alone.
-    let append_pipelines: Vec<pill_rendering::AppendPipeline> = manager
+    // Step 3: Gather the pipelines other owners appended and the world's
+    // lights.
+    //
+    // The pipelines other owners appended, which run after every surface's
+    // chain. A world with no rendering manager appends none, so the frame
+    // carries the chain alone.
+    let append_pipelines: Vec<pill_rendering::AppendPipeline> = rendering_manager
         .get()
-        .map(|manager| manager.append_pipelines().cloned().collect())
+        .map(|rendering_manager| rendering_manager.append_pipelines().cloned().collect())
         .unwrap_or_default();
     drop(inputs_zone);
 
+    // The world's lights, in entity order. A query returns components
+    // archetype by archetype rather than by entity id, so the rows are sorted
+    // here. The light block keeps the first four, and which four a scene
+    // declares must not depend on storage order.
+    let mut lights_with_ids: Vec<(u64, TransformComponent, DirectionalLightComponent)> = lights
+        .0
+        .iter_mut()
+        .map(|(entity, transform, light)| (entity.id(), *transform, *light))
+        .collect();
+    lights_with_ids.sort_unstable_by_key(|(id, _, _)| *id);
+    let directional_lights: Vec<(TransformComponent, DirectionalLightComponent)> = lights_with_ids
+        .into_iter()
+        .map(|(_, transform, light)| (transform, light))
+        .collect();
+    let ambient_lights: Vec<AmbientLightComponent> = lights.1.iter_mut().copied().collect();
+
+    // Step 4: Fill the frame through the shared builder, then set the switches
+    // and the icons it does not take as input.
     pill_rendering_core::frame::update_frame(
         &mut frame,
         pill_rendering_core::frame::FrameInput {
             assets,
-            pipeline: manager.get().and_then(|manager| manager.pipeline()),
+            pipeline: rendering_manager
+                .get()
+                .and_then(|rendering_manager| rendering_manager.pipeline()),
             append_pipelines: &append_pipelines,
             delta_seconds,
-            debug,
+            debug: debug_frame,
             outlines,
-            pick_requests,
-            preview_requests,
+            snapshot_requests,
             surface_cameras: surface_cameras.get(),
             ui,
+            directional_lights: &directional_lights,
+            ambient_lights: &ambient_lights,
         },
         cameras
             .iter_mut()
             .map(|(entity, transform, camera)| (entity, *camera, *transform)),
         drawables
             .iter_mut()
-            .map(|(entity, transform, renderer)| (entity, *transform, *renderer)),
+            .map(|(entity, transform, mesh_renderer)| (entity, *transform, *mesh_renderer)),
     );
     // Whether the game wants ray-traced shadows. A world that never inserts the
-    // switch takes its default, which is shadows traced; a renderer whose
-    // device cannot trace draws today's shading whatever the flag says.
+    // switch takes the default, which is shadows traced. A renderer whose
+    // device cannot trace draws its normal shading whatever the flag says.
     frame.ray_traced_shadows = ray_traced_shadows.get().map_or_else(
         || pill_renderer_api::RayTracedShadows::default().enabled,
         |switch| switch.enabled,
     );
     // Whether the game wants ray-traced reflections, read the same way and kept
-    // apart from the shadow flag: one pass can run without the other.
+    // apart from the shadow flag, because one pass can run without the other.
     frame.ray_traced_reflections = ray_traced_reflections.get().map_or_else(
         || pill_renderer_api::RayTracedReflections::default().enabled,
         |switch| switch.enabled,
     );
-    // The scene icons an editor published: the sheet every icon samples, and one
-    // quad per entity per surface. A world without the resource draws none, which
-    // is what a game's run looks like.
+    // The scene icons an editor published, which are the sheet every icon
+    // samples and one quad per entity per surface. A world without the resource
+    // draws none, which is what a game's run looks like.
     match editor_icons.get() {
         Some(icons) => {
             frame.icon_sheet = icons.sheet.clone();
@@ -234,7 +262,7 @@ mod tests {
 
     use pill_engine::Engine;
 
-    /// Builds an engine the rendering system can run in: the frame and the
+    /// Builds an engine the rendering system can run in. The frame and the
     /// asset store are inserted as resources, and the artifact entry point
     /// registers the declared `rendering` system.
     fn renderable_engine() -> Engine {
@@ -242,13 +270,17 @@ mod tests {
         engine.world_mut().insert_resource(RenderFrame::default());
         engine.world_mut().insert_resource(AssetManager::new());
         // The system is declared with `#[system]`, so it reaches the engine
-        // through the artifact entry point. `register` is the half a reload
-        // repeats, and it declares no system of its own.
-        let status = pill_engine::component_registry::run_artifact_registration(
+        // through the artifact entry point. That registration is what a reload
+        // repeats, and `register`, which runs last within it, declares no
+        // system of its own.
+        let registration_status = pill_engine::component_registry::run_artifact_registration(
             &mut engine,
             crate::register,
         );
-        assert_eq!(status, 0, "the renderer's registration reports success");
+        assert_eq!(
+            registration_status, 0,
+            "the renderer's registration reports success"
+        );
         engine
     }
 
@@ -257,8 +289,8 @@ mod tests {
     /// the plain data the slot carries.
     fn drawn_frame() -> RenderFrame {
         let mut frame = RenderFrame::default();
-        let mut list = pill_ui_frame::DrawList::new();
-        list.push_quad(
+        let mut draw_list = pill_ui_frame::DrawList::new();
+        draw_list.push_quad(
             pill_ui_frame::TextureId(1),
             pill_ui_frame::Rect::from_min_size(
                 pill_core::math::Vector2f::ZERO,
@@ -271,7 +303,7 @@ mod tests {
         frame.ui.draws.push(pill_ui_frame::UiDraw {
             surface: 0,
             scale_factor: 1.0,
-            list,
+            list: draw_list,
         });
         frame
     }
@@ -359,8 +391,8 @@ mod tests {
             "reflections default to traced on the frame"
         );
 
-        // An off switch reaches the frame, and leaves the shadow flag alone:
-        // the two passes are switched separately.
+        // An off switch reaches the frame and leaves the shadow flag alone,
+        // because the two passes are switched separately.
         engine
             .world_mut()
             .insert_resource(pill_renderer_api::RayTracedReflections { enabled: false });

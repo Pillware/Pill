@@ -8,14 +8,14 @@
 //!   handle to a removed value fails instead of reaching whatever value refills
 //!   its slot.
 //! - Provide [`define_slot_key!`] so a crate can stamp out its own handle types
-//!   over the shared machinery instead of reimplementing the check.
+//!   that share this check instead of writing it again.
 //!
 //! # Design
 //!
 //! Each slot stores the version it is at (its generation), and each handle
 //! carries the version its slot had when the handle was made. A lookup compares
 //! the two versions and reads a mismatch as "no value". That comparison is what
-//! turns an old handle into a miss once its slot is freed and reused.
+//! turns a handle made before a free into a miss once its slot is reused.
 //!
 //! [`SlotMap`] is generic over the key type, so one implementation serves every
 //! kind of resource a crate wants to address this way.
@@ -54,16 +54,16 @@ pub struct KeyData {
 ///
 /// Each implementation is a thin wrapper around a [`KeyData`], so a handle
 /// stays `Copy` and never borrows the value it names. The wrapper type is the
-/// only record of which map a handle belongs to: a map accepts just the key
+/// only record of which map a handle belongs to. A map accepts just the key
 /// type it was declared with.
 pub trait SlotKey: Copy + Eq {
     /// Builds a handle from a slot index and the version the slot must still
     /// have for the handle to work.
     ///
-    /// Handles are also built outside the map. A storage starts with stand-in
-    /// handles and replaces them as its real values are inserted, and a test
-    /// needs handles for slots it never fills. The map's own `insert` calls
-    /// this too.
+    /// Code outside the map builds handles too. A storage starts with stand-in
+    /// handles and swaps them for real ones as values arrive, and a test needs
+    /// a handle for a slot it never fills. The map's own `insert` calls this as
+    /// well.
     fn new(index: u32, version: NonZeroU32) -> Self;
 
     /// Returns the index and version the handle carries.
@@ -77,9 +77,9 @@ pub trait SlotKey: Copy + Eq {
 /// Defines a typed handle over [`KeyData`], with its constructor, its accessor
 /// and its [`SlotKey`] implementation.
 ///
-/// Every handle type a crate needs is the same wrapper; only the name and the
-/// map that accepts it differ. The macro writes the wrapper out so each
-/// resource does not get a hand-written copy of it.
+/// Every handle type a crate needs is the same wrapper, and only its name and
+/// the map that accepts it differ. The macro writes that wrapper out, so a
+/// resource does not need its own hand-written copy.
 ///
 /// # Examples
 ///
@@ -129,7 +129,7 @@ macro_rules! define_slot_key {
 /// value in it, if any.
 struct Slot<V> {
     version: NonZeroU32,
-    value: Option<V>,
+    stored_value: Option<V>,
 }
 
 // =============================================================================
@@ -144,7 +144,7 @@ struct Slot<V> {
 pub struct SlotMap<K, V> {
     slots: Vec<Slot<V>>,
     free_slot_indices: Vec<u32>,
-    marker: PhantomData<fn() -> K>,
+    key_type_marker: PhantomData<fn() -> K>,
 }
 
 impl<K: SlotKey, V> SlotMap<K, V> {
@@ -158,28 +158,28 @@ impl<K: SlotKey, V> SlotMap<K, V> {
         Self {
             slots: Vec::with_capacity(capacity),
             free_slot_indices: Vec::new(),
-            marker: PhantomData,
+            key_type_marker: PhantomData,
         }
     }
 
     /// Inserts a value and returns the handle that names it.
     ///
-    /// A freed slot is reused before the slot vector grows. It keeps the
+    /// A freed slot is reused before the slot vector grows. The slot keeps the
     /// version its removal gave it, so the new handle never equals the handle
     /// that freed the slot.
-    pub fn insert(&mut self, value: V) -> K {
+    pub fn insert(&mut self, stored_value: V) -> K {
         if let Some(slot_index) = self.free_slot_indices.pop() {
             let slot = &mut self.slots[slot_index as usize];
-            slot.value = Some(value);
+            slot.stored_value = Some(stored_value);
             return K::new(slot_index, slot.version);
         }
         let slot_index = self.slots.len() as u32;
-        let version = NonZeroU32::new(1).unwrap();
+        let initial_version = NonZeroU32::new(1).unwrap();
         self.slots.push(Slot {
-            version,
-            value: Some(value),
+            version: initial_version,
+            stored_value: Some(stored_value),
         });
-        K::new(slot_index, version)
+        K::new(slot_index, initial_version)
     }
 
     /// Returns the value a handle names, or `None` if the handle is stale.
@@ -190,7 +190,7 @@ impl<K: SlotKey, V> SlotMap<K, V> {
         let key_data = key.data();
         let slot = self.slots.get(key_data.index as usize)?;
         (slot.version == key_data.version)
-            .then_some(slot.value.as_ref())
+            .then_some(slot.stored_value.as_ref())
             .flatten()
     }
 
@@ -202,7 +202,7 @@ impl<K: SlotKey, V> SlotMap<K, V> {
         let key_data = key.data();
         let slot = self.slots.get_mut(key_data.index as usize)?;
         (slot.version == key_data.version)
-            .then_some(slot.value.as_mut())
+            .then_some(slot.stored_value.as_mut())
             .flatten()
     }
 
@@ -210,16 +210,16 @@ impl<K: SlotKey, V> SlotMap<K, V> {
     ///
     /// The slot is freed for reuse with a higher version, so a handle kept from
     /// before the removal can never name whatever value refills the slot. When
-    /// the next version would reach its maximum, the slot is never reused
-    /// instead of wrapping around to a low number, because a wrapped version
-    /// would make handles from before the last few removals valid again.
+    /// the next version would reach its maximum, the slot is left unused
+    /// instead of wrapping back to a low number, because wrapped versions would
+    /// make handles from the last few removals valid again.
     pub fn remove(&mut self, key: K) -> Option<V> {
         let key_data = key.data();
         let slot = self.slots.get_mut(key_data.index as usize)?;
         if slot.version != key_data.version {
             return None;
         }
-        let removed_value = slot.value.take()?;
+        let removed_value = slot.stored_value.take()?;
         let next_version = slot.version.get().saturating_add(1);
         slot.version = NonZeroU32::new(next_version).unwrap();
         if next_version < u32::MAX {

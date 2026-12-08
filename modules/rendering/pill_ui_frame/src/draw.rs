@@ -6,23 +6,23 @@
 //!   indices and the commands that use them (clip changes and draws), plus the
 //!   values those commands carry ([`UiVertex`], [`Color`], [`Rect`],
 //!   [`TextureId`]).
-//! - Batches consecutive quads that share a texture and no clip change into
-//!   one command, so a run of glyph quads is one draw.
+//! - Joins consecutive quads that share a texture and have no clip change
+//!   between them into one command, so a run of glyph quads becomes one draw.
 //!
 //! # Design
 //!
-//! The list only grows while a frame is built; the owner clears it before
-//! building the next frame. Positions are logical pixels with the origin at the
-//! UI's top-left corner and y growing down. The backend applies the monitor's
-//! scale factor when it draws.
+//! The list only grows while a frame is built. The owner clears it before it
+//! builds the next frame. Positions are logical pixels, with the origin at the
+//! UI's top-left corner and y growing down. The backend multiplies them by the
+//! monitor's scale factor when it draws.
 //!
 //! Clips nest. The backend intersects each [`DrawList::push_clip`] rectangle
-//! with the clip already in force, and every draw between a push and its
-//! matching [`DrawList::pop_clip`] is clipped to the result.
+//! with the clip already in force. Every draw between a push and its matching
+//! [`DrawList::pop_clip`] is clipped to that result.
 //!
-//! Every draw samples a texture that the producer put in the frame's texture
-//! set. A solid fill samples a white texel in one of those textures, because
-//! the format has no separate fill command.
+//! Every draw samples a texture that the UI code put in the frame's texture
+//! set. A solid fill samples a white texel, because a draw command can only
+//! sample a texture and has no separate fill mode.
 
 // External crates
 use pill_core::math::Vector2f;
@@ -33,8 +33,8 @@ use pill_core::math::Vector2f;
 
 /// A colour in sRGB. Each channel is an `f32` in `0.0..=1.0`.
 ///
-/// Alpha is straight, not premultiplied: it is stored on its own and is not
-/// multiplied into the colour channels.
+/// Alpha is straight, which means it is stored on its own and is not
+/// multiplied into the colour channels first.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Color {
     /// Red channel.
@@ -87,7 +87,7 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// A rectangle from its two corners, whatever their order.
+    /// A rectangle from its two corners, given in either order.
     pub fn new(min: Vector2f, max: Vector2f) -> Rect {
         Rect {
             min: Vector2f::new(min.x.min(max.x), min.y.min(max.y)),
@@ -115,27 +115,36 @@ impl Rect {
 
     /// The overlap of two rectangles, or `None` when they do not overlap.
     pub fn intersection(&self, other: &Rect) -> Option<Rect> {
-        let min = Vector2f::new(self.min.x.max(other.min.x), self.min.y.max(other.min.y));
-        let max = Vector2f::new(self.max.x.min(other.max.x), self.max.y.min(other.max.y));
-        (min.x <= max.x && min.y <= max.y).then_some(Rect { min, max })
+        let intersection_min =
+            Vector2f::new(self.min.x.max(other.min.x), self.min.y.max(other.min.y));
+        let intersection_max =
+            Vector2f::new(self.max.x.min(other.max.x), self.max.y.min(other.max.y));
+        (intersection_min.x <= intersection_max.x && intersection_min.y <= intersection_max.y)
+            .then_some(Rect {
+                min: intersection_min,
+                max: intersection_max,
+            })
     }
 }
 
 // =============================================================================
-// Texture and vertex types
+// TextureId
 // =============================================================================
 
 /// Identifies the texture a draw samples.
 ///
-/// The number is the one the producer gave the texture in the frame's texture
-/// set.
+/// The same number names the texture in the frame's texture set.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(pub u64);
 
+// =============================================================================
+// UiVertex
+// =============================================================================
+
 /// One vertex of a UI triangle.
 ///
-/// `position` is in logical pixels, `uv` is a texture coordinate in
-/// `0.0..=1.0`, and `color` is multiplied into the sampled texel.
+/// `position` is in logical pixels, and `uv` is a texture coordinate in
+/// `0.0..=1.0`. `color` is multiplied into the sampled texel.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct UiVertex {
     /// Position in logical pixels, y down.
@@ -146,12 +155,16 @@ pub struct UiVertex {
     pub color: Color,
 }
 
-/// One entry in a [`DrawList`]'s command stream: open a clip, close a clip, or
-/// draw an index range from one texture.
+// =============================================================================
+// DrawCommand
+// =============================================================================
+
+/// One entry in a [`DrawList`]'s command stream. It opens a clip, closes a
+/// clip, or draws an index range from one texture.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawCommand {
-    /// Clips every draw after this one to `rect`, intersected with the clip
-    /// already in force.
+    /// Clips every draw after this one to `rect`. The backend also keeps the
+    /// clip that is already active, so a draw is clipped to the overlap.
     PushClip(Rect),
     /// Return to the clip that was active before the matching push.
     PopClip,
@@ -170,20 +183,21 @@ pub enum DrawCommand {
 // DrawList
 // =============================================================================
 
-/// Everything one frame of UI asks a backend to draw.
+/// Everything one surface's UI asks a backend to draw in one frame.
 ///
 /// It holds the vertices, the indices and the commands that use them, in
 /// submission order. The owner clears and rebuilds it every frame. The list
 /// owns no GPU resources and is plain data any backend can read.
 #[derive(Clone, Debug, Default)]
 pub struct DrawList {
-    /// The frame's vertices, referenced by index.
+    /// The list's vertices, referenced by index.
     pub vertices: Vec<UiVertex>,
-    /// The frame's indices, in draw order.
+    /// The list's indices, in draw order.
     pub indices: Vec<u32>,
     /// Clip changes and draws, in submission order.
     pub commands: Vec<DrawCommand>,
-    /// The number of clips that are currently open, which keeps pushes and pops balanced.
+    /// The number of clips that are open now. A pop checks it, so an extra pop
+    /// is caught in debug builds.
     clip_depth: u32,
 }
 
@@ -193,7 +207,8 @@ impl DrawList {
         DrawList::default()
     }
 
-    /// Returns `true` when nothing would be drawn, which means no vertices and no commands.
+    /// Returns `true` when there are no vertices and no commands, so nothing
+    /// would be drawn.
     pub fn is_empty(&self) -> bool {
         self.vertices.is_empty() && self.commands.is_empty()
     }
@@ -206,10 +221,11 @@ impl DrawList {
         self.clip_depth = 0;
     }
 
-    /// Clip every following draw to `rect` until the matching
+    /// Clips every following draw to `rect` until the matching
     /// [`Self::pop_clip`].
     ///
-    /// The backend intersects this with whatever clip is already active.
+    /// Clips nest, and the backend intersects this one with the clip that is
+    /// already active.
     pub fn push_clip(&mut self, rect: Rect) {
         self.clip_depth += 1;
         self.commands.push(DrawCommand::PushClip(rect));
@@ -228,12 +244,13 @@ impl DrawList {
         self.commands.push(DrawCommand::PopClip);
     }
 
-    /// Appends a rectangle that samples the part of `texture_id` between
-    /// `uv_min` and `uv_max`.
+    /// Appends a rectangle that samples the part of the texture `texture_id`
+    /// names between `uv_min` and `uv_max`.
     ///
-    /// The vertices go in top-left, top-right, bottom-right, bottom-left
-    /// order, so `uv_min` is on the rectangle's top-left corner and `uv_max` on
-    /// its bottom-right one, whatever the texture's orientation.
+    /// The four vertices are added in top-left, top-right, bottom-right,
+    /// bottom-left order. `uv_min` therefore sits on the rectangle's top-left
+    /// corner and `uv_max` on its bottom-right corner, whichever way the
+    /// texture itself is stored.
     pub fn push_quad(
         &mut self,
         texture_id: TextureId,
@@ -242,14 +259,16 @@ impl DrawList {
         uv_max: Vector2f,
         color: Color,
     ) {
-        let base = self.vertices.len() as u32;
-        let corners = [
+        // Step 1: Add the four corner vertices, in top-left, top-right,
+        // bottom-right, bottom-left order.
+        let base_vertex_index = self.vertices.len() as u32;
+        let corner_positions_and_uvs = [
             (rect.min.x, rect.min.y, uv_min.x, uv_min.y),
             (rect.max.x, rect.min.y, uv_max.x, uv_min.y),
             (rect.max.x, rect.max.y, uv_max.x, uv_max.y),
             (rect.min.x, rect.max.y, uv_min.x, uv_max.y),
         ];
-        for (x, y, u, v) in corners {
+        for (x, y, u, v) in corner_positions_and_uvs {
             self.vertices.push(UiVertex {
                 position: Vector2f::new(x, y),
                 uv: Vector2f::new(u, v),
@@ -257,14 +276,24 @@ impl DrawList {
             });
         }
 
+        // Step 2: Add the six indices of the quad's two triangles.
         let first_index = self.indices.len() as u32;
-        self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.indices.extend_from_slice(&[
+            base_vertex_index,
+            base_vertex_index + 1,
+            base_vertex_index + 2,
+            base_vertex_index,
+            base_vertex_index + 2,
+            base_vertex_index + 3,
+        ]);
+
+        // Step 3: Record the draw for those six indices, or extend the draw
+        // command before it.
         self.append_draw(texture_id, first_index, 6);
     }
 
     /// Extends the previous draw command when it samples the same texture and
-    /// the new indices follow the old ones directly. Otherwise it starts a new
+    /// the new indices start where the old ones end. Otherwise it starts a new
     /// draw command.
     fn append_draw(&mut self, texture_id: TextureId, first_index: u32, index_count: u32) {
         if let Some(DrawCommand::Draw {
@@ -303,9 +332,9 @@ mod tests {
         )
     }
 
-    /// Pushes one quad onto `list` that samples the whole texture, in white.
-    fn push_white_quad(list: &mut DrawList, texture_id: u64, rect: Rect) {
-        list.push_quad(
+    /// Pushes one white quad onto `draw_list` that samples the whole texture.
+    fn push_white_quad(draw_list: &mut DrawList, texture_id: u64, rect: Rect) {
+        draw_list.push_quad(
             TextureId(texture_id),
             rect,
             Vector2f::ZERO,
@@ -316,30 +345,30 @@ mod tests {
 
     #[test]
     fn a_quad_adds_four_vertices_and_six_indices() {
-        let mut list = DrawList::new();
-        push_white_quad(&mut list, 1, quad_rect(0.0, 0.0, 10.0));
-        assert_eq!(list.vertices.len(), 4);
-        assert_eq!(list.indices, [0, 1, 2, 0, 2, 3]);
-        assert_eq!(list.vertices[2].uv, Vector2f::new(1.0, 1.0));
+        let mut draw_list = DrawList::new();
+        push_white_quad(&mut draw_list, 1, quad_rect(0.0, 0.0, 10.0));
+        assert_eq!(draw_list.vertices.len(), 4);
+        assert_eq!(draw_list.indices, [0, 1, 2, 0, 2, 3]);
+        assert_eq!(draw_list.vertices[2].uv, Vector2f::new(1.0, 1.0));
         assert_eq!(
-            list.commands,
+            draw_list.commands,
             [DrawCommand::Draw {
                 texture: TextureId(1),
                 first_index: 0,
                 index_count: 6,
             }]
         );
-        assert!(!list.is_empty());
+        assert!(!draw_list.is_empty());
     }
 
     #[test]
     fn consecutive_quads_of_one_texture_share_a_command() {
-        let mut list = DrawList::new();
-        push_white_quad(&mut list, 3, quad_rect(0.0, 0.0, 8.0));
-        push_white_quad(&mut list, 3, quad_rect(8.0, 0.0, 8.0));
-        assert_eq!(list.vertices.len(), 8);
+        let mut draw_list = DrawList::new();
+        push_white_quad(&mut draw_list, 3, quad_rect(0.0, 0.0, 8.0));
+        push_white_quad(&mut draw_list, 3, quad_rect(8.0, 0.0, 8.0));
+        assert_eq!(draw_list.vertices.len(), 8);
         assert_eq!(
-            list.commands,
+            draw_list.commands,
             [DrawCommand::Draw {
                 texture: TextureId(3),
                 first_index: 0,
@@ -350,15 +379,15 @@ mod tests {
 
     #[test]
     fn a_texture_change_or_a_clip_change_starts_a_new_command() {
-        let mut list = DrawList::new();
-        push_white_quad(&mut list, 1, quad_rect(0.0, 0.0, 8.0));
-        push_white_quad(&mut list, 7, quad_rect(8.0, 0.0, 8.0));
-        list.push_clip(quad_rect(0.0, 0.0, 100.0));
-        push_white_quad(&mut list, 7, quad_rect(16.0, 0.0, 8.0));
-        assert_eq!(list.commands.len(), 4);
-        assert!(matches!(list.commands[2], DrawCommand::PushClip(_)));
+        let mut draw_list = DrawList::new();
+        push_white_quad(&mut draw_list, 1, quad_rect(0.0, 0.0, 8.0));
+        push_white_quad(&mut draw_list, 7, quad_rect(8.0, 0.0, 8.0));
+        draw_list.push_clip(quad_rect(0.0, 0.0, 100.0));
+        push_white_quad(&mut draw_list, 7, quad_rect(16.0, 0.0, 8.0));
+        assert_eq!(draw_list.commands.len(), 4);
+        assert!(matches!(draw_list.commands[2], DrawCommand::PushClip(_)));
         assert!(matches!(
-            list.commands[3],
+            draw_list.commands[3],
             DrawCommand::Draw {
                 first_index: 12,
                 index_count: 6,
@@ -369,32 +398,33 @@ mod tests {
 
     #[test]
     fn clip_pushes_and_pops_stay_balanced_across_clear() {
-        let mut list = DrawList::new();
-        list.push_clip(quad_rect(0.0, 0.0, 10.0));
-        list.pop_clip();
-        list.clear();
-        assert!(list.is_empty());
-        assert_eq!(list.commands.len(), 0);
-        // After `clear`, a new frame can push a clip again without the debug assertion failing.
-        list.push_clip(quad_rect(0.0, 0.0, 10.0));
-        list.pop_clip();
+        let mut draw_list = DrawList::new();
+        draw_list.push_clip(quad_rect(0.0, 0.0, 10.0));
+        draw_list.pop_clip();
+        draw_list.clear();
+        assert!(draw_list.is_empty());
+        assert_eq!(draw_list.commands.len(), 0);
+        // `clear` resets the clip depth, so a new frame can push a clip
+        // without the debug assertion failing.
+        draw_list.push_clip(quad_rect(0.0, 0.0, 10.0));
+        draw_list.pop_clip();
     }
 
     #[test]
     fn rectangles_normalize_and_intersect() {
-        let rect = Rect::new(Vector2f::new(10.0, 10.0), Vector2f::new(0.0, 0.0));
-        assert_eq!(rect.min, Vector2f::ZERO);
-        assert_eq!(rect.max, Vector2f::new(10.0, 10.0));
+        let normalized_rect = Rect::new(Vector2f::new(10.0, 10.0), Vector2f::new(0.0, 0.0));
+        assert_eq!(normalized_rect.min, Vector2f::ZERO);
+        assert_eq!(normalized_rect.max, Vector2f::new(10.0, 10.0));
 
-        let other = Rect::from_min_size(Vector2f::new(5.0, 5.0), Vector2f::new(10.0, 10.0));
+        let overlap = Rect::from_min_size(Vector2f::new(5.0, 5.0), Vector2f::new(10.0, 10.0));
         assert_eq!(
-            rect.intersection(&other),
+            normalized_rect.intersection(&overlap),
             Some(Rect::from_min_size(
                 Vector2f::new(5.0, 5.0),
                 Vector2f::new(5.0, 5.0)
             ))
         );
         let apart = Rect::from_min_size(Vector2f::new(50.0, 50.0), Vector2f::new(1.0, 1.0));
-        assert_eq!(rect.intersection(&apart), None);
+        assert_eq!(normalized_rect.intersection(&apart), None);
     }
 }

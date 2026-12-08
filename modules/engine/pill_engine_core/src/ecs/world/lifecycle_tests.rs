@@ -1,23 +1,32 @@
-//! Unit tests for the script lifecycle passes: `on_create` and `on_start`.
+//! Unit tests for the script lifecycle: `on_create`, `on_start`, `on_stop` and
+//! `on_destroy`.
 //!
 //! # Responsibilities
 //!
 //! - Show that Play tells every script it started existing and then started
 //!   running, in that order and before its first `on_update`.
-//! - Show that a script added later is told at the next dispatch point, still
-//!   before its first update.
-//! - Show that an entry for a script that no longer carries the component is
-//!   dropped, that edit mode tells only the scripts that opted in and never
-//!   starts one, and that a re-registration repeats neither `on_create` nor
+//! - Show that a script added later is told in the next frame, still before its
+//!   first update.
+//! - Show that a script whose component is gone before the passes run hears
+//!   nothing, and that registering a type again repeats neither `on_create` nor
 //!   `on_start`.
-//! - Show that two types are told in their declared `on_create` order.
+//! - Show that edit mode tells only the scripts that opted in, and starts none.
+//! - Show that `on_create` keeps its declared order, whatever order the types
+//!   were registered in.
+//! - Show that a removal stops a running script before it is destroyed, and
+//!   that destroying an entity tells every script on it.
+//! - Show that a command a lifecycle method queues during a removal waits for
+//!   the next flush.
+//! - Show that each change origin reports its own cause.
+//! - Show that stopping play stops and destroys the play copy before the
+//!   restored edit world is told its scripts exist again.
 //!
 //! # Design
 //!
 //! Every lifecycle method appends a line to a component on an entity of its
-//! own, so the order of the lines is the observation. A component is used
-//! rather than a shared static so two tests running at the same time cannot see
-//! each other's entries.
+//! own, so the order of those lines is what a test checks. A component is used
+//! instead of a shared static so two tests running at the same time cannot see
+//! each other's lines.
 
 // Standard library
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,15 +51,15 @@ use crate::world::{ChangeOrigin, World};
 #[derive(Debug, Default, Clone)]
 struct LifecycleLog {
     /// One line per lifecycle method call, in the order they happened.
-    entries: Vec<String>,
+    recorded_lines: Vec<String>,
 }
 
 impl Component for LifecycleLog {}
 
-/// Appends `entry` to the log the script holds a handle to.
-fn record(log_entity: Entity, script_context: &mut ScriptContext, entry: String) {
+/// Appends `recorded_line` to the log on the entity the script names.
+fn record(log_entity: Entity, script_context: &mut ScriptContext, recorded_line: String) {
     if let Some(log) = script_context.get_component_mut::<LifecycleLog>(log_entity) {
-        log.entries.push(entry);
+        log.recorded_lines.push(recorded_line);
     }
 }
 
@@ -219,14 +228,16 @@ impl ScriptComponent for LateCreateScript {
     }
 }
 
-/// Builds an engine that holds one log entity, and returns it with the entity.
+/// Builds an engine that holds one log entity and returns the engine with that
+/// entity.
 fn engine_with_log() -> (Engine, Entity) {
     let mut engine = Engine::new();
     let world = engine.world_mut();
     world.register_component::<LifecycleLog>();
     world.record_component_clone::<LifecycleLog>();
-    // A play session copies a component only when its clone function was
-    // recorded, which the component derive does for a `Clone` type. The
+    // Play can copy a component only when it has a way to copy it: either a
+    // recorded clone function, or raw bytes when every field is plain data.
+    // The derive records the clone function for a `Clone` type, and these
     // fixtures are declared by hand, so they record it by hand.
     world.record_component_clone::<RecordingScript>();
     world.record_component_clone::<EditModeRecordingScript>();
@@ -245,11 +256,11 @@ fn engine_with_log() -> (Engine, Entity) {
 }
 
 /// Returns the lines the log has recorded so far.
-fn entries(world: &World, log_entity: Entity) -> Vec<String> {
+fn read_recorded_lines(world: &World, log_entity: Entity) -> Vec<String> {
     world
         .get_component::<LifecycleLog>(log_entity)
         .expect("the log is on its entity")
-        .entries
+        .recorded_lines
         .clone()
 }
 
@@ -276,24 +287,24 @@ fn play_tells_every_script_it_started_existing_and_running() {
         .add_component(entity, RecordingScript { log_entity })
         .expect("the script attaches");
 
-    // Editing tells a script that did not opt in nothing.
+    // While the editor edits, a script that did not opt in hears nothing.
     engine.process_frame().expect("the frame runs");
     assert!(
-        entries(engine.world(), log_entity).is_empty(),
+        read_recorded_lines(engine.world(), log_entity).is_empty(),
         "a plain script hears nothing while the editor edits"
     );
 
     engine.enter_play().expect("the world copies");
     engine.process_frame().expect("the frame runs");
     assert_eq!(
-        entries(engine.world(), log_entity),
+        read_recorded_lines(engine.world(), log_entity),
         ["create:PlayStarted:Playing", "start:PlayEntered", "update"],
         "play creates, then starts, then updates"
     );
 }
 
-/// A script added during play is told at the next dispatch point, before it is
-/// ever updated.
+/// A script added during play is told in the next frame, before it is ever
+/// updated.
 #[test]
 fn a_script_added_during_play_is_told_before_its_first_update() {
     let (mut engine, _play_log) = engine_with_log();
@@ -312,7 +323,7 @@ fn a_script_added_during_play_is_told_before_its_first_update() {
         .world_mut()
         .add_component(late_log, LifecycleLog::default())
         .expect("the late log attaches");
-    let late = engine
+    let late_script_entity = engine
         .world_mut()
         .create_entity()
         .build()
@@ -320,7 +331,7 @@ fn a_script_added_during_play_is_told_before_its_first_update() {
     engine
         .world_mut()
         .add_component(
-            late,
+            late_script_entity,
             RecordingScript {
                 log_entity: late_log,
             },
@@ -330,7 +341,7 @@ fn a_script_added_during_play_is_told_before_its_first_update() {
     engine.process_frame().expect("the frame runs");
 
     assert_eq!(
-        entries(engine.world(), late_log),
+        read_recorded_lines(engine.world(), late_log),
         [
             "create:Spawned:Playing",
             "start:SpawnedDuringPlay",
@@ -340,8 +351,8 @@ fn a_script_added_during_play_is_told_before_its_first_update() {
     );
 }
 
-/// A script that loses its component before the passes run is skipped instead
-/// of resurrected.
+/// A script whose component is removed before the passes run is skipped
+/// instead of brought back.
 #[test]
 fn a_script_removed_before_the_pass_never_hears_about_it() {
     let (mut engine, log_entity) = engine_with_log();
@@ -366,12 +377,12 @@ fn a_script_removed_before_the_pass_never_hears_about_it() {
     engine.process_frame().expect("the frame runs");
 
     assert!(
-        entries(engine.world(), log_entity).is_empty(),
+        read_recorded_lines(engine.world(), log_entity).is_empty(),
         "an entry whose component is gone is dropped"
     );
 }
 
-/// Re-registering a script type - what a reload does - repeats neither
+/// Registering a script type a second time, as a reload does, repeats neither
 /// `on_create` nor `on_start`.
 #[test]
 fn a_re_registration_repeats_neither_create_nor_start() {
@@ -391,7 +402,7 @@ fn a_re_registration_repeats_neither_create_nor_start() {
     engine.enter_play().expect("the world copies");
     engine.process_frame().expect("the frame runs");
     assert_eq!(
-        entries(engine.world(), log_entity).len(),
+        read_recorded_lines(engine.world(), log_entity).len(),
         3,
         "play created, started and updated the script once"
     );
@@ -402,7 +413,7 @@ fn a_re_registration_repeats_neither_create_nor_start() {
     engine.process_frame().expect("the frame runs");
 
     assert_eq!(
-        entries(engine.world(), log_entity),
+        read_recorded_lines(engine.world(), log_entity),
         [
             "create:PlayStarted:Playing",
             "start:PlayEntered",
@@ -439,7 +450,7 @@ fn an_edit_mode_script_is_told_it_was_created_without_starting() {
     engine.process_frame().expect("the frame runs");
 
     assert_eq!(
-        entries(engine.world(), log_entity),
+        read_recorded_lines(engine.world(), log_entity),
         ["create:Spawned:Editing", "update"],
         "edit mode creates the opted-in script and starts nothing"
     );
@@ -449,8 +460,8 @@ fn an_edit_mode_script_is_told_it_was_created_without_starting() {
 // Order
 // =============================================================================
 
-/// Both start-side passes follow their own order values, whatever order the
-/// types were registered in.
+/// `on_create` runs in its declared order, whatever order the types were
+/// registered in, and every `on_start` follows every `on_create`.
 #[test]
 fn the_create_and_start_passes_follow_their_own_orders() {
     let (mut engine, log_entity) = engine_with_log();
@@ -469,7 +480,7 @@ fn the_create_and_start_passes_follow_their_own_orders() {
     engine.process_frame().expect("the frame runs");
 
     assert_eq!(
-        entries(engine.world(), log_entity),
+        read_recorded_lines(engine.world(), log_entity),
         ["early", "late", "early start", "late start"],
         "on_create runs before any on_start, each in its own declared order"
     );
@@ -479,8 +490,8 @@ fn the_create_and_start_passes_follow_their_own_orders() {
 // Removal
 // =============================================================================
 
-/// A script that queues a new entity from its own destruction, so a test can
-/// see where a lifecycle method's commands go.
+/// A script that queues a new entity while it is being destroyed, so a test can
+/// see where a lifecycle method's commands end up.
 #[derive(Debug, Clone)]
 struct SpawningDestroyScript;
 
@@ -521,16 +532,16 @@ fn a_removal_during_play_stops_the_script_then_destroys_it() {
         .execute_queued_commands(engine.world_mut(), true)
         .expect("the removal applies");
 
-    let recorded = entries(engine.world(), log_entity);
+    let recorded_lines = read_recorded_lines(engine.world(), log_entity);
     assert_eq!(
-        &recorded[3..],
+        &recorded_lines[3..],
         ["stop:Removed", "destroy:Despawned"],
         "a running script stops before it is destroyed"
     );
 }
 
-/// A script removed while the editor edits is destroyed without a stop: it was
-/// never running.
+/// A script removed while the editor edits is destroyed without a stop,
+/// because it never started running.
 #[test]
 fn a_removal_while_editing_destroys_without_stopping() {
     let (mut engine, log_entity) = engine_with_log();
@@ -555,16 +566,15 @@ fn a_removal_while_editing_destroys_without_stopping() {
         .execute_queued_commands(engine.world_mut(), true)
         .expect("the removal applies");
 
-    let recorded = entries(engine.world(), log_entity);
+    let recorded_lines = read_recorded_lines(engine.world(), log_entity);
     assert_eq!(
-        &recorded[2..],
+        &recorded_lines[2..],
         ["destroy:Despawned"],
         "an edit-mode script never started, so it only hears about the destroy"
     );
 }
 
-/// Destroying an entity tells every script on it, and destroying the entity
-/// twice reports the second one instead of calling the lifecycle methods again.
+/// Destroying an entity tells every script on it.
 #[test]
 fn destroying_an_entity_tells_every_script_on_it() {
     let (mut engine, first_log) = engine_with_log();
@@ -605,14 +615,14 @@ fn destroying_an_entity_tells_every_script_on_it() {
         .expect("the destroy applies");
 
     assert_eq!(
-        entries(engine.world(), first_log)
+        read_recorded_lines(engine.world(), first_log)
             .last()
             .map(String::as_str),
         Some("destroy:Despawned"),
         "the first script hears about the destroy"
     );
     assert_eq!(
-        entries(engine.world(), second_log)
+        read_recorded_lines(engine.world(), second_log)
             .last()
             .map(String::as_str),
         Some("destroy:Despawned"),
@@ -620,8 +630,8 @@ fn destroying_an_entity_tells_every_script_on_it() {
     );
 }
 
-/// A lifecycle method that queues during a removal does not run its own
-/// commands inside the removal; they wait for the next flush.
+/// Commands a lifecycle method queues during a removal do not run inside the
+/// removal. They wait for the next flush.
 #[test]
 fn a_lifecycle_method_that_queues_during_a_removal_waits_for_the_next_flush() {
     let (mut engine, _log) = engine_with_log();
@@ -651,7 +661,7 @@ fn a_lifecycle_method_that_queues_during_a_removal_waits_for_the_next_flush() {
             .is_none(),
         "the component is gone before the command `on_destroy` queued runs"
     );
-    let entities_after_removal = engine.world().entity_count();
+    let entity_count_after_removal = engine.world().entity_count();
     assert!(
         !commands.is_empty(),
         "the command `on_destroy` queued waits for the next flush"
@@ -662,7 +672,7 @@ fn a_lifecycle_method_that_queues_during_a_removal_waits_for_the_next_flush() {
     assert!(commands.is_empty(), "the second flush drains the queue");
     assert_eq!(
         engine.world().entity_count(),
-        entities_after_removal + 1,
+        entity_count_after_removal + 1,
         "the entity `on_destroy` queued exists after the flush"
     );
 }
@@ -671,9 +681,9 @@ fn a_lifecycle_method_that_queues_during_a_removal_waits_for_the_next_flush() {
 // Change origins
 // =============================================================================
 
-/// Adds an edit-mode recording script under `origin` and returns the engine and
-/// the log entity, already advanced one editing frame.
-fn attach_under_origin(origin: ChangeOrigin) -> (Engine, Entity) {
+/// Adds an edit-mode recording script under `change_origin` and returns the
+/// engine and the log entity, already advanced one editing frame.
+fn attach_under_origin(change_origin: ChangeOrigin) -> (Engine, Entity) {
     let (mut engine, log_entity) = engine_with_log();
     engine.set_run_mode(RunMode::Editing);
     engine
@@ -686,7 +696,7 @@ fn attach_under_origin(origin: ChangeOrigin) -> (Engine, Entity) {
         .expect("the entity builds");
     engine
         .world_mut()
-        .with_change_origin(origin, |world| {
+        .with_change_origin(change_origin, |world| {
             world.add_component(entity, EditModeRecordingScript { log_entity })
         })
         .expect("the script attaches");
@@ -700,7 +710,7 @@ fn an_authored_attachment_reports_authored() {
     let (engine, log_entity) = attach_under_origin(ChangeOrigin::Authoring);
 
     assert_eq!(
-        entries(engine.world(), log_entity),
+        read_recorded_lines(engine.world(), log_entity),
         ["create:Authored:Editing", "update"],
         "the editor's change says it was authored"
     );
@@ -712,7 +722,7 @@ fn a_restored_attachment_reports_history_restored() {
     let (engine, log_entity) = attach_under_origin(ChangeOrigin::HistoryRestore);
 
     assert_eq!(
-        entries(engine.world(), log_entity),
+        read_recorded_lines(engine.world(), log_entity),
         ["create:HistoryRestored:Editing", "update"],
         "an undo says the history restored the component"
     );
@@ -724,14 +734,14 @@ fn a_scene_load_attachment_reports_scene_loaded() {
     let (engine, log_entity) = attach_under_origin(ChangeOrigin::SceneLoad);
 
     assert_eq!(
-        entries(engine.world(), log_entity),
+        read_recorded_lines(engine.world(), log_entity),
         ["create:SceneLoaded:Editing", "update"],
         "a scene load says the scene provided the component"
     );
 }
 
-/// The origin a scope sets is put back when the scope ends, however the scopes
-/// are nested.
+/// The origin a scope sets is put back when the scope ends, even when the
+/// scopes are nested.
 #[test]
 fn a_change_origin_scope_restores_the_previous_origin() {
     let mut world = World::new();
@@ -761,7 +771,7 @@ fn a_change_origin_scope_restores_the_previous_origin() {
 // =============================================================================
 
 /// A script whose stop and destroy calls a test counts outside the world, so
-/// the report survives the restore that discards its component.
+/// the counts survive the restore that discards its component.
 #[derive(Debug, Clone)]
 struct StopProbeScript {
     /// The entity holding the log its create lines go to.
@@ -803,12 +813,13 @@ static STOP_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// How many times [`StopProbeScript`] was destroyed.
 static DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-/// Stopping play stops every running script and reports the play copy
-/// destroyed, then tells the restored edit world it exists again.
+/// Stopping play stops every running script and tells the play copy it is being
+/// destroyed. The next frame tells the restored edit world that its script
+/// exists again.
 ///
-/// The stop and destroy calls are counted in statics rather than in the log
-/// component, because the play world's components are the ones the restore
-/// throws away: nothing a play-world component records can be read afterwards.
+/// The stop and destroy calls are counted in statics instead of in the log
+/// component, because the restore throws the play world's components away.
+/// Nothing written into a play-world component can be read afterwards.
 #[test]
 fn stopping_play_reports_stop_destroy_and_the_restore() {
     let (mut engine, log_entity) = engine_with_log();
@@ -845,7 +856,7 @@ fn stopping_play_reports_stop_destroy_and_the_restore() {
 
     engine.process_frame().expect("the edit frame runs again");
     assert_eq!(
-        entries(engine.world(), log_entity),
+        read_recorded_lines(engine.world(), log_entity),
         ["create:PlayStopRestored:Editing"],
         "the restored edit world tells its script it exists again"
     );

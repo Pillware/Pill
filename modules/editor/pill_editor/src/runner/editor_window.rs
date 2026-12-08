@@ -2,10 +2,10 @@
 //!
 //! # Responsibilities
 //!
-//! - Hold the state one editor frame reads and writes: the main window and
-//!   the editor's GPU device, the host (which owns the project, the world and
-//!   the shell session), the scene views and popout windows, the cameras, the
-//!   gizmo drag in flight, and the caches the frame keeps.
+//! - Hold the state one editor frame reads and writes. That is the main window
+//!   and the editor's GPU device, the host (which owns the project, the world
+//!   and the shell session), the scene views and popout windows, the cameras,
+//!   any drag in progress, and the caches the frame keeps.
 //! - Create all of it in [`EditorWindow::open`]: the device, the overlay, the
 //!   game window, the host with its modules, and the scene views.
 //!
@@ -33,23 +33,25 @@ use super::splash_window::{
 
 /// The editor's window, its host, and everything the frame loop owns.
 pub(super) struct EditorWindow {
-    /// The main window: the editor's own window, and the game view's primary
-    /// surface only when the game window could not be created. The shell's UI
-    /// is drawn into the overlay, not here: the composition visual on Windows
-    /// and the floating window on Unix, with the window surface as the
-    /// fallback posture.
+    /// The main window. It carries the game view's primary surface only when
+    /// the game window could not be created. The shell's UI is drawn through
+    /// an overlay rather than here: the composition visual on Windows, the
+    /// floating window on Linux and the BSDs, and this window's own surface on
+    /// macOS or when the overlay is refused.
     pub(super) window: Arc<Window>,
     /// The editor's own GPU device, which draws the UI; the project's
     /// renderer keeps its own device inside the host.
     pub(super) device: wgpu::Device,
     /// The queue of the editor's device.
     pub(super) queue: wgpu::Queue,
-    /// The editor's instance, kept for late overlay creation.
+    /// The editor's instance, kept so the overlay and the popout surfaces can
+    /// be created after the first frame.
     pub(super) instance: wgpu::Instance,
-    /// The adapter the editor's device runs on, kept for late overlay
-    /// creation.
+    /// The adapter the editor's device runs on, kept for those same late
+    /// surfaces.
     pub(super) adapter: wgpu::Adapter,
-    /// The host: the project, its extensions and the shell module.
+    /// The host: the project, its world, its extensions, the shell module and
+    /// the project's renderer.
     pub(super) host: RenderingHost,
     /// The scene views' child windows, in view-index order: each has its own
     /// camera and renderer surface. A slot is `None` when its window could not
@@ -68,9 +70,10 @@ pub(super) struct EditorWindow {
     /// active viewport's camera, and a scene ray always projects through the
     /// camera of the view it was cast in.
     pub(super) cameras: Vec<OrbitCamera>,
-    /// The smooth view in flight per scene view, with the moment it started: a
-    /// navigation gizmo's axis click animates its camera into place over
-    /// [`pill_editor_core::navigation::SMOOTH_VIEW_SECONDS`] instead of cutting.
+    /// The smooth view in progress per scene view, with the moment it started.
+    /// A navigation axis click eases the camera into that axis's orthographic
+    /// view over [`pill_editor_core::navigation::SMOOTH_VIEW_SECONDS`] instead
+    /// of jumping there at once.
     pub(super) camera_snaps: Vec<Option<(pill_editor_core::navigation::CameraSnap, Instant)>>,
     /// The scene cameras as Play found them. A session may move a view - the
     /// Game tab has its own camera, but a person can still orbit a scene one -
@@ -79,14 +82,14 @@ pub(super) struct EditorWindow {
     /// The run mode the last frame saw, so entering and leaving a session is
     /// noticed exactly once.
     pub(super) last_run_mode: Option<pill_engine_core::RunMode>,
-    /// The viewport the last scene click activated; the gizmo and the
-    /// viewport commands read it.
+    /// The viewport the last scene press activated. The gizmo, the camera
+    /// shortcuts and the scripted viewport commands all address it.
     pub(super) active_view: usize,
-    /// Whether the left mouse button is down in each scene view. A pick
-    /// answers a frame or two after the press, and a handle grab starts a
-    /// drag only while the button is still held.
+    /// Whether the left mouse button is down in each scene view, as the last
+    /// mouse event there reported. Nothing reads it today: the pick answer and
+    /// the gizmo drag keep their own state.
     pub(super) left_down: Vec<bool>,
-    /// The camera navigation drag in flight, when one is.
+    /// The camera navigation drag in progress, when one is.
     pub(super) camera_drag: Option<CameraDrag>,
     /// The keyboard modifiers held, as last reported by a modifiers event.
     pub(super) modifiers: Modifiers,
@@ -98,9 +101,9 @@ pub(super) struct EditorWindow {
     pub(super) camera_dirty: Vec<bool>,
     /// egui's own renderer on the editor's device.
     pub(super) egui_renderer: egui_wgpu::Renderer,
-    /// The surface the UI is presented through: the composition overlay, or
-    /// the window surface when composition is refused. `None` until it is
-    /// created, and left `None` when neither posture works.
+    /// The surface the UI is presented through: the composition overlay, the
+    /// floating window, or the window's own surface. It stays `None` until one
+    /// of them is created, and is left `None` when none of them works.
     pub(super) overlay: Option<OverlaySurface>,
     /// The frame index of the last overlay creation attempt, so the next
     /// retry waits 120 frames from it.
@@ -128,9 +131,9 @@ pub(super) struct EditorWindow {
     /// client-area physical pixels. It is `None` until that window reports its
     /// first move.
     pub(super) scene_cursor: Vec<Option<(f32, f32)>>,
-    /// The scene left press waiting for its pick answer: the view, the press
-    /// position and the pick id. A handle answer starts a gizmo drag while
-    /// the button is still held; an entity answer moves the selection.
+    /// The pick request the last scene press queued, so only the answer to
+    /// that press moves the selection. A later answer is ignored, and the
+    /// press that grabbed a handle queues no pick at all.
     pub(super) press_pick: Option<PressPick>,
     /// The entities the renderer's outline set currently names, so the world
     /// resource is written once per selection change.
@@ -142,7 +145,7 @@ pub(super) struct EditorWindow {
     /// points, one slot per view. The published viewport state names the
     /// active view's entry.
     pub(super) scene_rects: Vec<Option<ShellRect>>,
-    /// The gizmo drag in flight, when one is.
+    /// The gizmo drag in progress, when one is.
     pub(super) gizmo_drag: Option<GizmoDrag>,
     /// The gizmo geometry drawn this frame. The hover test runs against these
     /// exact handles, so the highlight cannot disagree with what is on screen.
@@ -156,11 +159,11 @@ pub(super) struct EditorWindow {
     pub(super) element_kinds: Vec<tools::ElementKind>,
     /// What this frame's element handles point at, by handle id.
     pub(super) element_map: gizmo::ElementHandleMap,
-    /// The last element handles the log reported: the view and each element's
-    /// screen position and selection. The lines appear on a change, not every
-    /// frame.
+    /// The element handles the log last reported: the view they were projected
+    /// in, and each element's screen position and selection. The lines appear
+    /// when this changes, not every frame.
     pub(super) element_logged: Option<ElementLogSignature>,
-    /// The marquee drag in flight, when one is.
+    /// The marquee drag in progress, when one is.
     pub(super) marquee: Option<MarqueeDrag>,
     /// The handle under the pointer, when one is.
     pub(super) hovered_handle: Option<u32>,
@@ -178,24 +181,9 @@ pub(super) struct EditorWindow {
     /// Whether the drag guides were drawn last frame. The log line appears
     /// when this changes, not every frame.
     pub(super) gizmo_guides: Option<bool>,
-    /// The last logged gizmo anchor header (mode, space, x and y). The log
-    /// line appears when it changes, and on the heartbeat.
+    /// The last logged gizmo anchor header (mode, space, frame name, x and y).
+    /// The log line appears when it changes, and on the heartbeat.
     pub(super) gizmo_logged: Option<(GizmoMode, GizmoSpace, Option<String>, i32, i32)>,
-    /// The pick ids a scripted gizmo grab requested. The first answer that
-    /// names a handle starts the drag; an answer that misses every handle
-    /// refuses it.
-    pub(super) synthetic_press_ids: Vec<u64>,
-    /// The pixel delta a scripted grab applies once its pick answers.
-    pub(super) synthetic_gizmo_pending: Option<(f32, f32)>,
-    /// Whether a scripted press keeps the drag open instead of finishing it.
-    /// The `gizmo press`, `gizmo move` and `gizmo release` commands then drive
-    /// the same drag a real mouse does, one command per frame.
-    pub(super) synthetic_gizmo_hold: bool,
-    /// The press pixel of the scripted drag in flight, in its view's physical
-    /// pixels. Every scripted move measures its delta from here.
-    pub(super) synthetic_gizmo_press: Option<(f32, f32)>,
-    /// The view a scripted grab belongs to.
-    pub(super) synthetic_gizmo_view: Option<usize>,
     /// The asset browser's rows. They refresh on a cadence and at once after
     /// any file command, and the Assets tab draws them.
     pub(super) asset_entries: Vec<AssetListing>,
@@ -276,10 +264,13 @@ pub(super) struct EditorWindow {
     pub(super) gizmo_hidden_persisted: Option<Vec<String>>,
     /// Whether the main window currently has focus.
     pub(super) focused: bool,
+    /// Whether the platform reports the main window as fully covered by other
+    /// windows. A frame is not redrawn while it is.
     pub(super) occluded: bool,
     /// The screen position and size the floating overlay window was last
-    /// given, in physical pixels. Only the floating posture has one: it is a
-    /// window of its own, so it has to be moved with the editor by hand.
+    /// given, in physical pixels. Only the floating posture has one: that
+    /// window is not a child of the editor's, so nothing moves it along with
+    /// the editor.
     pub(super) overlay_placement: Option<(i32, i32, u32, u32)>,
     /// The main window's client size in physical pixels.
     pub(super) size: (u32, u32),
@@ -321,7 +312,7 @@ pub(super) struct EditorWindow {
     pub(super) last_cursor: egui::CursorIcon,
     /// The scripted command channel, when the environment names one.
     pub(super) test_channel: Option<TestChannel>,
-    /// A scripted left-button drag in flight, when one is.
+    /// A scripted left-button drag in progress, when one is.
     pub(super) scripted_drag: Option<ScriptedDrag>,
     /// The scene title last reported, so the log names each state the
     /// document went through once instead of every frame.
@@ -368,10 +359,10 @@ pub(super) struct EditorWindow {
     /// The snapshot field whose change last asked for a frame. The log names a
     /// churning reason once rather than every frame.
     pub(super) snapshot_changed_field: Option<String>,
-    /// One liveness marker per module that registered a panel or an editor
-    /// API callback. The executable holds the strong handle and drops it when
-    /// the module reloads, which is what makes the module's panels read
-    /// "module not loaded" and keeps its callbacks from being called. The
+    /// One liveness marker per module that registered a panel, an editor API
+    /// callback or a command set. The executable holds the strong handle and
+    /// drops it when the module reloads. That is what makes the module's panels
+    /// read "module not loaded" and keeps its callbacks from being called. The
     /// module itself only queues requests.
     pub(super) module_markers: std::collections::HashMap<String, Arc<ModuleLiveness>>,
     /// The newest request per panel id, kept so a panel can be registered
@@ -380,10 +371,10 @@ pub(super) struct EditorWindow {
 }
 /// What the last theme resolution read.
 ///
-/// The executable resolves the layers: it reads the `theme` preference, the
-/// user's file, the project's `editor:` entry and the project's layer (through
-/// the asset store). Keeping what each read produced lets a poll skip the merge
-/// when nothing moved.
+/// The executable resolves the layers itself. It reads the `theme` preference,
+/// the user's file, the project's `editor.theme` setting and the project's
+/// layer (through the asset store). Keeping what each read produced lets a
+/// poll skip the merge when nothing moved.
 #[derive(Default)]
 pub(super) struct ThemeWatch {
     /// The preference's value, as last resolved.
@@ -419,8 +410,9 @@ pub(super) struct ThemeWatch {
     pub(super) refusals_logged: std::collections::HashMap<String, String>,
 }
 impl ThemeWatch {
-    /// Record `refusal` for `slot` and report whether it is new, which is
-    /// when the caller logs it: the first refusal, or one whose text changed.
+    /// Records `refusal` for `slot` and returns whether the caller should log
+    /// it: `true` for the first refusal and for one whose text changed, and
+    /// `false` for a repeat.
     pub(super) fn is_new_refusal(&mut self, slot: &str, refusal: &str) -> bool {
         if self.refusals_logged.get(slot).map(String::as_str) == Some(refusal) {
             return false;
@@ -430,8 +422,8 @@ impl ThemeWatch {
         true
     }
 
-    /// Forget the refusal logged for `slot`, after the input read cleanly or
-    /// its file moved, so the same refusal later logs again.
+    /// Forgets the refusal logged for `slot`, after the input read cleanly or
+    /// its file moved, so the same refusal logs again later.
     pub(super) fn clear_refusal(&mut self, slot: &str) {
         self.refusals_logged.remove(slot);
     }
@@ -445,7 +437,7 @@ pub(super) enum FontSource {
     /// A file beside the user's theme document, read from disk.
     User(std::path::PathBuf),
 }
-/// A scripted left-button drag in flight: where the press lands, where the
+/// A scripted left-button drag in progress: where the press goes, where the
 /// pointer moves to, and how far along the drag is.
 ///
 /// A drag needs one stage per frame (press, move, release) because egui only
@@ -476,8 +468,8 @@ pub(super) enum ScriptedDragStage {
 /// the selection holds it. The rows are logged again only when this changes.
 pub(super) type ElementLogSignature = (usize, Vec<(u64, i32, i32, bool)>);
 
-/// A marquee drag in flight: where the press in empty space landed, where the
-/// pointer is now, and whether it has travelled far enough to be a drag.
+/// A marquee drag in progress: where the press in empty space went down, where
+/// the pointer is now, and whether it has moved far enough to be a drag.
 ///
 /// A candidate that never becomes live is a click on empty space, so the
 /// release still asks the scene what is under the pixel.
@@ -509,13 +501,12 @@ impl EditorWindow {
         // Step 1: the main window. A minimum size keeps an accidental drag of
         // the window's own edge from squeezing the dock unusable.
         //
-        // The window wears the system frame for now, and only for now: while
-        // the splash is up nothing else draws a title strip, and a load that
-        // builds modules can take a minute, so the minimize and close buttons
-        // stay where the person expects them. Step 4d gives the frame back the
-        // moment the shell is up - from then on the shell draws the title
-        // strip, its buttons and the edges a drag resizes from, and the window
-        // is frameless.
+        // The window starts with the system frame. While the splash is up
+        // nothing else draws a title strip, and a load that builds modules can
+        // take a minute, so the minimize and close buttons stay where the
+        // person expects them. Step 4d gives the frame up as soon as the shell
+        // is up: from then on the shell draws the title strip, its buttons and
+        // the edges a drag resizes from, and the window is frameless.
         let window_attributes = Window::default_attributes()
             .with_title(pill_editor_core::brand::PILL_EDITOR_WINDOW_TITLE)
             .with_inner_size(INITIAL_WINDOW_SIZE)
@@ -524,13 +515,16 @@ impl EditorWindow {
             .with_resizable(true)
             .with_window_icon(window_icon::window_icon());
         // The taskbar's button is the window's big icon, which winit sets only
-        // when it is asked for separately: without it the shell has nothing of
-        // the window's own and falls back to a picture that is not the mark.
+        // when it is asked for separately. Without it Windows takes the icon
+        // the build script links into the executable instead, and the window's
+        // own 256-pixel render never reaches the taskbar.
         #[cfg(windows)]
         let window_attributes = window_attributes.with_taskbar_icon(window_icon::taskbar_icon());
         // A Wayland desktop finds the window's desktop entry, and the icon the
         // entry names, by the window's app id, and an X11 one by its class.
-        // winit sets no app id unless it is given one, so both are named here.
+        // winit has no app id unless it is given one, and falls back to the
+        // binary's file name for the class, so the entry's name is given here
+        // for both.
         #[cfg(all(unix, not(target_os = "macos")))]
         let window_attributes = {
             use winit::platform::wayland::WindowAttributesExtWayland;
@@ -544,25 +538,25 @@ impl EditorWindow {
         // The icons a platform takes only from a window that exists: the
         // Dock's on macOS, the toplevel's on a native Wayland session.
         window_icon::install_platform_icon(&window);
-        let size = window.inner_size();
-        let size = (size.width.max(1), size.height.max(1));
+        let initial_size = window.inner_size();
+        let size = (initial_size.width.max(1), initial_size.height.max(1));
         let scale_factor = window.scale_factor() as f32;
-        // Step 1b: the window's own frame. The compositor rounds the corners
-        // and draws the one-pixel border, in the theme's line colour; it runs
-        // again whenever the theme resolves to something new, and again when
-        // step 4d takes the system frame away.
+        // Step 1b: the window's own frame, where the platform draws one. On
+        // Windows the desktop compositor rounds the corners and draws the
+        // one-pixel border, in the theme's line colour; elsewhere this does
+        // nothing. It runs again whenever the theme resolves to something new,
+        // and again when step 4d takes the system frame away.
         window_frame::apply(
             &window,
             window_frame::border_for(&pill_editor_core::style::palette()),
         );
         // Step 2: the editor's own instance, adapter and device. The UI is
-        // drawn through the overlay surface - composition, or the window
-        // surface when composition is refused. Composition is DirectComposition
-        // over DX12, so that posture exists on Windows alone and only there
-        // does the editor's instance ask for DX12; on every other platform the
-        // window surface is the posture and the instance takes the platform's
-        // own backends. The project's renderer keeps its own instance inside
-        // the host.
+        // drawn through the overlay surface: a DirectComposition visual on
+        // Windows, a floating window on Linux and the BSDs, and the window's
+        // own surface on macOS or when the other two are refused.
+        // DirectComposition works over DX12, so Windows alone asks the
+        // instance for DX12; every other platform asks for its own backends.
+        // The project's renderer keeps its own instance inside the host.
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             #[cfg(windows)]
             backends: wgpu::Backends::DX12,
@@ -588,13 +582,13 @@ impl EditorWindow {
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         }))
         .map_err(|source| EditorError::DeviceRequest { source })?;
-        // Step 3: the UI's renderer and the composition overlay, best
-        // effort. The overlay must exist before the project's renderer creates
-        // its swapchain on this window: a DirectComposition target cannot be
-        // created for a window that is already composed, and attaching the
-        // renderer composes it (`DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`).
-        // Without any overlay the UI is not drawn at all; the refusal is
-        // logged and retried every 120 frames.
+        // Step 3: the UI's renderer and the overlay, best effort. The overlay
+        // must exist before the project's renderer creates its swapchain on
+        // this window: a DirectComposition target cannot be created for a
+        // window that is already composed, and attaching the renderer composes
+        // it (`DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED`). Without any
+        // overlay the UI is not drawn at all; the refusal is logged, and on
+        // Windows the composition overlay is tried again every 120 frames.
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
             EDITOR_FORMAT,
@@ -648,9 +642,9 @@ impl EditorWindow {
             std::sync::Arc::from(host_configuration.name.as_str());
         let (mut host, overlay, egui_renderer) = {
             // Step 4c: the splash. The host's start blocks in a cargo wait, so
-            // it draws from inside it: the tick must outlive the call, which
-            // makes it own the overlay and the egui renderer until the host
-            // returns them for the editor's own frame.
+            // the splash draws from inside the start: the tick must outlive the
+            // call, which makes the splash own the overlay and the egui
+            // renderer until the host returns them for the editor's own frame.
             let splash = Rc::new(RefCell::new(SplashWindow::new(
                 size,
                 scale_factor,
@@ -661,20 +655,20 @@ impl EditorWindow {
                 STARTUP_SPLASH_DELAY_SECONDS,
                 false,
             )));
-            let drawing = Rc::clone(&splash);
+            let splash_for_tick = Rc::clone(&splash);
             // The splash follows the window rather than the size it opened at:
             // with the system frame up, the person can maximize or drag the
             // window while the modules build, and a splash sized for the old
             // window would leave the new area empty.
-            let framed = Arc::clone(&window);
+            let window_for_tick = Arc::clone(&window);
             let drawn_frames = std::rc::Rc::new(std::cell::Cell::new(0_u32));
-            let counted = std::rc::Rc::clone(&drawn_frames);
+            let drawn_frames_in_tick = std::rc::Rc::clone(&drawn_frames);
             let tick = Box::new(move || {
-                let inner = framed.inner_size();
-                let mut splash = drawing.borrow_mut();
-                splash.resize((inner.width.max(1), inner.height.max(1)));
+                let inner_size = window_for_tick.inner_size();
+                let mut splash = splash_for_tick.borrow_mut();
+                splash.resize((inner_size.width.max(1), inner_size.height.max(1)));
                 splash.draw();
-                counted.set(counted.get() + 1);
+                drawn_frames_in_tick.set(drawn_frames_in_tick.get() + 1);
             });
             let host = pill_development_host::setup_rendering_with_tick(
                 host_configuration,
@@ -686,9 +680,9 @@ impl EditorWindow {
             let splash = Rc::into_inner(splash)
                 .expect("the splash tick is dropped with the start")
                 .into_inner();
-            let showed = splash.showed();
+            let splash_was_shown = splash.showed();
             let (overlay, egui_renderer) = splash.into_ui_parts();
-            if showed {
+            if splash_was_shown {
                 info!(
                     target: telemetry_target::EDITOR,
                     modules = pill_development_host::startup_progress::snapshot().modules.len(),
@@ -704,11 +698,12 @@ impl EditorWindow {
         // frame of the editor after this one has. The compositor's corners and
         // border are re-applied because they were set on a framed window.
         window.set_decorations(false);
-        // The frame's pixels sat outside the client area, so a window that was
-        // 1280x800 of content opens as 1296x839 of it once the frame goes. Ask
-        // for the opening size again: the shell then gets exactly the client
-        // area the window was created with, and the window shrinks by the frame
-        // it just lost instead of the content jumping larger.
+        // The frame's pixels sat outside the client area, so on Windows a
+        // window that was 1280x800 of content opens as 1296x839 of it once the
+        // frame goes. Ask for the opening size again: the shell then gets
+        // exactly the client area the window was created with, and the window
+        // shrinks by the frame it just lost instead of the content jumping
+        // larger.
         let _ = window.request_inner_size(INITIAL_WINDOW_SIZE);
         window_frame::apply(
             &window,
@@ -721,10 +716,10 @@ impl EditorWindow {
             height = primary_size.1,
             "game surface attached"
         );
-        // The gizmo tool's starting state: the project's own
-        // remembered choice, the file's last-used values, or the defaults.
-        // The project's directory name keys the per-project entry, and the
-        // executable is the one place that knows it.
+        // The gizmo tool's starting state: the project's own remembered
+        // choice, the file's last-used values, or the defaults. The project's
+        // directory name keys the per-project entry, and the executable is the
+        // one place that knows it.
         let gizmo_project = std::env::var("PROJECT_PATH").ok().and_then(|path| {
             std::path::Path::new(&path)
                 .file_name()
@@ -746,7 +741,7 @@ impl EditorWindow {
                 tool_frame: None,
             });
         }
-        // The command resources the assets actions and the scripted channel
+        // The command resources the asset actions and the scripted channel
         // queue into: the registry, the inbox, the pending batches, the undo
         // history, the entity-pick request and the scene session. The shell
         // re-claims the same set on load.
@@ -778,16 +773,19 @@ impl EditorWindow {
             world.insert_resource(PanelCommands::default());
         }
         // The shell's side of the OS clipboard: the shell queues a request
-        // and this executable's Win32 bridge carries it out.
+        // and the runner carries it out at the frame boundary, through the
+        // Win32 clipboard on Windows and the session's clipboard tool
+        // elsewhere.
         world.register_resource::<EditorClipboard>();
         if world.get_resource::<EditorClipboard>().is_none() {
             world.insert_resource(EditorClipboard::default());
         }
         // Step 5: the scene views' child windows and their renderer
         // surfaces, each with its own camera (navigation moves the active
-        // viewport's). They start hidden: the first is placed at the dock's
-        // default rectangle right after this, and the others show when the
-        // dock shows their tabs.
+        // viewport's). They start hidden: the first presented frame places the
+        // first one at the dock's rectangle, or at the default layout's centre
+        // while no shell reports the dock, and the others show when the dock
+        // shows their tabs.
         let cameras = vec![OrbitCamera::default(); DEFAULT_SCENE_VIEWS];
         let camera_snaps = vec![None; DEFAULT_SCENE_VIEWS];
         let mut views: Vec<Option<SceneView>> = (0..DEFAULT_SCENE_VIEWS).map(|_| None).collect();
@@ -798,10 +796,10 @@ impl EditorWindow {
             scene.attach(&mut host, &cameras[view]);
             views[view] = Some(scene);
         }
-        // The editor starts in edit mode: the project's game systems and its
+        // The editor starts in edit mode. The project's game systems and its
         // scripts stay still until the person presses Play, while the systems
-        // that opted in to edit mode - the shell's pass, the renderer's frame
-        // build, the physics outlines - keep running.
+        // that opted in to edit mode keep running - the shell's pass, the
+        // renderer's frame build and the physics outlines.
         host.host_mut()
             .engine_mut()
             .set_run_mode(pill_engine_core::RunMode::Editing);
@@ -879,11 +877,6 @@ impl EditorWindow {
             published_badge_state: None,
             gizmo_guides: None,
             gizmo_logged: None,
-            synthetic_press_ids: Vec::new(),
-            synthetic_gizmo_pending: None,
-            synthetic_gizmo_hold: false,
-            synthetic_gizmo_press: None,
-            synthetic_gizmo_view: None,
             asset_entries: Vec::new(),
             asset_walk: Vec::new(),
             standalone_types: Vec::new(),
@@ -936,11 +929,11 @@ impl EditorWindow {
             test_seconds: test_channel::seconds_from_environment(),
             quit: false,
             cadence: {
-                let cadence = Cadence::from_environment();
+                let cadence = Cadence::new(super::startup_preferences().continuous_redraw);
                 if cadence.continuous() {
                     info!(
                         target: telemetry_target::EDITOR,
-                        variable = pill_editor_core::cadence::CONTINUOUS_REDRAW_ENV,
+                        preference = pill_editor_core::preferences::CONTINUOUS_REDRAW_KEY,
                         "redraw continuous"
                     );
                 } else {
@@ -985,20 +978,19 @@ impl EditorWindow {
     /// the tick: each module reports itself in its destructor, and every
     /// report draws one frame of the bar with that module's line.
     ///
-    /// **The window is a composition target, and its pixels are the splash's.**
-    /// Nothing else paints it: while the window is visible and no frame is
-    /// being presented it shows the desktop compositor's backdrop, which is
-    /// white. So the splash's first frame goes up before the release starts
-    /// (a gap there is a white flash, and it reads as a crash), and the window
-    /// is hidden - not left to be recomposited - before the overlay that feeds
-    /// it is dropped.
+    /// **The overlay's pixels are all the window shows.** Nothing else paints
+    /// it: while the window is visible and no frame is being presented it
+    /// shows the desktop compositor's backdrop, which is white. So the
+    /// splash's first frame goes up before the release starts (a gap there is
+    /// a white flash, and it reads as a crash), and the window is hidden - not
+    /// left to be recomposited - before the overlay that feeds it is dropped.
     ///
     /// The window outlives the overlay and the egui renderer here: the splash
     /// owns both while the modules go, and drops them before the last handle
     /// to the window is released.
     pub(super) fn close(mut self) {
         let window = Arc::clone(&self.window);
-        let renderer = std::mem::replace(
+        let egui_renderer = std::mem::replace(
             &mut self.egui_renderer,
             egui_wgpu::Renderer::new(
                 &self.device,
@@ -1012,20 +1004,20 @@ impl EditorWindow {
             self.overlay.take(),
             self.device.clone(),
             self.queue.clone(),
-            renderer,
+            egui_renderer,
             CLOSING_SPLASH_DELAY_SECONDS,
             true,
         )));
-        let drawing = Rc::clone(&splash);
-        let tick = Box::new(move || drawing.borrow_mut().draw());
+        let splash_for_tick = Rc::clone(&splash);
+        let tick = Box::new(move || splash_for_tick.borrow_mut().draw());
         // Step 1: the splash's first frame, so the window is never left holding
         // nothing between the last editor frame and the release.
         splash.borrow_mut().draw();
         // Step 2: the release, one frame per module report.
         pill_development_host::startup_progress::with_tick(tick, move || drop(self));
-        // Step 2b: the last section empties too, so the frame the compositor is
-        // left holding shows a bar that is drained rather than one module short
-        // of it.
+        // Step 2b: mark every module that is still unloading as released, so
+        // the frame the compositor is left holding shows a finished bar rather
+        // than one that is a module short.
         pill_development_host::startup_progress::finish_unloading();
         let splash = Rc::into_inner(splash)
             .expect("the closing splash tick is dropped with the host")
@@ -1034,13 +1026,13 @@ impl EditorWindow {
         // and not a bar caught mid-release.
         let mut splash = splash;
         splash.draw();
-        let showed = splash.showed();
+        let splash_was_shown = splash.showed();
         // Step 4: hide the window before the overlay goes away. A visible
         // window with no compositor content is the white flash; a hidden one
         // is simply gone.
         window.set_visible(false);
         drop(splash.into_ui_parts());
-        if showed {
+        if splash_was_shown {
             info!(
                 target: telemetry_target::EDITOR,
                 modules = pill_development_host::startup_progress::snapshot().modules.len(),

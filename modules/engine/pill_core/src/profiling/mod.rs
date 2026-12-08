@@ -8,6 +8,8 @@
 //!   guard every zone enters through.
 //! - Carry the Tracy backend and its compile-time fallbacks, and compute the
 //!   parallel-utilization metrics of a frame.
+//! - Hold the process-wide switch that asks a renderer to time its passes on
+//!   the graphics device ([`set_gpu_profiling_requested`]).
 //! - Compile every entry point away to a no-op when no backend is enabled.
 //!
 //! # Design
@@ -27,6 +29,9 @@
 //!
 //! The call-site and name tables live in this crate's `dylib`, the one copy
 //! every DLL in the process shares, for the same reason the Rayon pool does.
+
+// Standard library
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // =============================================================================
 // Modules
@@ -248,6 +253,27 @@ pub fn apply_scope_profiling(value: &str) -> bool {
         );
         false
     }
+}
+
+/// Whether a renderer built from now on times its passes on the graphics
+/// device. Off until a frontend applies the project's `engine.gpu_profiling`.
+static GPU_PROFILING_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Asks every renderer built after this call to time its passes on the
+/// graphics device, or not, as the project's `engine.gpu_profiling` says.
+///
+/// A frontend calls it before the renderer attaches, because a renderer asks
+/// its device for the timing features when it creates it. The value is
+/// process-wide: this crate is the one shared library every module links, so
+/// a renderer module reads the value the host set.
+pub fn set_gpu_profiling_requested(requested: bool) {
+    GPU_PROFILING_REQUESTED.store(requested, Ordering::Relaxed);
+}
+
+/// Whether the project asked a renderer to time its passes on the graphics
+/// device ([`set_gpu_profiling_requested`]).
+pub fn gpu_profiling_requested() -> bool {
+    GPU_PROFILING_REQUESTED.load(Ordering::Relaxed)
 }
 
 // =============================================================================

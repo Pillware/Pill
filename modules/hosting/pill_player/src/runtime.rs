@@ -12,9 +12,10 @@
 //! # Design
 //!
 //! The development host wraps a [`Runtime`] and does its reload work around
-//! the frame; a shipping build runs one itself, or the runtime wrapped by the
-//! renderer when it draws. Both reach the same frame code, so a shipped game
-//! runs its systems the same way the game did while it was developed.
+//! the frame. A shipping build runs a [`Runtime`] itself, or the runtime
+//! wrapped by the renderer when it draws. Both paths reach the same frame
+//! code, so a shipped game runs its systems the same way it did while it was
+//! being developed.
 
 // Standard library
 use std::any::Any;
@@ -24,7 +25,7 @@ use std::time::Duration;
 // External crates
 use pill_core::error::{ConfigError, EngineMessage, HostError};
 use pill_core::platform::Instant;
-use pill_core::telemetry::telemetry_target;
+use pill_core::telemetry::{log_block, telemetry_target};
 use pill_core::{error, info};
 use pill_engine::{Engine, InputEvent, RumbleRequest, World};
 use pill_renderer_api::{CameraBinding, SurfaceCameras, SurfaceId};
@@ -99,14 +100,14 @@ pub trait FrameDriver {
 /// What a frontend needs from a driver that draws through a renderer.
 ///
 /// The surface methods live here rather than on [`FrameDriver`] because a
-/// headless driver has no surface to forward to, and a default that did
-/// nothing on the base trait would let a windowed frontend drop every resize
-/// without a word.
+/// headless driver has no surface to forward to. On the base trait they would
+/// need a default that does nothing, and a windowed frontend could then miss
+/// every resize without any error.
 ///
-/// This is a sub-trait rather than a method on [`FrameDriver`] because the
-/// renderer accessor has to be required, and a required method cannot be gated
-/// on the `rendering` feature of this crate when the implementing crate cannot
-/// see that feature.
+/// This is a separate trait rather than a method on [`FrameDriver`] because the
+/// renderer accessor has to be required. A required method cannot be gated on
+/// this crate's `rendering` feature, because the crate that implements the
+/// trait cannot see that feature.
 #[cfg(feature = "rendering")]
 pub trait WindowedFrameDriver: FrameDriver {
     /// The renderer this driver draws through.
@@ -167,18 +168,28 @@ pub struct Runtime {
     /// gone. Declared after `engine`, so the engine - and every system the
     /// backend registered - drops first.
     _project_guard: Option<Box<dyn Any>>,
-    /// The renderer a windowed shipping build links, paired with the owner its
-    /// `rendering` system registers under; `None` when there is none.
-    #[cfg(feature = "rendering")]
+    /// The renderer a windowed or display shipping build links, paired with the
+    /// owner its `rendering` system registers under; `None` when the build
+    /// links no renderer.
+    #[cfg(any(feature = "rendering", feature = "display"))]
     static_renderer: Option<(crate::StaticRenderer, pill_engine::SystemOwner)>,
+    /// The `engine` values a frontend applies itself: the present mode and
+    /// display size a renderer attach repeats, and the two process-wide
+    /// switches ([`Self::set_engine_settings`]).
+    engine_settings: crate::EngineSettings,
     /// Collapses repeated frame errors, separately for each message.
-    frame_errors: FrameErrorReporter,
+    frame_error_reporter: FrameErrorReporter,
     /// Frames per second, measured over a reporting window.
-    statistics: FrameStatistics,
+    frame_statistics: FrameStatistics,
+    /// When the previous frame started, so the loop's period can be measured:
+    /// the span from one frame's start to the next. `None` until the first
+    /// frame runs, because there is no period before one.
+    #[cfg(feature = "metrics")]
+    last_frame_started_at: Option<Instant>,
     /// The `metrics` handles a frame records through, resolved on the first
     /// frame this runtime runs.
     #[cfg(feature = "metrics")]
-    frame_metrics: Option<FrameMetricHandles>,
+    frame_metric_handles: Option<FrameMetricHandles>,
 }
 
 impl Default for Runtime {
@@ -194,18 +205,22 @@ impl Runtime {
     /// host - calls this directly; [`setup`] and [`setup_with_asset_database`]
     /// start from it too.
     pub fn new() -> Self {
-        // Report what machine the game is running on, so a user can see the
-        // CPU, memory, disks and OS it found.
-        crate::system_specs::report_machine_specs();
+        // Report what machine the game runs on, warm the Rayon thread pool and
+        // print the parallel options. What that means on each target lives in
+        // one module.
+        crate::startup_report::report_host_startup();
         Self {
             engine: Box::new(Engine::new()),
             _project_guard: None,
-            #[cfg(feature = "rendering")]
+            #[cfg(any(feature = "rendering", feature = "display"))]
             static_renderer: None,
-            frame_errors: FrameErrorReporter::new(),
-            statistics: FrameStatistics::new(),
+            engine_settings: crate::EngineSettings::default(),
+            frame_error_reporter: FrameErrorReporter::new(),
+            frame_statistics: FrameStatistics::new(),
             #[cfg(feature = "metrics")]
-            frame_metrics: None,
+            last_frame_started_at: None,
+            #[cfg(feature = "metrics")]
+            frame_metric_handles: None,
         }
     }
 
@@ -219,60 +234,93 @@ impl Runtime {
         &mut self.engine
     }
 
-    /// The linked renderer and its owner, when a windowed shipping build has
-    /// one.
-    #[cfg(feature = "rendering")]
+    /// The `engine` values a frontend applies itself, as the project's
+    /// settings name them.
+    pub fn engine_settings(&self) -> crate::EngineSettings {
+        self.engine_settings
+    }
+
+    /// Takes the `engine` values the project's settings name, and applies the
+    /// two that hold for the whole process at once.
+    ///
+    /// A frontend calls it before its renderer attaches: the attach reads
+    /// whether to time the renderer's passes, and a windowed attach
+    /// (`attach_renderer`) hands the present mode and the display size to the
+    /// new renderer.
+    pub fn set_engine_settings(&mut self, engine_settings: crate::EngineSettings) {
+        engine_settings.apply_process_wide();
+        self.engine_settings = engine_settings;
+    }
+
+    /// The linked renderer and its owner, when a windowed or display shipping
+    /// build has one.
+    #[cfg(any(feature = "rendering", feature = "display"))]
     pub(crate) fn static_renderer(
         &self,
     ) -> Option<(crate::StaticRenderer, pill_engine::SystemOwner)> {
-        self.static_renderer
+        self.static_renderer.clone()
     }
 
     /// Run one scheduler frame and its reporting: systems, deferred commands,
     /// failure reporting, then the frame statistics.
     ///
     /// `frame_start` is when the caller's frame began. The frame-time metric
-    /// measures from there, so a frontend that did work before the frame can
-    /// report it, and a caller with nothing before the frame passes
-    /// `Instant::now()`. The statistics are logged here, roughly every three
-    /// seconds, so every frontend reports them the same way; the line is
+    /// measures from there, so work a frontend did before the frame is
+    /// included; a caller with nothing before the frame passes
+    /// `Instant::now()`.
+    ///
+    /// The statistics are logged from here, roughly every three seconds, so
+    /// every frontend reports them the same way. The line is
     /// `Heartbeat | fps=N.N entity_count=M`, which the devops suites wait for
-    /// and the benchmarks read. The rate keeps one decimal: at a low frame
-    /// rate a whole number would round away a few percent of the measurement.
+    /// and the benchmarks read. The rate keeps one decimal, because at a low
+    /// frame rate a whole number would round away a few percent of the
+    /// measurement.
     #[cfg_attr(not(feature = "metrics"), allow(unused_variables))]
     pub fn run_frame_from(&mut self, frame_start: Instant) {
+        // The loop's period, for `metrics`: the time from the previous frame's
+        // start to this one. This is the frame period `Time` measures, and the
+        // rate a frontend displays comes from it. It covers the whole loop -
+        // this call, the draw and the present, and the wait for the next
+        // redraw - while `engine.frame_time_ms` covers only this call.
+        #[cfg(feature = "metrics")]
+        let loop_period_ms = self
+            .last_frame_started_at
+            .replace(frame_start)
+            .map(|previous| frame_start.duration_since(previous).as_secs_f64() * 1000.0);
+
         // Step 1: Execute one scheduler frame and report its failures.
         if let Err(errors) = self.engine.process_frame() {
             // Deferred command failures arrive as a batch, so join them into one
             // message. The reporter then limits it like any other message.
-            let summary = errors
+            let deferred_failure_message = errors
                 .iter()
                 .map(EngineMessage::to_plain_message)
                 .collect::<Vec<_>>()
                 .join("; ");
-            self.report_frame_error(&summary);
+            self.report_frame_error(&deferred_failure_message);
         }
 
         // A system can fail in the middle of a frame too. The text of each
-        // failure names the system and its error, so the reporter can use it as
-        // a key: it collapses repeats of one message without letting a second
-        // failing system silence or flood the first.
+        // failure names the system and its error, so the reporter can use the
+        // text as a key. Repeats of one message are collapsed without letting a
+        // second failing system silence or flood the first.
         for failure in self.engine.drain_system_failures() {
             self.report_frame_error(&failure.to_plain_message());
         }
 
         // Step 2: Track and report the frame rate over the reporting window.
-        let fps = match self.statistics.count_frame(Instant::now()) {
-            Some(fps) => fps,
+        let finished_window = match self.frame_statistics.count_frame(Instant::now()) {
+            Some(finished_window) => finished_window,
             None => {
                 // The same numbers also go through the shared `metrics`
                 // recorder, which forwards them to Tracy when a profiler is
-                // attached. The recorder keeps no copy, so the printed line
-                // stays the only record.
+                // attached. The recorder keeps no copy a caller can read back,
+                // so the printed line stays the record.
                 #[cfg(feature = "metrics")]
                 self.record_frame_metrics(
                     frame_start.elapsed().as_secs_f64() * 1000.0,
-                    self.statistics.last_measured_fps(),
+                    loop_period_ms,
+                    self.frame_statistics.last_measured_fps(),
                 );
                 return;
             }
@@ -280,16 +328,50 @@ impl Runtime {
         let entity_count = self.engine.world().entity_count();
 
         #[cfg(feature = "metrics")]
-        self.record_frame_metrics(frame_start.elapsed().as_secs_f64() * 1000.0, fps);
+        self.record_frame_metrics(
+            frame_start.elapsed().as_secs_f64() * 1000.0,
+            loop_period_ms,
+            finished_window.frames_per_second,
+        );
 
         // The frame-statistics line the devops suites wait for. It is logged
         // from here so every build reports it the same way, under the target
-        // and level the project's `logging:` settings control.
+        // and level the project's `host.logging` settings control.
         info!(
             target: telemetry_target::ENGINE,
-            fps = %format_args!("{fps:.1}"),
+            fps = %format_args!("{:.1}", finished_window.frames_per_second),
             entity_count,
             "Heartbeat",
+        );
+
+        // Step 3: Where the frame's time went, when the engine records it. It
+        // follows the heartbeat so a reader sees the rate and then the rows
+        // that explain it, for the same window.
+        self.log_frame_breakdown(finished_window.frame_period_nanos);
+    }
+
+    /// Logs the window's frame breakdown as one block, when the engine records
+    /// one.
+    ///
+    /// The block lists the engine's steps, every system that ran, and the
+    /// sections a frontend added through `record_frame_section`. Its `other`
+    /// row is the part of the window's frame period the other rows do not
+    /// cover. While the breakdown is off, nothing is logged and no clock is
+    /// read.
+    fn log_frame_breakdown(&mut self, frame_period_nanos: u64) {
+        if !self.engine.frame_breakdown_enabled() {
+            return;
+        }
+        let frame_breakdown = self.engine.take_frame_breakdown();
+        if frame_breakdown.is_empty() {
+            return;
+        }
+        info!(
+            target: telemetry_target::ENGINE,
+            frames = frame_breakdown.frame_count(),
+            frame_ms = %format_args!("{:.3}", frame_period_nanos as f64 / 1_000_000.0),
+            "{}",
+            log_block("Frame breakdown", frame_breakdown.lines(frame_period_nanos)),
         );
     }
 
@@ -300,33 +382,82 @@ impl Runtime {
     /// itself. While the current window has counted no frame yet, this is the
     /// last completed window's rate.
     pub fn frames_per_second(&self) -> f64 {
-        self.statistics.frames_per_second(Instant::now())
+        self.frame_statistics.frames_per_second(Instant::now())
     }
 
     /// Report one per-frame engine error; see [`FrameErrorReporter::report`].
     fn report_frame_error(&mut self, message: &str) {
-        for line in self.frame_errors.report(message, Instant::now()) {
+        for line in self.frame_error_reporter.report(message, Instant::now()) {
             line.log();
         }
     }
 
-    /// Record one frame's numerical state into the shared metrics recorder.
+    /// Record one frame's numbers into the shared metrics recorder.
     ///
-    /// The span measured here is the caller's: it runs from the `frame_start`
-    /// the frontend passed in to the end of this frame's systems, so work the
-    /// frontend did before the frame is part of it. The engine's own pass
-    /// records its span as `ecs.frame_time_ms` from inside
-    /// `Engine::process_frame`, so one name covers one span and neither
-    /// histogram mixes two meanings. The entity count is the engine's to
-    /// report, for the same reason: it describes the world that pass produced,
-    /// and the value is the same.
+    /// Each histogram covers one span, so no series mixes two meanings.
+    ///
+    /// - `frame_time_ms` is the caller's span. It runs from the `frame_start`
+    ///   the frontend passed in to the end of this frame's systems, so work
+    ///   the frontend did before the frame is part of it.
+    /// - `loop_period_ms` is the time from the previous frame's start to this
+    ///   one. It also covers the draw and the present that come after this
+    ///   call, and the wait for the next redraw.
+    /// - `fps` is the rate the reporting window measured.
+    ///
+    /// The engine's own pass records its span as `ecs.frame_time_ms` from
+    /// inside `Engine::process_frame`, and the windowed driver reports the draw
+    /// and the present as `engine.present_time_ms`; see
+    /// [`Self::record_present_time`].
+    ///
+    /// The entity count is the engine's to report, for the same reason: it
+    /// describes the world that pass produced, and the value is the same.
+    ///
+    /// `loop_period_ms` is `None` for the first frame, which has no previous
+    /// start to measure from.
     #[cfg(feature = "metrics")]
-    fn record_frame_metrics(&mut self, frame_time_ms: f64, fps: f64) {
-        let handles = self
-            .frame_metrics
+    fn record_frame_metrics(&mut self, frame_time_ms: f64, loop_period_ms: Option<f64>, fps: f64) {
+        let frame_metric_handles = self
+            .frame_metric_handles
             .get_or_insert_with(FrameMetricHandles::resolve);
-        handles.frame_time.record(frame_time_ms);
-        handles.frames_per_second.set(fps);
+        frame_metric_handles.frame_time.record(frame_time_ms);
+        if let Some(loop_period_ms) = loop_period_ms {
+            frame_metric_handles.loop_period.record(loop_period_ms);
+        }
+        frame_metric_handles.frames_per_second.set(fps);
+    }
+
+    /// Record how long the draw and the present took.
+    ///
+    /// A driver whose present happens after [`Self::run_frame_from`] returns
+    /// calls this with the span it measured. The draw and the present are
+    /// outside the frame that was recorded, so no other metric accounts for
+    /// that part of the loop.
+    #[cfg(all(feature = "metrics", feature = "rendering"))]
+    pub fn record_present_time(&mut self, present_time: Duration) {
+        let frame_metric_handles = self
+            .frame_metric_handles
+            .get_or_insert_with(FrameMetricHandles::resolve);
+        frame_metric_handles
+            .present_time
+            .record(present_time.as_secs_f64() * 1000.0);
+    }
+
+    /// Nothing to record without the `metrics` feature; a windowed driver still
+    /// times the present, and this keeps that call unconditional.
+    #[cfg(all(not(feature = "metrics"), feature = "rendering"))]
+    pub fn record_present_time(&mut self, _present_time: Duration) {}
+}
+
+impl FrameDriver for Runtime {
+    type Error = std::convert::Infallible;
+
+    fn run_frame(&mut self) -> Result<(), Self::Error> {
+        Runtime::run_frame_from(self, Instant::now());
+        Ok(())
+    }
+
+    fn engine_mut(&mut self) -> &mut Engine {
+        Runtime::engine_mut(self)
     }
 }
 
@@ -334,28 +465,37 @@ impl Runtime {
 // Frame Metric Handles
 // =============================================================================
 
-/// The two `metrics` handles a frame records through, resolved once.
+/// The `metrics` handles a frame records through, resolved once.
 ///
 /// A `metrics::histogram!(..)` or `metrics::gauge!(..)` call looks its name up
 /// in the global registry, which builds and hashes a key every time it runs.
-/// That is wasted work per frame for a handle that never changes, so both names
-/// are resolved on the first frame the `Runtime` runs - by then a frontend has
-/// installed its recorder - and the handles are kept for the rest of its life.
+/// For a handle that never changes, that work is wasted on every frame. So
+/// every name is resolved on the first frame the `Runtime` runs, by which time
+/// a frontend has installed its recorder, and the handles are kept for the
+/// rest of the runtime's life.
 #[cfg(feature = "metrics")]
 struct FrameMetricHandles {
     /// The caller's frame time, from the start it passed in to the end of the
     /// systems.
     frame_time: metrics::Histogram,
+    /// The loop's period, from the previous frame's start to this one.
+    loop_period: metrics::Histogram,
+    /// The draw and the present a windowed driver does after the frame.
+    #[cfg(feature = "rendering")]
+    present_time: metrics::Histogram,
     /// The rate the reporting window measured.
     frames_per_second: metrics::Gauge,
 }
 
 #[cfg(feature = "metrics")]
 impl FrameMetricHandles {
-    /// Resolve both handles against the recorder installed right now.
+    /// Resolve every handle against the recorder installed right now.
     fn resolve() -> Self {
         Self {
             frame_time: metrics::histogram!("engine.frame_time_ms"),
+            loop_period: metrics::histogram!("engine.loop_period_ms"),
+            #[cfg(feature = "rendering")]
+            present_time: metrics::histogram!("engine.present_time_ms"),
             frames_per_second: metrics::gauge!("engine.fps"),
         }
     }
@@ -367,18 +507,21 @@ impl FrameMetricHandles {
 
 /// Collapses repeated frame errors per message.
 ///
-/// A frame can report several failures - the scheduler pass and any number of
-/// failing systems - so the state is kept per message rather than per frame.
+/// A frame can report several failures: the scheduler pass, plus any number of
+/// failing systems. So the state is kept per message rather than per frame.
+///
 /// Each distinct message reaches the log at most once per
 /// [`FRAME_ERROR_REPORT_INTERVAL`], and its line carries the repeats it did not
-/// print, so one broken system can neither flood the terminal nor silence
-/// another. Only the messages reported within the last interval are remembered:
-/// an entry whose repeats stopped arriving is dropped by the next report that
-/// arrives, and printed first when it counted any repeats, because nothing else
-/// would ever report its count.
+/// print. One broken system can therefore neither flood the terminal nor
+/// silence another.
+///
+/// Only the messages reported within the last interval are remembered. The next
+/// report drops an entry whose repeats have stopped arriving, and prints it
+/// first if it counted any repeats, because no other call would report that
+/// count.
 struct FrameErrorReporter {
     /// One entry per message reported within the last interval.
-    entries: HashMap<String, FrameErrorEntry>,
+    entries_by_message: HashMap<String, FrameErrorEntry>,
 }
 
 /// What the reporter remembers about one message.
@@ -395,7 +538,7 @@ impl FrameErrorReporter {
     /// A reporter that has not seen a message yet.
     fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries_by_message: HashMap::new(),
         }
     }
 
@@ -403,15 +546,15 @@ impl FrameErrorReporter {
     ///
     /// A message that printed less than [`FRAME_ERROR_REPORT_INTERVAL`] ago
     /// only has its repeat counted, which allocates nothing. A message that
-    /// comes back after the interval prints once with every repeat counted
-    /// since its last line, instead of printing once for the old interval and
-    /// once for the new one.
+    /// comes back after the interval prints once, and its line carries every
+    /// repeat counted since its last line. It does not print twice, once for
+    /// the old interval and once for the new one.
     fn report(&mut self, message: &str, now: Instant) -> Vec<FrameErrorLine> {
         // Step 1: Messages that went quiet print first, with the repeats they
         // counted.
         let mut lines = self.flush_quiet_messages(message, now);
         // Step 2: This message either joins its existing entry or prints.
-        if let Some(entry) = self.entries.get_mut(message) {
+        if let Some(entry) = self.entries_by_message.get_mut(message) {
             entry.last_seen = now;
             if now.duration_since(entry.printed_at) < FRAME_ERROR_REPORT_INTERVAL {
                 entry.suppressed_repeat_count += 1;
@@ -422,7 +565,7 @@ impl FrameErrorReporter {
             lines.push(FrameErrorLine::new(message, suppressed_repeat_count));
             return lines;
         }
-        self.entries.insert(
+        self.entries_by_message.insert(
             message.to_owned(),
             FrameErrorEntry {
                 last_seen: now,
@@ -434,15 +577,17 @@ impl FrameErrorReporter {
         lines
     }
 
-    /// Drops every entry except `except` whose repeats stopped arriving at
-    /// least [`FRAME_ERROR_REPORT_INTERVAL`] ago, and returns the lines their
-    /// counted repeats still owe the log.
-    fn flush_quiet_messages(&mut self, except: &str, now: Instant) -> Vec<FrameErrorLine> {
+    /// Drops the quiet entries and returns the lines they still owe the log.
+    ///
+    /// An entry is quiet when its repeats have not arrived for
+    /// [`FRAME_ERROR_REPORT_INTERVAL`]. The entry for `current_message` is
+    /// never dropped, because that message is being reported now.
+    fn flush_quiet_messages(&mut self, current_message: &str, now: Instant) -> Vec<FrameErrorLine> {
         // Step 1: Find the entries that went quiet, and the lines they owe.
         let mut lines = Vec::new();
         let mut quiet_messages = Vec::new();
-        for (message, entry) in &self.entries {
-            if message == except {
+        for (message, entry) in &self.entries_by_message {
+            if message == current_message {
                 continue;
             }
             if now.duration_since(entry.last_seen) < FRAME_ERROR_REPORT_INTERVAL {
@@ -455,7 +600,7 @@ impl FrameErrorReporter {
         }
         // Step 2: Forget them, so a later repeat counts as a first sighting.
         for message in quiet_messages {
-            self.entries.remove(&message);
+            self.entries_by_message.remove(&message);
         }
         lines
     }
@@ -511,9 +656,23 @@ struct FrameStatistics {
     /// Frames counted since the window opened.
     frame_count: u64,
     /// When the window opened.
-    window_started: Instant,
+    window_started_at: Instant,
     /// The rate the last completed window measured.
     last_fps: f64,
+}
+
+/// The reporting window that just closed.
+///
+/// The rate and the frame period come from the same counters, so the console
+/// line and the frame breakdown describe one window.
+struct FinishedWindow {
+    /// The rate the window measured.
+    frames_per_second: f64,
+    /// How long one frame took on average over the window, in nanoseconds.
+    ///
+    /// It is the window's elapsed time divided by its frame count, so a reader
+    /// can compare the breakdown's rows against it.
+    frame_period_nanos: u64,
 }
 
 impl FrameStatistics {
@@ -521,30 +680,36 @@ impl FrameStatistics {
     fn new() -> Self {
         Self {
             frame_count: 0,
-            window_started: Instant::now(),
+            window_started_at: Instant::now(),
             last_fps: 0.0,
         }
     }
 
-    /// Count one frame; returns the finished window's rate, and opens the next
-    /// window, once [`FRAME_REPORT_INTERVAL_SECONDS`] have passed.
-    fn count_frame(&mut self, now: Instant) -> Option<f64> {
+    /// Count one frame; returns the finished window's numbers, and opens the
+    /// next window, once [`FRAME_REPORT_INTERVAL_SECONDS`] have passed.
+    fn count_frame(&mut self, now: Instant) -> Option<FinishedWindow> {
         self.frame_count += 1;
-        let elapsed_seconds = now.duration_since(self.window_started).as_secs_f64();
+        let elapsed = now.duration_since(self.window_started_at);
+        let elapsed_seconds = elapsed.as_secs_f64();
         if elapsed_seconds < FRAME_REPORT_INTERVAL_SECONDS {
             return None;
         }
-        let fps = self.frame_count as f64 / elapsed_seconds;
-        self.last_fps = fps;
+        let frames_per_second = self.frame_count as f64 / elapsed_seconds;
+        self.last_fps = frames_per_second;
+        let frame_period_nanos =
+            u64::try_from(elapsed.as_nanos() / u128::from(self.frame_count)).unwrap_or(u64::MAX);
         self.frame_count = 0;
-        self.window_started = now;
-        Some(fps)
+        self.window_started_at = now;
+        Some(FinishedWindow {
+            frames_per_second,
+            frame_period_nanos,
+        })
     }
 
     /// The rate the current window measures so far, or the last completed rate
     /// while it has counted no frame yet.
     fn frames_per_second(&self, now: Instant) -> f64 {
-        let elapsed_seconds = now.duration_since(self.window_started).as_secs_f64();
+        let elapsed_seconds = now.duration_since(self.window_started_at).as_secs_f64();
         if self.frame_count == 0 || elapsed_seconds <= f64::EPSILON {
             return self.last_fps;
         }
@@ -558,19 +723,6 @@ impl FrameStatistics {
     #[cfg(feature = "metrics")]
     fn last_measured_fps(&self) -> f64 {
         self.last_fps
-    }
-}
-
-impl FrameDriver for Runtime {
-    type Error = std::convert::Infallible;
-
-    fn run_frame(&mut self) -> Result<(), Self::Error> {
-        Runtime::run_frame_from(self, Instant::now());
-        Ok(())
-    }
-
-    fn engine_mut(&mut self) -> &mut Engine {
-        Runtime::engine_mut(self)
     }
 }
 
@@ -624,54 +776,53 @@ pub fn set_surface_camera(world: &mut World, id: SurfaceId, binding: Option<Came
     }
 }
 
+/// Inserts `T::default()` unless the world already holds one.
+///
+/// These resources belong to the host, so they are inserted before any artifact
+/// registers: a module reload neither resets them nor loses them. The check is
+/// what stops a second call from replacing a value that something has already
+/// filled in.
+fn insert_host_resource<T: pill_engine::Resource + Default>(world: &mut World) {
+    if !world.has_resource::<T>() {
+        world.insert_resource(T::default());
+    }
+}
+
 /// Insert the debug-drawing, picking and preview resources into `world`, each
 /// only where it is missing.
 ///
 /// Every build has them. `debug_draw_enabled` says whether anything will draw
-/// them: a run with no renderer has to pass `false`, because nothing drains the
-/// world's debug drawing and every drawing call would pile up until it ends. A
-/// system toggles it at runtime through
+/// them, and a run with no renderer has to pass `false`: nothing drains the
+/// world's debug drawing, so every drawing call would pile up until the run
+/// ends. A system can still switch it on at runtime through
 /// [`pill_renderer_api::DebugDraw::set_enabled`].
 ///
-/// The preview values are here for the same reason as the picking ones: they
-/// belong to the host, so a renderer module that reloads neither registers nor
-/// loses them. A renderer only counts up
-/// [`pill_renderer_api::editor::PreviewGeneration`], which is how an editor
-/// learns that the pictures it keeps were drawn by older code.
+/// The preview values are here for the same reason as the picking ones. They
+/// belong to the host, so a renderer module that reloads neither registers them
+/// again nor loses them. The only thing a renderer does to
+/// [`pill_renderer_api::editor::PreviewGeneration`] is add one to it. An editor
+/// compares that value to learn which of the pictures it keeps were drawn by
+/// older code.
 pub fn insert_debug_resources(world: &mut World, debug_draw_enabled: bool) {
+    // The one value that is not a default: the flag has to arrive with the
+    // resource, because nothing would drain the drawings without a renderer.
     if !world.has_resource::<pill_renderer_api::DebugDraw>() {
         world.insert_resource(pill_renderer_api::DebugDraw::new(debug_draw_enabled));
     }
-    // The registry the gizmo pass walks. It is inserted here, before any
-    // artifact registers, so it belongs to the host rather than to a module: a
-    // reload never drops it, and the entries a module published keep their
-    // place until that module publishes again.
-    if !world.has_resource::<pill_renderer_api::GizmoRegistry>() {
-        world.insert_resource(pill_renderer_api::GizmoRegistry::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::SelectionOutlines>() {
-        world.insert_resource(pill_renderer_api::editor::SelectionOutlines::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PickRequests>() {
-        world.insert_resource(pill_renderer_api::editor::PickRequests::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PickResults>() {
-        world.insert_resource(pill_renderer_api::editor::PickResults::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PreviewRequests>() {
-        world.insert_resource(pill_renderer_api::editor::PreviewRequests::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PreviewResults>() {
-        world.insert_resource(pill_renderer_api::editor::PreviewResults::default());
-    }
-    if !world.has_resource::<pill_renderer_api::editor::PreviewGeneration>() {
-        world.insert_resource(pill_renderer_api::editor::PreviewGeneration::default());
-    }
+    // The registry the gizmo pass reads. It is inserted here, before any
+    // artifact registers, so it belongs to the host rather than to a module. A
+    // reload never drops it, and the entries a module published stay in place
+    // until that module publishes again.
+    insert_host_resource::<pill_renderer_api::GizmoRegistry>(world);
+    insert_host_resource::<pill_renderer_api::editor::SelectionOutlines>(world);
+    insert_host_resource::<pill_renderer_api::editor::PickRequests>(world);
+    insert_host_resource::<pill_renderer_api::editor::PickResults>(world);
+    insert_host_resource::<pill_renderer_api::editor::PreviewRequests>(world);
+    insert_host_resource::<pill_renderer_api::editor::PreviewResults>(world);
+    insert_host_resource::<pill_renderer_api::editor::PreviewGeneration>(world);
     // What a newly created material or pass should name. The renderer that owns
     // the chain fills it in; an editor writes it into the file it creates.
-    if !world.has_resource::<pill_renderer_api::editor::DefaultShader>() {
-        world.insert_resource(pill_renderer_api::editor::DefaultShader::default());
-    }
+    insert_host_resource::<pill_renderer_api::editor::DefaultShader>(world);
 }
 
 /// Parses an asset pack and indexes every asset in it.
@@ -687,10 +838,10 @@ pub fn insert_debug_resources(world: &mut World, debug_draw_enabled: bool) {
 pub fn mount_asset_pack(
     project_name: &str,
     source: PackSource,
-    bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
+    pack_bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
 ) -> Result<pill_engine::AssetDatabase, HostError> {
     // Step 1: Parse the pack and report where it came from.
-    let pack = pill_engine::asset_store::AssetPack::parse(bytes).map_err(|error| {
+    let pack = pill_engine::asset_store::AssetPack::parse(pack_bytes).map_err(|error| {
         ConfigError::AssetPackInvalid {
             project: project_name.to_owned(),
             detail: error.to_string(),
@@ -705,10 +856,10 @@ pub fn mount_asset_pack(
 
     // Step 2: Index every entry, so a reference can find and load an asset
     // that is not loaded yet.
-    let database = pill_engine::AssetDatabase::from_pack(&pack);
+    let asset_database = pill_engine::AssetDatabase::from_pack(&pack);
     info!(
         target: telemetry_target::ENGINE,
-        assets = database.len(),
+        assets = asset_database.len(),
         "{}",
         source.indexed_message()
     );
@@ -718,7 +869,7 @@ pub fn mount_asset_pack(
     // an asset is missing from the bundle.
     pill_engine::asset_store::mount_pack(pack);
     pill_engine::asset_store::restrict_to_packs();
-    Ok(database)
+    Ok(asset_database)
 }
 
 /// Create the engine and initialize a statically linked project, mounting the
@@ -739,17 +890,21 @@ pub fn setup(project: StaticProject) -> Result<Runtime, HostError> {
     // Mount the embedded assets first: a module's or the project's init may
     // already load a `res` file, and a shipped game must read the copy it was
     // built with.
-    let database = match project.asset_pack {
-        Some(bytes) => Some(mount_asset_pack(project.name, PackSource::Embedded, bytes)?),
+    let asset_database = match project.asset_pack {
+        Some(pack_bytes) => Some(mount_asset_pack(
+            project.name,
+            PackSource::Embedded,
+            pack_bytes,
+        )?),
         None => None,
     };
-    setup_with_asset_database(project, database)
+    setup_with_asset_database(project, asset_database)
 }
 
 /// Create the engine and initialize a statically linked project whose pack has
 /// already been mounted.
 ///
-/// `database` is the one [`mount_asset_pack`] returned, or `None` for a
+/// `asset_database` is the one [`mount_asset_pack`] returned, or `None` for a
 /// project without assets. It is inserted before any module or project init
 /// runs, which is why a fetched pack has to arrive here rather than be added
 /// afterwards.
@@ -762,29 +917,37 @@ pub fn setup(project: StaticProject) -> Result<Runtime, HostError> {
 /// path, so the first failure is fatal.
 pub fn setup_with_asset_database(
     project: StaticProject,
-    database: Option<pill_engine::AssetDatabase>,
+    asset_database: Option<pill_engine::AssetDatabase>,
 ) -> Result<Runtime, HostError> {
     // Step 1: Create the engine with its debug and picking resources, then
     // apply the log levels the bundle was built with, before anything logs on
     // the project's behalf.
     let mut runtime = Runtime::new();
-    // Debug drawing is only on when something can draw it: a build with no
+    // Debug drawing is only on when something can draw it. A build with no
     // renderer linked would record every drawing call and never drain it, so a
     // headless build keeps it switched off whatever the bundle asked for.
     #[cfg(feature = "rendering")]
-    let drawn = project.renderer.is_some() && project.debug_draw;
+    let debug_draw_enabled = project.renderer.is_some() && project.debug_draw;
     #[cfg(not(feature = "rendering"))]
-    let drawn = false;
-    insert_debug_resources(runtime.engine_mut().world_mut(), drawn);
+    let debug_draw_enabled = false;
+    insert_debug_resources(runtime.engine_mut().world_mut(), debug_draw_enabled);
+    // The frame breakdown is off unless the bundle was built with it on, and it
+    // has to be on before the first frame so the first window is whole.
+    runtime
+        .engine_mut()
+        .set_frame_breakdown(project.frame_breakdown);
+    // The `engine` values no module owns: the slice size has to be set
+    // before the first frame, and GPU profiling before the renderer attaches.
+    runtime.set_engine_settings(crate::settings::baked_engine_settings(project.settings));
 
-    let logging = project
+    let logging_settings_applied = project
         .logging
         .settings()
-        .map_err(|details| format!("invalid logging settings in the bundle: {details}"))
-        .and_then(|settings| {
-            crate::apply_logging_settings(&settings).map_err(|error| error.to_string())
+        .map_err(|error| format!("invalid logging settings in the bundle: {error}"))
+        .and_then(|logging_settings| {
+            crate::apply_logging_settings(&logging_settings).map_err(|error| error.to_string())
         });
-    if let Err(error) = logging {
+    if let Err(error) = logging_settings_applied {
         pill_core::warn!(
             target: telemetry_target::ENGINE,
             "the project's logging settings were not applied: {error}"
@@ -801,17 +964,20 @@ pub fn setup_with_asset_database(
         "ECS host starting (statically linked)"
     );
 
-    if let Some(database) = database {
-        runtime.engine_mut().world_mut().insert_resource(database);
+    if let Some(asset_database) = asset_database {
+        runtime
+            .engine_mut()
+            .world_mut()
+            .insert_resource(asset_database);
     }
 
     // Step 3: Register every module, then the project, in the order and under
     // the owners the reloading host uses.
     runtime._project_guard = project.initialize(runtime.engine_mut())?;
-    // The renderer registers when a window attaches it, like the loaded
-    // module. It takes the engine's reserved renderer owner, the same one the
-    // reloading host gives that module.
-    #[cfg(feature = "rendering")]
+    // The renderer registers when a window attaches it, or a display does, like
+    // the loaded module. It takes the engine's reserved renderer owner, the
+    // same one the reloading host gives that module.
+    #[cfg(any(feature = "rendering", feature = "display"))]
     {
         runtime.static_renderer = project
             .renderer
@@ -827,14 +993,14 @@ pub fn setup_with_asset_database(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
 
     use super::*;
 
     #[cfg(feature = "metrics")]
     use std::collections::HashMap;
     #[cfg(feature = "metrics")]
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     /// Held by every test that runs a frame.
     ///
@@ -844,7 +1010,7 @@ mod tests {
 
     /// How often each metric was updated, keyed by its name.
     #[cfg(feature = "metrics")]
-    type MetricSamples = Arc<Mutex<HashMap<String, usize>>>;
+    type MetricSampleCounts = Arc<Mutex<HashMap<String, usize>>>;
 
     /// A `metrics` recorder that counts updates per name.
     ///
@@ -854,7 +1020,7 @@ mod tests {
     /// is installed once behind a `OnceLock` and shared by this binary.
     #[cfg(feature = "metrics")]
     struct CountingRecorder {
-        samples: MetricSamples,
+        sample_counts: MetricSampleCounts,
     }
 
     /// A handle for one metric name. Every update is counted in the shared
@@ -862,14 +1028,14 @@ mod tests {
     #[cfg(feature = "metrics")]
     struct CountingHandle {
         name: String,
-        samples: MetricSamples,
+        sample_counts: MetricSampleCounts,
     }
 
     #[cfg(feature = "metrics")]
     impl CountingHandle {
         fn count(&self) {
             *self
-                .samples
+                .sample_counts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .entry(self.name.clone())
@@ -947,7 +1113,7 @@ mod tests {
         ) -> metrics::Counter {
             metrics::Counter::from_arc(Arc::new(CountingHandle {
                 name: key.name().to_owned(),
-                samples: self.samples.clone(),
+                sample_counts: self.sample_counts.clone(),
             }))
         }
 
@@ -958,7 +1124,7 @@ mod tests {
         ) -> metrics::Gauge {
             metrics::Gauge::from_arc(Arc::new(CountingHandle {
                 name: key.name().to_owned(),
-                samples: self.samples.clone(),
+                sample_counts: self.sample_counts.clone(),
             }))
         }
 
@@ -969,26 +1135,26 @@ mod tests {
         ) -> metrics::Histogram {
             metrics::Histogram::from_arc(Arc::new(CountingHandle {
                 name: key.name().to_owned(),
-                samples: self.samples.clone(),
+                sample_counts: self.sample_counts.clone(),
             }))
         }
     }
 
     /// The counting recorder's map, installed on first use.
     #[cfg(feature = "metrics")]
-    fn metric_samples() -> MetricSamples {
-        static SAMPLES: OnceLock<MetricSamples> = OnceLock::new();
-        SAMPLES
+    fn metric_sample_counts() -> MetricSampleCounts {
+        static SAMPLE_COUNTS: OnceLock<MetricSampleCounts> = OnceLock::new();
+        SAMPLE_COUNTS
             .get_or_init(|| {
-                let samples: MetricSamples = Arc::new(Mutex::new(HashMap::new()));
+                let sample_counts: MetricSampleCounts = Arc::new(Mutex::new(HashMap::new()));
                 let installed = metrics::set_global_recorder(CountingRecorder {
-                    samples: samples.clone(),
+                    sample_counts: sample_counts.clone(),
                 });
                 assert!(
                     installed.is_ok(),
                     "a recorder was installed before this binary's first metrics test"
                 );
-                samples
+                sample_counts
             })
             .clone()
     }
@@ -1018,8 +1184,8 @@ mod tests {
     fn pack_of(files: &[(&str, &[u8])]) -> Vec<u8> {
         use pill_engine::asset_store::{ASSET_PACK_MAGIC, ASSET_PACK_VERSION};
 
-        let index_length: usize = files.iter().map(|(path, _)| 4 + path.len() + 16).sum();
-        let mut offset = (8 + 4 + 4 + index_length) as u64;
+        let index_length_bytes: usize = files.iter().map(|(path, _)| 4 + path.len() + 16).sum();
+        let mut data_offset = (8 + 4 + 4 + index_length_bytes) as u64;
         let mut pack = Vec::new();
         pack.extend_from_slice(ASSET_PACK_MAGIC);
         pack.extend_from_slice(&ASSET_PACK_VERSION.to_le_bytes());
@@ -1027,9 +1193,9 @@ mod tests {
         for (path, bytes) in files {
             pack.extend_from_slice(&(path.len() as u32).to_le_bytes());
             pack.extend_from_slice(path.as_bytes());
-            pack.extend_from_slice(&offset.to_le_bytes());
+            pack.extend_from_slice(&data_offset.to_le_bytes());
             pack.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            offset += bytes.len() as u64;
+            data_offset += bytes.len() as u64;
         }
         for (_, bytes) in files {
             pack.extend_from_slice(bytes);
@@ -1040,7 +1206,7 @@ mod tests {
     /// A statically linked project starts and runs frames.
     #[test]
     fn a_static_project_starts_and_runs_frames() {
-        let _frame = FRAME_LOCK
+        let _frame_guard = FRAME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut runtime = setup(crate::static_project::test_project(
@@ -1054,21 +1220,117 @@ mod tests {
         assert_eq!(runtime.engine().world().entity_count(), 0);
     }
 
+    /// The capture ring the frame-report test reads.
+    ///
+    /// The telemetry stack installs once per process, so one ring serves the
+    /// whole test binary; a test reads only the lines that arrived after it
+    /// took a sequence number.
+    static CAPTURE: OnceLock<pill_core::telemetry::capture::LogBuffer> = OnceLock::new();
+
+    /// The shared capture ring, installing the stack with it the first time.
+    fn capture_ring() -> pill_core::telemetry::capture::LogBuffer {
+        CAPTURE
+            .get_or_init(|| {
+                // The stack installs the engine's metrics recorder, and a
+                // process keeps only the recorder installed first. The metrics
+                // tests need the counting one, so it goes first here - whichever
+                // test asks for the stack installs it - and the engine's install
+                // then yields to it by design.
+                #[cfg(feature = "metrics")]
+                let _ = metric_sample_counts();
+                let buffer = pill_core::telemetry::capture::LogBuffer::with_capacity(1024);
+                crate::telemetry::init_telemetry_with_capture(None, Some(buffer.clone()))
+                    .expect("the engine's default filter builds");
+                buffer
+            })
+            .clone()
+    }
+
+    /// Closes the runtime's reporting window now, so the next frame reports
+    /// instead of waiting [`FRAME_REPORT_INTERVAL_SECONDS`].
+    fn close_reporting_window(runtime: &mut Runtime) {
+        runtime.frame_statistics.window_started_at = Instant::now() - Duration::from_secs(4);
+    }
+
+    /// With the breakdown on, a window logs the block after the heartbeat;
+    /// with it off, the next window logs the heartbeat alone.
+    #[test]
+    fn a_window_with_the_breakdown_on_logs_the_block_after_the_heartbeat() {
+        let _frame_guard = FRAME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let capture = capture_ring();
+        let mut runtime = setup(crate::static_project::test_project(
+            crate::StaticProjectBackend::Native {
+                register: registers_nothing,
+                init: registers_nothing,
+            },
+        ))
+        .expect("it starts");
+
+        // Step 1: One window with the breakdown on, closed early by the test.
+        runtime.engine_mut().set_frame_breakdown(true);
+        let before_first_window = capture.latest_seq();
+        close_reporting_window(&mut runtime);
+        runtime.run_frame_from(Instant::now());
+
+        let first_window_lines = capture.since(before_first_window);
+        let heartbeat_index = first_window_lines
+            .iter()
+            .position(|line| line.message.starts_with("Heartbeat"))
+            .expect("the window logs its rate");
+        let breakdown_index = first_window_lines
+            .iter()
+            .position(|line| line.message.starts_with("Frame breakdown"))
+            .expect("the window logs the block while the breakdown is on");
+        assert!(
+            heartbeat_index < breakdown_index,
+            "the block follows the heartbeat"
+        );
+        assert!(
+            first_window_lines[breakdown_index]
+                .message
+                .contains("engine frame"),
+            "the block lists the engine's own frame: {}",
+            first_window_lines[breakdown_index].message
+        );
+
+        // Step 2: The next window reports the rate and nothing else.
+        runtime.engine_mut().set_frame_breakdown(false);
+        let before_second_window = capture.latest_seq();
+        close_reporting_window(&mut runtime);
+        runtime.run_frame_from(Instant::now());
+
+        let second_window_lines = capture.since(before_second_window);
+        assert!(
+            second_window_lines
+                .iter()
+                .any(|line| line.message.starts_with("Heartbeat")),
+            "the rate is still reported"
+        );
+        assert!(
+            !second_window_lines
+                .iter()
+                .any(|line| line.message.starts_with("Frame breakdown")),
+            "a window with the breakdown off logs no block"
+        );
+    }
+
     /// A project whose pack was fetched gets the database inserted before it
     /// initializes, so an init that loads an asset finds it. This is the
     /// browser path.
     #[test]
     fn a_fetched_pack_is_mounted_before_the_project_initializes() {
-        let bytes = pack_of(&[("fetched/pack-probe.txt", b"from the pack")]);
-        let database =
-            mount_asset_pack("project", PackSource::Fetched, bytes).expect("the pack is valid");
+        let pack_bytes = pack_of(&[("fetched/pack-probe.txt", b"from the pack")]);
+        let asset_database = mount_asset_pack("project", PackSource::Fetched, pack_bytes)
+            .expect("the pack is valid");
 
         let _runtime = setup_with_asset_database(
             crate::static_project::test_project(crate::StaticProjectBackend::Native {
                 register: registers_nothing,
                 init: record_whether_the_pack_is_mounted,
             }),
-            Some(database),
+            Some(asset_database),
         )
         .expect("it starts");
         assert!(
@@ -1076,51 +1338,72 @@ mod tests {
             "the project's init has to see the database the fetch mounted"
         );
         // The store serves the pack's bytes, not a file of the same name.
-        let bytes = pill_engine::asset_store::read(std::path::Path::new("fetched/pack-probe.txt"))
-            .expect("the packed entry reads back");
-        assert_eq!(bytes, b"from the pack");
+        let stored_bytes =
+            pill_engine::asset_store::read(std::path::Path::new("fetched/pack-probe.txt"))
+                .expect("the packed entry reads back");
+        assert_eq!(stored_bytes, b"from the pack");
     }
 
     /// One frame records one sample per metric, each under a name that says
     /// which span it measured.
     ///
-    /// Two spans exist and they are not the same number: the engine's own pass,
-    /// measured inside `Engine::process_frame`, and the caller's frame, which
-    /// also covers whatever the frontend did before handing the frame over.
-    /// One histogram carrying both mixes two meanings into one series.
+    /// The spans are not the same number. In order:
+    ///
+    /// - the engine's own pass, measured inside `Engine::process_frame`;
+    /// - the caller's frame, from the start it passed in to the end of the
+    ///   systems;
+    /// - the loop's period, from the previous frame's start to this one;
+    /// - the draw and the present, which a windowed driver reports afterwards.
+    ///
+    /// One histogram carrying two of them mixes two meanings into one series.
     #[cfg(feature = "metrics")]
     #[test]
     fn a_frame_records_one_sample_per_metric() {
-        let _frame = FRAME_LOCK
+        let _frame_guard = FRAME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let samples = metric_samples();
-        samples
+        let sample_counts = metric_sample_counts();
+        sample_counts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
 
         let mut runtime = Runtime::new();
         runtime.run_frame_from(Instant::now());
+        // The second frame is the first with a previous start to measure from.
+        runtime.run_frame_from(Instant::now());
+        #[cfg(feature = "rendering")]
+        runtime.record_present_time(Duration::from_millis(4));
 
-        let counts = samples
+        let counts = sample_counts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         assert_eq!(
             counts.get("engine.frame_time_ms").copied().unwrap_or(0),
-            1,
-            "the frontend's frame is recorded once: {counts:?}"
+            2,
+            "the frontend's frame is recorded once per frame: {counts:?}"
         );
         assert_eq!(
             counts.get("ecs.frame_time_ms").copied().unwrap_or(0),
-            1,
+            2,
             "the engine's pass is recorded once, under its own name: {counts:?}"
         );
         assert_eq!(
             counts.get("ecs.entities").copied().unwrap_or(0),
+            2,
+            "the entity count is reported once per frame: {counts:?}"
+        );
+        assert_eq!(
+            counts.get("engine.loop_period_ms").copied().unwrap_or(0),
             1,
-            "the entity count is reported once: {counts:?}"
+            "the loop's period starts on the second frame, the first with a previous start: {counts:?}"
+        );
+        #[cfg(feature = "rendering")]
+        assert_eq!(
+            counts.get("engine.present_time_ms").copied().unwrap_or(0),
+            1,
+            "the draw and the present are recorded once per windowed frame: {counts:?}"
         );
     }
 
@@ -1130,29 +1413,29 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn the_frame_metric_handles_are_resolved_on_the_first_frame() {
-        let _frame = FRAME_LOCK
+        let _frame_guard = FRAME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut runtime = Runtime::new();
         assert!(
-            runtime.frame_metrics.is_none(),
+            runtime.frame_metric_handles.is_none(),
             "a runtime must not resolve metric handles before it runs a frame"
         );
 
-        let samples = metric_samples();
-        samples
+        let sample_counts = metric_sample_counts();
+        sample_counts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
 
         runtime.run_frame_from(Instant::now());
         assert!(
-            runtime.frame_metrics.is_some(),
+            runtime.frame_metric_handles.is_some(),
             "the first frame resolves the handles"
         );
 
         runtime.run_frame_from(Instant::now());
-        let counts = samples
+        let counts = sample_counts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
@@ -1163,9 +1446,9 @@ mod tests {
         );
     }
 
-    /// Two failing systems alternate their messages: each prints once per
-    /// interval and carries the repeats counted since its last line, so
-    /// neither floods the log at frame rate and neither silences the other.
+    /// Two failing systems alternate their messages. Each prints once per
+    /// interval and carries the repeats counted since its last line, so neither
+    /// floods the log at frame rate and neither silences the other.
     #[test]
     fn alternating_frame_errors_print_once_each_per_interval() {
         const FRAME_INTERVAL: Duration = Duration::from_millis(16);
@@ -1182,19 +1465,19 @@ mod tests {
             };
             lines.extend(reporter.report(message, now));
         }
-        for message in [
+        for expected_message in [
             "physics system failed: NaN transform",
             "audio system failed: device lost",
         ] {
             let printed: Vec<u64> = lines
                 .iter()
-                .filter(|line| line.message == message)
+                .filter(|line| line.message == expected_message)
                 .map(|line| line.suppressed_repeat_count)
                 .collect();
             assert_eq!(
                 printed.len(),
                 3,
-                "{message} printed {} times in 2.5 intervals: {printed:?}",
+                "{expected_message} printed {} times in 2.5 intervals: {printed:?}",
                 printed.len()
             );
             assert_eq!(printed[0], 0, "a first sighting prints at once");
@@ -1228,16 +1511,20 @@ mod tests {
             + Duration::from_millis(64)
             + FRAME_ERROR_REPORT_INTERVAL
             + Duration::from_millis(50);
-        let lines = reporter.report("another system failed", later_at);
-        assert_eq!(lines.len(), 2, "the quiet count and the new message print");
-        assert_eq!(lines[0].message, "flooding system failed");
+        let later_lines = reporter.report("another system failed", later_at);
         assert_eq!(
-            lines[0].suppressed_repeat_count, 4,
+            later_lines.len(),
+            2,
+            "the quiet count and the new message print"
+        );
+        assert_eq!(later_lines[0].message, "flooding system failed");
+        assert_eq!(
+            later_lines[0].suppressed_repeat_count, 4,
             "the four repeats it counted"
         );
-        assert_eq!(lines[1].message, "another system failed");
-        assert_eq!(lines[1].suppressed_repeat_count, 0);
-        // The flushed message is forgotten; if it comes back it prints once.
+        assert_eq!(later_lines[1].message, "another system failed");
+        assert_eq!(later_lines[1].suppressed_repeat_count, 0);
+        // The quiet message is forgotten, so if it comes back it prints once.
         let again = reporter.report(
             "flooding system failed",
             later_at + FRAME_ERROR_REPORT_INTERVAL + Duration::from_millis(50),
@@ -1252,8 +1539,8 @@ mod tests {
     fn input_reaches_the_next_frame_and_rumble_comes_back() {
         use pill_engine::{ButtonState, Input, KeyCode, PlayerId, ResMut, SystemError};
 
-        fn rumble_on_space(mut input: ResMut<Input>) -> Result<(), SystemError> {
-            let Some(mut input) = input.get_mut() else {
+        fn rumble_on_space(mut input_resource: ResMut<Input>) -> Result<(), SystemError> {
+            let Some(mut input) = input_resource.get_mut() else {
                 return Ok(());
             };
             if input.key_pressed(KeyCode::Space) {
@@ -1267,7 +1554,7 @@ mod tests {
             .engine_mut()
             .register_system("rumble_on_space", rumble_on_space);
 
-        let _frame = FRAME_LOCK
+        let _frame_guard = FRAME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         FrameDriver::push_input(
@@ -1300,11 +1587,12 @@ mod tests {
 
     /// The preview values belong to the host from the first frame.
     ///
-    /// A renderer module may register no data: a failed load of it keeps the
-    /// world and clears only its systems, which is sound only while the module
-    /// owns nothing. So the values a renderer touches - the preview requests,
-    /// answers and the generation it counts up, and the shader a created file
-    /// should name - are inserted here, before any artifact registers.
+    /// A renderer module may register no data, because a failed load of it
+    /// keeps the world and clears only its systems. That is sound only while
+    /// the module owns nothing. So the values a renderer touches are inserted
+    /// here, before any artifact registers: the preview requests and answers,
+    /// the generation it adds one to, and the shader a created file should
+    /// name.
     #[test]
     fn the_preview_values_are_inserted_before_any_artifact_loads() {
         let mut runtime = Runtime::new();
@@ -1322,10 +1610,11 @@ mod tests {
 
     /// A host with no renderer records no debug drawing across many frames.
     ///
-    /// Nothing drains the world's [`DebugDraw`] but a renderer's frame system,
-    /// so a drawing left switched on would collect every gizmo and collider
-    /// outline a frame made and hold them until the run ended. A host therefore
-    /// creates it switched off and only a renderer's attach turns it on.
+    /// Nothing drains the world's [`DebugDraw`] but a renderer's frame system.
+    /// A drawing left switched on would collect every gizmo and collider
+    /// outline a frame made, and hold them until the run ended. A host
+    /// therefore creates it switched off, and turns it on only when a renderer
+    /// attaches.
     #[test]
     fn a_host_without_a_renderer_collects_no_debug_drawing() {
         use pill_engine::{Component, Entity, RunMode, World};
@@ -1338,17 +1627,17 @@ mod tests {
         impl Component for Marker {}
 
         fn draw_marker(world: &World, _frame: &GizmoFrame, draw: &mut GizmoDraw) -> usize {
-            let mut drawn = 0;
+            let mut drawn_line_count = 0;
             for archetype in world.archetypes_iter() {
                 if !archetype.has_component::<Marker>() {
                     continue;
                 }
                 for &_entity in &archetype.entities {
                     draw.line([0.0; 3], [1.0, 0.0, 0.0], [1.0; 4]);
-                    drawn += 1;
+                    drawn_line_count += 1;
                 }
             }
-            drawn
+            drawn_line_count
         }
 
         fn spawn_markers(world: &mut World) -> Vec<Entity> {
@@ -1379,21 +1668,21 @@ mod tests {
         }
         pill_renderer_api::gizmos::install(runtime.engine_mut(), GizmoVisibility::EditorOnly);
 
-        let _frame = FRAME_LOCK
+        let _frame_guard = FRAME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         runtime.engine_mut().set_run_mode(RunMode::Editing);
         for _ in 0..3 {
             FrameDriver::run_frame(&mut runtime).expect("a headless frame cannot fail");
         }
-        let frame = runtime
+        let collected_frame = runtime
             .engine_mut()
             .world_mut()
             .get_resource_mut::<DebugDraw>()
             .expect("the host inserts the drawing")
             .collect_frame(0.016);
         assert!(
-            frame.is_empty(),
+            collected_frame.is_empty(),
             "three frames of gizmos must not wait for a renderer that never comes"
         );
     }

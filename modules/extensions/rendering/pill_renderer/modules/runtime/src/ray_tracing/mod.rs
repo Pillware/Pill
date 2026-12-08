@@ -9,20 +9,21 @@
 //!
 //! # Design
 //!
-//! wgpu-hal 30 already knows how to open a Vulkan device for ray tracing:
-//! requesting `Features::EXPERIMENTAL_RAY_TRACING_PIPELINES` (with wgpu's
-//! experimental token) makes it enable `VK_KHR_deferred_host_operations`,
+//! wgpu-hal 30 already knows how to open a Vulkan device for ray tracing. When
+//! `Features::EXPERIMENTAL_RAY_TRACING_PIPELINES` is requested, with wgpu's
+//! experimental token, it enables `VK_KHR_deferred_host_operations`,
 //! `VK_KHR_acceleration_structure`, `VK_KHR_buffer_device_address` and
-//! `VK_KHR_ray_tracing_pipeline` with its feature struct, and it advertises
-//! that feature only when the driver supports the extension. So the renderer
-//! asks for wgpu features instead of building a `VkDeviceCreateInfo` itself,
-//! and there is no hand-written extension list to keep right.
+//! `VK_KHR_ray_tracing_pipeline`, together with the feature struct that
+//! extension needs. It reports the feature only when the driver supports the
+//! extension. So the renderer asks for wgpu features instead of building a
+//! `VkDeviceCreateInfo` itself, and there is no hand-written extension list to
+//! keep right.
 //!
 //! The decision is one value with its reason, so the startup line and the
 //! tests read the same answer and a session can say why the path did not run.
-//! The build option is the only ask: a build compiled with the `ray_tracing`
-//! feature takes the path whenever its adapter supports it, and a game turns
-//! the shadows it produces on and off with
+//! Nothing at runtime asks for the path: a build compiled with the
+//! `ray_tracing` feature takes it whenever its adapter supports it, and a game
+//! turns the shadows it produces on and off with
 //! [`pill_renderer_api::RayTracedShadows`].
 
 // External crates
@@ -33,15 +34,15 @@ use wgpu::Features;
 // =============================================================================
 
 /// The acceleration structures: one bottom-level structure per mesh, one
-/// top-level structure for the frame.
+/// top-level structure per frame in flight.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod acceleration;
 /// The raw Vulkan handles behind wgpu's device, and the functions loaded from
 /// them.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod device;
-/// Buffers with an allocation of their own, for what wgpu has no usage flag
-/// for.
+/// Buffers with an allocation of their own, for the uses wgpu's usage flags do
+/// not cover.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) mod memory;
 /// The reflection pass: the raw pipeline its dispatch is recorded with.
@@ -55,6 +56,13 @@ pub(crate) mod shadow_pass;
 /// The acceleration structures the renderer builds alongside its meshes.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 pub(crate) use acceleration::RayTracingScene;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// Whether this build carries the `ray_tracing` feature.
+pub(crate) const COMPILED: bool = cfg!(feature = "ray_tracing");
 
 // =============================================================================
 // Decision
@@ -85,7 +93,7 @@ impl Decision {
 }
 
 // =============================================================================
-// The decision
+// Free Functions
 // =============================================================================
 
 /// Decides whether the ray tracing path runs, from what the build and the
@@ -114,15 +122,12 @@ pub(crate) fn decide(
 /// The device features the renderer adds when the path runs.
 ///
 /// `EXPERIMENTAL_RAY_QUERY` gives wgpu's acceleration structures and the buffer
-/// device addresses wgpu-hal allocates for them; `EXPERIMENTAL_RAY_TRACING_PIPELINES`
-/// is what makes wgpu-hal enable the ray tracing pipeline extension the raw
-/// passes are recorded with.
+/// device addresses wgpu-hal allocates for them.
+/// `EXPERIMENTAL_RAY_TRACING_PIPELINES` is what makes wgpu-hal enable the ray
+/// tracing pipeline extension the raw passes are recorded with.
 pub(crate) fn device_features() -> Features {
     Features::EXPERIMENTAL_RAY_QUERY | Features::EXPERIMENTAL_RAY_TRACING_PIPELINES
 }
-
-/// Whether this build carries the feature.
-pub(crate) const COMPILED: bool = cfg!(feature = "ray_tracing");
 
 // =============================================================================
 // Tests

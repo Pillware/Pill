@@ -24,8 +24,8 @@
 //! Its owner, [`SystemOwner::ENGINE`](crate::SystemOwner::ENGINE), is one no
 //! reload path clears, so the report survives project and module reloads. It
 //! cannot see `pill_development_host`'s reload graveyard, where retired images
-//! stay mapped while their rows migrate, so the recycled entity ID count and
-//! the empty archetype count are the signs of a reload it can show.
+//! stay mapped while their rows migrate. So the recycled entity ID count and
+//! the empty archetype count are two signs of a reload it can show.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -45,9 +45,9 @@ use crate::world::World;
 ///
 /// This is a wall-clock interval, not a frame count. A frame count would print
 /// at whatever rate the project happens to run at, while a duration prints at
-/// the same rate in every project. It is the interval
-/// [`Engine::set_ecs_diagnostics_interval`] is normally given; the engine
-/// itself registers nothing until that setter is called.
+/// the same rate in every project. A project normally passes this value to
+/// [`Engine::set_ecs_diagnostics_interval`]; the engine itself registers
+/// nothing until that setter is called.
 ///
 /// [`Engine::set_ecs_diagnostics_interval`]: crate::Engine::set_ecs_diagnostics_interval
 pub const DEFAULT_REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -65,7 +65,7 @@ struct ColumnReport {
     /// component sets in the owning archetype's mask.
     component_bit: Option<u8>,
     /// Registered name of the component.
-    name: String,
+    component_name: String,
     /// Bytes one row of this column occupies.
     row_bytes: usize,
     /// Whether this column holds rows defined by another language, reached as
@@ -202,7 +202,7 @@ impl EcsSnapshot {
                 total_bytes += row_bytes * row_count;
                 columns.push(ColumnReport {
                     component_bit: registry.get_bit(&component_id),
-                    name: component_names
+                    component_name: component_names
                         .get(&component_id)
                         .cloned()
                         .unwrap_or_else(|| format!("{component_id:?}")),
@@ -212,7 +212,7 @@ impl EcsSnapshot {
             }
             // Sorted by mask bit, so the listing reads in the same order as the
             // set bits of the archetype's id.
-            columns.sort_by_key(|column| (column.component_bit, column.name.clone()));
+            columns.sort_by_key(|column| (column.component_bit, column.component_name.clone()));
 
             archetype_reports.push(ArchetypeReport {
                 component_mask_bits: archetype.id.0,
@@ -278,33 +278,35 @@ impl EcsSnapshot {
         const WIDTH: usize = 74;
 
         // Every content line is padded to the same width, so the borders line
-        // up whatever the content is. Widths tuned per field would drift as
-        // soon as a number grew a digit.
+        // up whatever the content is. If each field picked its own width, the
+        // layout would break as soon as a number grew a digit.
         fn write_row(out: &mut String, content: &str) {
-            let length = content.chars().count();
-            if length >= WIDTH {
+            let content_length = content.chars().count();
+            if content_length >= WIDTH {
                 let clipped: String = content.chars().take(WIDTH - 1).collect();
                 let _ = writeln!(out, "│{clipped}…│");
             } else {
-                let _ = writeln!(out, "│{content}{}│", " ".repeat(WIDTH - length));
+                let _ = writeln!(out, "│{content}{}│", " ".repeat(WIDTH - content_length));
             }
         }
 
         // Writes a line in two parts: `left` starts at the margin, `right`
-        // sits against the far edge, and the gap between them takes up the
-        // slack. Only the left side is ever cut short, because the right side
-        // holds a number, and losing digits is worse than losing the start of
-        // a name.
+        // sits against the far edge, and padding fills the gap between them.
+        // Only the left side is ever cut short, because the right side holds a
+        // number, and losing digits is worse than losing the start of a name.
         fn write_split_row(out: &mut String, left: &str, right: &str) {
-            // One space before the border, matching the margin the left side
-            // starts from, so the number is not pressed against the edge.
+            // One space between the number and the right border, so the
+            // number is not pressed against the edge.
             const RIGHT_MARGIN: usize = 1;
             let right_length = right.chars().count() + RIGHT_MARGIN;
-            let available = WIDTH.saturating_sub(right_length + 2);
+            let available_characters = WIDTH.saturating_sub(right_length + 2);
             let left_length = left.chars().count();
             let margin = " ".repeat(RIGHT_MARGIN);
-            if left_length > available {
-                let clipped: String = left.chars().take(available.saturating_sub(1)).collect();
+            if left_length > available_characters {
+                let clipped: String = left
+                    .chars()
+                    .take(available_characters.saturating_sub(1))
+                    .collect();
                 let _ = writeln!(out, "│{clipped}…  {right}{margin}│");
             } else {
                 let padding = WIDTH - left_length - right_length;
@@ -381,7 +383,7 @@ impl EcsSnapshot {
                     // Shows `rows × row size` instead of the product, so a
                     // column whose element is unexpectedly large is visible on
                     // its line.
-                    let size = format!(
+                    let size_text = format!(
                         "{} × {}{}",
                         archetype.entity_count,
                         format_bytes(column.row_bytes),
@@ -393,8 +395,8 @@ impl EcsSnapshot {
                     };
                     write_split_row(
                         &mut out,
-                        &format!("    {bit_label}  {}", column.name),
-                        &size,
+                        &format!("    {bit_label}  {}", column.component_name),
+                        &size_text,
                     );
                 }
             }
@@ -578,9 +580,9 @@ mod tests {
             .build()
             .unwrap();
 
-        let before = world.change_tick();
+        let change_tick_before = world.change_tick();
         let _ = EcsSnapshot::gather(&world);
-        assert_eq!(world.change_tick(), before);
+        assert_eq!(world.change_tick(), change_tick_before);
     }
 
     /// A resource that declares a cross-binary shared identity, plus an

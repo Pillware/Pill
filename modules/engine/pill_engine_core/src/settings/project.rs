@@ -1,35 +1,39 @@
-//! Project settings: the declared surface, the sparse documents, and the one
-//! resolution that composes them.
+//! Project settings: what a setting is, the project files that set them, and
+//! the resolution that combines both.
 //!
 //! # Responsibilities
 //!
 //! - Declares one setting ([`SettingSpec`]) and the schema of one entry
-//!   ([`ModuleSettingsSchema`]): a module, the engine, the host or the editor.
-//! - Holds the plain value a resolved setting is ([`SettingsValue`]) and the
-//!   sparse documents a project writes ([`SettingsDocument`]).
-//! - Resolves default < project file < local file < environment into
-//!   [`ResolvedSettings`], recording where every value came from.
-//! - Reports what cannot be used: an entry, group or key that is not declared,
-//!   a value of the wrong type or outside its range, an unknown `PILL__`
-//!   variable, and a top-level key that is not a setting. Strict mode turns
-//!   those reports into an error.
+//!   ([`ModuleSettingsSchema`]). An entry is a module, the engine, the host or
+//!   the editor.
+//! - Holds the plain value a setting resolves to ([`SettingsValue`]) and the
+//!   partial documents a project writes ([`SettingsDocument`]).
+//! - Combines the declared default, the project file, the local file and the
+//!   environment into [`ResolvedSettings`]. Every value keeps a record of where
+//!   it came from.
+//! - Reports an undeclared entry, group or key, a value of the wrong type or
+//!   range, an unknown `PILL__` variable, and a top-level key that is not a
+//!   setting. Strict mode turns those reports into an error.
 //!
 //! # Design
 //!
-//! A module declares its settings once, as data: the schema is a static slice
-//! of [`SettingSpec`] values, so a declaration allocates nothing and a host can
-//! read it before it applies anything. Resolved values are never a module type:
-//! [`ResolvedSettings`] maps dotted paths to plain values, and each generation
-//! reads its typed struct out of that map, so no value of a module type
-//! crosses a reload.
+//! A module declares its settings once, as data. The schema is a static slice
+//! of [`SettingSpec`] values, so declaring settings allocates nothing, and a
+//! host can read the schema before it applies anything. A resolved value is
+//! never a module type. [`ResolvedSettings`] maps dotted paths to plain values,
+//! and each generation reads its typed struct out of that map, so no value of a
+//! module type crosses a reload.
 //!
-//! Nothing here reads a registry, a file or the process environment. The
-//! caller passes all three in - the schemas, the documents and the environment
-//! pairs - which keeps the resolution testable and keeps this crate free of
-//! host policy. The walk runs over the *declared* paths rather than over the
-//! document: a declared default is always present, a document only overrides
-//! one, and a document path no schema declares is exactly the diagnostic a
-//! mistyped key has to produce.
+//! Nothing here reads a registry or a file. Only
+//! [`SettingsEnvironment::from_process`] reads the process environment; the
+//! schemas, the documents and the environment pairs all arrive as arguments.
+//! That keeps the resolution testable, and it keeps host policy out of this
+//! crate.
+//!
+//! The resolution works from the *declared* paths, not from the document. A
+//! declared default is always present, and a document only overrides one. A
+//! document path that no schema declares is exactly the mistake a mistyped key
+//! makes, so it has to produce a report.
 
 // Standard library
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +41,7 @@ use std::error::Error;
 use std::fmt;
 
 // Current crate
-// Current crate
+use super::build_targets::{BuildTargetId, ProjectSettingsDocument, GENERAL_SECTION};
 use crate::ecs::world::World;
 use crate::resource::Resource;
 
@@ -56,15 +60,40 @@ pub const ENVIRONMENT_SEPARATOR: &str = "__";
 /// The key every entry declares first: whether it is on.
 pub const ENABLED_KEY: &str = "enabled";
 
+/// One top-level `project_settings.yaml` key that describes the project
+/// instead of configuring anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectMetadataKey {
+    /// The key, as the file spells it.
+    pub key: &'static str,
+    /// What the key holds and what reads it.
+    pub description: &'static str,
+}
+
 /// Top-level `project_settings.yaml` keys that describe the project instead of
 /// configuring anything. Every other top-level scalar is reported as a setting
 /// that is in the wrong place.
-pub const PROJECT_METADATA_KEYS: [&str; 5] = [
-    "name",
-    "build_binary_name",
-    "version",
-    "author",
-    "description",
+pub const PROJECT_METADATA_KEYS: [ProjectMetadataKey; 5] = [
+    ProjectMetadataKey {
+        key: "name",
+        description: "The project's display name, used in logs and as the window title.",
+    },
+    ProjectMetadataKey {
+        key: "build_binary_name",
+        description: "The file name a build gives the project's executable or image.",
+    },
+    ProjectMetadataKey {
+        key: "version",
+        description: "The project's version, shown in the shipping build's report.",
+    },
+    ProjectMetadataKey {
+        key: "author",
+        description: "The project's author, shown in the shipping build's report.",
+    },
+    ProjectMetadataKey {
+        key: "description",
+        description: "One line about the project, shown in the shipping build's report.",
+    },
 ];
 
 // =============================================================================
@@ -82,9 +111,9 @@ pub enum SettingKind {
     Float,
     /// One line of text.
     Text,
-    /// An ordered list of text values.
+    /// An ordered list of values.
     List,
-    /// F Keys mapped to values, for a setting whose children are data rather
+    /// Keys mapped to values, for a setting whose children are data rather
     /// than declared settings (a log target, for instance).
     Table,
 }
@@ -114,7 +143,12 @@ impl fmt::Display for SettingKind {
 // =============================================================================
 
 /// One setting's value, in the plain form a resolved setting is stored in.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// The serde derives serve a shipped build, which carries the resolution as
+/// JSON. The variant name is the kind, so a value keeps its kind when it is
+/// written and read back: `{"integer": 3}` stays an integer.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SettingsValue {
     /// On or off.
     Bool(bool),
@@ -143,14 +177,14 @@ impl SettingsValue {
         }
     }
 
-    /// Reads a YAML value.
+    /// Reads a YAML value as a setting value.
     ///
     /// # Errors
     ///
-    /// Returns a message when the value is a YAML tag or carries nothing a
-    /// setting can hold.
-    pub fn from_yaml(value: serde_norway::Value) -> Result<Self, String> {
-        match value {
+    /// Returns a message when the value is a YAML tag, when a table key is not
+    /// text, or when the value is empty. None of the three can be a setting.
+    pub fn from_yaml(yaml_value: serde_norway::Value) -> Result<Self, String> {
+        match yaml_value {
             serde_norway::Value::Bool(flag) => Ok(SettingsValue::Bool(flag)),
             serde_norway::Value::Number(number) => {
                 if let Some(integer) = number.as_i64() {
@@ -163,11 +197,11 @@ impl SettingsValue {
             }
             serde_norway::Value::String(text) => Ok(SettingsValue::Text(text)),
             serde_norway::Value::Sequence(items) => {
-                let mut values = Vec::with_capacity(items.len());
+                let mut list_values = Vec::with_capacity(items.len());
                 for item in items {
-                    values.push(Self::from_yaml(item)?);
+                    list_values.push(Self::from_yaml(item)?);
                 }
-                Ok(SettingsValue::List(values))
+                Ok(SettingsValue::List(list_values))
             }
             serde_norway::Value::Mapping(mapping) => {
                 let mut table = BTreeMap::new();
@@ -270,11 +304,11 @@ impl SettingsValue {
                 .collect::<Vec<_>>()
                 .join(", "),
             SettingsValue::Table(table) => {
-                let entries: Vec<String> = table
+                let table_entries: Vec<String> = table
                     .iter()
                     .map(|(key, value)| format!("{key}: {}", value.describe()))
                     .collect();
-                format!("{{{}}}", entries.join(", "))
+                format!("{{{}}}", table_entries.join(", "))
             }
         }
     }
@@ -339,7 +373,8 @@ impl SettingDefault {
 /// When a changed value takes effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApplyTiming {
-    /// The value decides a cargo feature: changing it rebuilds and restarts.
+    /// The value is decided when the code is built: changing it rebuilds and
+    /// restarts.
     Build,
     /// The value is read once, when the program starts.
     Startup,
@@ -354,6 +389,16 @@ impl ApplyTiming {
             ApplyTiming::Build => "build",
             ApplyTiming::Startup => "startup",
             ApplyTiming::Live => "live",
+        }
+    }
+
+    /// The timing a name spells, when it is one of the three.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "build" => Some(ApplyTiming::Build),
+            "startup" => Some(ApplyTiming::Startup),
+            "live" => Some(ApplyTiming::Live),
+            _ => None,
         }
     }
 }
@@ -382,6 +427,9 @@ pub struct SettingSpec {
     pub maximum: Option<f64>,
     /// When a changed value takes effect.
     pub timing: ApplyTiming,
+    /// Whether only an embedded device config may set this value. It marks a capability of the
+    /// hardware, and a project cannot invent one.
+    pub embedded_device_only: bool,
 }
 
 impl SettingSpec {
@@ -401,6 +449,7 @@ impl SettingSpec {
             minimum: None,
             maximum: None,
             timing: ApplyTiming::Startup,
+            embedded_device_only: false,
         }
     }
 
@@ -440,6 +489,16 @@ impl SettingSpec {
         self
     }
 
+    /// The same setting, as something only an embedded device config may set.
+    ///
+    /// A capability is what the hardware can do - a shading method, a texture
+    /// filter - so a project that wrote one would be claiming hardware it may
+    /// not have. Such a value is refused outside an embedded device config file.
+    pub const fn with_embedded_device_only(mut self) -> Self {
+        self.embedded_device_only = true;
+        self
+    }
+
     /// What kind of value the setting holds.
     pub fn kind(&self) -> SettingKind {
         self.default.kind()
@@ -463,21 +522,7 @@ impl SettingSpec {
     /// The environment variable that overrides the setting:
     /// `PILL__<ENTRY>__<GROUP>__<KEY>`.
     pub fn environment_variable(&self, entry: &str) -> String {
-        let group = if self.group.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "{}{}",
-                self.group.to_ascii_uppercase(),
-                ENVIRONMENT_SEPARATOR
-            )
-        };
-        format!(
-            "{ENVIRONMENT_PREFIX}{}{}{group}{}",
-            entry.to_ascii_uppercase(),
-            ENVIRONMENT_SEPARATOR,
-            self.key.to_ascii_uppercase()
-        )
+        environment_variable_name(entry, self.group, self.key)
     }
 }
 
@@ -485,8 +530,8 @@ impl SettingSpec {
 // ModuleSettingsSchema
 // =============================================================================
 
-/// Every setting one entry declares: a module, the engine, the host or the
-/// editor.
+/// Every setting one entry declares. An entry is a module, or the engine, the
+/// host or the editor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ModuleSettingsSchema {
     /// The entry's name: a crate name, or `engine`, `host` or `editor`.
@@ -513,6 +558,234 @@ impl ModuleSettingsSchema {
 }
 
 // =============================================================================
+// SettingView
+// =============================================================================
+
+/// One declared setting, borrowed from the declaration that holds it.
+///
+/// A compiled schema keeps its values as constants. A schema produced by a
+/// source scan keeps them as text it read. This view lets the resolution read
+/// both the same way, so one implementation serves a loaded module and a module
+/// the tool knows only from its source.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingView<'a> {
+    /// The group the setting sits in; empty for a key directly under the entry.
+    pub group: &'a str,
+    /// The setting's own name.
+    pub key: &'a str,
+    /// What the setting is when nothing overrides it.
+    pub default: SettingsValue,
+    /// One line saying what the setting does.
+    pub description: &'a str,
+    /// The smallest accepted value, for a number.
+    pub minimum: Option<f64>,
+    /// The largest accepted value, for a number.
+    pub maximum: Option<f64>,
+    /// When a changed value takes effect.
+    pub timing: ApplyTiming,
+    /// Whether only an embedded device config may set this value.
+    pub embedded_device_only: bool,
+}
+
+impl SettingView<'_> {
+    /// What kind of value the setting holds.
+    pub fn kind(&self) -> SettingKind {
+        self.default.kind()
+    }
+
+    /// The setting's path inside its entry: `group.key`, or just `key`.
+    pub fn path(&self) -> String {
+        if self.group.is_empty() {
+            self.key.to_string()
+        } else {
+            format!("{}.{}", self.group, self.key)
+        }
+    }
+
+    /// The setting's full dotted path, entry first.
+    pub fn full_path(&self, entry: &str) -> String {
+        format!("{entry}.{}", self.path())
+    }
+
+    /// The environment variable that overrides the setting.
+    pub fn environment_variable(&self, entry: &str) -> String {
+        environment_variable_name(entry, self.group, self.key)
+    }
+}
+
+// =============================================================================
+// OwnedSettingsSchema
+// =============================================================================
+
+/// One setting an owned schema declares.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnedSettingSpec {
+    /// The group the setting sits in; empty for a key directly under the entry.
+    pub group: String,
+    /// The setting's own name.
+    pub key: String,
+    /// What the setting is when nothing overrides it.
+    pub default: SettingsValue,
+    /// One line saying what the setting does.
+    pub description: String,
+    /// The smallest accepted value, for a number.
+    pub minimum: Option<f64>,
+    /// The largest accepted value, for a number.
+    pub maximum: Option<f64>,
+    /// When a changed value takes effect.
+    pub timing: ApplyTiming,
+    /// Whether only an embedded device config may set this value.
+    pub embedded_device_only: bool,
+}
+
+impl OwnedSettingSpec {
+    /// A setting that applies at startup and accepts any value of its kind.
+    pub fn new(
+        group: impl Into<String>,
+        key: impl Into<String>,
+        default: SettingsValue,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            group: group.into(),
+            key: key.into(),
+            default,
+            description: description.into(),
+            minimum: None,
+            maximum: None,
+            timing: ApplyTiming::Startup,
+            embedded_device_only: false,
+        }
+    }
+}
+
+/// Every setting one entry declares, held as owned values. A source scan
+/// produces this form.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OwnedSettingsSchema {
+    /// The entry's name: a crate name, or `engine`, `host` or `editor`.
+    pub module: String,
+    /// The declared settings, `enabled` first.
+    pub settings: Vec<OwnedSettingSpec>,
+}
+
+// =============================================================================
+// DeclaredSchema
+// =============================================================================
+
+/// One entry's declared settings, whichever declaration holds them.
+///
+/// A hosted run resolves against schemas the loaded artifacts compiled; a tool
+/// that reads a project before anything is built resolves against the index a
+/// source scan produces. Both answer the same questions.
+#[derive(Clone, Copy, Debug)]
+pub enum DeclaredSchema<'a> {
+    /// A schema a module, the engine, the host or the editor declares in code.
+    Compiled(&'a ModuleSettingsSchema),
+    /// A schema a source scan produced.
+    Scanned(&'a OwnedSettingsSchema),
+}
+
+impl<'a> DeclaredSchema<'a> {
+    /// The entry's name.
+    pub fn module(&self) -> &'a str {
+        match self {
+            DeclaredSchema::Compiled(schema) => schema.module,
+            DeclaredSchema::Scanned(schema) => &schema.module,
+        }
+    }
+
+    /// The declared setting at `path` (`group.key` or `key`).
+    pub fn spec(&self, path: &str) -> Option<SettingView<'a>> {
+        match self {
+            DeclaredSchema::Compiled(schema) => schema.spec(path).map(|spec| SettingView {
+                group: spec.group,
+                key: spec.key,
+                default: spec.default.value(),
+                description: spec.description,
+                minimum: spec.minimum,
+                maximum: spec.maximum,
+                timing: spec.timing,
+                embedded_device_only: spec.embedded_device_only,
+            }),
+            DeclaredSchema::Scanned(schema) => schema
+                .settings
+                .iter()
+                .find(|spec| setting_path(&spec.group, &spec.key) == path)
+                .map(|spec| SettingView {
+                    group: &spec.group,
+                    key: &spec.key,
+                    default: spec.default.clone(),
+                    description: &spec.description,
+                    minimum: spec.minimum,
+                    maximum: spec.maximum,
+                    timing: spec.timing,
+                    embedded_device_only: spec.embedded_device_only,
+                }),
+        }
+    }
+
+    /// Every declared setting, in declaration order.
+    pub fn settings(&self) -> Vec<SettingView<'a>> {
+        match self {
+            DeclaredSchema::Compiled(schema) => schema
+                .settings
+                .iter()
+                .map(|spec| SettingView {
+                    group: spec.group,
+                    key: spec.key,
+                    default: spec.default.value(),
+                    description: spec.description,
+                    minimum: spec.minimum,
+                    maximum: spec.maximum,
+                    timing: spec.timing,
+                    embedded_device_only: spec.embedded_device_only,
+                })
+                .collect(),
+            DeclaredSchema::Scanned(schema) => schema
+                .settings
+                .iter()
+                .map(|spec| SettingView {
+                    group: &spec.group,
+                    key: &spec.key,
+                    default: spec.default.clone(),
+                    description: &spec.description,
+                    minimum: spec.minimum,
+                    maximum: spec.maximum,
+                    timing: spec.timing,
+                    embedded_device_only: spec.embedded_device_only,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The path a setting's group and key spell.
+fn setting_path(group: &str, key: &str) -> String {
+    if group.is_empty() {
+        key.to_string()
+    } else {
+        format!("{group}.{key}")
+    }
+}
+
+/// The environment variable that overrides a setting,
+/// `PILL__<ENTRY>__<GROUP>__<KEY>`.
+fn environment_variable_name(entry: &str, group: &str, key: &str) -> String {
+    let group = if group.is_empty() {
+        String::new()
+    } else {
+        format!("{}{}", group.to_ascii_uppercase(), ENVIRONMENT_SEPARATOR)
+    };
+    format!(
+        "{ENVIRONMENT_PREFIX}{}{}{group}{}",
+        entry.to_ascii_uppercase(),
+        ENVIRONMENT_SEPARATOR,
+        key.to_ascii_uppercase()
+    )
+}
+
+// =============================================================================
 // SettingsOutcome
 // =============================================================================
 
@@ -529,12 +802,12 @@ pub enum SettingsOutcome {
 // DeclaredSettings
 // =============================================================================
 
-/// The typed form a module reads its settings through.
+/// The typed struct a module reads its settings from.
 ///
-/// A derive implements this for the struct a module declares: the schema comes
-/// from the struct's fields and decorators, and [`Self::from_resolved`] reads
-/// each field out of the resolved tree, falling back to the declared default
-/// when the entry is not in the tree at all.
+/// A derive implements this for the struct a module declares. The schema comes
+/// from the struct's fields and decorators. [`Self::from_resolved`] reads each
+/// field out of the resolved settings, and uses the declared default when the
+/// entry is not in them at all.
 pub trait DeclaredSettings {
     /// The entry the settings belong to.
     const MODULE: &'static str;
@@ -561,9 +834,10 @@ pub trait ModuleSettings: Resource {
 
     /// Applies a resolved settings value.
     ///
-    /// Return [`SettingsOutcome::Refused`] when the value cannot be used - out
-    /// of range for the subsystem's current state, or a value that cannot
-    /// change while it runs - and leave the manager exactly as it was.
+    /// Return [`SettingsOutcome::Refused`] when the value cannot be used. That
+    /// covers a value out of range for the subsystem's current state, and a
+    /// value that cannot change while the subsystem runs. Leaving the manager
+    /// exactly as it was is part of refusing.
     fn apply_settings(&mut self, values: &Self::Values) -> SettingsOutcome;
 }
 
@@ -581,12 +855,13 @@ pub fn apply_module_settings<T: ModuleSettings>(
         .map(|manager| manager.apply_settings(&values))
 }
 
-/// Registers a manager's settings surface with an engine.
+/// Registers a manager's settings with an engine.
 ///
 /// The artifact's registration half calls this once per generation. A module
-/// that registers the same entry again - a reload, or two managers of one
-/// module - replaces the earlier registration, so the applier always points
-/// into the newest image.
+/// that registers the same entry again replaces the earlier registration. That
+/// happens on a reload, or when two managers belong to one module. Because the
+/// newer registration replaces the older one, the applier always points into
+/// the newest image.
 pub fn register_settings<T: ModuleSettings>(engine: &mut crate::engine::Engine) {
     engine.register_module_settings::<T>();
 }
@@ -595,16 +870,15 @@ pub fn register_settings<T: ModuleSettings>(engine: &mut crate::engine::Engine) 
 // ModuleSettingsRegistration
 // =============================================================================
 
-/// One registered settings surface: what an entry declares and how its live
-/// manager takes the values.
+/// One registered settings entry point: what an entry declares and how its
+/// live manager takes the values.
 ///
-/// Both halves are function pointers into the artifact that registered them,
-/// so the registration follows the same lifetime rule as a resource's drop
-/// function: valid while that image is mapped, and replaced by the artifact's
-/// next generation.
+/// Both halves are function pointers into the artifact that registered them.
+/// They follow the same lifetime rule as a resource's drop function: valid while
+/// that image is mapped, and replaced by the artifact's next generation.
 #[derive(Clone, Copy, Debug)]
 pub struct ModuleSettingsRegistration {
-    /// The entry the surface belongs to.
+    /// The entry this registration belongs to.
     pub module: &'static str,
     /// The entry's declared schema.
     pub schema: fn() -> ModuleSettingsSchema,
@@ -617,25 +891,49 @@ pub struct ModuleSettingsRegistration {
 // =============================================================================
 
 /// Where a resolved value came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// The serde derives serve a shipped build's payload. A baked value keeps the
+/// layer that set it, so a shipped run reports where each value came from, just
+/// as a development run does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SettingSource {
     /// The declared default.
+    #[default]
     Default,
+    /// An embedded device config folder's `pill_software_renderer.yaml`, under the embedded device config's name.
+    EmbeddedDevice(String),
     /// `project_settings.yaml`.
     Project,
     /// `project_settings.local.yaml`.
     Local,
+    /// A build target's overlay, spelled `<frontend>.<name>`.
+    Target(String),
     /// A `PILL__` environment variable.
     Environment,
 }
 
 impl SettingSource {
     /// The source's name in a log line, a tooltip or the settings dump.
-    pub const fn as_str(self) -> &'static str {
+    pub fn describe(&self) -> String {
+        match self {
+            SettingSource::Default => "default".to_string(),
+            SettingSource::EmbeddedDevice(name) => format!("embedded_device {name}"),
+            SettingSource::Project => "project_settings.yaml".to_string(),
+            SettingSource::Local => "project_settings.local.yaml".to_string(),
+            SettingSource::Target(name) => format!("target {name}"),
+            SettingSource::Environment => "environment".to_string(),
+        }
+    }
+
+    /// The source's name, borrowed when it needs no formatting.
+    pub fn as_str(&self) -> &'static str {
         match self {
             SettingSource::Default => "default",
+            SettingSource::EmbeddedDevice(_) => "embedded_device",
             SettingSource::Project => "project_settings.yaml",
             SettingSource::Local => "project_settings.local.yaml",
+            SettingSource::Target(_) => "target",
             SettingSource::Environment => "environment",
         }
     }
@@ -643,7 +941,7 @@ impl SettingSource {
 
 impl fmt::Display for SettingSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+        formatter.write_str(&self.describe())
     }
 }
 
@@ -745,33 +1043,41 @@ impl ResolvedSettings {
     /// Every value that is not its declared default, as `entry.path`, with the
     /// value and its source, in entry then path order.
     pub fn non_default_values(&self) -> Vec<(String, &ResolvedValue)> {
-        let mut values = Vec::new();
+        let mut overridden_values = Vec::new();
         for (entry, settings) in &self.entries {
             for (path, resolved) in settings {
                 if resolved.source != SettingSource::Default {
-                    values.push((format!("{entry}.{path}"), resolved));
+                    overridden_values.push((format!("{entry}.{path}"), resolved));
                 }
             }
         }
-        values
+        overridden_values
     }
 
     /// Every resolved value, as `entry.path`, with the value and its source.
     pub fn all_values(&self) -> Vec<(String, &ResolvedValue)> {
-        let mut values = Vec::new();
+        let mut resolved_values = Vec::new();
         for (entry, settings) in &self.entries {
             for (path, resolved) in settings {
-                values.push((format!("{entry}.{path}"), resolved));
+                resolved_values.push((format!("{entry}.{path}"), resolved));
             }
         }
-        values
+        resolved_values
     }
 
-    fn insert(&mut self, entry: &str, path: &str, value: ResolvedValue) {
+    fn insert(&mut self, entry: &str, path: &str, resolved_value: ResolvedValue) {
+        self.set(entry, path, resolved_value)
+    }
+
+    /// Puts one value in `entry` at `path`, replacing what was there.
+    ///
+    /// A resolution fills itself through this, and a shipped build reads its
+    /// baked values in the same way, so the two hold their values alike.
+    pub fn set(&mut self, entry: &str, path: &str, resolved_value: ResolvedValue) {
         self.entries
             .entry(entry.to_string())
             .or_default()
-            .insert(path.to_string(), value);
+            .insert(path.to_string(), resolved_value);
     }
 
     fn report(&mut self, diagnostic: SettingsDiagnostic) {
@@ -833,7 +1139,7 @@ pub struct SettingsDocumentError {
 }
 
 impl SettingsDocumentError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(super) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -852,18 +1158,18 @@ impl Error for SettingsDocumentError {}
 // SettingsDocument
 // =============================================================================
 
-/// One sparse settings document: the entries a project file or its local
+/// One partial settings document: the entries that a project file or its local
 /// override sets.
 ///
-/// The document keeps only what it was given. A top-level table is an entry -
-/// `modules:*` is flattened into one entry per module, and `engine`, `host`
-/// and `editor` are entries of their own - while a top-level scalar is project
-/// metadata when it is one of [`PROJECT_METADATA_KEYS`] and a misplaced setting
-/// otherwise.
+/// The document keeps only what the file gave it. A top-level table is an
+/// entry. The tables under `modules:` become one entry each, and `engine`,
+/// `host` and `editor` are entries of their own. A top-level scalar is project
+/// metadata when it is one of [`PROJECT_METADATA_KEYS`]; any other scalar is a
+/// setting in the wrong place.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsDocument {
-    /// The entries the document sets, in the order the file lists them - which
-    /// is the order modules load in.
+    /// The entries the document sets, in the order the file lists them. That
+    /// order is the module load order.
     entries: Vec<(String, SettingsValue)>,
     /// The entries that came from under `modules:`, so a module is told apart
     /// from a table that belongs at the top level.
@@ -890,6 +1196,36 @@ impl SettingsDocument {
         }
     }
 
+    /// A document holding one module's own settings, in the form an embedded device config folder
+    /// writes them: the module's body without a `modules:` wrapper.
+    ///
+    /// A key written with nothing after it means "not set", so it is dropped
+    /// instead of being read as an empty value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the value is not a mapping, or when it holds
+    /// something that cannot be a setting.
+    pub fn module_body(
+        module: &str,
+        yaml_value: serde_norway::Value,
+    ) -> Result<Self, SettingsDocumentError> {
+        if yaml_value.is_null() {
+            return Ok(Self::empty());
+        }
+        let serde_norway::Value::Mapping(_) = yaml_value else {
+            return Err(SettingsDocumentError::new(format!(
+                "{module}: the module's settings are a mapping"
+            )));
+        };
+        let entry_settings = SettingsValue::from_yaml(drop_empty_values(yaml_value))
+            .map_err(|error| SettingsDocumentError::new(format!("{module}: {error}")))?;
+        Ok(Self::from_entries(vec![(
+            module.to_string(),
+            entry_settings,
+        )]))
+    }
+
     /// Reads a YAML file's text.
     ///
     /// # Errors
@@ -897,9 +1233,9 @@ impl SettingsDocument {
     /// Returns a message when the text is not valid YAML, when the top level
     /// is not a mapping, or when a `modules:` entry is not a mapping.
     pub fn from_yaml_text(text: &str) -> Result<Self, SettingsDocumentError> {
-        let value: serde_norway::Value = serde_norway::from_str(text)
+        let yaml_value: serde_norway::Value = serde_norway::from_str(text)
             .map_err(|error| SettingsDocumentError::new(format!("not valid YAML: {error}")))?;
-        Self::from_yaml_value(value)
+        Self::from_yaml_value(yaml_value)
     }
 
     /// Reads a YAML value that must be a mapping.
@@ -909,12 +1245,12 @@ impl SettingsDocument {
     /// Returns a message when the value is not a mapping, when a `modules:`
     /// entry is not a mapping, or when an entry holds something a document
     /// cannot.
-    pub fn from_yaml_value(value: serde_norway::Value) -> Result<Self, SettingsDocumentError> {
+    pub fn from_yaml_value(yaml_value: serde_norway::Value) -> Result<Self, SettingsDocumentError> {
         // A file holding only comments parses to nothing; it sets nothing.
-        if value.is_null() {
+        if yaml_value.is_null() {
             return Ok(Self::empty());
         }
-        let serde_norway::Value::Mapping(mapping) = value else {
+        let serde_norway::Value::Mapping(mapping) = yaml_value else {
             return Err(SettingsDocumentError::new(
                 "the top level is not a mapping of settings",
             ));
@@ -927,9 +1263,9 @@ impl SettingsDocument {
                 ));
             };
             if key == "modules" {
-                // An empty list is the other way to say "no module": it means
-                // the same as an empty mapping, so a project that lists none has
-                // one spelling fewer to get wrong.
+                // An empty list means the same as an empty mapping: the
+                // project lists no module. Accepting both spellings leaves a
+                // project fewer ways to get this wrong.
                 let modules = match item {
                     serde_norway::Value::Mapping(modules) => modules,
                     serde_norway::Value::Sequence(entries) if entries.is_empty() => {
@@ -941,29 +1277,32 @@ impl SettingsDocument {
                         ));
                     }
                 };
-                for (module, settings) in modules {
+                for (module, settings_yaml) in modules {
                     let serde_norway::Value::String(module) = module else {
                         return Err(SettingsDocumentError::new(
                             "a module name is not text".to_string(),
                         ));
                     };
-                    let item = drop_empty_values(settings);
-                    let settings = SettingsValue::from_yaml(item).map_err(|error| {
+                    let yaml = drop_empty_values(settings_yaml);
+                    let entry_settings = SettingsValue::from_yaml(yaml).map_err(|error| {
                         SettingsDocumentError::new(format!("modules.{module}: {error}"))
                     })?;
-                    document.entries.push((module.clone(), settings));
+                    document.entries.push((module.clone(), entry_settings));
                     document.module_entries.insert(module);
                 }
                 continue;
             }
-            if PROJECT_METADATA_KEYS.contains(&key.as_str()) {
+            if PROJECT_METADATA_KEYS
+                .iter()
+                .any(|metadata| metadata.key == key.as_str())
+            {
                 continue;
             }
             if matches!(item, serde_norway::Value::Mapping(_)) {
-                let item = drop_empty_values(item);
-                let settings = SettingsValue::from_yaml(item)
+                let yaml = drop_empty_values(item);
+                let entry_settings = SettingsValue::from_yaml(yaml)
                     .map_err(|error| SettingsDocumentError::new(format!("{key}: {error}")))?;
-                document.entries.push((key, settings));
+                document.entries.push((key, entry_settings));
             } else {
                 // A scalar here is a setting in the old flat shape, or a
                 // misspelled entry. Either way it belongs nowhere in a
@@ -1026,8 +1365,8 @@ impl SettingsDocument {
 ///
 /// `theme:` with no value reads as null, and a person writing that means "not
 /// set", not "a value of no kind".
-fn drop_empty_values(value: serde_norway::Value) -> serde_norway::Value {
-    match value {
+fn drop_empty_values(yaml_value: serde_norway::Value) -> serde_norway::Value {
+    match yaml_value {
         serde_norway::Value::Mapping(mapping) => serde_norway::Value::Mapping(
             mapping
                 .into_iter()
@@ -1111,14 +1450,14 @@ pub struct SettingsResolutionInput<'a> {
     /// The entries whose code is present: the enabled modules, plus `engine`,
     /// `host` and `editor`.
     pub loaded_entries: &'a [&'a str],
-    /// The entries the project lists but turned off; their settings are not
-    /// checked, which is reported once per entry.
+    /// The entries the project lists but turned off. Their settings are not
+    /// checked, and that is reported once per entry.
     pub disabled_entries: &'a [&'a str],
-    /// The entries whose schema is not known yet: a module declares its
-    /// settings in its own crate, so the run that reads the project's files
-    /// before any artifact has loaded cannot check them. Nothing is reported
-    /// for such an entry now; the resolution that runs after the modules load
-    /// checks it.
+    /// The entries whose schema is not known yet. A module declares its
+    /// settings in its own crate, so a run that reads the project's files
+    /// before any artifact has loaded cannot check them. Such a run does not
+    /// report the entry's document values. The resolution that runs after the
+    /// modules load checks them instead.
     pub deferred_entries: &'a [&'a str],
     /// The project's own document.
     pub project: Option<&'a SettingsDocument>,
@@ -1168,10 +1507,158 @@ impl fmt::Display for SettingsErrors {
 impl Error for SettingsErrors {}
 
 // =============================================================================
+// SettingsLayer
+// =============================================================================
+
+/// One layer of a resolution: a document, plus where a value it sets comes
+/// from.
+///
+/// Layers are given lowest priority first. A project build's layers are the
+/// embedded device config folder, then the project file with its overlays, then the local file
+/// with its overlays. The environment always wins over all of them.
+#[derive(Clone, Debug)]
+pub struct SettingsLayer<'a> {
+    /// The document this layer writes.
+    pub document: &'a SettingsDocument,
+    /// Where a value this layer sets comes from.
+    pub source: SettingSource,
+    /// What to call the layer in a diagnostic, when the source alone does not
+    /// say which overlay wrote the key: `<frontend>.general` or
+    /// `<frontend>.<name>`.
+    pub origin: Option<String>,
+    /// Whether this layer is one of a build's overlays (`<frontend>.general`
+    /// or one named target) rather than a base document or an embedded device config folder.
+    ///
+    /// An overlay describes a shipped build. The bundle keeps the resolution
+    /// the build had, and the game applies it at startup. The resolution reads
+    /// an overlay layer like any other, so a value written there is used
+    /// exactly as a value from the base document.
+    pub overlay: bool,
+}
+
+impl<'a> SettingsLayer<'a> {
+    /// The base document of a settings file.
+    pub fn base(document: &'a SettingsDocument, source: SettingSource) -> Self {
+        Self {
+            document,
+            source,
+            origin: None,
+            overlay: false,
+        }
+    }
+
+    /// An embedded device config folder's document for one module.
+    pub fn embedded_device(name: &str, document: &'a SettingsDocument) -> Self {
+        Self {
+            document,
+            source: SettingSource::EmbeddedDevice(name.to_string()),
+            origin: None,
+            overlay: false,
+        }
+    }
+
+    /// One overlay: `<frontend>.general` or `<frontend>.<name>`.
+    pub fn overlay(document: &'a SettingsDocument, source: SettingSource, origin: String) -> Self {
+        Self {
+            document,
+            source,
+            origin: Some(origin),
+            overlay: true,
+        }
+    }
+}
+
+// =============================================================================
+// BuildLayers
+// =============================================================================
+
+/// Everything the layers of one build come from.
+///
+/// The layers are built lowest priority first: the embedded device config folder, then the
+/// project file with its base document and overlays, then the local file with
+/// its own. The `PILL__` environment comes last, and [`resolve_layers`] applies
+/// it itself.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildLayers<'a> {
+    /// The project's own file, as parsed.
+    pub project: Option<&'a ProjectSettingsDocument>,
+    /// The local override, when the caller reads one. A dev run reads it; a
+    /// shipping build reads it only when asked.
+    pub local: Option<&'a ProjectSettingsDocument>,
+    /// The build the overlays are for; `None` for a dev run, which reads the
+    /// base documents only.
+    pub target: Option<&'a BuildTargetId>,
+    /// The embedded device config folder's renderer document under its name, when the build
+    /// names an embedded device config.
+    pub embedded_device: Option<(&'a str, &'a SettingsDocument)>,
+}
+
+/// The layers one build resolves, lowest priority first.
+pub fn build_layers(input: BuildLayers<'_>) -> Vec<SettingsLayer<'_>> {
+    let mut layers = Vec::new();
+    if let Some((name, document)) = input.embedded_device {
+        layers.push(SettingsLayer::embedded_device(name, document));
+    }
+    for (file, source) in [
+        (input.project, SettingSource::Project),
+        (input.local, SettingSource::Local),
+    ] {
+        let Some(file) = file else {
+            continue;
+        };
+        layers.push(SettingsLayer::base(file.base(), source.clone()));
+        let Some(target) = input.target else {
+            continue;
+        };
+        let Some(frontend) = file.overrides().frontend(target.frontend()) else {
+            continue;
+        };
+        layers.push(SettingsLayer::overlay(
+            frontend.general().settings(),
+            source.clone(),
+            format!("{}.{GENERAL_SECTION}", target.frontend()),
+        ));
+        if let Some(overlay) = target.name().and_then(|name| frontend.target(name)) {
+            layers.push(SettingsLayer::overlay(
+                overlay.settings(),
+                SettingSource::Target(target.to_string()),
+                target.to_string(),
+            ));
+        }
+    }
+    layers
+}
+
+// =============================================================================
+// LayeredResolutionInput
+// =============================================================================
+
+/// Everything one layered resolution reads.
+#[derive(Clone, Copy, Debug)]
+pub struct LayeredResolutionInput<'a> {
+    /// The declared schemas, in any order: the loaded ones and any the caller
+    /// read from source.
+    pub schemas: &'a [DeclaredSchema<'a>],
+    /// The entries whose code is present.
+    pub loaded_entries: &'a [&'a str],
+    /// The entries the project turned off.
+    pub disabled_entries: &'a [&'a str],
+    /// The entries whose schema is not known to this resolution.
+    pub deferred_entries: &'a [&'a str],
+    /// The documents, lowest priority first.
+    pub layers: &'a [SettingsLayer<'a>],
+    /// The environment variables that override settings.
+    pub environment: &'a SettingsEnvironment,
+    /// Whether a report is fatal.
+    pub strict: bool,
+}
+
+// =============================================================================
 // Resolution
 // =============================================================================
 
-/// Resolves every declared setting, in the order default < project < local <
+/// Resolves every declared setting over the four sources, lowest priority
+/// first: the declared default, the project file, the local override, then the
 /// environment.
 ///
 /// # Errors
@@ -1179,32 +1666,68 @@ impl Error for SettingsErrors {}
 /// With `strict`, returns every report the resolution made instead of recording
 /// it on the result.
 pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, SettingsErrors> {
+    let mut layers = Vec::new();
+    if let Some(project) = input.project {
+        layers.push(SettingsLayer::base(project, SettingSource::Project));
+    }
+    if let Some(local) = input.local {
+        layers.push(SettingsLayer::base(local, SettingSource::Local));
+    }
+    let schemas: Vec<DeclaredSchema<'_>> =
+        input.schemas.iter().map(DeclaredSchema::Compiled).collect();
+    resolve_layers(LayeredResolutionInput {
+        schemas: &schemas,
+        loaded_entries: input.loaded_entries,
+        disabled_entries: input.disabled_entries,
+        deferred_entries: input.deferred_entries,
+        layers: &layers,
+        environment: input.environment,
+        strict: input.strict,
+    })
+}
+
+/// Resolves every declared setting out of a stack of layers.
+///
+/// The stack is read lowest priority first. A value in a later layer replaces
+/// the one before it, key by key, and the `PILL__` environment replaces every
+/// layer. A capability is a value that only an embedded device config may set, so only an
+/// embedded device config layer may provide one. When a project, a local override or an environment
+/// variable sets one, the value is reported and ignored.
+///
+/// # Errors
+///
+/// With `strict`, returns every report the resolution made instead of recording
+/// it on the result.
+pub fn resolve_layers(
+    input: LayeredResolutionInput<'_>,
+) -> Result<ResolvedSettings, SettingsErrors> {
     let mut resolved = ResolvedSettings::default();
-    let schemas: BTreeMap<&str, &ModuleSettingsSchema> = input
+    let schemas: BTreeMap<&str, DeclaredSchema<'_>> = input
         .schemas
         .iter()
-        .map(|schema| (schema.module, schema))
+        .map(|schema| (schema.module(), *schema))
         .collect();
-    let loaded: BTreeSet<&str> = input.loaded_entries.iter().copied().collect();
-    let disabled: BTreeSet<&str> = input.disabled_entries.iter().copied().collect();
-    let deferred: BTreeSet<&str> = input.deferred_entries.iter().copied().collect();
+    let loaded_entries: BTreeSet<&str> = input.loaded_entries.iter().copied().collect();
+    let disabled_entries: BTreeSet<&str> = input.disabled_entries.iter().copied().collect();
+    let deferred_entries: BTreeSet<&str> = input.deferred_entries.iter().copied().collect();
 
     // Step 1: every declared setting of every present entry.
     for (module, schema) in &schemas {
-        if disabled.contains(module) {
+        if disabled_entries.contains(module) {
             resolved.report(SettingsDiagnostic::new(
                 *module,
                 "the entry is disabled; its settings are not checked",
             ));
             continue;
         }
-        if !loaded.contains(module) {
+        if !loaded_entries.contains(module) {
             continue;
         }
-        for spec in schema.settings {
+        for spec in schema.settings() {
             let path = spec.path();
-            let (value, report) = resolve_setting(module, spec, &input);
-            resolved.insert(module, &path, value);
+            let (resolved_value, report) =
+                resolve_setting(module, &spec, input.layers, input.environment);
+            resolved.insert(module, &path, resolved_value);
             if let Some(report) = report {
                 resolved.report(report);
             }
@@ -1212,33 +1735,47 @@ pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, S
     }
 
     // Step 2: what the documents set that no schema declares.
-    for document in [input.project, input.local] {
-        let Some(document) = document else {
-            continue;
-        };
-        for (entry, settings) in document.entries() {
+    for layer in input.layers {
+        for (entry, settings) in layer.document.entries() {
             let declared = schemas.get(entry).copied();
-            if disabled.contains(entry) || (declared.is_none() && deferred.contains(entry)) {
+            if disabled_entries.contains(entry)
+                || (declared.is_none() && deferred_entries.contains(entry))
+            {
                 continue;
             }
-            if declared.is_none() && !loaded.contains(entry) {
+            if declared.is_none() && !loaded_entries.contains(entry) {
+                let path = match &layer.origin {
+                    Some(origin) => format!("{origin}.{entry}"),
+                    None => entry.to_string(),
+                };
                 let mut diagnostic = SettingsDiagnostic::new(
-                    entry,
+                    path,
                     "no such entry: it is neither a listed module nor the engine, host or editor",
                 );
                 if let Some(suggestion) =
-                    closest(entry, schemas.keys().map(|name| (*name).to_string()))
+                    closest_candidate(entry, schemas.keys().map(|name| (*name).to_string()))
                 {
                     diagnostic = diagnostic.with_suggestion(suggestion);
                 }
                 resolved.report(diagnostic);
                 continue;
             }
-            report_unknown_paths(entry, settings, declared, &mut resolved, &schemas);
+            report_unknown_paths(
+                entry,
+                settings,
+                declared,
+                layer.origin.as_deref(),
+                &mut resolved,
+                &schemas,
+            );
         }
-        for key in document.misplaced_keys() {
+        for key in layer.document.misplaced_keys() {
+            let path = match &layer.origin {
+                Some(origin) => format!("{origin}.{key}"),
+                None => key.clone(),
+            };
             resolved.report(SettingsDiagnostic::new(
-                key,
+                path,
                 "a top-level key is not a setting; put it under a module entry, `engine:`, \
                  `host:` or `editor:`",
             ));
@@ -1255,18 +1792,20 @@ pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, S
             ));
             continue;
         };
-        if disabled.contains(entry.as_str()) {
+        if disabled_entries.contains(entry.as_str()) {
             continue;
         }
-        let known = schemas
+        let is_known = schemas
             .get(entry.as_str())
             .and_then(|schema| schema.spec(&path))
             .is_some();
-        if !known {
-            let full = format!("{entry}.{path}");
-            let mut diagnostic =
-                SettingsDiagnostic::new(full.clone(), format!("no setting is named by `{name}`"));
-            if let Some(suggestion) = closest_setting(&full, &schemas) {
+        if !is_known {
+            let full_path = format!("{entry}.{path}");
+            let mut diagnostic = SettingsDiagnostic::new(
+                full_path.clone(),
+                format!("no setting is named by `{name}`"),
+            );
+            if let Some(suggestion) = closest_setting(&full_path, &schemas) {
                 diagnostic = diagnostic.with_suggestion(suggestion);
             }
             resolved.report(diagnostic);
@@ -1281,19 +1820,87 @@ pub fn resolve(input: SettingsResolutionInput<'_>) -> Result<ResolvedSettings, S
     Ok(resolved)
 }
 
-/// Resolves one declared setting from the four sources, in order.
+/// Resolves one declared setting out of the layers, then the environment.
 fn resolve_setting(
     module: &str,
-    spec: &SettingSpec,
-    input: &SettingsResolutionInput<'_>,
+    spec: &SettingView<'_>,
+    layers: &[SettingsLayer<'_>],
+    environment: &SettingsEnvironment,
 ) -> (ResolvedValue, Option<SettingsDiagnostic>) {
     let path = spec.path();
-    let default = spec.default.value();
-
-    // Step 1: the environment wins over both files.
+    let default = spec.default.clone();
+    let full_path = spec.full_path(module);
     let variable = spec.environment_variable(module);
-    if let Some(raw) = input.environment.get(&variable) {
-        return match parse_environment_value(spec, raw) {
+
+    // A capability is something the hardware can do, so only an embedded device config folder
+    // may set one. A project that set one would claim hardware it may not have.
+    if spec.embedded_device_only {
+        let mut report = None;
+        for layer in layers.iter().rev() {
+            if matches!(layer.source, SettingSource::EmbeddedDevice(_))
+                || layer.document.value_at(module, &path).is_none()
+            {
+                continue;
+            }
+            report = Some(SettingsDiagnostic::new(
+                full_path.clone(),
+                format!(
+                    "{} sets a capability; only an embedded device config folder that the build names in \
+                     `device.embedded_device` may set it",
+                    layer.source
+                ),
+            ));
+            break;
+        }
+        if report.is_none() {
+            if let Some(raw) = environment.get(&variable) {
+                report = Some(SettingsDiagnostic::new(
+                    full_path.clone(),
+                    format!(
+                        "`{raw}` from {variable} sets a capability; only an embedded device config folder may set it"
+                    ),
+                ));
+            }
+        }
+        for layer in layers.iter().rev() {
+            if !matches!(layer.source, SettingSource::EmbeddedDevice(_)) {
+                continue;
+            }
+            let Some(document_value) = layer.document.value_at(module, &path) else {
+                continue;
+            };
+            return match accept(spec, document_value) {
+                Ok(value) => (
+                    ResolvedValue {
+                        value,
+                        source: layer.source.clone(),
+                    },
+                    report,
+                ),
+                Err(reason) => (
+                    ResolvedValue {
+                        value: default.clone(),
+                        source: SettingSource::Default,
+                    },
+                    Some(SettingsDiagnostic::new(
+                        full_path,
+                        format!("{} is not usable: {reason}", layer.source),
+                    )),
+                ),
+            };
+        }
+        return (
+            ResolvedValue {
+                value: default,
+                source: SettingSource::Default,
+            },
+            report,
+        );
+    }
+
+    // Step 1: the environment wins over every document.
+    if let Some(raw) = environment.get(&variable) {
+        return match parse_value_of_kind(spec.kind(), raw) {
             Ok(value) => (
                 ResolvedValue {
                     value,
@@ -1307,34 +1914,37 @@ fn resolve_setting(
                     source: SettingSource::Default,
                 },
                 Some(SettingsDiagnostic::new(
-                    spec.full_path(module),
+                    full_path,
                     format!("`{raw}` from {variable} is not usable: {reason}"),
                 )),
             ),
         };
     }
 
-    // Step 2: the local file over the project file.
-    for (document, source) in [
-        (input.local, SettingSource::Local),
-        (input.project, SettingSource::Project),
-    ] {
-        let Some(document) = document else {
+    // Step 2: the highest layer that sets this path wins. An overlay counts as
+    // a layer like any other, so a value it writes is the value the build keeps
+    // and bakes. That includes a module's runtime setting.
+    let refusal = None;
+    for layer in layers.iter().rev() {
+        let Some(document_value) = layer.document.value_at(module, &path) else {
             continue;
         };
-        let Some(value) = document.value_at(module, &path) else {
-            continue;
-        };
-        return match accept(spec, value) {
-            Ok(value) => (ResolvedValue { value, source }, None),
+        return match accept(spec, document_value) {
+            Ok(value) => (
+                ResolvedValue {
+                    value,
+                    source: layer.source.clone(),
+                },
+                refusal,
+            ),
             Err(reason) => (
                 ResolvedValue {
                     value: default.clone(),
                     source: SettingSource::Default,
                 },
                 Some(SettingsDiagnostic::new(
-                    spec.full_path(module),
-                    format!("{} is not usable: {reason}", source.as_str()),
+                    full_path,
+                    format!("{} is not usable: {reason}", layer.source),
                 )),
             ),
         };
@@ -1346,33 +1956,42 @@ fn resolve_setting(
             value: default,
             source: SettingSource::Default,
         },
-        None,
+        refusal,
     )
 }
 
+/// Whether an entry is one of the three the host reads itself: `engine`,
+/// `host` or `editor`. Every other entry is a module.
+pub fn is_host_entry(module: &str) -> bool {
+    HOST_ENTRIES.contains(&module)
+}
+
+/// The entries the host reads itself, beside every module's own.
+pub const HOST_ENTRIES: [&str; 3] = ["engine", "host", "editor"];
+
 /// Checks a document value against its declaration.
-fn accept(spec: &SettingSpec, value: &SettingsValue) -> Result<SettingsValue, String> {
-    let expected = spec.kind();
-    let accepted = match (expected, value) {
+fn accept(spec: &SettingView<'_>, setting_value: &SettingsValue) -> Result<SettingsValue, String> {
+    let expected_kind = spec.kind();
+    let accepted_value = match (expected_kind, setting_value) {
         (SettingKind::Float, SettingsValue::Integer(integer)) => {
             SettingsValue::Float(*integer as f64)
         }
-        _ if value.kind() == expected => value.clone(),
+        _ if setting_value.kind() == expected_kind => setting_value.clone(),
         _ => {
             return Err(format!(
                 "the file holds a {}, the setting is a {}",
-                value.kind(),
-                expected
+                setting_value.kind(),
+                expected_kind
             ));
         }
     };
-    check_range(spec, &accepted)?;
-    Ok(accepted)
+    check_range(spec, &accepted_value)?;
+    Ok(accepted_value)
 }
 
 /// Checks a numeric value against the setting's declared range.
-fn check_range(spec: &SettingSpec, value: &SettingsValue) -> Result<(), String> {
-    let Some(number) = value.as_float() else {
+fn check_range(spec: &SettingView<'_>, setting_value: &SettingsValue) -> Result<(), String> {
+    let Some(number) = setting_value.as_float() else {
         return Ok(());
     };
     if let Some(minimum) = spec.minimum {
@@ -1390,16 +2009,21 @@ fn check_range(spec: &SettingSpec, value: &SettingsValue) -> Result<(), String> 
 
 /// Reads an environment variable's text as the setting's kind.
 ///
-/// One parser serves every setting: a flag accepts `0`/`false`/`no`/`off` and
-/// `1`/`true`/`yes`/`on`, a list splits on commas, and anything unrecognized is
-/// an error rather than a silent default.
+/// One parser serves every setting. A flag accepts `0`/`false`/`no`/`off` and
+/// `1`/`true`/`yes`/`on`. A list splits on commas. Any other text is an error,
+/// never a quiet fall back to the default.
 ///
 /// # Errors
 ///
 /// Returns why the text cannot be the setting's kind.
 pub fn parse_environment_value(spec: &SettingSpec, raw: &str) -> Result<SettingsValue, String> {
+    parse_value_of_kind(spec.kind(), raw)
+}
+
+/// Reads an environment variable's text as a value of `kind`.
+fn parse_value_of_kind(kind: SettingKind, raw: &str) -> Result<SettingsValue, String> {
     let text = raw.trim();
-    match spec.kind() {
+    match kind {
         SettingKind::Bool => match text.to_ascii_lowercase().as_str() {
             "0" | "false" | "no" | "off" => Ok(SettingsValue::Bool(false)),
             "1" | "true" | "yes" | "on" => Ok(SettingsValue::Bool(true)),
@@ -1430,16 +2054,24 @@ pub fn parse_environment_value(spec: &SettingSpec, raw: &str) -> Result<Settings
 }
 
 /// Reports the paths a document sets that its entry does not declare.
+///
+/// `origin` names the overlay the document came from, when it is not one of
+/// the project's two files, so a report says which build target wrote the key.
 fn report_unknown_paths(
     entry: &str,
-    settings: &SettingsValue,
-    declared: Option<&ModuleSettingsSchema>,
+    entry_settings: &SettingsValue,
+    declared: Option<DeclaredSchema<'_>>,
+    origin: Option<&str>,
     resolved: &mut ResolvedSettings,
-    schemas: &BTreeMap<&str, &ModuleSettingsSchema>,
+    schemas: &BTreeMap<&str, DeclaredSchema<'_>>,
 ) {
-    let Some(settings) = settings.as_table() else {
+    let entry_path = match origin {
+        Some(origin) => format!("{origin}.{entry}"),
+        None => entry.to_string(),
+    };
+    let Some(settings_table) = entry_settings.as_table() else {
         resolved.report(SettingsDiagnostic::new(
-            entry,
+            entry_path,
             "an entry is a mapping of settings, not a value",
         ));
         return;
@@ -1448,33 +2080,36 @@ fn report_unknown_paths(
         // A module may declare no runtime settings at all. `enabled` is the
         // one key every entry accepts; anything else is a setting nobody
         // declared.
-        let undeclared: Vec<&String> = settings
+        let undeclared: Vec<&String> = settings_table
             .keys()
             .filter(|key| key.as_str() != ENABLED_KEY)
             .collect();
         if !undeclared.is_empty() {
             resolved.report(SettingsDiagnostic::new(
-                entry,
+                entry_path,
                 "this entry declares no runtime settings",
             ));
         }
         return;
     };
-    for (key, value) in settings {
+    for (key, value) in settings_table {
         if key == ENABLED_KEY {
             continue;
         }
         match value {
             SettingsValue::Table(_) if schema.spec(key).is_none() => {
-                // A group: its keys are the declared settings.
+                // This key names a group, not a setting: its own keys are the
+                // declared settings.
                 let table = value.as_table().expect("matched a table");
                 for child in table.keys() {
                     let path = format!("{key}.{child}");
                     if schema.spec(&path).is_none() {
-                        let full = format!("{entry}.{path}");
-                        let mut diagnostic =
-                            SettingsDiagnostic::new(full.clone(), "no such setting");
-                        if let Some(suggestion) = closest_setting(&full, schemas) {
+                        let full_path = format!("{entry}.{path}");
+                        let mut diagnostic = SettingsDiagnostic::new(
+                            format!("{entry_path}.{path}"),
+                            "no such setting",
+                        );
+                        if let Some(suggestion) = closest_setting(&full_path, schemas) {
                             diagnostic = diagnostic.with_suggestion(suggestion);
                         }
                         resolved.report(diagnostic);
@@ -1483,9 +2118,10 @@ fn report_unknown_paths(
             }
             _ => {
                 if schema.spec(key).is_none() {
-                    let full = format!("{entry}.{key}");
-                    let mut diagnostic = SettingsDiagnostic::new(full.clone(), "no such setting");
-                    if let Some(suggestion) = closest_setting(&full, schemas) {
+                    let full_path = format!("{entry}.{key}");
+                    let mut diagnostic =
+                        SettingsDiagnostic::new(format!("{entry_path}.{key}"), "no such setting");
+                    if let Some(suggestion) = closest_setting(&full_path, schemas) {
                         diagnostic = diagnostic.with_suggestion(suggestion);
                     }
                     resolved.report(diagnostic);
@@ -1515,34 +2151,38 @@ fn split_environment_name(name: &str) -> Option<(String, String)> {
 
 /// The declared full path closest to `path`, when one is close enough to be a
 /// typo.
-fn closest_setting(path: &str, schemas: &BTreeMap<&str, &ModuleSettingsSchema>) -> Option<String> {
+fn closest_setting(path: &str, schemas: &BTreeMap<&str, DeclaredSchema<'_>>) -> Option<String> {
     let candidates = schemas.values().flat_map(|schema| {
+        let module = schema.module();
         schema
-            .settings
-            .iter()
-            .map(move |spec| spec.full_path(schema.module))
+            .settings()
+            .into_iter()
+            .map(move |spec| spec.full_path(module))
     });
-    closest(path, candidates)
+    closest_candidate(path, candidates)
 }
 
-/// The candidate closest to `candidate`, when one is within the edit distance
-/// a typo produces.
-fn closest(candidate: &str, candidates: impl Iterator<Item = String>) -> Option<String> {
-    let limit = (candidate.len() / 3).max(2);
-    let mut best: Option<(usize, String)> = None;
+/// The declared path closest to `written_path`, when one is within the edit
+/// distance a typo produces.
+fn closest_candidate(
+    written_path: &str,
+    candidates: impl Iterator<Item = String>,
+) -> Option<String> {
+    let distance_limit = (written_path.len() / 3).max(2);
+    let mut best_match: Option<(usize, String)> = None;
     for name in candidates {
-        let distance = edit_distance(candidate, &name);
-        if distance > limit {
+        let distance = edit_distance(written_path, &name);
+        if distance > distance_limit {
             continue;
         }
-        if best
+        if best_match
             .as_ref()
             .is_none_or(|(best_distance, _)| distance < *best_distance)
         {
-            best = Some((distance, name));
+            best_match = Some((distance, name));
         }
     }
-    best.map(|(_, name)| name)
+    best_match.map(|(_, name)| name)
 }
 
 /// The number of single-character insertions, deletions and substitutions that
@@ -1653,9 +2293,9 @@ mod tests {
             })
         );
 
-        let without = SettingsEnvironment::empty();
-        let resolved =
-            resolve_with(Some(&project), Some(&local), &without, false).expect("not strict");
+        let empty_environment = SettingsEnvironment::empty();
+        let resolved = resolve_with(Some(&project), Some(&local), &empty_environment, false)
+            .expect("not strict");
         assert_eq!(
             resolved.value("pill_audio", "audio.ambient_sinks"),
             Some(&ResolvedValue {
@@ -1664,7 +2304,8 @@ mod tests {
             })
         );
 
-        let resolved = resolve_with(Some(&project), None, &without, false).expect("not strict");
+        let resolved =
+            resolve_with(Some(&project), None, &empty_environment, false).expect("not strict");
         assert_eq!(
             resolved.value("pill_audio", "audio.ambient_sinks"),
             Some(&ResolvedValue {
@@ -1673,7 +2314,7 @@ mod tests {
             })
         );
 
-        let resolved = resolve_with(None, None, &without, false).expect("not strict");
+        let resolved = resolve_with(None, None, &empty_environment, false).expect("not strict");
         assert_eq!(
             resolved.value("pill_audio", "audio.ambient_sinks"),
             Some(&ResolvedValue {
@@ -1869,14 +2510,14 @@ mod tests {
 
     #[test]
     fn settings_values_round_trip_through_yaml() {
-        let values = [
+        let sample_values = [
             SettingsValue::Bool(true),
             SettingsValue::Integer(-4),
             SettingsValue::Float(0.5),
             SettingsValue::Text("hello".to_string()),
             SettingsValue::List(vec![SettingsValue::Text("a".to_string())]),
         ];
-        for value in values {
+        for value in sample_values {
             let yaml = value.to_yaml();
             assert_eq!(SettingsValue::from_yaml(yaml), Ok(value));
         }

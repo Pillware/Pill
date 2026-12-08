@@ -13,11 +13,11 @@
 //! # Design
 //!
 //! The engine owns the [`World`], the [`SystemScheduler`] and the
-//! [`CommandQueue`]. A frame bumps the world tick, runs the update systems
-//! from the scheduler's batches (in parallel on Rayon threads), then applies
-//! the commands the systems queued and runs the post-update systems on the
-//! result. A system that uses [`Commands`] always runs alone, because it
-//! needs exclusive access to the world.
+//! [`CommandQueue`]. Each frame adds one to the world tick, runs the update
+//! systems from the scheduler's batches (in parallel on Rayon threads), then
+//! applies the commands the systems queued and runs the post-update systems on
+//! the result. A system that uses [`Commands`](crate::Commands) always runs
+//! alone, because it needs exclusive access to the world.
 //!
 //! The engine is the only owner of the registered systems, and each record
 //! carries the access pattern the scheduler builds its conflict data from.
@@ -31,7 +31,6 @@ use std::time::Duration;
 
 // External crates
 use pill_core::platform::Instant;
-use pill_core::rayon;
 use pill_core::rayon::prelude::*;
 use pill_core::telemetry::telemetry_target;
 use pill_core::warn;
@@ -41,6 +40,7 @@ use crate::commands::{CommandError, CommandQueue};
 use crate::component::Tick;
 use crate::config::ParallelProcessingConfig;
 use crate::error::{SystemError, SystemFailure};
+use crate::frame_breakdown::FrameStep;
 use crate::scheduler::{RunPhase, SystemAccess, SystemScheduler};
 use crate::system::{IntoSystem, ReadOnlySystemParam, System, SystemParam};
 use crate::world::{
@@ -51,13 +51,13 @@ use crate::world::{
 // SystemOwner
 // =============================================================================
 
-/// Says who registered a system: the project, an extension, the renderer or
-/// the engine.
+/// The subject that registered a system: the project, the project's own
+/// editor crate, an extension, the renderer or the engine.
 ///
 /// A hot reload replaces one module's code while the rest of the process keeps
-/// running. The systems of the module being swapped must be removed, because
-/// their function pointers still point into the old library, but the systems
-/// of every other module and of the project must keep running. Recording the
+/// running. The systems of the module being replaced must be removed, because
+/// their function pointers still point into the old library. The systems of
+/// every other module, and of the project, must keep running. Recording the
 /// owner on each registration is what makes that separation possible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SystemOwner(pub u64);
@@ -91,11 +91,11 @@ impl SystemOwner {
     ///
     /// This value is reserved instead of taken from the extension range. A
     /// host can skip an extension and keep that module's owner reserved until
-    /// the module loads (the editor's safe mode retries a failed module), so
+    /// the module loads (the editor's safe mode retries a failed module). So
     /// counting the extensions that did load does not give the next free
-    /// index. An owner derived from that count could therefore equal the
-    /// skipped module's owner. Two different subjects under one owner would
-    /// let a reload of either clear the other's systems, and would let a
+    /// index, and an owner derived from that count could equal the skipped
+    /// module's owner. Two different subjects under one owner would let a
+    /// reload of either clear the other's systems. It would also let a
     /// suspension meant for the module resume a renderer that is paused
     /// against a replaced component layout.
     ///
@@ -105,12 +105,12 @@ impl SystemOwner {
 
     /// Owner of the systems a project's own editor crate registers.
     ///
-    /// That crate is not an extension: it loads after the project because it
+    /// That crate is not an extension. It loads after the project because it
     /// exists to change the editor the project runs in, and it reloads on its
     /// own. Sharing [`Self::PROJECT`] would make either reload clear the
-    /// other's systems, and taking an extension index would collide with a
-    /// module the editor's safe mode is waiting to retry, so the value is
-    /// reserved like the renderer's.
+    /// other's systems. An extension index would collide with a module the
+    /// editor's safe mode is waiting to retry, so the value is reserved like
+    /// the renderer's.
     pub const PROJECT_EDITOR: Self = Self(u64::MAX - 2);
 
     /// The extension index this owner encodes, or `None` for the project, its
@@ -161,18 +161,21 @@ struct RegisteredSystem {
     /// Sort key within the phase.
     ///
     /// Systems are kept sorted by `(phase, order)` across every registration,
-    /// and equal pairs keep the order their artifacts registered them in, so a
-    /// number an extension or a project picks orders its systems against every
-    /// other artifact's. See [`SystemOptions::order`].
+    /// and equal pairs keep the order they were registered in. So a number an
+    /// extension or a project picks places its systems among every other
+    /// artifact's, not only within its own. See [`SystemOptions::order`].
+    ///
+    /// An artifact is one compiled piece of the game: the project, a module, an
+    /// extension or the renderer.
     order: i32,
     /// Whether the system also runs in edit mode, and while paused.
     ///
-    /// A game system leaves this `false`: it runs only while the game is
-    /// playing, so the editor's Play and Stop mean something. A system that
-    /// keeps the editor itself alive opts in - the renderer, the egui shell,
-    /// the debug outlines, the audio loader - because a frozen editor with no
-    /// picture would be unusable.
-    edit_mode: bool,
+    /// A game system leaves this `false`, so it runs only while the game is
+    /// playing. That is what makes the editor's Play and Stop mean something.
+    /// A system the editor itself needs opts in: the renderer, the editor's own
+    /// interface, the debug outlines, the audio loader. Without them a paused
+    /// editor would freeze with no picture.
+    run_in_edit_mode: bool,
     /// Name used for registration, debugging, and profiling.
     name: String,
     /// The zone name the system's profiling zones use, made once at
@@ -185,7 +188,7 @@ struct RegisteredSystem {
     /// The components and resources this system touches.
     ///
     /// The engine keeps this list here, not in the scheduler, so the two
-    /// cannot drift apart: there is only one list, and the scheduler builds
+    /// cannot drift apart. There is only one list, and the scheduler builds
     /// its conflict data from it when it needs it.
     system_access: SystemAccess,
     /// World tick at which this system was last executed.
@@ -201,10 +204,17 @@ struct RegisteredSystem {
     /// smoothed over about the last 32 frames. It is shown in the system's
     /// Tracy span as the splitting hint; the parallel iterators keep their own
     /// per-label timing.
-    average_duration: u64,
+    average_duration_nanos: u64,
     /// Execution time in nanoseconds from the most recent frame, used by the
     /// parallel-utilization metrics.
-    last_duration: u64,
+    last_duration_nanos: u64,
+    /// How many times this system ran in the frame-breakdown window.
+    ///
+    /// Reset every time a window is taken. The count keeps a run that costs
+    /// nothing visible apart from a system that never ran at all.
+    window_run_count: u32,
+    /// The system's total time in nanoseconds over the frame-breakdown window.
+    window_run_nanos: u64,
     /// The `ecs.system_time_ms` histogram, resolved once at registration so a
     /// frame records through it without building its name again.
     #[cfg(feature = "metrics")]
@@ -223,8 +233,8 @@ struct RegisteredSystem {
 /// A batch member's data, as the parallel worker closure sees it.
 ///
 /// One record per member keeps the index, the two ticks, the name and the run
-/// flag together, so the worker reads them from one place instead of
-/// matching separate lists by position.
+/// flag together, so the worker reads them from one place. Matching separate
+/// lists by position would be easier to get wrong.
 struct BatchMember<'a> {
     /// Position in the engine's registered-system vector.
     system_index: usize,
@@ -238,8 +248,8 @@ struct BatchMember<'a> {
     scope_name: crate::profiling::ScopeName,
     /// The Tracy zone color for this system, from its owner.
     zone_color: u32,
-    /// Whether this member runs in the update phase of this batch.
-    runs: bool,
+    /// Whether this member runs in this batch.
+    runs_this_batch: bool,
 }
 
 // =============================================================================
@@ -248,8 +258,8 @@ struct BatchMember<'a> {
 
 /// A read-only snapshot of one registered system.
 ///
-/// `index` is the position in the registration vector and is the stable key
-/// for toggling, because system **names are not unique** —
+/// `index` is the position in the registration vector, and it is the stable
+/// key for toggling because system **names are not unique**.
 /// [`Engine::set_system_enabled`] matches the first system with a given name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SystemSnapshot {
@@ -259,12 +269,13 @@ pub struct SystemSnapshot {
     /// Registration name, shown in the UI and used by the name-keyed calls,
     /// which match the first system that has it.
     pub name: String,
-    /// What registered this system: the project, the renderer, the engine, or
-    /// one extension.
+    /// What registered this system: the project, the project's editor crate,
+    /// the renderer, the engine, or one extension.
     pub owner: SystemOwner,
     /// Whether the system currently participates in frame execution.
     pub enabled: bool,
-    /// Whether the system has a hot-patch dispatch slot in the registry.
+    /// Whether the system has a hot-patch dispatch slot (the single function
+    /// pointer a patch can replace) in the registry.
     pub hot_patchable: bool,
     /// True when another registered system shares this name, so the UI can
     /// warn instead of toggling an ambiguous target.
@@ -277,11 +288,11 @@ pub struct SystemSnapshot {
 
 /// Whether the frame is being edited or played.
 ///
-/// Every posture except the editor plays, which is what the default says: the
+/// Every build except the editor plays, which is what the default says. The
 /// standalone, shipping and web builds know nothing about editing, so their
 /// behaviour does not depend on this type at all.
 ///
-/// The editor starts in [`RunMode::Editing`] and switches to `Playing` when the
+/// The editor starts in [`RunMode::Editing`] and switches to `Playing` when a
 /// person presses Play, at which point the game systems and the scripts run
 /// again. A system that must keep running while editing opts in at
 /// registration, through [`SystemOptions::run_in_edit_mode`].
@@ -298,8 +309,8 @@ pub enum RunMode {
 
 /// Why a play session could not start.
 ///
-/// Every type that made the copy impossible is named, components first, so one
-/// message tells a person the whole fix.
+/// Every type of the kind that failed is named, so one message tells a person
+/// the whole fix.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlayRefusal {
     /// Component types that are neither `Clone` nor plain data.
@@ -343,7 +354,7 @@ impl std::fmt::Display for PlayRefusal {
 
 /// What a registration asks of the schedule, beside the system itself.
 ///
-/// A `#[system]` declaration becomes one of these: the attribute parses it and
+/// A `#[system]` declaration becomes one of these. The attribute parses it, and
 /// the emitted registration passes it to
 /// [`Engine::register_system_with_options`]. A host that registers a system by
 /// call builds one the same way, so both paths order, phase, gate and condition
@@ -421,15 +432,15 @@ impl SystemOptions {
     /// `true`.
     ///
     /// A condition takes the same parameters a system does, but only the
-    /// read-only ones: [`ReadOnlySystemParam`] is what enforces that, so a
-    /// condition taking `ResMut<T>`, `Commands` or a mutable query does not
-    /// compile. Its reads join the system's access, so the scheduler never
-    /// batches the system beside a writer of what its condition reads.
+    /// read-only ones. [`ReadOnlySystemParam`] enforces that, so a condition
+    /// that takes `ResMut<T>`, `Commands` or a mutable query does not compile.
+    /// What the condition reads is added to the system's own access, so the
+    /// scheduler never puts the system in a batch beside a writer of it.
     ///
-    /// Every condition of a system must hold. They are evaluated in the order
-    /// they were added, and the first false answer skips the system - which
-    /// stays in the execution graph, so adding a condition never reshuffles
-    /// the batches.
+    /// Every condition of a system must hold. They are checked in the order
+    /// they were added, and the first false answer skips the system. The
+    /// system stays in the execution graph, so adding a condition never
+    /// changes the batches.
     ///
     /// A condition that could write is refused at compile time:
     ///
@@ -478,23 +489,22 @@ impl SystemOptions {
 /// The main engine that drives the ECS.
 ///
 /// It owns the [`World`], the [`SystemScheduler`] and the [`CommandQueue`],
-/// and runs every frame: the systems of the pre-project phase run in parallel
-/// batches, the queued commands are applied, the project phase runs, the
-/// commands that phase queued are applied, and the post-project systems run.
-/// Systems are registered by name and can be enabled or disabled while the
-/// game runs.
+/// and runs every frame. The systems of the pre-project phase run in parallel
+/// batches and their commands are applied. Then the project phase runs, its
+/// commands are applied, and finally the post-project systems run. Systems are
+/// registered by name and can be enabled or disabled while the game runs.
 ///
 /// A project or module never calls [`Self::register_system`]. It declares its
 /// systems with `#[system]`, and the artifact entry point registers every
-/// declared one before the artifact's own `register` runs; components, resources
-/// and asset types arrive the same way, through their derive. The registering
-/// methods on this type are what a *host* uses for the systems it owns - the
-/// renderer's frame build, an editor's own passes - and what the entry point
-/// calls on the artifact's behalf.
+/// declared one before the artifact's own `register` runs. Components,
+/// resources and asset types arrive the same way, through their derive. The
+/// registering methods on this type are what a *host* uses for the systems it
+/// owns, such as the renderer's frame build or an editor's own passes, and
+/// what the entry point calls on the artifact's behalf.
 ///
-/// A play session lives here too: [`Engine::enter_play`] copies the world aside
-/// and [`Engine::exit_play`] puts it back, so an editor can run a game against
-/// the scene it has open and return to it unchanged.
+/// A play session lives here too. [`Engine::enter_play`] copies the world
+/// aside and [`Engine::exit_play`] puts it back, so an editor can run a game
+/// against the scene it has open and return to it unchanged.
 ///
 /// # Examples
 /// ```no_run
@@ -506,7 +516,8 @@ impl SystemOptions {
 /// engine.process_frame().unwrap();
 /// ```
 pub struct Engine {
-    /// Every registered system, in registration order.
+    /// Every registered system, ordered by `(phase, order)` and then by
+    /// registration.
     systems: Vec<RegisteredSystem>,
     /// The commands the systems queued; the frame applies them at its flush.
     command_queue: CommandQueue,
@@ -514,23 +525,23 @@ pub struct Engine {
     world: World,
     /// Builds the parallel batches from the systems' access patterns.
     scheduler: SystemScheduler,
-    /// Failures the systems reported since the last drain. The reporting
-    /// boundary drains them once per frame, and a failing system never aborts
-    /// its batch or the frame.
+    /// Failures the systems reported since the last drain. The code that
+    /// reports failures drains them once per frame, and a failing system never
+    /// aborts its batch or the frame.
     system_failures: Vec<SystemFailure>,
     /// Whether the frame runs the systems in parallel batches.
     parallel_execution_enabled: bool,
-    /// When true, `process_frame` skips the update systems but still bumps the
-    /// world tick, updates scripts, flushes deferred commands and runs the
-    /// post-update systems.
+    /// When true, `process_frame` still adds one to the world tick and flushes
+    /// deferred commands, but runs only the systems that opted in to edit
+    /// mode, and no script.
     ///
-    /// This lives on the engine, not in each host: an editor needs the engine
+    /// This lives on the engine, not in each host. An editor needs the engine
     /// itself to keep ticking and flushing while the update systems are
     /// paused, so it can change a paused world and see the result.
     systems_paused: bool,
     /// Whether the frame is being edited or played; see [`RunMode`].
     ///
-    /// Every posture except the editor keeps [`RunMode::Playing`], so its
+    /// Every build except the editor keeps [`RunMode::Playing`], so its
     /// behaviour is unchanged.
     run_mode: RunMode,
     /// Whether the frame that is running dispatches every system, or only the
@@ -539,8 +550,8 @@ pub struct Engine {
     /// It is computed once at the start of a frame from the run mode, the pause
     /// state and the step flag, so every phase of that frame agrees.
     runs_every_system_this_frame: bool,
-    /// When true, the next `process_frame` runs the system phase once even if
-    /// the engine is paused. Set by [`Engine::request_single_step`]; the frame
+    /// When true, the next `process_frame` runs every system once even if the
+    /// engine is paused. Set by [`Engine::request_single_step`]; the frame
     /// clears it.
     single_step_pending: bool,
     /// If true, `process_frame` returns every deferred-command failure it
@@ -561,24 +572,28 @@ pub struct Engine {
     /// the current one tells the frame when archetypes appeared or went away,
     /// so it can log one memory breakdown per change.
     last_archetype_generation: u64,
+    /// The frame-breakdown window being recorded; empty and switched off until
+    /// [`Engine::set_frame_breakdown`] turns it on.
+    frame_breakdown: crate::frame_breakdown::FrameBreakdownState,
     /// The owner given to systems registered from now on.
     ///
     /// The host wraps a module's initialization in
     /// [`Engine::begin_module_registration`] and
-    /// [`Engine::end_module_registration`], so module code keeps registering
-    /// systems by name and the engine still records the right owner for each.
+    /// [`Engine::end_module_registration`]. Module code then keeps registering
+    /// systems by name, and the engine still records the right owner for each.
     active_owner: SystemOwner,
     /// The owners whose systems are currently suspended, set by
     /// [`Engine::set_systems_enabled_for_owner`].
     ///
     /// The owners are kept in their own list, not only as flags on the
     /// systems, so a system registered while its owner is suspended starts
-    /// disabled: a new module generation that initializes during a suspension
+    /// disabled. A new module generation that initializes during a suspension
     /// must not run before it is resumed. A `Vec` is enough because only a
     /// handful of owners ever exist.
     disabled_owners: Vec<SystemOwner>,
     /// Dispatch slots for hot-patchable systems, keyed by registration name
-    /// and, when that differs, by the function's qualified path.
+    /// and, when that differs, by the function's qualified path. A slot holds
+    /// the one function pointer a patch replaces.
     ///
     /// This field must NOT be behind `#[cfg(feature = "development")]`. The
     /// feature would change the struct's layout, and a module built with the
@@ -640,13 +655,6 @@ impl Engine {
             tracy_client::PlotConfiguration::default()
         );
 
-        // Warm up the Rayon thread pool so the first parallel batch
-        // does not pay thread-spawning costs (can be 1-10ms on some OS).
-        rayon::broadcast(|_ctx| {});
-
-        // Print the active parallel-iteration knobs.
-        crate::config::print_parallel_config();
-
         // Resources the engine owns. They exist before any project or module
         // runs, so nothing has to check for them. The engine advances or owns
         // them itself instead of through a registered system, so a hot reload,
@@ -680,6 +688,7 @@ impl Engine {
             frame_budget: None,
             should_trace_frame_wait: true,
             last_archetype_generation: 0,
+            frame_breakdown: crate::frame_breakdown::FrameBreakdownState::new(),
             active_owner: SystemOwner::PROJECT,
             disabled_owners: Vec::new(),
             hot_patch_registry: crate::hot_patch::HotPatchRegistry::new(),
@@ -688,11 +697,11 @@ impl Engine {
 
         // The ECS state report is opt-in: only `set_ecs_diagnostics_interval`
         // registers it. It is not created here because it reads the whole world
-        // under exclusive access, which forces a scheduler barrier on every
-        // frame, and it prints several lines once per interval. A shipping
-        // build must not pay that cost, and no test should have to filter the
-        // output. When it is registered it belongs to `SystemOwner::ENGINE`, so
-        // no reload retires it.
+        // under exclusive access, which makes every frame wait for the other
+        // systems to finish, and it prints several lines once per interval. A
+        // shipping build must not pay that cost, and no test should have to
+        // filter the output. When it is registered it belongs to
+        // `SystemOwner::ENGINE`, so no reload retires it.
         engine
     }
 }
@@ -707,6 +716,120 @@ impl Engine {
     /// When disabled, systems run sequentially in registration order.
     pub fn set_parallel_execution(&mut self, enabled: bool) {
         self.parallel_execution_enabled = enabled;
+    }
+
+    /// Turns the console frame breakdown on or off; it starts off.
+    ///
+    /// While it is on, the engine records how long each frame step took, how
+    /// long each system ran and how often, and the sections a frontend adds
+    /// through [`Engine::record_frame_section`]. A frontend asks for the result
+    /// with [`Engine::take_frame_breakdown`], as often as it likes.
+    ///
+    /// Turning it off discards the window in progress, so the next report never
+    /// covers frames from before the switch. A build that never turns it on
+    /// pays nothing: while it is off no step reads a clock and no system total
+    /// grows.
+    pub fn set_frame_breakdown(&mut self, enabled: bool) {
+        self.frame_breakdown.set_enabled(enabled);
+    }
+
+    /// Whether the frame breakdown is recording a window.
+    pub fn frame_breakdown_enabled(&self) -> bool {
+        self.frame_breakdown.is_enabled()
+    }
+
+    /// Adds time a frontend spent outside the engine frame to the breakdown,
+    /// under a name of its own.
+    ///
+    /// A display's draw, or a window's present, belongs to no frame step,
+    /// because both run between two [`Engine::process_frame`] calls. Repeated
+    /// calls with one name add up into one row. Does nothing while the
+    /// breakdown is off.
+    pub fn record_frame_section(&mut self, section_name: &str, duration: Duration) {
+        self.frame_breakdown.record_section(
+            section_name,
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
+
+    /// Adds time a frontend spent inside one of its own sections to the
+    /// breakdown, under a name of its own.
+    ///
+    /// A renderer that splits its draw reports the parts it timed this way. The
+    /// block prints them under the section that holds the whole draw, and does
+    /// not count them again in the named work. Does nothing while the breakdown
+    /// is off.
+    pub fn record_frame_subsection(
+        &mut self,
+        parent_section_name: &str,
+        section_name: &str,
+        duration: Duration,
+    ) {
+        self.frame_breakdown.record_subsection(
+            parent_section_name,
+            section_name,
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+        );
+    }
+
+    /// Hands out the frame breakdown of the window just finished and starts an
+    /// empty one.
+    ///
+    /// The window names every system that ran, with its owner, phase, run count
+    /// and total time, and counts the registered systems that did not run.
+    /// Empty while the breakdown is off.
+    pub fn take_frame_breakdown(&mut self) -> crate::frame_breakdown::FrameBreakdown {
+        let recording = self.frame_breakdown.is_enabled();
+        let mut breakdown = self.frame_breakdown.take();
+        // An embedded device runs its batches on one core, one task after another, so its
+        // rows never overlap however many systems a batch holds.
+        let thread_count = pill_core::rayon::current_num_threads();
+        for phase in RunPhase::BATCHED {
+            if crate::frame_breakdown::phase_rows_overlap(
+                self.scheduler.execution_graph_of(phase),
+                thread_count,
+            ) {
+                breakdown.mark_phase_batches_overlapping(phase);
+            }
+        }
+        for registered_system in &mut self.systems {
+            let run_count = std::mem::take(&mut registered_system.window_run_count);
+            let total_nanos = std::mem::take(&mut registered_system.window_run_nanos);
+            // The per-system totals grow whether or not the breakdown is on, so
+            // a report taken while it is off drops them instead of presenting
+            // frames nobody asked to measure.
+            if !recording || run_count == 0 {
+                continue;
+            }
+            breakdown.push_system(crate::frame_breakdown::SystemTiming {
+                name: registered_system.name.clone(),
+                system_owner: registered_system.system_owner.to_string(),
+                phase: registered_system.phase,
+                run_count,
+                total_nanos,
+            });
+        }
+        breakdown.set_registered_system_count(self.systems.len());
+        breakdown
+    }
+
+    /// Adds one frame step's wall time to the breakdown.
+    ///
+    /// `started_at` comes from
+    /// [`FrameBreakdownState::step_started_at`](crate::frame_breakdown::FrameBreakdownState::step_started_at)
+    /// before the step ran, so the clock is read only while the breakdown is
+    /// on.
+    fn record_step_since(
+        &mut self,
+        step: crate::frame_breakdown::FrameStep,
+        started_at: Option<Instant>,
+    ) {
+        if let Some(started_at) = started_at {
+            self.frame_breakdown.record_step(
+                step,
+                u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
     }
 
     /// Sets how often the built-in ECS state report prints.
@@ -725,9 +848,9 @@ impl Engine {
     ///
     /// Each call registers the system again, so exactly one report system
     /// exists no matter how often it is called. While registered, it costs one
-    /// `Duration` comparison on the frames it does not print, plus the
-    /// scheduler barrier its exclusive world access forces on every frame;
-    /// `None` removes both.
+    /// `Duration` comparison on the frames it does not print. It also makes
+    /// every frame wait for the other systems, because it reads the whole
+    /// world. `None` removes both costs.
     pub fn set_ecs_diagnostics_interval(&mut self, interval: Option<Duration>) {
         // Register again instead of changing the existing system: the interval
         // lives inside the closure, so replacing the closure is what keeps
@@ -747,11 +870,11 @@ impl Engine {
         };
 
         let mut system_access = SystemAccess::new();
-        // The report reads the whole world: every archetype, the registry and
-        // the resources. No per-component declaration can describe that, so
-        // the access is declared as exclusive world access. That declaration
-        // is what keeps it sound: the scheduler never puts a system that
-        // conflicts with everything into a parallel batch, so nothing else
+        // The report reads the whole world: every archetype, the component
+        // registry and the resources. No per-component declaration can describe
+        // that, so the access is declared as exclusive world access. That
+        // declaration is what keeps it sound. The scheduler never puts a system
+        // that conflicts with everything into a parallel batch, so nothing else
         // touches the world while it runs.
         system_access.set_uses_commands(true);
 
@@ -802,11 +925,12 @@ impl Engine {
 
     /// Pauses or resumes the update systems without stopping the frame.
     ///
-    /// A paused engine still bumps the world tick and still flushes deferred
-    /// commands, so an editor can change a frozen world and see the result.
-    /// While paused, only the systems that opted in to edit mode run, plus the
-    /// post-update systems after the flush, so scripts stop with the update
-    /// systems rather than running on under them.
+    /// A paused engine still adds one to the world tick and still flushes
+    /// deferred commands, so an editor can change a frozen world and see the
+    /// result. While paused, only the systems that opted in to edit mode run,
+    /// in every phase including the post-update one after the flush. Scripts
+    /// therefore stop with the update systems instead of running on under
+    /// them.
     pub fn set_systems_paused(&mut self, paused: bool) {
         self.systems_paused = paused;
         if !paused {
@@ -824,14 +948,14 @@ impl Engine {
     /// Sets whether the engine is editing or playing.
     ///
     /// Editing means the editor is being used: only the systems that opted in
-    /// to edit mode run, and no script runs. Playing is the normal posture of
-    /// every non-editor build, which is why it is the default.
+    /// to edit mode run, and no script runs. Playing is how every build except
+    /// the editor runs, which is why it is the default.
     ///
-    /// The mode is engine state rather than a resource on purpose: project code
-    /// gets no play-mode API, so a game cannot behave differently depending on
-    /// who runs it.
-    pub fn set_run_mode(&mut self, mode: RunMode) {
-        self.run_mode = mode;
+    /// The mode is engine state, not a resource, on purpose. Project code gets
+    /// no play-mode API, so a game cannot behave differently depending on who
+    /// runs it.
+    pub fn set_run_mode(&mut self, run_mode: RunMode) {
+        self.run_mode = run_mode;
     }
 
     /// The current run mode.
@@ -839,7 +963,7 @@ impl Engine {
         self.run_mode
     }
 
-    /// Whether a frame in the current posture runs every system.
+    /// Whether a frame in the current mode runs every system.
     ///
     /// True while playing and not paused, and for a step, which is one playing
     /// frame by definition.
@@ -867,6 +991,8 @@ impl Engine {
         if self.world.held_entity_storage.is_some() {
             return Ok(());
         }
+        // Step 1: Copy the entity storage aside. Nothing is held yet, so a
+        // refusal leaves the session exactly as it was.
         let held_storage = match self.world.copy_entity_storage() {
             Ok(held_storage) => held_storage,
             Err(uncopyable) => {
@@ -882,6 +1008,8 @@ impl Engine {
                 return Err(refusal);
             }
         };
+        // Step 2: Copy the resources the game may change, with the same refusal
+        // rule: a type that cannot be copied stops the session here.
         let resource_copy = match self.world.copy_game_state_resources() {
             Ok(resource_copy) => resource_copy,
             Err(uncopyable) => {
@@ -931,10 +1059,10 @@ impl Engine {
         origin: ChangeOrigin,
         run: impl FnOnce(&mut Engine) -> R,
     ) -> R {
-        let previous = self.world.change_origin();
+        let previous_origin = self.world.change_origin();
         self.world.set_change_origin(origin);
         let result = run(self);
-        self.world.set_change_origin(previous);
+        self.world.set_change_origin(previous_origin);
         result
     }
 
@@ -1087,9 +1215,9 @@ impl Engine {
 
     /// Checks whether any system carries this name.
     ///
-    /// This asks only about existence. [`Self::is_system_enabled`] answers the
-    /// same question but reads as one about being enabled. Names are not
-    /// unique, so this returns `true` if any registration has the name.
+    /// This asks only about existence; [`Self::is_system_enabled`] also reports
+    /// whether the system runs. Names are not unique, so this returns `true`
+    /// if any registration has the name.
     pub fn is_registered(&self, name: &str) -> bool {
         self.system_index(name).is_some()
     }
@@ -1105,10 +1233,10 @@ impl Engine {
 
     /// Takes a snapshot of every registered system, in registration order.
     ///
-    /// The editor's Systems tab reads this; it never requires knowing the
+    /// The editor's Systems tab reads this, and it never needs to know the
     /// concrete system type. `hot_patchable` reports whether the system has a
-    /// dispatch slot in the hot-patch registry (only present when the host was
-    /// built with the `development` feature).
+    /// dispatch slot in the hot-patch registry, which only exists when the host
+    /// was built with the `development` feature.
     pub fn system_snapshots(&self) -> Vec<SystemSnapshot> {
         self.systems
             .iter()
@@ -1233,14 +1361,15 @@ impl Engine {
     /// The system can be any function whose parameters all implement
     /// [`SystemParam`]. The name is used for debugging and profiling.
     ///
-    /// This is the **host-facing** call: a project or module declares its
+    /// This is the **host-facing** call. A project or module declares its
     /// systems with `#[system]` instead, and its entry point registers them
-    /// before the artifact's own code runs. Use this for a system the host
+    /// before the artifact's own code runs. Use this call for a system the host
     /// itself owns, such as a renderer's frame build.
     ///
     /// A host that wants the declared systems and the hand-registered ones in
-    /// one list registers the declarations first - the artifact entry points do
-    /// exactly that - because conflicting systems run in registration order.
+    /// one list registers the declarations first, as the artifact entry points
+    /// do. The order then matches what a reader expects, because conflicting
+    /// systems run in registration order.
     ///
     /// # Examples
     /// ```no_run
@@ -1266,29 +1395,31 @@ impl Engine {
     }
 
     /// Registers a system with the order, phase and edit-mode gate of
-    /// `options`.
+    /// `system_options`.
     ///
-    /// This is the entry point every other registering method delegates to.
-    /// The system is placed in the frame by `(options.phase, options.order)`,
-    /// and the engine keeps that order across every artifact, so a number an
-    /// extension picks orders its systems against a project's.
+    /// This is the entry point [`Self::register_system`] uses. The methods that
+    /// take a hand-declared access pattern go through
+    /// [`Self::register_system_with_access_and_options`] instead. The system is
+    /// placed in the frame by `(system_options.phase, system_options.order)`,
+    /// and the engine keeps that order across every artifact. A number an
+    /// extension picks therefore orders its systems against a project's.
     pub fn register_system_with_options<F, Input>(
         &mut self,
         name: impl Into<String>,
-        options: SystemOptions,
+        system_options: SystemOptions,
         system: F,
     ) where
         F: IntoSystem<Input>,
         Input: SystemParam,
     {
         let (system_name, system_access, boxed_system) = self.prepare_system(name, system);
-        self.push_system(system_name, options, system_access, boxed_system);
+        self.push_system(system_name, system_options, system_access, boxed_system);
     }
 
     /// Derives a registration's access pattern and boxes its system.
     ///
-    /// The part both name-registering entry points share: it records the
-    /// access the parameter tuple declares, then boxes the system. With hot
+    /// This is the part both name-registering entry points share. It records
+    /// the access the parameter tuple declares, then boxes the system. With hot
     /// patching on, the box goes through a dispatch slot, so a later patch
     /// replaces one pointer instead of registering the system again.
     fn prepare_system<F, Input>(
@@ -1386,11 +1517,11 @@ impl Engine {
     /// when it is not hot-patchable.
     pub fn hot_patch_baseline(&self, name: &str) -> Option<(usize, u64)> {
         let slot = self.hot_patch_registry.get(name)?;
-        let original = slot.original();
-        if original == 0 {
+        let original_address = slot.original();
+        if original_address == 0 {
             return None;
         }
-        Some((original, slot.signature_hash()))
+        Some((original_address, slot.signature_hash()))
     }
 
     /// Read-only access to the hot-patch registry, for hosts and tooling.
@@ -1429,8 +1560,8 @@ impl Engine {
 
     /// Registers a hand-declared-access system with explicit options.
     ///
-    /// The form a managed host uses: the order, phase and edit-mode gate come
-    /// from `options` and the access pattern was derived outside Rust's
+    /// The form a managed host uses. The order, phase and edit-mode gate come
+    /// from `system_options`, and the access pattern was derived outside Rust's
     /// [`SystemParam`] machinery.
     ///
     /// # Safety
@@ -1441,28 +1572,28 @@ impl Engine {
     pub unsafe fn register_system_with_access_and_options<F>(
         &mut self,
         name: impl Into<String>,
-        options: SystemOptions,
+        system_options: SystemOptions,
         system_access: SystemAccess,
         system: F,
     ) where
         F: FnMut(&mut World, &mut CommandQueue) -> Result<(), SystemError> + Send + 'static,
     {
-        self.push_system(name.into(), options, system_access, Box::new(system));
+        self.push_system(name.into(), system_options, system_access, Box::new(system));
     }
 
     /// Registers a system the engine itself owns: it belongs to
     /// [`SystemOwner::ENGINE`], so no reload retires it, and it declares
     /// exclusive world access.
     ///
-    /// This is the registration for a pass the engine runs on behalf of a host -
+    /// This is the registration for a pass the engine runs on behalf of a host:
     /// one that reads the whole world rather than a declared set of columns, so
     /// no per-component access pattern describes it. The renderer contract's
-    /// gizmo pass is one: a host installs it, and the world it walks belongs to
+    /// gizmo pass is one. A host installs it, and the world it reads belongs to
     /// no artifact.
     pub fn register_engine_owned_system<F>(
         &mut self,
         name: impl Into<String>,
-        options: SystemOptions,
+        system_options: SystemOptions,
         system: F,
     ) where
         F: FnMut(&mut World, &mut CommandQueue) -> Result<(), SystemError> + Send + 'static,
@@ -1476,7 +1607,12 @@ impl Engine {
         // SAFETY: the access declared above is exclusive world access, which
         // covers everything such a system may touch.
         unsafe {
-            self.register_system_with_access_and_options(name, options, system_access, system);
+            self.register_system_with_access_and_options(
+                name,
+                system_options,
+                system_access,
+                system,
+            );
         }
         self.active_owner = previous_owner;
     }
@@ -1487,33 +1623,33 @@ impl Engine {
     /// the phase, the order and the enabled state the same way, and they all
     /// invalidate the graph.
     ///
-    /// The record is inserted where its `(phase, order)` belongs rather than
-    /// appended: the scheduler derives execution order from the list's
-    /// positions, and the list spans every artifact, so insertion is what makes
-    /// an `order` number global. Equal pairs keep insertion order, so a system
-    /// an artifact's `register` half adds after its declarations runs after
-    /// them, and a reload that re-registers a module's systems puts them back
+    /// The record is inserted where its `(phase, order)` belongs, not appended.
+    /// The scheduler derives execution order from the list's positions, and the
+    /// list spans every artifact, so insertion is what makes an `order` number
+    /// global. Equal pairs keep insertion order. A system an artifact's
+    /// `register` half adds after its declarations therefore runs after them,
+    /// and a reload that registers a module's systems again puts them back
     /// where they were.
     ///
-    /// The batches are not built here: the next frame rebuilds them once from
+    /// The batches are not built here. The next frame rebuilds them once from
     /// the whole list, so a module that registers many systems pays for one
     /// rebuild, not one per system.
     fn push_system(
         &mut self,
         name: String,
-        options: SystemOptions,
+        system_options: SystemOptions,
         mut system_access: SystemAccess,
         system: Box<dyn System>,
     ) {
         // The conditions decide whether the system runs, so what they read has
-        // to be part of what the batches know about it: a condition and a
+        // to be part of what the batches know about it. A condition and a
         // writer of what it reads must not share a batch either.
         let SystemOptions {
             order,
             phase,
             run_in_edit_mode,
             conditions,
-        } = options;
+        } = system_options;
         for condition in &conditions {
             system_access.merge(&condition.access);
         }
@@ -1524,7 +1660,7 @@ impl Engine {
         let registered_system = RegisteredSystem {
             phase,
             order,
-            edit_mode: run_in_edit_mode,
+            run_in_edit_mode,
             name,
             scope_name,
             system_owner: self.active_owner,
@@ -1534,8 +1670,10 @@ impl Engine {
             // `disabled_owners`).
             enabled: !self.disabled_owners.contains(&self.active_owner),
             last_run_tick: 0,
-            average_duration: 0,
-            last_duration: 0,
+            average_duration_nanos: 0,
+            last_duration_nanos: 0,
+            window_run_count: 0,
+            window_run_nanos: 0,
             #[cfg(feature = "metrics")]
             system_time_metric,
             conditions,
@@ -1665,9 +1803,9 @@ impl Engine {
 
     /// Drains the system failures recorded since the previous drain.
     ///
-    /// The reporting boundary calls this once per frame and logs each failure
-    /// as a message. A failed system never aborts its batch, so the rest still
-    /// finish the frame.
+    /// The code that reports failures calls this once per frame and logs each
+    /// failure as a message. A failed system never aborts its batch, so the
+    /// rest still finish the frame.
     pub fn drain_system_failures(&mut self) -> Vec<SystemFailure> {
         std::mem::take(&mut self.system_failures)
     }
@@ -1704,10 +1842,10 @@ impl Engine {
 
     /// Runs a command-producing closure without applying its commands.
     ///
-    /// The transactional counterpart of [`Self::run_deferred_commands`]: the
-    /// caller commits with [`Self::flush_deferred_commands`] or rolls back
-    /// with [`Self::discard_deferred_commands`], so a failed phase can never
-    /// leave partial world state behind.
+    /// The transactional counterpart of [`Self::run_deferred_commands`]. The
+    /// caller commits with [`Self::flush_deferred_commands`] or rolls back with
+    /// [`Self::discard_deferred_commands`], so a failed phase can never leave
+    /// partial world state behind.
     pub fn queue_deferred_commands<F>(&mut self, produce_commands: F)
     where
         F: FnOnce(&mut World, &mut CommandQueue),
@@ -1749,14 +1887,14 @@ impl Engine {
     /// # Errors
     ///
     /// Returns `Err(Vec<CommandError>)` when [`should_exit_on_error`] is
-    /// `true` and one or more deferred commands fail.  When the flag is
+    /// `true` and one or more deferred commands fail. When the flag is
     /// `false` (default), errors are logged and `Ok(())` is returned. A
     /// failure in either flush is collected, so one frame never hides the
     /// other's errors.
     ///
     /// [`should_exit_on_error`]: Engine::should_exit_on_error
     pub fn process_frame(&mut self) -> Result<(), Vec<CommandError>> {
-        let frame_start = Instant::now();
+        let frame_started_at = Instant::now();
         // The scope recorder groups the frame's roots by thread kind, and the
         // thread that runs the frame is the one that marks it here.
         #[cfg(feature = "metrics")]
@@ -1776,22 +1914,22 @@ impl Engine {
                 ]
             );
 
-            // Step 1: Bump the world change tick and reset the per-frame debug
-            // state.
+            // Step 1: Add one to the world change tick and reset the per-frame
+            // debug state.
             //
-            // Bumping the tick first means every change-detection comparison a
+            // Doing this first means every change-detection comparison a
             // mutable query makes during this frame uses a fresh value.
             self.world.increment_change_tick();
 
             // Advance the clock before anything reads it, so every system in
             // this frame sees the same time and none sees last frame's.
             //
-            // This is done here rather than by a registered system because the
-            // scheduler batches systems in registration order. A time system
-            // would only run before its readers if every project registered it
-            // first; a project that registered one late would give its earlier
-            // systems stale values, and nothing in the API would show it. The
-            // untracked `get_resource_mut` is deliberate: a change tick for a
+            // This is done here, not by a registered system, because the
+            // scheduler runs systems in registration order. A time system would
+            // only run before its readers if every project registered it first.
+            // A project that registered one late would give its earlier systems
+            // stale values, and nothing in the API would show it. The untracked
+            // `get_resource_mut` is deliberate, because a change tick for a
             // resource that changes on every frame tells a reader nothing.
             if let Some(time) = self.world.get_resource_mut::<crate::time::Time>() {
                 time.advance();
@@ -1814,7 +1952,7 @@ impl Engine {
             // mode - or a pause - runs only the systems that opted in.
             self.runs_every_system_this_frame = self.runs_every_system();
 
-            // Step 2: Rebuild the execution graphs when the system set changed
+            // Step 3: Rebuild the execution graphs when the system set changed
             // since the last frame, so parallel batches reflect the active
             // set. Each batched phase's matrix and batches are derived here,
             // once per change, from the systems' own access patterns.
@@ -1823,39 +1961,47 @@ impl Engine {
                     (&registered_system.system_access, registered_system.phase)
                 }));
 
-            // Step 3: Emit per-archetype memory breakdowns when the archetype
+            // Step 4: Emit per-archetype memory breakdowns when the archetype
             // set changed since the last frame.
             self.emit_archetype_memory_breakdown();
 
-            // Step 4: Run the pre-project phase, in parallel batches or one
+            // Step 5: Run the pre-project phase, in parallel batches or one
             // after another.
             //
             // Every phase runs every frame, and the per-system gate above
-            // decides what in it runs: the game's systems run while it plays
-            // and is not paused, and a system that opted in to edit mode runs
-            // either way. A paused engine therefore keeps its opted-in systems
-            // - the physics outlines among them - and stops the rest.
+            // decides what runs in it. The game's systems run while the game
+            // plays and is not paused, and a system that opted in to edit mode
+            // runs either way. A paused engine therefore keeps its opted-in
+            // systems, the physics outlines among them, and stops the rest.
+            let pre_project_started_at = self.frame_breakdown.step_started_at();
             self.run_phase(RunPhase::PreProject);
+            self.record_step_since(FrameStep::PreProject, pre_project_started_at);
 
-            // Step 5: Apply the commands the pre-project phase queued, so the
+            // Step 6: Apply the commands the pre-project phase queued, so the
             // project phase reads the world they produced.
+            let first_flush_started_at = self.frame_breakdown.step_started_at();
             if let Err(errors) = self.execute_deferred_commands() {
                 deferred_command_flush = Err(errors);
             }
+            self.record_step_since(FrameStep::FirstFlush, first_flush_started_at);
 
-            // Step 6: Run the project phase, the game's own frame work.
+            // Step 7: Run the project phase, the game's own frame work.
             //
             // A single step runs the systems once; clearing the pending flag
             // here is what pauses the engine again.
+            let project_started_at = self.frame_breakdown.step_started_at();
             self.run_phase(RunPhase::Project);
             self.single_step_pending = false;
+            self.record_step_since(FrameStep::Project, project_started_at);
 
             // Compute parallel-utilization metrics and emit Tracy plots.
             #[cfg(feature = "profiling")]
             if !self.systems.is_empty() {
-                let durations: Vec<u64> = self.systems.iter().map(|s| s.last_duration).collect();
-                // Both batched phases run beside each other, so one plot over
-                // their combined batches describes the frame's parallelism.
+                let last_run_durations_nanos: Vec<u64> =
+                    self.systems.iter().map(|s| s.last_duration_nanos).collect();
+                // Both batched phases run their systems in parallel batches,
+                // so one plot over their combined batches describes the
+                // frame's parallelism.
                 let mut parallel_batches: Vec<Vec<usize>> = self
                     .scheduler
                     .execution_graph_of(RunPhase::PreProject)
@@ -1867,19 +2013,20 @@ impl Engine {
                         .cloned(),
                 );
                 crate::profiling::emit_parallel_utilization_plots(
-                    &durations,
-                    frame_start.elapsed().as_nanos() as u64,
-                    rayon::current_num_threads(),
+                    &last_run_durations_nanos,
+                    frame_started_at.elapsed().as_nanos() as u64,
+                    pill_core::rayon::current_num_threads(),
                     &parallel_batches,
                 );
             }
 
-            // Step 5: Update the scripts. Each script reads the world, changes
+            // Step 8: Update the scripts. Each script reads the world, changes
             // only its own component and queues its other changes as commands.
             //
             // A script runs while the game runs, and while the editor edits
             // when its declaration opted in to edit mode. Pause and step keep
             // their meaning: a paused game runs neither.
+            let scripts_started_at = self.frame_breakdown.step_started_at();
             if self.runs_every_system_this_frame || self.run_mode == RunMode::Editing {
                 let _zone = crate::profile_scope!("update scripts");
                 self.world
@@ -1887,23 +2034,28 @@ impl Engine {
                 self.world
                     .update_scripts(&mut self.command_queue, self.run_mode);
             }
+            self.record_step_since(FrameStep::Scripts, scripts_started_at);
             crate::profile_secondary_frame_mark!("scripts");
 
-            // Step 6: Execute all deferred commands (including those from scripts).
+            // Step 9: Execute all deferred commands (including those from scripts).
+            let second_flush_started_at = self.frame_breakdown.step_started_at();
             if let Err(errors) = self.execute_deferred_commands() {
                 match &mut deferred_command_flush {
                     Ok(()) => deferred_command_flush = Err(errors),
                     Err(collected) => collected.extend(errors),
                 }
             }
+            self.record_step_since(FrameStep::SecondFlush, second_flush_started_at);
             crate::profile_secondary_frame_mark!("commands");
 
-            // Step 8: Run the post-project phase, on the calling thread after
+            // Step 10: Run the post-project phase, on the calling thread after
             // the frame's last flush: it is where the presentation systems
             // draw the frame they have just finished computing.
+            let post_project_started_at = self.frame_breakdown.step_started_at();
             self.run_systems_sequential(RunPhase::PostProject);
+            self.record_step_since(FrameStep::PostProject, post_project_started_at);
 
-            // Step 7: Warn about duplicate parallel-iterator labels seen this
+            // Step 11: Warn about duplicate parallel-iterator labels seen this
             // frame, then emit the per-frame plots and metrics.
             {
                 let mut iterator_timings = self
@@ -1936,16 +2088,23 @@ impl Engine {
 
             crate::profile_frame_mark!();
 
-            self.emit_frame_telemetry(frame_start);
+            self.emit_frame_telemetry(frame_started_at);
         } // <- frame zone ends here
 
+        // The frame's work is over. What follows is the frontend's pacing, not
+        // part of the frame, so the breakdown counts the frame here.
+        if self.frame_breakdown.is_enabled() {
+            self.frame_breakdown.record_frame(
+                u64::try_from(frame_started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+        }
         // The recorder's summary is taken after the `frame` zone closed, so
         // that zone is part of the tree it reports.
         #[cfg(feature = "metrics")]
         crate::profiling::recorder::end_frame();
 
         // Wait out the rest of the frame budget outside the frame zone.
-        self.wait_for_frame_budget(frame_start);
+        self.wait_for_frame_budget(frame_started_at);
 
         deferred_command_flush
     }
@@ -1956,8 +2115,8 @@ impl Engine {
     /// execution is on; [`RunPhase::PostProject`] always runs sequentially, on
     /// the calling thread, because it runs after the frame's last flush.
     fn run_phase(&mut self, phase: RunPhase) {
-        let batches_itself = phase.is_batched() && self.parallel_execution_enabled;
-        if batches_itself && self.systems.len() > 1 {
+        let runs_in_batches = phase.is_batched() && self.parallel_execution_enabled;
+        if runs_in_batches && self.systems.len() > 1 {
             self.run_systems_parallel(phase);
         } else {
             self.run_systems_sequential(phase);
@@ -1983,11 +2142,11 @@ impl Engine {
 
     /// Emits the per-frame Tracy plots and the metrics-reporter gauges.
     #[cfg_attr(not(feature = "profiling"), allow(unused_variables))]
-    fn emit_frame_telemetry(&self, frame_start: Instant) {
+    fn emit_frame_telemetry(&self, frame_started_at: Instant) {
         // Emit per-frame time-series plots for Tracy (native plot API).
         crate::profile_plot!(entity_count, self.world.entity_count() as f64);
         crate::profile_plot!(archetype_count, self.world.storage.archetypes.len() as f64);
-        crate::profile_plot!(frame_time_us, frame_start.elapsed().as_micros() as f64);
+        crate::profile_plot!(frame_time_us, frame_started_at.elapsed().as_micros() as f64);
         // Memory estimate: sums archetype columns, entity locations, resources, and overhead.
         crate::profile_plot!(
             memory_estimate_kb,
@@ -2019,11 +2178,13 @@ impl Engine {
         // The recorder keeps no copy, so a reader that wants these values reads
         // Tracy or the logs.
         //
-        // The time recorded here measures this pass only, which is why it is
-        // named beside the world numbers rather than as the frame time:
-        // `engine.frame_time_ms` is the frontend's frame, which also covers
-        // whatever it draws between two of these passes, so the two numbers
-        // differ.
+        // The time recorded here measures this pass only, which is why it sits
+        // beside the world numbers instead of being named the frame time. The
+        // frontend's frame (`engine.frame_time_ms`) runs from the start it
+        // passed in to the end of this pass. The loop's period
+        // (`engine.loop_period_ms`) is the whole span between two frame starts,
+        // so it also covers the draw, the present and the wait for the next
+        // redraw. The three numbers therefore differ.
         #[cfg(feature = "metrics")]
         {
             metrics::gauge!("ecs.entities").set(self.world.entity_count() as f64);
@@ -2032,7 +2193,7 @@ impl Engine {
             metrics::gauge!("ecs.systems").set(self.systems.len() as f64);
             metrics::gauge!("ecs.components").set(self.world.component_registry.len() as f64);
             metrics::histogram!("ecs.frame_time_ms")
-                .record(frame_start.elapsed().as_secs_f64() * 1000.0);
+                .record(frame_started_at.elapsed().as_secs_f64() * 1000.0);
         }
     }
 
@@ -2061,11 +2222,11 @@ impl Engine {
     }
 
     /// Waits out whatever remains of the frame budget, outside the frame zone.
-    fn wait_for_frame_budget(&self, frame_start: Instant) {
+    fn wait_for_frame_budget(&self, frame_started_at: Instant) {
         let Some(budget) = self.frame_budget else {
             return;
         };
-        let elapsed = frame_start.elapsed();
+        let elapsed = frame_started_at.elapsed();
         if elapsed >= budget {
             return;
         }
@@ -2087,8 +2248,8 @@ impl Engine {
     // Internal: Sequential Execution
     // -------------------------------------------------------------------------
 
-    /// Runs one phase's systems one after another: when parallel execution is
-    /// off, when the phase is not batched, and for
+    /// Runs one phase's systems one after another. That is the case when
+    /// parallel execution is off, when the phase is not batched, and for
     /// [`RunPhase::PostProject`], which always runs on the calling thread after
     /// the frame's last command flush.
     fn run_systems_sequential(&mut self, phase: RunPhase) {
@@ -2103,7 +2264,7 @@ impl Engine {
                 )
             ]
         );
-        let runs_every_system = self.runs_every_system_this_frame;
+        let runs_every_system_this_frame = self.runs_every_system_this_frame;
         let world = &mut self.world;
         let command_queue = &mut self.command_queue;
         let failures = &mut self.system_failures;
@@ -2113,7 +2274,7 @@ impl Engine {
             }
             // In edit mode, and while paused, only the systems that opted in
             // run; a step runs them all once.
-            if !runs_every_system && !registered_system.edit_mode {
+            if !runs_every_system_this_frame && !registered_system.run_in_edit_mode {
                 continue;
             }
             run_registered_system(world, command_queue, failures, registered_system);
@@ -2132,15 +2293,13 @@ impl Engine {
     ///
     /// The scheduler guarantees that the systems in one batch touch disjoint
     /// components and resources, so they can run at the same time on Rayon
-    /// worker threads. A system that uses [`Commands`] always runs alone,
-    /// because it needs exclusive access to the world.
+    /// worker threads. A system that uses [`Commands`](crate::Commands) always
+    /// runs alone, because it needs exclusive access to the world.
     ///
-    /// # Safety
-    ///
-    /// This function contains `unsafe` code that rebuilds `&mut` references
-    /// from raw pointers. It is sound because of the scheduler's guarantees:
-    /// systems in one batch access disjoint state, command-using systems run
-    /// alone, and every batch index stays within the `systems` vector.
+    /// The `unsafe` code inside rebuilds `&mut` references from raw pointers.
+    /// It is sound because of the scheduler's guarantees: systems in one batch
+    /// access disjoint state, command-using systems run alone, and every batch
+    /// index stays within the `systems` vector.
     fn run_systems_parallel(&mut self, phase: RunPhase) {
         let _zone = crate::profile_scope!(
             "run systems parallel",
@@ -2176,12 +2335,13 @@ impl Engine {
             if batch_size == 1 {
                 // Single system - run directly on main thread, skip rayon
                 let system_index = systems_batch[0];
-                let runs_every_system = self.runs_every_system_this_frame;
+                let runs_every_system_this_frame = self.runs_every_system_this_frame;
                 let runs = {
                     let registered_system = &self.systems[system_index];
                     // The graph holds this phase's systems alone, so the phase
                     // needs no test here.
-                    registered_system.enabled && (runs_every_system || registered_system.edit_mode)
+                    registered_system.enabled
+                        && (runs_every_system_this_frame || registered_system.run_in_edit_mode)
                 };
                 if runs {
                     let registered_system = &mut self.systems[system_index];
@@ -2229,8 +2389,9 @@ impl Engine {
                         name: registered_system.name.as_str(),
                         scope_name: registered_system.scope_name,
                         zone_color: system_zone_color(registered_system.system_owner),
-                        runs: registered_system.enabled
-                            && (self.runs_every_system_this_frame || registered_system.edit_mode),
+                        runs_this_batch: registered_system.enabled
+                            && (self.runs_every_system_this_frame
+                                || registered_system.run_in_edit_mode),
                     });
                 }
 
@@ -2277,14 +2438,14 @@ impl Engine {
                     // Name the parallel worker thread for Tracy visibility.
                     crate::profile_thread!("parallel worker");
 
-                    if !member.runs {
+                    if !member.runs_this_batch {
                         return;
                     }
 
                     // A `run_if` condition decides whether the system runs at
-                    // all, so it is evaluated before the zone and the ticks; a
+                    // all. It is evaluated before the zone and the ticks, so a
                     // skipped member leaves the thread-locals untouched.
-                    let runs_conditions = {
+                    let conditions_all_hold = {
                         // SAFETY: the same three pointers the system body uses
                         // below, rebuilt while `&mut self` is held for the whole
                         // batch. The conditions are read-only by
@@ -2298,7 +2459,7 @@ impl Engine {
                             conditions_hold(registered_system, world, command_queue)
                         }
                     };
-                    if !runs_conditions {
+                    if !conditions_all_hold {
                         return;
                     }
 
@@ -2314,8 +2475,8 @@ impl Engine {
                         set_per_thread_this_run_tick(Some(Tick::new(member.this_run_tick)));
 
                     // SAFETY: The scheduler put only systems with disjoint
-                    // component and resource access in one batch, and a system
-                    // that uses commands never shares a batch, so no two worker
+                    // component and resource access in one batch. A system that
+                    // uses commands never shares a batch, so no two worker
                     // threads touch the same world, command queue or system
                     // state. Each pointer comes from `self` while `&mut self`
                     // is held for the whole batch, so the data it points at
@@ -2326,12 +2487,12 @@ impl Engine {
                     // `batch_failures`, is behind a `Mutex`, and the last-run
                     // ticks are thread-local. Rebuilding `&mut World`, `&mut
                     // CommandQueue` and `&mut RegisteredSystem` from these
-                    // pointers is therefore sound: the accesses are disjoint,
+                    // pointers is therefore sound. The accesses are disjoint,
                     // in bounds, alive for as long as they are used, and hold
                     // valid values.
                     unsafe {
                         let world = &mut *world_ptr.as_ptr();
-                        let system_start = Instant::now();
+                        let system_started_at = Instant::now();
                         let command_queue = &mut *command_queue_ptr.as_ptr();
                         let registered_system = &mut *systems_ptr.as_ptr().add(member.system_index);
                         let run_result = registered_system.system.run(world, command_queue);
@@ -2344,7 +2505,7 @@ impl Engine {
                         record_system_run(
                             registered_system,
                             started_at_tick,
-                            system_start.elapsed().as_nanos() as u64,
+                            system_started_at.elapsed().as_nanos() as u64,
                         );
                     }
 
@@ -2396,8 +2557,9 @@ impl Engine {
     /// Registers one manager's settings surface, replacing an earlier
     /// registration for the same entry.
     ///
-    /// A module calls this from its registration half, so a reload replaces the
-    /// applier with one that points into the new image.
+    /// A module calls this from the half of its code that registers things, so
+    /// a reload replaces the function that applies the settings with one that
+    /// points into the new image.
     pub fn register_module_settings<T: crate::settings::ModuleSettings>(&mut self) {
         let registration = crate::settings::ModuleSettingsRegistration {
             module: <T::Values as crate::settings::DeclaredSettings>::MODULE,
@@ -2430,20 +2592,20 @@ impl Engine {
     /// [`crate::settings::SettingsOutcome`].
     pub fn apply_resolved_settings(
         &mut self,
-        resolved: &crate::settings::ResolvedSettings,
+        resolved_settings: &crate::settings::ResolvedSettings,
     ) -> Vec<(&'static str, crate::settings::SettingsOutcome)> {
-        type Applier = fn(
+        type SettingsApplier = fn(
             &mut World,
             &crate::settings::ResolvedSettings,
         ) -> Option<crate::settings::SettingsOutcome>;
-        let appliers: Vec<(&'static str, Applier)> = self
+        let appliers: Vec<(&'static str, SettingsApplier)> = self
             .module_settings
             .values()
             .map(|registration| (registration.module, registration.apply))
             .collect();
         let mut outcomes = Vec::new();
         for (module, apply) in appliers {
-            if let Some(outcome) = apply(self.world_mut(), resolved) {
+            if let Some(outcome) = apply(self.world_mut(), resolved_settings) {
                 outcomes.push((module, outcome));
             }
         }
@@ -2495,16 +2657,15 @@ fn run_registered_system(
     registered_system: &mut RegisteredSystem,
 ) {
     // A condition decides whether the system runs at all, so it is evaluated
-    // before the zone, the change-detection baseline and the timing: a skipped
-    // system leaves every one of them untouched, as if the frame had not
-    // reached it.
+    // before the zone, the change-detection baseline and the timing. A skipped
+    // system leaves all of them untouched, as if the frame had not reached it.
     if !conditions_hold(registered_system, world, command_queue) {
         return;
     }
     let _tracy_sys = crate::profile_scope!(
         color = system_zone_color(registered_system.system_owner),
         name = registered_system.scope_name;
-        [("System last ran at tick: {}", registered_system.last_run_tick), ("System splitting hint execution time (ns): {}", registered_system.average_duration)]
+        [("System last ran at tick: {}", registered_system.last_run_tick), ("System splitting hint execution time (ns): {}", registered_system.average_duration_nanos)]
     );
     // Seed the change-detection baseline for this system: filters such as
     // `Changed<T>` compare against `last_run_tick`.
@@ -2512,7 +2673,7 @@ fn run_registered_system(
 
     // Measure this run's wall-clock duration, and capture the tick it started
     // from, for the bookkeeping below.
-    let system_start = Instant::now();
+    let system_started_at = Instant::now();
     let started_at_tick = world.change_tick().get();
     if let Err(error) = registered_system.system.run(world, command_queue) {
         failures.push(SystemFailure::new(registered_system.name.clone(), error));
@@ -2520,7 +2681,7 @@ fn run_registered_system(
     record_system_run(
         registered_system,
         started_at_tick,
-        system_start.elapsed().as_nanos() as u64,
+        system_started_at.elapsed().as_nanos() as u64,
     );
 }
 
@@ -2528,8 +2689,7 @@ fn run_registered_system(
 ///
 /// A system without conditions always holds. The conditions run in the order
 /// the registration added them, and the first false answer stops the check, so
-/// a later condition cannot observe a world an earlier one only pretended to
-/// accept.
+/// no later condition is evaluated after one has refused.
 fn conditions_hold(
     registered_system: &mut RegisteredSystem,
     world: &mut World,
@@ -2541,7 +2701,7 @@ fn conditions_hold(
         .all(|condition| (condition.run)(world, command_queue))
 }
 
-/// Records what every dispatch path owes a system that just ran.
+/// Records the bookkeeping every dispatch path does for a system that just ran.
 ///
 /// The sequential path, the single-system batch lane and the parallel batch
 /// closure all use this one function. It moves the change-detection baseline
@@ -2557,13 +2717,19 @@ fn record_system_run(
 ) {
     registered_system.last_run_tick = started_at_tick;
     // Update splitting hint of execution time.
-    let previous_average_duration = registered_system.average_duration;
-    let duration_delta = elapsed_nanos as i64 - previous_average_duration as i64;
-    registered_system.average_duration = (previous_average_duration as i64
+    let previous_average_duration_nanos = registered_system.average_duration_nanos;
+    let duration_delta = elapsed_nanos as i64 - previous_average_duration_nanos as i64;
+    registered_system.average_duration_nanos = (previous_average_duration_nanos as i64
         + duration_delta / ParallelProcessingConfig::SPLITTING_HINT_WINDOW)
         as u64;
     // Store instantaneous duration for utilization metric.
-    registered_system.last_duration = elapsed_nanos;
+    registered_system.last_duration_nanos = elapsed_nanos;
+    // Add to the frame-breakdown window. Two additions always, rather than a
+    // switch the parallel batch closure would have to read on every member.
+    registered_system.window_run_count = registered_system.window_run_count.saturating_add(1);
+    registered_system.window_run_nanos = registered_system
+        .window_run_nanos
+        .saturating_add(elapsed_nanos);
     // Only the paths that ran a system reach here, so the series never carries
     // a stale duration for a system that was skipped.
     #[cfg(feature = "metrics")]
@@ -2647,9 +2813,9 @@ mod tests {
         assert!(engine.system_failures().is_empty());
     }
 
-    /// A system that panics is contained: the panic is recorded as a failure,
-    /// the frame keeps going, and three panics in a row queue one fault report
-    /// the host can roll the function back with.
+    /// A system that panics is contained. The panic is recorded as a failure
+    /// and the frame keeps going. Three panics in a row queue one fault report,
+    /// which the host can roll the function back with.
     ///
     /// This test only exists with hot patching on: the containment lives in the
     /// dispatch slot a patched system calls through, and without the feature
@@ -2690,7 +2856,7 @@ mod tests {
     #[test]
     fn failing_system_does_not_abort_the_remaining_systems() {
         let counter = Arc::new(AtomicUsize::new(0));
-        let counter_system = Arc::clone(&counter);
+        let counter_in_system = Arc::clone(&counter);
         let mut engine = Engine::new();
         engine.register_system("failing_system", || -> Result<(), SystemError> {
             Err(SystemError::Failure {
@@ -2698,7 +2864,7 @@ mod tests {
             })
         });
         engine.register_system("counting_system", move || {
-            counter_system.fetch_add(1, AtomicOrdering::SeqCst);
+            counter_in_system.fetch_add(1, AtomicOrdering::SeqCst);
         });
         engine.process_frame().unwrap();
         assert_eq!(counter.load(AtomicOrdering::SeqCst), 1);
@@ -2734,16 +2900,16 @@ mod tests {
     /// flush, even when it was registered before the system whose work it
     /// follows.
     ///
-    /// The phase is a property of the registration, not of its position: a
-    /// post-project system registered first would run first if registration
-    /// order decided, and the command flush would then happen after it.
+    /// The phase belongs to the registration, not to its position. If
+    /// registration order decided, a post-project system registered first would
+    /// run first, and the command flush would then happen after it.
     #[test]
     fn post_project_systems_run_after_the_project_phase_whatever_their_order() {
-        let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+        let recorded_order: Arc<std::sync::Mutex<Vec<&'static str>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let mut engine = Engine::new();
-        let post_project_order = Arc::clone(&order);
+        let post_project_order = Arc::clone(&recorded_order);
         engine.register_system_with_options(
             "after_flush",
             SystemOptions::new(RunPhase::PostProject, 0),
@@ -2754,7 +2920,7 @@ mod tests {
                     .push("post_project");
             },
         );
-        let project_order = Arc::clone(&order);
+        let project_order = Arc::clone(&recorded_order);
         engine.register_system("before_flush", move || {
             project_order
                 .lock()
@@ -2764,11 +2930,11 @@ mod tests {
 
         engine.process_frame().unwrap();
 
-        let order = order
+        let recorded_order = recorded_order
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(
-            *order,
+            *recorded_order,
             vec!["project", "post_project"],
             "the post-project phase follows the project phase and the command flush"
         );
@@ -2778,7 +2944,7 @@ mod tests {
     /// were registered in.
     #[test]
     fn a_frame_runs_the_three_phases_in_order() {
-        let order: Arc<std::sync::Mutex<Vec<&'static str>>> =
+        let recorded_order: Arc<std::sync::Mutex<Vec<&'static str>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let mut engine = Engine::new();
@@ -2789,9 +2955,9 @@ mod tests {
             (RunPhase::Project, "project"),
             (RunPhase::PreProject, "pre_project"),
         ] {
-            let order = Arc::clone(&order);
+            let recorded_order = Arc::clone(&recorded_order);
             engine.register_system_with_options(label, SystemOptions::new(phase, 0), move || {
-                order
+                recorded_order
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(label);
@@ -2800,11 +2966,11 @@ mod tests {
 
         engine.process_frame().unwrap();
 
-        let order = order
+        let recorded_order = recorded_order
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(
-            *order,
+            *recorded_order,
             vec!["pre_project", "project", "post_project"],
             "the three phases run in the order a frame documents"
         );
@@ -2881,30 +3047,30 @@ mod tests {
             || {},
         );
 
-        let names: Vec<String> = engine
+        let system_names: Vec<String> = engine
             .system_snapshots()
             .into_iter()
             .map(|snapshot| snapshot.name)
             .collect();
         assert_eq!(
-            names,
+            system_names,
             ["pre", "first", "second", "tied_after_second", "post"],
             "the list is sorted by phase, then order, then registration"
         );
     }
 
-    /// Every member of a parallel batch gets its own reserved tick: a query
+    /// Every member of a parallel batch gets its own reserved tick. A query
     /// inside one system sees the same tick however often it asks, and two
-    /// systems in one batch never share a tick, which is what keeps the shared
-    /// counter out of the workers' hands.
+    /// systems in one batch never share a tick. Reserving on this thread is
+    /// what keeps the shared counter out of the workers' hands.
     #[test]
     fn parallel_batch_systems_receive_one_tick_each() {
-        let observed: Arc<std::sync::Mutex<Vec<[u32; 2]>>> =
+        let observed_ticks: Arc<std::sync::Mutex<Vec<[u32; 2]>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
 
         let mut engine = Engine::new();
         for name in ["tick_first", "tick_second"] {
-            let observed = Arc::clone(&observed);
+            let observed_ticks = Arc::clone(&observed_ticks);
             // SAFETY: both systems declare no component or resource access at
             // all, so the scheduler batches them together and they touch
             // nothing but the tick counter.
@@ -2915,7 +3081,7 @@ mod tests {
                     move |world: &mut World, _queue: &mut CommandQueue| {
                         let first = world.increment_change_tick().get();
                         let second = world.increment_change_tick().get();
-                        observed
+                        observed_ticks
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push([first, second]);
@@ -2927,18 +3093,18 @@ mod tests {
 
         engine.process_frame().unwrap();
 
-        let observed = observed
+        let observed_ticks = observed_ticks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        assert_eq!(observed.len(), 2, "both systems ran");
-        for ticks in observed.iter() {
+        assert_eq!(observed_ticks.len(), 2, "both systems ran");
+        for ticks in observed_ticks.iter() {
             assert_eq!(
                 ticks[0], ticks[1],
                 "one system's run carries one tick, however many queries ask for it"
             );
         }
         assert_ne!(
-            observed[0][0], observed[1][0],
+            observed_ticks[0][0], observed_ticks[1][0],
             "each batch member reserves its own tick"
         );
     }
@@ -2990,10 +3156,10 @@ mod tests {
         name: &str,
     ) -> Arc<AtomicUsize> {
         let run_count = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&run_count);
+        let counter_in_system = Arc::clone(&run_count);
         engine.begin_module_registration(system_owner);
         engine.register_system(name.to_owned(), move || {
-            counter.fetch_add(1, AtomicOrdering::SeqCst);
+            counter_in_system.fetch_add(1, AtomicOrdering::SeqCst);
         });
         engine.end_module_registration();
         run_count
@@ -3151,14 +3317,14 @@ mod tests {
     }
 
     /// A paused engine skips the system phase but keeps accepting frames, and
-    /// `request_single_step` runs exactly one more phase before pausing again.
+    /// `request_single_step` runs the systems once more before pausing again.
     #[test]
-    fn paused_engine_skips_systems_but_step_runs_exactly_one_phase() {
+    fn paused_engine_skips_systems_but_a_step_runs_them_once() {
         let counter = Arc::new(AtomicUsize::new(0));
-        let counter_system = Arc::clone(&counter);
+        let counter_in_system = Arc::clone(&counter);
         let mut engine = Engine::new();
         engine.register_system("counter", move || {
-            counter_system.fetch_add(1, AtomicOrdering::SeqCst);
+            counter_in_system.fetch_add(1, AtomicOrdering::SeqCst);
         });
 
         engine.process_frame().unwrap();
@@ -3171,7 +3337,7 @@ mod tests {
         engine.process_frame().unwrap();
         assert_eq!(counter.load(AtomicOrdering::SeqCst), 1);
 
-        // One explicit step advances exactly one phase.
+        // One explicit step runs the systems once.
         engine.request_single_step();
         engine.process_frame().unwrap();
         assert_eq!(counter.load(AtomicOrdering::SeqCst), 2);
@@ -3197,8 +3363,8 @@ mod tests {
         struct Score(i32);
         impl crate::resource::Resource for Score {
             // A hand-written resource opts in to being copied at Play by
-            // answering with a copy of itself; the derive writes this for a
-            // type it generates.
+            // returning a copy of itself. The derive writes this for a type it
+            // generates.
             fn clone_erased(
                 value: &crate::resource::ErasedResource,
             ) -> Option<crate::resource::ErasedResource> {
@@ -3327,18 +3493,18 @@ mod tests {
         // Toggle by index affects exactly the first same-named system.
         assert!(engine.set_system_enabled_at(0, false));
         assert!(!engine.set_system_enabled_at(99, false));
-        let after = engine.system_snapshots();
-        assert!(!after[0].enabled);
-        assert!(after[1].enabled);
+        let after_toggle = engine.system_snapshots();
+        assert!(!after_toggle[0].enabled);
+        assert!(after_toggle[1].enabled);
         // The name-keyed query sees the first (now disabled) registration.
         assert_eq!(engine.is_system_enabled("duplicate"), Some(false));
     }
 
-    /// The ECS report is opt-in: a fresh engine registers nothing and the
+    /// The ECS report is opt-in. A fresh engine registers nothing, and the
     /// setter is the one call that registers it.
     ///
     /// The docs on `Engine::new`, the setter and the `diagnostics` module all
-    /// promise this shape, so the test fails if either side drifts: registering
+    /// promise this shape, so the test fails if either side drifts. Registering
     /// the report while the engine is built breaks the first assertion, and a
     /// setter that no longer registers breaks the second.
     #[test]

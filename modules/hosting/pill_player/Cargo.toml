@@ -6,41 +6,33 @@ edition = "2021"
 [lints]
 workspace = true
 
-# Runs a game: owns the engine, registers statically linked modules and the
-# project in the engine's order and owners, attaches the renderer to a window
-# given as handles, and runs frames. Linked into every executable - the
-# development host builds on it, a shipping build and the web frontend use it
-# alone. It must never load DLLs, watch or build anything, host .NET, or link
-# winit or YAML: whatever a shipped game does not do stays out of here.
+# Runs a game: owns the engine, registers modules and the project, attaches the
+# renderer, runs frames. Never loads DLLs, watches or builds files, or hosts .NET.
 [dependencies]
 pill_core = { path = "../../engine/pill_core" }
-# The `#[engine_error]` attribute behind `RenderingError`, plus the two crates
-# it expands into.
+# The `#[engine_error]` attribute behind `RenderingError`.
 pill_core_macros = { path = "../../engine/pill_core_macros" }
 thiserror = "2"
 miette = { version = "7", features = ["derive"] }
 pill_engine = { path = "../../engine/pill_engine" }
-# The renderer contract - the backend trait, the frame, window handles as data.
 pill_renderer_api = { path = "../../rendering/pill_renderer_api" }
 tracing = "0.1"
-# The start-up system report (`system_specs`). Here, not in the engine core:
-# see that module for why. Only `system` and `disk` are asked for: they are
-# every API that report reads, and the defaults would add the `component`,
-# `network` and `user` features, which bring WMI, COM, OLE, RPC and the
-# networking bindings into the `windows` crate every executable links. That
-# crate is on the critical path of a clean editor build, and these three
-# features were most of the time it took (the dependency report measured
-# 27 s down to 17 s for `windows` alone).
+# Desktop only. The default features would add `component`, `network` and
+# `user`, which pull WMI and COM into the `windows` crate every executable links.
+[target.'cfg(not(target_os = "espidf"))'.dependencies]
 sysinfo = { version = "0.39", default-features = false, features = ["system", "disk"] }
+
 metrics = { version = "0.24", optional = true }
 
 [features]
-# A windowed runtime: attaching a renderer to a window and drawing frames.
-# Without it the player names no renderer attach path at all.
+# A windowed runtime: renderer attached to a window, drawing frames.
 rendering = []
-# Route profiling spans to Tracy through the shared telemetry stack.
+# A windowless runtime: the renderer draws into its own pixel buffer and the
+# frames go to the display output the project registered.
+display = []
+# Tracy profiling zones.
 profiling = ["pill_engine/profiling", "pill_core/tracy"]
-# Investigative fine-grained profiling zones.
+# Fine-grained profiling zones.
 profiling-fine = ["profiling", "pill_engine/profiling-fine"]
-# Per-frame numerical measurements through the shared metrics recorder.
+# Per-frame numerical measurements through the metrics recorder.
 metrics = ["dep:metrics", "pill_engine/metrics"]

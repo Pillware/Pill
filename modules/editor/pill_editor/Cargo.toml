@@ -10,43 +10,26 @@ workspace = true
 pill_core = { path = "../../engine/pill_core" }
 # The `#[engine_error]` attribute behind this binary's error type.
 pill_core_macros = { path = "../../engine/pill_core_macros" }
-# The engine's input event types this executable translates winit events
-# into, the same shared dylib `pill_input` maps into: frontends name the
-# core, never the `pill_engine` facade with its per-DLL registries.
+# Engine input event types this executable translates winit events into.
 pill_engine_core = { path = "../../engine/pill_engine_core" }
 pill_renderer_api = { path = "../../rendering/pill_renderer_api" }
 thiserror = "2"
 miette = { version = "7", features = ["derive"] }
 tracing = "0.1"
-# What runs the game: the frame driver this executable's loop is written
-# against, for hosting the project and its extensions in every posture.
+# The frame driver this executable's loop is written against.
 pill_player = { path = "../../hosting/pill_player", features = ["rendering"] }
-# The development host: builds, loads, watches and hot-patches the project
-# and every extension, including the editor shell module. The editor has no
-# shipping posture yet (Stage 25 decides what a shipped editor is), so
-# unlike `pill_standalone` this dependency is unconditional.
+# Builds, loads, watches and hot-patches the project and every extension.
+# Unconditional: the editor has no shipping posture yet.
 pill_development_host = { path = "../../hosting/pill_development_host", default-features = false, features = [
     "rendering",
 ] }
 # The window and event loop: only frontends link winit.
 winit = "0.30"
-# The `windows` crate is a Windows-target dependency: its `Win32` modules and
-# the `#[implement]`/`windows_core` machinery do not exist on another target,
-# where it compiles to an empty stub. The clipboard, the OLE drag-out and the
-# DirectComposition overlay are the three places that name it, and each has a
-# per-platform implementation (`clipboard.rs`, `drag_out.rs`, `overlay.rs`).
-# It is declared at the bottom of this file, for the Windows target alone.
-# Only this executable names the `windows` crate: its large raw-dylib import
-# set must never reach a shared dylib (AGENTS.md).
 # winit's keyboard and mouse events as engine input events, shared with the
 # standalone.
 pill_input = { path = "../../frontends/pill_input", features = ["winit"] }
-# The editor's own renderer for its UI: the executable owns its wgpu device
-# and presents the editor with it (D8, D19). The same wgpu the renderer
-# module uses - a second version in one process would bring a second copy of
-# its global types. The backends are named one by one because the default set
-# compiles the GL backend everywhere; the editor asks for DX12 on Windows and
-# Metal on macOS, and only the Linux build below adds GL.
+# The editor owns its wgpu device. Backends are named one by one so the GL
+# backend is not compiled everywhere.
 wgpu = { version = "30.0.0", default-features = false, features = [
     "std",
     "parking_lot",
@@ -56,45 +39,28 @@ wgpu = { version = "30.0.0", default-features = false, features = [
     "wgsl",
     "webgpu",
 ] }
-# egui's wgpu painter: it draws the shell's frame meshes into the
-# composition overlay's swapchain. Pinned to the egui family's version; it
-# resolves the same `wgpu` the line above pins. Its defaults would turn on
-# `wgpu/default` and `wgpu/webgl` again, so only the two switches this crate
-# needs are named.
+# egui's wgpu painter. Pinned to the egui family's version; its defaults would
+# re-enable `wgpu/default` and `wgpu/webgl`.
 egui-wgpu = { version = "0.36.2", default-features = false, features = [
     "fragile-send-sync-non-atomic-wasm",
     "macos-window-resize-jitter-fix",
 ] }
 # The egui editor's shared core: the boundary resources both this executable
-# and the reloadable egui shell module speak, the egui and docking libraries
-# the shell draws with, the docking layout, the shared selection and the
-# editor snapshot the shell's tabs read. A shared dylib, so both sides agree
-# on the resource types' identity across a reload; consumed by both the
-# executable's fallback UI and the reloadable shell.
+# and the reloadable shell module speak. A shared dylib, for type identity.
 pill_editor_core = { path = "../pill_editor_core" }
-# The whole-image texture the icon sheet travels to a renderer in: the same
-# type the UI painter uploads by, so one contract carries both.
+# The whole-image texture an icon sheet travels to a renderer in.
 pill_ui_frame = { path = "../../rendering/pill_ui_frame" }
-# The theme tokens and the `.theme` asset the editor's look is built from
-# (W-0127): this executable is the side that resolves the layers - the user's
-# file and the project's `res/editor/` file - and the shell installs the merge.
-# A shared dylib, so the `Theme` on the snapshot is the same type both sides
-# name.
+# Theme tokens and the `.theme` asset. This side resolves the layers; the
+# shell installs the merge. A shared dylib, for type identity.
 pill_ui_theme = { path = "../../ui/pill_ui_theme" }
-# The asset settings documents the Inspector's asset rows edit are JSON.
+# JSON documents holding the asset settings the Inspector's rows edit.
 serde_json = "1"
-# The window icon, decoded from the PNG this executable embeds. The workspace
-# lock already resolves `png` for the renderer's preview textures, so this adds
-# no download to a build and keeps `--offline` builds working.
+# The window icon, decoded from the PNG this executable embeds.
 png = "0.18"
 
 [target.'cfg(windows)'.dependencies]
-# The composition overlay and the popup placement (Stage 21, D23/D24): the
-# DirectComposition device, target and visual that put the overlay above the
-# scene's child window, and the monitor work area the popups flip inside.
-# The same major as `wgpu-hal`'s DX12 backend, so the visual pointer it takes
-# and the one this crate hands it are the same COM interface, and one
-# `windows` family is built instead of two.
+# Windows-only, and named by this executable alone: its raw-dylib import set
+# must never reach a shared dylib. Same major as wgpu-hal's DX12 backend.
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectComposition",
@@ -109,13 +75,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
 ] }
-# The `#[implement]` macro's generated code names `windows_core` directly, so
-# the crate it lives in has to be nameable here.
+# `#[implement]`'s generated code names `windows_core` directly.
 windows-core = "0.62"
 
-# The Linux editor is the one posture that may select the GL backend, so the
-# feature is added here and nowhere else; cargo unions it with the feature list
-# above on that target.
+# Only the Linux build adds the GL backend.
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30.0.0", default-features = false, features = [
     "std",
@@ -129,14 +92,8 @@ wgpu = { version = "30.0.0", default-features = false, features = [
 ] }
 
 [features]
-# Tracy profiling for the editor's own code: the UI refresh path carries zones
-# (one per dock tab, the egui pass, the tessellation, the overlay's paint and
-# present) and one frame mark per redraw, all on the one client inside
-# `pill_core`. The feature lives here because an editor host anchors every
-# module build to this package, so the pair is also what `build_runner` passes
-# on: `host_posture_features` forwards whichever level the running binary was
-# built with, and the anchor reproduces the union on the shared dylibs.
-# `profiling-fine` adds the fine-grained lane.
+# Tracy zones for the editor's UI path. `host_posture_features` forwards this
+# level to every module build anchored on the editor.
 profiling = ["pill_player/profiling", "pill_development_host/profiling"]
 profiling-fine = [
     "pill_player/profiling-fine",
@@ -144,11 +101,8 @@ profiling-fine = [
 ]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Shows/hides docked child views without taking focus; winit 0.30's own
-# versions, since its set_visible makes them key and detaches them. The
-# application's Dock icon is set through the same crates (`NSApplication`,
-# `NSImage`, and `NSData` for the embedded `.icns`), with features winit
-# already enables, so they add nothing to the build.
+# Shows/hides docked child views without taking focus, and sets the Dock icon.
+# These are the versions winit resolves, so they add nothing to the build.
 objc2 = "0.5"
 objc2-app-kit = { version = "0.2", features = [
     "NSApplication",
@@ -161,9 +115,7 @@ objc2-app-kit = { version = "0.2", features = [
 objc2-foundation = { version = "0.2", features = ["NSData"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-# The window's icon on a native Wayland session, which winit does not set:
-# the `xdg-toplevel-icon-v1` protocol, spoken on winit's own `wl_display`
-# through a guest backend (`client_system`) and its `xdg_toplevel`. The same
+# The window icon on native Wayland, which winit does not set. The same
 # versions and features winit resolves, so they add nothing to the build.
 wayland-backend = { version = "0.3", default-features = false, features = [
     "client_system",

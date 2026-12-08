@@ -11,11 +11,12 @@
 //!
 //! # Design
 //!
-//! wgpu hands its objects out through `as_hal` guards that hold a lock while
-//! they live, so every handle is copied out and the guard dropped at once: a
-//! guard kept across frames would block wgpu from destroying any resource and
-//! can deadlock. `ash::Instance` and `ash::Device` are dispatch tables holding
-//! the handle, so cloning one is cheap and keeps no lock.
+//! wgpu gives access to its Vulkan objects through `as_hal`. The device comes
+//! back as a guard that holds a lock while it lives, so the module copies each
+//! handle out and drops the guard at once. A guard kept across frames would
+//! stop wgpu from destroying resources and can deadlock. `ash::Instance` and
+//! `ash::Device` are dispatch tables that carry the handle, so cloning one is
+//! cheap and keeps no lock.
 
 // External crates
 use ash::vk;
@@ -24,7 +25,8 @@ use ash::vk;
 // Raw device
 // =============================================================================
 
-/// The raw Vulkan objects every structure in this module is made with.
+/// The raw Vulkan objects the ray tracing path builds its structures, buffers
+/// and pipelines with.
 pub(crate) struct RawDevice {
     /// The instance wgpu created, holding the entry points loaded here.
     instance: ash::Instance,
@@ -33,10 +35,10 @@ pub(crate) struct RawDevice {
     /// The device itself: allocation, buffer creation and destruction.
     device: ash::Device,
     /// The acceleration-structure functions, which no wgpu API exposes.
-    structures: ash::khr::acceleration_structure::Device,
+    acceleration_structures: ash::khr::acceleration_structure::Device,
     /// The ray tracing pipeline functions: creating pipelines, reading the
     /// shader group handles and tracing rays.
-    pipelines: ash::khr::ray_tracing_pipeline::Device,
+    ray_tracing_pipelines: ash::khr::ray_tracing_pipeline::Device,
     /// The memory types and heaps, read once for every allocation.
     memory_properties: vk::PhysicalDeviceMemoryProperties,
 }
@@ -54,18 +56,24 @@ impl RawDevice {
     pub(crate) unsafe fn new(device: &wgpu::Device, instance: &wgpu::Instance) -> Option<Self> {
         let (raw_device, physical_device) = {
             // SAFETY: forwarded from this function's contract.
-            let guard = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
-            (guard.raw_device().clone(), guard.raw_physical_device())
+            let hal_device_guard = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            (
+                hal_device_guard.raw_device().clone(),
+                hal_device_guard.raw_physical_device(),
+            )
         };
         let raw_instance = {
             // SAFETY: forwarded from this function's contract.
-            let guard = unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }?;
-            guard.shared_instance().raw_instance().clone()
+            let hal_instance = unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }?;
+            hal_instance.shared_instance().raw_instance().clone()
         };
         // SAFETY: the device belongs to the instance, and both outlive it.
-        let structures = ash::khr::acceleration_structure::Device::new(&raw_instance, &raw_device);
-        // SAFETY: as above.
-        let pipelines = ash::khr::ray_tracing_pipeline::Device::new(&raw_instance, &raw_device);
+        let acceleration_structures =
+            ash::khr::acceleration_structure::Device::new(&raw_instance, &raw_device);
+        // SAFETY: the table keeps the raw device handle and the functions
+        // resolved through the instance, so both have to outlive it.
+        let ray_tracing_pipelines =
+            ash::khr::ray_tracing_pipeline::Device::new(&raw_instance, &raw_device);
         // SAFETY: the physical device belongs to the instance.
         let memory_properties =
             unsafe { raw_instance.get_physical_device_memory_properties(physical_device) };
@@ -73,13 +81,13 @@ impl RawDevice {
             instance: raw_instance,
             physical_device,
             device: raw_device,
-            structures,
-            pipelines,
+            acceleration_structures,
+            ray_tracing_pipelines,
             memory_properties,
         })
     }
 
-    /// The device raw objects are created on and destroyed with.
+    /// The device that raw objects are created on and destroyed with.
     pub(crate) fn device(&self) -> &ash::Device {
         &self.device
     }
@@ -96,12 +104,12 @@ impl RawDevice {
 
     /// The acceleration-structure functions.
     pub(crate) fn structures(&self) -> &ash::khr::acceleration_structure::Device {
-        &self.structures
+        &self.acceleration_structures
     }
 
     /// The ray tracing pipeline functions.
     pub(crate) fn ray_tracing_pipelines(&self) -> &ash::khr::ray_tracing_pipeline::Device {
-        &self.pipelines
+        &self.ray_tracing_pipelines
     }
 
     /// The memory types and heaps every allocation is placed in.
@@ -120,8 +128,8 @@ impl RawDevice {
     /// `buffer` must be a live buffer of this device, created with
     /// `SHADER_DEVICE_ADDRESS`.
     pub(crate) unsafe fn buffer_address(&self, buffer: vk::Buffer) -> vk::DeviceAddress {
-        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        let buffer_address_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         // SAFETY: forwarded from this function's contract.
-        unsafe { self.device.get_buffer_device_address(&info) }
+        unsafe { self.device.get_buffer_device_address(&buffer_address_info) }
     }
 }

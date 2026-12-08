@@ -5,16 +5,16 @@
 //! - Prove that each attribute registers its type through the artifact entry
 //!   point exactly as the derive it expands to does.
 //! - Prove that `#[component(persistable)]` adds the serde derives and the
-//!   schema-migration registration, and that a field decorator still rides the
-//!   declaration.
+//!   schema-migration registration, and that a field decorator still comes
+//!   through the declaration.
 //! - Prove that `#[resource(...)]` passes its arguments through, and that
 //!   `#[asset(...)]` emits the accessor impl the type-erased store needs.
 //!
 //! # Design
 //!
-//! Every check reads an answer the engine itself gives - the declared field
-//! layout, the world's resource ids, the import registry, the asset store - so
-//! a test fails when the declaration stops reaching the engine, not when its
+//! Every check reads an answer the engine gives, such as the declared field
+//! layout, the world's resource ids, the import registry or the asset store.
+//! So a test fails when a declaration stops reaching the engine, not when its
 //! tokens change shape.
 
 // External crates
@@ -28,8 +28,8 @@ use pill_engine::{
 // Declarations
 // =============================================================================
 
-/// A persistable component: `persistable` is what asks for its serde derives,
-/// and the field decorator below is what the Inspector draws.
+/// A persistable component: `persistable` asks for its serde derives, and the
+/// field decorator below tells the Inspector to draw the field as a slider.
 #[component(
     persistable,
     shared = "attribute_declarations::PersistedProbe",
@@ -37,7 +37,7 @@ use pill_engine::{
 )]
 #[derive(Debug, Clone, Copy, Default)]
 struct PersistedProbe {
-    /// A slider between the two values, declared the way the derive reads it.
+    /// A value the Inspector draws as a slider from 0 to 10.
     #[pill(range(0.0, 10.0))]
     intensity: f32,
 }
@@ -51,8 +51,9 @@ struct PlainProbe {
     count: u32,
 }
 
-/// A resource whose arguments all reach the trait: a pinned shared name, the
-/// file that defines its layout, and what a play session does with it.
+/// A resource that passes every argument to the trait. The arguments are a
+/// pinned shared name, the file that defines its layout, and what a play
+/// session does with it.
 #[resource(
     shared = "attribute_declarations::SessionProbe",
     former = "attribute_declarations_legacy::SessionProbe",
@@ -65,8 +66,8 @@ struct SessionProbe {
     frames: u64,
 }
 
-/// An imported asset: the attribute declares it and emits the accessor impl,
-/// so nothing below repeats either.
+/// An imported asset. The attribute declares it and emits the accessor impl, so
+/// nothing below repeats either.
 #[asset(imported)]
 #[derive(Debug, Default)]
 struct NoteProbe {
@@ -99,7 +100,7 @@ impl ImportedAsset for NoteProbe {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct NoteProbeSettings {}
 
-/// A standalone asset: its own document file, declared the same way.
+/// A standalone asset that has its own document file, declared the same way.
 #[asset(standalone)]
 #[derive(Debug, Default)]
 struct PaletteProbe {
@@ -152,11 +153,15 @@ fn attribute_components_are_registered_by_the_entry_point() {
         .with(PlainProbe { count: 1 })
         .build()
         .expect("entity builds");
-    let names = world
+    let component_names = world
         .entity_component_names(entity)
         .expect("the entity reports the components it carries");
-    assert!(names.iter().any(|name| name.ends_with("PersistedProbe")));
-    assert!(names.iter().any(|name| name.ends_with("PlainProbe")));
+    assert!(component_names
+        .iter()
+        .any(|name| name.ends_with("PersistedProbe")));
+    assert!(component_names
+        .iter()
+        .any(|name| name.ends_with("PlainProbe")));
 
     assert_eq!(PersistedProbe::FIELD_LAYOUT.len(), 1);
     assert_eq!(PersistedProbe::FIELD_LAYOUT[0].name, "intensity");
@@ -196,10 +201,10 @@ fn an_attribute_resource_is_declared_and_carries_its_arguments() {
     let mut engine = Engine::new();
     let registration_sequence = engine.world().resource_registration_sequence();
 
-    let status =
+    let registration_status =
         pill_engine::component_registry::run_artifact_registration(&mut engine, no_registration);
 
-    assert_eq!(status, 0);
+    assert_eq!(registration_status, 0);
     let declared = engine
         .world()
         .resource_ids_registered_since(registration_sequence);
@@ -228,7 +233,7 @@ fn an_attribute_resource_is_declared_and_carries_its_arguments() {
         engine
             .world()
             .get_resource::<SessionProbe>()
-            .map(|s| s.frames),
+            .map(|session| session.frames),
         Some(2)
     );
 }
@@ -238,10 +243,10 @@ fn an_attribute_resource_is_declared_and_carries_its_arguments() {
 fn attribute_asset_types_are_declared_by_the_entry_point() {
     let mut engine = Engine::new();
 
-    let status =
+    let registration_status =
         pill_engine::component_registry::run_artifact_registration(&mut engine, no_registration);
 
-    assert_eq!(status, 0);
+    assert_eq!(registration_status, 0);
     let registry = engine
         .world()
         .get_resource::<ImportRegistry>()
@@ -257,13 +262,13 @@ fn attribute_asset_types_are_declared_by_the_entry_point() {
     );
 }
 
-/// The accessor impl the attribute emits is what lets the store hold the type:
-/// every storing call is bound on `TraitAccessible<dyn Asset>`. The standalone
-/// asset builds from its own document for the same reason.
+/// The accessor impl the attribute emits is what lets the store hold the type,
+/// because every storing call is bound on `TraitAccessible<dyn Asset>`. The
+/// standalone asset builds from its own document, which needs the same impl.
 #[test]
 fn an_attribute_asset_is_stored_and_read_back_through_its_handle() {
-    let mut assets = AssetManager::new();
-    let handle = assets
+    let mut asset_manager = AssetManager::new();
+    let note_handle = asset_manager
         .add_named(
             "res/note.attribute_note",
             NoteProbe {
@@ -272,18 +277,18 @@ fn an_attribute_asset_is_stored_and_read_back_through_its_handle() {
         )
         .expect("the name is free");
 
-    let stored = assets
-        .get(handle)
+    let stored_note = asset_manager
+        .get(note_handle)
         .expect("the asset sits in the column its type registered");
-    assert_eq!(stored.name, "res/note.attribute_note");
-    assert!(assets.contains(handle));
+    assert_eq!(stored_note.name, "res/note.attribute_note");
+    assert!(asset_manager.contains(note_handle));
 
     let palette = <PaletteProbe as StandaloneAsset>::from_document(
         "res/palette.attribute_palette",
         PaletteProbeDocument {
             entries: vec!["red".to_owned()],
         },
-        &assets,
+        &asset_manager,
     )
     .expect("a palette builds from its own document");
     assert_eq!(palette.entries, ["red"]);

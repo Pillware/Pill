@@ -3,11 +3,16 @@
 //!
 //! # Responsibilities
 //!
-//! - Define [`RenderFrame`], the per-update renderer input, and the two values
-//!   it carries: [`RenderInstance`] for each drawable and [`ResolvedPass`] for
-//!   each pass of the chain.
+//! - Define [`RenderFrame`], the per-update renderer input, and the values it
+//!   holds: [`RenderInstance`] for each drawable, [`ResolvedPass`] for each
+//!   pass of the chain, [`AppendPass`] for a pass an owner added and
+//!   [`ChainSource`] for what the chain was resolved from. An asset the frame
+//!   names is an [`AssetKey`].
 //! - Define the vocabulary a resolved pass is written in: [`PassSettings`],
-//!   [`PassKind`], [`PassTarget`], [`CullMode`] and [`MaterialParameter`].
+//!   [`PassKind`], [`PassTarget`], [`PassSurfaces`], [`CullMode`] and
+//!   [`MaterialParameter`].
+//! - Reserve the input name a pass uses to read the surface's depth buffer
+//!   ([`DEPTH_INPUT`]).
 //!
 //! # Design
 //!
@@ -20,13 +25,13 @@
 //! `AssetManager` when the frame is drawn, so the frame never copies the asset
 //! store.
 //!
-//! **This module is renderer contract.** `PillRenderer::render` takes a
+//! This module is the renderer contract. `PillRenderer::render` takes a
 //! [`RenderFrame`], so everything the frame names has to be available to every
 //! renderer and to the host, whichever renderer's data crate a project uses.
-//! That is why it depends on nothing in the renderer's own data crate: the pass
-//! and parameter types it needs are defined here, and the asset types that use
-//! them import them from here. The camera is contract for the same reason. The
-//! transform is the engine's.
+//! That is why this module uses nothing from a renderer's own data crate: the
+//! pass and parameter types it needs are defined here, and the asset types that
+//! use them import them from here. The camera is contract for the same reason.
+//! The transform comes from the engine.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -34,6 +39,14 @@ use std::collections::BTreeMap;
 // External crates
 use pill_engine::common_components::TransformComponent;
 use pill_engine::resource;
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+/// The reserved name a pass uses in its inputs to read the surface's depth
+/// buffer, rather than an offscreen target an earlier pass wrote.
+pub const DEPTH_INPUT: &str = "depth";
 
 // =============================================================================
 // PassKind
@@ -51,8 +64,8 @@ pub enum PassKind {
     Fullscreen,
     /// Draws one fullscreen triangle at the far plane, depth-tested against
     /// what the geometry passes left, so it shows only where no mesh was drawn.
-    /// Its shader - usually the one its material names - turns each pixel into
-    /// a view direction and samples a sky by it.
+    /// Its shader, usually the one its material names, turns each pixel into a
+    /// view direction and samples a sky along it.
     Skybox,
 }
 
@@ -64,15 +77,16 @@ pub enum PassKind {
 #[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum PassTarget {
     /// The swapchain image. No pass can sample it, so a pass that writes here
-    /// belongs at the end of the chain: the renderer warns when a chain has
-    /// several surface passes, or has its one anywhere but last.
+    /// belongs last in the chain. The renderer logs a warning when a chain has
+    /// more than one pass writing the surface, or one that is not last.
     #[default]
     Surface,
     /// An offscreen colour target, named so that later passes can sample it.
     ///
-    /// The renderer owns these targets. A name that no earlier pass declares
-    /// makes the build of the pass fail, and the log names the pass and the
-    /// target, so the mistake never reaches the window as a flat picture.
+    /// The renderer owns these targets. A pass that reads a name no earlier
+    /// pass declares is refused: building it fails with an error that names the
+    /// pass and the target, the renderer logs the error, and the pass is
+    /// skipped instead of drawing with a missing input.
     Offscreen(String),
 }
 
@@ -88,8 +102,8 @@ pub enum CullMode {
     Back,
     /// Front faces, for looking at the inside of a shape.
     Front,
-    /// No faces. A fullscreen triangle has no outside to drop, and two-sided
-    /// geometry has no inside.
+    /// No faces are dropped. A fullscreen triangle has no back face, and a
+    /// two-sided mesh has to stay visible from either side.
     None,
 }
 
@@ -100,15 +114,15 @@ pub enum CullMode {
 /// How one pass draws: what it renders, where it writes, and how the draw is
 /// set up.
 ///
-/// All three places that write a pass down use this one block: the `RenderPass`
-/// asset a game builds, the document its `.render_pass` file holds, and the
-/// [`ResolvedPass`] the frame carries. A new setting is therefore one field
-/// here plus one line in [`Self::default`], instead of a field with its own
-/// default in each of those types.
+/// One block describes a pass in all three places that write one down: the
+/// `RenderPass` asset a game builds, the document its `.render_pass` file
+/// holds, and the [`ResolvedPass`] the frame carries. Adding a setting is
+/// therefore one field here plus one line in [`Self::default`], not a separate
+/// field with its own default in each of those types.
 ///
 /// The block is serializable and flattened into the pass document, so a
-/// `.render_pass` file carries these fields at its top level, beside the shader
-/// and parameter maps.
+/// `.render_pass` file carries these fields at its top level, next to the
+/// shader and parameter maps.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct PassSettings {
@@ -122,18 +136,20 @@ pub struct PassSettings {
     /// This is how a geometry pass leaves a normal buffer behind for a later
     /// pass to read: one draw writes several pictures.
     pub extra_targets: Vec<PassTarget>,
-    /// Divisor for the size of the targets this pass writes: 2 makes them half
-    /// the surface, and 1 (the default) keeps them at full size.
+    /// How much smaller than the surface this pass's targets are: their size
+    /// is the surface size divided by this value. `1` (the default) keeps them
+    /// at full size, and `2` makes them half the surface on each axis, which is
+    /// a quarter of the pixels.
     ///
     /// A target belongs to the chain rather than to one pass, so the first pass
     /// that names it decides its size. Drawing at half size is how the
     /// expensive, blurry steps - ambient occlusion, depth of field, a bloom
-    /// level - cost a quarter of the pixels.
+    /// level - cost fewer pixels.
     ///
     /// Only a fullscreen pass can be scaled. A pass's attachments must all have
     /// one size, and a geometry or skybox pass pairs its colour target with the
     /// surface's depth buffer, so the renderer refuses a scaled pass of either
-    /// kind rather than draw it at the wrong size.
+    /// kind instead of drawing it at the wrong size.
     pub target_scale: u32,
     /// Whether the pass blends its output over what the target already holds,
     /// instead of replacing it.
@@ -143,7 +159,7 @@ pub struct PassSettings {
     pub depth_write: bool,
     /// Which faces the pass drops.
     pub cull: CullMode,
-    /// Ordering key: a lower value runs first. Passes with equal orders keep
+    /// Sort position: a lower value runs first. Passes with the same value keep
     /// the order the pipeline lists them in.
     pub order: u8,
 }
@@ -173,12 +189,12 @@ impl Default for PassSettings {
 ///
 /// Parameters are keyed by the slot name the shader declares. The packer walks
 /// the shader's own slots rather than this map, so a name the shader never
-/// declares is ignored instead of shifting the values after it. Every value
+/// declares is ignored instead of shifting the values after it. Each value
 /// fills one 16-byte uniform slot, padding included.
 ///
-/// The type is serializable because a material file stores its parameters as
-/// written: `{"Scalar": 1.0}`, `{"Bool": true}` or
-/// `{"Color": [1.0, 0.5, 0.0]}`.
+/// The type is serializable because a material file stores each parameter as a
+/// tagged value, as written: `Scalar: 1.0`, `Bool: true` or
+/// `Color: [1.0, 0.5, 0.0]`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MaterialParameter {
     /// One `f32`, in the first four bytes of the slot.
@@ -196,12 +212,12 @@ pub enum MaterialParameter {
 /// The key of one asset, as a frame and a renderer name it.
 ///
 /// A key packs the asset's generation in its high 32 bits and its index in the
-/// low 32 bits. A slot that is reused for a new asset gets a new generation, so
-/// a key from before that reuse never equals a key from the live store. A
-/// renderer keys its GPU objects by this value, which is how it notices that an
-/// object was built for an asset that is gone.
+/// low 32 bits. A slot reused for a new asset gets a new generation, so a key
+/// taken before that reuse never equals a key from the live store. A renderer
+/// keys its GPU objects by this value, which is how it notices that an object
+/// was built for an asset that is gone.
 ///
-/// The asset layer computes a key from a handle. The contract only carries it,
+/// The asset layer builds a key from a handle. The contract only carries it,
 /// which is why the type lives here beside the frame rather than with the
 /// store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -211,12 +227,13 @@ pub struct AssetKey(pub u64);
 // RenderInstance
 // =============================================================================
 
-/// One drawable the frame collected: where it stands and what it draws with.
+/// One drawable the frame collected, with where it stands and what it draws
+/// with.
 ///
 /// The frame writer adds an instance only for a mesh renderer whose mesh and
 /// material both still resolve. The renderer turns each instance into GPU work,
-/// and runs that share a shader, a material and a mesh become one instanced
-/// draw.
+/// and instances that share a shader, a material and a mesh become one
+/// instanced draw.
 #[derive(Clone, Debug)]
 pub struct RenderInstance {
     /// The entity this instance belongs to, which is what outlining and picking
@@ -243,13 +260,14 @@ pub struct RenderInstance {
 ///
 /// Its maps are `BTreeMap`s, never `HashMap`s. An empty `HashMap` does not
 /// allocate: it points at a static inside the binary that created it. This
-/// value lives in the world and outlives that binary - a project or module that
-/// built it is reloaded, and its retired image is eventually unmapped - so
-/// reading such a map afterwards faults. A `BTreeMap` holds no such pointer.
+/// value lives in the world and outlives that binary, because a project or
+/// module that built it can be reloaded and its retired image is eventually
+/// unmapped. Reading such a map after that faults, and a `BTreeMap` holds no
+/// such pointer.
 ///
 /// Equality is the renderer's rebuild test: it rebuilds a chain when a pass is
 /// no longer equal to the pass its GPU objects were built from. A field added
-/// here is therefore compared without anything else having to learn about it.
+/// here is therefore compared too, without anything else learning about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedPass {
     /// Label used in logs, profiling and error messages.
@@ -264,7 +282,9 @@ pub struct ResolvedPass {
     pub settings: PassSettings,
     /// Uniform parameters, packed exactly as a material packs its own.
     pub parameters: BTreeMap<String, MaterialParameter>,
-    /// Offscreen targets the pass samples, by the texture slot they bind to.
+    /// Targets the pass samples, by the texture slot they bind to: an offscreen
+    /// target an earlier pass wrote, or [`DEPTH_INPUT`] for the surface's depth
+    /// buffer.
     pub inputs: BTreeMap<String, String>,
     /// Textures from loaded assets that the pass samples, by the texture slot
     /// they bind to. Each is an asset key, the same kind of key `shader` is.
@@ -292,8 +312,8 @@ impl ResolvedPass {
 // ChainSource
 // =============================================================================
 
-/// What a frame's resolved pass chain was read from: the values that, when any
-/// of them moves, mean the chain has to be resolved again.
+/// What the frame's resolved pass chain was read from. When any of these values
+/// changes, the chain is resolved again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainSource {
     /// The asset manager's revision when the chain was resolved.
@@ -332,10 +352,6 @@ pub struct AppendPass {
     pub surfaces: PassSurfaces,
 }
 
-/// The reserved name a pass uses in its inputs to read the surface's depth
-/// buffer, rather than an offscreen target an earlier pass wrote.
-pub const DEPTH_INPUT: &str = "depth";
-
 // =============================================================================
 // RenderFrame
 // =============================================================================
@@ -348,9 +364,9 @@ pub const DEPTH_INPUT: &str = "depth";
 ///
 /// The shared name is a fixed identity rather than a path: the host and the
 /// renderer module find the same resource by this string across the artifact
-/// boundary. It is published under the renderer family's name, which the crate
-/// that used to own the frame spelled differently, so the old spelling is
-/// declared as a former name for the snapshots taken then.
+/// boundary. The name `pill_master_renderer::RenderFrame` is declared as a
+/// former one as well, so a resource snapshot saved under it still restores
+/// this type.
 #[resource(
     shared = "pill_rendering::RenderFrame",
     former = "pill_master_renderer::RenderFrame"
@@ -388,11 +404,10 @@ pub struct RenderFrame {
     pub delta_seconds: f32,
     /// The camera each surface draws through this frame, by surface id.
     ///
-    /// A surface that is missing here is not drawn, and that includes the
-    /// primary one ([`crate::SurfaceId::PRIMARY`]): its camera is the one
-    /// [`crate::SurfaceCameras`] binds to it, or the frame's chosen world
-    /// camera when it has no binding. The renderer's frame writer fills this
-    /// once per frame.
+    /// A surface missing here is not drawn, the primary one included: the
+    /// primary's camera is the one [`crate::SurfaceCameras`] binds to it, or
+    /// else the world camera the frame chose. The renderer's frame writer fills
+    /// this once per frame.
     pub surface_views: BTreeMap<crate::SurfaceId, crate::SurfaceView>,
     /// What systems debug-drew for this frame: lines, labels and gizmo handles.
     /// It is empty while debug drawing is off.
@@ -420,25 +435,21 @@ pub struct RenderFrame {
     /// The distance between the scene grid's minor lines, in world units, when
     /// a frontend turned the grid on. `None` draws no grid.
     ///
-    /// The grid is drawn on the surfaces in [`Self::editor_views`], the same
-    /// view-bound surfaces that carry the editor's other own drawing, so the
-    /// frame names that set once instead of twice.
+    /// The grid is drawn only on the surfaces in [`Self::editor_views`], the
+    /// same view-bound surfaces that carry the editor's other drawing, so the
+    /// frame needs one surface list rather than two.
     pub grid_cell_size: Option<f32>,
     /// The surfaces this frame marks as editor views, in ascending order.
     ///
-    /// A surface bound to a view camera is an editor's own viewport: it draws
-    /// the grid, when the grid is on, and carries the editor's own drawing - the
-    /// transform gizmo, the selection outlines, and every debug item marked
+    /// A surface bound to a view camera is an editor's own viewport. It draws
+    /// the grid when the grid is on, and it carries the editor's own drawing:
+    /// the transform gizmo, the selection outlines, and every debug item marked
     /// `editor_only`. A surface drawn through a world camera is a game's window
-    /// and never gets any of it. An empty list means no editor is looking.
+    /// and gets none of it. An empty list means no editor is looking.
     pub editor_views: Vec<crate::SurfaceId>,
-    /// The picks asked for since the last frame. The renderer answers them
-    /// through [`crate::PillRenderer::take_pick_results`].
-    pub pick_requests: Vec<crate::editor::PickRequest>,
-    /// The previews asked for since the last frame. The renderer draws at most
-    /// one per frame and answers every request through
-    /// [`crate::PillRenderer::take_preview_results`].
-    pub preview_requests: Vec<crate::editor::PreviewRequest>,
+    /// The snapshots asked for since the last frame. The renderer answers
+    /// every request through [`crate::PillRenderer::take_snapshot_results`].
+    pub snapshot_requests: Vec<crate::editor::SnapshotRequest>,
     /// The icon sheet an editor published, when it published one: the image
     /// every scene icon samples.
     pub icon_sheet: Option<pill_ui_frame::UiTexture>,
@@ -449,9 +460,13 @@ pub struct RenderFrame {
     /// The number of this frame, counting from one. It is packed into the
     /// engine parameters beside the clocks.
     pub sequence: u64,
-    /// The UI to draw over the frame: the draw lists that a game's or a tool's
-    /// UI pass built this update, per surface, and the textures they sample. An
-    /// empty value means no UI.
+    /// The lights every lit surface is shaded with, filled from the world's
+    /// light components once per frame. A frame with no light in it shades
+    /// every surface black.
+    pub lights: crate::lights::LightBlock,
+    /// The UI to draw over the frame. It holds the draw lists that a game's or
+    /// a tool's UI pass built this update, one per surface, and the textures
+    /// those lists sample. An empty value means no UI.
     pub ui: pill_ui_frame::UiFrame,
 }
 
@@ -472,11 +487,11 @@ impl Default for RenderFrame {
             ray_traced_reflections: false,
             grid_cell_size: None,
             editor_views: Vec::new(),
-            pick_requests: Vec::new(),
-            preview_requests: Vec::new(),
+            snapshot_requests: Vec::new(),
             icon_sheet: None,
             icon_quads: BTreeMap::new(),
             sequence: 0,
+            lights: crate::lights::LightBlock::new(),
             ui: pill_ui_frame::UiFrame::default(),
         }
     }

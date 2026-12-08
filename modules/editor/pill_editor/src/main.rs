@@ -29,15 +29,20 @@ use pill_core::telemetry::telemetry_target;
 // Current crate
 use crate::frontend::EditorError;
 
+// =============================================================================
+// Modules
+// =============================================================================
+
 /// Reads and writes the OS clipboard for the runner's copy, cut and paste.
 mod clipboard;
-/// Hands one project asset to the OS as a file drag.
+/// Hands one project asset to the OS as a file drag on Windows; any other
+/// platform reports the request as unsupported.
 mod drag_out;
 /// The editor's errors, with their stable diagnostic codes.
 mod frontend;
 /// The overlay drawn above the editor window: a DirectComposition visual on
-/// Windows, the wgpu surface it presents, and the egui-wgpu renderer that
-/// fills it.
+/// Windows, the wgpu surface it presents, and the egui-wgpu draw that fills
+/// it.
 mod overlay;
 /// The windows, the GPU device and the frame loop.
 mod runner;
@@ -50,19 +55,20 @@ mod test_channel;
 
 /// Installs the shared telemetry stack before the run loop starts.
 ///
-/// Logging to the terminal is always on, and so is the console panel's
-/// capture ring (the in-memory ring of log lines it reads). The return value
-/// carries that ring. A file lane (a rolling log file) is added when
-/// `ECS_LOG_DIR` is set.
+/// Terminal logging is always on. The function also creates the console
+/// panel's capture ring (the in-memory ring of log lines it reads) and
+/// returns it. A file lane (a rolling log file) is added when `ECS_LOG_DIR`
+/// is set.
 ///
-/// Setup is best-effort: a failure only degrades telemetry and is reported
-/// to stderr without aborting the run.
+/// Setup is best-effort: a failure only costs telemetry, and its message
+/// goes to stderr without aborting the run.
 fn init_telemetry() -> pill_core::telemetry::capture::LogBuffer {
     // Step 1: read the optional log directory from `ECS_LOG_DIR`.
     let file_log_directory = std::env::var_os("ECS_LOG_DIR").map(PathBuf::from);
-    // Step 2: install the stack, printing setup failures to stderr. The call
-    // gets a clone of the buffer, so even a failed install still returns an
-    // empty ring the console panel can read.
+    // Step 2: install the stack, printing setup failures to stderr. The
+    // install is given a clone of the ring, so this function keeps its own
+    // handle: a failed install still returns an empty ring the console panel
+    // can read.
     let log_buffer = pill_core::telemetry::capture::LogBuffer::default();
     if let Err(error) =
         pill_player::init_telemetry_with_capture(file_log_directory, Some(log_buffer.clone()))
@@ -83,8 +89,8 @@ fn init_telemetry() -> pill_core::telemetry::capture::LogBuffer {
 /// # Errors
 ///
 /// Returns a styled report built by [`engine_report`] when the run ends with
-/// an error. Before that, the failure is also sent to the log, so it appears
-/// inside any active spans and in the log files.
+/// an error. The failure is logged before that, so it appears in the log next
+/// to the run's other messages and inside any span still active.
 fn main() -> miette::Result<()> {
     // Step 1: install the miette report handler before anything can fail.
     install_engine_report_handler();
@@ -94,8 +100,9 @@ fn main() -> miette::Result<()> {
     // Step 3: run the editor, then turn a failure into one report.
     let editor_run: Result<(), EditorError> = runner::run(log_buffer);
     editor_run.map_err(|error| {
-        // The fatal error is also logged, so it appears inside any active
-        // spans and in the log files next to the run's other messages.
+        // The report is built from this error, so the error is logged here
+        // first: the log then shows what ended the run next to the messages
+        // written before the failure.
         error!(
             target: telemetry_target::EDITOR,
             error = %error,

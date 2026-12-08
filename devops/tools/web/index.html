@@ -2,8 +2,8 @@
 <!--
   REQUIREMENTS: a browser with WebGPU (Chrome/Edge 113+, Safari 18+, Firefox 141+),
                 served over HTTP (module scripts do not load from file://).
-  DESCRIPTION:  The page a Pill web build runs in. `devops/tools/build_web.py` copies
-                it beside the generated `pkg/` directory. The game draws on the
+  DESCRIPTION:  The page a Pill web build runs in. `pill.py run --web` copies it
+                beside the generated `pkg/` directory. The game draws on the
                 canvas with id `pill-canvas` (the id `generate_shipping_bundle.py
                 --web` compiles in); without WebGPU the page says so instead.
   USAGE:        serve the build directory, e.g. `python -m http.server -d <dir>`,

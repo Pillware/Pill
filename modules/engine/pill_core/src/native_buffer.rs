@@ -15,10 +15,11 @@
 //! plain `(ptr, len, cap)` words, while the reference count sits where no
 //! handle can reach it.
 //!
-//! The service lives in `pill_core`, the dylib every artifact links. It is not
-//! in `pill_engine`, which is an rlib compiled into each DLL. So a block's
-//! lifetime never depends on which DLL allocated it, and a release run by a
-//! reloaded generation reaches the same instance the allocation did.
+//! The service lives in `pill_core`, the dynamic library that every artifact
+//! links against. It is not in `pill_engine`, which is an rlib compiled into
+//! each DLL. So a block's lifetime never depends on which DLL allocated it, and
+//! a release run by a reloaded generation reaches the same instance the
+//! allocation did.
 //!
 //! # Address-stability contract
 //!
@@ -120,10 +121,9 @@ pub unsafe fn allocate(byte_capacity: usize, element_align: usize) -> *mut u8 {
     LIVE_BYTES.fetch_add(byte_capacity, Ordering::Relaxed);
     LIVE_BLOCKS.fetch_add(1, Ordering::Relaxed);
 
-    // SAFETY: the element area starts at `header_size` inside the same
+    // SAFETY: the element area begins `header_size` bytes into the same
     // allocation, and `header_size` is a multiple of `element_align`, so the
-    // returned pointer is aligned for the elements the caller is about to
-    // write.
+    // pointer is aligned for the elements the caller writes.
     unsafe { allocation_base.add(header_size(element_align)) }
 }
 
@@ -169,9 +169,8 @@ pub unsafe fn release(element_pointer: *mut u8, byte_capacity: usize, element_al
             .sub(header_size(element_align))
             .cast::<AtomicUsize>()
     };
-    // SAFETY: the same caller guarantee makes the header live here. `AcqRel`
-    // publishes this thread's writes on the release side, and the release that
-    // takes the count to zero sees the writes of every earlier release.
+    // SAFETY: the caller guarantees the header is live. `AcqRel` publishes this
+    // thread's writes, and the release that reaches zero sees every earlier one.
     let previous_reference_count =
         unsafe { (*reference_count_header).fetch_sub(1, Ordering::AcqRel) };
     debug_assert!(
@@ -218,11 +217,11 @@ pub unsafe fn reference_count(element_pointer: *mut u8, element_align: usize) ->
 
 /// One lock shared by every test that asserts on the allocation accounting.
 ///
-/// The counters cover the whole process, so a lock that each test module keeps
-/// to itself is not enough: two modules could still run at the same time. A
-/// test that measured an exact count would then pick up the other module's
-/// live blocks as its baseline and later see them disappear. With one shared
-/// lock, the tests that measure the counters never run at the same time.
+/// The counters cover the whole process, so a lock each test module keeps to
+/// itself is not enough, because two modules could still run at the same time.
+/// A test that measured an exact count would then take the other module's live
+/// blocks as its baseline and later see them disappear. With one shared lock,
+/// the tests that measure the counters never run at the same time.
 #[cfg(test)]
 pub(crate) mod accounting_guard {
     use std::sync::{Mutex, MutexGuard};
@@ -249,7 +248,7 @@ mod tests {
 
     /// Takes the crate-wide accounting lock that every test asserting on the
     /// counters must hold.
-    fn guarded() -> std::sync::MutexGuard<'static, ()> {
+    fn take_accounting_lock() -> std::sync::MutexGuard<'static, ()> {
         accounting_guard::lock()
     }
 
@@ -270,9 +269,9 @@ mod tests {
     /// live block until it is released.
     #[test]
     fn allocate_reports_aligned_elements_and_accounting() {
-        let _guard = guarded();
-        let bytes_before = live_bytes();
-        let blocks_before = live_blocks();
+        let _accounting_lock_guard = take_accounting_lock();
+        let live_bytes_before = live_bytes();
+        let live_blocks_before = live_blocks();
 
         // SAFETY: the pointer owns the block's single reference and is
         // released exactly once below.
@@ -280,21 +279,21 @@ mod tests {
         assert_eq!(element_pointer as usize % 16, 0);
         // SAFETY: the block is live and we hold its reference.
         assert_eq!(unsafe { reference_count(element_pointer, 16) }, 1);
-        assert_eq!(live_bytes(), bytes_before + 64);
-        assert_eq!(live_blocks(), blocks_before + 1);
+        assert_eq!(live_bytes(), live_bytes_before + 64);
+        assert_eq!(live_blocks(), live_blocks_before + 1);
 
         // SAFETY: balances the `allocate` above.
         unsafe { release(element_pointer, 64, 16) };
-        assert_eq!(live_bytes(), bytes_before);
-        assert_eq!(live_blocks(), blocks_before);
+        assert_eq!(live_bytes(), live_bytes_before);
+        assert_eq!(live_blocks(), live_blocks_before);
     }
 
     /// A retained reference keeps the block alive until both references are
     /// released.
     #[test]
     fn retain_keeps_the_block_alive_until_the_last_release() {
-        let _guard = guarded();
-        let bytes_before = live_bytes();
+        let _accounting_lock_guard = take_accounting_lock();
+        let live_bytes_before = live_bytes();
 
         // SAFETY: the pointer owns the block's first reference.
         let element_pointer = unsafe { allocate(32, 4) };
@@ -307,12 +306,12 @@ mod tests {
         // SAFETY: balances the first reference; the block stays alive because
         // the retained one is still outstanding.
         unsafe { release(element_pointer, 32, 4) };
-        assert_eq!(live_bytes(), bytes_before + 32);
+        assert_eq!(live_bytes(), live_bytes_before + 32);
         // SAFETY: the block is still live through the second reference.
         assert_eq!(unsafe { reference_count(element_pointer, 4) }, 1);
 
         // SAFETY: balances the `retain` above; this is the last reference.
         unsafe { release(element_pointer, 32, 4) };
-        assert_eq!(live_bytes(), bytes_before);
+        assert_eq!(live_bytes(), live_bytes_before);
     }
 }

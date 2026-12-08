@@ -1,0 +1,38 @@
+# This embedded device config's software renderer settings: what its processor can draw and what
+# a build of it may choose. The keys are the `pill_software_renderer` settings
+# the renderer declares, so a project and a build target write the same names,
+# and one resolution reads the embedded device config's values under everything else.
+#
+# A capability here is what the hardware can do, and only an embedded device config may state one;
+# a project that writes one is refused. A budget nobody has measured stays
+# empty, which is not the same number as a budget of zero.
+
+# No floating point unit, so a material is shaded once per triangle or once per
+# vertex, never once per pixel.
+shading_methods: [flat, gouraud]
+default_shading_method: flat
+# Geometry only: there is no RAM left over for an offscreen target, so a
+# fullscreen or skybox pass has nowhere to draw.
+pass_kinds: [Geometry]
+fullscreen_downscale_at_least: 1
+offscreen_formats: []
+offscreen_memory: unavailable
+ram_budget_bytes: 16544
+# 8 KiB of the budget: a 240x280 RGB565 texture is 134 KB, more than this embedded device config
+# has left, so textures are drawn from flash and RAM holds only what a frame
+# packs.
+texture_ram_budget_bytes: 8192
+surface_budget_bytes: 284672
+double_buffering: unavailable
+max_extra_outputs: 0
+skybox: clear_or_gradient
+filtering: nearest
+mipmaps: false
+cubemaps: false
+depth_bits: 16
+shader_features:
+  derivatives: false
+  discard: false
+  storage_buffers: false
+max_resolution: [240, 240]
+ray_tracing: false

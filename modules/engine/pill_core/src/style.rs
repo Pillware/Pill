@@ -1,22 +1,22 @@
-//! String styling helpers for terminal output.
+//! The styling roles of terminal output, as the [`PillStyle`] trait.
 //!
 //! # Responsibilities
 //!
-//! - Own the [`PillStyle`] trait that maps semantic output roles (module
-//!   objects, general objects, specific objects, names, and severity
-//!   levels) to styled strings for terminal rendering.
+//! - Own the [`PillStyle`] trait. It turns a piece of text into a styled
+//!   string for each output role: module objects, general objects, specific
+//!   objects, names, and the severity levels.
 //!
 //! # Design
 //!
-//! The trait states the vocabulary. The platform layer supplies the
-//! implementation for the target. The `&str` implementations live in
-//! [`crate::platform::styling`], beside the other target splits, so this
-//! module holds no `cfg(target_arch)` gate and owns only the trait.
+//! The trait lists the roles and the platform layer implements them for the
+//! target. The `&str` implementations live in [`crate::platform::styling`],
+//! beside the other target splits, so this module holds no
+//! `cfg(target_arch)` gate and owns only the trait.
 //!
-//! There is one implementation per target. On native it colors the text
-//! through the `colored` crate; module objects and the severity levels also
-//! gain bold weight. On `wasm32` it returns plain text, keeping the quotation
-//! marks around names.
+//! There is one implementation per target. On native it colors the text with
+//! the crate's own ANSI styling ([`crate::platform::ansi`]); module objects
+//! and the severity levels also become bold. On `wasm32` it returns plain
+//! text, keeping the quotation marks around names.
 //!
 //! The trait is re-exported at the crate root and is what [`error`]'s
 //! terminal renderer styles through.
@@ -27,15 +27,15 @@
 // PillStyle trait
 // =============================================================================
 
-/// Maps semantic output roles to styled strings for terminal rendering.
+/// Gives each kind of text in terminal output its own style.
 ///
-/// Every role gets its own style. The roles are module objects, general
-/// objects, specific objects, names, and the severity levels (error, warning
-/// and debug). Implementors decide how a role is displayed.
+/// There is one method per role: module objects, general objects, specific
+/// objects, names, and the three severity levels (error, warning and debug).
+/// An implementation decides how each role looks.
 ///
 /// The crate provides one implementation for `&str` per target. On native it
-/// colors the text, and some roles also gain bold weight. On `wasm32` it
-/// returns plain text, with names still in quotation marks.
+/// colors the text, and some roles also become bold. On `wasm32` it returns
+/// plain text, with names still in quotation marks.
 ///
 /// # Examples
 ///

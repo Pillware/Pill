@@ -5,7 +5,7 @@ PROTECTS: The shipping binary has no reload machinery, runs the project and neve
 TIER: build
 
 REQUIREMENTS
-  - Python 3.8+
+  - Python 3.11+ and PyYAML (the build runs the bundle generator)
   - Rust toolchain on PATH. No .NET, and no project sources are edited.
 
 DESCRIPTION
@@ -61,6 +61,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 # Standalone-runnable: put `devops/` on `sys.path` before reaching `core`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -78,20 +79,11 @@ from core.suite_common import (  # noqa: E402
 # Constants
 # =============================================================================
 
-# Cargo arguments that select the shipping posture: no development host,
-# project and modules linked in.
-SHIPPING_FEATURES = ["--no-default-features", "--features", "shipping"]
+# The binary a shipping build produces, as it is named on every platform.
+SHIPPING_BINARY_NAME = "pill_standalone.exe" if os.name == "nt" else "pill_standalone"
 
-# Where the shipping build lands.
-SHIPPING_BINARY = (
-    MODULES_ROOT
-    / "target"
-    / "release"
-    / ("pill_standalone.exe" if os.name == "nt" else "pill_standalone")
-)
-
-# The engine's frame-statistics line (`Heartbeat | fps=… entity_count=…`),
-# printed once the host is running frames.
+# The player's frame-statistics line (`Heartbeat | fps=… entity_count=…`),
+# printed once the loop is running frames.
 FRAME_TOKEN = "Heartbeat"
 
 # The example project's own output, which only appears if `project::init` ran
@@ -102,8 +94,12 @@ PROJECT_TOKEN = "[project]"
 MODULE_TOKEN = "extension linked"
 
 # The embedded pack indexed by guid: the example ships one standalone
-# asset (`res/dwdw.render_pass`), so the index holds at least one record.
-PACK_DATABASE_PATTERN = re.compile(r"database indexed from the embedded pack\s+assets=([0-9]+)")
+# asset (`res/dwdw.render_pass`), so the index holds at least one record. The
+# log lays a line out as message then fields, separated by a pipe, so the
+# pattern takes either the separator or plain whitespace.
+PACK_DATABASE_PATTERN = re.compile(
+    r"database indexed from the embedded pack\s*(?:\|)?\s*assets=([0-9]+)"
+)
 
 # Anything here means the reload machinery was compiled in after all.
 FORBIDDEN_TOKENS = (
@@ -181,48 +177,32 @@ def stub_failure() -> str:
     return ""
 
 
+def newest_shipping_binary() -> Optional[Path]:
+    """The shipping binary the build copied, newest first under the project."""
+    candidates = sorted(
+        NATIVE_PROJECT_ROOT.glob(f"build/**/{SHIPPING_BINARY_NAME}"),
+        key=lambda path: path.stat().st_mtime,
+    )
+    return candidates[-1] if candidates else None
+
+
 def build_shipping_binary(timeout: int) -> str:
     """Builds the shipping binary, returning an error message or "" on success.
 
-    RUSTFLAGS is cleared for the reason `devops/ci_cd/build_shipping.sh`
-    documents: the workspace sets `-C prefer-dynamic`, which rustc refuses to
-    combine with the release profile's `lto = "fat"`.
+    The build goes through `pill.py build`, the one command a ship uses: it
+    regenerates the bundle from the project's settings, replaces `RUSTFLAGS`
+    for the reason a plain release build cannot work here (the workspace sets
+    `-C prefer-dynamic`, which rustc refuses to combine with the release
+    profile's `lto = "fat"`), and copies the artifacts into the build's folder.
     """
-    # The shipping binary links the generated bundle, which is gitignored build
-    # output: regenerate it from the project's settings file first.
-    generator = [
-        sys.executable,
-        str(REPOSITORY_ROOT / "devops" / "tools" / "generate_shipping_bundle.py"),
-        repository_relative(NATIVE_PROJECT_ROOT),
-    ]
     completed = subprocess.run(
-        generator,
+        [
+            sys.executable,
+            str(REPOSITORY_ROOT / "devops" / "tools" / "pill.py"),
+            "build",
+            repository_relative(NATIVE_PROJECT_ROOT),
+        ],
         cwd=str(REPOSITORY_ROOT),
-        env=dict(os.environ, RUSTFLAGS=""),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
-    if completed.returncode != 0:
-        return (completed.stdout or "")[-1500:]
-
-    command = [
-        find_executable("cargo"),
-        "build",
-        "--release",
-        "--package",
-        "pill_standalone",
-        *SHIPPING_FEATURES,
-        "--manifest-path",
-        str(MODULES_ROOT / "Cargo.toml"),
-    ]
-    completed = subprocess.run(
-        command,
-        cwd=str(REPOSITORY_ROOT),
-        env=dict(os.environ, RUSTFLAGS=""),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -327,7 +307,7 @@ def run_and_observe(timeout_scale: float) -> int:
         return 1
     print("  [OK] the stub refuses to compile and names no project")
 
-    print("\n  [BUILD] cargo build --release -p pill_standalone " + " ".join(SHIPPING_FEATURES))
+    print("\n  [BUILD] pill.py build " + repository_relative(NATIVE_PROJECT_ROOT))
     # The build regenerates the tracked shipping bundle (and may touch the
     # lockfile); put both back once the binary exists, whatever happened.
     snapshot = snapshot_paths(SHIPPING_BUNDLE_PATHS)
@@ -339,13 +319,14 @@ def run_and_observe(timeout_scale: float) -> int:
         print("  [FAIL] the shipping binary did not build:")
         print(failure)
         return 1
-    if not SHIPPING_BINARY.is_file():
-        print(f"  [FAIL] {SHIPPING_BINARY} was not produced")
+    produced = newest_shipping_binary()
+    if produced is None:
+        print(f"  [FAIL] the build produced no {SHIPPING_BINARY_NAME} under the project")
         return 1
-    print(f"  [OK] built, {SHIPPING_BINARY.stat().st_size:,} bytes")
+    print(f"  [OK] built, {produced.stat().st_size:,} bytes")
 
     # Static check: the reload machinery must be absent from the image itself.
-    image = SHIPPING_BINARY.read_bytes()
+    image = produced.read_bytes()
     present = [text for text in RELOAD_ONLY_STRINGS if text.encode() in image]
     if present:
         print("  [FAIL] the shipping binary contains reload-only strings: " + ", ".join(present))
@@ -354,7 +335,7 @@ def run_and_observe(timeout_scale: float) -> int:
 
     print("\n  [RUN] launching it")
     process = subprocess.Popen(
-        [str(SHIPPING_BINARY)],
+        [str(produced)],
         cwd=str(MODULES_ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

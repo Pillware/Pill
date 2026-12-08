@@ -16,8 +16,6 @@ version: "0.1.0"
 description: "A spinning cube whose mesh and material are files under res."
 
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
 

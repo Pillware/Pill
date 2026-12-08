@@ -21,7 +21,6 @@
 
 // External crates
 use pill_engine::*;
-use serde::{Deserialize, Serialize};
 
 /// How many ticker entities the world is filled up to.
 pub const TICKER_COUNT: usize = 256;

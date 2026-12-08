@@ -7,10 +7,10 @@
 //!
 //! # Design
 //!
-//! The outline is asked for through the world like every other editor input: a
-//! frontend writes the selection into the resource and any renderer draws it.
-//! An entity that draws nothing shows no outline, so a stale entity in the list
-//! costs nothing.
+//! An editor asks for an outline the same way it supplies its other inputs:
+//! through the world. A frontend writes the selection into the resource, and
+//! the frame carries it to the renderer. An entity that draws nothing is not
+//! outlined, so a stale entity in the list costs nothing.
 
 // External crates
 use pill_engine::{Entity, Resource};
@@ -44,6 +44,9 @@ impl Resource for SelectionOutlines {
         pill_engine::resource::PlayState::Keep
     }
 
+    /// Names this resource across DLLs, so the editor and a renderer built
+    /// separately find one selection. Changing the string would register a
+    /// second resource.
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::SelectionOutlines")
     }

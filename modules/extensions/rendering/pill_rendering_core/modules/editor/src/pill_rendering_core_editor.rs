@@ -5,38 +5,38 @@
 //!
 //! - Declare the icon of every component and asset type this extension owns, so
 //!   an Entities row, an Inspector section, a scene badge and an Assets tile
-//!   draw the same one, and declare which of them a viewport badge prefers.
+//!   draw the same icon, and say which of them a viewport badge prefers.
 //! - Declare the gizmo override that replaces the drawing of
-//!   [`DirectionalLightComponent`], for the entities the editor has selected.
+//!   [`DirectionalLightComponent`] on the entities the editor has selected.
 //! - Draw the figure: a ring around the entity and eight short spokes leaving
 //!   it along the direction the light travels, in the light's own colour.
-//! - Register both on every generation, so a reload re-points them at the
+//! - Register both on every generation, so a reload points them at the
 //!   arriving image.
+//! - Answer the editor's asset previews: what each kind of asset draws, the
+//!   sphere and material a preview uses, and the framing it draws through
+//!   ([`previews`]).
 //!
 //! # Design
 //!
-//! The component carries a colour and a strength and nothing else, and the
-//! renderer reads neither, so the direction comes from the entity's transform:
-//! the light travels along the entity's forward axis, `-Z`, the axis a camera
-//! looks down. The ring is drawn in the plane perpendicular to that direction
-//! and the spokes leave it along the direction, which is what makes a light's
-//! orientation readable without a pickable handle.
+//! The component has no direction of its own, so the direction comes from the
+//! entity's transform: the light travels along the entity's forward axis, `-Z`,
+//! the axis a camera looks down. The ring is drawn in the plane perpendicular to
+//! that direction, and the spokes leave it along the direction. That is what
+//! makes a light's orientation readable without a pickable handle.
 //!
 //! The override is declared `when = Selected`, so the pass asks for it only
-//! while the editor has the entity selected; a game surface never carries it
+//! while the editor has the entity selected. A game surface never carries it
 //! either, because an editor host draws that figure as editor-only debug
 //! drawing. Nothing here is pickable: interaction belongs to a tool, not to a
 //! drawing.
 //!
 //! The icons are declared here rather than on the types, because an editor is
 //! the only thing that draws them: a game build never loads this crate, and a
-//! reload re-declares into the same registry. Each declaration carries the icon
-//! the type drew before icons were declarable, so nothing on screen moved when
-//! the declarations arrived.
+//! reload re-declares into the same registry.
 //!
 //! The geometry is a plain function over plain numbers ([`direction_spokes`],
-//! [`light_direction`]) so it can be tested without a world; the annotated draw
-//! function is the thin half the pass calls.
+//! [`light_direction`]), so it can be tested without a world. The annotated
+//! draw function is the thin half the pass calls.
 
 // Standard library
 use std::f32::consts::TAU;
@@ -49,10 +49,22 @@ use pill_renderer_api::gizmos::transform_point;
 use pill_renderer_api::{GizmoContext, GizmoDraw};
 use pill_rendering::DirectionalLightComponent;
 
-// The build script scans this crate and emits one address entry per function
-// into `function_inventory.rs`; the `include!` is what makes every function
+// The build script scans this crate and writes one entry per function into
+// `function_inventory.rs`. The `include!` below is what makes every function
 // resolvable by qualified path with nothing in this file annotated.
 include!(concat!(env!("OUT_DIR"), "/function_inventory.rs"));
+
+/// The asset previews an editor asks for: what each kind of asset draws, the
+/// sphere and material the previews use, and the framing they draw through.
+pub mod previews;
+
+/// Scene picking: the instances a pick may hit, the camera it looks through,
+/// and the entity an answer names.
+pub mod picking;
+
+/// The one snapshot exchange: the requests previews and picks send, and the
+/// answers the renderer sends back.
+pub mod snapshots;
 
 // =============================================================================
 // Constants
@@ -85,10 +97,9 @@ pub const DIRECTIONAL_LIGHT_TYPE: &str = "pill_rendering::DirectionalLightCompon
 
 /// Every type this extension declares an icon for, in declaration order.
 ///
-/// [`editor_icons::IconRegistry`] gives the first declared badge an entity
-/// carries the viewport mark, so the order is the badge priority: the camera
-/// first, then the light, which is the ranking the editor's own guess gave them
-/// before icons were declarable.
+/// [`editor_icons::IconRegistry`] gives the viewport mark to the first badge an
+/// entity carries, so the order here is the badge priority: the camera first,
+/// then the light.
 pub const DECLARED_ICONS: [(&str, Icon, bool); 8] = [
     (CAMERA_TYPE, Icon::MonitorPlay, true),
     (DIRECTIONAL_LIGHT_TYPE, Icon::Sun, true),
@@ -104,7 +115,7 @@ pub const DECLARED_ICONS: [(&str, Icon, bool); 8] = [
 // The figure
 // =============================================================================
 
-/// The direction one entity's light travels, from its world matrix.
+/// Returns the direction one entity's light travels, from its world matrix.
 ///
 /// The entity's forward axis is turned into world space through the matrix and
 /// normalised, so a scaled entity still points the figure one way. A degenerate
@@ -112,17 +123,17 @@ pub const DECLARED_ICONS: [(&str, Icon, bool); 8] = [
 /// an unturned light does.
 pub fn light_direction(to_world: &[[f32; 4]; 4]) -> [f32; 3] {
     let origin = Vector3f::from_array(transform_point(to_world, [0.0, 0.0, 0.0]));
-    let forward = Vector3f::from_array(transform_point(to_world, FORWARD_AXIS));
-    let travelled = forward - origin;
-    if travelled.length() > f32::EPSILON {
-        travelled.normalize().to_array()
+    let forward_point = Vector3f::from_array(transform_point(to_world, FORWARD_AXIS));
+    let travel_direction = forward_point - origin;
+    if travel_direction.length() > f32::EPSILON {
+        travel_direction.normalize().to_array()
     } else {
         FORWARD_AXIS
     }
 }
 
-/// The eight spokes: each starts on the ring and ends [`SPOKE_LENGTH`] along
-/// `direction` from where it started.
+/// Returns the eight spokes. Each starts on the ring and ends [`SPOKE_LENGTH`]
+/// along `direction` from where it started.
 pub fn direction_spokes(
     center: [f32; 3],
     direction: [f32; 3],
@@ -147,8 +158,8 @@ pub fn direction_spokes(
     spokes
 }
 
-/// Draws the figure the light's colour paints: the ring at `center`, then the
-/// spokes leaving it along `direction`.
+/// Draws the figure in the light's colour: the ring at `center`, then the spokes
+/// leaving it along `direction`.
 pub fn draw_light_figure(
     center: [f32; 3],
     direction: [f32; 3],
@@ -166,10 +177,10 @@ pub fn draw_light_figure(
     }
 }
 
-/// Two unit axes that span the plane whose normal is `direction`.
+/// Returns two unit axes that span the plane whose normal is `direction`.
 ///
-/// The world up gives a stable basis in every case but a light pointing along
-/// it, where the world right is used instead.
+/// The world up gives a stable basis unless the light points along it, where the
+/// world right is used instead.
 fn plane_basis(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let normal = Vector3f::from_array(direction);
     let seed = if normal.y.abs() < 0.9 {
@@ -190,8 +201,8 @@ fn plane_basis(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 /// component would declare.
 ///
 /// The component declares none, so `Replace` here means this drawing is the
-/// only one for its type; `when = Selected` keeps it to the entity the editor
-/// has selected, which is the posture the intent asks for.
+/// only one for its type. `when = Selected` keeps it to the entity the editor
+/// has selected.
 #[gizmo_override(
     type = DirectionalLightComponent,
     mode = Replace,
@@ -200,12 +211,12 @@ fn plane_basis(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 )]
 fn light_figure(
     light: &DirectionalLightComponent,
-    context: &GizmoContext<'_>,
+    gizmo_context: &GizmoContext<'_>,
     draw: &mut GizmoDraw,
 ) {
     draw_light_figure(
-        context.translation(),
-        light_direction(&context.to_world()),
+        gizmo_context.translation(),
+        light_direction(&gizmo_context.to_world()),
         light.color,
         draw,
     );
@@ -214,12 +225,12 @@ fn light_figure(
 /// Declares this extension's icons, replacing whatever the previous generation
 /// declared for the same names.
 pub fn declare_icons(engine: &mut Engine) {
-    let registry = editor_icons::icon_registry_mut(engine.world_mut());
+    let icon_registry = editor_icons::icon_registry_mut(engine.world_mut());
     for (type_name, icon, badge) in DECLARED_ICONS {
         if badge {
-            registry.declare_badge(type_name, icon);
+            icon_registry.declare_badge(type_name, icon);
         } else {
-            registry.declare(type_name, icon);
+            icon_registry.declare(type_name, icon);
         }
     }
 }
@@ -233,6 +244,14 @@ pub fn declare_icons(engine: &mut Engine) {
 /// Returns 0 always: registering an override touches no state that can fail.
 pub fn register(engine: &mut Engine) -> u32 {
     declare_icons(engine);
+    previews::install_preview_assets(engine.world_mut());
+    pill_renderer_api::editor::ensure_preview_resources(engine.world_mut());
+    pill_renderer_api::editor::ensure_snapshot_resources(engine.world_mut());
+    if !engine.world().has_resource::<picking::PickInstances>() {
+        engine
+            .world_mut()
+            .insert_resource(picking::PickInstances::default());
+    }
     pill_renderer_api::gizmos::override_gizmos(
         engine.world_mut(),
         env!("CARGO_PKG_NAME"),
@@ -243,9 +262,9 @@ pub fn register(engine: &mut Engine) -> u32 {
 
 /// The artifact's one-time entry point.
 ///
-/// The module keeps nothing that has to run once, so this defers to
-/// [`register`]: a statically linked build loads the module once and reaches
-/// this alone.
+/// Nothing here has to run only once, so this defers to [`register`]. A
+/// statically linked build loads the module once and reaches only this
+/// function.
 #[pill_module(register = register)]
 pub fn init(engine: &mut Engine) -> u32 {
     register(engine)

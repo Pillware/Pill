@@ -6,29 +6,23 @@ edition = "2021"
 [lints]
 workspace = true
 
-# The crate's build script emits the function-address inventory the host uses
-# to patch any function, annotated or not.
+# The build script emits the function-address inventory the host patches through.
 [build-dependencies]
 pill_hot_scan = { path = "../../../../../hosting/pill_hot_scan" }
 
 [lib]
-# Named after the crate rather than `lib.rs`, like every extension crate.
+# Named after the crate, not `lib.rs`, so the debugger's file-name fallback has one candidate.
 path = "src/pill_rendering_core_editor.rs"
-# `rlib` only: the artifact an editor host loads is built by the generated
-# `host_module_pill_rendering_core_editor` wrapper in this folder's `generated/`.
+# `rlib` only: the generated `host_module_pill_rendering_core_editor` wrapper in `generated/` links it.
 crate-type = ["rlib"]
 
-# The rendering data extension's editor part: the light-direction figure an
-# editor draws for a `DirectionalLightComponent`. The folder's runtime crates
-# (`pill_rendering`, `pill_rendering_core`) never link this crate, and no game
+# The editor part of the rendering data extension. No runtime crate and no game
 # build - standalone, shipping or web - compiles it.
 [dependencies]
 pill_core = { path = "../../../../../engine/pill_core" }
 pill_engine = { path = "../../../../../engine/pill_engine" }
-# The editor's shared core: the icon registry this crate declares its types'
-# icons in, so the editor's own surfaces draw them.
+# The icon registry this crate declares its types' icons in.
 pill_editor_core = { path = "../../../../../editor/pill_editor_core" }
-# The renderer contract: the gizmo override this crate declares draws through it.
 pill_renderer_api = { path = "../../../../../rendering/pill_renderer_api" }
-# The component the figure reads, from the rendering data crate.
 pill_rendering = { path = "../runtime/data", default-features = false }
+pill_rendering_core = { path = "../runtime/core", default-features = false }

@@ -17,8 +17,10 @@
 // The stages beside it are `reflection_closesthit.hlsl` and
 // `reflection_miss.hlsl`; `slangc` cooks each to its own `.spv`. The payload is
 // declared in each stage because Slang compiles each on its own.
-
-#include "light_rig.hlsl"
+//
+// The lights arrive in the dispatch's push constants rather than in the light
+// block the raster shaders read: this pass's descriptor set is built by hand,
+// and a push range needs no buffer to be kept alive across frames.
 
 struct ReflectionPayload
 {
@@ -46,6 +48,17 @@ struct ReflectionPush
     uint width;
     uint height;
     uint2 reserved;
+
+    // The unit vector from a surface toward the first directional light, and
+    // that light's brightness.
+    float3 key_direction;
+    float  key_intensity;
+    // The light's colour.
+    float3 key_colour;
+    float  key_reserved;
+    // The scene's summed ambient light, already colour times intensity.
+    float3 ambient;
+    float  ambient_reserved;
 };
 
 [[vk::push_constant]]
@@ -57,12 +70,6 @@ static const float SHADOW_RAY_MINIMUM_DISTANCE = 0.001;
 // What a ray that left the scene reflects: the clear colour the frame is drawn
 // over, so a metal pointed at the sky does not read as a black hole.
 static const float3 SKY_COLOUR = float3(0.045, 0.06, 0.085);
-// Ambient on a reflected hit. The renderer computes no indirect light, so a
-// surface the key light does not reach - the vault overhead, which is what a
-// polished floor mostly mirrors - would reflect as black. This term stands in
-// for the bounce the renderer does not trace, which is what makes the
-// corridor's arches visible in the floor instead of a dark sheet.
-static const float REFLECTION_AMBIENT = 0.22;
 
 [shader("raygeneration")]
 void raygen_main()
@@ -107,7 +114,7 @@ void raygen_main()
         // this pixel's camera ray, and the reflected hit is somewhere else.
         RayDesc shadow_ray;
         shadow_ray.Origin = primary_payload.position;
-        shadow_ray.Direction = normalize(-KEY_DIRECTION);
+        shadow_ray.Direction = normalize(push.key_direction);
         shadow_ray.TMin = SHADOW_RAY_MINIMUM_DISTANCE;
         shadow_ray.TMax = MAXIMUM_RAY_DISTANCE;
 
@@ -130,13 +137,14 @@ void raygen_main()
         );
         float visibility = shadow_payload.hit_distance >= 0.0 ? 0.0 : 1.0;
 
-        // Lambert under the key light, plus the flat ambient term: the shading
-        // the PBR surface draws, without its specular half, which is what the
-        // reflection itself is for.
+        // Lambert under the scene's first directional light and its ambient
+        // light: the shading the PBR surface draws, without the specular half,
+        // which is what the reflection itself is for.
         float3 normal = normalize(primary_payload.normal);
-        float cosine = saturate(dot(normal, normalize(KEY_DIRECTION)));
-        float3 direct = primary_payload.albedo * KEY_COLOR * KEY_INTENSITY * cosine * visibility;
-        float3 ambient = primary_payload.albedo * REFLECTION_AMBIENT;
+        float cosine = saturate(dot(normal, normalize(push.key_direction)));
+        float3 radiance = push.key_colour * push.key_intensity;
+        float3 direct = primary_payload.albedo * radiance * cosine * visibility;
+        float3 ambient = primary_payload.albedo * push.ambient;
         colour = direct + ambient;
     }
 

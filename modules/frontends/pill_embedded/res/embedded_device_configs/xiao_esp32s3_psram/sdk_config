@@ -1,0 +1,35 @@
+# Embedded device build settings for the Seeed Studio XIAO ESP32S3, with its PSRAM
+# turned on. `../xiao_esp32s3` is the same embedded device with PSRAM left
+# off.
+#
+# The shared settings (`../esp32_c6_devkitc_1_n8/sdk_config`) are layered under
+# this file, and everything in them that names no embedded device config applies
+# here too,
+# including the 8 MB flash size. Build for it with a build target whose
+# `embedded_device:` names `xiao_esp32s3_psram`.
+
+# The console on the chip's own USB-Serial-JTAG rather than UART0. The display is
+# wired to the D6 and D7 pads, which are GPIO 43 and 44 - UART0's pins on this
+# embedded device - so every log byte sent there would arrive on the
+# display's clock line. The embedded device has one USB-C, which carries
+# both the flash and this console; ROM
+# messages still go out on UART0 at boot, while the display is held in reset.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# PSRAM, which this embedded device has and the C6 does not. It is the octal part at
+# 80 MHz: IDF reports 8 MB and its memory test passes. Quad mode does not work -
+# the chip reads back no ID at all (0xffffff) - so changing the mode breaks the
+# boot.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# Let `malloc` hand out PSRAM too, or the renderer's second framebuffer would
+# never use it. Allocations up to `SPIRAM_MALLOC_ALWAYSINTERNAL` bytes always
+# come from internal RAM, and a 240x280 frame is 134,400 bytes, far above that.
+# So the small allocations a frame makes often stay in internal RAM, where they
+# are faster. `SPIRAM_MALLOC_RESERVE_INTERNAL` keeps 32 KB of internal RAM back
+# for memory that must be internal, such as DMA buffers.
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768

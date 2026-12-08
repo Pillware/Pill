@@ -5,7 +5,7 @@
 #               without it only the section table is printed.
 
 # DESCRIPTION: Explains what a project's web build is made of. Reads the
-#   module `build_web.py` produced (`<project>/build/web/pkg/
+#   module the shipped web build produced (`<project>/build/web/pkg/
 #   pill_web_app_bg.wasm`) and the binary cargo wrote before wasm-bindgen and
 #   wasm-opt processed it (`build/build_meta/web_target/wasm32-unknown-unknown/
 #   <profile>/pill_web_app.wasm`), and prints:
@@ -38,8 +38,8 @@
 # USAGE: python devops/tools/wasm_size_report.py [options] [project_path]
 #          [project_path]       workspace-relative project directory; defaults
 #                               to the PROJECT_PATH environment variable
-#          --build              run `build_web.py` (release) first; it
-#                               regenerates build/pill_shipping_bundle
+#          --build              run `pill.py build --build-target web` first;
+#                               it regenerates build/pill_shipping_bundle
 #          --wasm PATH          analyse this shipped module instead
 #          --pre-opt PATH       use this pre-optimization binary instead
 #          --top N              symbols to list (default 15)
@@ -64,7 +64,7 @@ import sys
 from pathlib import Path
 
 # Locations, relative to the repository root.
-BUILD_WEB_SCRIPT = Path("devops") / "tools" / "build_web.py"
+PILL_SCRIPT = Path("devops") / "tools" / "pill.py"
 WEB_TARGET_DIRECTORY = Path("build") / "build_meta" / "web_target" / "wasm32-unknown-unknown"
 # The module wasm-pack writes, and the binary cargo wrote before it.
 SHIPPED_MODULE = Path("build") / "web" / "pkg" / "pill_web_app_bg.wasm"
@@ -526,7 +526,7 @@ def main() -> int:
     """Builds (optionally) and analyses one project's web build."""
     parser = argparse.ArgumentParser(description="Explain what a web build's wasm module is made of.")
     parser.add_argument("project_path", nargs="?", default=os.environ.get("PROJECT_PATH", ""))
-    parser.add_argument("--build", action="store_true", help="run build_web.py (release) first")
+    parser.add_argument("--build", action="store_true", help="run the shipped web build first")
     parser.add_argument("--wasm", type=Path, help="shipped module to analyse")
     parser.add_argument("--pre-opt", type=Path, help="pre-optimization binary to use")
     parser.add_argument("--top", type=int, default=15, help="symbols to list")
@@ -545,8 +545,18 @@ def main() -> int:
         if project_root is None:
             print("error: --build needs a project", file=sys.stderr)
             return 2
+        # The gate measures what ships, so it runs the shipped build:
+        # `pill.py build --build-target web` is the release profile, the `web`
+        # overlay and wasm-opt, where `pill.py run --web` is a development
+        # build several times the size. `PILL_ARTIFACTS_DIR` pins the folder a
+        # build copies into - otherwise named after the minute it finished - so
+        # the page lands in the project's `build/web`, where this report and CI
+        # read it.
+        environment = dict(os.environ, PILL_ARTIFACTS_DIR=str(project_root / "build" / "web"))
         status = subprocess.call(
-            [sys.executable, str(root / BUILD_WEB_SCRIPT), arguments.project_path], cwd=root
+            [sys.executable, str(root / PILL_SCRIPT), "build", arguments.project_path, "--build-target", "web"],
+            cwd=root,
+            env=environment,
         )
         if status != 0:
             return status
@@ -554,7 +564,7 @@ def main() -> int:
     # Step 2: locate the inputs.
     shipped = arguments.wasm or project_root / SHIPPED_MODULE
     if not shipped.is_file():
-        print(f"error: no web build at {shipped}; build it with build_web.py or pass --build", file=sys.stderr)
+        print(f"error: no web build at {shipped}; build one, or pass --build", file=sys.stderr)
         return 1
     if arguments.pre_opt is not None and not arguments.pre_opt.is_file():
         print(f"error: no pre-optimization binary at {arguments.pre_opt}", file=sys.stderr)

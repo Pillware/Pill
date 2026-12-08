@@ -1,14 +1,18 @@
-//! Unit tests for the light-direction figure and its declaration.
+//! Unit tests for the light-direction figure, the gizmo override that draws it
+//! and the icons this editor part declares.
 //!
 //! # Responsibilities
 //!
 //! - Prove the direction follows the entity's forward axis, including when the
-//!   entity is turned.
+//!   entity is turned, and stays put for a degenerate transform.
 //! - Prove every spoke starts on the ring and ends one spoke-length along the
 //!   direction, so the figure reads as the way the light travels.
 //! - Prove the drawing puts the ring and all eight spokes into the buffer.
 //! - Prove the declaration names the component, replaces its drawing and draws
 //!   for the selection only.
+//! - Prove every icon is declared once per name, that the first badge decides
+//!   the viewport mark, and that the declared names are the types' own stored
+//!   names.
 
 // External crates
 use pill_engine::Component;
@@ -46,7 +50,7 @@ fn an_unturned_light_travels_along_its_forward_axis() {
         assert!(
             (axis - expected).abs() < 1e-6,
             "{}",
-            direction_str(direction)
+            direction_text(direction)
         );
     }
 }
@@ -57,19 +61,19 @@ fn a_turned_light_travels_the_way_its_transform_points() {
     assert!(
         (direction[0] + 1.0).abs() < 1e-6 && direction[1].abs() < 1e-6 && direction[2].abs() < 1e-6,
         "{}",
-        direction_str(direction)
+        direction_text(direction)
     );
 }
 
 #[test]
 fn a_degenerate_transform_keeps_the_forward_axis() {
-    let flat = [
+    let degenerate_transform = [
         [0.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    assert_eq!(light_direction(&flat), FORWARD_AXIS);
+    assert_eq!(light_direction(&degenerate_transform), FORWARD_AXIS);
 }
 
 #[test]
@@ -95,13 +99,13 @@ fn every_spoke_starts_on_the_ring_and_follows_the_direction() {
             offset[2].abs() < 1e-5,
             "a spoke does not start in the plane square to the direction"
         );
-        for axis in 0..3 {
-            let travelled = end[axis] - start[axis];
-            let expected = direction[axis] * SPOKE_LENGTH;
+        for axis_index in 0..3 {
+            let travelled = end[axis_index] - start[axis_index];
+            let expected = direction[axis_index] * SPOKE_LENGTH;
             assert!(
                 (travelled - expected).abs() < 1e-5,
                 "axis {}: the spoke travelled {} instead of {}",
-                axis,
+                axis_index,
                 travelled,
                 expected
             );
@@ -113,10 +117,10 @@ fn every_spoke_starts_on_the_ring_and_follows_the_direction() {
 fn the_spokes_are_evenly_spread_around_the_ring() {
     let spokes = direction_spokes([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
     let step = TAU / SPOKE_COUNT as f32;
-    // The plane square to the world up is the XZ one, so each spoke's angle in
-    // that plane is what the spread is measured on. The basis picks its own
-    // first axis, so the angles are sorted before the gaps between them are
-    // compared.
+    // The plane perpendicular to the world up is the XZ one, so each spoke's
+    // angle in that plane is what the spread is measured on. The basis picks
+    // its own first axis, so the angles are sorted before the gaps between them
+    // are compared.
     let mut angles: Vec<f32> = spokes
         .iter()
         .map(|(start, _)| start[2].atan2(start[0]).rem_euclid(TAU))
@@ -130,11 +134,11 @@ fn the_spokes_are_evenly_spread_around_the_ring() {
             step
         );
     }
-    let wrapped = TAU - angles[angles.len() - 1] + angles[0];
+    let wrapped_gap = TAU - angles[angles.len() - 1] + angles[0];
     assert!(
-        (wrapped - step).abs() < 1e-4,
+        (wrapped_gap - step).abs() < 1e-4,
         "the last spoke to the first is {} apart rather than {}",
-        wrapped,
+        wrapped_gap,
         step
     );
 }
@@ -144,11 +148,11 @@ fn the_figure_draws_the_ring_and_every_spoke() {
     let mut draw = GizmoDraw::new();
     assert!(draw.is_empty(), "a fresh buffer already held geometry");
     draw_light_figure([0.0; 3], FORWARD_AXIS, [1.0, 0.5, 0.25], &mut draw);
-    let ring_segments = draw.segment_count() - SPOKE_COUNT;
+    let ring_segment_count = draw.segment_count() - SPOKE_COUNT;
     assert!(
-        ring_segments >= SPOKE_COUNT,
+        ring_segment_count >= SPOKE_COUNT,
         "the ring drew {} segments, fewer than the spokes it carries",
-        ring_segments
+        ring_segment_count
     );
 }
 
@@ -190,14 +194,18 @@ fn the_declared_names_are_the_types_own_stored_names() {
 fn registering_declares_every_icon_with_its_badge() {
     let mut engine = Engine::new();
     register(&mut engine);
-    let declared = editor_icons::icon_registry(engine.world()).expect("the icons were declared");
-    assert_eq!(declared.declarations().len(), DECLARED_ICONS.len());
-    // The camera keeps the mark it had, because it is the first badge.
-    let carried = vec![DIRECTIONAL_LIGHT_TYPE.to_string(), CAMERA_TYPE.to_string()];
-    assert_eq!(declared.badge_of(&carried), Some(Icon::MonitorPlay));
-    assert_eq!(declared.icon_of(MESH_RENDERER_TYPE), Some(Icon::Cube));
+    let icon_registry =
+        editor_icons::icon_registry(engine.world()).expect("the icons were declared");
+    assert_eq!(icon_registry.declarations().len(), DECLARED_ICONS.len());
+    // The camera carries the mark, because its declaration is the first badge.
+    let carried_component_types = vec![DIRECTIONAL_LIGHT_TYPE.to_string(), CAMERA_TYPE.to_string()];
     assert_eq!(
-        editor_icons::resolved_component_icon(declared, DIRECTIONAL_LIGHT_TYPE),
+        icon_registry.badge_of(&carried_component_types),
+        Some(Icon::MonitorPlay)
+    );
+    assert_eq!(icon_registry.icon_of(MESH_RENDERER_TYPE), Some(Icon::Cube));
+    assert_eq!(
+        editor_icons::resolved_component_icon(icon_registry, DIRECTIONAL_LIGHT_TYPE),
         Icon::Sun
     );
 }
@@ -209,12 +217,13 @@ fn declaring_twice_keeps_one_record_per_name() {
     let mut engine = Engine::new();
     register(&mut engine);
     register(&mut engine);
-    let declared = editor_icons::icon_registry(engine.world()).expect("the icons were declared");
-    assert_eq!(declared.declarations().len(), DECLARED_ICONS.len());
+    let icon_registry =
+        editor_icons::icon_registry(engine.world()).expect("the icons were declared");
+    assert_eq!(icon_registry.declarations().len(), DECLARED_ICONS.len());
 }
 
-/// One direction as readable text, for an assertion's message.
+/// Returns one direction as readable text, for an assertion's message.
 #[cfg(test)]
-fn direction_str(direction: [f32; 3]) -> String {
+fn direction_text(direction: [f32; 3]) -> String {
     format!("[{}, {}, {}]", direction[0], direction[1], direction[2])
 }

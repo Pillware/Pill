@@ -19,8 +19,8 @@
 //! holds no spline yet: a reload of this project repeats `register`, and the
 //! path the reader built up in the editor must not be replaced by the demo one.
 //!
-//! Every line starts with `[uber_spline]`, this project's folder name, which is
-//! the convention the extension-example suite reads.
+//! Every log line starts with `[uber_spline]`, this project's folder name,
+//! which is the convention the extension-example suite reads.
 
 // External crates
 use pill_core::math::Vector3f;

@@ -2,8 +2,8 @@
 //!
 //! # Responsibilities
 //!
-//! - Hold the pipeline the renderer should run: the game's choice, or the
-//!   default that [`crate::register`] installs.
+//! - Hold the pipeline the renderer should run: the game's choice, or none,
+//!   which leaves the renderer on its built-in chain.
 //! - Hold the append pipelines owners add, each with the surfaces it runs on and
 //!   an order, so any owner can draw after a surface's chain without replacing
 //!   the chain.
@@ -15,15 +15,15 @@
 //! [`crate::register`] inserts this resource when it is missing, so it exists
 //! before any project code runs and code that sets a pipeline finds it already
 //! there. The resource id the host binary and a project DLL both use is the
-//! shared name that `#[pill_mirror_resource]` gives the type; `RenderFrame`
-//! shares its id the same way. Without a shared name the renderer would read a
+//! shared name the resource attribute gives the type. `RenderFrame` carries a
+//! shared name the same way. Without a shared name the renderer would read a
 //! resource the project never wrote. C#'s generated `RenderingManager` marker
 //! carries the same name, so a managed system declares
 //! `ResMut<RenderingManager>` and calls `Clear()`.
 //!
-//! The appended pipelines make the manager's layout depend on this file - a map
-//! of owned entries where a single optional handle used to be - so the type
-//! declares that and a reload that changes the layout drops the value with a
+//! The appended pipelines add a map of entries beside the optional pipeline
+//! handle, so this file defines the manager's layout. The type declares that,
+//! and a reload that changes the layout drops the live value with a
 //! `resource layout changed` warning instead of reading it through the old type.
 
 // Standard library
@@ -43,7 +43,8 @@ use crate::RenderingPipeline;
 /// One owner's pipeline, appended after a surface's chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendPipeline {
-    /// The package that appended it, which is what replaces its entry.
+    /// The package that appended it; the same package's next call replaces this
+    /// entry.
     pub owner: String,
     /// The pipeline to run.
     pub pipeline: Handle<RenderingPipeline>,
@@ -129,9 +130,9 @@ impl RenderingManager {
 
     /// Drops the pipeline `owner` appended, when it appended one.
     ///
-    /// An owner that stops appending calls this on every generation, so a
-    /// reload never leaves a pass pointing at an asset the new image no longer
-    /// holds.
+    /// An owner that stops appending clears its entry when it registers, and
+    /// registration runs again on every generation. A reload therefore never
+    /// leaves a pass pointing at an asset the new image no longer holds.
     pub fn clear_append_pipeline(&mut self, owner: &str) {
         self.append_pipelines.remove(owner);
     }
@@ -139,13 +140,13 @@ impl RenderingManager {
     /// The appended pipelines, in the order they run: by `order`, then by owner
     /// name, so two owners with the same number always run in the same order.
     pub fn append_pipelines(&self) -> impl Iterator<Item = &AppendPipeline> {
-        let mut entries: Vec<&AppendPipeline> = self.append_pipelines.values().collect();
-        entries.sort_by(|left, right| {
+        let mut ordered_pipelines: Vec<&AppendPipeline> = self.append_pipelines.values().collect();
+        ordered_pipelines.sort_by(|left, right| {
             left.order
                 .cmp(&right.order)
                 .then_with(|| left.owner.cmp(&right.owner))
         });
-        entries.into_iter()
+        ordered_pipelines.into_iter()
     }
 }
 
@@ -233,11 +234,11 @@ mod tests {
 
         manager.clear_append_pipeline("first");
 
-        let entries: Vec<(&str, PassSurfaces)> = manager
+        let owner_surface_pairs: Vec<(&str, PassSurfaces)> = manager
             .append_pipelines()
             .map(|entry| (entry.owner.as_str(), entry.surfaces))
             .collect();
-        assert_eq!(entries, [("second", PassSurfaces::Every)]);
+        assert_eq!(owner_surface_pairs, [("second", PassSurfaces::Every)]);
     }
 
     /// The manager declares the file that defines its layout, so a reload that
@@ -267,8 +268,8 @@ mod tests {
     fn a_play_session_can_copy_the_manager() {
         // Play copies every resource it restores on Stop, so a resource the
         // engine cannot copy refuses the session by name.
-        let value = pill_engine::resource::ErasedResource::new(RenderingManager::new());
-        assert!(RenderingManager::clone_erased(&value).is_some());
+        let erased_manager = pill_engine::resource::ErasedResource::new(RenderingManager::new());
+        assert!(RenderingManager::clone_erased(&erased_manager).is_some());
     }
 
     /// A pipeline the game sets during a session is the session's: Stop puts

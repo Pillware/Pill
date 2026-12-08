@@ -6,9 +6,8 @@
 //! - Define [`PillRenderer`], the trait a frontend drives: resize, viewport,
 //!   frame submission, surfaces, and asset invalidation.
 //! - Report a frame's result ([`FrameOutcome`]) and the renderer's limits and
-//!   frame statistics ([`RenderCapabilities`], [`RenderMetrics`]), so a
-//!   frontend can display statistics without knowing which backend produced
-//!   them.
+//!   frame statistics ([`RenderCapabilities`], [`RenderMetrics`]). A frontend
+//!   can show the statistics without knowing which backend produced them.
 //! - Name the future a renderer is built through ([`AttachFuture`]), so a
 //!   frontend can await it where it cannot block - in a browser.
 //! - Provide [`HeadlessRenderer`], the stub that keeps builds and tests
@@ -17,9 +16,9 @@
 //! # Design
 //!
 //! The host drives the renderer through a `Box<dyn PillRenderer>`, so this
-//! module names no graphics type: a windowed build implements the trait on its
-//! wgpu renderer, a headless build swaps in [`HeadlessRenderer`], and the
-//! frame loop cannot tell the two apart.
+//! module names no graphics type. A windowed build implements the trait on its
+//! wgpu renderer, and a headless build swaps in [`HeadlessRenderer`]. The frame
+//! loop cannot tell the two apart.
 
 // Standard library
 use std::future::Future;
@@ -29,7 +28,10 @@ use std::pin::Pin;
 use pill_engine::AssetManager;
 
 // Current crate
-use crate::{RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId, SurfaceOptions};
+use crate::{
+    FrameHandover, PresentPreference, RawWindowData, RenderFrame, RenderViewport, RendererError,
+    SurfaceId, SurfaceOptions,
+};
 
 // =============================================================================
 // FrameOutcome
@@ -43,9 +45,9 @@ use crate::{RawWindowData, RenderFrame, RenderViewport, RendererError, SurfaceId
 pub enum FrameOutcome {
     /// The frame was drawn and submitted to the surface.
     Presented,
-    /// Nothing was drawn: every surface was minimized, could not present yet,
-    /// or had no camera this frame - or the renderer is a stub with no GPU
-    /// behind it.
+    /// Nothing was drawn. Every surface was minimized, could not present yet,
+    /// or had no camera this frame. A stub renderer with no GPU behind it
+    /// reports this too.
     Skipped,
 }
 
@@ -57,13 +59,14 @@ pub enum FrameOutcome {
 /// draws.
 ///
 /// The limits are what the device accepts. A caller that sizes transient
-/// resources - render targets, uploads - reads them here instead of assuming
-/// what a desktop GPU allows. A renderer with no GPU behind it reports the
-/// zero defaults.
+/// resources - render targets, uploads - should read them here instead of
+/// assuming what a desktop GPU allows. A renderer with no GPU behind it
+/// reports the zero defaults.
 ///
-/// Not `Copy`: `consumed_components` is an owned list, not a `&'static` slice.
-/// A renderer loaded as a module builds the list inside its own image, so a
-/// static slice would point into that image after a reload unmaps it.
+/// It is not `Copy` because `consumed_components` is an owned list, not a
+/// `&'static` slice. A renderer loaded as a module builds that list inside its
+/// own image, and a static slice would point into the image after a reload
+/// unmaps it.
 #[derive(Debug, Clone, Default)]
 pub struct RenderCapabilities {
     /// Largest supported 2D texture dimension, in texels.
@@ -78,15 +81,31 @@ pub struct RenderCapabilities {
     /// shared form every DLL knows a component type by.
     ///
     /// The host compares this list with the render components a project uses
-    /// and warns about any the renderer ignores - a component that only
-    /// another renderer's data crate draws, for example. The list is empty for
-    /// a renderer that reads nothing, like the headless stub.
+    /// and warns about any the renderer ignores. One example is a component
+    /// that only another renderer's data crate draws. The list is empty for a
+    /// renderer that reads nothing, like the headless stub.
     pub consumed_components: Vec<String>,
+    /// The name of the software renderer config the renderer draws under, when a build or
+    /// a frontend told it which embedded device it is for; `None` when it was given none
+    /// and draws for whatever target it was built for.
+    ///
+    /// The config describes what the target offers: its shading methods, its
+    /// budgets and its limits.
+    pub software_renderer_config: Option<String>,
 }
 
 // =============================================================================
 // RenderMetrics
 // =============================================================================
+
+/// How many named parts of a frame a renderer can report in
+/// [`RenderMetrics::sections`].
+///
+/// The software renderer times a handful of parts of its draw - the clear, the
+/// scene, the UI, the debug lines - and six slots hold them without the metrics
+/// growing an allocation. A renderer that presented through a device would pay
+/// for that allocation every frame.
+pub const RENDER_SECTION_LIMIT: usize = 6;
 
 /// Frame statistics from the most recent [`PillRenderer::render`] call that
 /// drew a frame.
@@ -97,7 +116,8 @@ pub struct RenderCapabilities {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RenderMetrics {
     /// CPU time spent preparing the frame: syncing the assets, building the
-    /// draw queue, and building and uploading the instance buffer.
+    /// draw queue and the instance buffer, uploading the instances, and
+    /// refreshing the ray-traced geometry when ray tracing is on.
     pub prepare_micros: u64,
     /// CPU time spent planning each extra surface's chain and submitting every
     /// drawn surface to the GPU.
@@ -113,6 +133,29 @@ pub struct RenderMetrics {
     pub passes: u32,
     /// Bytes of instance data the frame's draw queue carried.
     pub instance_bytes: u64,
+    /// The parts of the draw the renderer timed, in the order it drew them, as
+    /// `(label, microseconds)`. Every slot from the first unused one on is
+    /// `None`.
+    ///
+    /// The software renderer splits its draw into the pieces a reader can act
+    /// on: clearing the buffer, the scene, the UI and the debug lines. A
+    /// frontend logs each one as a section of the frame breakdown, under the
+    /// section that holds the whole draw. A renderer with a GPU behind it
+    /// leaves these empty, because the device's own counters answer its
+    /// questions.
+    pub sections: [Option<(&'static str, u64)>; RENDER_SECTION_LIMIT],
+    /// Triangles the rasterizer took in the frame, or `0` for a renderer that
+    /// does not count them.
+    pub triangles: u32,
+    /// Pixels the rasterizer's pixel loop looked at: each row's span of a
+    /// triangle, clipped to the viewport.
+    pub pixels_visited: u32,
+    /// Pixels the pixel loop found inside a triangle. A loop whose spans are
+    /// exact reports the visited count here; a looser one shows its waste as
+    /// the difference.
+    pub pixels_covered: u32,
+    /// Pixels that passed the depth test and reached the framebuffer.
+    pub pixels_written: u32,
 }
 
 // =============================================================================
@@ -129,29 +172,121 @@ pub struct RenderMetrics {
 pub type AttachFuture = Pin<Box<dyn Future<Output = Result<Box<dyn PillRenderer>, RendererError>>>>;
 
 // =============================================================================
-// PanelFrame
+// DisplayFrame
 // =============================================================================
 
-/// The pixels of one frame a processor renderer drew, for a frontend that shows
-/// them.
+/// The pixels of one frame a processor renderer drew, for a frontend that
+/// shows them.
 ///
-/// A renderer with no graphics device behind it draws into its own pixel buffer;
-/// a frontend that owns a window can put those pixels on screen itself. The
-/// frame borrows the renderer's buffer, so showing it costs no copy and it stays
-/// valid only while the renderer lives. The frontend shows it before it drops
-/// the renderer, or detaches from it.
+/// A renderer with no graphics device behind it draws into its own pixel
+/// buffer. A frontend that owns a window can put those pixels on screen
+/// itself. The frame borrows the renderer's buffer, so showing it copies
+/// nothing, and the pixels stay valid only while the renderer lives. The
+/// frontend shows the frame before it drops the renderer or detaches from it.
 ///
 /// The pixels are packed RGB565, row-major from the top-left corner, which is
-/// what a small display controller reads. A frontend showing them in a window
-/// widens each pixel and scales the result to fill it.
+/// the form a small display controller reads. Each one is stored in the order
+/// given by [`PixelByteOrder`], the order the display it is drawn for reads the
+/// two bytes in, so a driver can send the frame's memory as it is. A frontend
+/// that shows the pixels in a window reads each one back through that order,
+/// widens it and scales the result to fill the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PanelFrame<'a> {
+pub struct DisplayFrame<'a> {
     /// Pixels across.
     pub width: u32,
     /// Pixel rows.
     pub height: u32,
-    /// `width * height` packed RGB565 pixels, row-major from the top.
+    /// `width * height` packed RGB565 pixels, row-major from the top, each
+    /// stored in [`Self::byte_order`].
     pub pixels: &'a [u16],
+    /// The order each pixel's two bytes are stored in.
+    pub byte_order: PixelByteOrder,
+    /// The display row these pixels start at, for a frame handed over in bands.
+    ///
+    /// It is zero for a whole frame, which is what every output that sends a
+    /// frame in one go sees. A frame sent in bands carries the height of its
+    /// band and the row it belongs at, so the output can set its row window and
+    /// write the band where it goes instead of at the top.
+    pub first_row: u32,
+}
+
+impl<'a> DisplayFrame<'a> {
+    /// The rows from `first_row` to `first_row + rows` of this frame, as a
+    /// frame of their own.
+    ///
+    /// The result ends at the frame's last row, so a range that runs past it
+    /// comes back shorter. A band of a band is a band of the frame it came from:
+    /// the row it starts at is added to the one this frame already carries.
+    pub fn band(&self, first_row: u32, rows: u32) -> DisplayFrame<'a> {
+        let band_row_count = rows.min(self.height.saturating_sub(first_row));
+        let start_pixel_index = (first_row as usize * self.width as usize).min(self.pixels.len());
+        let end_pixel_index = start_pixel_index + band_row_count as usize * self.width as usize;
+        DisplayFrame {
+            width: self.width,
+            height: band_row_count,
+            pixels: &self.pixels[start_pixel_index..end_pixel_index.min(self.pixels.len())],
+            byte_order: self.byte_order,
+            first_row: self.first_row + first_row,
+        }
+    }
+}
+
+// =============================================================================
+// PixelByteOrder
+// =============================================================================
+
+/// The order the two bytes of an RGB565 pixel are stored or sent in.
+///
+/// A display controller reads a 16-bit pixel as two bytes, and controllers do
+/// not agree on which byte comes first. The ST7789 and the ILI9341 read the
+/// high byte first, while a processor like the ESP32 stores a `u16` with the
+/// low byte first. When a renderer stores its pixels in the order its display
+/// reads them, the driver can send the frame's memory straight to the bus - by
+/// DMA, with no copy - instead of swapping every pixel on the way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PixelByteOrder {
+    /// The low byte, with the blue channel and the low green bits, first.
+    LowByteFirst,
+    /// The high byte, with the red channel and the high green bits, first.
+    HighByteFirst,
+}
+
+impl PixelByteOrder {
+    /// The order this processor stores a `u16` in. This is what a pixel buffer
+    /// holds when nothing has asked for another order.
+    pub const fn native() -> Self {
+        if cfg!(target_endian = "little") {
+            Self::LowByteFirst
+        } else {
+            Self::HighByteFirst
+        }
+    }
+
+    /// The `u16` whose bytes in memory are the RGB565 value `rgb565` in this
+    /// order.
+    #[inline]
+    pub const fn to_stored(self, rgb565: u16) -> u16 {
+        match self {
+            Self::LowByteFirst => rgb565.to_le(),
+            Self::HighByteFirst => rgb565.to_be(),
+        }
+    }
+
+    /// The RGB565 value of a pixel stored in this order: the inverse of
+    /// [`Self::to_stored`].
+    #[inline]
+    pub const fn from_stored(self, stored_pixel: u16) -> u16 {
+        match self {
+            Self::LowByteFirst => u16::from_le(stored_pixel),
+            Self::HighByteFirst => u16::from_be(stored_pixel),
+        }
+    }
+}
+
+impl Default for PixelByteOrder {
+    fn default() -> Self {
+        Self::native()
+    }
 }
 
 // =============================================================================
@@ -164,9 +299,9 @@ pub struct PanelFrame<'a> {
 /// for [`HeadlessRenderer`] without touching its frame loop.
 ///
 /// A wrapper that delegates to another renderer - the host's module renderer
-/// does - must forward every method, including the ones with defaults. A
-/// method it leaves out runs the trait's default instead of the wrapped
-/// renderer's, and nothing reports the omission.
+/// does - must forward every method whose answer differs from the trait
+/// default. A method it leaves out runs the trait's default instead of the
+/// wrapped renderer's, and nothing reports the omission.
 pub trait PillRenderer {
     /// Returns the limits of the device the renderer draws on.
     ///
@@ -174,6 +309,20 @@ pub trait PillRenderer {
     /// behind it can say.
     fn capabilities(&self) -> RenderCapabilities {
         RenderCapabilities::default()
+    }
+
+    /// How this renderer hands its frames to the display output the project
+    /// registered.
+    ///
+    /// A processor renderer works this out from the config its build carries,
+    /// so the config stays inside the renderer and its own crate. The frontend
+    /// only needs two answers: whether it may hand over the next frame before
+    /// the previous one has been sent, and whether the renderer wants the display
+    /// to take the frame in bands. The default hands over one whole frame at a
+    /// time and waits for its transfer, which is what every renderer with a
+    /// graphics device behind it does: its frames are already on their surface.
+    fn frame_handover(&self) -> FrameHandover {
+        FrameHandover::SINGLE
     }
 
     /// Returns the statistics of the most recent frame that drew.
@@ -191,9 +340,9 @@ pub trait PillRenderer {
     /// it until a usable size arrives. The primary surface is resized through
     /// its own id ([`SurfaceId::PRIMARY`]) like any other.
     ///
-    /// This method has no default on purpose: a renderer that forgot to
-    /// forward a resize would keep drawing at the old size, with nothing in
-    /// the log to say why.
+    /// This method has no default on purpose. A renderer that forgot to forward
+    /// a resize would keep drawing at the old size, and nothing in the log
+    /// would say why.
     fn resize_surface(&mut self, id: SurfaceId, width: u32, height: u32);
 
     /// Restricts drawing to a sub-region of surface `id`.
@@ -213,9 +362,10 @@ pub trait PillRenderer {
     ///
     /// # Errors
     ///
-    /// Fails with [`RendererError`] when the GPU work itself fails: a lost or
-    /// out-of-memory surface, a renderer resource the call referenced that is
-    /// not in storage, or a command buffer that wgpu refuses at submission.
+    /// Fails with [`RendererError`] when the GPU work itself fails. That covers
+    /// a lost or out-of-memory surface, a renderer resource the call references
+    /// that is not in storage, and a command buffer that wgpu refuses at
+    /// submission.
     ///
     /// An asset that will not build is not an error. The pass that needed it
     /// is reported and skipped.
@@ -233,10 +383,11 @@ pub trait PillRenderer {
     fn invalidate_assets(&mut self);
 
     /// Starts drawing into another surface: a second window or canvas, sized
-    /// `width` by `height` physical pixels. It is drawn after the primary
-    /// surface, through the camera the frame resolved for it
-    /// ([`RenderFrame::surface_views`]). Attaching an id that is already
-    /// attached replaces that surface.
+    /// `width` by `height` physical pixels.
+    ///
+    /// It is drawn after the primary surface, through the camera the frame
+    /// resolved for it ([`RenderFrame::surface_views`]). Attaching an id that
+    /// is already attached replaces that surface.
     ///
     /// The default refuses, for a renderer that draws one surface only.
     ///
@@ -278,27 +429,28 @@ pub trait PillRenderer {
     /// surface starts ready, and the primary surface is paced the same way.
     fn set_surface_ready(&mut self, _id: SurfaceId, _ready: bool) {}
 
-    /// Takes the answers to the picks the GPU has finished since the last
-    /// call.
+    /// Asks surface `id` to present the way `present` names, from the next
+    /// frame on.
     ///
-    /// A pick is answered a few frames after it was asked, when the GPU has
-    /// read the result back, and the frame that asked never waits for it. A
-    /// pick on a surface the frame did not draw is answered in the same frame,
-    /// with no hit. The frontend writes what this returns into the world's
-    /// [`crate::editor::PickResults`]. The default answers nothing, for a renderer
-    /// without a pick buffer.
-    fn take_pick_results(&mut self) -> Vec<crate::editor::PickResult> {
-        Vec::new()
+    /// A frontend calls it for the primary surface after the attach, with the
+    /// mode the project's `engine.present_mode` setting names. An extra surface
+    /// takes its mode from the [`SurfaceOptions`] it was attached with, and
+    /// this call changes it later. A mode the surface does not offer, or one
+    /// the driver refuses, presents with vsync instead, and the renderer says
+    /// so. The default ignores it, for a renderer with no swapchain of its own.
+    fn set_surface_present(&mut self, id: SurfaceId, present: PresentPreference) {
+        let _ = (id, present);
     }
 
-    /// Takes every preview the GPU has finished since the last call.
+    /// Takes every snapshot the GPU has finished since the last call.
     ///
-    /// A preview is read back a few frames after it was asked, like a pick. A
-    /// request the renderer cannot draw is refused at once, so the caller does
-    /// not wait for an answer that will never come. The frontend writes what
-    /// this returns into the world's [`crate::editor::PreviewResults`]. The default
-    /// answers nothing, for a renderer without an off-screen preview target.
-    fn take_preview_results(&mut self) -> Vec<crate::editor::PreviewImage> {
+    /// A snapshot is read back a few frames after it was asked, like a preview.
+    /// A request the renderer will not draw is answered at once - a refused
+    /// colour image, or an id of `0` - so the caller never waits for an answer
+    /// that cannot come. The frontend writes what this returns into the world's
+    /// [`crate::editor::SnapshotResults`]. The default answers nothing, for a
+    /// renderer without an off-screen target.
+    fn take_snapshot_results(&mut self) -> Vec<crate::editor::SnapshotResult> {
         Vec::new()
     }
 
@@ -310,8 +462,38 @@ pub trait PillRenderer {
     /// default answers `None`, which is every renderer that presents through a
     /// graphics device: its frames are already on the surface it was attached
     /// to.
-    fn panel_frame(&self) -> Option<PanelFrame<'_>> {
+    fn display_frame(&self) -> Option<DisplayFrame<'_>> {
         None
+    }
+
+    /// Asks a renderer that draws on the processor to store its pixels in
+    /// `byte_order`. That is the order the display showing its frames reads
+    /// them in.
+    ///
+    /// A windowless frontend calls it once, after the attach, with the order
+    /// its display output declares, and [`Self::display_frame`] then reports the
+    /// same order. Pixels already drawn are converted, so the picture on
+    /// screen does not change. The default ignores it, which is every renderer
+    /// that presents through a graphics device: it has no pixels of its own to
+    /// order.
+    fn set_frame_byte_order(&mut self, byte_order: PixelByteOrder) {
+        let _ = byte_order;
+    }
+
+    /// Asks a renderer that draws on the processor to draw its display frames
+    /// at `width` by `height` pixels, from the next frame on.
+    ///
+    /// A frontend whose window only shows the frames scaled up calls it after
+    /// the attach, with the size the project's `engine.display_size` setting
+    /// names, so a development run draws at the resolution of the display a
+    /// build ships to. A frontend that drives a display itself does not call
+    /// it: the attach already passed the display's own resolution. A size
+    /// whose buffers cannot be allocated leaves the frames at the size they
+    /// had, and the renderer says so. The default ignores it, which is every
+    /// renderer that presents through a graphics device: it draws at its
+    /// surface's size.
+    fn set_display_frame_size(&mut self, width: u32, height: u32) {
+        let _ = (width, height);
     }
 }
 
@@ -322,10 +504,11 @@ pub trait PillRenderer {
 /// Stub renderer for frontends that run without a GPU surface.
 ///
 /// Nothing reaches a GPU. Resize, viewport, surface readiness and asset
-/// invalidation do nothing, [`PillRenderer::render`] returns
-/// [`FrameOutcome::Skipped`], and the default methods answer with no picks and
-/// no previews. [`PillRenderer::attach_surface`] keeps its default, which
-/// refuses a second surface. A headless frame loop therefore runs unchanged.
+/// invalidation do nothing, and [`PillRenderer::render`] returns
+/// [`FrameOutcome::Skipped`]. The default methods answer with zeroed
+/// capabilities, zeroed metrics, and no snapshots or display frame.
+/// [`PillRenderer::attach_surface`] keeps its default, which refuses a second
+/// surface. A headless frame loop therefore runs unchanged.
 #[derive(Default)]
 pub struct HeadlessRenderer;
 

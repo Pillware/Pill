@@ -66,15 +66,14 @@ pub struct ShowcaseComponent {
     pub scale: f32,
     /// A pair of points: the collection field the Inspector expands into one
     /// row per leaf (`points[0].x`), which is how a struct-array element is
-    /// edited (W-0038 Stage 15). The values mean nothing to the scene.
+    /// edited. The values mean nothing to the scene.
     pub points: [ShowcasePoint; SHOWCASE_POINTS],
 }
 
 /// How many showcase points the collection field holds.
 pub const SHOWCASE_POINTS: usize = 2;
 
-/// A reference to another entity, so the Inspector has a reference row to draw
-/// (W-0048 Stage 6).
+/// A reference to another entity, so the Inspector has a reference row to draw.
 ///
 /// Not persistable, and it carries nothing serialised: the point is the field's
 /// *kind*, which the Inspector turns into a row naming the referenced entity,
@@ -221,9 +220,8 @@ pub fn init(engine: &mut Engine) -> u32 {
     // Installs the renderer's own PBR chain and points the manager at it. The
     // chain draws materials built for its `pill_pbr` shader, which is what the
     // committed material document names - the editor's scene views and the
-    // standalone frontend then draw the same frame through the same chain,
-    // and the pick buffer the editor reads is written by a pass that actually
-    // draws.
+    // standalone frontend then draw the same frame through the same chain, and
+    // a pick snapshot resolves its instances through that same chain.
     pill_rendering::register(engine);
     __pill_register_TagAlphaComponent(engine.world_mut());
     __pill_register_ShowcaseComponent(engine.world_mut());

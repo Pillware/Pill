@@ -1,21 +1,24 @@
 // Shadow ray generation: one pixel per dispatch, a primary ray from the
-// surface camera, and a shadow ray from whatever it hits toward the key light.
+// surface camera, and a shadow ray from whatever it hits toward the first
+// directional light.
 //
 // The mask this stage writes has one value per pixel of the surface: 1 where
-// the key light reaches the pixel and 0 where the scene blocks it. The PBR
-// fragment multiplies only its key-light term by that value, so the shadow
+// that light reaches the pixel and 0 where the scene blocks it. The PBR
+// fragment multiplies only its first light's term by that value, so the shadow
 // lands under the cube without the raster passes having to know about it.
 //
 // Primary rays rather than reconstructed depth: the pass runs before the
 // surface's geometry passes and reads nothing they produce. A ray that misses
-// the scene is sky, which the key light always reaches.
+// the scene is sky, which the light always reaches.
 //
 // The stages beside it are `shadow_miss.hlsl` and `shadow_closesthit.hlsl`;
 // `slangc` cooks each to its own `.spv` because a ray tracing pipeline has one
 // module per stage and no entry point that covers all three. The payload is
 // declared in each stage because Slang compiles each on its own.
-
-#include "light_rig.hlsl"
+//
+// The light to follow arrives in the dispatch's push constants rather than in
+// the light block the raster shaders read: this pass's descriptor set is built
+// by hand, and a push range needs no buffer to be kept alive across frames.
 
 struct ShadowPayload
 {
@@ -39,6 +42,17 @@ struct ShadowPush
     // Fills the block to its std140 size, which a push constant range has to
     // cover exactly.
     uint2 reserved;
+
+    // The unit vector from a surface toward the first directional light, and
+    // that light's brightness. The shadow rays travel along `key_direction`.
+    float3 key_direction;
+    float  key_intensity;
+    // The light's colour, and the scene's ambient light. Neither reaches this
+    // stage's output; they are here so both traced stages read one block.
+    float3 key_colour;
+    float  key_reserved;
+    float3 ambient;
+    float  ambient_reserved;
 };
 
 [[vk::push_constant]]
@@ -88,7 +102,7 @@ void raygen_main()
         float3 hit_position = origin + direction * primary_payload.hit_distance;
         RayDesc shadow_ray;
         shadow_ray.Origin = hit_position - direction * SHADOW_RAY_BACK_OFF;
-        shadow_ray.Direction = normalize(-KEY_DIRECTION);
+        shadow_ray.Direction = normalize(push.key_direction);
         shadow_ray.TMin = SHADOW_RAY_MINIMUM_DISTANCE;
         shadow_ray.TMax = MAXIMUM_RAY_DISTANCE;
 

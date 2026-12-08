@@ -1156,14 +1156,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_module_pill_embedded_renderer"
-version = "0.1.0"
-dependencies = [
- "pill_embedded_renderer",
- "pill_engine",
-]
-
-[[package]]
 name = "host_module_pill_physics"
 version = "0.1.0"
 dependencies = [
@@ -1204,6 +1196,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_module_pill_software_renderer"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_software_renderer",
+]
+
+[[package]]
 name = "host_module_pill_spline"
 version = "0.1.0"
 dependencies = [
@@ -1236,15 +1236,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_ecs_performance_rust"
+name = "host_project_native"
 version = "0.1.0"
 dependencies = [
- "glam 0.33.7",
  "pill_core",
  "pill_engine",
- "pill_project_ui",
+ "pill_renderer_api",
  "pill_rendering",
+ "pill_spline",
  "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -1303,9 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.3.25"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+version = "0.3.24"
 dependencies = [
  "rustversion",
 ]
@@ -2458,6 +2457,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pill_dev_interpreter"
+version = "0.1.0"
+dependencies = [
+ "naga",
+ "pill_shader_generated",
+ "pill_shader_runtime",
+]
+
+[[package]]
 name = "pill_development_host"
 version = "0.1.0"
 dependencies = [
@@ -2552,19 +2560,6 @@ dependencies = [
  "pill_engine",
  "pill_hot_scan",
  "serde_json",
-]
-
-[[package]]
-name = "pill_embedded_renderer"
-version = "0.1.0"
-dependencies = [
- "glam 0.33.7",
- "pill_core",
- "pill_engine",
- "pill_renderer_api",
- "pill_rendering",
- "pill_rendering_core",
- "pill_ui_frame",
 ]
 
 [[package]]
@@ -2693,6 +2688,7 @@ dependencies = [
  "pill_renderer_api",
  "pill_rendering",
  "pill_rendering_core",
+ "pill_rendering_shaders",
  "pill_ui_frame",
  "serde",
  "thiserror 2.0.20",
@@ -2712,6 +2708,7 @@ dependencies = [
  "pill_ui_frame",
  "raw-window-handle",
  "serde",
+ "serde_json",
  "thiserror 2.0.20",
 ]
 
@@ -2758,11 +2755,87 @@ dependencies = [
  "pill_hot_scan",
  "pill_renderer_api",
  "pill_rendering",
+ "pill_rendering_core",
+]
+
+[[package]]
+name = "pill_rendering_shaders"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pill_assets",
+ "pill_engine",
+ "pill_rendering",
+]
+
+[[package]]
+name = "pill_settings"
+version = "0.1.0"
+dependencies = [
+ "pill_engine_core",
+ "serde_json",
+ "serde_norway",
+]
+
+[[package]]
+name = "pill_shader_generated"
+version = "0.1.0"
+dependencies = [
+ "pill_shader_runtime",
+]
+
+[[package]]
+name = "pill_shader_runtime"
+version = "0.1.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "pill_shader_translator"
+version = "0.1.0"
+dependencies = [
+ "naga",
+ "pill_engine",
+ "pill_renderer_api",
+ "pill_settings",
+ "pill_shader_runtime",
+ "pill_software_renderer_config",
+ "serde_json",
+ "serde_norway",
 ]
 
 [[package]]
 name = "pill_shipping_bundle"
 version = "0.0.0"
+
+[[package]]
+name = "pill_software_renderer"
+version = "0.1.0"
+dependencies = [
+ "glam 0.33.7",
+ "half",
+ "pill_core",
+ "pill_dev_interpreter",
+ "pill_engine",
+ "pill_renderer_api",
+ "pill_rendering",
+ "pill_rendering_core",
+ "pill_shader_generated",
+ "pill_shader_runtime",
+ "pill_software_renderer_config",
+ "pill_ui_frame",
+ "serde_json",
+]
+
+[[package]]
+name = "pill_software_renderer_config"
+version = "0.1.0"
+dependencies = [
+ "pill_renderer_api",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "pill_spline"

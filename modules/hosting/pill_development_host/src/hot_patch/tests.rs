@@ -172,13 +172,13 @@ fn fs_write(path: &Path, file_contents: &str) {
 /// against real files without a project or a compiler.
 fn session_over(directory: &Path, source_text: &str) -> HotPatchSession {
     std::fs::create_dir_all(directory).expect("create source dir");
-    let file = directory.join("lib.rs");
-    std::fs::write(&file, source_text).expect("write source");
+    let crate_root_path = directory.join("lib.rs");
+    std::fs::write(&crate_root_path, source_text).expect("write source");
 
     let mut session = HotPatchSession {
         workspace_root: directory.to_path_buf(),
         package: "project".to_string(),
-        crate_root: file,
+        crate_root: crate_root_path,
         source_root: directory.to_path_buf(),
         package_rlib: directory.join("libproject.rlib"),
         build_command: vec!["cargo".to_string(), "build".to_string()],
@@ -191,20 +191,22 @@ fn session_over(directory: &Path, source_text: &str) -> HotPatchSession {
     };
     session.refresh_snapshots();
 
-    // Move the recorded modification time into the past before the caller
-    // edits the file.
+    // Wait so the recorded modification time lies in the past before the
+    // caller edits the file.
     //
     // `classify` skips a file whose modification time still equals the one
     // recorded when it was read. Filesystem timestamps are coarse, so a test
     // that writes its edit in the same tick as this snapshot leaves a file
-    // that looks unchanged, and the test then fails now and then with "no
-    // change detected" for an edit that is plainly there. Running the tests
-    // in parallel makes that more likely, because the write follows sooner.
+    // that looks unchanged. The test then fails now and then, for an edit
+    // that is plainly there, because `classify` reports no change. Running
+    // the tests in parallel makes that more likely, because the write follows
+    // sooner.
     //
-    // Production is unaffected: a missed edit leaves the change pending and
-    // the normal reload picks it up. Only a test that asserts on
-    // classification itself can see the problem, so the wait lives here once
-    // for every session a test builds, rather than in each test.
+    // Production is unaffected: when the fast path reports no change, the
+    // host falls back to a normal reload, which reads the edit from source.
+    // Only a test that asserts on classification itself can see the problem,
+    // so the wait lives here once for every session a test builds, rather
+    // than in each test.
     std::thread::sleep(std::time::Duration::from_millis(20));
     session
 }
@@ -214,7 +216,8 @@ fn session_over(directory: &Path, source_text: &str) -> HotPatchSession {
 // =============================================================================
 
 /// A fan-out that reaches no copy reports an error instead of succeeding,
-/// and the refusal leaves the loaded patch image in the graveyard.
+/// and the refusal leaves the loaded patch image in the graveyard (the list
+/// of patch images kept loaded for the life of the process).
 ///
 /// That is what stops a refusal from unmapping an image another artifact
 /// may already jump into.
@@ -248,9 +251,9 @@ fn a_fan_out_that_reaches_nothing_keeps_the_patch_image_owned() {
 ///
 /// `Ok(false)` means the image was asked and does not carry the crate, and
 /// every caller skips those images. An image that cannot be asked must not
-/// be folded into that answer: a copy would keep running old code while the
-/// console reported a successful install, so the error instead makes the
-/// caller reload.
+/// be counted as one of them: its copies would keep running the old code
+/// while the console reported a successful install, so the call fails and
+/// the caller reloads instead.
 #[test]
 fn patch_without_its_resolver_export_is_an_error() {
     let library = unrelated_system_library();
@@ -317,8 +320,9 @@ fn generated_source_namespaces_the_entry_and_the_export() {
     assert!(generated_source.contains("use project::*;"));
     // The function is copied verbatim, body included.
     assert!(generated_source.contains("fn movement(value: i32) -> i32 { value * 2 }"));
-    // The source carries attributes, with exactly one `name` override: the
-    // original attribute must not be duplicated next to the generated one.
+    // The generated source still carries an attribute, and exactly one `name`
+    // override: the original attribute must not be duplicated next to the
+    // generated one.
     assert!(generated_source.contains("#["));
     assert_eq!(generated_source.matches("pill_hot(name").count(), 1);
 }
@@ -352,9 +356,10 @@ fn a_plain_function_keeps_its_own_attribute() {
 
 /// An import the copied body never names is left out of the generated source.
 ///
-/// The patch compiles as its own crate, where a path into a module of the
-/// changed file resolves nothing. Carrying an import the body does not need
-/// fails a patch whose body is otherwise perfectly patchable.
+/// The patch is compiled as its own crate, so a module path that only exists
+/// in the changed file points at nothing there. Keeping an import the body
+/// does not use makes that compile fail, even though the body itself would
+/// patch fine.
 #[test]
 fn an_import_the_body_never_names_is_left_out() {
     let directory = ScratchDirectory::new("generate_unused_import");
@@ -421,11 +426,11 @@ fn classify_reports_the_plain_function_kind() {
     let directory = ScratchDirectory::new("classify_plain");
     let mut session = session_over(&directory, PLAIN_SOURCE);
 
-    let edited = PLAIN_SOURCE.replace("133.0", "999.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+    let edited_source = PLAIN_SOURCE.replace("133.0", "999.0");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
-    let classified = session.classify().expect("body-only edit must be accepted");
-    let edit = classified.expect("a change must be reported");
+    let classification = session.classify().expect("body-only edit must be accepted");
+    let edit = classification.expect("a change must be reported");
     assert_eq!(edit.declarations.len(), 1, "one body changed");
     assert_eq!(edit.declarations[0].name, "get_color_a");
     assert_eq!(
@@ -467,9 +472,9 @@ fn qualified_names_follow_the_source_tree() {
 /// The name a method is registered under includes its type, because the
 /// build script can read the `impl` block when it records the name.
 ///
-/// The host has to ask for that same name: `pill_test::mirror::Counter::value_as_u64`,
-/// not `pill_test::mirror::value_as_u64`. The bare form finds no method at all, and the
-/// refusal then blames the build script.
+/// The host therefore has to ask for `pill_test::mirror::Counter::value_as_u64`,
+/// not `pill_test::mirror::value_as_u64`. The bare form finds no method at
+/// all, and the failure then points at the build script instead of the name.
 #[test]
 fn a_method_is_named_through_its_type() {
     let directory = ScratchDirectory::new("method_naming");
@@ -531,13 +536,13 @@ fn a_trait_method_is_named_through_its_trait() {
         "project::spline::<Spline as Default>::default"
     );
 
-    // And the inherent method of the same name stays a different key.
-    let inherent = source::HotFunction {
+    // The inherent method of the same name keeps its own, different key.
+    let inherent_method = source::HotFunction {
         trait_name: None,
         ..via_trait
     };
     assert_eq!(
-        session.qualified_name(&directory.join("lib.rs"), &inherent),
+        session.qualified_name(&directory.join("lib.rs"), &inherent_method),
         "project::Spline::default"
     );
 
@@ -576,7 +581,7 @@ fn size(&self) -> u32 { 1 }\n}\n";
 ///
 /// `fn default() -> Self` has no receiver to carry, so the generated patch
 /// would emit the body at the top level, where `Self` cannot be named. That
-/// compile would fail and cost a patch failure plus a full reload. The
+/// compile would fail the patch and then fall back to a full reload. The
 /// refusal names the trait and the type, so the reader knows which `impl`
 /// block was meant.
 #[test]
@@ -700,10 +705,11 @@ fn a_slot_lookup_omits_the_type_the_macro_cannot_see() {
 
 /// Two sessions must never generate the same patch artifact name.
 ///
-/// Every session counts its generations from one and patch libraries are
-/// never unloaded, so a shared name means the first patch of a second module
-/// tries to write a `.dll` the first module still has mapped. Windows
-/// refuses, and that module can never be patched again in that session.
+/// Each session numbers its patches from one and never unloads a patch
+/// library, so a name that ignored the package would repeat across modules.
+/// The second session would then try to write a `.dll` that the first one
+/// still has mapped. Windows refuses that write, so the patch fails and the
+/// host reloads instead.
 #[test]
 fn patch_artifact_names_do_not_collide_across_sessions() {
     let test_module_directory = ScratchDirectory::new("names_first");
@@ -736,11 +742,12 @@ fn patch_artifact_names_do_not_collide_across_sessions() {
 /// An untouched file is not re-read, so classification takes time in
 /// proportion to the edit rather than to the size of the crate.
 ///
-/// The gate compares the file's modification time with the one recorded when
-/// it was read, filesystem time against filesystem time. Comparing against
-/// `SystemTime::now()` is not sound on Windows: file times come from the
-/// coarse system clock and can lag the clock, so a file written just after a
-/// snapshot can report an earlier time and every classification would miss.
+/// The check compares the file's modification time with the one recorded
+/// when it was read, so both are file timestamps. Comparing against
+/// `SystemTime::now()` would not be sound on Windows: file times come from
+/// the coarse system clock and can lag the clock, so a file written just
+/// after a snapshot can report an earlier time. The check would then read
+/// the edit as no change, every time.
 #[test]
 fn an_untouched_file_is_not_re_read() {
     let directory = ScratchDirectory::new("classify_mtime_gate");
@@ -755,12 +762,12 @@ fn an_untouched_file_is_not_re_read() {
         "the snapshot must record when it was read"
     );
 
-    // The snapshot's recorded contents are then replaced with a different set
-    // of functions, without touching the file. Nothing on disk changed, so the
-    // gate must skip the file. If it does not, the re-read finds a renamed
+    // Replace the snapshot's recorded contents with a different set of
+    // functions, without touching the file. Nothing on disk changed, so the
+    // check must skip the file. If it does not, the re-read finds a renamed
     // function and refuses the whole classification, which makes the skip
     // visible instead of merely asserted. The recorded time is kept, so the
-    // gate still sees the file as unchanged; only the contents disagree.
+    // check still sees the file as unchanged; only the contents disagree.
     let recorded_modification_time = session.snapshots[&untouched_path].modified;
     session.snapshots.insert(
         untouched_path.clone(),
@@ -772,8 +779,8 @@ fn an_untouched_file_is_not_re_read() {
 
     // Only the edited file is re-read, so classification succeeds and names
     // it.
-    let edited = HOT_SOURCE.replace("value * SPEED", "value * SPEED * 3.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+    let edited_source = HOT_SOURCE.replace("value * SPEED", "value * SPEED * 3.0");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
     let edit = session
         .classify()
@@ -782,7 +789,8 @@ fn an_untouched_file_is_not_re_read() {
     assert_eq!(edit.path.file_name().unwrap(), "lib.rs");
     assert_eq!(edit.declarations[0].name, "movement");
 
-    // And the stale snapshot is still there: proof the file was never read.
+    // The stale snapshot is still there, which proves the file was never
+    // re-read.
     assert!(
         session.snapshots[&untouched_path]
             .contents
@@ -803,8 +811,8 @@ fn a_touched_file_is_re_read() {
     // Wait past the filesystem's timestamp granularity, so the write is
     // guaranteed to get a different modification time.
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let edited = PLAIN_SOURCE.replace("133.0", "144.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+    let edited_source = PLAIN_SOURCE.replace("133.0", "144.0");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
     let edit = session
         .classify()
@@ -820,10 +828,10 @@ fn a_touched_file_is_re_read() {
 /// it read.
 ///
 /// The pair is what `activate_attempt` stores as the new snapshot. Reading
-/// the file's time again after installing the patch would pair older
+/// the file's time again after installing the patch would pair the old
 /// contents with a newer time, and a save made during the compile would be
-/// recorded as already delivered and then skipped by the modification-time
-/// gate.
+/// recorded as already delivered and skipped by the modification-time
+/// check.
 #[test]
 fn classify_returns_the_time_of_the_contents_it_read() {
     let directory = ScratchDirectory::new("classify_modified_pair");
@@ -832,8 +840,8 @@ fn classify_returns_the_time_of_the_contents_it_read() {
     // The same coarse-timestamp guard as the other re-read tests: a write
     // that happens in the recorded tick would look unchanged.
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let edited = PLAIN_SOURCE.replace("133.0", "144.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+    let edited_source = PLAIN_SOURCE.replace("133.0", "144.0");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
     let edit = session
         .classify()
@@ -873,7 +881,7 @@ fn classify_returns_the_time_of_the_contents_it_read() {
 ///
 /// Without this the compile fails with `error[E0463]: can't find crate for
 /// <the crate being patched>` once cargo has rebuilt the crate against newer
-/// dependencies - a message that names the wrong crate entirely.
+/// dependencies, and that message names the wrong crate.
 #[test]
 fn a_stale_staged_rlib_is_refreshed_before_compiling() {
     let directory = ScratchDirectory::new("restage_rlib");
@@ -904,10 +912,10 @@ fn a_stale_staged_rlib_is_refreshed_before_compiling() {
 
 /// A staged copy that is already current is left as it is.
 ///
-/// The staged file has the same length and a later modification time than
-/// cargo's output, which is the pair `staged_copy_is_current` compares. The
-/// contents are equal either way, so the assertion checks that the refresh
-/// leaves the file in place.
+/// The staged file has the same length as cargo's output and a later
+/// modification time, which is what `staged_copy_is_current` compares. The
+/// contents are identical either way, so the assertion can only show that
+/// the refresh leaves the file alone.
 #[test]
 fn a_current_staged_rlib_is_left_alone() {
     let directory = ScratchDirectory::new("restage_current");
@@ -955,11 +963,11 @@ fn classify_accepts_a_body_only_edit() {
     let directory = ScratchDirectory::new("classify_accepts");
     let mut session = session_over(&directory, HOT_SOURCE);
 
-    let edited = HOT_SOURCE.replace("value * SPEED", "value * SPEED * 2.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+    let edited_source = HOT_SOURCE.replace("value * SPEED", "value * SPEED * 2.0");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
-    let classified = session.classify().expect("body-only edit must be accepted");
-    let edit = classified.expect("a change must be reported");
+    let classification = session.classify().expect("body-only edit must be accepted");
+    let edit = classification.expect("a change must be reported");
     assert_eq!(edit.declarations.len(), 1, "one body changed");
     assert_eq!(edit.declarations[0].name, "movement");
     assert_eq!(edit.declarations[0].kind, source::HotFunctionKind::System);
@@ -980,11 +988,12 @@ fn classify_reports_no_change_when_nothing_moved() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// Everything outside an annotated body is refused, with a reason.
+/// A change outside a function body is refused, with a reason.
 ///
 /// A patch replaces function bodies only, so a changed constant, signature or
-/// import is invisible to it: the patch compiles against the code the running
-/// world was built with.
+/// import cannot be delivered this way. The patch compiles against the code
+/// the running world was built with, which is what makes those changes
+/// impossible to patch in.
 #[test]
 fn classify_refuses_everything_outside_a_hot_body() {
     let edit_cases: &[(&str, &str, &str)] = &[
@@ -1007,9 +1016,12 @@ fn classify_refuses_everything_outside_a_hot_body() {
         let _ = std::fs::remove_dir_all(&directory);
         let mut session = session_over(&directory, HOT_SOURCE);
 
-        let edited = HOT_SOURCE.replace(from_text, to_text);
-        assert_ne!(edited, HOT_SOURCE, "{label}: the fixture edit must apply");
-        std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+        let edited_source = HOT_SOURCE.replace(from_text, to_text);
+        assert_ne!(
+            edited_source, HOT_SOURCE,
+            "{label}: the fixture edit must apply"
+        );
+        std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
         let refusal = session.classify().expect_err(&format!(
             "{label}: a change outside a hot body must be refused"
@@ -1042,9 +1054,13 @@ fn a_reload_resyncs_the_baseline_so_later_body_edits_still_patch() {
 
     // Step 1: an edit the fast path must refuse. In the host this falls
     // back to a full reload, which leaves the file running as written.
-    let after_reload = HOT_SOURCE.replace("const SPEED: f32 = 1.0;", "const SPEED: f32 = 2.0;");
-    assert_ne!(after_reload, HOT_SOURCE, "the fixture edit must apply");
-    std::fs::write(directory.join("lib.rs"), &after_reload).expect("write the refused edit");
+    let source_after_reload =
+        HOT_SOURCE.replace("const SPEED: f32 = 1.0;", "const SPEED: f32 = 2.0;");
+    assert_ne!(
+        source_after_reload, HOT_SOURCE,
+        "the fixture edit must apply"
+    );
+    std::fs::write(directory.join("lib.rs"), &source_after_reload).expect("write the refused edit");
     let refusal = session
         .classify()
         .expect_err("a constant change must be refused");
@@ -1061,16 +1077,19 @@ fn a_reload_resyncs_the_baseline_so_later_body_edits_still_patch() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     // Step 3: a clean body-only edit on top must now be patchable.
-    let body_edited = after_reload.replace("value * SPEED", "value * SPEED + 1.0");
-    assert_ne!(body_edited, after_reload, "the body edit must apply");
-    std::fs::write(directory.join("lib.rs"), &body_edited).expect("write the body edit");
+    let body_edited_source = source_after_reload.replace("value * SPEED", "value * SPEED + 1.0");
+    assert_ne!(
+        body_edited_source, source_after_reload,
+        "the body edit must apply"
+    );
+    std::fs::write(directory.join("lib.rs"), &body_edited_source).expect("write the body edit");
 
-    let classified = session
+    let classification = session
         .classify()
         .expect("a body-only edit after a reload must not be refused")
         .expect("the changed body must be detected");
     assert!(
-        classified
+        classification
             .declarations
             .iter()
             .any(|declaration| declaration.name == "movement"),
@@ -1090,10 +1109,10 @@ fn classify_reports_every_changed_body() {
     let directory = ScratchDirectory::new("classify_two_bodies");
     let mut session = session_over(&directory, TWO_HOT_SOURCE);
 
-    let edited = TWO_HOT_SOURCE
+    let edited_source = TWO_HOT_SOURCE
         .replace("value * SPEED", "value * SPEED * 2.0")
         .replace("value - 1.0", "value - 9.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
     let edit = session
         .classify()
@@ -1116,9 +1135,9 @@ fn classify_reports_every_changed_body() {
 /// Stage timings add up across the bodies of one save.
 ///
 /// `install_body` runs once per changed body with the same accumulator, so
-/// the total it reports covers all of them. Writing instead of adding would
-/// make the breakdown describe the last body alone, which is exactly the case
-/// being diagnosed in a slow multi-body save.
+/// the total it reports covers all of them. Writing over the accumulator
+/// instead of adding to it would make the breakdown describe the last body
+/// alone, which hides what makes a multi-body save slow.
 #[test]
 fn stage_timings_accumulate_across_bodies() {
     let mut accumulated_stages = PatchStages {
@@ -1171,9 +1190,9 @@ fn classify_refuses_two_changed_files() {
     // unchanged and `classify` skips the file.
     std::thread::sleep(std::time::Duration::from_millis(20));
 
-    let edited = HOT_SOURCE.replace("value * SPEED", "value * SPEED * 2.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
-    std::fs::write(directory.join("other.rs"), &edited).expect("write second edit");
+    let edited_source = HOT_SOURCE.replace("value * SPEED", "value * SPEED * 2.0");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
+    std::fs::write(directory.join("other.rs"), &edited_source).expect("write second edit");
 
     let refusal = session.classify().expect_err("two files must be refused");
     assert_eq!(
@@ -1186,17 +1205,17 @@ fn classify_refuses_two_changed_files() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// Two addressable declarations sharing a bare name are refused rather
-/// than patched by guesswork: the classifier's declaration map keeps the
-/// last one while body scanning keeps the first, so the body installed
-/// and the address it replaces would belong to different functions.
+/// Two addressable declarations sharing a bare name are refused instead of
+/// guessed at. The classifier's declaration map keeps the last one, while
+/// body scanning keeps the first, so the body installed and the address it
+/// replaces would belong to different functions.
 #[test]
 fn duplicate_bare_names_are_refused() {
     let directory = ScratchDirectory::new("classify_duplicate_names");
     let mut session = session_over(&directory, DUPLICATE_NAME_SOURCE);
 
-    let edited = DUPLICATE_NAME_SOURCE.replace("self.value * 1.0", "self.value * 9.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+    let edited_source = DUPLICATE_NAME_SOURCE.replace("self.value * 1.0", "self.value * 9.0");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
     let refusal = session
         .classify()
@@ -1243,7 +1262,7 @@ fn classify_refuses_a_new_source_file() {
 /// unknown function refuses instead of writing nowhere. This test pins the
 /// state itself; the refusal is covered by the reload tests below.
 #[test]
-fn rollback_refuses_an_unknown_function() {
+fn an_unpatched_function_has_no_generation_or_history() {
     let directory = ScratchDirectory::new("rollback_unknown");
     let session = session_over(&directory, HOT_SOURCE);
 
@@ -1256,10 +1275,10 @@ fn rollback_refuses_an_unknown_function() {
 /// A prologue generation a reload has invalidated says so, rather than
 /// failing as though the crate were never loaded.
 ///
-/// Dropping the addresses is what keeps a rollback from writing into a
-/// retired image, but it also makes the generation indistinguishable from a
-/// slot-delivered one - and the slot route then refuses for a reason that is
-/// not what went wrong. This pins the message a developer actually reads.
+/// Dropping the addresses keeps a rollback from writing into a retired
+/// image, but it also makes the generation indistinguishable from one
+/// delivered through a slot, and the slot route then refuses for the wrong
+/// reason. This pins the message a developer actually reads.
 #[test]
 fn a_prologue_generation_a_reload_invalidated_says_so() {
     let directory = ScratchDirectory::new("rollback_dropped_history");
@@ -1294,8 +1313,8 @@ fn a_prologue_generation_a_reload_invalidated_says_so() {
 
     // Patching the same function again makes generation 1 reachable for a
     // rollback: the reload cleared the active entry, and the new generation
-    // puts one back. The refusal is for the sequence edit, reload, edit, then
-    // ask for the generation from before.
+    // puts one back. The case under test is the sequence edit, reload, edit,
+    // then ask to roll back to the generation from before.
     session.generations.push(Generation {
         function: "project::ordinary".to_string(),
         number: 2,
@@ -1328,12 +1347,12 @@ fn a_prologue_generation_a_reload_invalidated_says_so() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-/// A reload clears the active generation of slot-delivered history too.
+/// A reload clears the active generation of a slot-delivered patch too.
 ///
 /// The rebuilt artifact re-creates the slot with its own body, so a
-/// generation that was live before the reload is not running any more -
-/// and a rollback that trusted the stale entry would install a body from
-/// the previous revision into the fresh artifact.
+/// generation that was live before the reload is not running any more - and a
+/// rollback that trusted the stale entry would install a body from the
+/// previous revision into the fresh artifact.
 #[test]
 fn a_reload_forgets_slot_generations() {
     let directory = ScratchDirectory::new("reload_forgets_slots");
@@ -1436,8 +1455,8 @@ fn classify_reports_whichever_body_changed() {
     let directory = ScratchDirectory::new("classify_other_body");
     let mut session = session_over(&directory, HOT_SOURCE);
 
-    let edited = HOT_SOURCE.replace("value + 1.0", "value + 9.0");
-    std::fs::write(directory.join("lib.rs"), &edited).expect("write edit");
+    let edited_source = HOT_SOURCE.replace("value + 1.0", "value + 9.0");
+    std::fs::write(directory.join("lib.rs"), &edited_source).expect("write edit");
 
     let edit = session
         .classify()

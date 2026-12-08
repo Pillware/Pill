@@ -37,26 +37,26 @@
 //! That substitution is sound because a reference to any zero-sized type is a
 //! single non-null pointer-sized value, and the callee never reads it.
 //!
-//! It is an ABI assumption rather than a guarantee Rust makes, so
-//! [`verify_abi`] lets a host check it once at startup: a toolchain or target
-//! that breaks it fails loudly at initialization instead of silently corrupting
-//! a system's arguments at runtime.
+//! This is an assumption about the ABI, not a guarantee Rust makes. So
+//! [`verify_abi`] lets a host check it once at startup. A toolchain or target
+//! that breaks the assumption then fails loudly at initialization, instead of
+//! quietly corrupting a system's arguments at runtime.
 //!
 //! ## Feature gating
 //!
 //! The dispatch behavior is gated behind the `development` feature, but
-//! [`HotPatchRegistry`] is a field on [`Engine`](crate::Engine)
-//! **unconditionally**: gating it would change `Engine`'s layout between
-//! feature configurations, and a module built with the other configuration
-//! reconstructs `&mut Engine` from a raw pointer, making a layout difference
-//! memory corruption rather than a compile error. The same reasoning is why
-//! `rendering` is mirrored into every module build.
+//! [`HotPatchRegistry`] is a field on [`Engine`](crate::Engine) in **every**
+//! build. Gating it would change `Engine`'s layout when the feature is off, and
+//! a module built without the feature rebuilds `&mut Engine` from a raw
+//! pointer. The layout difference would then corrupt memory instead of failing
+//! to compile. The same reasoning is why `rendering` is mirrored into every
+//! module build.
 
 // Standard library
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 // Current crate
 use crate::system::{SystemParam, SystemParamFunction};
@@ -156,8 +156,9 @@ pub fn record_success(function: &str) {
 /// The payload comes from another artifact's copy of `std`, so only the two
 /// shapes `panic!` produces are read: `&'static str` and `String`. Any other
 /// payload still counts as a panic and is recorded as `non-string panic
-/// payload`. Recording it here keeps attribution in one place: the dispatcher
-/// knows the function's name, and the host only reads the reports.
+/// payload`. The report is built here so that one place decides which function
+/// panicked: the dispatcher knows the function's name, and the host only reads
+/// the reports.
 pub fn panic_into_failure(name: &str, payload: Box<dyn Any + Send>) -> crate::error::SystemError {
     let message = payload
         .downcast_ref::<&'static str>()
@@ -253,7 +254,10 @@ pub struct HotSlot {
     /// `fn(&mut F, Input) -> F::Output`.
     current: AtomicUsize,
     /// Signature identity of the system this slot was created for.
-    signature_hash: AtomicU64,
+    ///
+    /// A `RwLock` rather than an atomic because the device build has no 64-bit
+    /// atomics: the hash keeps all 64 bits, and a lock is the price of that.
+    signature_hash: RwLock<u64>,
     /// The implementation recorded at registration, kept so a rollback can
     /// return to the code the registering artifact was built with.
     ///
@@ -268,7 +272,7 @@ impl HotSlot {
     pub fn new() -> Self {
         Self {
             current: AtomicUsize::new(0),
-            signature_hash: AtomicU64::new(0),
+            signature_hash: RwLock::new(0),
             original: AtomicUsize::new(0),
         }
     }
@@ -280,7 +284,10 @@ impl HotSlot {
     /// concrete `F` and `Input` are known.
     pub fn initialize(&self, address: usize, signature_hash: u64) {
         self.current.store(address, Ordering::Release);
-        self.signature_hash.store(signature_hash, Ordering::Release);
+        *self
+            .signature_hash
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = signature_hash;
         // Stored unconditionally, not only when empty: a reload builds a fresh
         // slot for the new artifact, and its baseline is that artifact's code.
         self.original.store(address, Ordering::Release);
@@ -309,7 +316,10 @@ impl HotSlot {
 
     /// Signature identity this slot was registered with.
     pub fn signature_hash(&self) -> u64 {
-        self.signature_hash.load(Ordering::Acquire)
+        *self
+            .signature_hash
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Replaces the implementation, refusing a replacement whose signature
@@ -332,7 +342,10 @@ impl HotSlot {
                 name: name.to_string(),
             });
         }
-        let expected = self.signature_hash.load(Ordering::Acquire);
+        let expected = *self
+            .signature_hash
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if expected != signature_hash {
             return Err(HotPatchError::SignatureMismatch {
                 name: name.to_string(),
@@ -406,7 +419,8 @@ impl HotPatchRegistry {
         self.slots.keys().map(|name| name.as_str())
     }
 
-    /// How many systems are hot-patchable.
+    /// How many names hot-patchable systems are registered under: one per
+    /// system, plus one per function path that differs from its display name.
     pub fn len(&self) -> usize {
         self.slots.len()
     }
@@ -429,9 +443,8 @@ impl HotPatchRegistry {
 /// loop.
 ///
 /// Type names are used rather than [`TypeId`](std::any::TypeId) because a patch
-/// is a separately compiled artifact: it must be able to compute the same
-/// value from the same source text, and `type_name` is what both sides can
-/// agree on.
+/// is a separately compiled artifact. It has to compute the same value from the
+/// same source text, and `type_name` is something both sides can agree on.
 pub fn signature_hash<F, Input>() -> u64
 where
     F: SystemParamFunction<Input>,
@@ -460,8 +473,8 @@ where
 /// The fully qualified path of a system function, as `#[pill_hot]` names it.
 ///
 /// A function-item type's name is its path, such as `project::physics_system`.
-/// That is the same text the attribute builds from `module_path!() + "::" + fn
-/// name`, which lets the host patch a system by its real path even though
+/// The attribute builds the same text from `module_path!() + "::" + fn name`.
+/// So the host can patch a system by its real path, even though
 /// [`Engine::register_system`](crate::Engine::register_system) also records a
 /// separate, arbitrary display name (`"ball_physics"`).
 ///
@@ -480,8 +493,8 @@ pub fn function_path<F>() -> Option<String> {
 
 /// Address of the entry point for a locally compiled system function.
 ///
-/// This is the address [`HotSlot::install`] expects. A real patch resolves the
-/// same kind of address from a freshly compiled library's exports instead; this
+/// This is the address [`HotSlot::install`] expects. A real patch instead finds
+/// the same kind of address in a freshly compiled library's exports. This
 /// helper covers the in-process case, which is what tests and any statically
 /// linked replacement need.
 pub fn local_implementation_address<F, Input>(_function: &F) -> usize
@@ -524,9 +537,9 @@ impl PlainSlot {
 
     /// The address to call: the installed replacement, or `original`.
     ///
-    /// `Relaxed` would be enough on x86-64, but the acquire pairs with
-    /// `install`'s release so a freshly loaded patch's code is visible to
-    /// whichever thread calls next on weaker orderings too.
+    /// `Relaxed` would be enough on x86-64. The acquire pairs with `install`'s
+    /// release, so on weaker orderings the next calling thread still sees a
+    /// freshly loaded patch's code.
     #[inline]
     pub fn current_or(&self, original: usize) -> usize {
         match self.current.load(Ordering::Acquire) {
@@ -542,9 +555,10 @@ impl PlainSlot {
 
     /// The installed replacement, or zero when the slot has never been filled.
     ///
-    /// Callers that own their fallback inline - a dispatcher generated around a
-    /// method body, which has no separate implementation to name - branch on
-    /// this rather than passing an address to [`Self::current_or`].
+    /// Some callers have no separate implementation to fall back to - a
+    /// dispatcher generated around a method body, for example. They check this
+    /// and use their own inline body, instead of passing an address to
+    /// [`Self::current_or`].
     #[inline]
     pub fn installed(&self) -> usize {
         self.current.load(Ordering::Acquire)
@@ -596,18 +610,18 @@ const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 /// but nothing enforces the rule if it is only written down. Recording the
 /// thread makes it checkable: a second thread that attempts a patch is refused
 /// instead of racing the first.
-static PATCHING_THREAD_TOKEN: AtomicU64 = AtomicU64::new(0);
+static PATCHING_THREAD_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
 /// A numeric identity for the current thread.
 ///
 /// `ThreadId` has no stable integer form on stable Rust, so the address of a
 /// thread-local is used instead. It is different for each thread and stays the
 /// same within one.
-fn current_thread_token() -> u64 {
+fn current_thread_token() -> usize {
     thread_local! {
-        static MARKER: u8 = const { 0 };
+        static THREAD_TOKEN_MARKER: u8 = const { 0 };
     }
-    MARKER.with(|marker| marker as *const u8 as u64)
+    THREAD_TOKEN_MARKER.with(|marker| marker as *const u8 as usize)
 }
 
 /// Declares the calling thread the only one permitted to rewrite live code.
@@ -646,8 +660,8 @@ fn check_patching_thread() -> Result<(), String> {
 /// One entry in the x86-64 exception directory: a function's exact extent.
 ///
 /// Windows requires every function that touches the stack to publish one of
-/// these so the unwinder can walk it, which makes the table an authoritative
-/// map of where each function begins and ends - no disassembler needed.
+/// these, so the unwinder can walk it. That makes the table a reliable map of
+/// where each function begins and ends, with no disassembler needed.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[repr(C)]
 struct RuntimeFunction {
@@ -659,7 +673,8 @@ struct RuntimeFunction {
     _unwind_data: u32,
 }
 
-// The Win32 calls that make a page writable and find a function's extent.
+// The Win32 calls that make a page writable, flush the instruction cache and
+// find a function's extent.
 #[cfg(all(windows, target_arch = "x86_64"))]
 extern "system" {
     fn VirtualProtect(
@@ -686,16 +701,14 @@ extern "system" {
 /// The answer is read from the running image's exception directory, so it is
 /// the linker's own record rather than a guess. The result is `None` when the
 /// address has no entry, which is the case for a leaf function small enough
-/// that Windows allows it to omit its unwind data. Those are exactly the
-/// functions too short to overwrite safely, so a missing entry means "refuse",
-/// never "assume it is long enough".
+/// that Windows allows it to omit its unwind data. A function with no entry has
+/// no length this code can check, so a missing entry means "refuse", never
+/// "assume it is long enough".
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn function_extent(address: usize) -> Option<(usize, usize)> {
     let mut image_base: u64 = 0;
-    // SAFETY: `RtlLookupFunctionEntry` reads the loaded image's exception
-    // directory for an arbitrary address and reports a null entry when it finds
-    // none. `image_base` is a writable local, and passing a null history table
-    // asks for no caching.
+    // SAFETY: the call only reads the image's exception directory and writes the
+    // base into the `image_base` local; a null history table asks for no caching.
     let function_entry =
         unsafe { RtlLookupFunctionEntry(address as u64, &mut image_base, core::ptr::null_mut()) };
     if function_entry.is_null() {
@@ -703,9 +716,9 @@ pub fn function_extent(address: usize) -> Option<(usize, usize)> {
     }
     // SAFETY: the pointer is non-null and points into the image's static
     // exception directory, which stays mapped for as long as the module is.
-    let function_entry = unsafe { &*function_entry };
-    let begin = image_base as usize + function_entry.begin_address as usize;
-    let end = image_base as usize + function_entry.end_address as usize;
+    let function_record = unsafe { &*function_entry };
+    let begin = image_base as usize + function_record.begin_address as usize;
+    let end = image_base as usize + function_record.end_address as usize;
     if end <= begin {
         return None;
     }
@@ -781,7 +794,7 @@ pub unsafe fn patch_prologue(target: usize, replacement: usize) -> Result<Vec<u8
 
     // SAFETY: `target` is a function entry inside a mapped image, as the extent
     // check above established, so the page exists and can be made writable.
-    let protection_changed = unsafe {
+    let protection_change_result = unsafe {
         VirtualProtect(
             target_pointer as *mut core::ffi::c_void,
             ABSOLUTE_JUMP_LENGTH,
@@ -789,7 +802,7 @@ pub unsafe fn patch_prologue(target: usize, replacement: usize) -> Result<Vec<u8
             &mut previous_protection,
         )
     };
-    if protection_changed == 0 {
+    if protection_change_result == 0 {
         return Err("VirtualProtect refused to make the page writable".to_string());
     }
 
@@ -907,7 +920,7 @@ pub unsafe fn restore_prologue(target: usize, original: &[u8]) -> Result<(), Str
     let mut previous_protection: u32 = 0;
     // SAFETY: `target` is a mapped function entry, as the extent check above
     // established, and making its page writable is what this function does.
-    let protection_changed = unsafe {
+    let protection_change_result = unsafe {
         VirtualProtect(
             target_pointer as *mut core::ffi::c_void,
             original.len(),
@@ -915,7 +928,7 @@ pub unsafe fn restore_prologue(target: usize, original: &[u8]) -> Result<(), Str
             &mut previous_protection,
         )
     };
-    if protection_changed == 0 {
+    if protection_change_result == 0 {
         return Err("VirtualProtect refused to make the page writable".to_string());
     }
     // SAFETY: the page is writable and the length matches the saved slice.
@@ -941,10 +954,10 @@ pub unsafe fn restore_prologue(target: usize, original: &[u8]) -> Result<(), Str
 // Prologue patching (other targets)
 // =============================================================================
 //
-// The implementation above is Windows x86-64 only: it writes an absolute jump
-// by hand and reads the exception directory through `RtlLookupFunctionEntry`,
-// and neither has a portable equivalent. Every other target gets the stubs
-// below.
+// The implementation above is Windows x86-64 only. It writes the jump
+// instruction bytes itself and reads the exception directory through
+// `RtlLookupFunctionEntry`, and neither has a portable equivalent. Every other
+// target gets the stubs below.
 //
 // The stubs return an error instead of pretending to patch. Everything that
 // does not depend on rewriting live code - the dispatch slots, the registries,
@@ -1005,14 +1018,14 @@ pub unsafe fn restore_prologue(_target: usize, _original: &[u8]) -> Result<(), S
 /// Verifies that a `&mut ZST` parameter can be received as `&mut ()`.
 ///
 /// This is the one platform assumption the dispatch slot rests on. Both are
-/// references to zero-sized types, so both are a single non-null pointer-sized
-/// argument, and every ABI the engine targets passes them identically - but
-/// that is an observation, not a guarantee Rust makes.
+/// references to zero-sized types (ZSTs), so both are a single non-null
+/// pointer-sized argument. Every ABI the engine targets passes them the same
+/// way, but that is an observation, not a guarantee Rust makes.
 ///
 /// Returns `true` when the arguments arrive intact. A host can call it once at
-/// startup, in debug builds, where a broken assumption must fail straight away
-/// instead of waiting for the first patch: a silent argument shift becomes an
-/// initialization failure.
+/// startup, in debug builds, where a broken assumption has to fail straight
+/// away instead of waiting for the first patch. The check turns a silent shift
+/// in the arguments into an initialization failure.
 pub fn verify_abi() -> bool {
     /// Stands in for a system's zero-sized fn-item type.
     struct ZeroSized;
@@ -1026,11 +1039,9 @@ pub fn verify_abi() -> bool {
     }
 
     let mut zero_sized = ZeroSized;
-    // SAFETY: `receiver` declares its first parameter as `&mut ()` and never
-    // reads it; `&mut ZeroSized` is likewise a non-null pointer-sized value for
-    // a zero-sized type. This call is exactly the substitution under test, and
-    // a mismatched ABI shifts the arguments rather than faulting - which is why
-    // the result is checked instead of merely reaching this line.
+    // SAFETY: `receiver` takes its first parameter as `&mut ()` and never reads
+    // it, and `&mut ZeroSized` is a non-null pointer to a zero-sized type. A wrong
+    // ABI would shift the arguments instead of faulting, so the result is checked.
     let observed = unsafe {
         let call: fn(&mut ZeroSized, u64, u64, u64) -> u64 =
             std::mem::transmute(receiver as *const ());
@@ -1083,9 +1094,9 @@ mod integration_tests {
                     OBSERVED.fetch_add(10, Ordering::SeqCst);
                 }
 
-                /// A patched body that panics on every call. The containment and
-                /// the panic count are what the host's automatic rollback acts
-                /// on.
+                /// A patched body that panics on every call. The recorded
+                /// failure and the panic count are what the host's automatic
+                /// rollback acts on.
                 pub fn panicking() {
                     panic!("patched body panicked");
                 }
@@ -1154,7 +1165,7 @@ mod integration_tests {
         let reports = take_fault_reports();
         assert_eq!(reports.len(), 1, "the third panicking frame must report");
         // The report names the function path the slot was registered under,
-        // which is the identity a host's rollback resolves.
+        // which is the name a host's rollback looks up.
         assert!(
             reports[0].function.ends_with("panicking_patch::original"),
             "reported function: {}",
@@ -1196,7 +1207,7 @@ mod integration_tests {
         use registration_intact as systems;
         let mut engine = sequential_engine();
         engine.register_system("counter", systems::original);
-        let slots_before = engine.hot_patch_registry().len();
+        let slot_entry_count_before = engine.hot_patch_registry().len();
 
         engine
             .hot_patch(
@@ -1208,7 +1219,7 @@ mod integration_tests {
 
         assert_eq!(
             engine.hot_patch_registry().len(),
-            slots_before,
+            slot_entry_count_before,
             "no system was added or removed"
         );
         assert_eq!(engine.is_system_enabled("counter"), Some(true));
@@ -1239,8 +1250,8 @@ mod integration_tests {
         );
     }
 
-    /// A name the registry never saw is refused instead of resolved to
-    /// anything.
+    /// A name the registry never saw is refused instead of being matched to
+    /// something.
     #[test]
     fn patching_an_unregistered_system_is_refused() {
         use unknown_refused as systems;
@@ -1311,12 +1322,12 @@ mod integration_tests {
         assert!(path.is_none(), "a bare fn pointer type has no path");
 
         // Collect the names the engine recorded for this registration.
-        let recorded_names: Vec<String> = engine
+        let recorded_system_names: Vec<String> = engine
             .hot_patch_registry()
             .names()
             .map(|name| name.to_string())
             .collect();
-        let function_path_entry = recorded_names
+        let recorded_function_path = recorded_system_names
             .iter()
             .find(|name| name.ends_with("::original"))
             .expect("the function path must be registered alongside the display name");
@@ -1324,7 +1335,7 @@ mod integration_tests {
         assert!(
             engine
                 .hot_patch_registry()
-                .get(function_path_entry)
+                .get(recorded_function_path)
                 .is_some(),
             "both names must resolve to a slot"
         );
@@ -1415,15 +1426,15 @@ mod integration_tests {
     /// the exception directory; an inlined body has neither.
     #[inline(never)]
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn patch_target(value: u32) -> u32 {
-        value + 1
+    fn patch_target(probe_value: u32) -> u32 {
+        probe_value + 1
     }
 
     /// Its stand-in, with the same call shape.
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[inline(never)]
-    fn patch_replacement(value: u32) -> u32 {
-        value + 1000
+    fn patch_replacement(probe_value: u32) -> u32 {
+        probe_value + 1000
     }
 
     /// The main behaviour: callers of a patched function reach the
@@ -1461,8 +1472,8 @@ mod integration_tests {
     /// A second stand-in, so a function can be patched twice.
     #[inline(never)]
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn patch_second_replacement(value: u32) -> u32 {
-        value + 2000
+    fn patch_second_replacement(probe_value: u32) -> u32 {
+        probe_value + 2000
     }
 
     /// Patching twice and rolling back needs the FIRST generation's saved
@@ -1519,8 +1530,8 @@ mod integration_tests {
     /// Its own target, so the test above cannot disturb the round-trip test.
     #[inline(never)]
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn patch_target_twice(value: u32) -> u32 {
-        value + 1
+    fn patch_target_twice(probe_value: u32) -> u32 {
+        probe_value + 1
     }
 
     /// A restore is refused when the bytes there are not the jump this module
@@ -1556,8 +1567,8 @@ mod integration_tests {
     /// Its own target, so a refused restore cannot disturb the other tests.
     #[inline(never)]
     #[cfg(all(windows, target_arch = "x86_64"))]
-    fn patch_restore_guard(value: u32) -> u32 {
-        value + 2
+    fn patch_restore_guard(probe_value: u32) -> u32 {
+        probe_value + 2
     }
 
     /// An address the exception directory does not describe has no known
@@ -1669,8 +1680,8 @@ mod tests {
 
     /// `Input` must be inferable from the function value alone, with no
     /// turbofish. A concrete function-item type satisfies exactly one arity of
-    /// [`SystemParamFunction`], so the solver has a unique choice - and the
-    /// `#[pill_hot]` macro relies on this, because reconstructing the parameter
+    /// [`SystemParamFunction`], so the compiler has a single candidate to pick.
+    /// The `#[pill_hot]` macro relies on this, because rebuilding the parameter
     /// tuple from syntax would have to strip patterns and guess lifetimes.
     #[test]
     fn input_infers_from_the_function_value_alone() {

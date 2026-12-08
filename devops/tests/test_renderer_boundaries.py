@@ -11,7 +11,7 @@ REQUIREMENTS: Python 3.11+ (standard library only).
 DESCRIPTION
     Each renderer names its data crate in its own manifest:
     `renderer_data = "<crate>"` under `[package.metadata.pill]`. Most are GPU
-    modules; a renderer that draws on the processor (`pill_embedded_renderer`,
+    modules; a renderer that draws on the processor (`pill_software_renderer`,
     which fills an RGB565 framebuffer) follows the same rules and is what rule
     1 keeps off wgpu. Both crates sit in an extension folder under
     `extensions/` - either directly, or inside a group folder, which holds
@@ -107,7 +107,7 @@ GRAPHICS_CRATE = "wgpu"
 
 # Crates outside the renderer split that link the graphics crate by design:
 # `pill_editor` is the egui editor
-# executable, which owns its window and swap chain (plan decisions D8, D19);
+# executable, which owns its window and swap chain;
 # `pill_web_editor` draws the browser editor's UI on wasm. The egui editors
 # also carry `egui-wgpu`, whose name differs from the crate this rule matches,
 # so they need no entry.

@@ -29,6 +29,9 @@
 .gitattributes text eol=lf
 Dockerfile*    text eol=lf
 
+# Git hooks run under `sh`, which refuses a CRLF script.
+devops/hooks/*     text eol=lf
+
 # License texts: the official texts are reproduced byte for byte, so their
 # line endings must not change on checkout.
 /LICENSE                  text eol=lf

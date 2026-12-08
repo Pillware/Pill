@@ -17,16 +17,16 @@
 //! implementation keeps the two answers identical.
 //!
 //! The scanner reads bytes instead of building a syntax tree. Matching braces
-//! over a mask of real-code bytes answers the only two questions asked: where
-//! a function starts and ends, and what changed outside the bodies. A syntax
-//! tree would add a full parse to every save-triggered classification and
-//! would still need byte offsets to copy text unchanged.
+//! over a mask of real-code bytes answers the only two questions this crate
+//! asks: where a function starts and ends, and what changed outside the bodies.
+//! A syntax tree would add a full parse to every save-triggered classification
+//! and would still need byte offsets to copy text unchanged.
 //!
 //! When the scanner cannot identify something with confidence, classification
-//! reports "not body-only" and pays a full module reload rather than risk a
+//! reports "not body-only" and does a full module reload rather than risk a
 //! wrong patch. The crate has no dependencies, because a build script runs
-//! before everything else and every dependency would be paid on every clean
-//! build.
+//! before everything else and every dependency here would be built again on
+//! every clean build.
 
 // Standard library
 use std::collections::{HashMap, HashSet};
@@ -57,15 +57,15 @@ const ABI_ENTRY_POINT_ATTRIBUTES: &[&str] = &["pill_module]", "pill_project]"];
 /// literals are not recognized at all: every byte of one stays code, including
 /// a brace written inside it.
 pub fn code_mask(source: &str) -> Vec<bool> {
-    let bytes = source.as_bytes();
-    let mut mask = vec![true; bytes.len()];
+    let source_bytes = source.as_bytes();
+    let mut mask = vec![true; source_bytes.len()];
     let mut index = 0usize;
 
-    while index < bytes.len() {
-        match bytes[index] {
+    while index < source_bytes.len() {
+        match source_bytes[index] {
             // Line comment: masked to end of line.
-            b'/' if index + 1 < bytes.len() && bytes[index + 1] == b'/' => {
-                while index < bytes.len() && bytes[index] != b'\n' {
+            b'/' if index + 1 < source_bytes.len() && source_bytes[index + 1] == b'/' => {
+                while index < source_bytes.len() && source_bytes[index] != b'\n' {
                     mask[index] = false;
                     index += 1;
                 }
@@ -73,21 +73,27 @@ pub fn code_mask(source: &str) -> Vec<bool> {
             // Block comment: every byte up to the closing `*/` is masked. Rust
             // allows block comments to nest, so a depth counter is used instead
             // of stopping at the first `*/`.
-            b'/' if index + 1 < bytes.len() && bytes[index + 1] == b'*' => {
-                let mut depth = 1usize;
+            b'/' if index + 1 < source_bytes.len() && source_bytes[index + 1] == b'*' => {
+                let mut comment_nesting_depth = 1usize;
                 mask[index] = false;
                 mask[index + 1] = false;
                 index += 2;
-                while index < bytes.len() && depth > 0 {
-                    if index + 1 < bytes.len() && bytes[index] == b'/' && bytes[index + 1] == b'*' {
-                        depth += 1;
+                while index < source_bytes.len() && comment_nesting_depth > 0 {
+                    if index + 1 < source_bytes.len()
+                        && source_bytes[index] == b'/'
+                        && source_bytes[index + 1] == b'*'
+                    {
+                        comment_nesting_depth += 1;
                         mask[index] = false;
                         mask[index + 1] = false;
                         index += 2;
                         continue;
                     }
-                    if index + 1 < bytes.len() && bytes[index] == b'*' && bytes[index + 1] == b'/' {
-                        depth -= 1;
+                    if index + 1 < source_bytes.len()
+                        && source_bytes[index] == b'*'
+                        && source_bytes[index + 1] == b'/'
+                    {
+                        comment_nesting_depth -= 1;
                         mask[index] = false;
                         mask[index + 1] = false;
                         index += 2;
@@ -98,38 +104,42 @@ pub fn code_mask(source: &str) -> Vec<bool> {
                 }
             }
             // String literal, including the raw forms `r"..."` and `r#"..."#`.
-            b'r' if index + 1 < bytes.len()
-                && (bytes[index + 1] == b'"' || bytes[index + 1] == b'#') =>
+            b'r' if index + 1 < source_bytes.len()
+                && (source_bytes[index + 1] == b'"' || source_bytes[index + 1] == b'#') =>
             {
-                let hash_start = index + 1;
-                let mut hashes = 0usize;
-                while hash_start + hashes < bytes.len() && bytes[hash_start + hashes] == b'#' {
-                    hashes += 1;
+                let hash_start_offset = index + 1;
+                let mut hash_count = 0usize;
+                while hash_start_offset + hash_count < source_bytes.len()
+                    && source_bytes[hash_start_offset + hash_count] == b'#'
+                {
+                    hash_count += 1;
                 }
-                if hash_start + hashes >= bytes.len() || bytes[hash_start + hashes] != b'"' {
+                if hash_start_offset + hash_count >= source_bytes.len()
+                    || source_bytes[hash_start_offset + hash_count] != b'"'
+                {
                     // Just an identifier beginning with `r`.
                     index += 1;
                     continue;
                 }
                 mask[index] = false;
-                index = hash_start + hashes + 1;
+                index = hash_start_offset + hash_count + 1;
                 // Scan for the matching `"` followed by the same hash count.
-                while index < bytes.len() {
-                    if bytes[index] == b'"' {
-                        let mut closing = 0usize;
-                        while index + 1 + closing < bytes.len()
-                            && bytes[index + 1 + closing] == b'#'
-                            && closing < hashes
+                while index < source_bytes.len() {
+                    if source_bytes[index] == b'"' {
+                        let mut closing_hash_count = 0usize;
+                        while index + 1 + closing_hash_count < source_bytes.len()
+                            && source_bytes[index + 1 + closing_hash_count] == b'#'
+                            && closing_hash_count < hash_count
                         {
-                            closing += 1;
+                            closing_hash_count += 1;
                         }
-                        if closing == hashes {
-                            for offset in 0..=hashes {
-                                if index + offset < bytes.len() {
+                        if closing_hash_count == hash_count {
+                            for offset in 0..=hash_count {
+                                if index + offset < source_bytes.len() {
                                     mask[index + offset] = false;
                                 }
                             }
-                            index += hashes + 1;
+                            index += hash_count + 1;
                             break;
                         }
                     }
@@ -140,19 +150,19 @@ pub fn code_mask(source: &str) -> Vec<bool> {
             b'"' => {
                 mask[index] = false;
                 index += 1;
-                while index < bytes.len() {
-                    if bytes[index] == b'\\' {
+                while index < source_bytes.len() {
+                    if source_bytes[index] == b'\\' {
                         mask[index] = false;
-                        if index + 1 < bytes.len() {
+                        if index + 1 < source_bytes.len() {
                             mask[index + 1] = false;
                         }
                         index += 2;
                         continue;
                     }
-                    let closing = bytes[index] == b'"';
+                    let is_closing_quote = source_bytes[index] == b'"';
                     mask[index] = false;
                     index += 1;
-                    if closing {
+                    if is_closing_quote {
                         break;
                     }
                 }
@@ -163,17 +173,17 @@ pub fn code_mask(source: &str) -> Vec<bool> {
     mask
 }
 
-/// The matching `}` for the `{` at `open`, searching only real code.
-fn matching_brace(bytes: &[u8], mask: &[bool], open: usize) -> Option<usize> {
-    let mut depth = 1usize;
-    let mut index = open + 1;
-    while index < bytes.len() {
+/// The matching `}` for the `{` at `open_offset`, searching only real code.
+fn matching_brace(source_bytes: &[u8], mask: &[bool], open_offset: usize) -> Option<usize> {
+    let mut brace_depth = 1usize;
+    let mut index = open_offset + 1;
+    while index < source_bytes.len() {
         if mask[index] {
-            match bytes[index] {
-                b'{' => depth += 1,
+            match source_bytes[index] {
+                b'{' => brace_depth += 1,
                 b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
                         return Some(index);
                     }
                 }
@@ -185,9 +195,9 @@ fn matching_brace(bytes: &[u8], mask: &[bool], open: usize) -> Option<usize> {
     None
 }
 
-/// The first real-code `{` at or after `from`.
-fn next_open_brace(bytes: &[u8], mask: &[bool], from: usize) -> Option<usize> {
-    (from..bytes.len()).find(|&index| mask[index] && bytes[index] == b'{')
+/// The first real-code `{` at or after `from_offset`.
+fn next_open_brace(source_bytes: &[u8], mask: &[bool], from_offset: usize) -> Option<usize> {
+    (from_offset..source_bytes.len()).find(|&index| mask[index] && source_bytes[index] == b'{')
 }
 
 // =============================================================================
@@ -201,6 +211,14 @@ pub struct FunctionText {
     pub start: usize,
     /// Byte offset just past the closing brace.
     pub end: usize,
+    /// Byte offset of the body's opening brace.
+    ///
+    /// Only a declaration with a body has this value: a body-less one
+    /// (`fn f();`) has no balanced brace pair, so the scan reports the
+    /// function as absent instead of returning a range. Callers that need the
+    /// brace read it here rather than working it out from the lengths of
+    /// `text` and `body`.
+    pub body_start: usize,
     /// The full declaration, from `fn` through the closing brace.
     pub text: String,
     /// Just the body, braces excluded.
@@ -219,7 +237,7 @@ pub struct FunctionText {
 /// method of the same name stay distinguishable.
 pub fn find_method(
     source: &str,
-    name: &str,
+    function_name: &str,
     self_type: &str,
     trait_name: Option<&str>,
 ) -> Option<FunctionText> {
@@ -230,13 +248,16 @@ pub fn find_method(
 
     // Search only inside the block's body, then translate the offsets back so
     // the caller receives positions in the original source.
-    let (open, close) = block.body_byte_range;
-    let found = find_function(&source[open..=close], name)?;
+    let (open_offset, close_offset) = block.body_byte_range;
+    let found_function = find_function(&source[open_offset..=close_offset], function_name)?;
     Some(FunctionText {
-        start: found.start + open,
-        end: found.end + open,
-        text: found.text,
-        body: found.body,
+        start: found_function.start + open_offset,
+        end: found_function.end + open_offset,
+        // The nested find reports positions inside the block, so its brace
+        // offset moves with the rest.
+        body_start: found_function.body_start + open_offset,
+        text: found_function.text,
+        body: found_function.body,
     })
 }
 
@@ -248,9 +269,9 @@ pub fn find_method(
 /// Returns `None` when the name does not appear as a function declaration, or
 /// when its braces are unbalanced - both of which make the caller fall back to
 /// a full reload rather than guess.
-pub fn find_function(source: &str, name: &str) -> Option<FunctionText> {
+pub fn find_function(source: &str, function_name: &str) -> Option<FunctionText> {
     let mask = code_mask(source);
-    find_function_in(source, &mask, name)
+    find_function_in(source, &mask, function_name)
 }
 
 /// [`find_function`] against a code mask the caller already computed.
@@ -266,47 +287,51 @@ pub fn find_function(source: &str, name: &str) -> Option<FunctionText> {
 /// # Panics
 ///
 /// Panics in a debug build when `mask` and `source` have different lengths.
-pub fn find_function_in(source: &str, mask: &[bool], name: &str) -> Option<FunctionText> {
-    let bytes = source.as_bytes();
+pub fn find_function_in(source: &str, mask: &[bool], function_name: &str) -> Option<FunctionText> {
+    let source_bytes = source.as_bytes();
     debug_assert_eq!(
         mask.len(),
-        bytes.len(),
+        source_bytes.len(),
         "the mask must describe this source"
     );
-    let needle = format!("fn {name}");
+    let needle = format!("fn {function_name}");
     let needle_bytes = needle.as_bytes();
 
-    let mut search = 0usize;
-    while search + needle_bytes.len() <= bytes.len() {
-        let candidate = &bytes[search..search + needle_bytes.len()];
-        let is_code = mask[search..search + needle_bytes.len()]
+    let mut search_offset = 0usize;
+    while search_offset + needle_bytes.len() <= source_bytes.len() {
+        let candidate = &source_bytes[search_offset..search_offset + needle_bytes.len()];
+        let is_code = mask[search_offset..search_offset + needle_bytes.len()]
             .iter()
             .all(|byte_is_code| *byte_is_code);
 
         if candidate == needle_bytes && is_code {
             // The character before must be a boundary, so `fn movement` does not
             // match inside `fn movement_extra`.
-            let preceded_ok = search == 0
+            let preceded_ok = search_offset == 0
                 || matches!(
-                    bytes[search - 1],
+                    source_bytes[search_offset - 1],
                     b'\n' | b'\r' | b'\t' | b' ' | b'}' | b';'
                 );
-            let after = search + needle_bytes.len();
-            let followed_ok = after >= bytes.len()
-                || matches!(bytes[after], b'(' | b' ' | b'<' | b'\n' | b'\r' | b'\t');
+            let needle_end = search_offset + needle_bytes.len();
+            let followed_ok = needle_end >= source_bytes.len()
+                || matches!(
+                    source_bytes[needle_end],
+                    b'(' | b' ' | b'<' | b'\n' | b'\r' | b'\t'
+                );
 
             if preceded_ok && followed_ok {
-                let open = next_open_brace(bytes, mask, after)?;
-                let close = matching_brace(bytes, mask, open)?;
+                let open_offset = next_open_brace(source_bytes, mask, needle_end)?;
+                let close_offset = matching_brace(source_bytes, mask, open_offset)?;
                 return Some(FunctionText {
-                    start: search,
-                    end: close + 1,
-                    text: source[search..=close].to_string(),
-                    body: source[open + 1..close].to_string(),
+                    start: search_offset,
+                    end: close_offset + 1,
+                    body_start: open_offset,
+                    text: source[search_offset..=close_offset].to_string(),
+                    body: source[open_offset + 1..close_offset].to_string(),
                 });
             }
         }
-        search += 1;
+        search_offset += 1;
     }
     None
 }
@@ -322,25 +347,25 @@ pub fn find_function_in(source: &str, mask: &[bool], name: &str) -> Option<Funct
 /// same names the original did. A `use` inside a function travels with the body
 /// it belongs to.
 pub fn top_level_use_statements(source: &str) -> Vec<String> {
-    let bytes = source.as_bytes();
+    let source_bytes = source.as_bytes();
     let mask = code_mask(source);
     let mut statements = Vec::new();
-    let mut depth = 0i32;
+    let mut brace_depth = 0i32;
     let mut index = 0usize;
 
-    while index < bytes.len() {
+    while index < source_bytes.len() {
         if mask[index] {
-            match bytes[index] {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                b'u' if depth == 0 => {
+            match source_bytes[index] {
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth -= 1,
+                b'u' if brace_depth == 0 => {
                     let statement_start = index;
-                    let preceded_ok =
-                        index == 0 || matches!(bytes[index - 1], b'\n' | b'\r' | b'\t' | b' ');
+                    let preceded_ok = index == 0
+                        || matches!(source_bytes[index - 1], b'\n' | b'\r' | b'\t' | b' ');
                     if preceded_ok && source[index..].starts_with("use ") {
                         // A `use` statement ends at its terminating semicolon.
-                        if let Some(offset) = source[index..].find(';') {
-                            let end = index + offset + 1;
+                        if let Some(semicolon_offset) = source[index..].find(';') {
+                            let end = index + semicolon_offset + 1;
                             statements.push(source[statement_start..end].trim().to_string());
                             index = end;
                             continue;
@@ -365,8 +390,8 @@ pub fn top_level_use_statements(source: &str) -> Vec<String> {
 /// which one it is replacing before it can be generated or installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotFunctionKind {
-    /// `#[pill_hot]` - an ECS system, redirected through the hot-function
-    /// registry of the artifact that declares it.
+    /// `#[pill_hot]` or `#[system]` - an ECS system, redirected through the
+    /// hot-function registry of the artifact that declares it.
     System,
     /// `#[pill_hot_fn]` - a plain function or inherent method, redirected
     /// through its dispatch slot, one per artifact that links the crate. An
@@ -374,7 +399,7 @@ pub enum HotFunctionKind {
     PlainFunction,
 }
 
-/// One function a source file marks as hot-patchable.
+/// One function of a source file, with what the scanner found about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotFunction {
     /// The function's own name, which is also the last segment of the name the
@@ -386,9 +411,9 @@ pub struct HotFunction {
     /// The type whose `impl` block encloses it, for a method.
     ///
     /// `None` for a free function, and for a method in a block the scanner could
-    /// not attribute to one concrete type - a generic `impl`, or a header that
-    /// is not a plain path. A patch for a method must name the receiver type, so
-    /// such a method is refused rather than generated against a guessed type.
+    /// not tie to one concrete type - a generic `impl`, or a header that is not
+    /// a plain path. A patch for a method must name the receiver type, so such
+    /// a method is refused rather than generated against a guessed type.
     pub self_type: Option<String>,
     /// The trait whose `impl` block encloses it, for a trait method.
     ///
@@ -427,7 +452,7 @@ pub struct HotFunction {
     /// one would emit an address for an item that does not exist, which fails
     /// to compile - so they are recorded and then skipped.
     pub cfg_gated: bool,
-    /// Whether the developer marked it with a `#[pill_hot…]` attribute.
+    /// Whether a `#[pill_hot…]` or `#[system]` attribute marked it as hot.
     ///
     /// The attribute decides how the function is patched; the build script's
     /// address inventory decides whether it can be patched at all. An annotated
@@ -437,7 +462,7 @@ pub struct HotFunction {
     pub is_annotated: bool,
 }
 
-/// One `impl` block whose methods can be attributed to a named type.
+/// One `impl` block whose methods can be tied to a named type.
 pub struct ImplBlock {
     /// Byte range of the block's body, braces included.
     pub body_byte_range: (usize, usize),
@@ -451,8 +476,8 @@ pub struct ImplBlock {
     pub trait_name: Option<String>,
 }
 
-/// Names of the functions this file marks with `#[pill_hot]` or
-/// `#[pill_hot_fn]`.
+/// Names of the functions this file marks with `#[pill_hot]`, `#[pill_hot_fn]`
+/// or `#[system]`.
 ///
 /// This is the annotated set alone. What classification treats as replaceable
 /// is every function the host can address ([`all_functions`]); everything else
@@ -464,8 +489,8 @@ pub fn hot_function_names(source: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every hot function in this file, with the attribute that marked it and the
-/// type whose `impl` block encloses it.
+/// Every hot function in this file, with the route its attribute selected and
+/// the type whose `impl` block encloses it.
 pub fn hot_functions(source: &str) -> Vec<HotFunction> {
     let mask = code_mask(source);
     let blocks = impl_blocks_for_concrete_types(source, &mask);
@@ -475,29 +500,30 @@ pub fn hot_functions(source: &str) -> Vec<HotFunction> {
 /// [`hot_functions`] against a code mask and impl blocks a caller already has.
 ///
 /// Building both scans the whole file, so the all-functions scan - which needs
-/// the annotated set too - passes its own rather than paying for them twice.
+/// the annotated set too - passes its own instead of building them a second
+/// time.
 ///
-/// Two attributes mark a function, and they are not the ones a person writes
-/// for the same reason: `#[pill_hot]`/`#[pill_hot_fn]` say "patch this", and
+/// Two attribute families mark a function, and a person does not write them for
+/// the same reason: `#[pill_hot]`/`#[pill_hot_fn]` say "patch this", and
 /// `#[system]` says "this is a system", which the engine gives a dispatch slot
 /// in every development build. A `#[system]` body is therefore patchable with
 /// no marker of its own.
 fn hot_functions_in(source: &str, mask: &[bool], blocks: &[ImplBlock]) -> Vec<HotFunction> {
-    let bytes = source.as_bytes();
+    let source_bytes = source.as_bytes();
     let mut found_functions: Vec<HotFunction> = Vec::new();
     let mut index = 0usize;
 
-    while index < bytes.len() {
+    while index < source_bytes.len() {
         // Whichever of the two attribute spellings comes first in the rest of
         // the file is the one this pass looks at.
-        let next_pill_hot = source[index..]
+        let next_pill_hot_offset = source[index..]
             .find("#[pill_hot")
             .map(|offset| index + offset);
-        let next_system = source[index..]
+        let next_system_offset = source[index..]
             .find("#[system")
             .map(|offset| index + offset);
-        let attribute_start = match (next_pill_hot, next_system) {
-            (Some(left), Some(right)) => left.min(right),
+        let attribute_start = match (next_pill_hot_offset, next_system_offset) {
+            (Some(pill_hot_offset), Some(system_offset)) => pill_hot_offset.min(system_offset),
             (Some(offset), None) | (None, Some(offset)) => offset,
             (None, None) => break,
         };
@@ -508,7 +534,7 @@ fn hot_functions_in(source: &str, mask: &[bool], blocks: &[ImplBlock]) -> Vec<Ho
         // `#[pill_hot_fn]` shares its prefix with `#[pill_hot]`, so the longer
         // name is tested first; anything else starting with the prefix (a
         // `#[pill_hot(name = "...")]` override, for instance) is a system.
-        let kind = if source[attribute_start..].starts_with("#[pill_hot_fn") {
+        let function_kind = if source[attribute_start..].starts_with("#[pill_hot_fn") {
             HotFunctionKind::PlainFunction
         } else if source[attribute_start..].starts_with("#[system") {
             // The name has to end at the attribute, or a longer identifier such
@@ -528,7 +554,7 @@ fn hot_functions_in(source: &str, mask: &[bool], blocks: &[ImplBlock]) -> Vec<Ho
         let mut cursor = attribute_start;
         let mut name = None;
         let mut declaration_start = attribute_start;
-        while cursor + 3 <= bytes.len() {
+        while cursor + 3 <= source_bytes.len() {
             if mask[cursor] && source[cursor..].starts_with("fn ") {
                 declaration_start = cursor;
                 let name_start = cursor + 3;
@@ -543,7 +569,7 @@ fn hot_functions_in(source: &str, mask: &[bool], blocks: &[ImplBlock]) -> Vec<Ho
             }
             // An opening brace before any `fn` means the attribute belonged to
             // something else; stop rather than guess.
-            if mask[cursor] && bytes[cursor] == b'{' {
+            if mask[cursor] && source_bytes[cursor] == b'{' {
                 break;
             }
             cursor += 1;
@@ -567,7 +593,7 @@ fn hot_functions_in(source: &str, mask: &[bool], blocks: &[ImplBlock]) -> Vec<Ho
                     mask,
                     declaration_start,
                     name,
-                    kind,
+                    function_kind,
                     (self_type, trait_name),
                     true,
                 ));
@@ -593,23 +619,33 @@ fn hot_functions_in(source: &str, mask: &[bool], blocks: &[ImplBlock]) -> Vec<Ho
 /// than a wrong patch.
 pub fn all_functions(source: &str) -> Vec<HotFunction> {
     let mask = code_mask(source);
-    let bytes = source.as_bytes();
+    let source_bytes = source.as_bytes();
     let blocks = impl_blocks_for_concrete_types(source, &mask);
-    let annotated_kinds_by_name: HashMap<String, HotFunctionKind> =
+    // Keyed by the same triple the dedupe below uses, not by the bare name: a
+    // type may carry an inherent `draw` beside a trait `draw`, and keying by
+    // name alone would give the un-annotated twin the annotated one's kind, so
+    // its edit would go down a slot it does not have.
+    type FunctionIdentity = (String, Option<String>, Option<String>);
+    let annotated_kinds: HashMap<FunctionIdentity, HotFunctionKind> =
         hot_functions_in(source, &mask, &blocks)
             .into_iter()
-            .map(|function| (function.name, function.kind))
+            .map(|function| {
+                (
+                    (function.name, function.self_type, function.trait_name),
+                    function.kind,
+                )
+            })
             .collect();
 
     let mut found_functions: Vec<HotFunction> = Vec::new();
-    let mut depth: u32 = 0;
+    let mut brace_depth: u32 = 0;
     let mut index = 0usize;
 
-    while index < bytes.len() {
+    while index < source_bytes.len() {
         if mask[index] {
-            match bytes[index] {
-                b'{' => depth += 1,
-                b'}' => depth = depth.saturating_sub(1),
+            match source_bytes[index] {
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
                 _ => {}
             }
             // Compared on bytes, not on a `&str` slice: `index` moves one
@@ -617,8 +653,8 @@ pub fn all_functions(source: &str) -> Vec<HotFunction> {
             // character (a `'…'` literal is code the mask keeps). A `&str`
             // slice at such a position would panic instead of skipping the
             // byte.
-            if bytes[index..].starts_with(b"fn ")
-                && (index == 0 || !is_identifier_byte(bytes[index - 1]))
+            if source_bytes[index..].starts_with(b"fn ")
+                && (index == 0 || !is_identifier_byte(source_bytes[index - 1]))
             {
                 let name_start = index + 3;
                 let name_end = source[name_start..]
@@ -638,7 +674,8 @@ pub fn all_functions(source: &str) -> Vec<HotFunction> {
                         enclosing_impl_block.and_then(|block| block.trait_name.clone());
                     // Only module-level functions and methods directly inside
                     // an `impl` are addressable.
-                    let addressable = depth == 0 || (self_type.is_some() && depth == 1);
+                    let is_addressable =
+                        brace_depth == 0 || (self_type.is_some() && brace_depth == 1);
                     // Keyed by the whole path, not the bare name: a type may
                     // carry an inherent `draw` and a trait `draw`, and two
                     // traits may each define `draw` for it. Keying by name alone
@@ -648,18 +685,20 @@ pub fn all_functions(source: &str) -> Vec<HotFunction> {
                             && existing.self_type == self_type
                             && existing.trait_name == trait_name
                     });
-                    if addressable && !already_found {
-                        let kind = annotated_kinds_by_name
-                            .get(&name)
+                    if is_addressable && !already_found {
+                        let function_identity =
+                            (name.clone(), self_type.clone(), trait_name.clone());
+                        let function_kind = annotated_kinds
+                            .get(&function_identity)
                             .copied()
                             .unwrap_or(HotFunctionKind::PlainFunction);
-                        let is_annotated = annotated_kinds_by_name.contains_key(&name);
+                        let is_annotated = annotated_kinds.contains_key(&function_identity);
                         found_functions.push(descriptor_at(
                             source,
                             &mask,
                             index,
                             name,
-                            kind,
+                            function_kind,
                             (self_type, trait_name),
                             is_annotated,
                         ));
@@ -678,21 +717,21 @@ pub fn all_functions(source: &str) -> Vec<HotFunction> {
 /// signature, cfg gate, `#[inline(always)]` and ABI-entry status - so this is
 /// the one place that does it, rather than the same constructor written twice.
 ///
-// Eight arguments read better here than a temporary struct that each scan would
+// Seven arguments read better here than a temporary struct that each scan would
 // build only for this function to take apart.
 #[allow(clippy::too_many_arguments)]
 fn descriptor_at(
     source: &str,
     mask: &[bool],
     declaration_start: usize,
-    name: String,
-    kind: HotFunctionKind,
+    function_name: String,
+    function_kind: HotFunctionKind,
     enclosing_type_and_trait: (Option<String>, Option<String>),
-    annotated: bool,
+    is_annotated: bool,
 ) -> HotFunction {
     HotFunction {
-        name,
-        kind,
+        name: function_name,
+        kind: function_kind,
         self_type: enclosing_type_and_trait.0,
         trait_name: enclosing_type_and_trait.1,
         takes_receiver: declaration_takes_receiver(source, mask, declaration_start),
@@ -705,7 +744,7 @@ fn descriptor_at(
             "#[inline(always)]",
         ),
         is_abi_entry_point: declaration_is_abi_entry_point(source, mask, declaration_start),
-        is_annotated: annotated,
+        is_annotated,
     }
 }
 
@@ -723,35 +762,35 @@ fn descriptor_at(
 /// `mask` MUST be `code_mask(source)`, since it is indexed by the same byte
 /// offsets.
 pub fn impl_blocks_for_concrete_types(source: &str, mask: &[bool]) -> Vec<ImplBlock> {
-    let bytes = source.as_bytes();
+    let source_bytes = source.as_bytes();
     let mut blocks = Vec::new();
     let mut index = 0usize;
 
-    while let Some(offset) = source[index..].find("impl") {
-        let start = index + offset;
-        index = start + 4;
-        if !mask[start] {
+    while let Some(impl_offset) = source[index..].find("impl") {
+        let impl_start = index + impl_offset;
+        index = impl_start + 4;
+        if !mask[impl_start] {
             continue;
         }
         // Must be the whole word, not the tail of an identifier.
-        if start > 0 && is_identifier_byte(bytes[start - 1]) {
+        if impl_start > 0 && is_identifier_byte(source_bytes[impl_start - 1]) {
             continue;
         }
-        if start + 4 < bytes.len() && is_identifier_byte(bytes[start + 4]) {
+        if impl_start + 4 < source_bytes.len() && is_identifier_byte(source_bytes[impl_start + 4]) {
             continue;
         }
-        let Some(open) = next_open_brace(bytes, mask, start + 4) else {
+        let Some(open_offset) = next_open_brace(source_bytes, mask, impl_start + 4) else {
             continue;
         };
-        let Some(close) = matching_brace(bytes, mask, open) else {
+        let Some(close_offset) = matching_brace(source_bytes, mask, open_offset) else {
             continue;
         };
         // The header between `impl` and the opening brace names the type, and
         // for a trait block the trait as well.
-        let header = &source[start + 4..open];
+        let header = &source[impl_start + 4..open_offset];
         if let Some((trait_name, type_name)) = impl_header_names(header) {
             blocks.push(ImplBlock {
-                body_byte_range: (open, close),
+                body_byte_range: (open_offset, close_offset),
                 type_name,
                 trait_name,
             });
@@ -814,15 +853,17 @@ fn simple_path(candidate: &str) -> Option<String> {
 /// `mask` MUST be `code_mask(source)` for this exact `source`, since the end of
 /// the declaration is found through it.
 pub fn normalized_signature(source: &str, mask: &[bool], declaration_start: usize) -> String {
-    let bytes = source.as_bytes();
-    let mut end = declaration_start;
-    while end < bytes.len() {
-        if mask[end] && (bytes[end] == b'{' || bytes[end] == b';') {
+    let source_bytes = source.as_bytes();
+    let mut declaration_end = declaration_start;
+    while declaration_end < source_bytes.len() {
+        if mask[declaration_end]
+            && (source_bytes[declaration_end] == b'{' || source_bytes[declaration_end] == b';')
+        {
             break;
         }
-        end += 1;
+        declaration_end += 1;
     }
-    source[declaration_start..end]
+    source[declaration_start..declaration_end]
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -858,16 +899,16 @@ pub fn declaration_has_attribute(
     declaration_start: usize,
     attribute: &str,
 ) -> bool {
-    let bytes = source.as_bytes();
-    let mut start = declaration_start;
-    while start > 0 {
-        let candidate = start - 1;
-        if mask[candidate] && (bytes[candidate] == b'}' || bytes[candidate] == b';') {
+    let source_bytes = source.as_bytes();
+    let mut attribute_start = declaration_start;
+    while attribute_start > 0 {
+        let candidate = attribute_start - 1;
+        if mask[candidate] && (source_bytes[candidate] == b'}' || source_bytes[candidate] == b';') {
             break;
         }
-        start = candidate;
+        attribute_start = candidate;
     }
-    let mut index = start;
+    let mut index = attribute_start;
     while index + attribute.len() <= declaration_start {
         if mask[index] && source[index..].starts_with(attribute) {
             return true;
@@ -882,14 +923,14 @@ pub fn declaration_has_attribute(
 /// `mask` MUST be `code_mask(source)` for this exact `source`, since the
 /// parameter list is found through it.
 pub fn declaration_takes_receiver(source: &str, mask: &[bool], declaration_start: usize) -> bool {
-    let bytes = source.as_bytes();
+    let source_bytes = source.as_bytes();
     let mut cursor = declaration_start;
     // Find the opening parenthesis of the parameter list.
-    while cursor < bytes.len() {
-        if mask[cursor] && bytes[cursor] == b'(' {
+    while cursor < source_bytes.len() {
+        if mask[cursor] && source_bytes[cursor] == b'(' {
             break;
         }
-        if mask[cursor] && bytes[cursor] == b'{' {
+        if mask[cursor] && source_bytes[cursor] == b'{' {
             return false;
         }
         cursor += 1;
@@ -898,8 +939,8 @@ pub fn declaration_takes_receiver(source: &str, mask: &[bool], declaration_start
     let rest = rest.trim_start();
     let rest = rest.strip_prefix('&').unwrap_or(rest).trim_start();
     // A lifetime on the receiver, as in `&'a self`.
-    let rest = if let Some(after) = rest.strip_prefix('\'') {
-        after
+    let rest = if let Some(after_lifetime_quote) = rest.strip_prefix('\'') {
+        after_lifetime_quote
             .trim_start_matches(|character: char| character.is_alphanumeric() || character == '_')
             .trim_start()
     } else {
@@ -939,7 +980,7 @@ enum SkipStrategy {
 /// strip, so any edit to them shows up as a difference.
 pub fn strip_function_bodies(source: &str, function_names: &HashSet<String>) -> String {
     let mask = code_mask(source);
-    let mut stripped = String::with_capacity(source.len());
+    let mut stripped_source = String::with_capacity(source.len());
     let mut cursor = 0usize;
 
     // One forward pass over the file, blanking each named body as it is
@@ -950,15 +991,15 @@ pub fn strip_function_bodies(source: &str, function_names: &HashSet<String>) -> 
         scan_named_functions(source, &mask, function_names, SkipStrategy::PastBody)
     {
         // Keep everything up to and including the opening brace, drop the body.
-        let body_open = declaration.start + (declaration.text.len() - declaration.body.len() - 2);
-        stripped.push_str(&source[cursor..=body_open]);
-        stripped.push_str("/*body*/");
-        stripped.push('}');
+        let body_open_offset = declaration.body_start;
+        stripped_source.push_str(&source[cursor..=body_open_offset]);
+        stripped_source.push_str("/*body*/");
+        stripped_source.push('}');
         cursor = declaration.end;
     }
 
-    stripped.push_str(&source[cursor..]);
-    stripped
+    stripped_source.push_str(&source[cursor..]);
+    stripped_source
 }
 
 /// The body text of each named function that this source declares.
@@ -973,13 +1014,13 @@ pub fn strip_function_bodies(source: &str, function_names: &HashSet<String>) -> 
 /// function shadows a later top-level one.
 pub fn function_bodies(source: &str, function_names: &HashSet<String>) -> HashMap<String, String> {
     let mask = code_mask(source);
-    let mut bodies = HashMap::new();
+    let mut bodies_by_name = HashMap::new();
     for (name, declaration) in
         scan_named_functions(source, &mask, function_names, SkipStrategy::IntoBody)
     {
-        bodies.entry(name).or_insert(declaration.body);
+        bodies_by_name.entry(name).or_insert(declaration.body);
     }
-    bodies
+    bodies_by_name
 }
 
 /// Every declaration of a named function, in source order, in one pass.
@@ -994,23 +1035,26 @@ pub fn function_bodies(source: &str, function_names: &HashSet<String>) -> HashMa
 fn scan_named_functions(
     source: &str,
     mask: &[bool],
-    names: &HashSet<String>,
-    skip: SkipStrategy,
+    function_names: &HashSet<String>,
+    skip_strategy: SkipStrategy,
 ) -> Vec<(String, FunctionText)> {
-    const KEYWORD: &[u8] = b"fn ";
-    let bytes = source.as_bytes();
+    const FUNCTION_KEYWORD: &[u8] = b"fn ";
+    let source_bytes = source.as_bytes();
     let mut found_declarations = Vec::new();
     let mut index = 0usize;
 
-    while index + KEYWORD.len() < bytes.len() {
+    while index + FUNCTION_KEYWORD.len() < source_bytes.len() {
         // `fn ` in real code, preceded by a boundary - the same test
         // `find_function` applies, so `r#fn ` or `xfn ` never matches.
-        let is_keyword = &bytes[index..index + KEYWORD.len()] == KEYWORD
-            && mask[index..index + KEYWORD.len()]
+        let is_keyword = &source_bytes[index..index + FUNCTION_KEYWORD.len()] == FUNCTION_KEYWORD
+            && mask[index..index + FUNCTION_KEYWORD.len()]
                 .iter()
                 .all(|byte_is_code| *byte_is_code);
-        let preceded_ok =
-            index == 0 || matches!(bytes[index - 1], b'\n' | b'\r' | b'\t' | b' ' | b'}' | b';');
+        let preceded_ok = index == 0
+            || matches!(
+                source_bytes[index - 1],
+                b'\n' | b'\r' | b'\t' | b' ' | b'}' | b';'
+            );
         if !is_keyword || !preceded_ok {
             index += 1;
             continue;
@@ -1018,32 +1062,38 @@ fn scan_named_functions(
 
         // The identifier that follows, which is what decides whether this
         // declaration is one of the ones being asked about.
-        let name_start = index + KEYWORD.len();
+        let name_start = index + FUNCTION_KEYWORD.len();
         let mut name_end = name_start;
-        while name_end < bytes.len() && is_identifier_byte(bytes[name_end]) && mask[name_end] {
+        while name_end < source_bytes.len()
+            && is_identifier_byte(source_bytes[name_end])
+            && mask[name_end]
+        {
             name_end += 1;
         }
-        let followed_ok = name_end >= bytes.len()
-            || matches!(bytes[name_end], b'(' | b' ' | b'<' | b'\n' | b'\r' | b'\t');
+        let followed_ok = name_end >= source_bytes.len()
+            || matches!(
+                source_bytes[name_end],
+                b'(' | b' ' | b'<' | b'\n' | b'\r' | b'\t'
+            );
         if name_end == name_start || !followed_ok {
             index += 1;
             continue;
         }
         let name = &source[name_start..name_end];
-        if !names.contains(name) {
+        if !function_names.contains(name) {
             index = name_end;
             continue;
         }
 
-        // A declaration whose braces do not resolve is skipped, not fatal:
+        // A declaration whose braces do not resolve is skipped, not fatal.
         // `find_function` answers `None` for that one name and its caller goes
-        // on asking about the others, so abandoning the whole scan here would
-        // silently stop stripping every function further down the file.
-        let Some(open) = next_open_brace(bytes, mask, name_end) else {
+        // on asking about the others, so giving up on the whole scan here would
+        // silently stop stripping every function below this one.
+        let Some(open_offset) = next_open_brace(source_bytes, mask, name_end) else {
             index = name_end;
             continue;
         };
-        let Some(close) = matching_brace(bytes, mask, open) else {
+        let Some(close_offset) = matching_brace(source_bytes, mask, open_offset) else {
             index = name_end;
             continue;
         };
@@ -1051,13 +1101,14 @@ fn scan_named_functions(
             name.to_string(),
             FunctionText {
                 start: index,
-                end: close + 1,
-                text: source[index..=close].to_string(),
-                body: source[open + 1..close].to_string(),
+                end: close_offset + 1,
+                body_start: open_offset,
+                text: source[index..=close_offset].to_string(),
+                body: source[open_offset + 1..close_offset].to_string(),
             },
         ));
-        index = match skip {
-            SkipStrategy::PastBody => close + 1,
+        index = match skip_strategy {
+            SkipStrategy::PastBody => close_offset + 1,
             SkipStrategy::IntoBody => name_end,
         };
     }
@@ -1072,7 +1123,7 @@ fn scan_named_functions(
 /// entry point.
 ///
 /// A module is free to call its entry point anything. What makes it one is
-/// `#[pill_module]` or `#[pill_project]`, the attribute that generates the
+/// `#[pill_module]` or `#[pill_project]`, the attributes that generate the
 /// `#[no_mangle]` export the host calls at load time.
 ///
 /// `mask` MUST be `code_mask(source)` for this exact `source`, since the
@@ -1096,24 +1147,25 @@ pub fn declaration_is_abi_entry_point(
 /// would not compile.
 ///
 /// A crate renames its root so the file has a name unique across the dependency
-/// graph. A debugger that matches a breakpoint by file name - which it must for
-/// a module the host loads at runtime, where the file is not mapped when the
-/// breakpoint is set - would otherwise see hundreds of candidates.
+/// graph. For a module the host loads at runtime, a debugger has to match a
+/// breakpoint by file name, because the file is not mapped when the breakpoint
+/// is set. Without a unique name that debugger would see hundreds of
+/// candidates.
 ///
-/// The manifest is scanned by hand rather than parsed. This crate deliberately
-/// has no dependencies, because the host links it as well as every build
-/// script, and a TOML parser here would be pulled into both.
+/// The manifest is read with simple string checks rather than parsed. This crate
+/// deliberately has no dependencies, because the host links it as well as every
+/// build script, and a TOML parser here would be pulled into both.
 ///
 /// Public because the host derives the same module paths when it compiles a
 /// patch. A patch registered under a path the inventory does not hold never
 /// dispatches.
 pub fn crate_root_file(manifest_directory: &Path) -> PathBuf {
-    let default_root = manifest_directory.join("src").join("lib.rs");
-    let Ok(manifest) = std::fs::read_to_string(manifest_directory.join("Cargo.toml")) else {
-        return default_root;
+    let default_crate_root_path = manifest_directory.join("src").join("lib.rs");
+    let Ok(manifest_text) = std::fs::read_to_string(manifest_directory.join("Cargo.toml")) else {
+        return default_crate_root_path;
     };
     let mut inside_lib_section = false;
-    for line in manifest.lines() {
+    for line in manifest_text.lines() {
         let line = line.trim();
         // Section headers switch the scan on and off; a comment or a blank line
         // between them does not, so only `[`-prefixed lines are considered.
@@ -1137,13 +1189,13 @@ pub fn crate_root_file(manifest_directory: &Path) -> PathBuf {
         if path_value.is_empty() {
             continue;
         }
-        let mut root = manifest_directory.to_path_buf();
+        let mut crate_root_path = manifest_directory.to_path_buf();
         for component in path_value.split('/') {
-            root.push(component);
+            crate_root_path.push(component);
         }
-        return root;
+        return crate_root_path;
     }
-    default_root
+    default_crate_root_path
 }
 
 /// Generate this crate's function-address inventory into `OUT_DIR`.
@@ -1160,12 +1212,12 @@ pub fn crate_root_file(manifest_directory: &Path) -> PathBuf {
 /// include!(concat!(env!("OUT_DIR"), "/function_inventory.rs"));
 /// ```
 ///
-/// Every addressable function a patch can reach - module-level, an inherent
-/// method, or a trait method whose trait the crate root can name - is registered
-/// with its qualified path, its address, and the declaration it was built with,
-/// so the host can redirect any of them with nothing in the source annotated.
-/// The host decides what is patchable with the same scanner, and the two must
-/// agree byte for byte.
+/// Every addressable function a patch can reach is registered with its qualified
+/// path, its address, and the declaration it was built with. That covers
+/// module-level functions, inherent methods, and trait methods whose trait the
+/// crate root can name, so the host can redirect any of them with nothing in the
+/// source annotated. The host decides what is patchable with the same scanner,
+/// and the two must agree byte for byte.
 ///
 /// # Panics
 ///
@@ -1212,8 +1264,8 @@ pub fn generate_function_inventory() {
         return;
     }
 
-    // Step 3: Walk the crate's sources and emit one entry per addressable
-    // function.
+    // Step 3: Read every source file in the crate and emit one entry per
+    // addressable function.
     let mut generated_source = String::from(
         "// Auto-generated by pill_hot_scan - do not edit.\n\
          //\n\
@@ -1221,10 +1273,10 @@ pub fn generate_function_inventory() {
          // inventory so the host can resolve any address by qualified path. No\n\
          // source in this crate is annotated; discovery is entirely mechanical.\n",
     );
-    let mut index = 0usize;
+    let mut function_index = 0usize;
 
     for source_file in rust_files(&source_directory) {
-        let Ok(contents) = std::fs::read_to_string(&source_file) else {
+        let Ok(file_contents) = std::fs::read_to_string(&source_file) else {
             continue;
         };
         println!("cargo:rerun-if-changed={}", source_file.display());
@@ -1234,7 +1286,7 @@ pub fn generate_function_inventory() {
         let relative_path = source_file
             .strip_prefix(&source_directory)
             .unwrap_or(&source_file);
-        let mut segments: Vec<String> = relative_path
+        let mut module_segments: Vec<String> = relative_path
             .with_extension("")
             .to_string_lossy()
             .replace('\\', "/")
@@ -1246,12 +1298,12 @@ pub fn generate_function_inventory() {
         // path rather than the file stem keeps a submodule that happens to
         // share the root's name from being mistaken for it.
         if source_file == crate_root {
-            segments.clear();
-        } else if segments.last().is_some_and(|last| last == "mod") {
-            segments.pop();
+            module_segments.clear();
+        } else if module_segments.last().is_some_and(|last| last == "mod") {
+            module_segments.pop();
         }
 
-        for function in all_functions(&contents) {
+        for function in all_functions(&file_contents) {
             // The module ABI's own entry point, which the host calls through
             // the export table at load time rather than through any redirect.
             // Recognized by the attribute that makes it one, not by its name:
@@ -1282,7 +1334,8 @@ pub fn generate_function_inventory() {
             // own file, and the inventory is included at the crate root. Naming
             // it there would not compile, so it is skipped with a warning.
             if let Some(trait_name) = &function.trait_name {
-                if !trait_is_nameable_from_crate_root(trait_name, &segments, &contents) {
+                if !trait_is_nameable_from_crate_root(trait_name, &module_segments, &file_contents)
+                {
                     println!(
                         "cargo:warning=pill: `{}::{}` is not registered for hot patching: the trait `{trait_name}` is named through a `use` in its own module, which the generated inventory at the crate root cannot see. Write the trait's full path in the `impl` header to make it patchable",
                         function.self_type.as_deref().unwrap_or("?"),
@@ -1292,12 +1345,12 @@ pub fn generate_function_inventory() {
                 }
             }
 
-            let qualified = inventory_name(&crate_name, &segments, &function);
+            let qualified_name = inventory_name(&crate_name, &module_segments, &function);
             // The same path as an expression this crate can evaluate. A trait
             // method needs the qualified form: with an inherent and a trait
             // method of the same name, a bare `Type::method` resolves to the
             // inherent one, so the wrong address would be recorded.
-            let mut owner_segments = segments.clone();
+            let mut owner_segments = module_segments.clone();
             let local_path = match (&function.self_type, &function.trait_name) {
                 (Some(owner), Some(trait_name)) => {
                     owner_segments.push(owner.clone());
@@ -1320,15 +1373,15 @@ pub fn generate_function_inventory() {
             let signature = function.signature;
 
             generated_source.push_str(&format!(
-                "\n#[doc(hidden)]\nfn __pill_address_{index}() -> usize {{\n    \
+                "\n#[doc(hidden)]\nfn __pill_address_{function_index}() -> usize {{\n    \
                  {local_path} as *const () as usize\n}}\n\
                  ::pill_engine::submit! {{\n    \
                  ::pill_engine::hot_patch::PillFunctionAddress {{\n        \
-                 qualified_name: \"{qualified}\",\n        \
-                 address: __pill_address_{index},\n        \
+                 qualified_name: \"{qualified_name}\",\n        \
+                 address: __pill_address_{function_index},\n        \
                  signature: \"{signature}\",\n    }}\n}}\n"
             ));
-            index += 1;
+            function_index += 1;
         }
     }
 
@@ -1397,22 +1450,22 @@ fn trait_is_nameable_from_crate_root(
 /// Whether this file declares a trait by that name.
 fn declares_trait(source: &str, trait_name: &str) -> bool {
     let mask = code_mask(source);
-    let bytes = source.as_bytes();
+    let source_bytes = source.as_bytes();
     let needle = format!("trait {trait_name}");
     let mut index = 0usize;
-    while let Some(offset) = source[index..].find(&needle) {
-        let start = index + offset;
-        index = start + needle.len();
-        if !mask[start] {
+    while let Some(needle_offset) = source[index..].find(&needle) {
+        let match_start = index + needle_offset;
+        index = match_start + needle.len();
+        if !mask[match_start] {
             continue;
         }
         // `trait` must be a whole word, and the name must end where it ends -
         // otherwise `trait DrawableExt` matches a search for `Drawable`.
-        if start > 0 && is_identifier_byte(bytes[start - 1]) {
+        if match_start > 0 && is_identifier_byte(source_bytes[match_start - 1]) {
             continue;
         }
-        let after = start + needle.len();
-        if after < bytes.len() && is_identifier_byte(bytes[after]) {
+        let match_end = match_start + needle.len();
+        if match_end < source_bytes.len() && is_identifier_byte(source_bytes[match_end]) {
             continue;
         }
         return true;
@@ -1420,26 +1473,29 @@ fn declares_trait(source: &str, trait_name: &str) -> bool {
     false
 }
 
-/// Every `.rs` file under `root`, in stable order so the generated file does not
-/// churn between builds.
-fn rust_files(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(directory) = stack.pop() {
+/// Every `.rs` file under `source_root`, in stable order so the generated file
+/// does not churn between builds.
+fn rust_files(source_root: &Path) -> Vec<PathBuf> {
+    let mut found_paths = Vec::new();
+    let mut directory_stack = vec![source_root.to_path_buf()];
+    while let Some(directory) = directory_stack.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
             continue;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                found.push(path);
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                directory_stack.push(entry_path);
+            } else if entry_path
+                .extension()
+                .is_some_and(|extension| extension == "rs")
+            {
+                found_paths.push(entry_path);
             }
         }
     }
-    found.sort();
-    found
+    found_paths.sort();
+    found_paths
 }
 
 /// Write the generated inventory, failing loudly rather than leaving a stale one.
@@ -1447,9 +1503,9 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
 /// # Panics
 ///
 /// Panics when the file cannot be written.
-fn write_inventory(path: &Path, contents: &str) {
-    std::fs::write(path, contents.as_bytes())
-        .unwrap_or_else(|error| panic!("cannot write {}: {error}", path.display()));
+fn write_inventory(inventory_path: &Path, file_contents: &str) {
+    std::fs::write(inventory_path, file_contents.as_bytes())
+        .unwrap_or_else(|error| panic!("cannot write {}: {error}", inventory_path.display()));
 }
 
 // =============================================================================
@@ -1480,11 +1536,14 @@ fn unnamed(id: Entity) {}
 fn rendering_system() {}
 ";
         let functions = hot_functions(source);
-        let names: Vec<&str> = functions
+        let function_names: Vec<&str> = functions
             .iter()
             .map(|function| function.name.as_str())
             .collect();
-        assert_eq!(names, ["physics_system", "unnamed", "rendering_system"]);
+        assert_eq!(
+            function_names,
+            ["physics_system", "unnamed", "rendering_system"]
+        );
         assert!(
             functions
                 .iter()
@@ -1492,10 +1551,11 @@ fn rendering_system() {}
             "a declared system takes the system route"
         );
 
-        let all = all_functions(source);
+        let all_scanned_functions = all_functions(source);
         assert!(
-            all.iter()
-                .filter(|function| names.contains(&function.name.as_str()))
+            all_scanned_functions
+                .iter()
+                .filter(|function| function_names.contains(&function.name.as_str()))
                 .all(|function| function.is_annotated),
             "a declared system has a dispatch slot, so it counts as annotated"
         );
@@ -1520,7 +1580,7 @@ fn not_a_system() {}
     /// which is what makes a changed value something only a reload can apply.
     #[test]
     fn an_order_marker_survives_body_stripping() {
-        let before = "\
+        let source_before = "\
 #[script]
 impl ScriptComponent for Spin {
     #[order(10)]
@@ -1529,17 +1589,17 @@ impl ScriptComponent for Spin {
     }
 }
 ";
-        let after = before.replace("#[order(10)]", "#[order(20)]");
-        let names: HashSet<String> = std::iter::once(String::from("on_update")).collect();
+        let source_after = source_before.replace("#[order(10)]", "#[order(20)]");
+        let function_names: HashSet<String> = std::iter::once(String::from("on_update")).collect();
 
         assert_ne!(
-            strip_function_bodies(before, &names),
-            strip_function_bodies(&after, &names),
+            strip_function_bodies(source_before, &function_names),
+            strip_function_bodies(&source_after, &function_names),
             "an edited order must show up outside the stripped bodies"
         );
         assert_eq!(
-            strip_function_bodies(before, &names),
-            strip_function_bodies(before, &names),
+            strip_function_bodies(source_before, &function_names),
+            strip_function_bodies(source_before, &function_names),
             "the same source strips to the same text"
         );
     }
@@ -1677,19 +1737,53 @@ impl Renderer for Spline {
         let functions = all_functions(source);
         assert_eq!(functions.len(), 2, "both must be reported: {functions:?}");
 
-        let inherent = &functions[0];
-        let via_trait = &functions[1];
-        assert_eq!(inherent.trait_name, None);
-        assert_eq!(via_trait.trait_name.as_deref(), Some("Renderer"));
+        let inherent_method = &functions[0];
+        let trait_method = &functions[1];
+        assert_eq!(inherent_method.trait_name, None);
+        assert_eq!(trait_method.trait_name.as_deref(), Some("Renderer"));
         assert_ne!(
-            inventory_name("pill_spline", &[], inherent),
-            inventory_name("pill_spline", &[], via_trait),
+            inventory_name("pill_spline", &[], inherent_method),
+            inventory_name("pill_spline", &[], trait_method),
             "the two must not collide in the inventory"
         );
         assert_eq!(
-            inventory_name("pill_spline", &[], via_trait),
+            inventory_name("pill_spline", &[], trait_method),
             "pill_spline::<Spline as Renderer>::draw"
         );
+    }
+
+    /// An annotation belongs to the method it sits on, so the same-named twin
+    /// elsewhere must not inherit it. Keying the annotated set by bare name
+    /// would do exactly that and route the un-annotated twin down a dispatch
+    /// slot it does not have.
+    #[test]
+    fn an_annotation_does_not_leak_to_a_same_named_twin() {
+        let source = "\
+impl Spline {
+    fn draw(&self) -> u32 { 1 }
+}
+impl Renderer for Spline {
+    #[pill_hot_fn]
+    fn draw(&self) -> u32 { 2 }
+}
+";
+        let functions = all_functions(source);
+        assert_eq!(functions.len(), 2, "both must be reported: {functions:?}");
+
+        let inherent_method = functions
+            .iter()
+            .find(|function| function.trait_name.is_none())
+            .expect("the inherent method");
+        let trait_method = functions
+            .iter()
+            .find(|function| function.trait_name.as_deref() == Some("Renderer"))
+            .expect("the trait method");
+        assert!(
+            !inherent_method.is_annotated,
+            "the twin carries no attribute"
+        );
+        assert!(trait_method.is_annotated, "the annotated one does");
+        assert_eq!(inherent_method.kind, HotFunctionKind::PlainFunction);
     }
 
     /// Two types implementing the same trait method: taking the first `fn` of
@@ -1704,15 +1798,24 @@ impl Default for Beta {
     fn default() -> Self { Beta(2) }
 }
 ";
-        let alpha =
+        let alpha_method =
             find_method(source, "default", "Alpha", Some("Default")).expect("Alpha's method");
-        let beta = find_method(source, "default", "Beta", Some("Default")).expect("Beta's method");
-        assert!(alpha.text.contains("Alpha(1)"), "got: {}", alpha.text);
-        assert!(beta.text.contains("Beta(2)"), "got: {}", beta.text);
+        let beta_method =
+            find_method(source, "default", "Beta", Some("Default")).expect("Beta's method");
+        assert!(
+            alpha_method.text.contains("Alpha(1)"),
+            "got: {}",
+            alpha_method.text
+        );
+        assert!(
+            beta_method.text.contains("Beta(2)"),
+            "got: {}",
+            beta_method.text
+        );
 
         // The bare-name search is what this exists to avoid.
-        let first = find_function(source, "default").expect("some method");
-        assert!(first.text.contains("Alpha(1)"));
+        let first_found_function = find_function(source, "default").expect("some method");
+        assert!(first_found_function.text.contains("Alpha(1)"));
     }
 
     /// An inherent block is selected by asking for no trait, so the two blocks
@@ -1727,11 +1830,19 @@ impl Renderer for Spline {
     fn draw(&self) -> u32 { 22 }
 }
 ";
-        let inherent = find_method(source, "draw", "Spline", None).expect("inherent");
-        let via_trait =
+        let inherent_method = find_method(source, "draw", "Spline", None).expect("inherent");
+        let trait_method =
             find_method(source, "draw", "Spline", Some("Renderer")).expect("trait method");
-        assert!(inherent.text.contains("11"), "got: {}", inherent.text);
-        assert!(via_trait.text.contains("22"), "got: {}", via_trait.text);
+        assert!(
+            inherent_method.text.contains("11"),
+            "got: {}",
+            inherent_method.text
+        );
+        assert!(
+            trait_method.text.contains("22"),
+            "got: {}",
+            trait_method.text
+        );
     }
 
     /// A trait reached through a `use` in a submodule cannot be named from the
@@ -1771,22 +1882,22 @@ impl Renderer for Spline {
 
     #[test]
     fn finds_a_function_and_its_body() {
-        let found = find_function(SAMPLE, "movement_system").expect("found");
-        assert!(found.text.starts_with("fn movement_system("));
-        assert!(found.text.ends_with('}'));
-        assert!(found.body.contains("physics.position_x += 1.0;"));
+        let found_function = find_function(SAMPLE, "movement_system").expect("found");
+        assert!(found_function.text.starts_with("fn movement_system("));
+        assert!(found_function.text.ends_with('}'));
+        assert!(found_function.body.contains("physics.position_x += 1.0;"));
         // The body must end at the real closing brace, not one inside a string
         // or comment.
-        assert!(found.body.contains("Ok(())"));
-        assert!(!found.body.contains("fn movement_system_extra"));
+        assert!(found_function.body.contains("Ok(())"));
+        assert!(!found_function.body.contains("fn movement_system_extra"));
     }
 
     /// A prefix match must not be mistaken for the function being patched.
     #[test]
     fn does_not_match_a_longer_name() {
-        let found = find_function(SAMPLE, "movement_system").expect("found");
-        let extra = find_function(SAMPLE, "movement_system_extra").expect("found");
-        assert_ne!(found.start, extra.start);
+        let found_function = find_function(SAMPLE, "movement_system").expect("found");
+        let extra_function = find_function(SAMPLE, "movement_system_extra").expect("found");
+        assert_ne!(found_function.start, extra_function.start);
     }
 
     #[test]
@@ -1809,28 +1920,28 @@ impl Renderer for Spline {
     /// The strip must hide body edits and expose everything else.
     #[test]
     fn stripping_hides_body_edits_only() {
-        let names: HashSet<String> = ["movement_system".to_string()].into_iter().collect();
+        let function_names: HashSet<String> = ["movement_system".to_string()].into_iter().collect();
 
         let edited_body =
             SAMPLE.replace("physics.position_x += 1.0;", "physics.position_x += 9.0;");
         assert_eq!(
-            strip_function_bodies(SAMPLE, &names),
-            strip_function_bodies(&edited_body, &names),
+            strip_function_bodies(SAMPLE, &function_names),
+            strip_function_bodies(&edited_body, &function_names),
             "a body-only edit must vanish from the stripped form"
         );
 
         let edited_constant = SAMPLE.replace("800.0", "900.0");
         assert_ne!(
-            strip_function_bodies(SAMPLE, &names),
-            strip_function_bodies(&edited_constant, &names),
+            strip_function_bodies(SAMPLE, &function_names),
+            strip_function_bodies(&edited_constant, &function_names),
             "a constant change must survive the strip"
         );
 
         let edited_signature =
             SAMPLE.replace("fn movement_system(mut query", "fn movement_system(mut q2");
         assert_ne!(
-            strip_function_bodies(SAMPLE, &names),
-            strip_function_bodies(&edited_signature, &names),
+            strip_function_bodies(SAMPLE, &function_names),
+            strip_function_bodies(&edited_signature, &function_names),
             "a signature change must survive the strip"
         );
 
@@ -1838,8 +1949,8 @@ impl Renderer for Spline {
         // function is not in the hot set.
         let edited_helper = SAMPLE.replace("value * 2.0", "value * 3.0");
         assert_ne!(
-            strip_function_bodies(SAMPLE, &names),
-            strip_function_bodies(&edited_helper, &names),
+            strip_function_bodies(SAMPLE, &function_names),
+            strip_function_bodies(&edited_helper, &function_names),
             "an edit outside the hot set must not be classified as body-only"
         );
     }
@@ -1865,18 +1976,18 @@ impl Renderer for Spline {
 }
 ";
         let mask = code_mask(source);
-        let start = source.find("fn ").expect("declaration");
+        let declaration_start = source.find("fn ").expect("declaration");
         assert_eq!(
-            normalized_signature(source, &mask, start),
+            normalized_signature(source, &mask, declaration_start),
             "fn mix( &self , other : Tint ) -> Tint",
             "whitespace collapses, and the declaration starts at `fn`"
         );
 
-        let widened = source.replace("other : Tint", "other : Tone");
-        let mask = code_mask(&widened);
-        let start = widened.find("fn ").expect("declaration");
+        let widened_source = source.replace("other : Tint", "other : Tone");
+        let widened_mask = code_mask(&widened_source);
+        let widened_declaration_start = widened_source.find("fn ").expect("declaration");
         assert_ne!(
-            normalized_signature(&widened, &mask, start),
+            normalized_signature(&widened_source, &widened_mask, widened_declaration_start),
             "fn mix( &self , other : Tint ) -> Tint",
             "a changed parameter type must change the signature"
         );
@@ -1917,14 +2028,23 @@ fn also_not_annotated() {}
         let source = r#"let a = "{"; // }
 "#;
         let mask = code_mask(source);
-        let bytes = source.as_bytes();
+        let source_bytes = source.as_bytes();
         // The brace inside the string literal must not count as code.
-        let string_brace = source.find("\"{\"").unwrap() + 1;
-        assert!(!mask[string_brace], "brace in a string must be masked");
+        let string_brace_offset = source.find("\"{\"").unwrap() + 1;
+        assert!(
+            !mask[string_brace_offset],
+            "brace in a string must be masked"
+        );
         // The brace in the trailing comment likewise.
-        let comment_brace = source.rfind('}').unwrap();
-        assert!(!mask[comment_brace], "brace in a comment must be masked");
-        assert!(mask[0] && bytes[0] == b'l', "plain code stays unmasked");
+        let comment_brace_offset = source.rfind('}').unwrap();
+        assert!(
+            !mask[comment_brace_offset],
+            "brace in a comment must be masked"
+        );
+        assert!(
+            mask[0] && source_bytes[0] == b'l',
+            "plain code stays unmasked"
+        );
     }
 
     // =========================================================================
@@ -1936,26 +2056,27 @@ fn also_not_annotated() {}
     /// One independent `find_function` per name, so its correctness is plain
     /// to check and its cost is a full-file scan per name. The tests below
     /// assert the fast scanner agrees with it.
-    fn reference_strip(source: &str, names: &HashSet<String>) -> String {
-        let mut stripped = String::with_capacity(source.len());
+    fn reference_strip(source: &str, function_names: &HashSet<String>) -> String {
+        let mut stripped_source = String::with_capacity(source.len());
         let mut cursor = 0usize;
         loop {
-            let next = names
+            let next_found_function = function_names
                 .iter()
                 .filter_map(|name| find_function(&source[cursor..], name))
-                .min_by_key(|found| found.start);
-            let Some(found) = next else {
+                .min_by_key(|found_function| found_function.start);
+            let Some(found_function) = next_found_function else {
                 break;
             };
-            let absolute_start = cursor + found.start;
-            let body_open = absolute_start + (found.text.len() - found.body.len() - 2);
-            stripped.push_str(&source[cursor..=body_open]);
-            stripped.push_str("/*body*/");
-            stripped.push('}');
-            cursor += found.end;
+            let absolute_start_offset = cursor + found_function.start;
+            let body_open_offset =
+                absolute_start_offset + (found_function.text.len() - found_function.body.len() - 2);
+            stripped_source.push_str(&source[cursor..=body_open_offset]);
+            stripped_source.push_str("/*body*/");
+            stripped_source.push('}');
+            cursor += found_function.end;
         }
-        stripped.push_str(&source[cursor..]);
-        stripped
+        stripped_source.push_str(&source[cursor..]);
+        stripped_source
     }
 
     /// A file that exercises every shape the scanner has to survive.
@@ -2010,17 +2131,17 @@ fn quoted() -> &'static str {
     #[test]
     fn stripping_matches_the_per_name_algorithm() {
         let source = awkward_source();
-        let names: HashSet<String> = all_functions(source)
+        let function_names: HashSet<String> = all_functions(source)
             .into_iter()
             .map(|function| function.name)
             .collect();
         assert!(
-            names.contains("install") && names.contains("default"),
+            function_names.contains("install") && function_names.contains("default"),
             "the sample must contain functions below the body-less declaration"
         );
         assert_eq!(
-            strip_function_bodies(source, &names),
-            reference_strip(source, &names)
+            strip_function_bodies(source, &function_names),
+            reference_strip(source, &function_names)
         );
     }
 
@@ -2028,20 +2149,23 @@ fn quoted() -> &'static str {
     #[test]
     fn a_body_less_declaration_does_not_end_the_scan() {
         let source = awkward_source();
-        let names: HashSet<String> = all_functions(source)
+        let function_names: HashSet<String> = all_functions(source)
             .into_iter()
             .map(|function| function.name)
             .collect();
-        let stripped = strip_function_bodies(source, &names);
+        let stripped_source = strip_function_bodies(source, &function_names);
         for below in ["install", "default", "outer"] {
             assert!(
-                !stripped.contains(&format!("fn {below}(")) || stripped.contains("/*body*/"),
+                !stripped_source.contains(&format!("fn {below}("))
+                    || stripped_source.contains("/*body*/"),
                 "{below} must still be reachable"
             );
         }
         assert_eq!(
-            stripped.matches("/*body*/").count(),
-            reference_strip(source, &names).matches("/*body*/").count(),
+            stripped_source.matches("/*body*/").count(),
+            reference_strip(source, &function_names)
+                .matches("/*body*/")
+                .count(),
             "the same number of bodies must be blanked"
         );
     }
@@ -2050,19 +2174,19 @@ fn quoted() -> &'static str {
     #[test]
     fn function_bodies_match_find_function() {
         let source = awkward_source();
-        let names: HashSet<String> = all_functions(source)
+        let function_names: HashSet<String> = all_functions(source)
             .into_iter()
             .map(|function| function.name)
             .collect();
-        let expected: HashMap<String, String> = names
+        let expected_bodies: HashMap<String, String> = function_names
             .iter()
             .filter_map(|name| find_function(source, name).map(|found| (name.clone(), found.body)))
             .collect();
-        assert_eq!(function_bodies(source, &names), expected);
+        assert_eq!(function_bodies(source, &function_names), expected_bodies);
     }
 
     /// A multi-byte character outside a string must not stop the scan: the
-    /// walk steps one byte at a time, so it reaches the continuation bytes of
+    /// scan moves one byte at a time, so it reaches the continuation bytes of
     /// a `'…'` literal, which the mask keeps as code.
     #[test]
     fn multi_byte_characters_do_not_break_the_scan() {
@@ -2075,11 +2199,11 @@ pub fn elided() -> bool {
 
 pub fn after() {}
 ";
-        let names: HashSet<String> = all_functions(source)
+        let function_names: HashSet<String> = all_functions(source)
             .into_iter()
             .map(|function| function.name)
             .collect();
-        assert!(names.contains("elided"), "{names:?}");
-        assert!(names.contains("after"), "{names:?}");
+        assert!(function_names.contains("elided"), "{function_names:?}");
+        assert!(function_names.contains("after"), "{function_names:?}");
     }
 }

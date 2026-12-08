@@ -10,13 +10,13 @@
 //!
 //! # Design
 //!
-//! The value crosses an artifact boundary: a project's system builds it
-//! inside one DLL, and a renderer in another DLL draws it. Everything it
-//! carries is therefore owned data. The draw list holds plain vertex data,
-//! and the textures are a versioned set of copies (see [`crate::texture`]),
-//! never a pointer into the producer's atlas. The renderer keeps its own GPU
-//! textures, and it uploads an image only when the set carries a revision it
-//! has not applied yet.
+//! This value crosses a DLL boundary: a project's system builds it inside one
+//! DLL, and a renderer in another DLL draws it. Everything it carries is
+//! therefore owned data. The draw list holds plain vertex data, and the
+//! textures are a versioned set of copies (see [`crate::texture`]), never a
+//! pointer into the producer's atlas. The renderer keeps its own GPU textures,
+//! and it uploads an image only when the set carries a revision it has not
+//! applied yet.
 
 // Current crate
 use crate::draw::DrawList;
@@ -50,10 +50,11 @@ pub struct UiFrame {
     /// The lists to draw, in draw order (later entries draw over earlier).
     pub draws: Vec<UiDraw>,
     /// The textures the lists sample, and the ids of the ones to free.
-    /// The set holds a texture only when its content changed since the last
-    /// time the producer sent it, so an empty set means there is nothing to
-    /// upload or free. A renderer that was just rebuilt holds no textures
-    /// and asks for them again (see [`crate::texture`]).
+    ///
+    /// The producer sends a texture only when its content changed, or when a
+    /// renderer that was just rebuilt asked for the whole set again (see
+    /// [`crate::texture`]), so an empty set means there is nothing to upload
+    /// or free.
     pub textures: UiTextureSet,
 }
 

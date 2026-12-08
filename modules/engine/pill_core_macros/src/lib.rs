@@ -14,13 +14,16 @@
 //!
 //! # Design
 //!
-//! A `#[message(...)]` definition becomes a list of `MessageNode` values:
-//! plain text, a styled token in one of four roles (`general_style`,
-//! `specific_style`, `module_style`, `name_style`) holding either a fixed
-//! string or a field, or a plain dynamic value (`value` / `debug_value`). A
-//! `#[transparent]` variant instead forwards both renderings to the error it
-//! wraps, which is the only way to build one message out of another. A
-//! diagnostic code is the namespace plus the variant name in snake case,
+//! One `#[message(...)]` definition becomes a list of `MessageNode` values.
+//! A node is plain text, or a styled token in one of four roles
+//! (`general_style`, `specific_style`, `module_style`, `name_style`), or a
+//! `value` / `debug_value` with no role. A styled token and a plain value each
+//! hold either a fixed string or the name of one field.
+//!
+//! A `#[transparent]` variant instead forwards both renderings to the error it
+//! wraps. That is the only way to reuse the wrapped error's styled rendering.
+//!
+//! A diagnostic code is the namespace plus the variant name in snake case,
 //! unless `#[code(...)]` replaces the suffix.
 
 extern crate proc_macro;
@@ -44,14 +47,14 @@ use syn::{
 // =============================================================================
 
 /// Arguments accepted by `#[engine_error(...)]`.
-struct MacroArguments {
-    /// Diagnostic-code namespace, e.g. `host::build`.
+struct EngineErrorArguments {
+    /// Namespace prefix of every diagnostic code, for example `host::build`.
     namespace_path: Path,
     /// Path of the diagnostics runtime module used by generated code.
     runtime_path: Path,
 }
 
-impl syn::parse::Parse for MacroArguments {
+impl syn::parse::Parse for EngineErrorArguments {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut namespace_path: Option<Path> = None;
         let mut runtime_path: Option<Path> = None;
@@ -133,24 +136,25 @@ enum ValueFormat {
 
 /// One parsed node of a `#[message(...)]` definition.
 enum MessageNode {
-    /// `"plain text"`
+    /// Fixed text, written as a bare string literal.
     Text(LitStr),
-    /// `general_style("Renderer")` or any other role call holding a fixed
-    /// string.
+    /// A role call holding a fixed string, such as `general_style("Renderer")`.
     StaticStyled { role: SemanticRole, text: LitStr },
-    /// `name_style(field)`, `value(field)`, or `debug_value(field)`.
-    FieldStyled {
+    /// A value taken from one field, written as `general_style(field)` or
+    /// another role call, or as `value(field)` / `debug_value(field)` with no
+    /// role.
+    FieldValue {
         role: Option<SemanticRole>,
         field: Ident,
         format: ValueFormat,
     },
 }
 
-/// Argument of one role call in the message language: a fixed string or a
-/// field name.
+/// The argument of one call in the message language: a fixed string or the
+/// name of a field.
 ///
-/// A fixed string becomes a constant token. A field name becomes a dynamic
-/// value that the renderer draws with the role around it.
+/// A fixed string becomes a constant token. A field name becomes a value the
+/// generated code reads at run time and hands to the renderer.
 enum StyleArgument {
     /// A string literal, e.g. `general_style("Renderer")`.
     Static(LitStr),
@@ -204,7 +208,7 @@ impl syn::parse::Parse for MessageNode {
 fn styled_node(role: SemanticRole, argument: StyleArgument) -> MessageNode {
     match argument {
         StyleArgument::Static(text) => MessageNode::StaticStyled { role, text },
-        StyleArgument::Field(field) => MessageNode::FieldStyled {
+        StyleArgument::Field(field) => MessageNode::FieldValue {
             role: Some(role),
             field,
             format: ValueFormat::Display,
@@ -216,7 +220,7 @@ fn styled_node(role: SemanticRole, argument: StyleArgument) -> MessageNode {
 fn plain_node(argument: StyleArgument, format: ValueFormat) -> MessageNode {
     match argument {
         StyleArgument::Static(text) => MessageNode::Text(text),
-        StyleArgument::Field(field) => MessageNode::FieldStyled {
+        StyleArgument::Field(field) => MessageNode::FieldValue {
             role: None,
             field,
             format,
@@ -241,29 +245,31 @@ fn did_you_mean(given_function_name: &str) -> Option<&'static str> {
         .min_by_key(|candidate| edit_distance(given_function_name, candidate))
 }
 
-/// Classic Levenshtein distance between two strings.
+/// Edit distance between two strings: the number of single-character
+/// insertions, deletions and replacements needed to turn one into the other.
 fn edit_distance(left: &str, right: &str) -> usize {
     let right: Vec<char> = right.chars().collect();
-    let mut previous: Vec<usize> = (0..=right.len()).collect();
-    let mut current = vec![0_usize; right.len() + 1];
+    let mut previous_row: Vec<usize> = (0..=right.len()).collect();
+    let mut current_row = vec![0_usize; right.len() + 1];
     for (left_index, left_char) in left.chars().enumerate() {
-        current[0] = left_index + 1;
+        current_row[0] = left_index + 1;
         for (right_index, right_char) in right.iter().enumerate() {
-            current[right_index + 1] = (previous[right_index + 1] + 1)
-                .min(current[right_index] + 1)
-                .min(previous[right_index] + usize::from(left_char != *right_char));
+            current_row[right_index + 1] = (previous_row[right_index + 1] + 1)
+                .min(current_row[right_index] + 1)
+                .min(previous_row[right_index] + usize::from(left_char != *right_char));
         }
-        std::mem::swap(&mut previous, &mut current);
+        std::mem::swap(&mut previous_row, &mut current_row);
     }
-    previous[right.len()]
+    previous_row[right.len()]
 }
 
 // =============================================================================
 // Expansion
 // =============================================================================
 
-/// Everything the macro extracted from one variant.
-struct VariantInfo {
+/// The attributes of one variant: what the macro read from them and what it
+/// copies to the generated enum.
+struct VariantAttributes {
     /// Attributes passed through to the generated enum.
     attributes: Vec<Attribute>,
     /// Parsed `#[message(...)]` nodes, when present.
@@ -280,7 +286,7 @@ struct VariantInfo {
 
 /// Split one variant's attributes into the ones the macro consumes and the
 /// ones it copies to the generated enum.
-fn classify_variant(variant: &Variant) -> syn::Result<VariantInfo> {
+fn classify_variant(variant: &Variant) -> syn::Result<VariantAttributes> {
     let mut attributes = Vec::new();
     let mut message: Option<Vec<MessageNode>> = None;
     let mut is_transparent = false;
@@ -323,7 +329,7 @@ fn classify_variant(variant: &Variant) -> syn::Result<VariantInfo> {
         }
     }
 
-    Ok(VariantInfo {
+    Ok(VariantAttributes {
         attributes,
         message,
         is_transparent,
@@ -341,7 +347,7 @@ fn build_format_string(nodes: &[MessageNode]) -> String {
             MessageNode::Text(text) | MessageNode::StaticStyled { text, .. } => {
                 format_string.push_str(&text.value());
             }
-            MessageNode::FieldStyled {
+            MessageNode::FieldValue {
                 field,
                 format: ValueFormat::Display,
                 ..
@@ -350,7 +356,7 @@ fn build_format_string(nodes: &[MessageNode]) -> String {
                 format_string.push_str(&field.to_string());
                 format_string.push('}');
             }
-            MessageNode::FieldStyled {
+            MessageNode::FieldValue {
                 field,
                 format: ValueFormat::Debug,
                 ..
@@ -408,7 +414,7 @@ fn referenced_fields(variant: &Variant, nodes: &[MessageNode]) -> syn::Result<Ve
 
     let mut referenced_names: Vec<Ident> = Vec::new();
     for node in nodes {
-        let MessageNode::FieldStyled { field, .. } = node else {
+        let MessageNode::FieldValue { field, .. } = node else {
             continue;
         };
         if !named_fields.contains(&field.to_string()) {
@@ -433,7 +439,8 @@ fn referenced_fields(variant: &Variant, nodes: &[MessageNode]) -> syn::Result<Ve
     Ok(referenced_names)
 }
 
-/// Generate one `EngineMessage` match arm for a leaf message variant.
+/// Generate the `EngineMessage` match arm for one variant that carries its own
+/// `#[message(...)]`.
 fn build_message_arm(
     runtime_path: &Path,
     variant: &Variant,
@@ -453,27 +460,27 @@ fn build_message_arm(
         Fields::Unnamed(_) => quote!((..)),
     };
 
-    let steps = build_message_steps(runtime_path, nodes);
+    let renderer_calls = build_renderer_calls(runtime_path, nodes);
     let cfg_attributes = cfg_attributes(variant);
 
     quote! {
-        #(#cfg_attributes)* Self::#ident #pattern => { #(#steps;)* Ok(()) },
+        #(#cfg_attributes)* Self::#ident #pattern => { #(#renderer_calls;)* Ok(()) },
     }
 }
 
-/// Build the renderer calls for one leaf variant's semantic message.
-fn build_message_steps(runtime_path: &Path, nodes: &[MessageNode]) -> Vec<TokenStream2> {
+/// Build one renderer call per node of one variant's message.
+fn build_renderer_calls(runtime_path: &Path, nodes: &[MessageNode]) -> Vec<TokenStream2> {
     nodes
         .iter()
         .map(|node| {
-            let step = match node {
+            let renderer_call = match node {
                 MessageNode::Text(text) => quote!(renderer.text(#text)),
                 MessageNode::StaticStyled { role, text } => {
                     let role_ident =
                         Ident::new(role.runtime_variant_name(), proc_macro2::Span::call_site());
                     quote!(renderer.styled(#runtime_path::SemanticRole::#role_ident, &#text))
                 }
-                MessageNode::FieldStyled {
+                MessageNode::FieldValue {
                     role: Some(role),
                     field,
                     ..
@@ -482,18 +489,18 @@ fn build_message_steps(runtime_path: &Path, nodes: &[MessageNode]) -> Vec<TokenS
                         Ident::new(role.runtime_variant_name(), proc_macro2::Span::call_site());
                     quote!(renderer.styled(#runtime_path::SemanticRole::#role_ident, #field))
                 }
-                MessageNode::FieldStyled {
+                MessageNode::FieldValue {
                     role: None,
                     field,
                     format: ValueFormat::Display,
                 } => quote!(renderer.value(#field)),
-                MessageNode::FieldStyled {
+                MessageNode::FieldValue {
                     role: None,
                     field,
                     format: ValueFormat::Debug,
                 } => quote!(renderer.debug_value(#field)),
             };
-            quote!(#step?)
+            quote!(#renderer_call?)
         })
         .collect()
 }
@@ -539,7 +546,7 @@ fn build_transparent_arm(runtime_path: &Path, variant: &Variant) -> syn::Result<
 
 /// Collect the traits the enum already derives.
 fn existing_derives(error_enum: &ItemEnum) -> HashSet<String> {
-    let mut found = HashSet::new();
+    let mut derive_names = HashSet::new();
     for attribute in error_enum
         .attrs
         .iter()
@@ -551,11 +558,11 @@ fn existing_derives(error_enum: &ItemEnum) -> HashSet<String> {
         };
         for path in paths {
             if let Some(segment) = path.segments.last() {
-                found.insert(segment.ident.to_string());
+                derive_names.insert(segment.ident.to_string());
             }
         }
     }
-    found
+    derive_names
 }
 
 // =============================================================================
@@ -576,8 +583,10 @@ fn existing_derives(error_enum: &ItemEnum) -> HashSet<String> {
 /// - A variant has neither `#[message(...)]` nor `#[transparent]`.
 /// - A variant mixes `#[message(...)]` with `#[transparent]`.
 /// - A variant repeats `#[message(...)]`.
-/// - A `#[message(...)]` is empty, references an unknown field, or styles a
-///   field of an unnamed variant.
+/// - A `#[message(...)]` is empty, names a field that the variant does not
+///   have, or names a field of an unnamed variant.
+/// - A `#[message(...)]` calls an unknown message function, or passes
+///   something that is neither a string literal nor a field name.
 /// - A `#[transparent]` variant does not wrap exactly one error field.
 ///
 /// # Debug aid
@@ -602,9 +611,9 @@ fn existing_derives(error_enum: &ItemEnum) -> HashSet<String> {
 /// ```
 #[proc_macro_attribute]
 pub fn engine_error(attribute: TokenStream, item_tokens: TokenStream) -> TokenStream {
-    let macro_arguments = parse_macro_input!(attribute as MacroArguments);
+    let engine_error_arguments = parse_macro_input!(attribute as EngineErrorArguments);
     let mut error_enum = parse_macro_input!(item_tokens as ItemEnum);
-    expand_engine_error(macro_arguments, &mut error_enum)
+    expand_engine_error(engine_error_arguments, &mut error_enum)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -616,23 +625,23 @@ pub fn engine_error(attribute: TokenStream, item_tokens: TokenStream) -> TokenSt
 /// attributes are added. It checks the message definitions, then emits the enum
 /// together with its `EngineMessage` implementation.
 fn expand_engine_error(
-    macro_arguments: MacroArguments,
+    engine_error_arguments: EngineErrorArguments,
     error_enum: &mut ItemEnum,
 ) -> syn::Result<TokenStream2> {
-    let namespace = namespace_string(&macro_arguments.namespace_path);
+    let namespace = namespace_string(&engine_error_arguments.namespace_path);
 
     // Step 1: Rewrite every variant and build the match arms that render it.
     let mut variants = Vec::new();
     let mut arms: Vec<TokenStream2> = Vec::new();
     for variant in &error_enum.variants {
-        let variant_info = classify_variant(variant)?;
-        if variant_info.message.is_none() && !variant_info.is_transparent {
+        let variant_attributes = classify_variant(variant)?;
+        if variant_attributes.message.is_none() && !variant_attributes.is_transparent {
             return Err(syn::Error::new_spanned(
                 variant,
                 "error variant must have either `#[message(...)]` or `#[transparent]`",
             ));
         }
-        if variant_info.message.is_some() && variant_info.is_transparent {
+        if variant_attributes.message.is_some() && variant_attributes.is_transparent {
             return Err(syn::Error::new_spanned(
                 variant,
                 "error variant cannot be both `#[message(...)]` and `#[transparent]`",
@@ -640,9 +649,9 @@ fn expand_engine_error(
         }
 
         let mut generated_variant = variant.clone();
-        generated_variant.attrs = variant_info.attributes;
+        generated_variant.attrs = variant_attributes.attributes;
 
-        if variant_info.is_transparent {
+        if variant_attributes.is_transparent {
             generated_variant
                 .attrs
                 .push(syn::parse_quote!(#[error(transparent)]));
@@ -650,11 +659,11 @@ fn expand_engine_error(
                 .attrs
                 .push(syn::parse_quote!(#[diagnostic(transparent)]));
             arms.push(build_transparent_arm(
-                &macro_arguments.runtime_path,
+                &engine_error_arguments.runtime_path,
                 variant,
             )?);
         } else {
-            let nodes = variant_info.message.expect("validated above");
+            let nodes = variant_attributes.message.expect("validated above");
             if nodes.is_empty() {
                 return Err(syn::Error::new_spanned(
                     variant,
@@ -668,22 +677,23 @@ fn expand_engine_error(
                 .push(syn::parse_quote!(#[error(#format_string)]));
 
             // Build the diagnostic code from the namespace and the variant
-            // name. `#[code(...)]` replaces the variant name part, and a code
-            // written on the author's `#[diagnostic(...)]` replaces it whole.
-            if !variant_info.user_declares_code {
-                let code_suffix = variant_info
+            // name. `#[code(...)]` replaces the variant name part. A code
+            // written in the author's own `#[diagnostic(...)]` replaces the
+            // generated one entirely.
+            if !variant_attributes.user_declares_code {
+                let code_suffix = variant_attributes
                     .code_override
                     .as_ref()
                     .map_or_else(|| to_snake_case(&variant.ident), |ident| ident.to_string());
                 let diagnostic_code = format!("{namespace}::{code_suffix}");
-                match &variant_info.user_diagnostic {
+                match &variant_attributes.user_diagnostic {
                     Some(attribute) => {
                         // Merge the generated code into the user's diagnostic
                         // arguments so the derive sees a single attribute.
                         if let Meta::List(list) = &attribute.meta {
-                            let inner = &list.tokens;
+                            let diagnostic_arguments = &list.tokens;
                             generated_variant.attrs.push(syn::parse_quote!(
-                                #[diagnostic(code(#diagnostic_code), #inner)]
+                                #[diagnostic(code(#diagnostic_code), #diagnostic_arguments)]
                             ));
                         } else {
                             generated_variant
@@ -698,12 +708,12 @@ fn expand_engine_error(
                             .push(syn::parse_quote!(#[diagnostic(code(#diagnostic_code))]));
                     }
                 }
-            } else if let Some(attribute) = &variant_info.user_diagnostic {
+            } else if let Some(attribute) = &variant_attributes.user_diagnostic {
                 generated_variant.attrs.push(attribute.clone());
             }
 
             arms.push(build_message_arm(
-                &macro_arguments.runtime_path,
+                &engine_error_arguments.runtime_path,
                 variant,
                 &nodes,
                 &referenced_fields,
@@ -736,7 +746,7 @@ fn expand_engine_error(
     // Step 3: Emit the enum plus its semantic rendering implementation.
     let enum_ident = &error_enum.ident;
     let (impl_generics, type_generics, where_clause) = error_enum.generics.split_for_impl();
-    let runtime_path = &macro_arguments.runtime_path;
+    let runtime_path = &engine_error_arguments.runtime_path;
 
     let expanded_enum = quote! {
         #error_enum
@@ -758,7 +768,7 @@ fn expand_engine_error(
     // to `ENGINE_ERROR_MACRO_DEBUG_DIR` or the system temp directory, never to
     // the compiler's working directory, where an untracked `.rs` next to the
     // workspace manifest would be a surprise. The path is printed because a
-    // proc macro has no other way to say anything.
+    // proc macro has no supported way to add a note to the build output.
     if std::env::var_os("ENGINE_ERROR_MACRO_DEBUG").is_some() {
         let directory = std::env::var_os("ENGINE_ERROR_MACRO_DEBUG_DIR")
             .map(std::path::PathBuf::from)

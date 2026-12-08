@@ -1,0 +1,6 @@
+# The embedded device config's own identity: what the build compiles for and which chip it
+# flashes. A project names the embedded device config folder under
+# `build_target_overrides.embedded_device`, and the build reads the triple and chip
+# from here, so neither is written in a project's settings.
+triple: xtensa-esp32s3-espidf
+chip: esp32s3

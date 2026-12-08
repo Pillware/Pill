@@ -1,27 +1,28 @@
-//! Watch the configured source tree for file changes and tell the main
-//! thread to reload.
+//! Watches folders for file changes and asks the main thread to reload, and
+//! holds the worker thread that every host watcher is built on.
 //!
 //! # Responsibilities
 //!
-//! - Spawn a worker thread that watches the source tree for changes.
+//! - Spawn the worker thread that runs a platform file watcher and groups a
+//!   burst of events into one batch.
 //! - Decide which file events and paths count as a source edit, so only a
 //!   real edit starts a reload.
-//! - Bump a reload generation counter when a relevant event arrives;
-//!   the main thread reloads when it sees a generation it has not handled.
+//! - Add one to a reload counter when an edit arrives. The main thread
+//!   reloads when it sees a count it has not handled yet.
 //! - Record when each signal fired, so the frame loop can time a reload from
 //!   the save that caused it.
 //! - Report which files changed, so a reload can be traced back to a save.
-//! - Let `notify` handle the differences between the platforms' file
-//!   notifications.
+//! - Let `notify`, the file-watching crate, handle the differences between the
+//!   platforms' notifications.
 //!
 //! # Design
 //!
 //! The watcher runs on its own thread, so watching never blocks the main
-//! loop. Several notifications for one save are joined into one signal: the
-//! worker waits out the debounce window, collects the paths it saw and
-//! reports them. The main thread compares the generation counter against the
-//! last value it handled on every loop, so a save that arrives during a
-//! reload is never lost.
+//! loop. Several notifications for one save become one signal: the worker
+//! waits for the burst of events to stop, collects the paths it saw and
+//! reports them. On every frame, the main thread compares the counter with the
+//! last value it handled, so a save that arrives during a reload is never
+//! lost.
 
 // Standard library
 use std::collections::HashSet;
@@ -43,21 +44,23 @@ use pill_core::{info, warn};
 // Constants
 // =============================================================================
 
-/// File events that arrive within this window are joined into one reload.
+/// How long file events are collected before they are reported as one change.
 ///
-/// The wait is pure delay: every edit sleeps for this long before any work
-/// starts. It is needed because one save produces several notifications -
-/// editors write, rename and touch metadata - and without the wait each one
-/// would start its own rebuild. A burst lasts a few milliseconds, so the
-/// window only has to outlast that, and it stays far below what a developer
-/// would notice. Override it with `PILL_WATCH_DEBOUNCE_MS` when an editor's
-/// save pattern needs more room.
+/// The wait is always spent: every edit sleeps for this long before any work
+/// starts. It exists because one save produces several notifications - the
+/// editor writes, renames and touches file metadata - and without the wait
+/// each one would start its own rebuild. A burst of them lasts a few
+/// milliseconds, so this wait only has to be longer than that, and it is far
+/// below what a developer would notice. The project's `host.watch_debounce_ms`
+/// setting replaces it when an editor's save pattern needs more time.
 const DEFAULT_DEBOUNCE_MILLISECONDS: u64 = 60;
 
-/// Environment variable overriding the debounce window.
-const DEBOUNCE_OVERRIDE_VARIABLE: &str = "PILL_WATCH_DEBOUNCE_MS";
+/// The debounce wait this run uses, in milliseconds. The host sets it from the
+/// project's settings before any watcher starts.
+static DEBOUNCE_MILLISECONDS: AtomicU64 = AtomicU64::new(DEFAULT_DEBOUNCE_MILLISECONDS);
 
-/// Directory names that never contain source code worth rebuilding for.
+/// Names of build output directories, which are skipped at the top of a
+/// watched tree.
 const IGNORED_DIRECTORY_NAMES: [&str; 3] = ["target", "bin", "obj"];
 
 /// Suffixes editors use for temporary and swap files written around saves.
@@ -71,74 +74,91 @@ const REPORTED_PATH_LIMIT: usize = 5;
 
 /// How many recent triggers [`TriggerLog`] keeps for the frame loop.
 ///
-/// The loop consumes the generation it acts on, so the bound only has to
-/// cover signals that were superseded before they were ever read.
+/// The frame loop takes the trigger for each generation it acts on, so this
+/// only has to cover signals that a newer signal replaced before they were
+/// read.
 const TRIGGER_LOG_CAPACITY: usize = 16;
 
 // =============================================================================
 // Types
 // =============================================================================
 
+/// The two strings a watcher supplies about itself: its thread name and the
+/// message it logs when the backend reports an error.
+///
+/// Two plain `&str` parameters would compile in either order, and a swapped
+/// pair would name the worker thread after the error message and log the
+/// thread name as the failure. One struct makes every call site read in the
+/// right order.
+pub(crate) struct WatcherLabels {
+    /// Name given to the watcher's worker thread, visible in a debugger, a panic
+    /// message and the backend's own diagnostics.
+    pub(crate) thread_name: &'static str,
+    /// Message logged when the backend hands the callback an error.
+    pub(crate) callback_error_message: &'static str,
+}
+
 /// What one debounce window produced: when its signal fired, and how long the
 /// save had waited before that.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SourceTrigger {
-    /// The generation this trigger published, which is the value the frame
-    /// loop compares its own counter against.
+    /// The generation this trigger recorded. The frame loop compares it with
+    /// its own counter.
     pub(crate) generation: u64,
-    /// Monotonic instant the signal was published.
+    /// The instant the signal was recorded, on the engine's monotonic clock.
     pub(crate) fired_at: Instant,
     /// Milliseconds from the newest edited file's modification time to the
-    /// signal, debounce included; `NaN` when no timestamp could be read.
+    /// signal, including the debounce wait. `NaN` when no timestamp could be
+    /// read, or when the file's time is later than the current time.
     pub(crate) detection_delay_ms: f64,
 }
 
-/// The project watcher's most recent triggers.
+/// The most recent triggers recorded by the project's own watchers.
 ///
-/// This is what lets the frame loop measure a reload from the save that caused
+/// This is what lets the frame loop time a reload from the save that caused
 /// it: the signal's instant marks the end of the wait, and the delay from the
-/// file's modification time marks the start. Only the project watcher records
-/// here; the module and renderer watchers pass `None`, because nothing times a
-/// reload from their signals.
+/// file's modification time marks the start. Only the project module's watcher
+/// and the project editor's watcher record here. The module and renderer
+/// watchers pass `None`, because nothing times a reload from their signals.
 pub(crate) struct TriggerLog {
-    /// Newest last. Guarded because the watcher thread writes while the frame
-    /// thread reads.
-    entries: Mutex<Vec<SourceTrigger>>,
+    /// Newest last. Behind a `Mutex` because the watcher thread writes while
+    /// the frame thread reads.
+    triggers: Mutex<Vec<SourceTrigger>>,
 }
 
 impl TriggerLog {
     /// An empty log.
     pub(crate) fn new() -> Self {
         Self {
-            entries: Mutex::new(Vec::new()),
+            triggers: Mutex::new(Vec::new()),
         }
     }
 
-    /// Record one fired trigger, evicting the oldest past the bound.
+    /// Records one fired trigger, dropping the oldest when the log is full.
     fn record(&self, trigger: SourceTrigger) {
-        let mut entries = self
-            .entries
+        let mut triggers = self
+            .triggers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if entries.len() >= TRIGGER_LOG_CAPACITY {
-            entries.remove(0);
+        if triggers.len() >= TRIGGER_LOG_CAPACITY {
+            triggers.remove(0);
         }
-        entries.push(trigger);
+        triggers.push(trigger);
     }
 
-    /// Take the trigger that published `generation`, if it is still logged.
+    /// Takes the trigger recorded for `generation`, if it is still in the log.
     ///
-    /// The entry is taken out rather than read, so one signal is counted
+    /// The trigger is removed rather than copied, so one signal is counted
     /// against exactly one reload: the reload that handled its generation.
     pub(crate) fn take(&self, generation: u64) -> Option<SourceTrigger> {
-        let mut entries = self
-            .entries
+        let mut triggers = self
+            .triggers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let index = entries
+        let trigger_index = triggers
             .iter()
             .position(|entry| entry.generation == generation)?;
-        Some(entries.remove(index))
+        Some(triggers.remove(trigger_index))
     }
 }
 
@@ -146,17 +166,16 @@ impl TriggerLog {
 // Free Functions
 // =============================================================================
 
-/// Returns how long a burst of file events is joined into one signal, read
-/// once per process.
+/// Returns how long a burst of file events is collected into one signal.
 pub(crate) fn debounce_duration() -> Duration {
-    static RESOLVED: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *RESOLVED.get_or_init(|| {
-        let milliseconds = std::env::var(DEBOUNCE_OVERRIDE_VARIABLE)
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_DEBOUNCE_MILLISECONDS);
-        Duration::from_millis(milliseconds)
-    })
+    Duration::from_millis(DEBOUNCE_MILLISECONDS.load(Ordering::Relaxed))
+}
+
+/// Sets how long every watcher collects a burst of file events, from the
+/// project's `host.watch_debounce_ms`. The host calls it once at startup,
+/// before the first watcher starts.
+pub(crate) fn set_debounce_milliseconds(milliseconds: u64) {
+    DEBOUNCE_MILLISECONDS.store(milliseconds, Ordering::Relaxed);
 }
 
 /// Whether an event kind is a source change worth rebuilding for.
@@ -175,13 +194,13 @@ pub(crate) fn is_relevant_event(kind: &EventKind) -> bool {
 
 /// Whether a changed absolute path should start a rebuild.
 ///
-/// Both sides are turned into their real paths first, so a symlinked directory
-/// cannot pass events from outside the watch tree. The remaining rules are
-/// then applied to the relative path. A deleted path resolves through its
-/// nearest ancestor that still exists (see
+/// The path and the watch root are both turned into their real paths first, so
+/// a symlinked directory cannot let events in from outside the watched tree.
+/// The remaining rules then run on the relative path. A deleted path is
+/// resolved through its nearest ancestor that still exists (see
 /// [`canonicalize_through_existing_ancestor`]), because a file that was just
 /// removed cannot be resolved at all.
-fn is_relevant_path(path: &Path, watch_root: &Path) -> bool {
+fn is_relevant_absolute_path(path: &Path, watch_root: &Path) -> bool {
     let Ok(canonical_root) = watch_root.canonicalize() else {
         return false;
     };
@@ -197,16 +216,16 @@ fn is_relevant_path(path: &Path, watch_root: &Path) -> bool {
     is_relevant_relative_path(relative_path)
 }
 
-/// Resolve a path that may no longer exist.
+/// Resolves a path that may no longer exist.
 ///
 /// `Path::canonicalize` needs every part of the path to exist, and a file that
 /// was just deleted cannot meet that. This walks up through the path's
-/// ancestors to the first one that resolves, then puts the missing parts back
-/// as plain names. A path that still exists resolves exactly as `canonicalize`
-/// would, and a removed one still resolves to the place it used to occupy. A
-/// `..` among the missing parts is refused: the walk up already resolved the
-/// directory, and a component that climbed back out of it would hand the
-/// watch-root check a path it would then trust.
+/// ancestors to the first one that resolves, then adds the missing components
+/// back as plain names. A path that still exists resolves exactly as
+/// `canonicalize` would, and a removed one still resolves to the place it used
+/// to occupy. A `..` among the missing components is refused: the walk up
+/// already resolved the directory, and a component that climbed back out of it
+/// would hand the watch-root check a path it would then trust.
 fn canonicalize_through_existing_ancestor(path: &Path) -> Option<PathBuf> {
     let mut missing_tail: Vec<&OsStr> = Vec::new();
     for ancestor in path.ancestors() {
@@ -232,8 +251,9 @@ fn canonicalize_through_existing_ancestor(path: &Path) -> Option<PathBuf> {
 /// deeper directories may legitimately use the same names. Hidden files and
 /// directories, and editor temporary files, are excluded at any depth.
 fn is_relevant_relative_path(relative_path: &Path) -> bool {
-    // Build outputs are anchored to the watch root: `target/...` directly
-    // beneath it is compiler output, while `src/target_logic/` is source.
+    // Build output names are ignored only at the top of the watched tree: a
+    // `target/` folder directly under it is compiler output, while a nested
+    // `src/target_logic/` folder is source.
     if let Some(first) = relative_path.components().next() {
         if let Some(name) = first.as_os_str().to_str() {
             if IGNORED_DIRECTORY_NAMES.contains(&name) {
@@ -254,7 +274,7 @@ fn is_relevant_relative_path(relative_path: &Path) -> bool {
     // Editor temporary files appear and disappear around every save and
     // would otherwise start a rebuild of half-written content. A file name
     // that is not valid UTF-8 counts as relevant: it cannot match any ignore
-    // suffix, and filtering it out would stop hot reload without a word.
+    // suffix, and dropping it would stop hot reload with nothing logged.
     match relative_path.file_name().and_then(|name| name.to_str()) {
         Some(name) => !EDITOR_TEMPORARY_FILE_SUFFIXES
             .iter()
@@ -263,16 +283,17 @@ fn is_relevant_relative_path(relative_path: &Path) -> bool {
     }
 }
 
-/// Spawn the notify watcher and its debounce worker, the part the source,
-/// asset and shader watchers share.
+/// Starts a file watcher and the worker thread that groups its events, the
+/// machinery the source, asset and shader watchers share.
 ///
-/// The callback keeps every path that `accepts_path` allows out of every event
-/// that `accepts_event` allows. The worker waits out the debounce window,
-/// collects the paths the burst produced and hands them to `on_settled_burst`,
-/// which returns whether the worker should keep running. The watcher itself
-/// moves into the worker, so its OS handles stay registered exactly as long as
-/// the worker lives. `callback_error_message` is the message logged when the
-/// backend hands the callback an error; watching must never panic inside it,
+/// `root` is the folder to watch, recursively. The callback keeps the paths
+/// that `accepts_path` allows from the events that `accepts_event` allows and
+/// sends them to the worker. The worker waits for the burst of events to stop,
+/// collects the paths it saw and hands them to `on_settled_burst`, which
+/// returns whether the worker should keep running. The watcher moves into the
+/// worker, so its OS handles stay registered for exactly as long as the worker
+/// lives. `labels` names the worker thread and carries the message logged when
+/// the backend passes the callback an error. The callback must never panic,
 /// because some backends run it on their own threads.
 ///
 /// # Errors
@@ -282,8 +303,7 @@ fn is_relevant_relative_path(relative_path: &Path) -> bool {
 /// [`WatcherError::RegistrationFailed`] when `root` cannot be watched.
 pub(crate) fn spawn_settled_watcher<F>(
     root: PathBuf,
-    thread_name: &str,
-    callback_error_message: &'static str,
+    labels: WatcherLabels,
     accepts_event: impl Fn(&EventKind) -> bool + Send + 'static,
     accepts_path: impl Fn(&Path) -> bool + Send + 'static,
     mut on_settled_burst: F,
@@ -293,15 +313,15 @@ where
 {
     // Step 1: Create the watcher whose callback filters events and forwards
     // the accepted paths to the worker.
-    let (path_sender, paths) = std::sync::mpsc::channel::<PathBuf>();
+    let (path_sender, path_receiver) = std::sync::mpsc::channel::<PathBuf>();
     let mut watcher = RecommendedWatcher::new(
         move |result: Result<Event, notify::Error>| match result {
             Ok(event) => {
                 if accepts_event(&event.kind) {
                     for path in event.paths {
                         if accepts_path(&path) {
-                            // A failed send only means the worker has shut
-                            // down, and the callback can do nothing about it.
+                            // A failed send only means the worker has stopped,
+                            // and the callback can do nothing about it.
                             let _ = path_sender.send(path);
                         }
                     }
@@ -314,7 +334,7 @@ where
                     target: telemetry_target::HOT_RELOAD,
                     error = %error,
                     "{}",
-                    callback_error_message
+                    labels.callback_error_message
                 );
             }
         },
@@ -335,19 +355,19 @@ where
 
     // Step 3: Spawn the worker thread and hand the watcher over to it.
     std::thread::Builder::new()
-        .name(thread_name.to_owned())
+        .name(labels.thread_name.to_owned())
         .spawn(move || {
             // RecommendedWatcher unregisters its OS handles when dropped.
             // Move it into the worker even though the loop never calls it
             // directly, keeping those handles alive for exactly as long as
             // the worker lives.
             let _watcher = watcher;
-            while let Ok(first_path) = paths.recv() {
+            while let Ok(first_path) = path_receiver.recv() {
                 // One save can produce several notifications for the same
                 // file, so wait for the burst to stop before collecting it.
                 std::thread::sleep(debounce_duration());
                 let mut touched_paths = vec![first_path];
-                touched_paths.extend(paths.try_iter());
+                touched_paths.extend(path_receiver.try_iter());
                 if !on_settled_burst(&root, touched_paths) {
                     // The callback asked the worker to stop, so it ends.
                     return;
@@ -360,14 +380,20 @@ where
     Ok(())
 }
 
-/// Watch the configured source tree and ask for a reload from a worker
-/// thread.
+/// Starts a background thread that watches the configured source folder and
+/// asks for a reload when a file in it changes.
+///
+/// `watch_directory` is relative to `workspace_root`. Each change adds one to
+/// `reload_generation`, and the main loop starts a reload when it sees the new
+/// value. If `triggers` is given, each change is also recorded there with its
+/// timing, so the reload can be timed from the moment the file was saved.
 ///
 /// # Errors
 ///
-/// Returns [`WatcherError::WatchDirectoryMissing`] when the joined watch path
-/// does not exist, and otherwise the failures [`spawn_settled_watcher`]
-/// reports: creating the watcher or the worker, and registering the watch.
+/// Returns [`WatcherError::WatchDirectoryMissing`] when the combined watch path
+/// does not exist. Otherwise it returns the failures
+/// [`spawn_settled_watcher`] reports: the watcher or the worker thread could
+/// not be created, or the watch could not be registered.
 pub(crate) fn spawn_source_watcher(
     workspace_root: PathBuf,
     module_name: &str,
@@ -375,12 +401,13 @@ pub(crate) fn spawn_source_watcher(
     reload_generation: Arc<AtomicU64>,
     triggers: Option<Arc<TriggerLog>>,
 ) -> Result<(), WatcherError> {
-    // Step 1: Resolve and validate the configured watch directory.
-    // Watch paths are configured relative to the workspace root so the same
-    // configuration works regardless of the process's current directory.
+    // Step 1: Build the full path to the watched folder and check that it
+    // exists. Watch paths are configured relative to the workspace root, so
+    // the same configuration works whatever the process's current directory
+    // is.
     let watch_path = workspace_root.join(watch_directory);
 
-    // Fail during host setup instead of running the whole session without hot
+    // Fail during host setup rather than run the whole session without hot
     // reload when a module configuration names a source path that no longer
     // exists.
     if !watch_path.exists() {
@@ -398,25 +425,28 @@ pub(crate) fn spawn_source_watcher(
         "watching for source changes"
     );
 
-    // Step 2: Spawn the shared watcher worker with the filters this watcher
-    // needs (paths resolved under the watch root, relative paths that matter)
-    // and the handler for one settled burst: report the paths, log the change,
-    // add one to the reload generation and record the trigger.
+    // Step 2: Start the shared watcher worker with the two filters this
+    // watcher needs (paths under the watched folder, relative paths that
+    // matter) and the closure that runs once per group of changes: it builds
+    // the list of paths, logs the change, adds one to the reload counter and
+    // records the trigger.
     let accept_root = watch_path.clone();
     let report_root = watch_path.clone();
     spawn_settled_watcher(
         watch_path,
-        "pill source watcher",
-        "file watcher error",
+        WatcherLabels {
+            thread_name: "pill source watcher",
+            callback_error_message: "file watcher error",
+        },
         is_relevant_event,
-        move |path| is_relevant_path(path, &accept_root),
+        move |path| is_relevant_absolute_path(path, &accept_root),
         move |_root, touched_paths| {
-            // One source save can produce several notifications for the same
-            // file, so the burst is deduplicated before it is reported.
+            // A save can produce several notifications for the same file, so
+            // duplicates are removed before they are reported.
             let changed_paths: HashSet<PathBuf> = touched_paths.into_iter().collect();
 
-            // Build a short report of the changed paths for the console. Paths
-            // are printed relative to the watched directory.
+            // Build the short list of changed paths for the console log. Paths
+            // are printed relative to the watched folder.
             let mut changed_path_report: String = changed_paths
                 .iter()
                 .take(REPORTED_PATH_LIMIT)
@@ -434,14 +464,14 @@ pub(crate) fn spawn_source_watcher(
                     changed_paths.len() - REPORTED_PATH_LIMIT
                 ));
             }
-            // How long the edit waited before this thread saw it, measured from
-            // the file's own modification time. Logged at INFO because a slow
-            // save-to-live is dominated by this number rather than by the patch
-            // that follows it, and nothing outside this process can measure it
-            // without timing the whole span.
+            // Measure how long it took this thread to notice the change: the
+            // time since the newest changed file was last modified. When a save
+            // takes long to show up in the running game, this wait is usually
+            // the cause, not the reload that follows it, so it is logged at
+            // INFO.
             //
-            // The debounce window above is part of the number, so a healthy
-            // reading is a little over that window, not zero.
+            // This time always includes the debounce wait above, so a normal
+            // value is a little above that wait, not zero.
             let detection_delay_ms = changed_paths
                 .iter()
                 .filter_map(|path| std::fs::metadata(path).ok())
@@ -458,16 +488,17 @@ pub(crate) fn spawn_source_watcher(
                 "source change detected"
             );
 
-            // Add one to the reload generation. The main loop compares the
-            // value against the last one it handled, so a signal is never lost.
-            // Release publishing makes every earlier write on this thread
-            // visible to the Acquire read on the frame loop.
+            // Ask for a reload by adding one to the counter. The main loop
+            // compares it with the last value it handled, so no change gets
+            // lost even if several arrive before it checks. `Release` makes
+            // sure the main loop, which reads with `Acquire`, also sees
+            // everything this thread wrote before the update.
             let generation = reload_generation.fetch_add(1, Ordering::Release) + 1;
-            // Publish the signal's instant beside the counter, so the frame
-            // loop can count the reload it starts as caused by this save rather
-            // than by the frame that noticed the save.
-            if let Some(triggers) = triggers.as_ref() {
-                triggers.record(SourceTrigger {
+            // Store the signal's instant next to the counter, so the frame
+            // loop can count the reload it starts as caused by this save
+            // rather than by the frame that noticed the save.
+            if let Some(trigger_log) = triggers.as_ref() {
+                trigger_log.record(SourceTrigger {
                     generation,
                     fired_at: Instant::now(),
                     detection_delay_ms,
@@ -552,30 +583,34 @@ mod tests {
         assert!(!is_relevant_relative_path(Path::new("src/main.rs.swx")));
     }
 
-    /// Checks that deleting a source file inside the watch tree still counts as
-    /// a change, which a plain `canonicalize` cannot express, while deleting
-    /// editor noise or a file outside the root does not.
+    /// Checks that deleting a source file inside the watched tree still counts
+    /// as a change, which a plain `canonicalize` cannot express, and that
+    /// deleting editor noise or a file outside the root does not.
     #[test]
     fn deleted_source_files_stay_relevant() {
-        let base = std::env::temp_dir().join(format!("pill_watcher_delete_{}", std::process::id()));
-        let watch_root = base.join("watch");
+        let scratch_root =
+            std::env::temp_dir().join(format!("pill_watcher_delete_{}", std::process::id()));
+        let watch_root = scratch_root.join("watch");
         std::fs::create_dir_all(watch_root.join("src")).unwrap();
 
-        let deleted = watch_root.join("src").join("project.rs");
-        std::fs::write(&deleted, "// test").unwrap();
-        std::fs::remove_file(&deleted).unwrap();
+        let deleted_source_path = watch_root.join("src").join("project.rs");
+        std::fs::write(&deleted_source_path, "// test").unwrap();
+        std::fs::remove_file(&deleted_source_path).unwrap();
         assert!(
-            is_relevant_path(&deleted, &watch_root),
+            is_relevant_absolute_path(&deleted_source_path, &watch_root),
             "a removed source file must still be relevant"
         );
 
-        let outside = base.join("outside.rs");
-        assert!(!is_relevant_path(&outside, &watch_root));
+        let outside_source_path = scratch_root.join("outside.rs");
+        assert!(!is_relevant_absolute_path(
+            &outside_source_path,
+            &watch_root
+        ));
 
-        let noise = watch_root.join("src").join("main.rs.swx");
-        assert!(!is_relevant_path(&noise, &watch_root));
+        let editor_noise_path = watch_root.join("src").join("main.rs.swx");
+        assert!(!is_relevant_absolute_path(&editor_noise_path, &watch_root));
 
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&scratch_root);
     }
 
     /// Checks that a file outside the watch root is rejected and one inside it
@@ -584,21 +619,22 @@ mod tests {
     /// tree.
     #[test]
     fn paths_outside_the_watch_root_are_filtered_out() {
-        let base = std::env::temp_dir().join(format!("pill_watcher_test_{}", std::process::id()));
-        let watch_root = base.join("watch");
-        let outside = base.join("outside");
+        let scratch_root =
+            std::env::temp_dir().join(format!("pill_watcher_test_{}", std::process::id()));
+        let watch_root = scratch_root.join("watch");
+        let outside_directory = scratch_root.join("outside");
         std::fs::create_dir_all(&watch_root).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&outside_directory).unwrap();
 
-        let outside_file = outside.join("project.rs");
+        let outside_file = outside_directory.join("project.rs");
         std::fs::write(&outside_file, "// test").unwrap();
-        assert!(!is_relevant_path(&outside_file, &watch_root));
+        assert!(!is_relevant_absolute_path(&outside_file, &watch_root));
 
         let inside_file = watch_root.join("main.rs");
         std::fs::write(&inside_file, "// test").unwrap();
-        assert!(is_relevant_path(&inside_file, &watch_root));
+        assert!(is_relevant_absolute_path(&inside_file, &watch_root));
 
-        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&scratch_root);
     }
 
     /// Checks that the trigger log hands each generation back exactly once,
@@ -611,9 +647,9 @@ mod tests {
             fired_at: Instant::now(),
             detection_delay_ms: 5.0,
         });
-        let taken = log.take(1).expect("the recorded trigger is handed back");
-        assert_eq!(taken.generation, 1);
-        assert_eq!(taken.detection_delay_ms, 5.0);
+        let taken_trigger = log.take(1).expect("the recorded trigger is handed back");
+        assert_eq!(taken_trigger.generation, 1);
+        assert_eq!(taken_trigger.detection_delay_ms, 5.0);
         assert!(
             log.take(1).is_none(),
             "a taken generation cannot be taken twice"
@@ -634,8 +670,8 @@ mod tests {
     }
 
     /// Checks that a file name that is not valid UTF-8 still counts, instead of
-    /// being dropped without a word. Unix-only, because a non-UTF-8 `OsStr`
-    /// cannot be built through stable APIs on Windows.
+    /// being dropped silently. Unix-only, because a non-UTF-8 `OsStr` cannot be
+    /// built through stable APIs on Windows.
     #[cfg(unix)]
     #[test]
     fn non_utf8_file_names_stay_relevant() {
@@ -646,10 +682,11 @@ mod tests {
         ))));
     }
 
-    /// A save inside a subdirectory of the watched tree has to reach the
-    /// reload trigger, not only a save beside the watch root: the editor shell
-    /// keeps its tab sources one level down (`src/shell/tab_entities.rs`) and
-    /// a live patch for them is what the editor's own suite waits for.
+    /// A save inside a subdirectory of the watched tree has to start a reload,
+    /// not only a save beside the watch root: the editor shell keeps its tab
+    /// sources one directory down, in
+    /// `modules/editor/pill_editor_shell/src/shell/tab_entities.rs`, and the
+    /// editor's own suite waits for a live patch of them.
     #[test]
     fn a_save_in_a_subdirectory_reaches_the_trigger() {
         use std::sync::atomic::AtomicU64;
@@ -661,20 +698,22 @@ mod tests {
 
         let root =
             std::env::temp_dir().join(format!("pill-watcher-recursive-{}", std::process::id()));
-        let nested = root.join("shell");
-        std::fs::create_dir_all(&nested).expect("the temporary tree is creatable");
-        let source = nested.join("tab_entities.rs");
-        std::fs::write(&source, "fn tab() {}\n").expect("the source file is writable");
+        let nested_directory = root.join("shell");
+        std::fs::create_dir_all(&nested_directory).expect("the temporary tree is creatable");
+        let source_path = nested_directory.join("tab_entities.rs");
+        std::fs::write(&source_path, "fn tab() {}\n").expect("the source file is writable");
 
         let generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&generation);
         let accept_root = root.clone();
         spawn_settled_watcher(
             root.clone(),
-            "recursive-probe",
-            "file watcher error",
+            WatcherLabels {
+                thread_name: "recursive-probe",
+                callback_error_message: "file watcher error",
+            },
             is_relevant_event,
-            move |path| is_relevant_path(path, &accept_root),
+            move |path| is_relevant_absolute_path(path, &accept_root),
             move |_root, _paths| {
                 worker_generation.fetch_add(1, Ordering::Release);
                 true
@@ -684,7 +723,7 @@ mod tests {
 
         // A save reaches the watcher through the platform's own notification
         // queue, so the assertion polls instead of asserting once.
-        std::fs::write(&source, "fn tab() { /* edited */ }\n")
+        std::fs::write(&source_path, "fn tab() { /* edited */ }\n")
             .expect("the source file is writable");
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -693,10 +732,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let fired = generation.load(Ordering::Acquire);
+        let fired_generation = generation.load(Ordering::Acquire);
         let _ = std::fs::remove_dir_all(&root);
         assert!(
-            fired > 0,
+            fired_generation > 0,
             "a save in a subdirectory of the watched tree has to start a reload"
         );
     }

@@ -8,8 +8,9 @@
 //! - [`crate_qualified_name`](crate::type_names::crate_qualified_name): the
 //!   same rule applied to a name given as text.
 //! - [`names_same_type`](crate::type_names::names_same_type): whether a name
-//!   read back from a file (a scene's component key, an asset's `asset_type`)
-//!   names a given type, including a name written before the rule existed.
+//!   read back from a file (an asset's `asset_type`, a `struct:<path>` field
+//!   tag) names a given type, including a name written before the rule
+//!   existed.
 //!
 //! # Design
 //!
@@ -27,9 +28,10 @@
 //! (`alloc::Vec<pill_engine::TransformComponent>`).
 //!
 //! Names used to keep the module path, so files written earlier carry the
-//! longer form (`pill_physics::components::RigidBodyComponent`). Every current
-//! name has exactly two segments, so a stored name with more is one of those,
-//! and [`names_same_type`](crate::type_names::names_same_type) reads it as its
+//! longer form (`pill_physics::components::RigidBodyComponent`). Every name the
+//! engine stores for a component or a resource has exactly two segments, so a
+//! stored name with more is one of those, and
+//! [`names_same_type`](crate::type_names::names_same_type) reads it as its
 //! first and last segment.
 //!
 //! A shortened name is built once per distinct type name and kept for the rest
@@ -54,12 +56,12 @@ const PUBLIC_CRATE_NAME: &str = "pill_engine";
 // Free Functions
 // =============================================================================
 
-/// [`std::any::type_name`] of `T` in the stored form: every path in it written
-/// as its crate and its last segment, and the engine core's crate written as
-/// `pill_engine`.
+/// The name [`std::any::type_name`] gives `T`, in the form the engine stores:
+/// every path shortened to its crate and its last segment, and the engine
+/// core's crate written as `pill_engine`.
 ///
-/// A name that is already in that form is returned as it is, without an
-/// allocation.
+/// A name with no `::` in it is already that short, so it is returned as it is
+/// and nothing is allocated.
 pub fn stable_type_name<T: ?Sized>() -> &'static str {
     let type_name = std::any::type_name::<T>();
     if !type_name.contains("::") {
@@ -68,42 +70,42 @@ pub fn stable_type_name<T: ?Sized>() -> &'static str {
     interned_short_name(type_name)
 }
 
-/// `type_name` with every path in it written as `<crate>::<last segment>`,
-/// and `pill_engine_core` written as `pill_engine`.
+/// `type_name` with every path in it shortened to `<crate>::<last segment>`,
+/// and the engine core's crate written as `pill_engine`.
 ///
 /// `pill_spline::component::Spline` gives `pill_spline::Spline`, and
 /// `alloc::vec::Vec<pill_spline::component::Spline>` gives
-/// `alloc::Vec<pill_spline::Spline>`. A path of one or two segments only has
-/// its crate rewritten when it is the engine core's. Borrows when nothing
-/// changes.
+/// `alloc::Vec<pill_spline::Spline>`. A path of one or two segments is left
+/// alone unless it starts with the engine core's crate. Borrows `type_name`
+/// when nothing changes.
 pub fn crate_qualified_name(type_name: &str) -> Cow<'_, str> {
-    let mut shortened = String::with_capacity(type_name.len());
+    let mut shortened_name = String::with_capacity(type_name.len());
     let mut changed = false;
     let mut path_start: Option<usize> = None;
     let bytes = type_name.as_bytes();
-    let mut index = 0;
+    let mut byte_index = 0;
     // Walk the name, copying everything that is not a path as it is and
     // replacing each path with its short form. A path is a run of identifier
     // characters and `::` separators.
-    while index < bytes.len() {
-        let is_path_byte = bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_';
-        let is_separator = bytes[index] == b':' && bytes.get(index + 1) == Some(&b':');
+    while byte_index < bytes.len() {
+        let is_path_byte = bytes[byte_index].is_ascii_alphanumeric() || bytes[byte_index] == b'_';
+        let is_separator = bytes[byte_index] == b':' && bytes.get(byte_index + 1) == Some(&b':');
         if is_path_byte || (is_separator && path_start.is_some()) {
-            path_start.get_or_insert(index);
-            index += if is_separator { 2 } else { 1 };
+            path_start.get_or_insert(byte_index);
+            byte_index += if is_separator { 2 } else { 1 };
             continue;
         }
         if let Some(start) = path_start.take() {
-            changed |= push_short_path(&type_name[start..index], &mut shortened);
+            changed |= push_short_path(&type_name[start..byte_index], &mut shortened_name);
         }
-        shortened.push(char::from(bytes[index]));
-        index += 1;
+        shortened_name.push(char::from(bytes[byte_index]));
+        byte_index += 1;
     }
     if let Some(start) = path_start {
-        changed |= push_short_path(&type_name[start..], &mut shortened);
+        changed |= push_short_path(&type_name[start..], &mut shortened_name);
     }
     if changed {
-        Cow::Owned(shortened)
+        Cow::Owned(shortened_name)
     } else {
         Cow::Borrowed(type_name)
     }
@@ -112,11 +114,12 @@ pub fn crate_qualified_name(type_name: &str) -> Cow<'_, str> {
 /// Whether `stored`, a type name read back from a file, names the type whose
 /// current name is `current`.
 ///
-/// It does when the two are equal, and when either is a name written before
-/// names dropped their module path (`pill_physics::components::RigidBodyComponent`
-/// against `pill_physics::RigidBodyComponent`). A caller comparing two current
-/// names therefore gets a plain equality, and one comparing a file's name with
-/// a type's name may pass them in either order.
+/// The answer is yes when the two names are equal, and also when one of them
+/// was written before names dropped their module path
+/// (`pill_physics::components::RigidBodyComponent` against
+/// `pill_physics::RigidBodyComponent`). Two current names therefore compare as
+/// plain text, and a file's name and a type's name may be passed in either
+/// order.
 pub fn names_same_type(stored: &str, current: &str) -> bool {
     stored == current
         || crate_qualified_name(stored) == current
@@ -128,35 +131,36 @@ pub fn names_same_type(stored: &str, current: &str) -> bool {
 /// stored under before.
 ///
 /// [`names_same_type`] answers it for a name written before names dropped their
-/// module path; this adds the names a type declares for itself, so a file
-/// written before a rename still reads. `former` is what the type's declaration
-/// says (`former = "old::Name"`), never a table the engine keeps.
+/// module path; this also accepts the names a type declares for itself, so a
+/// file written before a rename still reads. `former` is the list the type's
+/// declaration gives (`former = "old::Name"`); the engine looks no list up for
+/// it.
 pub fn names_same_type_or_former(stored: &str, current: &str, former: &[&str]) -> bool {
     names_same_type(stored, current) || former.contains(&stored)
 }
 
-/// Appends the short form of one path to `output`. Returns whether the short
-/// form differs from `path`.
-fn push_short_path(path: &str, output: &mut String) -> bool {
+/// Appends the short form of one path to `shortened_name`. Returns whether the
+/// short form differs from `path`.
+fn push_short_path(path: &str, shortened_name: &mut String) -> bool {
     let mut segments = path.split("::");
-    let first = segments.next().unwrap_or(path);
-    let mut last = first;
+    let first_segment = segments.next().unwrap_or(path);
+    let mut last_segment = first_segment;
     let mut segment_count = 1usize;
     for segment in segments {
-        last = segment;
+        last_segment = segment;
         segment_count += 1;
     }
-    let crate_name = if first == CORE_CRATE_NAME {
+    let crate_name = if first_segment == CORE_CRATE_NAME {
         PUBLIC_CRATE_NAME
     } else {
-        first
+        first_segment
     };
-    output.push_str(crate_name);
+    shortened_name.push_str(crate_name);
     if segment_count > 1 {
-        output.push_str("::");
-        output.push_str(last);
+        shortened_name.push_str("::");
+        shortened_name.push_str(last_segment);
     }
-    segment_count > 2 || crate_name != first
+    segment_count > 2 || crate_name != first_segment
 }
 
 /// The short form of `type_name`, worked out once per distinct name.
@@ -164,10 +168,11 @@ fn push_short_path(path: &str, output: &mut String) -> bool {
 /// The map keeps its own copy of every key and every result for the rest of
 /// the program's life, so a result can be returned as `&'static str`.
 ///
-/// `type_name` lives in the read-only data of the binary that asked, and a hot
-/// reload unmaps a retired project image while this map lives on. A borrowed
-/// key would then be compared against unmapped memory by the next lookup that
-/// probes its bucket, and a borrowed result would dangle in whoever kept it.
+/// `type_name` points into the read-only data of the binary that asked, and
+/// this map outlives that binary: a hot reload can unmap the image it came
+/// from. A borrowed key would then be read from unmapped memory by the next
+/// lookup that compares it, and a borrowed result would be left pointing into
+/// an image that is gone.
 fn interned_short_name(type_name: &'static str) -> &'static str {
     static SHORT_NAMES: OnceLock<Mutex<HashMap<Box<str>, &'static str>>> = OnceLock::new();
     let mut short_names = SHORT_NAMES
@@ -220,8 +225,8 @@ mod tests {
     /// short form equals it.
     ///
     /// The caller's string is a `type_name` in the read-only data of the binary
-    /// that asked, which a hot reload unmaps; the editor crashed on the reload
-    /// after an eviction when the interner kept such strings.
+    /// that asked, which a hot reload can unmap. Copying it means no interned
+    /// name is left pointing into an image that is gone.
     #[test]
     fn an_interned_name_owns_its_text() {
         let caller_name: &'static str = "some_crate::AlreadyShort";

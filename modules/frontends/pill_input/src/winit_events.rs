@@ -15,10 +15,11 @@
 //! check fails the build when the list misses a key. Cursor positions and pixel
 //! scroll amounts are physical pixels, as winit reports them. Raw mouse motion
 //! is not, because winit leaves its unit to the device. A frontend gives the
-//! frame driver the window's whole inner size, so cursor positions and the
-//! drawn surface share one space. One window event can carry two engine
-//! events: a pressed key reports its key change and its committed text. The
-//! translation therefore returns a small sequence, not one optional event.
+//! frame driver a surface the size of the window's whole inner area, so cursor
+//! positions and the drawn surface use the same coordinates. One window event
+//! can carry two engine events: a pressed key reports its key change and its
+//! committed text. The translation therefore returns a small sequence, not one
+//! optional event.
 
 // External crates
 use pill_core::math::Vector2f;
@@ -86,12 +87,12 @@ pub fn translate_window_event(event: &WindowEvent) -> impl Iterator<Item = Input
 /// Returns the events one keyboard input carries: the key change, and the text
 /// the key committed when it typed something printable.
 ///
-/// A repeat becomes [`InputEvent::KeyRepeat`], not a new press, and it reports
-/// its text again, which is what a held key in a text field needs. Control-only
-/// text (Enter is `"\r"`, Tab is `"\t"`) is dropped because those keys act,
-/// they do not type. This is separate from [`translate_window_event`] because a
-/// winit key event cannot be built outside winit, so the tests drive this
-/// function directly.
+/// A repeat becomes [`InputEvent::KeyRepeat`] instead of a new press, and it
+/// reports its text again, which a text field needs while a key is held.
+/// Control-only text is dropped, because keys such as Enter (`"\r"`) and Tab
+/// (`"\t"`) act rather than type. This is separate from
+/// [`translate_window_event`] so the tests can check the key and text split
+/// without building a window event.
 fn key_events(
     key: KeyCode,
     state: ElementState,
@@ -327,11 +328,11 @@ mod tests {
 
     #[test]
     fn the_modifier_state_translates() {
-        let change = WindowEvent::ModifiersChanged(winit::event::Modifiers::from(
+        let modifiers_changed_event = WindowEvent::ModifiersChanged(winit::event::Modifiers::from(
             ModifiersState::SHIFT | ModifiersState::CONTROL,
         ));
         assert_eq!(
-            translate_window_event(&change).collect::<Vec<_>>(),
+            translate_window_event(&modifiers_changed_event).collect::<Vec<_>>(),
             [InputEvent::ModifiersChanged {
                 modifiers: Modifiers {
                     shift: true,

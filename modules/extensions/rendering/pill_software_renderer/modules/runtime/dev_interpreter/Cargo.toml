@@ -1,0 +1,20 @@
+[package]
+name = "pill_dev_interpreter"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+# A development-host crate: device builds never link it, so naga stays out of the
+# renderer's manifest.
+[dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+pill_shader_runtime = { path = "../shader_runtime" }
+# The generated built-in shaders; an edit is compared against its text.
+pill_shader_generated = { path = "../shader_generated" }
+
+[lib]
+# Named after the crate so the debugger's file-name fallback has one candidate.
+path = "src/pill_dev_interpreter.rs"
+crate-type = ["rlib"]

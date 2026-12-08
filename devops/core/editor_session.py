@@ -260,6 +260,35 @@ class EditorSession:
         """
         self.write_state_yaml("preferences.yaml", document)
 
+    def merge_preferences(self, values: Dict[str, object]) -> Path:
+        """Sets dotted keys in the preferences file and keeps every other key.
+
+        Each dot nests one mapping deeper, the way the editor reads the key, so
+        `{"editor.continuous_redraw": True}` writes `editor: {continuous_redraw:
+        true}`. The editor reads its startup switches (`editor.continuous_redraw`,
+        `editor.ui_overlay`, `editor.detached_views`) from this file once, before
+        its first window, which is why `start` takes them as `preferences`.
+        Returns the path it wrote.
+        """
+        path = self.editor_state_directory / "preferences.yaml"
+        document: Dict[str, object] = {}
+        if path.is_file():
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                document = loaded
+        # Walk each dotted key, creating the mappings it passes through.
+        for key, value in values.items():
+            segments = key.split(".")
+            current = document
+            for segment in segments[:-1]:
+                child = current.get(segment)
+                if not isinstance(child, dict):
+                    child = {}
+                    current[segment] = child
+                current = child
+            current[segments[-1]] = value
+        return self.write_state_yaml("preferences.yaml", document)
+
     @property
     def stub_editor_record(self) -> Path:
         """The file the stub code editor appends each argument line to."""
@@ -305,12 +334,17 @@ class EditorSession:
         extra_env: Optional[Dict[str, str]] = None,
         scripted: bool = True,
         preflight: Optional[Callable[[], Optional[str]]] = None,
+        preferences: Optional[Dict[str, object]] = None,
     ) -> None:
         """Locks the host, clears strays, and launches the editor.
 
         `scripted=False` launches without the test channel: no command file is
         written and its environment variables are left unset, for the runs that
         only prove startup and exit.
+
+        `preferences` holds dotted preference keys merged into the session's
+        preferences file before the launch (`merge_preferences`), such as
+        `{"editor.continuous_redraw": True}`, the switch most suites start with.
 
         `preflight` runs under the host lock, after the strays are cleared and
         immediately before the launch, so a check that reads the tree cannot be
@@ -345,6 +379,10 @@ class EditorSession:
             raise SystemExit(refusal)
         self.run_directory.mkdir(parents=True, exist_ok=True)
         self.sandbox.mkdir(parents=True, exist_ok=True)
+        # The editor reads its startup switches before its first window, so
+        # they are in the file before the process exists.
+        if preferences:
+            self.merge_preferences(preferences)
         self._reset_log_cursor()
         self._log_characters_read = 0
         environment = dict(os.environ)

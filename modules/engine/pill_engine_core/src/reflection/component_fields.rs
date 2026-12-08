@@ -9,13 +9,16 @@
 //!
 //! # Design
 //!
-//! The field layer identifies a field by its descriptor's name (see
-//! [`component_registry`](super::component_registry)): the editor's commands,
-//! scene files and the C# mirror all carry strings. The generated enum is the
-//! code-side view of the same list, so a typed editor callback can name a
-//! field instead of comparing strings, while [`ComponentFieldId::from_name`]
-//! bridges back from a queued command. The enum is generated in the declaring
-//! artifact, so no table is kept in sync by hand.
+//! A field is identified by the name its descriptor gives it (see
+//! [`component_registry`](super::component_registry)). The editor's commands,
+//! scene files and the C# mirror all carry those names as strings. The
+//! generated enum offers the same list to Rust code, so a typed editor
+//! callback can name a field instead of comparing strings, and
+//! [`ComponentFieldId::from_name`] turns the string in a queued command back
+//! into the enum variant.
+//!
+//! `#[derive(PillComponent)]` writes the enum into the crate that declares the
+//! component, so no list is maintained by hand.
 
 // Current crate
 use crate::Component;
@@ -28,7 +31,7 @@ pub trait ComponentFieldId: Copy + core::fmt::Debug + Eq + core::hash::Hash + 's
     /// Every field, in the order the type declares them.
     const ALL: &'static [Self];
 
-    /// The field's Rust name, as the field layer spells it.
+    /// The field's Rust name, spelled as the component declares it.
     fn name(self) -> &'static str;
 
     /// The field `name` names, or `None` when the type has no such field.

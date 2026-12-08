@@ -77,9 +77,10 @@ RENDER_ICON_QUADS_TOKEN = "icon quads"
 BADGE_STATE_TOKEN = "badge state"
 PREVIEW_REQUESTED_TOKEN = "preview requested"
 PREVIEW_READY_TOKEN = "preview ready"
-# What a preview drew through: the renderer names the asset's kind and the
-# shader pipeline it used, so a suite can compare two materials' tiles without
-# reading pixels.
+# What a preview drew: the editor crate names the asset kind it asked for, and
+# the renderer names the shader pipeline it drew through. Both lines carry the
+# request id, so a suite can compare two materials' tiles without reading
+# pixels.
 PREVIEW_DREW_TOKEN = "preview drew"
 PROJECT_RELOAD_TOKEN = "hot reload complete"
 EXTENSION_RELOAD_TOKEN = "extension reload processed"
@@ -89,6 +90,8 @@ SCENE_PICK_NOTHING_TOKEN = "scene pick nothing"
 SELECTION_CHANGED_TOKEN = "selection changed"
 OUTLINE_SET_TOKEN = "outline set"
 OUTLINE_CLEARED_TOKEN = "outline cleared"
+# The CPU handle test answered a scripted gizmo grab with a handle, so a suite
+# knows the grab reached the geometry a click would reach.
 SCENE_PICK_HANDLE_TOKEN = "scene pick handle"
 GIZMO_ANCHOR_TOKEN = "gizmo anchor"
 GIZMO_TOOL_TOKEN = "gizmo tool"
@@ -205,7 +208,6 @@ ELEMENT_PRESS_TOKEN = "element press"
 ELEMENT_PRESS_REFUSED_TOKEN = "element press refused: the handle belongs to no element"
 ELEMENT_CLICKED_TOKEN = "element clicked"
 ELEMENT_REFUSED_TOKEN = "element selection refused"
-SCENE_PICK_ELEMENT_TOKEN = "scene pick element"
 ELEMENT_MARQUEE_TOKEN = "element marquee"
 # The element drag: the space row's cycle (which names the space or the tool's
 # frame it reached), the write the tool takes for one drag move and the one

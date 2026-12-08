@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# REQUIREMENTS: Python 3.8+, PyYAML installed, Rust toolchain (cargo) on PATH.
+# REQUIREMENTS: Python 3.11+ (`tomllib`), PyYAML, Rust toolchain (cargo) on PATH.
 #               Run from anywhere; the repository root is located from this
 #               script.
 
@@ -38,15 +38,15 @@
 #   cannot: a wasm module is downloaded whole, so `--web` packs the directories
 #   beside the crate instead and the bundle names the file in
 #   `StaticProject::asset_pack_url` for `pill_web` to fetch.
-#   `devops/tools/build_web.py` copies the file next to the page.
+#   `devops/core/web.py`, run by `pill.py run --web`, copies the file next to
+#   the page.
 #
 #   With `--web` it also writes the web app crate, `build/pill_web_app`: a
 #   `cdylib` whose `#[wasm_bindgen(start)]` shim runs the bundle's project
 #   through `pill_web` on the page's canvas (or, for `--editor`, through the
 #   browser editor frontend `pill_web_editor`). It has a `[workspace]` of its
 #   own, so the engine workspace's native feature choices and `.cargo`
-#   settings stay out of the wasm build. `devops/tools/build_web.py` builds
-#   it. The host links it by path (like the project itself), so no workspace
+#   settings stay out of the wasm build. `devops/core/web.py` builds it. The host links it by path (like the project itself), so no workspace
 #   edit is needed; the folder is gitignored, and regeneration is
 #   content-based: unchanged output is not rewritten, so a stable tree shows
 #   no diff.
@@ -76,6 +76,10 @@
 #          --rid <rid>       runtime identifier for the NativeAOT publish
 #                            output path (default win-x64; only meaningful
 #                            with --csharp-aot).
+#          --csharp-configuration <Release|Debug>
+#                            the MSBuild configuration a managed project was
+#                            built in, which names the directories the bundle
+#                            loads its assemblies from (default Release).
 #          --web             also write the web app crate for a browser build
 #                            (implies `--feature rendering`; Rust projects only).
 #          [project_path]    workspace-relative path to the project directory
@@ -95,6 +99,7 @@
 # --- SCRIPT ---
 
 # Standard library
+import json
 import os
 import sys
 import tomllib
@@ -102,6 +107,10 @@ from pathlib import Path
 
 # Third-party
 import yaml
+
+# The devops package, for the settings resolver every shipping tool calls.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from core import settings_tool  # noqa: E402
 
 # The generated crate's name and its location relative to the REPOSITORY root.
 # The location is shared by every project, so `pill_standalone`'s manifest
@@ -116,14 +125,19 @@ PROJECT_SETTINGS_FILE_NAME = "project_settings.yaml"
 LOCAL_PROJECT_SETTINGS_FILE_NAME = "project_settings.local.yaml"
 # Set from `--local_project_settings`; every settings reader obeys it.
 INCLUDE_LOCAL_SETTINGS = False
+# The entries the host reads itself: `engine`, `host` and `editor`. They reach
+# the engine and the frontend before any module registers, so a baked payload
+# always carries them.
+HOST_SETTINGS_ENTRIES = ("engine", "host", "editor")
 PROJECT_MANIFEST_FILE_NAME = "Cargo.toml"
 # Where a native project's sources live; the generator scans them for the
 # `register` half of the project's entry point.
 PROJECT_SOURCE_DIRECTORY_NAME = "src"
 EXTENSION_DIRECTORY = Path("modules") / "extensions"
 # Extension crates live under each extension folder's `modules/` folder: the
-# runtime crate in `modules/runtime` (for the master renderer, one crate per
-# child of `modules/runtime`) and the editor crate in `modules/editor`.
+# runtime crate in `modules/runtime` (one crate per child of `modules/runtime`
+# for a renderer that splits itself across crates, the master and the software
+# renderer both) and the editor crate in `modules/editor`.
 # Suffix of an extension's editor crate, which no shipped build ever links.
 EDITOR_CRATE_SUFFIX = "_editor"
 # An editor build also links the editor's own modules - the crates directly
@@ -159,6 +173,12 @@ RENDERER_DATA_TAG = "renderer_data"
 # GPU renderer everywhere else. A renderer without the tag serves whatever
 # target the tagging ones leave over.
 RENDERER_TARGET_TAG = "renderer_target"
+# The manifest key, under `[package.metadata.pill]`, through which a renderer
+# names the crate that holds the shader sources it draws with. That crate's
+# `res` is packed beside the linked modules', so a shipped build can import the
+# built-in shaders the renderer's chain names; the crate itself is linked as a
+# dependency, not as a module.
+SHADER_CRATE_TAG = "shader_crate"
 # The requested feature that makes a shipping build windowed.
 RENDERING_FEATURE = "rendering"
 # The project's asset directory, packed into the binary when it exists, and the
@@ -171,6 +191,33 @@ ASSETS_DIRECTORY_NAME = "res"
 # names.
 MODULE_ROOT_DIRECTORY_NAMES = (ASSETS_DIRECTORY_NAME,)
 ASSETS_CRATE_DIRECTORY = Path("modules") / "assets" / "pill_assets"
+# The crate whose types the project-shader table is built from, and the crate
+# whose window and future types an attach entry point names. A bundle carries
+# both only when it generated code for the project's own shaders.
+SHADER_RUNTIME_CRATE_DIRECTORY = (
+    Path("modules")
+    / "extensions"
+    / "rendering"
+    / "pill_software_renderer"
+    / "modules"
+    / "runtime"
+    / "shader_runtime"
+)
+RENDERER_API_CRATE_DIRECTORY = Path("modules") / "rendering" / "pill_renderer_api"
+# What a target can draw, in the crate the renderer that draws under it owns.
+PROFILE_CRATE_DIRECTORY = (
+    Path("modules")
+    / "extensions"
+    / "rendering"
+    / "pill_software_renderer"
+    / "modules"
+    / "runtime"
+    / "profile"
+)
+# The renderer that draws a project's own shader from code the build generated
+# for it. A GPU renderer builds its own pipelines from the shader sources the
+# pack carries, so only the processor renderer takes a table.
+PROJECT_SHADER_RENDERER = "pill_software_renderer"
 ASSET_PACK_FILE_NAME = "assets.pillpack"
 # Where a web bundle's build script packs it: beside the crate, because a
 # browser fetches it and must not carry it inside the module.
@@ -191,8 +238,13 @@ WEB_CANVAS_ID = "pill-canvas"
 # host derives the same four values in `csharp_from_manifest`; a shipping build
 # has no project path to read, so the generator states them instead.
 CSHARP_RUNTIME_ASSEMBLY_NAME = "csharp_runtime"
-CSHARP_RUNTIME_OUTPUT_SUBDIRECTORY = "csharp/pill_csharp_runtime/bin/Release/net10.0"
+CSHARP_RUNTIME_PROJECT_SUBDIRECTORY = "csharp/pill_csharp_runtime"
 CSHARP_TARGET_FRAMEWORK = "net10.0"
+# The MSBuild configurations `--csharp-configuration` accepts, and the one a
+# shipping build uses unless it asks for the other. The configuration names the
+# directory `dotnet build` writes to, so it is part of every managed path.
+CSHARP_CONFIGURATIONS = ("Release", "Debug")
+DEFAULT_CSHARP_CONFIGURATION = "Release"
 # The engine workspace root, against which the managed config's output
 # subdirectories are resolved (the workspace manifest globs `modules/*`).
 WORKSPACE_DIRECTORY = Path("modules")
@@ -236,9 +288,9 @@ def extension_folders(extensions_root: Path):
 
 
 # Yields every extension crate directory, the way the host's index finds them:
-# `modules/runtime` (or one crate per child of it, for the master renderer)
-# and `modules/editor` inside every extension folder, a group folder's children
-# included.
+# `modules/runtime` (or one crate per child of it, for a renderer split across
+# crates) and `modules/editor` inside every extension folder, a group folder's
+# children included.
 def extension_crate_directories(root: Path):
     extensions_root = root / EXTENSION_DIRECTORY
     if not extensions_root.is_dir():
@@ -301,6 +353,47 @@ def cfg_predicate(cfg_expression: str) -> str:
     return ""
 
 
+def declared_pill_tag(directory: Path, key: str):
+    """Returns `key` from `directory/Cargo.toml`'s `[package.metadata.pill]`,
+    or None when the directory holds no readable manifest or carries no tag."""
+    manifest_path = directory / PROJECT_MANIFEST_FILE_NAME
+    if not manifest_path.is_file():
+        return None
+    try:
+        with manifest_path.open("rb") as handle:
+            manifest = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    pill_metadata = manifest.get("package", {}).get("metadata", {}).get("pill", {})
+    tag = pill_metadata.get(key)
+    return tag if isinstance(tag, str) else None
+
+
+# Returns the crate `directory/Cargo.toml` names through `shader_crate` under
+# `[package.metadata.pill]`, or None when it names none.
+def declared_shader_crate(directory: Path):
+    return declared_pill_tag(directory, SHADER_CRATE_TAG)
+
+
+# Returns the asset roots of the shader crates the linked renderers name.
+#
+# The shader crate is a dependency of its renderer, so cargo links it into the
+# renderer's image; its `res` still has to ride the pack, because a shipped
+# build has no module directory to read a shader source from. A renderer that
+# names no shader crate contributes none.
+def renderer_shader_asset_roots(root: Path, renderers: list) -> list:
+    roots = []
+    for name in renderers:
+        shader_crate = declared_shader_crate(module_crate_directory(root, name))
+        if shader_crate is None:
+            continue
+        for directory_name in MODULE_ROOT_DIRECTORY_NAMES:
+            candidate = module_crate_directory(root, shader_crate) / directory_name
+            if candidate.is_dir() and candidate not in roots:
+                roots.append(candidate)
+    return roots
+
+
 # Returns the target `directory/Cargo.toml` tags a renderer as serving through
 # `renderer_target` under `[package.metadata.pill]`, or None when the directory
 # holds no readable manifest, carries no tag, or the tag is no cfg predicate.
@@ -320,36 +413,18 @@ def declared_renderer_target(directory: Path):
     return renderer_target
 
 
-# Pairs each renderer that tags a target with the cfg it serves, and the
-# project's renderer with the targets the tagging ones leave over. One entry
-# per target, so the bundle declares one dependency and one `StaticRenderer`
-# arm per target instead of the generator guessing which one is being built.
-def renderer_target_arms(root: Path, renderer):
-    declared = []
-    selected_is_declared = False
-    for directory in extension_crate_directories(root):
-        renderer_target = declared_renderer_target(directory)
-        package_name = declared_package_name(directory)
-        if renderer_target is None or package_name is None:
-            continue
-        declared.append((renderer_target, package_name))
-        if package_name == renderer:
-            selected_is_declared = True
-    if not renderer:
-        # A build that links no renderer still ships the target-specific ones a
-        # module declares, and every other target must hand over none: without
-        # that arm the generated `static_renderer` has an empty body wherever no
-        # declared target applies, which does not compile.
-        predicates = [cfg_predicate(target) for target, _ in declared]
-        left_over = f"cfg(not(any({', '.join(predicates)})))" if predicates else ""
-        return declared + ([(left_over, None)] if left_over else [])
-    predicates = [cfg_predicate(target) for target, _ in declared]
-    left_over = f"cfg(not(any({', '.join(predicates)})))" if predicates else ""
-    if selected_is_declared:
-        # The project named a renderer that serves one target. The targets it
-        # leaves over get no renderer, rather than one it did not ask for.
-        return declared + ([(left_over, None)] if left_over else [])
-    return declared + [(left_over, renderer)]
+# Returns whether the renderer `directory` tags itself for the embedded device target
+# through `renderer_target` under `[package.metadata.pill]`.
+def renderer_serves_embedded(root: Path, renderer: str) -> bool:
+    """Whether a renderer is written for the device.
+
+    The tag says which platform a renderer serves: the software renderer tags
+    `cfg(target_os = "espidf")` and the GPU one tags nothing. A build that names
+    an embedded device config links the renderer its modules enable, so an embedded device build is only
+    a build this generator can make when that renderer serves the device.
+    """
+    renderer_target = declared_renderer_target(module_crate_directory(root, renderer))
+    return bool(renderer_target) and "espidf" in renderer_target
 
 
 # Yields the directory of every editor module, in directory name order: each
@@ -448,7 +523,40 @@ def settings_section(project_root: Path, entry: str) -> dict:
 
 
 def load_module_list(project_root: Path) -> list:
-    """Loads the enabled modules, in the order the file lists them."""
+    """Loads the modules this build links: the enabled ones, plus the data
+    crate each enabled module declares in its own manifest.
+
+    A renderer names the crate it draws with (`renderer_data`), so a project
+    lists the renderer and gets that crate with it. Listing the crate too stays
+    legal: it is already in the list and is not added twice. `host.renderer:
+    none` adds nothing, because a build that draws with no renderer needs no
+    crate for one.
+    """
+    enabled = load_listed_module_list(project_root)
+    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
+    requested = str(settings_section(project_root, "host").get("renderer") or "").strip()
+    if requested == NO_RENDERER:
+        return enabled
+    disabled = load_disabled_module_list(project_root)
+    root = repository_root()
+    modules = list(enabled)
+    for name in enabled:
+        data_crate = declared_renderer_data(module_crate_directory(root, name))
+        if data_crate is None or data_crate == name:
+            continue
+        if data_crate in disabled:
+            raise ValueError(
+                f"{settings_path}: renderer {name} draws with {data_crate}, which the "
+                "project lists with `enabled: false`: drop that entry, because the "
+                "renderer brings the crate"
+            )
+        if data_crate not in modules:
+            modules.append(data_crate)
+    return modules
+
+
+def load_listed_module_list(project_root: Path) -> list:
+    """Loads the modules the file turns on, in the order it lists them."""
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
     modules = load_settings(project_root).get("modules") or {}
     if not isinstance(modules, dict):
@@ -464,13 +572,28 @@ def load_module_list(project_root: Path) -> list:
     return enabled
 
 
+def load_disabled_module_list(project_root: Path) -> list:
+    """Loads the modules the file turns off, in the order it lists them."""
+    modules = load_settings(project_root).get("modules") or {}
+    if not isinstance(modules, dict):
+        raise ValueError(
+            f"{project_root / PROJECT_SETTINGS_FILE_NAME}: `modules:` must be a mapping "
+            "of module entries"
+        )
+    return [
+        str(name)
+        for name, entry in modules.items()
+        if isinstance(entry, dict) and entry.get("enabled") is False
+    ]
+
+
 def load_renderer(project_root: Path):
     """Returns the renderer the enabled modules select, or None for headless.
 
     A renderer is an enabled module whose manifest names the data crate it
     draws with (`renderer_data`). `host.renderer: none` selects none; a
-    `host.renderer` name must be an enabled module, and a renderer's data crate
-    must be enabled too.
+    `host.renderer` name must be an enabled module. Its data crate need not be
+    listed: `load_module_list` adds it.
     """
     settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
     root = repository_root()
@@ -506,11 +629,6 @@ def load_renderer(project_root: Path):
             f'`{RENDERER_DATA_TAG} = "<crate>"` under [package.metadata.pill] '
             "in its manifest"
         )
-    if data_crate not in enabled:
-        raise ValueError(
-            f"{settings_path}: renderer {renderer} draws with {data_crate}, which the "
-            "project does not list with `enabled: true`: list it too"
-        )
     return renderer
 
 
@@ -543,6 +661,55 @@ LOG_LEVELS = {"off", "error", "warn", "info", "debug", "trace"}
 # The timestamp formats `logging: timestamp:` accepts, as
 # `pill_core::telemetry::TimestampFormat` reads them.
 TIMESTAMP_FORMATS = {"date_time", "time"}
+
+# The renderer's setting entry: every value the bundle's profile carries is a
+# setting there, so the resolver has already applied the embedded device config and the target
+# by the time this generator reads them.
+SOFTWARE_RENDERER_MODULE = "pill_software_renderer"
+
+# What a build does with something the embedded device cannot draw, when the project
+# names no policy.
+DEFAULT_ON_UNSUPPORTED = "degrade"
+
+# Where an embedded device config's settings live, relative to the repository root: a build names
+# a folder here, and its `sdk_config` and `memory_partitions_config.csv` are
+# what an embedded device build of that embedded device config reads. The renderer's numbers come from
+# the same folder's `pill_software_renderer.yaml`, through the resolver.
+EMBEDDED_DEVICE_CONFIGS_DIRECTORY = (
+    Path("modules") / "frontends" / "pill_embedded" / "res" / "embedded_device_configs"
+)
+
+# The variable `devops/core/build.py` writes the target's embedded device config into, and the
+# embedded device config an embedded device build uses when its target names none, as that file
+# spells them.
+EMBEDDED_DEVICE_CONFIG_ENV = "PILL_EMBEDDED_DEVICE_CONFIG"
+DEFAULT_EMBEDDED_DEVICE_CONFIG = "esp32_c6_devkitc_1_n8"
+
+# The Rust spelling of each value a profile writes in snake_case, with the type
+# that names the variant, so the bundle builds the profile as a literal instead
+# of parsing it on the device.
+PROFILE_VARIANTS = {
+    "shading_methods": ("ShadingMethod", {"flat": "Flat", "gouraud": "Gouraud", "per_pixel": "PerPixel"}),
+    "default_shading_method": (
+        "ShadingMethod",
+        {"flat": "Flat", "gouraud": "Gouraud", "per_pixel": "PerPixel"},
+    ),
+    "offscreen_formats": ("OffscreenFormat", {"rgba8": "Rgba8", "rgba16f": "Rgba16f"}),
+    "offscreen_memory": (
+        "OffscreenMemory",
+        {"unavailable": "Unavailable", "internal": "Internal", "psram": "Psram"},
+    ),
+    "double_buffering": (
+        "DoubleBuffering",
+        {
+            "unavailable": "Unavailable",
+            "psram_framebuffer": "PsramFramebuffer",
+            "internal_strips": "InternalStrips",
+        },
+    ),
+    "skybox": ("SkyboxSupport", {"clear_or_gradient": "ClearOrGradient", "per_pixel": "PerPixel"}),
+    "filtering": ("Filtering", {"nearest": "Nearest", "bilinear": "Bilinear"}),
+}
 
 
 def check_log_level(settings_path: Path, where: str, level) -> str:
@@ -614,6 +781,22 @@ def load_debug_draw(project_root: Path) -> bool:
     return value
 
 
+def load_frame_breakdown(project_root: Path) -> bool:
+    """Loads `engine.frame_breakdown`: whether the build logs a frame breakdown
+    every few seconds. Absent means off. Raises ValueError on anything but a
+    bool.
+    """
+    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
+    value = settings_section(project_root, "engine").get("frame_breakdown", False)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"{settings_path}: `engine.frame_breakdown` is `{value}`; use true or false"
+        )
+    return value
+
+
 def load_startup_scene(project_root: Path) -> str:
     """Loads `engine.startup_scene`: the `.scene` the build loads before the
     project's `init` seeds anything. Absent means none. Raises ValueError when
@@ -630,6 +813,468 @@ def load_startup_scene(project_root: Path) -> str:
             "to a .scene file"
         )
     return text
+
+
+def resolve_build_target(project_root: Path, name: str) -> dict:
+    """The build a `--build-target` names, as the settings resolver reports it.
+
+    The resolver is the one reader of a project's settings, so this generator
+    keeps no reader of its own: it asks for the build and writes what it is
+    given. The report holds the embedded device config, the triple, the chip, the renderer the
+    build links and every resolved value with its source.
+    """
+    settings_path = project_root / PROJECT_SETTINGS_FILE_NAME
+    try:
+        report = settings_tool.resolve_build(
+            repository_root(), project_root, name, INCLUDE_LOCAL_SETTINGS
+        )
+    except ValueError as error:
+        raise ValueError(f"{settings_path}: {error}")
+    renderer = str(report.get("renderer") or "").strip()
+    if not renderer:
+        raise ValueError(
+            f"{settings_path}: target `{name}` links no renderer; list one in `modules:` "
+            "or name it in `host.renderer`"
+        )
+    embedded_device = report.get("embedded_device")
+    named = os.environ.get(EMBEDDED_DEVICE_CONFIG_ENV, "").strip()
+    if embedded_device and named and named != embedded_device:
+        raise ValueError(
+            f"{settings_path}: target `{name}` builds embedded device `{embedded_device}`, and "
+            f"{EMBEDDED_DEVICE_CONFIG_ENV} names `{named}`: the embedded device config's settings and its "
+            "renderer's numbers would describe two embedded device configs"
+        )
+    return {
+        "name": name,
+        "triple": report.get("triple"),
+        "embedded_device": embedded_device,
+        "renderer": renderer,
+        "accept_fallbacks": [
+            str(item) for item in (renderer_setting(report, "accept_fallbacks") or [])
+        ],
+        "on_unsupported": renderer_setting(report, "on_unsupported")
+        or DEFAULT_ON_UNSUPPORTED,
+    }
+
+
+def renderer_setting(report: dict, key: str):
+    """One resolved value of the renderer's own entry, or None."""
+    entry = report.get("settings", {}).get(f"{SOFTWARE_RENDERER_MODULE}.{key}")
+    return entry.get("value") if isinstance(entry, dict) else None
+
+
+def selected_build_target(project_root: Path, name: str):
+    """The target a build selected, or None when the line named none.
+
+    A name the project does not declare is refused by the resolver rather than
+    quietly generating a bundle that carries no target.
+    """
+    if not name:
+        return None
+    return resolve_build_target(project_root, name)
+
+
+def resolved_software_renderer_config(project_root: Path, build_target):
+    """The profile the bundle carries for the selected target, or None.
+
+    The resolver has already applied the embedded device config and the target's own limits, and
+    writes the profile in its own shape, so the bundle builds a literal from it
+    and parses nothing. A build that names no embedded device config has no profile: the
+    renderer keeps its own defaults, which is what a desktop build wants.
+    """
+    if build_target is None or build_target["triple"] is None:
+        return None
+    text = settings_tool.software_renderer_config(
+        repository_root(), project_root, build_target["name"], INCLUDE_LOCAL_SETTINGS
+    )
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"the resolved software renderer config does not read: {error}")
+
+
+def config_literal(profile: dict) -> str:
+    """One software renderer config as the `RenderProfile` literal a bundle builds.
+
+    Every field is written out in the order `RenderProfile` declares them, and
+    each variant is spelled with its own type, fully qualified: the bundle names
+    no profile type in its imports, so the literal works whether or not the
+    build links a renderer whose code would otherwise bring the names in.
+    """
+
+    profile_api = "pill_software_renderer_profile"
+
+    def variant(field, value):
+        type_name, spellings = PROFILE_VARIANTS[field]
+        return f"{profile_api}::{type_name}::{spellings[value]}"
+
+    def variants(field):
+        return ", ".join(variant(field, value) for value in profile[field])
+
+    def budget(field):
+        value = profile[field]
+        return "None" if value is None else f"Some({value})"
+
+    features = profile["shader_features"]
+    width, height = profile["max_resolution"]
+    fields = [
+        f'name: "{profile["name"]}".to_string()',
+        f"shading_methods: vec![{variants('shading_methods')}]",
+        f"default_shading_method: {variant('default_shading_method', profile['default_shading_method'])}",
+        "pass_kinds: vec!["
+        + ", ".join(
+            f"pill_renderer_api::frame::PassKind::{kind}"
+            for kind in profile["pass_kinds"]
+        )
+        + "]",
+        f"fullscreen_downscale_at_least: {profile['fullscreen_downscale_at_least']}",
+        f"offscreen_formats: vec![{variants('offscreen_formats')}]",
+        f"offscreen_memory: {variant('offscreen_memory', profile['offscreen_memory'])}",
+        f"ram_budget_bytes: {budget('ram_budget_bytes')}",
+        f"texture_ram_budget_bytes: {budget('texture_ram_budget_bytes')}",
+        f"surface_budget_bytes: {budget('surface_budget_bytes')}",
+        f"flash_use_limit_permille: {profile['flash_use_limit_permille']}",
+        f"double_buffering: {variant('double_buffering', profile['double_buffering'])}",
+        f"max_extra_outputs: {profile['max_extra_outputs']}",
+        f"skybox: {variant('skybox', profile['skybox'])}",
+        f"filtering: {variant('filtering', profile['filtering'])}",
+        f"mipmaps: {'true' if profile['mipmaps'] else 'false'}",
+        f"cubemaps: {'true' if profile['cubemaps'] else 'false'}",
+        f"depth_bits: {profile['depth_bits']}",
+        f"shader_features: {profile_api}::ShaderFeatures {{"
+        f" derivatives: {'true' if features['derivatives'] else 'false'},"
+        f" discard: {'true' if features['discard'] else 'false'},"
+        f" storage_buffers: {'true' if features['storage_buffers'] else 'false'} }}",
+        f"max_resolution: ({width}, {height})",
+        f"ray_tracing: {'true' if profile['ray_tracing'] else 'false'}",
+    ]
+    body = "".join(f"\n        {field}," for field in fields)
+    return f"{profile_api}::RenderProfile {{" + body + "\n    }}"
+
+
+def build_build_target_source(build_target) -> str:
+    """Renders the `build_target` module a bundle carries, or "" for none.
+
+    `build_target` is the resolved target the build selected, or None. The
+    profile itself travels as the value the renderer is handed, so this module
+    names the target, the renderer, the triple and the policy, and nothing has
+    to be looked up at run time.
+    """
+    if build_target is None:
+        return ""
+    target = build_target
+    triple = "None" if target["triple"] is None else f'Some("{target["triple"]}")'
+    fallbacks = ", ".join(f'"{item}"' for item in target["accept_fallbacks"])
+    return "\n".join(
+        [
+            "/// The build target this bundle was generated for.",
+            "///",
+            "/// The software renderer config itself is the value the renderer is handed,",
+            "/// so a profile's limits are written in one place only: its embedded device config.",
+            "pub mod build_target {",
+            "    /// The name the project gave this target.",
+            f'    pub const NAME: &str = "{target["name"]}";',
+            "    /// The renderer that draws on it.",
+            f'    pub const RENDERER: &str = "{target["renderer"]}";',
+            "    /// The triple it builds for, or `None` for the host.",
+            f"    pub const TRIPLE: Option<&str> = {triple};",
+            "    /// The fallbacks it accepts beyond the ones allowed by default.",
+            f"    pub const ACCEPT_FALLBACKS: &[&str] = &[{fallbacks}];",
+            "    /// What it does with a requirement its profile cannot meet.",
+            f'    pub const ON_UNSUPPORTED: &str = "{target["on_unsupported"]}";',
+            "}",
+        ]
+    )
+
+
+def load_resolved_plan(root: Path, path: str) -> str:
+    """Returns the resolved plan's JSON, or "" when the build ran no check.
+
+    A path that names no file is an error rather than an empty plan: a build
+    that meant to carry one and did not would ship a bundle drawing something
+    other than what its check agreed to.
+    """
+    if not path:
+        return ""
+    plan = Path(path)
+    if not plan.is_absolute():
+        plan = root / plan
+    if not plan.is_file():
+        raise ValueError(f"the resolved plan {plan} does not exist")
+    return plan.read_text(encoding="utf-8").strip()
+
+
+def load_resolved_settings(root: Path, path: str) -> str:
+    """Returns the resolved settings' JSON, or "" when the build carries none.
+
+    A path that names no file is an error rather than an empty payload: a build
+    that meant to bake a project's settings and did not would ship a game whose
+    modules run at their declared defaults.
+    """
+    if not path:
+        return ""
+    settings = Path(path)
+    if not settings.is_absolute():
+        settings = root / settings
+    if not settings.is_file():
+        raise ValueError(f"the resolved settings {settings} do not exist")
+    return settings.read_text(encoding="utf-8").strip()
+
+
+def settings_for_linked_entries(settings_json, modules, renderer) -> str:
+    """Keeps the resolved entries this build links, and drops the rest.
+
+    A project lists what a development run loads; a shipped build links a subset
+    of it - a renderer a headless build does not draw with, a module the target
+    turns off. The resolution covers every entry the project's file mentions, so
+    the payload is narrowed to the entries the binary carries, plus the three the
+    host reads itself. What is left is exactly what startup can apply, and the
+    game then has nothing to warn about.
+    """
+    if not settings_json:
+        return ""
+    document = json.loads(settings_json)
+    linked = set(modules)
+    if renderer:
+        linked.add(renderer)
+    linked.update(HOST_SETTINGS_ENTRIES)
+    entries = document.get("entries") or {}
+    document["entries"] = {
+        entry: values for entry, values in entries.items() if entry in linked
+    }
+    return json.dumps(document, indent=None, separators=(",", ":"))
+
+
+def build_resolved_settings_source(settings_json) -> str:
+    """Renders the `resolved_settings` module a bundle carries, or "" for none.
+
+    `settings_json` is what `pill_settings baked` printed, or None when the build
+    baked no settings. It travels as JSON for the same reason the plan does: the
+    values keep their exact kinds, and the bundle names no engine type for them.
+    The engine's own reader parses it at startup, after the modules have
+    registered.
+    """
+    if not settings_json:
+        return ""
+    if '"#' in settings_json:
+        raise ValueError(
+            "the resolved settings hold `\"#`, which the bundle cannot carry"
+        )
+    return "\n".join(
+        [
+            "/// The settings this build resolved, which the game applies at start.",
+            "///",
+            "/// Every value with the layer that set it, as JSON: a shipped build",
+            "/// has no settings file, so this is where a project's values reach it.",
+            "pub mod resolved_settings {",
+            "    /// The resolution, as the settings tool wrote it.",
+            '    pub const JSON: &str = r#"' + settings_json + '"#;',
+            "}",
+        ]
+    )
+
+
+def build_resolved_plan_source(plan_json) -> str:
+    """Renders the `resolved_plan` module a bundle carries, or "" for none.
+
+    `plan_json` is the text the capability check wrote, or None when the build
+    ran no check. The plan travels as JSON, exactly as the check wrote it. The
+    software renderer reads it when it attaches, through `set_build_plan`, so
+    each material draws at the shading method the check agreed to. The plan also names
+    the project shaders this build generates code for (`plan_shader_names`). A
+    raw string carries it, and a plan with `"#` in it is refused rather than
+    emitted broken.
+    """
+    if not plan_json:
+        return ""
+    if '"#' in plan_json:
+        raise ValueError("the resolved plan holds `\"#`, which the bundle cannot carry")
+    return "\n".join(
+        [
+            "/// The plan the capability check resolved for this target.",
+            "///",
+            "/// What the check planned for each material, pass and texture, as",
+            "/// JSON. The software renderer reads it when it attaches, so every",
+            "/// material draws at the shading method the check agreed to.",
+            "pub mod resolved_plan {",
+            "    /// The plan, as the check wrote it.",
+            '    pub const JSON: &str = r#"' + plan_json + '"#;',
+            "}",
+        ]
+    )
+
+
+# The prefix the resolved plan puts in front of a shader's path: it names the
+# file from the project root, while the asset store names the same file from
+# `res`, which is the name a renderer looks it up by.
+PLAN_RES_PREFIX = ASSETS_DIRECTORY_NAME + "/"
+
+
+def plan_shader_names(plan_json):
+    """Returns the shader names the resolved plan keeps, in its order.
+
+    An empty plan, or one that lists no shaders, keeps none: a build then
+    generates no project shader code at all.
+    """
+    if not plan_json:
+        return []
+    plan = json.loads(plan_json)
+    names = plan.get("shaders") or []
+    if not isinstance(names, list):
+        raise ValueError("the resolved plan's `shaders` is not a list")
+    return [str(name) for name in names]
+
+
+def shader_asset_name(shader_name):
+    """The name a shader ships under, which is what a renderer looks it up by.
+
+    The plan names a shader by its source path from the project root
+    (`res/shaders/x_fragment.hlsl`); the asset store names the same file from
+    its `res` root.
+    """
+    if shader_name.startswith(PLAN_RES_PREFIX):
+        return shader_name[len(PLAN_RES_PREFIX) :]
+    return shader_name
+
+
+def shader_module_name(shader_name):
+    """The Rust module identifier one shader's generated code is written under."""
+    stem = Path(shader_name).name
+    for suffix in (".hlsl", ".wgsl"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    cleaned = "".join(character if character.isalnum() else "_" for character in stem)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = "shader_" + cleaned
+    return cleaned
+
+
+def build_project_shaders_source(shader_modules):
+    """Renders the `project_shaders` module a bundle carries, or "" for none.
+
+    `shader_modules` is one `(module, shader_name)` pair per shader this build
+    generated code for: the identifier its file was written under, and the name
+    the plan kept. Each module is a file beside the table, which is where the
+    build writes what the translator emitted; the table is what the renderer
+    looks a shader up in, by the name its asset carries.
+    """
+    if not shader_modules:
+        return ""
+    lines = [
+        "/// The code this build generated for the project's own shaders.",
+        "///",
+        "/// The renderer draws an instance through the entry whose name matches",
+        "/// its shader asset, and leaves a shader with no entry to the flat shading method.",
+        "pub mod project_shaders {",
+    ]
+    for module, shader_name in shader_modules:
+        lines.append(f"    // The {shader_asset_name(shader_name)} shader.")
+        lines.append(f"    mod {module};")
+    lines += [
+        "",
+        "    /// One entry per shader, keyed by the name its asset carries.",
+        "    pub static SHADERS: &[pill_shader_runtime::GeneratedProjectShader] = &[",
+    ]
+    for module, shader_name in shader_modules:
+        lines += [
+            "        pill_shader_runtime::GeneratedProjectShader {",
+            f"            info: &{module}::SHADER_INFO,",
+            f"            fragment: {module}::fragment,",
+            "        },",
+        ]
+    lines += ["    ];", "}"]
+    return "\n".join(lines)
+
+
+def shader_emit_requests(root, plan_json, shader_roots=()):
+    """Returns one emit request per shader the resolved plan keeps.
+
+    A request names the shader's asset name, the two stage files the translator
+    reads and the module its output goes under. The fragment is the WGSL the
+    cook wrote beside the source; the vertex stage is the one the shader's
+    `.meta` names, which may live in the project's `res` or in a linked shader
+    crate's. A stage no root holds is an error rather than a shader drawn flat:
+    the build agreed to draw this shader when it kept it.
+    """
+    requests = []
+    for name in plan_shader_names(plan_json):
+        source = Path(root) / name
+        meta = source.with_suffix(source.suffix + ".meta")
+        if not meta.is_file():
+            raise ValueError(f"the plan keeps {name}, which has no .meta beside it")
+        settings = yaml.safe_load(meta.read_text(encoding="utf-8")) or {}
+        vertex_relative = (settings.get("settings") or {}).get("vertex")
+        if not vertex_relative:
+            raise ValueError(f"{meta} names no vertex stage")
+        fragment = source.with_suffix(".wgsl")
+        if not fragment.is_file():
+            raise ValueError(f"{name} has no cooked {fragment.name} beside it")
+        requests.append(
+            {
+                "asset_name": shader_asset_name(name),
+                "module": shader_module_name(name),
+                "vertex": find_stage_file(root, vertex_relative, shader_roots),
+                "fragment": fragment,
+            }
+        )
+    return requests
+
+
+def find_stage_file(root, relative, shader_roots=()):
+    """Returns the file `relative` names, searching the project before `shader_roots`.
+
+    A stage's path is written from an asset root, so the same name may be the
+    project's own file or one a linked shader crate ships. The project wins,
+    which is how the asset store resolves it too.
+    """
+    candidates = [Path(root) / ASSETS_DIRECTORY_NAME / relative]
+    candidates += [Path(shader_root) / relative for shader_root in shader_roots]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise ValueError(f"no asset root holds {relative}")
+
+
+# The file the build reads to know which shaders to emit, and the directory the
+# emitted modules land in: the table's `mod` lines resolve there.
+SHADER_REQUEST_FILE_NAME = "shader_emit_requests.json"
+SHADER_MODULE_DIRECTORY = Path("src") / "project_shaders"
+
+
+def write_shader_requests(
+    bundle_directory, project_root, plan_json, shader_modules, shader_roots
+):
+    """Writes the emit requests a build runs, and clears modules it left behind.
+
+    This generator does not run the translator: a build does, and it reads this
+    list to know what to emit and where each module goes. A bundle that keeps no
+    shaders gets an empty list and no module directory, so a stale module from an
+    earlier build cannot be linked by accident.
+    """
+    module_directory = bundle_directory / SHADER_MODULE_DIRECTORY
+    requests = []
+    if shader_modules:
+        requests = [
+            {
+                "asset_name": request["asset_name"],
+                "module": request["module"],
+                "vertex": str(request["vertex"]),
+                "fragment": str(request["fragment"]),
+            }
+            for request in shader_emit_requests(project_root, plan_json, shader_roots)
+        ]
+    kept = {f"{request['module']}.rs" for request in requests}
+    if module_directory.is_dir():
+        for stale in module_directory.glob("*.rs"):
+            if stale.name not in kept:
+                stale.unlink()
+    if requests:
+        module_directory.mkdir(parents=True, exist_ok=True)
+    write_if_changed(
+        bundle_directory / SHADER_REQUEST_FILE_NAME,
+        json.dumps(requests, indent=2) + "\n",
+    )
 
 
 def build_logging_literal(logging) -> str:
@@ -818,37 +1463,25 @@ def declared_feature_names(manifest_path: Path) -> set:
     return features
 
 
-def renderer_features_for_arms(root: Path, renderer_arms, requested: list) -> dict:
-    """Returns the features each linked renderer can carry, keyed by crate name.
+def renderer_features_for_link(root: Path, renderer, requested: list) -> list:
+    """Returns the `renderer_features:` names the linked renderer can carry.
 
-    A name has to be declared by at least one linked renderer, or the project is
-    asking for something no renderer in this build has - which is reported
-    rather than dropped. A name a target-specific arm does not declare is left
-    off that arm, so a device build never asks its renderer for a desktop-only
-    feature.
+    A name has to be one the renderer's manifest declares, or the project is
+    asking for something this renderer does not have - which is reported rather
+    than dropped.
     """
-    declared = {}
-    for _, crate_name in renderer_arms:
-        if not crate_name:
-            continue
-        declared[crate_name] = declared_feature_names(
-            module_crate_directory(root, crate_name) / PROJECT_MANIFEST_FILE_NAME
-        )
-    unknown = [
-        name
-        for name in requested
-        if not any(name in names for names in declared.values())
-    ]
+    if not renderer:
+        return []
+    declared = declared_feature_names(
+        module_crate_directory(root, renderer) / PROJECT_MANIFEST_FILE_NAME
+    )
+    unknown = [name for name in requested if name not in declared]
     if unknown:
-        renderers = ", ".join(sorted(declared)) or "the renderers this build links"
         raise ValueError(
-            f"`renderer_features:` names {', '.join(unknown)}, which {renderers} "
+            f"`renderer_features:` names {', '.join(unknown)}, which {renderer} "
             "does not declare"
         )
-    return {
-        crate_name: [name for name in requested if name in names]
-        for crate_name, names in declared.items()
-    }
+    return list(requested)
 
 
 def find_csproj_manifest(project_root: Path) -> Path:
@@ -893,19 +1526,32 @@ def build_cargo_manifest(
     root: Path,
     managed: bool = False,
     renderer=None,
-    renderer_arms=None,
     renderer_features=None,
     packs_assets: bool = False,
+    shader_modules=None,
+    has_config_literal: bool = False,
+    names_renderer_api=None,
 ) -> str:
     """Builds the generated bundle's Cargo.toml text.
 
-    `renderer` is the GPU crate a windowed build links, or None.
-    `renderer_arms` pairs each renderer with the target cfg it serves, from
-    `renderer_target_arms`; it defaults to `renderer` for every target.
-    `renderer_features` maps a renderer crate to the feature names this build
-    turns on in it, from `renderer_features_for_arms`.
+    `renderer` is the renderer this build links, or None for a headless one: it
+    is the crate the modules enable, so the bundle depends on it directly and
+    lets no cfg decide.
+    `renderer_features` is the feature names this build turns on in it, from
+    `renderer_features_for_link`.
     `packs_assets` adds the asset packer the bundle's build script runs.
+    `has_config_literal` says the build writes the target's profile into its
+    source, from `resolved_software_renderer_config`.
+    `names_renderer_api` adds the contract crate the generated profile literal
+    and the project-shader table are written against. It defaults to whether
+    this build has either, so a caller cannot forget it.
+    `shader_modules` is one `(module, shader_name)` pair per project shader this
+    build generated code for; the bundle then depends on the crate its table is
+    typed with.
     """
+    config_literal = has_config_literal
+    if names_renderer_api is None:
+        names_renderer_api = bool(shader_modules)
     lines = [
         "[package]",
         f'name = "{BUNDLE_CRATE_NAME}"',
@@ -924,6 +1570,27 @@ def build_cargo_manifest(
         "pill_player = { path = "
         f'"{manifest_relative_path(bundle_directory, root / RUNTIME_CRATE_DIRECTORY)}" }}',
     ]
+    if shader_modules:
+        # The crate the generated shader table's values are typed with.
+        lines.append(
+            "pill_shader_runtime = { path = "
+            f'"{manifest_relative_path(bundle_directory, root / SHADER_RUNTIME_CRATE_DIRECTORY)}" }}'
+        )
+    if config_literal:
+        # The crate the profile literal's values are typed with: the renderer that
+        # draws under a profile owns its vocabulary, so the bundle names that crate.
+        lines.append(
+            "pill_software_renderer_profile = { path = "
+            f'"{manifest_relative_path(bundle_directory, root / PROFILE_CRATE_DIRECTORY)}" }}'
+        )
+    if names_renderer_api:
+        # The renderer contract: the window and future an attach entry point
+        # names. Written fully qualified in the generated source, so the crate
+        # has to be here by name.
+        lines.append(
+            "pill_renderer_api = { path = "
+            f'"{manifest_relative_path(bundle_directory, root / RENDERER_API_CRATE_DIRECTORY)}" }}'
+        )
     if managed:
         # The C# bridge, whose backend starts the managed project.
         lines.append(
@@ -941,7 +1608,7 @@ def build_cargo_manifest(
         # assembly, so it has no cargo dependency to declare.
         # The feature list is built outside the f-string: nesting the same
         # quote character inside an f-string expression is only valid on
-        # Python 3.12+, and this script supports 3.8+.
+        # Python 3.12+, and this script supports 3.11+.
         feature_names = ", ".join(f'"{name}"' for name in sorted(project_features))
         feature_clause = f", features = [{feature_names}]" if project_features else ""
         # Keyed by the project's own package name: the generated source names
@@ -958,32 +1625,22 @@ def build_cargo_manifest(
         lines.append(
             f'{module} = {{ path = "{relative_path}", default-features = false }}'
         )
-    if renderer_arms is None:
-        renderer_arms = [(None, renderer)] if renderer else []
-    # The renderer, linked statically: the bundle is the only crate that
-    # depends on it for real, and hands the host its two entry points. Nothing
-    # loads this binary as a module, so it carries no wrapper. A renderer that
-    # serves one target is a target-specific dependency, so a build for another
-    # target never links it; the arm serving everything else stays a plain
-    # `[dependencies]` entry, which has to come before any target table.
-    for cfg_expression, crate_name in sorted(
-        renderer_arms, key=lambda arm: arm[0] is not None
-    ):
-        if crate_name is None:
-            continue
-        if cfg_expression:
-            lines += ["", f"[target.'{cfg_expression}'.dependencies]"]
+    if renderer:
+        # The renderer, linked statically: the bundle is the only crate that
+        # depends on it for real, and hands the host its two entry points.
+        # Nothing loads this binary as a module, so it carries no wrapper, and
+        # the cfg the build is for decided which renderer that is - long before
+        # cargo runs - so the dependency itself carries no cfg.
         renderer_path = manifest_relative_path(
-            bundle_directory, module_crate_directory(root, crate_name)
+            bundle_directory, module_crate_directory(root, renderer)
         )
         # Default features stay off and the project's own choices are named one
         # by one: a feature reaches a shipped renderer only because a project
         # asked for it on this edge.
-        enabled = (renderer_features or {}).get(crate_name) or []
-        feature_names = ", ".join(f'"{name}"' for name in sorted(enabled))
-        feature_clause = f", features = [{feature_names}]" if enabled else ""
+        feature_names = ", ".join(f'"{name}"' for name in sorted(renderer_features or []))
+        feature_clause = f", features = [{feature_names}]" if feature_names else ""
         lines.append(
-            f'{crate_name} = {{ path = "{renderer_path}", default-features = false'
+            f'{renderer} = {{ path = "{renderer_path}", default-features = false'
             + feature_clause
             + " }"
         )
@@ -1006,7 +1663,7 @@ def build_build_script(
     A native bundle packs into `OUT_DIR`, where `src/lib.rs` embeds it. A web
     bundle cannot embed it - the whole point of the split is that the
     module stays small - so it packs beside the crate instead, where
-    `build_web.py` picks the file up and puts it next to the page.
+    the web build picks the file up and puts it next to the page.
 
     Every directory is named relative to the bundle, like every dependency
     path, so the generated file does not change with the checkout's location.
@@ -1030,7 +1687,7 @@ def build_build_script(
         ]
         responsibilities = [
             "//! - Pack the project's `res` and the modules' roots beside this crate,",
-            "//!   where `build_web.py` copies them next to the page: a browser build",
+            "//!   where the web build copies them next to the page: a browser build",
             "//!   fetches them instead of embedding them.",
         ]
     else:
@@ -1119,24 +1776,47 @@ def build_library_source(
     workspace_root: Path,
     aot: bool = False,
     rid: str = "win-x64",
+    csharp_configuration: str = DEFAULT_CSHARP_CONFIGURATION,
     renderer=None,
-    renderer_arms=None,
     packs_assets: bool = False,
     logging=(None, None, None, []),
     debug_draw: bool = False,
+    frame_breakdown: bool = False,
     startup_scene: str = "",
     web: bool = False,
+    build_target=None,
+    software_renderer_config=None,
+    resolved_plan_json: str = "",
+    resolved_settings_json: str = "",
+    shader_modules=None,
 ) -> str:
     """Builds the generated bundle's src/lib.rs text.
 
-    `renderer` is the GPU crate a windowed build links, or None.
-    `renderer_arms` pairs each renderer with the target cfg it serves, from
-    `renderer_target_arms`; it defaults to `renderer` for every target.
+    `csharp_configuration` is the MSBuild configuration a managed project was
+    built in (`Release` or `Debug`), which names the directories the bundle
+    loads its assemblies from; a Rust project ignores it.
+    `renderer` is the renderer this build links, or None for a headless one -
+    the crate the project's modules enable, so `static_renderer` carries no cfg.
     `packs_assets` packs the project's `res` directory with the build script.
     `logging` is the validated `logging:` section, from `load_logging`.
     `debug_draw` is the `debug_draw:` key, from `load_debug_draw`.
+    `frame_breakdown` is the `frame_breakdown:` key, from `load_frame_breakdown`.
     `web` emits the browser posture's asset fields: a fetched pack instead of
     an embedded one.
+    `software_renderer_config` is the selected build's software renderer config with the embedded device config and
+    the target's own limits already applied, from `resolved_software_renderer_config`, or
+    None when the build names no embedded device config; the bundle then hands it to
+    the renderer it links, which configures itself from it.
+    `resolved_plan_json` is the plan the capability check wrote, or "" when the
+    build ran no check; the bundle carries it and hands it to the renderer,
+    which draws each material at the shading method the check planned.
+    `resolved_settings_json` is the resolution the build starts with, from
+    `pill_settings baked`, or "" for a build that carries none; the bundle then
+    embeds it and the game applies the project's values at startup.
+    `shader_modules` is one `(module, shader_name)` pair per project shader this
+    build generated code for, from the plan; the bundle then carries the table
+    the renderer looks a project shader up in, and attaches through the
+    renderer's own project-shader entry point.
     """
     assets_responsibility = (
         [
@@ -1192,15 +1872,15 @@ def build_library_source(
         # emitted root is that workspace expressed relative to this bundle
         # crate, so no absolute path is ever compiled in.
         workspace_relative_path = manifest_relative_path(bundle_directory, workspace_root)
+        output_directory = f"bin/{csharp_configuration}/{CSHARP_TARGET_FRAMEWORK}"
+        runtime_output_subdirectory = f"{CSHARP_RUNTIME_PROJECT_SUBDIRECTORY}/{output_directory}"
         if aot:
             # The NativeAOT posture loads one published native library; the
             # project subdirectory points at the `dotnet publish` output.
-            project_subdirectory = (
-                f"../{project_path}/bin/Release/{CSHARP_TARGET_FRAMEWORK}/{rid}/publish"
-            )
+            project_subdirectory = f"../{project_path}/{output_directory}/{rid}/publish"
             constructor = "native_aot"
         else:
-            project_subdirectory = f"../{project_path}/bin/Release/{CSHARP_TARGET_FRAMEWORK}"
+            project_subdirectory = f"../{project_path}/{output_directory}"
             constructor = "coreclr"
         # The runtime names no C# type: the bridge's backend is handed over as
         # an external project backend, which the runtime starts after the
@@ -1211,7 +1891,7 @@ def build_library_source(
             f"        pill_csharp_bridge::CSharpBackend::{constructor}(",
             "            pill_csharp_bridge::CSharpModuleConfig::new(",
             f'                "{CSHARP_RUNTIME_ASSEMBLY_NAME}",',
-            f'                "{CSHARP_RUNTIME_OUTPUT_SUBDIRECTORY}",',
+            f'                "{runtime_output_subdirectory}",',
             f'                "{package_name}",',
             f'                "{project_subdirectory}",',
             "            ),",
@@ -1243,32 +1923,67 @@ def build_library_source(
         ]
     lines += [
         "",
-        "/// The renderer this binary links for the target being built, or `None`",
-        "/// for a headless build.",
+        "/// The renderer this binary links, or `None` for a headless build.",
         "pub fn static_renderer() -> Option<StaticRenderer> {",
     ]
-    if renderer_arms is None:
-        renderer_arms = [(None, renderer)] if renderer else []
-    # One arm per target: the renderer that serves it, and the one serving the
-    # targets left over. Cargo compiles exactly one, so a bundle built for the
-    # device links no GPU crate and the desktop build links no display one.
-    for cfg_expression, crate_name in renderer_arms:
-        predicate = cfg_predicate(cfg_expression) if cfg_expression else ""
-        if predicate:
-            lines.append(f"    #[cfg({predicate})]")
-        if crate_name is None:
-            lines.append("    return None;")
-            continue
+    # One renderer, named by the build rather than by a cfg: the generator ran
+    # for this build alone, so there is nothing for cargo to choose between.
+    if renderer:
+        # The processor renderer draws a project's own shader from the code this
+        # build generated for it, so it attaches through a wrapper that hands
+        # that code over. A GPU renderer builds its pipelines from the shader
+        # sources the pack carries and needs no table.
+        takes_table = bool(shader_modules) and renderer == PROJECT_SHADER_RENDERER
+        if takes_table:
+            lines += [
+                "    /// Attaches the renderer that draws the project's own shaders",
+                "    /// from the code this build generated for them.",
+                "    ///",
+                "    /// # Safety",
+                "    ///",
+                "    /// The window must outlive the renderer built on it, which is",
+                "    /// what the renderer's own `attach` requires.",
+                "    unsafe fn project_shader_attach(",
+                "        window: pill_renderer_api::RawWindowData,",
+                "        width: u32,",
+                "        height: u32,",
+                "    ) -> pill_renderer_api::AttachFuture {",
+                "        // SAFETY: the caller of this function keeps the window alive",
+                "        // for as long as the renderer draws into it.",
+                "        unsafe {",
+                f"            {renderer}::attach_with_project_shaders(",
+                "                window, width, height, &project_shaders::SHADERS,",
+                "            )",
+                "        }",
+                "    }",
+                "",
+            ]
+        attach_entry = "project_shader_attach" if takes_table else f"{renderer}::attach"
+        # The profile stays inside the renderer that draws under it: this build
+        # hands it over once, before anything attaches, and the frontend never
+        # names it. A GPU renderer reads its own limits from its device and takes
+        # none.
+        if software_renderer_config is not None and renderer == PROJECT_SHADER_RENDERER:
+            lines.append(f"    {renderer}::set_build_config({config_literal(software_renderer_config)});")
+        # The plan is the check's answer for each material, pass and texture.
+        # The renderer reads it when it attaches, so an embedded device draws what the
+        # check agreed to instead of working the answer out again from the
+        # profile alone.
+        if resolved_plan_json and renderer == PROJECT_SHADER_RENDERER:
+            lines.append(f"    {renderer}::set_build_plan(resolved_plan::JSON);")
         lines += [
-            "    return Some(StaticRenderer {",
-            f"        init: {crate_name}::register,",
-            f"        attach: {crate_name}::attach,",
-            "    });",
+            "    Some(StaticRenderer {",
+            f"        init: {renderer}::register,",
+            f"        attach: {attach_entry},",
+            "    })",
         ]
-    if not renderer_arms:
+    else:
         lines.append("    None")
+    lines.append("}")
+    project_shaders_source = build_project_shaders_source(shader_modules)
+    if project_shaders_source:
+        lines += ["", project_shaders_source]
     lines += [
-        "}",
         "",
         "/// The `logging:` section of `project_settings.yaml`.",
         # Skipped for the same reason as the module list: one generated line,
@@ -1277,6 +1992,15 @@ def build_library_source(
         f"const LOGGING: StaticLogging = {build_logging_literal(logging)};",
         "",
     ]
+    target_source = build_build_target_source(build_target)
+    if target_source:
+        lines += ["", target_source]
+    plan_source = build_resolved_plan_source(resolved_plan_json)
+    if plan_source:
+        lines += ["", plan_source]
+    settings_source = build_resolved_settings_source(resolved_settings_json)
+    if settings_source:
+        lines += ["", settings_source]
     lines += [
         "",
         "/// The complete shipping project: modules first, then the project.",
@@ -1303,7 +2027,13 @@ def build_library_source(
             else "        asset_pack_url: None,"
         ),
         "        logging: LOGGING,",
+        (
+            "        settings: Some(resolved_settings::JSON),"
+            if resolved_settings_json
+            else "        settings: None,"
+        ),
         f"        debug_draw: {'true' if debug_draw else 'false'},",
+        f"        frame_breakdown: {'true' if frame_breakdown else 'false'},",
         (
             f'        startup_scene: Some("{startup_scene}"),'
             if startup_scene
@@ -1529,6 +2259,10 @@ def main() -> int:
     include_local = False
     editor_frontend = DEFAULT_EDITOR_FRONTEND
     rid = "win-x64"
+    csharp_configuration = DEFAULT_CSHARP_CONFIGURATION
+    build_target_name = ""
+    resolved_plan_path = ""
+    resolved_settings_path = ""
     positional = []
     index = 0
     while index < len(arguments):
@@ -1567,6 +2301,38 @@ def main() -> int:
             editor_frontend = arguments[index]
         elif argument.startswith("--editor-frontend="):
             editor_frontend = argument[len("--editor-frontend=") :]
+        elif argument == "--build-target":
+            # The build this bundle is generated for, spelled
+            # `<frontend>[.<name>]`; the resolver says what it is and the
+            # bundle carries it as constants.
+            index += 1
+            if index >= len(arguments):
+                print("error: --build-target requires a name", file=sys.stderr)
+                return 2
+            build_target_name = arguments[index]
+        elif argument.startswith("--build-target="):
+            build_target_name = argument[len("--build-target=") :]
+        elif argument == "--resolved-plan":
+            # The plan the capability check wrote for that target. The bundle
+            # carries its JSON and generates code for the project shaders it keeps.
+            index += 1
+            if index >= len(arguments):
+                print("error: --resolved-plan requires a path", file=sys.stderr)
+                return 2
+            resolved_plan_path = arguments[index]
+        elif argument.startswith("--resolved-plan="):
+            resolved_plan_path = argument[len("--resolved-plan=") :]
+        elif argument == "--resolved-settings":
+            # The resolution the build starts with: every module's runtime
+            # settings, as the tool resolved them, which the bundle carries so a
+            # shipped game reads its project's values instead of the defaults.
+            index += 1
+            if index >= len(arguments):
+                print("error: --resolved-settings requires a path", file=sys.stderr)
+                return 2
+            resolved_settings_path = arguments[index]
+        elif argument.startswith("--resolved-settings="):
+            resolved_settings_path = argument[len("--resolved-settings=") :]
         elif argument == "--rid":
             index += 1
             if index >= len(arguments):
@@ -1575,11 +2341,28 @@ def main() -> int:
             rid = arguments[index]
         elif argument.startswith("--rid="):
             rid = argument[len("--rid=") :]
+        elif argument == "--csharp-configuration":
+            # The MSBuild configuration the managed side was built in, which
+            # names the directories the bundle loads it from.
+            index += 1
+            if index >= len(arguments):
+                print("error: --csharp-configuration requires a value", file=sys.stderr)
+                return 2
+            csharp_configuration = arguments[index]
+        elif argument.startswith("--csharp-configuration="):
+            csharp_configuration = argument[len("--csharp-configuration=") :]
         else:
             positional.append(argument)
         index += 1
     global INCLUDE_LOCAL_SETTINGS
     INCLUDE_LOCAL_SETTINGS = include_local
+    if csharp_configuration not in CSHARP_CONFIGURATIONS:
+        print(
+            "error: --csharp-configuration must be one of "
+            f"{', '.join(CSHARP_CONFIGURATIONS)}; got {csharp_configuration}",
+            file=sys.stderr,
+        )
+        return 2
     if editor_frontend not in EDITOR_FRONTENDS:
         print(
             "error: --editor-frontend must be one of "
@@ -1645,10 +2428,14 @@ def main() -> int:
     # Step 1: read the project's scripting language, module selection, package
     # name, and required display name + artifact binary name. A native project
     # names its crate in Cargo.toml; a managed project names its assembly in
-    # the .csproj file stem.
+    # the .csproj file stem. The build the line names is resolved first: it is
+    # what says which renderer this bundle links.
     try:
+        selected_target = selected_build_target(project_root, build_target_name)
+        renderer_name = (
+            selected_target["renderer"] if selected_target else load_renderer(project_root)
+        )
         kind = project_kind(project_root)
-        renderer_name = load_renderer(project_root)
         modules = modules_with_renderer_data(
             root, renderer_name, load_module_list(project_root)
         )
@@ -1721,19 +2508,30 @@ def main() -> int:
         modules = modules + editor_modules
 
     # Step 2: validate every selected module exists in an extension folder under
-    # modules/extensions/, the renderer's data crate included, and the GPU
-    # crate a windowed build links.
+    # modules/extensions/, the renderer's data crate included, and the renderer
+    # a windowed build links.
     linked_renderer = (
         renderer_name if renderer_name and RENDERING_FEATURE in requested_features else None
     )
-    # One arm per target, so a device bundle links the display renderer and a
-    # desktop bundle the GPU one; `renderer: none` links neither.
-    renderer_arms = renderer_target_arms(root, linked_renderer)
+    # A build that names an embedded device links the renderer its modules enable, and that
+    # renderer has to be written for the device: the tag says which platform a
+    # renderer serves, so a GPU renderer cannot be baked into an image.
+    if (
+        linked_renderer
+        and selected_target
+        and selected_target["triple"]
+        and not renderer_serves_embedded(root, linked_renderer)
+    ):
+        print(
+            f"error: the build `{selected_target['name']}` is for "
+            f"{selected_target['triple']}, and `{linked_renderer}` is not written "
+            "for the device; list a renderer its manifest tags for `espidf`",
+            file=sys.stderr,
+        )
+        return 1
     missing_modules = [
         name
-        for name in modules
-        + ([linked_renderer] if linked_renderer else [])
-        + [crate_name for _, crate_name in renderer_arms if crate_name]
+        for name in modules + ([linked_renderer] if linked_renderer else [])
         if not (module_crate_directory(root, name) / PROJECT_MANIFEST_FILE_NAME).is_file()
     ]
     if missing_modules:
@@ -1758,8 +2556,8 @@ def main() -> int:
         )
         return 1
     try:
-        arm_features = renderer_features_for_arms(
-            root, renderer_arms, renderer_features
+        link_features = renderer_features_for_link(
+            root, linked_renderer, renderer_features
         )
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
@@ -1793,7 +2591,32 @@ def main() -> int:
     module_roots = module_asset_roots(
         root, modules + ([linked_renderer] if linked_renderer else [])
     )
+    # The shader sources the linked renderer draws with live in a crate of their
+    # own, which rides the same pack: the renderer's chain names those shaders
+    # by path, and a shipped build has no module directory to read them from.
+    shader_roots = renderer_shader_asset_roots(
+        root, [linked_renderer] if linked_renderer else []
+    )
+    module_roots += shader_roots
     packs_assets = assets_directory.is_dir() or bool(module_roots)
+    # The shaders the check kept become the code this build generates for them,
+    # and the table the renderer looks a project shader up in.
+    resolved_plan_json = load_resolved_plan(root, resolved_plan_path)
+    shader_modules = [
+        (shader_module_name(name), name) for name in plan_shader_names(resolved_plan_json)
+    ]
+    # The settings this build resolved, which the game applies at startup: a
+    # shipped build has no settings file, so the values travel with the binary.
+    # Only the entries it links are carried - the rest of the project's list is
+    # what a development run loads.
+    resolved_settings_json = settings_for_linked_entries(
+        load_resolved_settings(root, resolved_settings_path),
+        modules,
+        linked_renderer,
+    )
+    # The build the line selected was resolved above; the profile it draws with
+    # is the renderer's, with the embedded device config's own numbers already applied.
+    software_renderer_config = resolved_software_renderer_config(project_root, selected_target)
     cargo_manifest = build_cargo_manifest(
         bundle_directory,
         project_root,
@@ -1803,9 +2626,10 @@ def main() -> int:
         root,
         managed=(kind == "managed"),
         renderer=linked_renderer,
-        renderer_arms=renderer_arms,
-        renderer_features=arm_features,
+        renderer_features=link_features,
         packs_assets=packs_assets,
+        shader_modules=shader_modules,
+        has_config_literal=software_renderer_config is not None,
     )
     library_source = build_library_source(
         package_name,
@@ -1817,18 +2641,31 @@ def main() -> int:
         root / WORKSPACE_DIRECTORY,
         aot=aot and kind == "managed",
         rid=rid,
+        csharp_configuration=csharp_configuration,
         renderer=linked_renderer,
-        renderer_arms=renderer_arms,
         packs_assets=packs_assets,
         logging=load_logging(project_root),
         debug_draw=load_debug_draw(project_root),
+        frame_breakdown=load_frame_breakdown(project_root),
         startup_scene=load_startup_scene(project_root),
         web=web,
+        build_target=selected_target,
+        software_renderer_config=software_renderer_config,
+        resolved_plan_json=resolved_plan_json,
+        resolved_settings_json=resolved_settings_json,
+        shader_modules=shader_modules,
     )
     wrote_manifest = write_if_changed(
         bundle_directory / PROJECT_MANIFEST_FILE_NAME, cargo_manifest
     )
     wrote_source = write_if_changed(bundle_directory / "src" / "lib.rs", library_source)
+    write_shader_requests(
+        bundle_directory,
+        project_root,
+        resolved_plan_json,
+        shader_modules,
+        shader_roots,
+    )
     # The build script exists only while there is a `res` to pack; a stale one
     # from the previous project would pack the wrong directory.
     build_script_path = bundle_directory / BUILD_SCRIPT_FILE_NAME

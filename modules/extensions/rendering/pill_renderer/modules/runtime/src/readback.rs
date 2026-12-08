@@ -76,7 +76,8 @@ pub(crate) enum MapOutcome {
 // Map State
 // =============================================================================
 
-/// One buffer's mapping, shared with the callback that reports it.
+/// The state of one buffer's mapping, shared with the callback that reports
+/// it.
 ///
 /// The callback stores its outcome with `Release` and the frame path reads it
 /// with `Acquire`, so a thread that reads the new outcome also sees everything
@@ -91,7 +92,7 @@ impl MapState {
     /// Only call this after the submission that wrote the buffer. A map asked
     /// for earlier makes that submission fail.
     pub(crate) fn start(buffer: &Buffer) -> Self {
-        // Step 1: Make one code cell that this state and the callback share.
+        // Step 1: Make the atomic byte that this state and the callback share.
         let outcome_code = Arc::new(AtomicU8::new(MAPPING_PENDING));
         let callback_outcome_code = Arc::clone(&outcome_code);
         // Step 2: Ask for the map. The callback stores what came of it.
@@ -110,13 +111,14 @@ impl MapState {
 
     /// Whether the map has finished, whether it succeeded or failed.
     ///
-    /// The frame profiler tests this for each slot of its ring before it reads
-    /// the slot: a slot is read once every map it asked for has finished.
+    /// The frame profiler checks this for every buffer of a frame before it
+    /// reads that frame's results. It reads them only once every map it asked
+    /// for has finished.
     pub(crate) fn finished(&self) -> bool {
         self.outcome() != MapOutcome::Pending
     }
 
-    /// What the device's callback last reported.
+    /// What the device's callback reported.
     pub(crate) fn outcome(&self) -> MapOutcome {
         match self.outcome_code.load(Ordering::Acquire) {
             MAPPING_DONE => MapOutcome::Mapped,
@@ -139,7 +141,7 @@ impl MapState {
     }
 
     /// A state whose callback already reported `outcome`, for the tests that
-    /// drive the failure branches without a device.
+    /// check each outcome without a device.
     #[cfg(test)]
     pub(crate) fn at_outcome(outcome: MapOutcome) -> Self {
         let outcome_code = match outcome {
@@ -170,11 +172,6 @@ impl MappedReadback {
             buffer,
             map_state: None,
         }
-    }
-
-    /// The buffer, for the copies a frame records into it.
-    pub(crate) fn buffer(&self) -> &Buffer {
-        &self.buffer
     }
 
     /// Asks for the map, unless one is already under way.

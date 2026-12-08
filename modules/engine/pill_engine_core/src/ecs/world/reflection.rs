@@ -1,4 +1,4 @@
-//! Reflection and diagnostics: what the world can say about itself.
+//! Reflection and diagnostics: how a tool reads what the world holds.
 //!
 //! # Responsibilities
 //!
@@ -7,8 +7,8 @@
 //! - Enumerates the world for a tool rather than for a system: the entities
 //!   that exist, the component names attached to each, and which types are
 //!   registered at all.
-//! - Prints the archetype list, builds a Graphviz DOT description of the
-//!   archetype graph, and estimates the world's memory for telemetry.
+//! - Prints the archetype list, builds a Graphviz DOT drawing of the
+//!   archetypes, and estimates the world's memory for telemetry.
 //!
 //! # Design
 //!
@@ -21,6 +21,7 @@
 // External crates
 use pill_core::telemetry::telemetry_target;
 
+// Current crate
 use super::*;
 
 // =============================================================================
@@ -87,9 +88,9 @@ impl World {
     /// # Errors
     ///
     /// Returns [`ComponentFieldError::UnsupportedField`](crate::component_field::ComponentFieldError::UnsupportedField)
-    /// when a field's offset and size overflow, when a field ends past the
-    /// registered size of the resource, or when a field carries a container
-    /// tag. The size check keeps a reader inside the value, and the tag check
+    /// when a field's offset plus its size overflows, when a field ends past
+    /// the registered size of the resource, or when a field carries a
+    /// container tag. The size check keeps a reader inside the value, and the tag check
     /// keeps it from following a `(pointer, length)` pair that the bytes never
     /// held. A resource with no registered factory has no size, so the check
     /// has nothing to compare against.
@@ -178,7 +179,7 @@ impl World {
     /// Returns every live entity, sorted by the entity's slot id.
     ///
     /// The handle-only twin of [`Self::entity_rows`], in the same order. No
-    /// component names are copied, so a caller that walks a large world every
+    /// component names are copied, so a caller that reads a large world every
     /// frame pays one allocation for the whole list.
     pub fn live_entities(&self) -> Vec<Entity> {
         let mut entities: Vec<Entity> = self.storage.entity_locations.keys().copied().collect();
@@ -189,9 +190,9 @@ impl World {
     /// Returns the component type names of one entity, or `None` when the
     /// entity is not alive.
     ///
-    /// The names come from the components the entity's own archetype stores,
-    /// not from a scan of the registry, so a type that another generation
-    /// registered, but this entity does not have, never appears.
+    /// The names come from the columns the entity's own archetype holds, not
+    /// from a scan of the registry. A type that another generation registered,
+    /// but this entity does not have, therefore never appears.
     pub fn entity_component_names(&self, entity: Entity) -> Option<Vec<String>> {
         let location = self.storage.entity_locations.get(&entity)?;
         let archetype = self.storage.archetypes.get(&location.archetype_id)?;
@@ -211,10 +212,11 @@ impl World {
     /// Returns every component the registry still holds: type name plus its
     /// [`ComponentId`], sorted by name.
     ///
-    /// The name is the key that survives a reload. A native component's id is
-    /// its Rust `TypeId`, which belongs to the build that declared the type
-    /// and is not stable across a reload, so an id must not be kept. The
-    /// registry may hold one entry per generation of a name.
+    /// The name is the key that survives a reload. A component's id is either
+    /// its Rust `TypeId` or, for a type that declares a shared name, an
+    /// identity derived from that name. A `TypeId` belongs to the build that
+    /// declared the type and changes on every reload, so an id must not be
+    /// kept. The registry may hold one entry per generation of a name.
     ///
     /// Used by the editor's component list (the add-component picker and the
     /// snapshot's component tier) and by the C# bridge, to name the component a
@@ -232,21 +234,22 @@ impl World {
     /// Returns whether a component type was registered as persistable.
     ///
     /// A persistable type registers the functions that save and restore its
-    /// rows, and a hash of its field schema, which is how a reload knows which
-    /// columns to migrate when the type's layout changed. The editor records
-    /// this per component in its snapshot.
+    /// rows, plus a hash of its field schema. A reload compares that hash to
+    /// decide which columns to migrate when the type's layout changed. The
+    /// editor records this per component in its snapshot.
     pub fn component_is_persistable(&self, component_id: ComponentId) -> bool {
         self.persist_inserters.contains_key(&component_id)
     }
 
     /// Returns the component id an entity's archetype stores for a registered
-    /// type name, or `None` when the entity does not have that component.
+    /// type name, or `None` when the entity is not alive or does not have that
+    /// component.
     ///
     /// Unlike [`Self::resolve_component_id_by_name_any`], which searches every
     /// generation the registry still remembers, this looks only at the columns
     /// the entity really has. The answer therefore stays correct across
-    /// reloads, even when a bit index was reused, and it always names a column
-    /// of this entity's own archetype rather than one from another generation.
+    /// reloads, even when a bit index was reused. It always names a column of
+    /// this entity's own archetype, never one from another generation.
     pub fn resolve_entity_component_id(
         &self,
         entity: Entity,
@@ -309,9 +312,9 @@ impl World {
     ///
     /// Adds up the archetype storage (component columns, entities and change
     /// ticks), the entity location map, the two stable-id maps, the resources,
-    /// the free-id list, the storage factories and the script updaters. The
-    /// per-entry numbers are fixed allowances rather than exact sizes, so the
-    /// result is an estimate.
+    /// the free-id list, the storage factories and the registered script
+    /// components. The per-entry numbers are fixed allowances rather than
+    /// exact sizes, so the result is an estimate.
     pub fn memory_estimate(&self) -> usize {
         let mut total_bytes = 0usize;
 
@@ -336,8 +339,9 @@ impl World {
         // The recycled-id free list, at its reserved capacity.
         total_bytes += self.storage.free_entity_ids.capacity() * 12;
 
-        // Storage factories and the registered scripts, whose record is a
-        // component id, an optional adapter and an order.
+        // Storage factories and the registered scripts, whose record holds a
+        // component id, an optional adapter and an order for each callback it
+        // implements.
         total_bytes += self.storage_factories.len() * 128;
         total_bytes += self.script_registrations.len() * 64;
 

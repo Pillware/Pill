@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Declare this renderer's own components, one per submodule: the mesh
-//!   renderer and the directional light.
+//!   renderer and the two lights.
 //! - Re-export the scene types every renderer shares - the camera component and
 //!   the viewport rectangle from the renderer contract, the transform component
 //!   from the engine - so a game imports them all from here.
@@ -18,14 +18,15 @@
 //! new type. Projects set them and the C# mirror binds their fields: they are
 //! the renderer's public scene contract.
 //!
-//! **Every component pins its shared name.** Without the pinned name the
-//! `PillComponent` derive builds one from `module_path!()`, so the identity
-//! follows the module path instead of the type. Moving the component to another
-//! module or crate would then register it as a *different* component, and the
-//! next reload would stop finding the columns a live world already holds for
-//! it. The pinned strings do not spell this module's path; keep them verbatim
-//! instead of deriving a new one.
+//! **Every component pins its shared name.** Without the pin the
+//! `PillComponent` derive builds the name from the crate that compiles the type
+//! plus the type's own name. A move to another crate, or a rename of the type,
+//! would then register it as a *different* component, and the next reload would
+//! stop finding the columns a live world already holds for it. A scene stores
+//! its components under these strings and the C# mirror spells the same name, so
+//! keep them verbatim instead of deriving a new one.
 
+mod ambient_light;
 mod directional_light;
 mod mesh_renderer;
 
@@ -35,6 +36,7 @@ use pill_engine::World;
 pub use pill_renderer_api::components::{CameraComponent, RenderViewport};
 
 // Current crate
+pub use ambient_light::AmbientLightComponent;
 pub use directional_light::DirectionalLightComponent;
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
 
@@ -47,7 +49,7 @@ pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
 ///
 /// The transform and the camera are registered first, through
 /// [`register_contract_components`](pill_renderer_api::components::register_contract_components).
-/// The mesh renderer and the directional light follow, through the
+/// The mesh renderer and the two lights follow, through the
 /// `__pill_register_*` functions their `PillComponent` derives generate. Those
 /// registrations give the C# mirror codegen and the editor each field's name
 /// and offset. Without one, neither of them can see a field.
@@ -55,6 +57,7 @@ pub fn register_components(world: &mut World) {
     pill_renderer_api::components::register_contract_components(world);
     mesh_renderer::register(world);
     directional_light::register(world);
+    ambient_light::register(world);
 }
 
 // =============================================================================
@@ -68,7 +71,7 @@ mod tests {
 
     /// Adding the components to a world records their field layouts, which the
     /// C# mirror codegen and the editor read. Without a layout a component is
-    /// just bytes to both, and nothing reports it except this test.
+    /// just bytes to both, so this test checks that registration records one.
     #[test]
     fn registering_the_components_records_their_field_layouts() {
         let mut world = World::new();
@@ -88,6 +91,10 @@ mod tests {
                 "DirectionalLightComponent",
                 ComponentId::of::<DirectionalLightComponent>(),
             ),
+            (
+                "AmbientLightComponent",
+                ComponentId::of::<AmbientLightComponent>(),
+            ),
         ];
         for (name, component_id) in components {
             let fields = world
@@ -106,12 +113,16 @@ mod tests {
                 .unwrap_or(0)
         };
         assert_eq!(field_count(ComponentId::of::<TransformComponent>()), 3);
+        // Seven fields: the five camera fields plus `orthographic` and
+        // `orthographic_height`. The declaration and the registration agree,
+        // which the hash test below proves.
         assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 7);
         assert_eq!(field_count(ComponentId::of::<MeshRendererComponent>()), 2);
         assert_eq!(
             field_count(ComponentId::of::<DirectionalLightComponent>()),
-            2
+            3
         );
+        assert_eq!(field_count(ComponentId::of::<AmbientLightComponent>()), 2);
     }
 
     /// Each type declares the same schema hash its registration records. If the
@@ -146,14 +157,18 @@ mod tests {
             DirectionalLightComponent::declared_schema_hash(),
             registered_schema_hash(ComponentId::of::<DirectionalLightComponent>())
         );
+        assert_eq!(
+            AmbientLightComponent::declared_schema_hash(),
+            registered_schema_hash(ComponentId::of::<AmbientLightComponent>())
+        );
         assert!(TransformComponent::declared_schema_hash().is_some());
     }
 
     /// The pinned shared names are an identity contract. They let the host, a
     /// loaded module and a world that outlived the generation which registered
-    /// the component all find the same one. Deriving a name from
-    /// `module_path!()` again would make the world silently lose track of the
-    /// values it already holds, so the test asserts the exact strings.
+    /// the component all find the same one. A name derived from the type's new
+    /// home would make the world silently lose track of the values it already
+    /// holds, so the test asserts the exact strings.
     #[test]
     fn the_components_keep_the_shared_names_they_were_pinned_to() {
         assert_eq!(
@@ -172,10 +187,14 @@ mod tests {
             DirectionalLightComponent::shared_name(),
             Some("pill_rendering::DirectionalLightComponent")
         );
+        assert_eq!(
+            AmbientLightComponent::shared_name(),
+            Some("pill_rendering::AmbientLightComponent")
+        );
     }
 
     /// Each component also declares the name it was stored under before the
-    /// rename, which is what makes a scene written then load: the scene names
+    /// rename. That is what lets an older scene still load, because a scene names
     /// its components by these strings.
     #[test]
     fn the_components_declare_the_names_they_were_stored_under() {
@@ -194,6 +213,10 @@ mod tests {
         assert_eq!(
             DirectionalLightComponent::former_shared_names(),
             ["pill_master_renderer::DirectionalLightComponent"]
+        );
+        assert_eq!(
+            AmbientLightComponent::former_shared_names(),
+            ["pill_master_renderer::AmbientLightComponent"]
         );
     }
 }

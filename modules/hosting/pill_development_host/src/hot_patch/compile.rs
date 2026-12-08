@@ -2,20 +2,20 @@
 //!
 //! # Responsibilities
 //!
-//! - Ask cargo once, in verbose mode, for the command it builds a crate with.
+//! - Ask cargo, in verbose mode, for the command it builds a crate with.
 //! - Replay that command with a different input file and output path.
 //! - Cache the result, invalidated by the build command and the inputs'
 //!   modification times.
 //!
 //! # Design
 //!
-//! Working out `--extern` and `-L native` by hand is the most fragile part of
-//! a patch pipeline. It means naming one rlib metadata hash and every registry
-//! path, so it breaks whenever a dependency changes and cannot run on another
-//! machine. Cargo already knows the right answer, so this asks it instead of
-//! guessing. A patch then links exactly the artifacts the running module
-//! linked, which is what keeps type layout AND `TypeId` identical across the
-//! boundary.
+//! Working out `--extern` and `-L native` yourself is the most fragile part of
+//! a patch pipeline. You would have to name one rlib metadata hash and every
+//! registry path, so it breaks whenever a dependency changes and cannot run on
+//! another machine. Cargo already knows the right answer, so this asks it
+//! instead of guessing. A patch then links exactly the artifacts the running
+//! module linked, which is what keeps type layout AND `TypeId` identical across
+//! the boundary.
 //!
 //! ```ignore
 //! let line = CargoRustcLine::capture(&workspace, "project", &lib_rs, &build_command)?;
@@ -84,9 +84,9 @@ const DROPPED_CODEGEN_VALUES: &[&str] = &["metadata=", "extra-filename=", "incre
 /// Whole flags that are dropped when a patch is built, together with their
 /// value token when they have one.
 ///
-/// The diagnostics flags go so `rustc` prints normal, readable errors into the
-/// host console. `--emit` and `--out-dir` are replaced by a plain `-o`. The
-/// crate identity flags are replaced by the patch's own.
+/// The diagnostics flags are dropped so `rustc` prints normal, readable errors
+/// into the host console. `--emit` and `--out-dir` are replaced by a plain `-o`.
+/// The crate identity flags are replaced by the patch's own.
 const DROPPED_FLAGS: &[&str] = &[
     "--error-format",
     "--json",
@@ -101,8 +101,8 @@ const DROPPED_FLAGS: &[&str] = &[
 ///
 /// rustc finds `rust-lld` in the active toolchain's sysroot
 /// (`lib/rustlib/<target>/bin`), so nothing has to be installed and a
-/// toolchain switch is followed. It is also the linker `modules/.cargo/config.toml`
-/// asks every non-dx build for the MSVC target in this repository to use.
+/// toolchain switch is followed. `modules/.cargo/config.toml` also asks every
+/// non-dx build in this repository to use it for the MSVC target.
 const PATCH_LINKER: &str = "rust-lld";
 
 // =============================================================================
@@ -189,17 +189,17 @@ impl CargoRustcLine {
         command.args(arguments).current_dir(workspace_dir);
         // Both the full reload path and this flag capture run the module's
         // configured cargo command, and both must match the host binary that is
-        // running now. So re-apply everything the reload path applies: the
-        // spawned-build environment (profile-driven `RUSTFLAGS` handling, and
-        // the mirror of dx's `RUSTC_WORKSPACE_WRAPPER` under the dioxus CLI),
-        // plus the shared overrides (the private target directory, the host's
-        // explicit engine features and the custom profile definition).
+        // running now. So this re-applies everything the reload path applies.
+        // The spawned-build environment brings profile-driven `RUSTFLAGS`
+        // handling and mirrors dx's `RUSTC_WORKSPACE_WRAPPER` under the dioxus
+        // CLI. The shared overrides bring the private target directory, the
+        // host's explicit engine features and the custom profile definition.
         //
         // The profile definition matters: without it cargo rejects a profile
-        // the launcher injected, such as `desktop-dev`. The rest matters
-        // because a different environment compiles the crate with different
-        // codegen flags or a different wrapper hash than the module had. That
-        // changes every metadata hash, so the captured `--extern` paths no
+        // the launcher injected, such as `desktop-dev`. The rest of the
+        // environment matters because it changes how the crate is compiled:
+        // different codegen flags, or a wrapper with a different hash. Either
+        // one changes every metadata hash, so the captured `--extern` paths no
         // longer match the staged rlib, rustc reports `error[E0463]`, and every
         // edit falls back to a full reload.
         if program == "cargo" {
@@ -227,9 +227,9 @@ impl CargoRustcLine {
             .take()
             .ok_or_else(|| "cargo's stderr was not captured".to_string())?;
         let stderr_reader = std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut text);
-            text
+            let mut stderr_bytes = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut stderr_bytes);
+            stderr_bytes
         });
 
         // Step 3: Poll until the child exits or the deadline expires.
@@ -280,8 +280,8 @@ impl CargoRustcLine {
     // Replay
     // -------------------------------------------------------------------------
 
-    /// Builds the `rustc` command that compiles `input` into a patch cdylib at
-    /// `output`, reusing every dependency flag cargo resolved.
+    /// Builds the `rustc` command that compiles `source_path` into a patch
+    /// cdylib at `artifact_path`, reusing every dependency flag cargo resolved.
     ///
     /// The captured line's crate identity, diagnostics format, emit list and
     /// output directory are replaced. Everything that describes the dependency
@@ -297,16 +297,16 @@ impl CargoRustcLine {
     /// running module holds.
     pub fn replay(
         &self,
-        input: &Path,
-        output: &Path,
+        source_path: &Path,
+        artifact_path: &Path,
         crate_name: &str,
         extra_externs: &[String],
         staged_dependencies: Option<&Path>,
     ) -> Command {
         let mut command = Command::new(&self.program);
         command.args(self.replay_args(
-            input,
-            output,
+            source_path,
+            artifact_path,
             crate_name,
             extra_externs,
             staged_dependencies,
@@ -329,15 +329,18 @@ impl CargoRustcLine {
                 index += 1;
                 continue;
             }
-            let entry = &self.args[index + 1];
+            let extern_entry = &self.args[index + 1];
             index += 2;
-            let Some((_name, path)) = entry.split_once('=') else {
+            let Some((_name, path)) = extern_entry.split_once('=') else {
                 continue;
             };
             let Some((directory, _file_name)) = path.rsplit_once(is_path_separator) else {
                 continue;
             };
-            if !directories.iter().any(|existing| existing == directory) {
+            if !directories
+                .iter()
+                .any(|existing_directory| existing_directory == directory)
+            {
                 directories.push(directory.to_string());
             }
         }
@@ -348,17 +351,17 @@ impl CargoRustcLine {
     /// can be logged to show the exact command line.
     ///
     /// When `staged_dependencies` is given, every `--extern` entry that names a
-    /// shared per-crate slot is pointed at the copy staged there, when that
-    /// copy exists. Any build of the same crate name overwrites those shared
-    /// slots in place, whatever its feature set, so linking one directly can
+    /// shared per-crate slot is pointed at the copy staged there, if that copy
+    /// exists. A shared slot is one file cargo overwrites on every build of
+    /// that crate name, whatever its feature set, so linking one directly can
     /// make a patch fail with `error[E0463]` after an unrelated `cargo build`.
     /// Hash-qualified paths already name one exact configuration and are left
     /// alone. A `.rmeta` entry is first pointed at the `.rlib` beside it; see
     /// [`redirect_extern`].
     pub fn replay_args(
         &self,
-        input: &Path,
-        output: &Path,
+        source_path: &Path,
+        artifact_path: &Path,
         crate_name: &str,
         extra_externs: &[String],
         staged_dependencies: Option<&Path>,
@@ -369,23 +372,23 @@ impl CargoRustcLine {
         // Step 1: Put the staged dependency directory, and the directories the
         // recorded `--extern` entries live in, ahead of cargo's own paths.
         //
-        // This must come before every path cargo recorded, so rustc finds the
-        // staged copies first. It is a different job from redirecting
-        // `--extern` below, and both are needed. `--extern` only covers crates
-        // the patch source names itself. The module rlib's own dependencies are
-        // found by searching the `-L` paths for a crate with the right name and
-        // metadata hash. If the shared `deps` directory stays first, rustc
-        // finds whichever variant was written there last, rejects it, and
-        // reports `error[E0463]: can't find crate for <the module>`. That blames
-        // the module instead of the dependency that actually moved.
+        // These paths must come before every path cargo recorded, so rustc
+        // finds the staged copies first. This is a different job from
+        // redirecting `--extern` below, and both are needed. `--extern` only
+        // covers crates the patch source names itself. The module rlib's own
+        // dependencies are found by searching the `-L` paths for a crate with
+        // the right name and metadata hash. If the shared `deps` directory
+        // stays first, rustc finds whichever variant was written there last,
+        // rejects it, and reports `error[E0463]: can't find crate for <the module>`.
+        // That blames the module instead of the dependency that actually moved.
         //
         // Cargo records a `-L dependency=` entry for the crates the compiled
         // crate does not name itself, and only `--extern` for the ones it does.
-        // A patch never compiles the module, it loads its rlib, so the module's
-        // own `--extern` dependencies have to be resolvable by search - and an
-        // `--extern` entry is not enough for that: rustc reports
+        // A patch never compiles the module, it loads its rlib. So the module's
+        // own `--extern` dependencies have to be found by a search, and an
+        // `--extern` entry alone is not enough for that. rustc reports
         // `error[E0463]: can't find crate for <dependency> which <module>
-        // depends on` even though the very directory it was pointed at holds a
+        // depends on`, even though the directory the entry points at holds a
         // crate with the right hash. Listing those directories as search paths
         // too is what makes the module rlib load.
         let mut search_directories: Vec<String> = staged_dependencies
@@ -469,9 +472,9 @@ impl CargoRustcLine {
         // inputs, not in the patch, so only telling the linker to skip the PDB
         // entirely helps.
         //
-        // The trade is deliberate: patched code has no debugger symbols. A
-        // patch is generated code that exists for a few seconds, and a
-        // prologue-patched function already defeats breakpoints set on it.
+        // The trade is deliberate: patched code has no debugger symbols. The
+        // patch is generated code, and a prologue-patched function already
+        // defeats breakpoints set on it.
         //
         // This applies to MSVC only, because `/DEBUG:NONE` is a link.exe and
         // lld-link flag. Other targets keep whatever cargo recorded.
@@ -487,8 +490,8 @@ impl CargoRustcLine {
         arguments.push("--crate-type".to_string());
         arguments.push("cdylib".to_string());
         arguments.push("-o".to_string());
-        arguments.push(output.display().to_string());
-        arguments.push(input.display().to_string());
+        arguments.push(artifact_path.display().to_string());
+        arguments.push(source_path.display().to_string());
         arguments
     }
 
@@ -508,13 +511,13 @@ impl CargoRustcLine {
     ///
     /// Returns the I/O error when the cache directory cannot be created or the
     /// file cannot be written.
-    pub fn save(&self, path: &Path, build_command: &[String]) -> std::io::Result<()> {
+    pub fn save(&self, cache_path: &Path, build_command: &[String]) -> std::io::Result<()> {
         let mut text = String::with_capacity(4096);
         // Records which tokenizer wrote this file. A cache written by an older
         // tokenizer holds tokens split the wrong way, and nothing else in the
         // key would notice: fixing the parser leaves the manifests, the
-        // lockfile and the build command unchanged. This version makes an old
-        // cache be captured again instead of replayed.
+        // lockfile and the build command unchanged. Recording the version makes
+        // an old cache be captured again instead of replayed.
         text.push_str(CACHE_FORMAT_VERSION);
         text.push('\n');
         // The command this was captured for, so a feature change invalidates it.
@@ -526,10 +529,10 @@ impl CargoRustcLine {
             text.push_str(argument);
             text.push('\n');
         }
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = cache_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, text)
+        std::fs::write(cache_path, text)
     }
 
     /// Loads a line saved by [`Self::save`].
@@ -545,18 +548,18 @@ impl CargoRustcLine {
     /// untouched. Keying on modification times alone would happily replay flags
     /// for an engine built with different features.
     pub fn load_if_fresh(
-        path: &Path,
+        cache_path: &Path,
         inputs: &[PathBuf],
         build_command: &[String],
     ) -> Option<Self> {
-        let cached_at = std::fs::metadata(path).ok()?.modified().ok()?;
-        for input in inputs {
-            let modified_at = std::fs::metadata(input).ok()?.modified().ok()?;
+        let cached_at = std::fs::metadata(cache_path).ok()?.modified().ok()?;
+        for input_path in inputs {
+            let modified_at = std::fs::metadata(input_path).ok()?.modified().ok()?;
             if modified_at > cached_at {
                 return None;
             }
         }
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = std::fs::read_to_string(cache_path).ok()?;
         let mut lines = text.lines();
 
         // Written by a different tokenizer, so its tokens cannot be trusted.
@@ -643,19 +646,19 @@ pub(crate) fn parse_rustc_line(
 /// proxy cannot run LLD. The patch is not linked by dx - the host runs `rustc`
 /// itself - so the captured flag does not apply to it.
 ///
-/// The choice only affects the ephemeral patch image. Both linkers consume the
-/// same objects and import libraries, and a linker that fails refuses the patch
+/// The choice only affects the patch image. Both linkers consume the same
+/// objects and import libraries, and a linker that fails refuses the patch
 /// rather than producing a wrong one.
 fn patch_linker_value(codegen_value: &str) -> String {
     let Some(linker) = codegen_value.strip_prefix("linker=") else {
         return codegen_value.to_string();
     };
-    let file_name = Path::new(linker)
+    let linker_stem = Path::new(linker)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or(linker)
         .to_ascii_lowercase();
-    if file_name.contains("lld") {
+    if linker_stem.contains("lld") {
         return codegen_value.to_string();
     }
     format!("linker={PATCH_LINKER}")
@@ -676,17 +679,18 @@ fn is_path_separator(character: char) -> bool {
 /// a patch is linked, and rustc refuses to link against metadata alone. If the
 /// sibling does not exist, the entry stays as it was.
 ///
-/// Second, a shared per-crate slot is pointed at its staged copy, when that copy
+/// Second, a shared per-crate slot is pointed at its staged copy, if that copy
 /// exists. Only a `.rlib` whose filename has no `-<16 hex digits>` metadata
-/// suffix counts as shared. The staged copy is looked for in the dependency
-/// directory first and then beside it, because that is where a module's *own*
-/// rlib is staged (`target/hot/lib<module>.rlib` next to `target/hot/deps`):
-/// the module rlib is a shared slot too, and leaving it unredirected means the
-/// patch links whatever path cargo captured - a leftover an older toolchain
-/// wrote, which fails as `error[E0514]`. Everything else is returned unchanged,
-/// including entries this cannot parse: an entry it cannot read is linked from
-/// its original path, which loses the redirect instead of breaking the command
-/// line.
+/// suffix counts as shared. The staged copy is looked for inside the dependency
+/// directory first and then beside it. That second place is where a module's
+/// *own* rlib is staged (`target/hot/lib<module>.rlib` next to
+/// `target/hot/deps`): the module rlib is a shared slot too, and leaving it
+/// unredirected means the patch links whatever path cargo captured. That path
+/// can be a leftover an older toolchain wrote, which fails as `error[E0514]`.
+///
+/// Everything else is returned unchanged, including entries this cannot parse.
+/// An entry it cannot read is linked from its original path, which loses the
+/// redirect instead of breaking the command line.
 fn redirect_extern(extern_entry: &str, staged_dependencies: &Path) -> String {
     let Some((name, path)) = extern_entry.split_once('=') else {
         return extern_entry.to_string();
@@ -708,14 +712,14 @@ fn redirect_extern(extern_entry: &str, staged_dependencies: &Path) -> String {
     if !crate::build_runner::is_shared_slot_rlib(file_name) {
         return format!("{name}={path}");
     }
-    let in_dependencies = staged_dependencies.join(file_name);
-    if in_dependencies.is_file() {
-        return format!("{name}={}", in_dependencies.display());
+    let staged_inside_dependencies = staged_dependencies.join(file_name);
+    if staged_inside_dependencies.is_file() {
+        return format!("{name}={}", staged_inside_dependencies.display());
     }
     if let Some(staging_root) = staged_dependencies.parent() {
-        let beside_dependencies = staging_root.join(file_name);
-        if beside_dependencies.is_file() {
-            return format!("{name}={}", beside_dependencies.display());
+        let staged_beside_dependencies = staging_root.join(file_name);
+        if staged_beside_dependencies.is_file() {
+            return format!("{name}={}", staged_beside_dependencies.display());
         }
     }
     format!("{name}={path}")
@@ -723,18 +727,18 @@ fn redirect_extern(extern_entry: &str, staged_dependencies: &Path) -> String {
 
 /// Updates a file's modification time without changing its contents.
 ///
-/// Writing the same bytes again would also make cargo's mtime-based freshness
+/// Writing the same bytes again would also make cargo's modification-time
 /// check see a newer source, but it means writing back bytes read a moment
 /// earlier. A save that completes between the read and the write is then
 /// silently undone, and the next build compiles source the person has already
 /// replaced. Changing only the timestamp leaves the contents to whoever owns
 /// them.
 fn touch(path: &Path) -> Result<(), String> {
-    let file_handle = std::fs::OpenOptions::new()
+    let opened_file = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
         .map_err(|error| format!("cannot open {} to touch it: {error}", path.display()))?;
-    file_handle
+    opened_file
         .set_modified(std::time::SystemTime::now())
         .map_err(|error| format!("cannot touch {}: {error}", path.display()))
 }
@@ -760,13 +764,13 @@ fn tokenize(command_line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current_token = String::new();
     // The quote character that opened the group being read, if any. Cargo uses
-    // single quotes for most arguments, but switches to double quotes with
-    // backslash escapes when the value itself contains a double quote, as
-    // `--check-cfg 'cfg(feature, values("rendering"))'` does. If only single
-    // quotes counted as grouping, that argument would be split in two; rustc
-    // would read the tail as a second input file ("multiple input filenames
-    // provided") and every patch of a crate with features would fall back to a
-    // full reload.
+    // single quotes for most arguments. For some values, including a
+    // `--check-cfg` value for a crate with features such as
+    // `cfg(feature, values("rendering"))`, it switches to double quotes with
+    // backslash escapes. If only single quotes counted as grouping, that
+    // argument would be split in two. rustc would then read the tail as a
+    // second input file ("multiple input filenames provided"), and every patch
+    // of a crate with features would fall back to a full reload.
     let mut opened_by: Option<char> = None;
     let mut escaped = false;
     let mut has_content = false;
@@ -956,8 +960,9 @@ mod tests {
             "the wrapper token is dropped in favour of the real rustc"
         );
 
-        // No token names rustc: fall back to the first token, which is what a
-        // plain invocation already gives rather than a guess.
+        // No token names rustc: fall back to the first token. A plain
+        // invocation already has the compiler there, so this is the natural
+        // answer rather than a guess.
         let unrelated_tokens = tokenize(r"--crate-name project --edition=2021");
         assert_eq!(compiler_token_index(&unrelated_tokens), 0);
     }
@@ -968,8 +973,8 @@ mod tests {
     /// usually uses single quotes, but switches to double quotes with backslash
     /// escapes for some values; cargo emits both spellings for `--check-cfg`.
     /// The tokenizer has to read both, so the round-trip below drives both.
-    fn quote_like_cargo(argument: &str, double: bool) -> String {
-        if double {
+    fn quote_like_cargo(argument: &str, use_double_quotes: bool) -> String {
+        if use_double_quotes {
             format!(
                 "\"{}\"",
                 argument.replace('\\', "\\\\").replace('"', "\\\"")
@@ -1010,19 +1015,19 @@ mod tests {
         ];
 
         for argument in arguments {
-            for double in [false, true] {
+            for use_double_quotes in [false, true] {
                 // A single-quoted group cannot carry a single quote, and cargo
                 // would not produce one - skip that impossible pairing.
-                if !double && argument.contains('\'') {
+                if !use_double_quotes && argument.contains('\'') {
                     continue;
                 }
-                let quoted_argument = quote_like_cargo(argument, double);
+                let quoted_argument = quote_like_cargo(argument, use_double_quotes);
                 let tokens = tokenize(&quoted_argument);
                 assert_eq!(
                     tokens,
                     vec![argument.to_string()],
                     "round trip failed for {argument:?} quoted with {}",
-                    if double {
+                    if use_double_quotes {
                         "double quotes"
                     } else {
                         "single quotes"
@@ -1257,8 +1262,8 @@ mod tests {
     /// the dependency directory rather than inside it
     /// (`target/hot/lib<module>.rlib` next to `target/hot/deps`). Without that
     /// second place the entry keeps cargo's captured path, which can be a
-    /// leftover an older toolchain wrote - the `error[E0514]` the editor shell
-    /// patches hit.
+    /// leftover an older toolchain wrote, and the patch then fails with
+    /// `error[E0514]`.
     #[test]
     fn a_module_rlib_beside_the_staging_directory_is_redirected() {
         let staging_root = ScratchDirectory::new("module_rlib_beside_test");
@@ -1268,12 +1273,12 @@ mod tests {
             .expect("the staged module rlib is writable");
         let captured = cargo_deps_directory().join("libpill_test.rlib");
 
-        let redirected =
+        let redirected_entry =
             redirect_extern(&format!("pill_test={}", captured.display()), &dependencies);
         let _ = std::fs::remove_dir_all(&staging_root);
 
         assert_eq!(
-            redirected,
+            redirected_entry,
             format!(
                 "pill_test={}",
                 staging_root.join("libpill_test.rlib").display()
@@ -1334,7 +1339,7 @@ mod tests {
     /// those directories on the search path rustc refuses to load the module and
     /// reports `error[E0463]: can't find crate for <dependency> which <module>
     /// depends on`, even when the entry it was handed points into that very
-    /// directory - which is how every editor shell patch failed to compile.
+    /// directory - which is how an editor shell patch fails to compile.
     #[test]
     fn replay_searches_the_directories_the_extern_entries_came_from() {
         let mut line = parsed_cargo_line();
@@ -1358,18 +1363,19 @@ mod tests {
             None,
         );
         let joined = arguments.join(" ");
-        let engine_search = joined
+        let engine_search_index = joined
             .find(&format!("-L dependency={engine_directory}"))
             .unwrap_or_else(|| panic!("the patch has to search the engine directory: {joined}"));
-        let serde_search = joined
+        let serde_search_index = joined
             .find(&format!("-L dependency={serde_directory}"))
             .unwrap_or_else(|| panic!("the patch has to search the serde directory: {joined}"));
-        let recorded_search = joined
+        let recorded_search_index = joined
             .find("dependency=D:\\proj\\target\\debug\\deps")
             .expect("the recorded search path survives");
 
         assert!(
-            engine_search < recorded_search && serde_search < recorded_search,
+            engine_search_index < recorded_search_index
+                && serde_search_index < recorded_search_index,
             "the extern directories have to be searched before cargo's own: {joined}"
         );
         assert_eq!(
@@ -1487,19 +1493,40 @@ mod tests {
             None,
         );
 
-        let name_index = arguments.iter().position(|a| a == "--crate-name").unwrap();
+        let name_index = arguments
+            .iter()
+            .position(|argument| argument == "--crate-name")
+            .unwrap();
         assert_eq!(arguments[name_index + 1], "pill_hotpatch_7");
 
-        let type_index = arguments.iter().position(|a| a == "--crate-type").unwrap();
+        let type_index = arguments
+            .iter()
+            .position(|argument| argument == "--crate-type")
+            .unwrap();
         assert_eq!(arguments[type_index + 1], "cdylib");
 
-        let out_index = arguments.iter().position(|a| a == "-o").unwrap();
+        let out_index = arguments
+            .iter()
+            .position(|argument| argument == "-o")
+            .unwrap();
         assert_eq!(arguments[out_index + 1], "out.dll");
 
         assert_eq!(arguments.last().unwrap(), "patch.rs");
         // Exactly one crate identity survives.
-        assert_eq!(arguments.iter().filter(|a| *a == "--crate-name").count(), 1);
-        assert_eq!(arguments.iter().filter(|a| *a == "--crate-type").count(), 1);
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|argument| *argument == "--crate-name")
+                .count(),
+            1
+        );
+        assert_eq!(
+            arguments
+                .iter()
+                .filter(|argument| *argument == "--crate-type")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1563,15 +1590,15 @@ mod tests {
         // replay means without moving a manifest: a wrapper, a target
         // directory override or a toolchain switch lives there. Each is
         // written after the cache, so each input must be refused on its own.
-        for relative in [".cargo/config.toml", "rust-toolchain.toml"] {
-            let input = directory.join(relative);
-            if let Some(parent) = input.parent() {
+        for relative_path in [".cargo/config.toml", "rust-toolchain.toml"] {
+            let input_path = directory.join(relative_path);
+            if let Some(parent) = input_path.parent() {
                 std::fs::create_dir_all(parent).expect("create config directory");
             }
-            std::fs::write(&input, "").expect("write config input");
+            std::fs::write(&input_path, "").expect("write config input");
             assert!(
-                CargoRustcLine::load_if_fresh(&cache, &[input], &command).is_none(),
-                "a newer {relative} must invalidate the cache"
+                CargoRustcLine::load_if_fresh(&cache, &[input_path], &command).is_none(),
+                "a newer {relative_path} must invalidate the cache"
             );
         }
     }
@@ -1591,7 +1618,7 @@ mod tests {
     fn a_touch_never_reverts_a_save_that_lands_while_it_runs() {
         let filler =
             "// filler line, long enough that reading the file takes time\n".repeat(160_000);
-        let mut reverted_at = None;
+        let mut revert_delay_milliseconds = None;
         for delay_milliseconds in 1..=12 {
             let directory = ScratchDirectory::new("touch_race");
             let path = directory.join("lib.rs");
@@ -1618,12 +1645,12 @@ mod tests {
                 .and_then(|tail| tail.trim().parse::<u64>().ok())
                 .expect("the crate root carries its version");
             if version == 0 {
-                reverted_at = Some(delay_milliseconds);
+                revert_delay_milliseconds = Some(delay_milliseconds);
                 break;
             }
         }
         assert_eq!(
-            reverted_at, None,
+            revert_delay_milliseconds, None,
             "the touch rewrote the crate root with bytes it read before a save landed"
         );
     }
@@ -1653,7 +1680,7 @@ mod tests {
         let command: Vec<String> = vec!["sh".to_string(), script_path];
 
         let started_at = pill_core::platform::Instant::now();
-        let outcome = CargoRustcLine::try_capture_within(
+        let capture_outcome = CargoRustcLine::try_capture_within(
             Path::new("."),
             "a_locked_package",
             &command,
@@ -1661,7 +1688,7 @@ mod tests {
         );
         let elapsed = started_at.elapsed();
 
-        let error = outcome.expect_err("a capture that never returns must fail");
+        let error = capture_outcome.expect_err("a capture that never returns must fail");
         assert!(
             error.contains("did not finish"),
             "the failure must name the deadline it ran out of: {error}"

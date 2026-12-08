@@ -717,7 +717,7 @@ def write_json(path: Path, root: Path, audits: Sequence[FileAudit], generated_at
 
 
 SELF_TEST_SOURCE = "\n".join(
-    ["//! Header (W-0001): stage 3 of the plan."]
+    ["//! Header (decision A1): see .construction_site/plans for the plan."]
     + [f"//! Module line {index}" for index in range(29)]
     + [""]
     + [f"/// Doc line {index}" for index in range(19)]

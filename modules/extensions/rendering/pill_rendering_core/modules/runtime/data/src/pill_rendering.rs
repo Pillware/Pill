@@ -7,29 +7,26 @@
 //!   [`Material`], [`RenderPass`], [`RenderingPipeline`]) and the [`components`]
 //!   that place them in the world.
 //! - Define the resource a game selects its pipeline in ([`RenderingManager`]).
-//! - Register all of it with an engine through [`register`]. The pipelines and
-//!   their shaders are a renderer's own, and so is installing one.
+//! - Register all of it with an engine through [`register`], which installs no
+//!   pipeline of its own.
 //!
 //! # Design
 //!
-//! This crate never depends on wgpu or winit. It is the data half of a
-//! renderer pair: this one holds the data, and a renderer crate
-//! (`pill_renderer`) holds the GPU code and is the only renderer crate that
-//! links the graphics stack. Each renderer names this crate in its own manifest
-//! (`renderer_data`), so two renderers can share it.
-//! That split lets a headless build store a game's cameras, meshes and lights
-//! without linking a renderer, and lets the GPU module be reloaded without
-//! registering any data of its own.
+//! This crate never depends on wgpu or winit. It holds only data, and a
+//! renderer crate (`pill_renderer`) holds the GPU code and is the only renderer
+//! crate that links the graphics stack. Each renderer names this crate in its
+//! own manifest (`renderer_data`), so two renderers can share it. That split
+//! lets a headless build store a game's cameras, meshes and lights without
+//! linking a renderer, and lets the GPU module be reloaded without registering
+//! any data of its own.
 //!
 //! This crate builds on `pill_renderer_api`, the contract every renderer
 //! shares: the backend trait, the frame, the pass vocabulary and the camera.
 //! The types a game needs from it are re-exported here.
 //!
-//! The renderers' pipelines and their shaders are not here: they belong to the
-//! crate that draws them (`pill_renderer`), which ships its own `res/shaders/`
-//! and installs the default pipeline. What stays here is what any renderer can
-//! read - the assets a game writes, the material's slot vocabulary and the
-//! resource a game selects its pipeline in.
+//! The pipelines and their shaders are not here. The built-in shaders belong
+//! to `pill_rendering_shaders`, the ray tracing stages to `pill_renderer` (its
+//! own `res/shaders/`), and a renderer installs the default pipeline.
 
 /// The drawable assets - meshes, textures, shaders, materials, passes - and the
 /// builders that create them.
@@ -60,7 +57,11 @@ pub use pill_renderer_api::frame::{
 pub use pill_renderer_api::gizmos::{
     GizmoContext, GizmoDraw, GizmoFrame, GizmoRegistry, GizmoSelection, GizmoVisibility, GizmoWhen,
 };
-pub use pill_renderer_api::{RayTracedReflections, RayTracedShadows};
+
+pub use pill_renderer_api::{
+    DisplayFrame, DisplayOutput, DisplayOutputSlot, PixelByteOrder, RayTracedReflections,
+    RayTracedShadows,
+};
 
 // Current crate
 pub use assets::{
@@ -69,8 +70,8 @@ pub use assets::{
     MaterialTexture, Mesh, MeshImportSettings, MeshVertex, PipelinePass, PipelinePassDocument,
     RenderPass, RenderPassDocument, RenderingPipeline, RenderingPipelineDocument, Shader,
     ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
-    ShaderTextureKind, ShaderTextureSlot, Texture, TextureImportSettings, TextureType,
-    DEFAULT_COLOR_TEXTURE, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE,
+    ShaderTextureKind, ShaderTextureSlot, Texture, TextureImportSettings, TexturePlacement,
+    TextureType, DEFAULT_COLOR_TEXTURE, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE,
 };
 pub use components::*;
 pub use rendering_manager::{AppendPipeline, RenderingManager};
@@ -82,22 +83,25 @@ pub use rendering_manager::{AppendPipeline, RenderingManager};
 /// The name the host knows this module by, which is its crate name.
 pub const MODULE_NAME: &str = "pill_rendering";
 
+// =============================================================================
+// Free Functions
+// =============================================================================
+
 /// Registers the renderer's components, asset types and resources with an
 /// engine, then returns zero.
 ///
-/// This is the half a reload repeats: every declaration below points at code
-/// in the arriving image, so a generation that skipped it would leave the
+/// A reload runs this again in the new image, because every declaration below
+/// points at code in that image. A generation that skipped it would leave the
 /// kept tables calling into an image that is no longer mapped.
 ///
 /// It registers no system and installs no pipeline. Filling the frame, drawing
 /// it and shipping a default chain belong to a renderer (`pill_renderer`).
 ///
 /// The components go in through [`register_components`]. The six asset types
-/// declare themselves, so the tables that hold their values point at code in
-/// the artifact that is still mapped without a call here. The [`RenderFrame`]
-/// and [`RenderingManager`] values are only inserted when they are missing.
-/// Declaring a type or a resource again changes nothing, so calling this a
-/// second time changes nothing either.
+/// declare themselves, so their tables point at code in the mapped image
+/// without a call here. The [`RenderFrame`] and [`RenderingManager`] values are
+/// only inserted when they are missing. Declaring a type or a resource twice
+/// changes nothing, so a second call is harmless.
 ///
 /// # Panics
 ///
@@ -110,10 +114,10 @@ pub fn register(engine: &mut Engine) -> u32 {
 
     // Step 2: Declare the reference fields the asset documents use, so the
     // editor can draw a picker without knowing any renderer type. Each target
-    // is the Rust type the field holds, so a renamed type moves here with the
-    // code. A `.*` key stands for a family: `textures.*` is every texture slot
-    // the material's shader declares, and `passes.*` is every entry of a
-    // chain's pass list.
+    // is the Rust type the field holds, so a type rename updates it
+    // automatically. A `.*` key covers a whole family: `textures.*` is every
+    // texture slot the material's shader declares, and `passes.*` is every
+    // entry of a chain's pass list.
     if let Some(import_registry) = engine
         .world_mut()
         .get_resource_mut::<pill_engine::ImportRegistry>()
@@ -140,12 +144,11 @@ pub fn register(engine: &mut Engine) -> u32 {
         );
     }
 
-    // Step 3: Store the two resources this crate's systems read, once. A reload
-    // keeps the existing values and never calls `insert_resource` again; the
-    // declarations that point their drop functions at code which is still
-    // mapped need no call here, because `RenderFrame` and `RenderingManager`
-    // both declare themselves and the entry point declares them before this
-    // function runs.
+    // Step 3: Store the two resources the renderer's systems read, once. A
+    // reload keeps the existing values, so `insert_resource` only runs the
+    // first time. Both types declare themselves, and the entry point declares
+    // them before this function runs, so their drop functions never point at an
+    // unmapped image.
     if engine.world().get_resource::<RenderFrame>().is_none() {
         engine.world_mut().insert_resource(RenderFrame::default());
     }
@@ -156,10 +159,10 @@ pub fn register(engine: &mut Engine) -> u32 {
     }
 
     // Step 4: Declare this crate's own assets - the default material the chain
-    // draws with - from the crate's directory. The store then answers
-    // `materials/pill.pbr.material` by name and the editor lists the folder
-    // read-only. A file that went missing stops the engine here instead of
-    // leaving a scene unlit.
+    // draws with and the two default textures - from the crate's directory. The
+    // store then answers `materials/pill.pbr.material` by name and the editor
+    // lists the folder read-only. A file that went missing stops the engine
+    // here instead of leaving a scene unlit.
     //
     // A shipped build links this crate statically and mounts its pack instead,
     // so it has no module directory to declare.
@@ -167,10 +170,10 @@ pub fn register(engine: &mut Engine) -> u32 {
     0
 }
 
-/// The artifact's one-time entry point.
+/// The artifact's init entry point.
 ///
-/// The module keeps nothing that has to run once: everything it owns is
-/// registration, and [`register`] re-runs all of it on every generation. This
+/// Nothing in the module has to run only once: everything it owns is
+/// registration, and [`register`] repeats all of it on every generation. This
 /// function exists because a statically linked build loads the module once and
 /// calls this entry point alone, so it defers to [`register`].
 ///
@@ -181,14 +184,11 @@ pub fn init(engine: &mut Engine) -> u32 {
     register(engine)
 }
 
-// =============================================================================
-// Free Functions
-// =============================================================================
-
 /// Declares the read-only root this crate ships, its own `res`.
 ///
 /// It holds the default material and the renderer's default textures. The
-/// pipelines' shaders are a renderer's own, under its own `res/shaders/`.
+/// pipelines' shaders are not here: they ship with `pill_rendering_shaders`,
+/// under its own `res/shaders/`.
 ///
 /// Declaring the same root again is what a reload does, and it changes
 /// nothing. It is also what lets a renderer declare this crate's content beside

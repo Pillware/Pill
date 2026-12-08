@@ -13,15 +13,15 @@
 //!
 //! # Design
 //!
-//! Every entry point that targets a live entity resolves the component through
-//! that entity's own archetype. That archetype is the one place that names the
-//! generation which created the data, while a lookup by name across the whole
-//! registry can see several registrations under one name.
+//! Every entry point that works on a live entity finds the component through
+//! that entity's own archetype. Only the archetype records the generation (the
+//! loaded version of the code) that created the data, while a lookup by name
+//! across the whole registry can see several registrations under one name.
 //! [`World::build_component_image`] has no entity yet, so it is the one entry
-//! point that resolves through the registry.
+//! point that finds the component through the registry.
 //!
-//! Values are validated against the registered layout before anything is
-//! written, and a refused write leaves the row untouched.
+//! Values are checked against the registered layout before anything is
+//! written, so a refused write leaves the row untouched.
 
 // Current crate
 use super::codec::{decode_field, encode_field_write, encode_scalar, is_scalar_tag, scalar_size};
@@ -36,12 +36,11 @@ use crate::world::World;
 // ResolvedField
 // =============================================================================
 
-/// The archetype, row, component id and field descriptor of one field.
+/// Where one field lives: its archetype, row, component id and descriptor.
 ///
-/// Together these four values say where a field lives. Every single-field
-/// entry point needs them before it can read or write and gets them from
-/// [`World::resolve_field`], so the rule and its error payloads live in one
-/// place instead of in each entry point.
+/// Every single-field entry point needs these four values before it can read
+/// or write. It gets them from [`World::resolve_field`], so the lookup and its
+/// error payloads are written once instead of in each entry point.
 struct ResolvedField {
     /// The archetype holding the entity.
     archetype_id: ArchetypeId,
@@ -97,10 +96,11 @@ impl World {
 
     /// The registered field layout of a component.
     ///
-    /// A component with no registered layout, or an empty one, is refused. The
-    /// layout is borrowed rather than copied. The field entry points read one
-    /// descriptor from it or every descriptor, and the inspector asks for it
-    /// once per component row per frame.
+    /// The layout is borrowed from the world rather than copied. A component
+    /// with no registered layout, or an empty one, is refused with
+    /// [`ComponentFieldError::ComponentHasNoFieldLayout`]. The field entry
+    /// points read one descriptor from it, or every descriptor, and the
+    /// inspector asks for it once per component row per frame.
     fn required_component_field_layout(
         &self,
         component_id: ComponentId,
@@ -119,11 +119,11 @@ impl World {
         Ok(layout)
     }
 
-    /// Locate one field of one component on one entity.
+    /// Finds one field of one component on one entity.
     ///
-    /// This is the one place a single field is resolved, so a new single-field
-    /// entry point cannot invent its own error path: every miss reports the
-    /// same variant with the same payload.
+    /// Every single-field entry point goes through here, so none of them can
+    /// invent its own error path. Each miss reports the same error variant
+    /// with the same payload.
     fn resolve_field(
         &self,
         entity: Entity,
@@ -154,11 +154,12 @@ impl World {
         })
     }
 
-    /// One component column of one archetype, checked to hold the given row.
+    /// One component column of one archetype, checked to contain the given row.
     ///
-    /// `component_name` only feeds the error path: the caller resolved the
-    /// component through the entity, so a missing column or a row past its end
-    /// is a storage desync and reports the component the caller named.
+    /// `component_name` is only used in the error. The caller found the
+    /// component through the entity, so a missing column or a row past the end
+    /// means the storage no longer matches the world's bookkeeping. The error
+    /// names the component the caller asked for.
     fn row_column(
         &self,
         archetype_id: ArchetypeId,
@@ -210,7 +211,8 @@ impl World {
         Ok(column)
     }
 
-    /// Copy one entity's component row for `component_id` into an owned buffer.
+    /// Copies one entity's component row for `component_id` into an owned
+    /// buffer.
     ///
     /// Works for native (Rust) and descriptor (foreign-language) columns alike.
     /// The caller owns the returned bytes, so no borrow outlives this call.
@@ -231,9 +233,9 @@ impl World {
         }
         let element_size = column.element_size();
         let mut buffer = vec![0u8; element_size];
-        // SAFETY: the row is within the column (`row < len`, checked by the
-        // lookup) and the buffer is exactly one element long; nothing mutates
-        // the column while this shared borrow is alive.
+        // SAFETY: the lookup checked `row < len`, so the row lies inside the
+        // column, and the buffer is exactly one element long. The shared borrow
+        // rules out any write to the column while the copy runs.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 column.raw_ptr().add(row * element_size),
@@ -250,11 +252,11 @@ impl World {
 // =============================================================================
 
 impl World {
-    /// The value of one field of one component on one entity.
+    /// Returns the value of one field of one component on one entity.
     ///
-    /// The component is resolved through the entity's own archetype (see
-    /// [`Self::resolve_entity_component_id`]), so the returned value always
-    /// describes data the entity really holds. A read never mutates and never
+    /// The component is found through the entity's own archetype (see
+    /// [`Self::resolve_entity_component_id`]), so the value always comes from
+    /// data the entity really holds. A read never changes anything and never
     /// stamps a change tick.
     ///
     /// # Errors
@@ -266,7 +268,7 @@ impl World {
     /// [`ComponentFieldError::FieldNotFound`] when the layout does not name
     /// that field. After those checks pass, a missing archetype reports
     /// [`ComponentFieldError::EntityNotFound`] again and a missing column or
-    /// row reports [`ComponentFieldError::ComponentStorageMissing`]; both mean
+    /// row reports [`ComponentFieldError::ComponentStorageMissing`]. Both mean
     /// that the storage no longer matches the world's own bookkeeping.
     pub fn read_component_field(
         &self,
@@ -281,9 +283,9 @@ impl World {
             descriptor,
         } = self.resolve_field(entity, component_name, field_name)?;
 
-        // Copy the row and decode the single field. A copy that comes back
-        // missing after both lookups succeeded is a storage desync, not a dead
-        // handle, so it reports the component by name.
+        // Copy the row, then decode the one field from it. Both lookups above
+        // already succeeded, so a copy that comes back missing means the
+        // storage lost track of the entity; the error names the component.
         let row_bytes =
             self.copy_component_row_bytes(archetype_id, row, component_id, component_name)?;
         Ok(self.with_asset_type(
@@ -293,7 +295,7 @@ impl World {
         ))
     }
 
-    /// Every field of one component, in layout order.
+    /// Returns every field of one component, in layout order.
     ///
     /// Cheaper than calling [`Self::read_component_field`] once per field: the
     /// row is located and copied once. The inspector reads a whole component
@@ -306,16 +308,16 @@ impl World {
     /// component, and [`ComponentFieldError::ComponentHasNoFieldLayout`] when
     /// the component has no field layout or an empty one. After those checks
     /// pass, a missing archetype reports [`ComponentFieldError::EntityNotFound`]
-    /// again and a missing column or row reports
+    /// again. A missing column or row reports
     /// [`ComponentFieldError::ComponentStorageMissing`].
     pub fn read_component_fields(
         &self,
         entity: Entity,
         component_name: &str,
     ) -> Result<Vec<FieldValue>, ComponentFieldError> {
-        // The entity and component half of `resolve_field`. This path reads
-        // every descriptor, so it borrows the layout instead of cloning the
-        // one descriptor it needs.
+        // The same entity and component lookup `resolve_field` does. This path
+        // reads every descriptor, so it borrows the layout instead of cloning
+        // the one descriptor it needs.
         let (archetype_id, row) = self
             .entity_row_location(entity)
             .ok_or(ComponentFieldError::EntityNotFound)?;
@@ -350,9 +352,9 @@ impl World {
         &self,
         component_id: ComponentId,
         descriptor: &ComponentFieldDescriptor,
-        value: FieldValue,
+        field_value: FieldValue,
     ) -> FieldValue {
-        match value {
+        match field_value {
             FieldValue::Asset {
                 asset_type: None,
                 index,
@@ -368,26 +370,26 @@ impl World {
         }
     }
 
-    /// Record that `component`'s handle field `field` references assets of the
-    /// type registered as `asset_type`.
+    /// Records that the handle in `component_id`'s field `field_name` points at
+    /// assets of the type registered as `asset_type`.
     ///
-    /// Called by `#[derive(PillComponent)]`'s generated registration for each
-    /// `Handle<T>` field, with the asset's shared name (or its Rust type name
-    /// when it has no shared name), and by a foreign-language backend for its
-    /// components.
+    /// The derive macro calls this for every `Handle<T>` field during
+    /// registration, passing the asset's shared name, or its Rust type name
+    /// when it has no shared name. A foreign-language backend calls it for its
+    /// own components.
     ///
-    /// The name is copied: the caller's string may live in a module that a
-    /// reload unmaps.
+    /// Both strings are copied, because the caller's may live in a module that
+    /// a reload unmaps.
     pub fn record_asset_field_type(
         &mut self,
-        component: ComponentId,
-        field: &str,
+        component_id: ComponentId,
+        field_name: &str,
         asset_type: &str,
     ) {
         self.asset_field_types
-            .entry(component)
+            .entry(component_id)
             .or_default()
-            .insert(field.to_owned(), asset_type.to_owned());
+            .insert(field_name.to_owned(), asset_type.to_owned());
     }
 
     /// Refuses an asset value whose type differs from the one recorded for the
@@ -396,12 +398,12 @@ impl World {
         &self,
         component_id: ComponentId,
         field_name: &str,
-        value: &FieldValue,
+        field_value: &FieldValue,
     ) -> Result<(), ComponentFieldError> {
         let FieldValue::Asset {
             asset_type: Some(found),
             ..
-        } = value
+        } = field_value
         else {
             return Ok(());
         };
@@ -415,12 +417,12 @@ impl World {
         }
     }
 
-    /// The asset type `component`'s handle field `field` references, if
-    /// recorded.
-    pub fn asset_field_type(&self, component: ComponentId, field: &str) -> Option<&str> {
+    /// The asset type recorded for `component_id`'s handle field `field_name`,
+    /// if there is one.
+    pub fn asset_field_type(&self, component_id: ComponentId, field_name: &str) -> Option<&str> {
         self.asset_field_types
-            .get(&component)?
-            .get(field)
+            .get(&component_id)?
+            .get(field_name)
             .map(String::as_str)
     }
 }
@@ -432,22 +434,21 @@ impl World {
 impl World {
     /// Writes one field of a live component.
     ///
-    /// The component is resolved through the entity's own archetype, and the
-    /// value is checked against the registered field layout before anything is
+    /// The component is found through the entity's own archetype, and the value
+    /// is checked against the registered field layout before anything is
     /// written. The write goes through the component's column and stamps that
-    /// row's `ComponentTicks::changed`, so `Changed<T>` systems observe the
-    /// edit on their next run; [`Self::get_component_mut`] hands out the same
-    /// column slot without that stamp. Nothing is written when any validation
-    /// fails.
+    /// row's `ComponentTicks::changed`, so a `Changed<T>` system sees the edit
+    /// on its next run. [`Self::get_component_mut`] hands out the same column
+    /// slot without that stamp. Nothing is written when any check fails.
     ///
     /// # Errors
     ///
-    /// Fails before writing anything when the field cannot be resolved, with
-    /// the variants [`Self::read_component_field`] reports, or when the value
-    /// is refused: [`ComponentFieldError::AssetTypeMismatch`] for an asset
-    /// value of another type, [`ComponentFieldError::UnsupportedField`] for a
-    /// heap-backed field, a tag outside the editable vocabulary or a fixed
-    /// array of non-scalars, [`ComponentFieldError::TypeMismatch`] when the
+    /// Fails before writing anything when the field cannot be found, with the
+    /// variants [`Self::read_component_field`] reports. It also fails when the
+    /// value is refused: [`ComponentFieldError::AssetTypeMismatch`] for an asset
+    /// value of another type, and [`ComponentFieldError::UnsupportedField`] for
+    /// a heap-backed field, a tag the write path cannot edit, or a fixed array
+    /// of non-scalars. [`ComponentFieldError::TypeMismatch`] follows when the
     /// value does not match the field's tag, and
     /// [`ComponentFieldError::ArrayLengthMismatch`] when a whole array has the
     /// wrong element count. A payload that would extend past the row reports
@@ -458,28 +459,28 @@ impl World {
         entity: Entity,
         component_name: &str,
         field_name: &str,
-        value: FieldValue,
+        field_value: FieldValue,
     ) -> Result<(), ComponentFieldError> {
-        // Step 1: resolve the field, then validate and encode the payload
-        // before touching a column, so a refused edit leaves the row as it was.
+        // Step 1: find the field, then check and encode the payload before
+        // touching a column. A refused edit then leaves the row as it was.
         let ResolvedField {
             archetype_id,
             row,
             component_id,
             descriptor,
         } = self.resolve_field(entity, component_name, field_name)?;
-        self.check_asset_type(component_id, field_name, &value)?;
-        let write = encode_field_write(&descriptor, field_name, &value)?;
+        self.check_asset_type(component_id, field_name, &field_value)?;
+        let field_write = encode_field_write(&descriptor, field_name, &field_value)?;
 
         // Step 2: write the payload, then stamp the row's changed tick. Each
-        // runs under its own archetype borrow, so the column and tick lookups
-        // never overlap.
+        // call takes its own borrow of the archetype, so the column and tick
+        // lookups never overlap.
         //
         // The world tick is increased first, so the stamped `changed` value is
-        // strictly newer than every system's `last_run` baseline. An edit
-        // applied between frames would otherwise stamp the tick the last frame
-        // left behind, and a `Changed<T>` filter would compare the new value
-        // against an equal baseline and never see the edit.
+        // newer than every system's `last_run` baseline. An edit applied
+        // between frames would otherwise get the tick the last frame already
+        // stamped; a `Changed<T>` filter would then compare equal ticks and
+        // never report the edit.
         let current_tick = self.increment_change_tick();
         self.apply_row_write(
             RowWriteTarget {
@@ -489,8 +490,8 @@ impl World {
                 component_name,
                 field_name,
             },
-            write.row_offset,
-            &write.bytes,
+            field_write.row_offset,
+            &field_write.bytes,
         )?;
         self.stamp_row_changed(
             archetype_id,
@@ -501,14 +502,14 @@ impl World {
         )
     }
 
-    /// Records the bytes of `T::default()` as the value a component built from
-    /// field values starts from ([`Self::build_component_image`]): the
-    /// editor's Add Component, and a scene field the document leaves out.
+    /// Records the bytes of `T::default()` as the value that a component built
+    /// from field values starts from ([`Self::build_component_image`]). That is
+    /// the editor's Add Component, and a field a scene document leaves out.
     ///
-    /// Call it after the component registered with its field layout. A
-    /// component with a heap-owning field (`Vec`, `String`, a dynamic buffer)
-    /// records nothing and keeps starting from zeros: every image built from
-    /// one copy of its default would share that value's buffer.
+    /// Call it after the component has registered its field layout. A component
+    /// with a heap-owning field (`Vec`, `String`, a dynamic buffer) records
+    /// nothing and still starts from zeros. Copying its default bytes would
+    /// leave the image pointing at a buffer that the dropped default frees.
     pub fn record_component_default<T>(&mut self)
     where
         T: crate::component::Component + Default,
@@ -524,43 +525,42 @@ impl World {
             return;
         }
         let default_value = T::default();
-        let size = std::mem::size_of::<T>();
-        let mut image = vec![0u8; size];
-        // SAFETY: `default_value` is a live `T` of exactly `size` bytes and
-        // `image` holds `size` writable bytes; the two do not overlap. The copy
-        // is untyped, the same byte image a component row is stored as, and
-        // the type owns no heap buffer (checked above), so the copied bytes
-        // own nothing the dropped original frees.
+        let component_size = std::mem::size_of::<T>();
+        let mut component_image = vec![0u8; component_size];
+        // SAFETY: `default_value` is a live `T` of `component_size` bytes and
+        // `component_image` holds that many writable bytes, with no overlap.
+        // The type has no heap buffer (checked above), so only plain bytes copy.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (&default_value as *const T).cast::<u8>(),
-                image.as_mut_ptr(),
-                size,
+                component_image.as_mut_ptr(),
+                component_size,
             );
         }
         drop(default_value);
-        self.component_default_images.insert(component_id, image);
+        self.component_default_images
+            .insert(component_id, component_image);
     }
 
-    /// Builds a zero-initialised component image for a registered type name,
-    /// then writes the supplied field values over it.
+    /// Builds the starting component image for a registered type name, then
+    /// writes the supplied field values over it.
     ///
     /// Used where the entity does not exist yet: the editor creating an entity
     /// or adding a component from field values without knowing the concrete
     /// Rust type, and a scene load attaching a component the document lists.
-    /// With no entity to look through, the component is resolved through the
-    /// registry, which is the correct resolver for this path.
+    /// With no entity to look through, the component is found through the
+    /// registry, which is the correct lookup for this path.
     ///
-    /// Zero-initialisation is only valid for a component with a non-empty
-    /// registered field layout, and a missing or empty layout is refused:
-    /// without a layout the image cannot be described field by field.
+    /// The image starts from the default value the component recorded, when
+    /// there is one, and from zeros otherwise. A missing or empty layout is
+    /// refused, because the image is built and checked field by field.
     ///
     /// # Errors
     ///
     /// [`ComponentFieldError::ComponentNotFound`] when no component is
-    /// registered under that name, or when two registrations claim it;
+    /// registered under that name, or when two registrations claim it.
     /// [`ComponentFieldError::ComponentHasNoFieldLayout`] when it has no field
-    /// layout, an empty one, or no registered size; and
+    /// layout, an empty one, or no registered size.
     /// [`ComponentFieldError::FieldNotFound`] when a supplied field name is
     /// not in the layout. A value is refused the way a field write refuses it:
     /// [`ComponentFieldError::AssetTypeMismatch`],
@@ -573,10 +573,10 @@ impl World {
         component_name: &str,
         fields: &[(String, FieldValue)],
     ) -> Result<Vec<u8>, ComponentFieldError> {
-        // Step 1: resolve the component through the registry. An ambiguous
-        // name means two registrations claim it, so there is no single
-        // component to build an image for. It is treated as "not found", which
-        // is the safe answer for both the editor and a scene load.
+        // Step 1: find the component through the registry. An ambiguous name
+        // means two registrations claim it, so there is no single component to
+        // build an image for. It counts as not found, which is the safe answer
+        // for both the editor and a scene load.
         let component_id = self
             .resolve_component_id_by_name_any(component_name)
             .unwrap_or(None)
@@ -584,7 +584,7 @@ impl World {
                 component: component_name.to_string(),
             })?;
         let layout = self.required_component_field_layout(component_id, component_name)?;
-        let (size, _) = self.component_layout(component_id).ok_or(
+        let (component_size, _) = self.component_layout(component_id).ok_or(
             ComponentFieldError::ComponentHasNoFieldLayout {
                 component: component_name.to_string(),
             },
@@ -592,13 +592,13 @@ impl World {
         // Step 2: start from the component's default value when its
         // registration recorded one, and from zeros otherwise, then write each
         // supplied value into it.
-        let mut image = self
+        let mut component_image = self
             .component_default_images
             .get(&component_id)
-            .filter(|default_image| default_image.len() == size)
+            .filter(|default_image| default_image.len() == component_size)
             .cloned()
-            .unwrap_or_else(|| vec![0u8; size]);
-        for (field_name, value) in fields {
+            .unwrap_or_else(|| vec![0u8; component_size]);
+        for (field_name, field_value) in fields {
             let descriptor = layout
                 .iter()
                 .find(|descriptor| descriptor.name == *field_name)
@@ -606,39 +606,39 @@ impl World {
                     component: component_name.to_string(),
                     field: field_name.clone(),
                 })?;
-            self.check_asset_type(component_id, field_name, value)?;
-            let write = encode_field_write(descriptor, field_name, value)?;
-            let target = image
-                .get_mut(write.row_offset..write.row_offset + write.bytes.len())
+            self.check_asset_type(component_id, field_name, field_value)?;
+            let field_write = encode_field_write(descriptor, field_name, field_value)?;
+            let target = component_image
+                .get_mut(field_write.row_offset..field_write.row_offset + field_write.bytes.len())
                 .ok_or(ComponentFieldError::UnsupportedField {
                     field: field_name.clone(),
                     reason: "write extends past the component image",
                 })?;
-            target.copy_from_slice(&write.bytes);
+            target.copy_from_slice(&field_write.bytes);
         }
-        Ok(image)
+        Ok(component_image)
     }
 
     /// Writes one element of a fixed-size array field.
     ///
     /// # Errors
     ///
-    /// Fails before writing anything when the field cannot be resolved, with
-    /// the variants [`Self::read_component_field`] reports, when the field is
-    /// not a fixed array of scalars ([`ComponentFieldError::TypeMismatch`] for
-    /// another tag, [`ComponentFieldError::UnsupportedField`] for non-scalar
-    /// elements or an unknown element size), when `index` is past the array
-    /// ([`ComponentFieldError::ArrayIndexOutOfRange`]), or when the value does
-    /// not encode into one element ([`ComponentFieldError::TypeMismatch`]). A
-    /// column or row that has gone missing reports
-    /// [`ComponentFieldError::ComponentStorageMissing`].
+    /// Fails before writing anything when the field cannot be found, with the
+    /// variants [`Self::read_component_field`] reports. It also fails when the
+    /// field is not a fixed array of scalars: [`ComponentFieldError::TypeMismatch`]
+    /// for another tag, and [`ComponentFieldError::UnsupportedField`] for
+    /// non-scalar elements or an unknown element size. A further failure is an
+    /// `index` past the array ([`ComponentFieldError::ArrayIndexOutOfRange`]),
+    /// or a value that does not encode into one element
+    /// ([`ComponentFieldError::TypeMismatch`]). A column or row that has gone
+    /// missing reports [`ComponentFieldError::ComponentStorageMissing`].
     pub fn write_component_array_element(
         &mut self,
         entity: Entity,
         component_name: &str,
         field_name: &str,
         index: usize,
-        value: FieldValue,
+        field_value: FieldValue,
     ) -> Result<(), ComponentFieldError> {
         let ResolvedField {
             archetype_id,
@@ -653,7 +653,7 @@ impl World {
             return Err(ComponentFieldError::TypeMismatch {
                 field: field_name.to_string(),
                 expected: descriptor.type_tag,
-                found: value.variant_tag(),
+                found: field_value.variant_tag(),
             });
         };
         if !is_scalar_tag(inner_tag) {
@@ -674,17 +674,17 @@ impl World {
             reason: "array element size is unknown",
         })?;
         let mut bytes = Vec::with_capacity(element_size);
-        if !encode_scalar(inner_tag, &value, &mut bytes) {
+        if !encode_scalar(inner_tag, &field_value, &mut bytes) {
             return Err(ComponentFieldError::TypeMismatch {
                 field: field_name.to_string(),
                 expected: inner_tag,
-                found: value.variant_tag(),
+                found: field_value.variant_tag(),
             });
         }
 
         // Step 2: write the element and stamp the row's changed tick. The tick
-        // is increased first for the same reason the whole-field write does
-        // it: a between-frame edit must be visible to `Changed<T>` filters.
+        // is increased first for the same reason as the whole-field write: a
+        // `Changed<T>` filter must see an edit applied between frames.
         let row_offset = descriptor.offset + index * element_size;
         let current_tick = self.increment_change_tick();
         self.apply_row_write(
@@ -709,9 +709,10 @@ impl World {
 
     /// Writes `bytes.len()` bytes at `row_offset` of one component row.
     ///
-    /// `target.component_name` only feeds the error paths: the caller resolved
-    /// the component through the entity, so a missing column or row here is a
-    /// storage desync and reports the component the caller named.
+    /// `target.component_name` is only used in the errors. The caller found the
+    /// component through the entity, so a missing column or row here means the
+    /// storage no longer matches the world's bookkeeping. The error names the
+    /// component the caller asked for.
     pub(super) fn apply_row_write(
         &mut self,
         target: RowWriteTarget<'_>,
@@ -740,9 +741,9 @@ impl World {
                 // pointer stays inside the column's allocation, and the column
                 // borrow keeps that allocation alive through this statement.
                 let destination = unsafe { column.as_mut_ptr().add(row * element_size) };
-                // Checked arithmetic on the way to the write: a wrapping sum
-                // would pass a caller-supplied offset near `usize::MAX` and
-                // let the copy below run off the row.
+                // Use checked arithmetic on the way to the write. A wrapping
+                // sum would let an offset near `usize::MAX` pass the check, and
+                // the copy below would run off the row.
                 let Some(end) = row_offset
                     .checked_add(bytes.len())
                     .filter(|end| *end <= element_size)
@@ -769,20 +770,20 @@ impl World {
                         component: component_name.to_string(),
                     })?
                     .to_vec();
-                let element_size = row_bytes.len();
+                let row_size = row_bytes.len();
                 // The same checked arithmetic as the native branch, so a
                 // wrapped sum cannot select the wrong part of the row slice.
                 let Some(end) = row_offset
                     .checked_add(bytes.len())
-                    .filter(|end| *end <= element_size)
+                    .filter(|end| *end <= row_size)
                 else {
                     return Err(past_the_row());
                 };
-                let target = row_bytes
+                let row_payload_slice = row_bytes
                     .get_mut(row_offset..end)
                     .ok_or_else(past_the_row)?;
 
-                target.copy_from_slice(bytes);
+                row_payload_slice.copy_from_slice(bytes);
                 self.row_column_mut(archetype_id, row, component_id, component_name)?
                     .set_bytes(row, &row_bytes)
                     .map_err(|_| ComponentFieldError::ComponentStorageMissing {

@@ -1,5 +1,6 @@
-//! A scene: the entities of a world, the components that can be saved and
-//! their references, written as one standalone asset in `res`.
+//! The `.scene` asset. It holds the entities of a world, the components that
+//! can be saved and the references they carry, all in one standalone file in
+//! `res`. [`save_scene`] writes it and [`load_scene`] reads it back.
 //!
 //! # Responsibilities
 //!
@@ -20,16 +21,20 @@
 //! fields by name - writes the document, not each component's own serde. A
 //! handle field is saved as its guid and an entity field as its stable id. A
 //! component that serializes a handle as a slot index and a generation would
-//! write numbers that mean nothing in a later run, so the field layer, which
-//! knows what a reference is, is the writer.
+//! write numbers that mean nothing in a later run. The field layer knows what
+//! a reference is, so it is the writer.
 //!
 //! A field the field layer can describe but not read out (a `vec:` or
 //! `dynbuf:` container, or a `string`) is not written, and
-//! [`SceneSave::skipped_fields`] names it, so a save that loses data says so
-//! instead of looking complete. A field it can find but not interpret (a
-//! `struct:` with no known layout) is saved as its raw bytes and written back
-//! unchanged. A whole component it cannot reach - one it cannot resolve, one
-//! with no layout, or a row it cannot read - is left out and named in
+//! [`SceneSave::skipped_fields`] names it. So a save that loses data says so
+//! instead of looking complete. A `string` field is the reverse case: a load
+//! reads one from the document and writes it into the component, but a save
+//! never writes it back.
+//!
+//! A field the layer can find but not interpret (a `struct:` with no known
+//! layout) is saved as its raw bytes and written back unchanged. A whole
+//! component it cannot reach - one it cannot resolve, one with no layout, or
+//! a row it cannot read - is left out and named in
 //! [`SceneSave::skipped_components`], which the caller has to report.
 //!
 //! Loading runs four passes in this order: create every entity, attach every
@@ -70,18 +75,18 @@ pub struct SceneEntity {
     /// The entity's stable id. A reference to it in the same document names
     /// this id.
     pub id: EntityId,
-    /// Its components by registered type name, each a map of field name to the
-    /// value the field layer reads.
+    /// The entity's components, keyed by registered type name. Each entry maps
+    /// a field name to the value the field layer reads.
     ///
-    /// A name written before type names dropped their module path is read in
+    /// A key written before type names dropped their module path is read in
     /// its current form (`crate::type_names::crate_qualified_name`), so an
     /// older scene still finds its components.
     #[serde(default, deserialize_with = "deserialize_component_map")]
     pub components: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
 }
 
-/// One entity's components as a scene document stores them: field values by
-/// field name, by component name.
+/// One entity's components as a scene document stores them. The outer key is
+/// the component name and the inner key is the field name.
 type ComponentMap = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
 /// Reads an entity's component map with every component name in its current
@@ -91,9 +96,9 @@ fn deserialize_component_map<'de, D>(deserializer: D) -> Result<ComponentMap, D:
 where
     D: serde::Deserializer<'de>,
 {
-    let stored = ComponentMap::deserialize(deserializer)?;
+    let stored_components = ComponentMap::deserialize(deserializer)?;
     let mut components = ComponentMap::new();
-    for (name, fields) in stored {
+    for (name, fields) in stored_components {
         let current_name = crate::type_names::crate_qualified_name(&name).into_owned();
         components.entry(current_name).or_insert(fields);
     }
@@ -124,11 +129,13 @@ impl Scene {
     }
 }
 
-/// The shared name of [`Scene`], written as a literal: the key the import
-/// registry files the type under, and the name a `Handle<Scene>` field records
-/// as its asset type. It follows the `<crate>::<Type>` rule under the public
-/// crate name, and a file written with the older `pill_engine::scene::Scene`
-/// still reads as this type.
+/// The shared name of [`Scene`], written as a literal. The import registry
+/// files the type under this key, and a `Handle<Scene>` field records it as
+/// the asset type.
+///
+/// It follows the `<crate>::<Type>` rule with the public crate name. A file
+/// written with the older `pill_engine::scene::Scene` still reads as this
+/// type.
 const SCENE_SHARED_NAME: &str = "pill_engine::Scene";
 
 // Shared identity: each binary that compiles this type gets its own `TypeId`
@@ -184,10 +191,12 @@ pub struct SceneSave {
 ///
 /// `entities` names the entities to write, and `None` writes every live
 /// entity. A component is written when the field layer can read it, which is
-/// also what a load needs to write it back. Persistability is not required:
-/// it is the serde registration that migrates a type's rows across a reload.
-/// A component holding an `Entity` - the very thing a scene exists to carry -
-/// cannot be serde-serialized at all.
+/// also what a load needs to write it back.
+///
+/// The type does not have to be registered for persistence. That registration
+/// is what migrates a type's rows across a reload. It is not what writes a
+/// scene, and a component holding an `Entity` - the very thing a scene exists
+/// to carry - cannot go through serde at all.
 pub fn save_scene(
     world: &World,
     assets: &AssetManager,
@@ -195,7 +204,7 @@ pub fn save_scene(
     entities: Option<&[Entity]>,
 ) -> (SceneDocument, SceneSave) {
     // Step 1: take the chosen entities, or every live entity.
-    let entities: Vec<Entity> = match entities {
+    let entities_to_write: Vec<Entity> = match entities {
         Some(chosen) => chosen.to_vec(),
         None => world
             .entity_rows()
@@ -207,7 +216,7 @@ pub fn save_scene(
     // the field layer could not write.
     let mut document = SceneDocument::default();
     let mut report = SceneSave::default();
-    for entity in entities {
+    for entity in entities_to_write {
         let Some(id) = world.entity_id(entity) else {
             continue;
         };
@@ -255,10 +264,11 @@ pub fn save_scene(
 }
 
 /// Returns one field value the way a scene document stores it, or `None` when
-/// it has no saved form. That is a heap container, which the field layer
-/// cannot read out, and a float JSON cannot hold (NaN or an infinity).
+/// it has no saved form. A heap container has none, because the field layer
+/// cannot read it out. NaN and the infinities have none either, because JSON
+/// cannot hold them, and neither does a set reference the writer cannot name.
 ///
-/// `Text` and `List` both return `None` for the same reason: the field layer
+/// `Text` and `List` both return `None` for the same reason. The field layer
 /// cannot write a heap-backed field, so a value saved here would never reach
 /// a component on load.
 fn encode_field_value(
@@ -267,9 +277,9 @@ fn encode_field_value(
     registry: &ImportRegistry,
     field_value: &FieldValue,
 ) -> Option<serde_json::Value> {
-    /// Returns `value` as a JSON number, or `None` for NaN and the infinities.
-    fn json_number(value: f64) -> Option<serde_json::Value> {
-        serde_json::Number::from_f64(value).map(serde_json::Value::Number)
+    /// Returns `number` as a JSON number, or `None` for NaN and the infinities.
+    fn json_number(number: f64) -> Option<serde_json::Value> {
+        serde_json::Number::from_f64(number).map(serde_json::Value::Number)
     }
     match field_value {
         FieldValue::F32(value) => json_number(f64::from(*value)),
@@ -346,8 +356,8 @@ fn bytes_of(text: &str) -> Option<Vec<u8>> {
     }
     let mut bytes = Vec::with_capacity(digits.len() / 2);
     for pair in digits.as_chunks::<2>().0 {
-        let pair = std::str::from_utf8(pair).ok()?;
-        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+        let pair_text = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(pair_text, 16).ok()?);
     }
     Some(bytes)
 }
@@ -358,20 +368,8 @@ fn bytes_of(text: &str) -> Option<Vec<u8>> {
 
 /// What [`load_scene`] made of a document.
 ///
-/// Each list below records one kind of loss:
-///
-/// - [`unknown_components`](Self::unknown_components): the world knows no
-///   component of that name, so nothing could be attached.
-/// - [`failed_components`](Self::failed_components): the world knows the type
-///   but could not attach it - the reason is the field layer's or a command's
-///   own message.
-/// - [`skipped_entities`](Self::skipped_entities): a document entry was dropped
-///   because its id repeats or is already taken.
-/// - [`skipped_fields`](Self::skipped_fields): a field could not be written,
-///   by `<entity>: <component>.<field>`.
-/// - [`unresolved_references`](Self::unresolved_references): an entity
-///   reference was not written into its field, because the id names no entity
-///   of the document or the field refused the write.
+/// The counts say how much the load restored. The lists say what it lost,
+/// one list per kind of loss, and they are empty when the load lost nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SceneLoad {
     /// Entities created.
@@ -392,19 +390,24 @@ pub struct SceneLoad {
     pub skipped_fields: Vec<String>,
 }
 
-/// Instantiates a scene document into a world.
+/// Creates a scene document's entities and components in a world.
 ///
 /// The entities are created under the ids the document carries, so a reference
 /// between them resolves. A component the world does not know is reported and
 /// skipped. A field the layout does not have, or a value the field layer
 /// refuses, is reported the same way.
+///
+/// # Panics
+///
+/// Panics when the world of `engine` has no [`AssetManager`] resource and the
+/// document holds an asset reference.
 pub fn load_scene(
     engine: &mut Engine,
     database: &AssetDatabase,
     document: &SceneDocument,
 ) -> SceneLoad {
-    // Every attachment a load makes reports the load as its cause, whichever
-    // caller asked for it.
+    // Every attachment a load makes records the scene load as its change
+    // origin, whichever caller asked for it.
     engine.with_change_origin(ChangeOrigin::SceneLoad, |engine| {
         load_scene_in_current_origin(engine, database, document)
     })
@@ -523,7 +526,7 @@ fn load_scene_in_current_origin(
                     ));
                     continue;
                 };
-                let field_value = match decoded_field(tag, encoded_value) {
+                let field_value = match decode_field(tag, encoded_value) {
                     Ok(DecodedField::Plain(field_value)) => field_value,
                     Ok(DecodedField::Asset(saved_asset_reference)) => {
                         let assets = engine
@@ -589,10 +592,11 @@ impl std::fmt::Display for AttachError {
 ///
 /// # Errors
 ///
-/// [`AttachError::UnknownType`] when the world has no component of that name,
-/// or when two registrations claim it and there is no single one to attach.
-/// [`AttachError::Failed`] when the world knows the type but the image cannot
-/// be built or the add command is refused, carrying that layer's own reason.
+/// Returns [`AttachError::UnknownType`] when the world has no component of
+/// that name, or when two registrations claim the name and there is no single
+/// one to attach. Returns [`AttachError::Failed`] when the type is known but
+/// its image cannot be built or the add command is refused, with that layer's
+/// own reason attached.
 fn attach_component(
     engine: &mut Engine,
     entity: Entity,
@@ -663,7 +667,7 @@ enum DecodedField {
 /// `Err` carries the reason the value cannot be written, and the load report
 /// prints it next to the field. The reason is a shape the field cannot read,
 /// or a number that does not fit the field's type.
-fn decoded_field(
+fn decode_field(
     tag: &'static str,
     document_value: &serde_json::Value,
 ) -> Result<DecodedField, String> {
@@ -688,7 +692,7 @@ fn decoded_field(
             .ok_or_else(|| "does not read".to_owned());
     }
     if let Some(enum_tag) = parse_enum_tag(tag) {
-        return decoded_enum_field(tag, &enum_tag, document_value).map(DecodedField::Plain);
+        return decode_enum_field(tag, &enum_tag, document_value).map(DecodedField::Plain);
     }
     if let Some(element_tag) = tag.strip_prefix("array:") {
         // The element tag is the tail of the field's own `'static` tag, so the
@@ -700,7 +704,7 @@ fn decoded_field(
             .ok_or_else(|| "does not read".to_owned())?;
         let mut field_values = Vec::with_capacity(elements.len());
         for element in elements {
-            match decoded_field(element_tag, element)? {
+            match decode_field(element_tag, element)? {
                 DecodedField::Plain(element_value) => field_values.push(element_value),
                 _ => return Err("does not read".to_owned()),
             }
@@ -787,11 +791,11 @@ fn narrow_to_f32(tag: &'static str, document_value: &serde_json::Value) -> Resul
     let number = document_value
         .as_f64()
         .ok_or_else(|| "does not read".to_owned())?;
-    let narrowed = number as f32;
-    if number.is_finite() && !narrowed.is_finite() {
+    let narrowed_number = number as f32;
+    if number.is_finite() && !narrowed_number.is_finite() {
         return Err(format!("{document_value} does not fit a `{tag}`"));
     }
-    Ok(narrowed)
+    Ok(narrowed_number)
 }
 
 /// Returns the raw bytes an opaque field was written from, tagged with the
@@ -811,15 +815,15 @@ fn decode_opaque_field(
     })
 }
 
-/// Decodes an enum field's document value: a variant name, a discriminant, or
-/// the opaque payload a document saved before the enum was declared, whose
-/// bytes are the representation's integer.
+/// Decodes an enum field's document value. That is a variant name, a
+/// discriminant, or the opaque payload a document saved before the enum was
+/// declared, whose bytes hold the representation's integer.
 ///
 /// # Errors
 ///
 /// Returns the reason when the value has none of those shapes, or names a
 /// variant or a discriminant the enum does not declare.
-fn decoded_enum_field(
+fn decode_enum_field(
     tag: &'static str,
     enum_tag: &EnumFieldTag,
     document_value: &serde_json::Value,
@@ -850,8 +854,8 @@ fn decoded_enum_field(
 }
 
 /// The discriminant an opaque `{ "opaque": <hex>, "tag": ... }` payload holds
-/// when its length is the enum representation's size. Bytes are native-endian,
-/// as every row is.
+/// when its length is the enum representation's size. The bytes are
+/// native-endian, like the bytes of every component row.
 fn legacy_opaque_discriminant(
     enum_tag: &EnumFieldTag,
     document_value: &serde_json::Value,
@@ -1155,30 +1159,31 @@ mod tests {
         let hero = world
             .entity_by_id(EntityId::from_name("hero"))
             .expect("the hero exists");
-        let actor = *world
+        let actor_component = *world
             .get_component::<Actor>(hero)
             .expect("the actor component");
-        assert_eq!(actor.speed, 2.5);
+        assert_eq!(actor_component.speed, 2.5);
         let assets = world.get_resource::<AssetManager>().unwrap();
         assert_eq!(
-            assets.guid_of(actor.note),
+            assets.guid_of(actor_component.note),
             Some(AssetGuid::parse(NOTE_GUID).unwrap()),
             "the asset reference resolves to the same file"
         );
         assert_eq!(
-            assets.get(actor.note).map(|note| note.0.as_str()),
+            assets.get(actor_component.note).map(|note| note.0.as_str()),
             Some("a note"),
             "and the asset it names is the one that was loaded"
         );
-        assert_eq!(world.entity_id(actor.target), Some(target_id));
+        assert_eq!(world.entity_id(actor_component.target), Some(target_id));
     }
 
     /// Whatever `save_scene` writes, `load_scene` restores.
     ///
-    /// A heap-backed field is read-only through the field layer: its buffer is
-    /// reached through the type's own accessors, not through the raw row bytes.
-    /// So the saver leaves one out and reports it, because writing a `string`
-    /// would put a value in the file that no load could restore.
+    /// Through the field layer a heap-backed field can only be read, because
+    /// its buffer is reached through the type's own accessors and not through
+    /// the raw row bytes. So the saver leaves such a field out and reports it:
+    /// writing a `string` would put a value in the file that no load could
+    /// restore.
     #[test]
     fn a_saved_field_is_one_the_loader_accepts() {
         static LABELED_FIELDS: &[ComponentFieldDescriptor] = &[
@@ -1344,25 +1349,25 @@ mod tests {
     }
 
     /// A scene written while component names kept their module path still
-    /// finds its components: the key is read in its current form.
+    /// finds its components. The key is read in its current form.
     #[test]
     fn an_old_module_path_component_key_still_attaches() {
         let mut scratch = Scratch::new("old-key");
         let id = EntityId::from_name("hero");
         let current_name = actor_component_name();
         let type_name = current_name.rsplit("::").next().unwrap_or(&current_name);
-        let old_name = format!("pill_engine::old_module::{type_name}");
+        let module_path_name = format!("pill_engine::old_module::{type_name}");
         let mut components = BTreeMap::new();
         components.insert(
-            old_name,
+            module_path_name,
             BTreeMap::from([("speed".to_string(), serde_json::json!(1.5))]),
         );
         let document = SceneDocument {
             entities: vec![SceneEntity { id, components }],
         };
 
-        // Through JSON, so the document field's own reader is what normalizes
-        // the key - the path a file takes.
+        // The document goes through JSON here, so the field's own reader turns
+        // the key into its current form, which is the path a scene file takes.
         let document: SceneDocument =
             serde_json::from_str(&serde_json::to_string(&document).unwrap()).unwrap();
         let stored_name = document.entities[0]
@@ -1484,7 +1489,7 @@ mod tests {
         #[repr(C)]
         #[derive(Debug, Clone, Copy)]
         struct Layoutless {
-            value: u32,
+            number: u32,
         }
         impl Component for Layoutless {}
 
@@ -1602,14 +1607,14 @@ mod tests {
             .world_mut()
             .register_component_with_layout::<Damage>(DAMAGE_FIELDS);
         let id = EntityId::from_name("hero");
-        let name = ComponentRegistry::registered_name::<Damage>();
+        let damage_component_name = ComponentRegistry::registered_name::<Damage>();
         let mut fields = BTreeMap::new();
         fields.insert("amount".to_string(), serde_json::json!(300));
         fields.insert("scale".to_string(), serde_json::json!(1.0e40));
         let document = SceneDocument {
             entities: vec![SceneEntity {
                 id,
-                components: BTreeMap::from([(name.clone(), fields)]),
+                components: BTreeMap::from([(damage_component_name.clone(), fields)]),
             }],
         };
 
@@ -1622,14 +1627,14 @@ mod tests {
             report.skipped_fields
         );
         for (field, said) in [("amount", "300"), ("scale", "1e+40")] {
-            let entry = report
+            let skipped_field_entry = report
                 .skipped_fields
                 .iter()
-                .find(|skipped| skipped.contains(&format!("{name}.{field} ")))
+                .find(|skipped| skipped.contains(&format!("{damage_component_name}.{field} ")))
                 .unwrap_or_else(|| panic!("{field} is reported: {:?}", report.skipped_fields));
             assert!(
-                entry.contains(said) && entry.contains("does not fit"),
-                "{field} is reported with the value and the reason: {entry}"
+                skipped_field_entry.contains(said) && skipped_field_entry.contains("does not fit"),
+                "{field} is reported with the value and the reason: {skipped_field_entry}"
             );
         }
 
@@ -1642,14 +1647,13 @@ mod tests {
         assert_eq!(damage.scale, 0.0, "1e40 did not become inf");
     }
 
-    /// An enum field reads a variant name, a declared discriminant, and the
-    /// opaque payload a document saved before the enum was declared; a name or
+    /// An enum field reads a variant name, a declared discriminant, or the
+    /// opaque payload a document saved before the enum was declared. A name or
     /// number the enum does not declare is refused with a reason.
     #[test]
     fn an_enum_field_decodes_names_numbers_and_old_opaque_payloads() {
         const TAG: &str = "enum:u8:Shape{Ball=0,Cuboid=1}";
-        let decoded = |document_value: serde_json::Value| match decoded_field(TAG, &document_value)
-        {
+        let decoded = |document_value: serde_json::Value| match decode_field(TAG, &document_value) {
             Ok(DecodedField::Plain(FieldValue::Enum { discriminant, .. })) => Ok(discriminant),
             Ok(_) => Err("decoded to another kind".to_owned()),
             Err(reason) => Err(reason),

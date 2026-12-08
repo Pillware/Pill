@@ -1,12 +1,17 @@
-//! Unit tests for the icon transport: what a quad carries and how a list is
-//! kept per surface.
+//! Unit tests for the icons an editor publishes: the values one quad carries,
+//! the quad list each surface keeps, and the resource a play session leaves
+//! alone.
 //!
 //! # Responsibilities
 //!
-//! - Prove a surface answers its own quads and nothing else.
-//! - Prove an empty list drops the surface rather than keeping an empty entry.
-//! - Prove the values are plain numbers and that the resource survives a play
-//!   session.
+//! - Prove a surface returns only its own quads, and an unknown surface returns
+//!   none.
+//! - Prove an empty list removes the surface instead of keeping an empty entry.
+//! - Prove a sheet alone makes the value non-empty, and keeps the sheet id it
+//!   was given.
+//! - Prove a dot reads no sheet cell.
+//! - Prove Play keeps the resource under its shared name.
+//! - Prove the world returns one icon list, created on first use.
 
 // External crates
 use pill_engine::World;
@@ -14,10 +19,10 @@ use pill_engine::World;
 // Current crate
 use super::*;
 
-/// One quad at `height`, on the sheet.
-fn quad(height: f32) -> IconQuad {
+/// One quad on the sheet, at the world height `world_y`.
+fn quad_at_height(world_y: f32) -> IconQuad {
     IconQuad {
-        world_position: [1.0, height, 2.0],
+        world_position: [1.0, world_y, 2.0],
         size_pixels: 18.0,
         uv: [0.0, 0.0, 0.125, 0.2],
         shape: IconShape::Sheet,
@@ -27,10 +32,10 @@ fn quad(height: f32) -> IconQuad {
 }
 
 #[test]
-fn a_surface_answers_only_its_own_quads() {
+fn a_surface_returns_only_its_own_quads() {
     let mut icons = EditorIcons::default();
-    icons.set_quads(SurfaceId(7), vec![quad(1.0), quad(2.0)]);
-    icons.set_quads(SurfaceId(8), vec![quad(3.0)]);
+    icons.set_quads(SurfaceId(7), vec![quad_at_height(1.0), quad_at_height(2.0)]);
+    icons.set_quads(SurfaceId(8), vec![quad_at_height(3.0)]);
     assert_eq!(icons.quads_for(SurfaceId(7)).len(), 2);
     assert_eq!(icons.quads_for(SurfaceId(8)).len(), 1);
     assert!(icons.quads_for(SurfaceId(9)).is_empty());
@@ -41,7 +46,7 @@ fn a_surface_answers_only_its_own_quads() {
 #[test]
 fn an_empty_list_drops_the_surface() {
     let mut icons = EditorIcons::default();
-    icons.set_quads(SurfaceId(7), vec![quad(1.0)]);
+    icons.set_quads(SurfaceId(7), vec![quad_at_height(1.0)]);
     assert_eq!(icons.surface_count(), 1);
     icons.set_quads(SurfaceId(7), Vec::new());
     assert_eq!(icons.surface_count(), 0);
@@ -49,7 +54,7 @@ fn an_empty_list_drops_the_surface() {
 }
 
 #[test]
-fn the_sheet_is_what_makes_the_value_worth_sending() {
+fn a_sheet_alone_makes_the_icons_non_empty() {
     let sheet = UiTexture {
         id: SHEET_TEXTURE_ID,
         width: 512,
@@ -82,12 +87,12 @@ fn the_icons_are_infrastructure_a_play_session_keeps() {
 }
 
 #[test]
-fn the_world_hands_out_one_icon_list() {
+fn the_world_returns_one_icon_list() {
     let mut world = World::default();
     assert!(editor_icons(&world).is_none());
-    editor_icons_mut(&mut world).set_quads(SurfaceId(1), vec![quad(0.0)]);
+    editor_icons_mut(&mut world).set_quads(SurfaceId(1), vec![quad_at_height(0.0)]);
     assert_eq!(editor_icons(&world).map(EditorIcons::quad_count), Some(1));
-    editor_icons_mut(&mut world).set_quads(SurfaceId(2), vec![quad(1.0)]);
+    editor_icons_mut(&mut world).set_quads(SurfaceId(2), vec![quad_at_height(1.0)]);
     assert_eq!(editor_icons(&world).map(EditorIcons::quad_count), Some(2));
 }
 
@@ -96,7 +101,7 @@ fn a_dot_carries_no_cell() {
     let dot = IconQuad {
         shape: IconShape::Dot,
         uv: [0.0; 4],
-        ..quad(0.0)
+        ..quad_at_height(0.0)
     };
     assert_eq!(dot.shape, IconShape::Dot);
     assert_eq!(dot.uv, [0.0; 4]);

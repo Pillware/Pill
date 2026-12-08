@@ -3,20 +3,20 @@
 //! # Responsibilities
 //!
 //! - Decode the three formats a texture asset may hold: PNG, JPEG and Radiance
-//!   HDR, choosing the decoder by the file's own magic bytes.
-//! - Return 8-bit RGBA for the first two and linear floats for Radiance, which
-//!   is what keeps a value above 1.0 in an environment map.
-//! - Provide [`decode_rgba8`], the 8-bit form a preview or an icon wants,
-//!   which converts a linear source back to sRGB on the way.
+//!   HDR. The file's first bytes decide which decoder runs.
+//! - Return eight-bit RGBA for PNG and JPEG, and linear floats for Radiance.
+//!   Linear floats keep values above 1.0, which an environment map needs.
+//! - Provide [`decode_rgba8`], the 8-bit form a preview or an icon wants. It
+//!   converts a linear source back to sRGB on the way.
 //!
 //! # Design
 //!
-//! Each format has its own small decoder crate rather than one crate that
-//! carries every codec: the data crate links into projects, hosts and headless
-//! builds, so the smaller the tree behind a texture load the better. Radiance
-//! has no maintained decoder that fits, so its reader lives here; the format is
-//! a short text header, a resolution line and RGBE scanlines, some of them
-//! run-length encoded.
+//! Each format gets its own small decoder crate instead of one crate that
+//! carries every codec. The data crate links into projects, hosts and headless
+//! builds, so a texture load should pull in as little code as possible.
+//! Radiance has no maintained decoder that fits, so its reader lives here. The
+//! format is a short text header, a resolution line and rows of RGBE pixels,
+//! some of them run-length encoded (one count followed by repeated values).
 
 // Standard library
 use std::io::Cursor;
@@ -87,12 +87,13 @@ impl DecodedImage {
 // Free Functions
 // =============================================================================
 
-/// Decodes an encoded image, choosing the decoder by its magic bytes.
+/// Decodes an encoded image, choosing the decoder by its first bytes.
 ///
 /// # Errors
 ///
-/// Returns a message naming the format problem when the bytes are not a PNG, a
-/// JPEG or a Radiance file, or when the decoder refuses the file.
+/// Returns a message that names the problem when the bytes are not a PNG, a JPEG
+/// or a Radiance file, and a decoder's own message when the decoder refuses the
+/// file.
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, String> {
     if bytes.starts_with(&PNG_MAGIC) {
         return decode_png(bytes);
@@ -138,17 +139,17 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
     let mut reader = decoder
         .read_info()
         .map_err(|error| format!("the PNG header could not be read: {error}"))?;
-    let buffer_size = reader
+    let pixel_buffer_size = reader
         .output_buffer_size()
         .ok_or_else(|| "the PNG declares no frame".to_string())?;
     // Step 2: Decode the pixels.
-    let mut buffer = vec![0; buffer_size];
+    let mut pixel_buffer = vec![0; pixel_buffer_size];
     let frame = reader
-        .next_frame(&mut buffer)
+        .next_frame(&mut pixel_buffer)
         .map_err(|error| format!("the PNG pixels could not be decoded: {error}"))?;
-    buffer.truncate(frame.buffer_size());
+    pixel_buffer.truncate(frame.buffer_size());
     // Step 3: Widen whatever came out to RGBA.
-    let pixels = to_rgba8(&buffer, frame.color_type)?;
+    let pixels = to_rgba8(&pixel_buffer, frame.color_type)?;
     Ok(DecodedImage::Rgba8 {
         pixels,
         width: frame.width,
@@ -187,57 +188,58 @@ fn to_rgba8(bytes: &[u8], color_type: png::ColorType) -> Result<Vec<u8>, String>
 fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage, String> {
     // Step 1: Ask for RGBA whatever the file's component count is, so a
     // greyscale or CMYK file needs no separate conversion.
-    let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+    let decoder_options = zune_jpeg::zune_core::options::DecoderOptions::default()
         .jpeg_set_out_colorspace(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA);
-    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), options);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), decoder_options);
     // Step 2: Decode the pixels and read the size the decoder found.
     let pixels = decoder
         .decode()
         .map_err(|error| format!("the JPEG pixels could not be decoded: {error}"))?;
-    let info = decoder
+    let image_info = decoder
         .info()
         .ok_or_else(|| "the JPEG declares no frame".to_string())?;
     Ok(DecodedImage::Rgba8 {
         pixels,
-        width: u32::from(info.width),
-        height: u32::from(info.height),
+        width: u32::from(image_info.width),
+        height: u32::from(image_info.height),
     })
 }
 
 /// Decodes a Radiance HDR file into linear RGBA floats.
 fn decode_radiance(bytes: &[u8]) -> Result<DecodedImage, String> {
     // Step 1: Find the empty line that ends the header. The pixels after it are
-    // binary, so this walks bytes and never decodes the file as text.
-    let mut position = 0;
+    // binary, so this reads the bytes one at a time and never treats the file as
+    // text.
+    let mut byte_offset = 0;
     loop {
-        let line_end = bytes[position..]
+        let line_end = bytes[byte_offset..]
             .iter()
             .position(|byte| *byte == b'\n')
-            .map(|offset| position + offset)
+            .map(|offset| byte_offset + offset)
             .ok_or_else(|| "the Radiance header has no end".to_string())?;
-        let line = &bytes[position..line_end];
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        position = line_end + 1;
+        let raw_line = &bytes[byte_offset..line_end];
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        byte_offset = line_end + 1;
         if line.is_empty() {
             break;
         }
     }
     // Step 2: Read the resolution line.
-    let resolution_end = bytes[position..]
+    let resolution_end = bytes[byte_offset..]
         .iter()
         .position(|byte| *byte == b'\n')
-        .map(|offset| position + offset)
+        .map(|offset| byte_offset + offset)
         .ok_or_else(|| "the Radiance resolution line is missing".to_string())?;
-    let resolution_line = std::str::from_utf8(&bytes[position..resolution_end])
+    let resolution_line = std::str::from_utf8(&bytes[byte_offset..resolution_end])
         .map_err(|_| "the Radiance resolution line is not text".to_string())?;
     let (width, height) = parse_radiance_resolution(resolution_line)?;
-    position = resolution_end + 1;
+    byte_offset = resolution_end + 1;
     // Step 3: Read the pixels, one scanline at a time.
     let mut rgbe = vec![[0u8; 4]; width * height];
     for row in 0..height {
-        position = read_radiance_scanline(
+        byte_offset = read_radiance_scanline(
             bytes,
-            position,
+            byte_offset,
             width,
             &mut rgbe[row * width..(row + 1) * width],
         )?;
@@ -278,80 +280,81 @@ fn parse_radiance_resolution(line: &str) -> Result<(usize, usize), String> {
     Ok((width, height))
 }
 
-/// Reads one scanline of Radiance pixels into `target`, returning the position
-/// after it.
+/// Reads one scanline of Radiance pixels into `scanline_pixels`, returning the
+/// byte offset after it.
 fn read_radiance_scanline(
     bytes: &[u8],
-    start: usize,
+    start_byte_offset: usize,
     width: usize,
-    target: &mut [[u8; 4]],
+    scanline_pixels: &mut [[u8; 4]],
 ) -> Result<usize, String> {
-    let mut position = start;
-    // Step 1: A scanline of a wide image may be run-length encoded, which its
-    // first four bytes announce: a `2`, a `2`, and the width.
+    let mut byte_offset = start_byte_offset;
+    // Step 1: A scanline of a wide image may be run-length encoded. Its first
+    // four bytes say so: a `2`, a `2`, and the width.
     let wide_enough = (RADIANCE_RLE_MINIMUM_WIDTH..=RADIANCE_RLE_MAXIMUM_WIDTH).contains(&width);
-    if wide_enough && bytes.len() >= position + 4 {
-        let header = &bytes[position..position + 4];
-        if header[0] == 2 && header[1] == 2 && header[2] & 0x80 == 0 {
-            let declared_width = (usize::from(header[2]) << 8) | usize::from(header[3]);
+    if wide_enough && bytes.len() >= byte_offset + 4 {
+        let scanline_header = &bytes[byte_offset..byte_offset + 4];
+        if scanline_header[0] == 2 && scanline_header[1] == 2 && scanline_header[2] & 0x80 == 0 {
+            let declared_width =
+                (usize::from(scanline_header[2]) << 8) | usize::from(scanline_header[3]);
             if declared_width == width {
-                position += 4;
-                return read_radiance_rle_scanline(bytes, position, width, target);
+                byte_offset += 4;
+                return read_radiance_rle_scanline(bytes, byte_offset, width, scanline_pixels);
             }
         }
     }
     // Step 2: Otherwise the scanline is plain RGBE pixels.
-    for slot in target.iter_mut() {
+    for slot in scanline_pixels.iter_mut() {
         let pixel = bytes
-            .get(position..position + 4)
+            .get(byte_offset..byte_offset + 4)
             .ok_or_else(|| "the Radiance pixels ended early".to_string())?;
         *slot = [pixel[0], pixel[1], pixel[2], pixel[3]];
-        position += 4;
+        byte_offset += 4;
     }
-    Ok(position)
+    Ok(byte_offset)
 }
 
-/// Reads one run-length encoded Radiance scanline: four channel planes, each
-/// its own runs.
+/// Reads one run-length encoded Radiance scanline. Each of its four channel
+/// planes is a list of runs.
 fn read_radiance_rle_scanline(
     bytes: &[u8],
-    start: usize,
+    start_byte_offset: usize,
     width: usize,
-    target: &mut [[u8; 4]],
+    scanline_pixels: &mut [[u8; 4]],
 ) -> Result<usize, String> {
-    let mut position = start;
+    let mut byte_offset = start_byte_offset;
     for channel in 0..4 {
         let mut column = 0;
         while column < width {
             let count_byte = *bytes
-                .get(position)
+                .get(byte_offset)
                 .ok_or_else(|| "a Radiance run ended early".to_string())?;
-            position += 1;
+            byte_offset += 1;
             if count_byte > 128 {
-                // A run: the next byte repeats `count - 128` times.
-                let count = usize::from(count_byte - 128);
-                let value = *bytes
-                    .get(position)
+                // A run: the next byte repeats as many times as the run length.
+                let run_length = usize::from(count_byte - 128);
+                let run_value = *bytes
+                    .get(byte_offset)
                     .ok_or_else(|| "a Radiance run ended early".to_string())?;
-                position += 1;
-                for slot in target.iter_mut().skip(column).take(count) {
-                    slot[channel] = value;
+                byte_offset += 1;
+                for slot in scanline_pixels.iter_mut().skip(column).take(run_length) {
+                    slot[channel] = run_value;
                 }
-                column += count;
+                column += run_length;
             } else {
-                // Literal bytes, as many as the count names.
-                let count = usize::from(count_byte);
-                for slot in target.iter_mut().skip(column).take(count) {
+                // Literal bytes: the count byte says how many follow.
+                let literal_count = usize::from(count_byte);
+                for slot in scanline_pixels.iter_mut().skip(column).take(literal_count) {
                     slot[channel] = *bytes
-                        .get(position)
+                        .get(byte_offset)
                         .ok_or_else(|| "a Radiance run ended early".to_string())?;
-                    position += 1;
+                    byte_offset += 1;
                 }
-                column += count;
+                column += literal_count;
             }
         }
     }
-    Ok(position)
+    Ok(byte_offset)
 }
 
 /// The multiplier a Radiance exponent byte means.
@@ -359,8 +362,8 @@ fn radiance_scale(exponent: u8) -> f32 {
     if exponent == 0 {
         return 0.0;
     }
-    let half_exponent = i32::from(exponent) - 128 - 8;
-    (2.0f32).powi(half_exponent)
+    let scaled_exponent = i32::from(exponent) - 128 - 8;
+    (2.0f32).powi(scaled_exponent)
 }
 
 /// Writes linear RGBA floats as eight-bit RGBA, converting colour to sRGB.
@@ -383,8 +386,8 @@ fn linear_to_rgba8(pixels: &[f32]) -> Vec<u8> {
 
 /// Encodes RGB floats as a Radiance HDR file with plain scanlines.
 ///
-/// The encoder exists for the tests: a Radiance file has to be written before
-/// there is anything to read, and the crate that reads them is this one.
+/// The tests use this encoder. A Radiance file has to be written before it can
+/// be read, and this crate is the one that reads them.
 #[cfg(test)]
 pub(crate) fn encode_radiance(pixels: &[[f32; 3]], width: usize, height: usize) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -399,11 +402,11 @@ pub(crate) fn encode_radiance(pixels: &[[f32; 3]], width: usize, height: usize) 
 /// One RGB triple as the four RGBE bytes a Radiance file stores.
 #[cfg(test)]
 fn float_to_rgbe(pixel: [f32; 3]) -> [u8; 4] {
-    let largest = pixel[0].max(pixel[1]).max(pixel[2]);
-    if largest < 1.0e-32 {
+    let largest_channel = pixel[0].max(pixel[1]).max(pixel[2]);
+    if largest_channel < 1.0e-32 {
         return [0, 0, 0, 0];
     }
-    let exponent = largest.log2().floor() as i32 + 1;
+    let exponent = largest_channel.log2().floor() as i32 + 1;
     let scale = f32::exp2(-(exponent as f32)) * 256.0;
     [
         (pixel[0] * scale).clamp(0.0, 255.0) as u8,
@@ -492,19 +495,19 @@ mod tests {
         const WIDTH: usize = 8;
         let pixels = [[0.5f32, 0.25, 0.125]; WIDTH];
         let plain = encode_radiance(&pixels, WIDTH, 1);
-        // The plain encoder writes the narrow form; build the RLE form by hand
-        // from the same RGBE bytes.
+        // The encoder in this file always writes plain scanlines, so the
+        // run-length form is built here from the same RGBE bytes.
         let mut rle = Vec::new();
         rle.extend_from_slice(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n");
         rle.extend_from_slice(format!("-Y 1 +X {WIDTH}\n").as_bytes());
         rle.extend_from_slice(&[2, 2, 0, WIDTH as u8]);
         let rgbe = float_to_rgbe(pixels[0]);
-        for value in rgbe {
+        for channel_byte in rgbe {
             // One literal byte, then a run of the remaining seven.
             rle.push(1);
-            rle.push(value);
+            rle.push(channel_byte);
             rle.push(128 + (WIDTH as u8 - 1));
-            rle.push(value);
+            rle.push(channel_byte);
         }
         let plain_decoded = decode_image(&plain).expect("the plain file decodes");
         let rle_decoded = decode_image(&rle).expect("the run-length file decodes");

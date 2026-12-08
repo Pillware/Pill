@@ -94,7 +94,7 @@ def run_project_settings_steps(context: "StepContext") -> None:
         test_seconds=420,
         binary=context.binary,
     )
-    session.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"})
+    session.start(preferences={"editor.continuous_redraw": True})
     try:
         session.wait_for_match(
             re.escape(EDITOR_WINDOW_CREATED_TOKEN), 180, "settings startup"

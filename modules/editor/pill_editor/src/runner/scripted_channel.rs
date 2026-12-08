@@ -11,10 +11,12 @@
 //!
 //! # Design
 //!
-//! Development only. The verb grammar is `pill_editor_core::scripted`, which
-//! the browser editor shares too. This module adds the native executable's
-//! dispatch and its dumps: every verb runs the code a real press runs, and
-//! every dump shows state that no press can reach.
+//! Test-only, though compiled into the editor: nothing here runs unless a
+//! suite sets `PILL_EDITOR_TEST_COMMANDS`. The verb grammar is
+//! `pill_editor_core::scripted`, which the browser editor shares too. This
+//! module adds the native executable's dispatch and its dumps: each verb runs
+//! the editor action the real control runs, and each dump reports state no
+//! click can reach.
 //!
 //! A line is refused when its own target is wrong: a handle no entity answers
 //! to, a field that is not editable, a value the field's kind cannot read, or
@@ -33,13 +35,13 @@ use pill_renderer_api::gizmos::{GizmoOverrideMode, GizmoRegistry};
 // Scripted Refusals
 // =============================================================================
 
-/// Refuses one scripted line, naming it and why it cannot run.
+/// Refuses one scripted line, naming the line and why it cannot run.
 ///
-/// Every refusal prints the same token: an unknown verb, an unknown target, a
-/// missing or malformed argument, or a handle that resolves to nothing. A
-/// suite can then tell a rejected line from a slow answer without matching
-/// every message, and `EditorSession` raises on the token at once instead of
-/// timing out.
+/// Every refusal prints the same token, whatever the cause: an unknown verb, an
+/// unknown target, a missing or malformed argument, or a handle that resolves
+/// to nothing. A suite can then tell a rejected line from a slow answer without
+/// matching every message, and `EditorSession` raises on the token at once
+/// instead of timing out.
 fn reject_scripted_command(command: &str, reason: &str) {
     warn!(
         target: telemetry_target::EDITOR,
@@ -57,8 +59,8 @@ fn reject_scripted_command(command: &str, reason: &str) {
 /// nor [`reject_scripted_command`] takes the window, so an arm of
 /// [`EditorWindow::run_scripted`] can pass a handler's result here without
 /// borrowing the window a second time.
-fn reject_on_failure(line: &str, outcome: Result<(), String>) {
-    if let Err(reason) = outcome {
+fn reject_on_failure(line: &str, step_outcome: Result<(), String>) {
+    if let Err(reason) = step_outcome {
         reject_scripted_command(line, &reason);
     }
 }
@@ -74,9 +76,9 @@ impl EditorWindow {
     ///
     /// A drag that starts inside a scene viewport is a scene gesture as well
     /// as a UI one: its press, move and release reach the viewport's own
-    /// handlers, which is how a suite drags a handle or a marquee. The
-    /// viewport is decided at the press and every later stage keeps it,
-    /// because the pointer may leave the viewport mid-drag.
+    /// handlers, which is how a suite drags a handle or a marquee. Every stage
+    /// resolves the viewport from the press point, not from the pointer, so a
+    /// pointer that leaves the viewport mid-drag keeps the same view.
     pub(super) fn advance_scripted_drag(&mut self) {
         let Some(drag) = self.scripted_drag.as_ref() else {
             return;
@@ -140,13 +142,13 @@ impl EditorWindow {
     /// A point over an overlay region belongs to the UI, exactly as it does
     /// for a scripted click, so the drag is not a scene gesture there.
     fn scripted_scene_view(&self, point: (f32, f32)) -> Option<usize> {
-        let view = self.scene_view_at(point.0, point.1)?;
+        let view_index = self.scene_view_at(point.0, point.1)?;
         let scale_factor = self.scale_factor;
-        let over_ui = self
+        let is_over_ui = self
             .overlay_regions
             .iter()
             .any(|region| region.contains(point.0 / scale_factor, point.1 / scale_factor));
-        (!over_ui).then_some(view)
+        (!is_over_ui).then_some(view_index)
     }
 
     /// Logs the asset browser's rows: the count first, then one line per row
@@ -158,7 +160,7 @@ impl EditorWindow {
             "[test] assets"
         );
         for row in &self.asset_entries {
-            // The suites' patterns read the other fields first, in this order,
+            // The suites' log patterns match the fields above in this order,
             // so the root and the read-only flag come last.
             info!(
                 target: telemetry_target::EDITOR,
@@ -225,45 +227,45 @@ impl EditorWindow {
         );
     }
 
-    /// Logs the Console tab's filters, the counts they leave and the first
-    /// visible row, for the suites.
+    /// Logs the Console tab's filters, the counts those filters produce, and
+    /// the first visible row, for the suites.
     pub(super) fn dump_console(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(console_state) = world.get_resource::<ConsoleState>() else {
             return;
         };
-        let view = console_state.view();
+        let console_view = console_state.view();
         // The per-channel counts prove that a project's own line reached the
         // history. The game channel only fills when something outside the
         // engine logs.
-        let engine = console_state
+        let engine_line_count = console_state
             .lines
             .iter()
             .filter(|line| line.channel == ConsoleChannel::Engine)
             .count();
-        let game = console_state.lines.len() - engine;
-        let first = view
+        let game_line_count = console_state.lines.len() - engine_line_count;
+        let first_line_text = console_view
             .lines
             .first()
             .map(|line| format!("{} {}: {}", line.level_name(), line.target, line.message))
             .unwrap_or_default();
         info!(
             target: telemetry_target::EDITOR,
-            level = pill_editor_core::console::level_name(view.minimum_level),
-            channel = view.channel.map_or("both", ConsoleChannel::name),
-            search = view.search.as_str(),
-            total = view.total,
-            visible = view.visible,
-            engine,
-            game,
-            first = first.as_str(),
+            level = pill_editor_core::console::level_name(console_view.minimum_level),
+            channel = console_view.channel.map_or("both", ConsoleChannel::name),
+            search = console_view.search.as_str(),
+            total = console_view.total,
+            visible = console_view.visible,
+            engine = engine_line_count,
+            game = game_line_count,
+            first = first_line_text.as_str(),
             "[test] console"
         );
     }
 
-    /// Logs the store's own assets: the ones no file backs. Every picker
-    /// offers them beside the listing's rows, so a suite can check what a
-    /// picker reaches beyond the project's `res`.
+    /// Logs the store's own assets, the ones that exist only in memory and have
+    /// no file behind them. Every picker offers them beside the listing's rows,
+    /// so a suite can check what a picker shows beyond the project's `res`.
     pub(super) fn dump_engine_assets(&mut self) {
         let engine_assets = {
             let world = self.host.host_mut().engine_mut().world_mut();
@@ -380,15 +382,15 @@ impl EditorWindow {
     /// declared icon when there is one, and the type name's guess otherwise.
     pub(super) fn dump_icons(&mut self, probe: Option<&str>) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let declared = pill_editor_core::editor_icons::icon_registry(world)
+        let declared_icons = pill_editor_core::editor_icons::icon_registry(world)
             .cloned()
             .unwrap_or_default();
         info!(
             target: telemetry_target::EDITOR,
-            count = declared.declarations().len(),
+            count = declared_icons.declarations().len(),
             "[test] icons"
         );
-        for declaration in declared.declarations() {
+        for declaration in declared_icons.declarations() {
             info!(
                 target: telemetry_target::EDITOR,
                 r#type = declaration.type_name.as_str(),
@@ -398,13 +400,13 @@ impl EditorWindow {
             );
         }
         if let Some(type_name) = probe {
-            let resolved =
-                pill_editor_core::editor_icons::resolved_component_icon(&declared, type_name);
+            let resolved_icon =
+                pill_editor_core::editor_icons::resolved_component_icon(&declared_icons, type_name);
             info!(
                 target: telemetry_target::EDITOR,
                 r#type = type_name,
-                icon = resolved.name(),
-                declared = declared.icon_of(type_name).is_some(),
+                icon = resolved_icon.name(),
+                declared = declared_icons.icon_of(type_name).is_some(),
                 "[test] icon resolved"
             );
         }
@@ -413,8 +415,8 @@ impl EditorWindow {
     /// Logs every component gizmo's registration and last frame's drawing.
     ///
     /// The line also names the surfaces that show the drawing: the frame's
-    /// editor views, which are the surfaces that draw the editor's own items. A
-    /// game's own surface never is one, so the game view never shows a gizmo.
+    /// editor views, the surfaces that draw the editor's own items. A game's
+    /// own surface is never one of them, so the game view never shows a gizmo.
     pub(super) fn dump_gizmos(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let surface_ids_text = world
@@ -478,24 +480,24 @@ impl EditorWindow {
             );
         }
         // Overrides are listed on their own lines: one may name a type nothing
-        // declares, which the pass draws all the same, and a declared entry's
-        // row then says `source=override` rather than reporting what drew.
-        for over in registry.overrides() {
+        // declares, and the pass draws it all the same. An entry whose
+        // override replaced its declaration reports `source=override`.
+        for gizmo_override in registry.overrides() {
             let declared = registry
                 .entries()
                 .iter()
-                .any(|entry| entry.type_name == over.type_name);
+                .any(|entry| entry.type_name == gizmo_override.type_name);
             info!(
                 target: telemetry_target::EDITOR,
-                gizmo_type = %over.type_name,
-                owner = %over.owner,
-                mode = match over.mode {
+                gizmo_type = %gizmo_override.type_name,
+                owner = %gizmo_override.owner,
+                mode = match gizmo_override.mode {
                     GizmoOverrideMode::Replace => "replace",
                     GizmoOverrideMode::Add => "add",
                 },
-                when = %over.when.label(),
-                visible = registry.is_type_visible(&over.type_name),
-                drew = over.drew_last_frame(),
+                when = %gizmo_override.when.label(),
+                visible = registry.is_type_visible(&gizmo_override.type_name),
+                drew = gizmo_override.drew_last_frame(),
                 declared,
                 "[test] gizmo override"
             );
@@ -537,8 +539,8 @@ impl EditorWindow {
             pill_engine_core::RunMode::Playing => "playing",
         };
         // The history's depths are part of the session's contract: the
-        // document's stack goes aside at Play and comes back at Stop, so a
-        // suite compares these across a session.
+        // document's undo stack is set aside at Play and restored at Stop, so a
+        // suite compares these values across a session.
         let (undo, redo) = engine
             .world()
             .get_resource::<CommandHistory>()
@@ -598,34 +600,34 @@ impl EditorWindow {
     /// the tab's exact data, so a suite can check a save or a tool choice
     /// without reading the tab's pixels.
     pub(super) fn dump_preferences(&mut self) {
-        let view = PreferencesView::from_document(
+        let preferences_view = PreferencesView::from_document(
             &self.preferences_document,
             self.gizmo_project.as_deref(),
         );
         info!(
             target: telemetry_target::EDITOR,
-            keymap_preset = view.text("keymap_preset"),
-            code_editor_command = view.text("code_editor_command"),
-            autosave_interval_seconds = view.text("autosave_interval_seconds"),
-            snapping_translation = view.text("snapping_steps.translation"),
-            snapping_rotation_degrees = view.text("snapping_steps.rotation_degrees"),
-            snapping_scale = view.text("snapping_steps.scale"),
-            history_step_cap = view.text("history_step_cap"),
-            history_memory_budget_mb = view.text("history_memory_budget_mb"),
+            keymap_preset = preferences_view.text("keymap_preset"),
+            code_editor_command = preferences_view.text("code_editor_command"),
+            autosave_interval_seconds = preferences_view.text("autosave_interval_seconds"),
+            snapping_translation = preferences_view.text("snapping_steps.translation"),
+            snapping_rotation_degrees = preferences_view.text("snapping_steps.rotation_degrees"),
+            snapping_scale = preferences_view.text("snapping_steps.scale"),
+            history_step_cap = preferences_view.text("history_step_cap"),
+            history_memory_budget_mb = preferences_view.text("history_memory_budget_mb"),
             "[test] preferences"
         );
         info!(
             target: telemetry_target::EDITOR,
-            project = view.project.as_deref().unwrap_or("-"),
-            remembered = view.project_remembered,
-            mode = ?view.project_gizmo.mode,
-            space = ?view.project_gizmo.space,
-            snap = ?view.project_gizmo.snap,
+            project = preferences_view.project.as_deref().unwrap_or("-"),
+            remembered = preferences_view.project_remembered,
+            mode = ?preferences_view.project_gizmo.mode,
+            space = ?preferences_view.project_gizmo.space,
+            snap = ?preferences_view.project_gizmo.snap,
             "[test] preferences project"
         );
     }
 
-    /// Log the Problems count and the first forty rows, for the suites.
+    /// Logs the Problems count and the first forty rows, for the suites.
     ///
     /// Each row carries its index in the panel, so a suite can open the row it
     /// matched instead of assuming which row came first. The window is wide
@@ -664,18 +666,18 @@ impl EditorWindow {
             count = resources.len(),
             "[test] resources"
         );
-        for view in &resources {
+        for resource_view in &resources {
             info!(
                 target: telemetry_target::EDITOR,
-                name = view.name.as_str(),
-                label = view.label.as_str(),
-                fields = view.fields.len(),
+                name = resource_view.name.as_str(),
+                label = resource_view.label.as_str(),
+                fields = resource_view.fields.len(),
                 "[test] resource"
             );
-            for field in &view.fields {
+            for field in &resource_view.fields {
                 info!(
                     target: telemetry_target::EDITOR,
-                    resource = view.name.as_str(),
+                    resource = resource_view.name.as_str(),
                     field = field.field.as_str(),
                     label = field.label.as_str(),
                     value = inspector::value_text(&field.value).as_str(),
@@ -740,7 +742,7 @@ impl EditorWindow {
             })
             .unwrap_or_default();
         // A copy of the registry, so the report can read the world it lives in.
-        let reported: Vec<tools::ToolElement> = match (
+        let reported_elements: Vec<tools::ToolElement> = match (
             world.get_resource::<tools::ToolRegistry>().cloned(),
             elements.first(),
         ) {
@@ -767,7 +769,7 @@ impl EditorWindow {
             );
         }
         for element in &elements {
-            let translation = reported
+            let translation = reported_elements
                 .iter()
                 .find(|row| row.id == element.id)
                 .map(|row| row.transform.translation)
@@ -858,7 +860,8 @@ impl EditorWindow {
     }
 
     /// Logs the dock's layout for the suite's assertions: the surface count,
-    /// one line per leaf and one line per popped-out tab.
+    /// one line per leaf (a dock area that holds a group of tabs) and one line
+    /// per popped-out tab.
     pub(super) fn dump_tabs(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(shell_state) = world.get_resource::<EditorShellState>() else {
@@ -883,28 +886,28 @@ impl EditorWindow {
             .iter_all_nodes()
             .filter_map(|(path, node)| match node {
                 pill_editor_core::egui_dock::Node::Leaf(leaf) => {
-                    let tabs = leaf
+                    let tab_names = leaf
                         .tabs
                         .iter()
                         .map(|tab| tab.name())
                         .collect::<Vec<_>>()
                         .join(",");
-                    let active = leaf
+                    let active_tab_name = leaf
                         .tabs
                         .get(leaf.active.0)
                         .map_or_else(String::new, |tab| tab.name().to_string());
-                    Some((path.surface.0, path.node.0, active, tabs))
+                    Some((path.surface.0, path.node.0, active_tab_name, tab_names))
                 }
                 _ => None,
             })
             .collect();
-        for (surface, node, active, tabs) in leaves {
+        for (surface, node, active_tab_name, tab_names) in leaves {
             info!(
                 target: telemetry_target::EDITOR,
                 surface,
                 node,
-                active = %active,
-                tabs = %tabs,
+                active = %active_tab_name,
+                tabs = %tab_names,
                 "egui dock leaf"
             );
         }
@@ -965,7 +968,7 @@ impl EditorWindow {
             .unwrap_or_else(|| "-".to_string());
         // The shell's own frame counter. A suite that waits for "a frame ran
         // since N" asks for one dump instead of waiting for the rows
-        // heartbeat, which prints once every 210 frames.
+        // heartbeat, which prints once every 212 frames.
         let frame = self
             .host
             .host_mut()
@@ -982,10 +985,11 @@ impl EditorWindow {
             frame,
             "[test] viewport"
         );
-        // The value a callback reads: the same numbers, published as a
-        // resource at the frame boundary. A suite that moves the pointer and
-        // dumps again proves the publish, not just the runner's own fields.
-        let published = self
+        // The value a callback reads: the same state, published as a resource
+        // at the frame boundary, with the pointer in logical points. A suite
+        // that moves the pointer and dumps again proves the publish, not just
+        // the runner's own fields.
+        let published_viewport = self
             .host
             .host_mut()
             .engine_mut()
@@ -993,11 +997,11 @@ impl EditorWindow {
             .get_resource::<EditorViewportState>()
             .copied()
             .unwrap_or_default();
-        let pointer_text = published
+        let pointer_text = published_viewport
             .pointer_in_view
             .map(|(x, y)| format!("{x:.1},{y:.1}"))
             .unwrap_or_else(|| "-".to_string());
-        let rect_text = published
+        let rect_text = published_viewport
             .view_rect
             .map(|rect| {
                 format!(
@@ -1008,10 +1012,10 @@ impl EditorWindow {
             .unwrap_or_else(|| "-".to_string());
         info!(
             target: telemetry_target::EDITOR,
-            active = published.active_view.map_or(-1, |view| view as i64),
+            active = published_viewport.active_view.map_or(-1, |view| view as i64),
             pointer = pointer_text.as_str(),
             rect = rect_text.as_str(),
-            views = published.view_count,
+            views = published_viewport.view_count,
             "[test] viewport state"
         );
         for (view, camera) in self.cameras.iter().enumerate().take(self.views.len()) {
@@ -1055,13 +1059,13 @@ impl EditorWindow {
     }
 
     /// Injects a full left click at a point of the window's client area, in
-    /// its physical pixels.
+    /// the window's physical pixels.
     ///
-    /// The click enters through the same input path as a real one: the shell's
-    /// egui pass hit-tests it and routes it, so an overlay widget takes it,
-    /// while a point with no widget reaches the scene. Press and release
-    /// arrive in one input frame, which the engine reports as both edges, and
-    /// the egui bridge forwards them in order.
+    /// The click enters through the same input path as a real one, so the
+    /// shell's egui pass sees it first: an overlay widget under the point takes
+    /// it, and a point with no widget reaches the scene. The press and the
+    /// release arrive in one input frame, which the engine reports as both
+    /// edges of that frame, and the egui bridge passes them on in that order.
     pub(super) fn inject_click(&mut self, x: f32, y: f32) {
         // Step 1: Queue the press and the release, as one input frame.
         let position = pill_core::math::Vector2f::new(x, y);
@@ -1081,17 +1085,18 @@ impl EditorWindow {
             "click injected"
         );
         // Step 2: A click inside a visible scene viewport activates that view
-        // and asks what is under the point, through the same press a window
-        // event sends. The pick's answer moves the shared selection, and the
-        // outline follows it. A point over an overlay region - a chip, the
-        // floating toolbox or an open menu - belongs to the UI, not the scene.
+        // and sends the same press a window event sends, so the viewport
+        // reports what is under the point. What it picks moves the shared
+        // selection, and the outline follows it. A point over an overlay region
+        // - a chip, the floating toolbox or an open menu - belongs to the UI,
+        // not the scene.
         if let Some(view) = self.scene_view_at(x, y) {
             let scale_factor = self.scale_factor;
-            let over_ui = self
+            let is_over_ui = self
                 .overlay_regions
                 .iter()
                 .any(|region| region.contains(x / scale_factor, y / scale_factor));
-            if !over_ui {
+            if !is_over_ui {
                 let (origin_x, origin_y) = self.view_origin(view);
                 info!(
                     target: telemetry_target::EDITOR,
@@ -1196,7 +1201,7 @@ impl EditorWindow {
     }
 
     /// Returns the viewport interaction state's name. Only one owner holds the
-    /// pointer at a time, so the dump and the logs say who has it.
+    /// pointer at a time, so the dump can say which one has it.
     pub(super) fn interaction_name(&self) -> &'static str {
         if self.camera_drag.is_some() {
             return "navigating";
@@ -1215,17 +1220,18 @@ impl EditorWindow {
     /// line and dispatches it, and a line that does not parse is refused at
     /// once, so a suite sees the failure instead of waiting out a timeout.
     ///
-    /// The commands a line queued are applied before the next line runs. An
-    /// append reaches the loop as one batch, so without that order an append
-    /// that edits and then reads would answer the value the edit replaced.
+    /// The commands one line queued are applied before the next line runs. A
+    /// suite's append reaches the loop as one batch, so without that order a
+    /// line that edits and then reads would see the value from before its own
+    /// edit.
     pub(super) fn poll_test_channel(&mut self) {
         // Step 1: Read the batch the channel appended.
-        let lines = match &mut self.test_channel {
+        let scripted_lines = match &mut self.test_channel {
             Some(channel) => channel.poll(),
             None => return,
         };
         // Step 2: Parse and run each line, then apply what it queued.
-        for line in lines {
+        for line in scripted_lines {
             // A scripted line arrives between frames. The loop must not stay
             // asleep over it.
             self.demand.scripted = true;
@@ -1244,8 +1250,8 @@ impl EditorWindow {
     /// receives what a user's event would.
     pub(super) fn queue_input(&mut self, event: InputEvent) {
         if let InputEvent::CursorMoved { position } = event {
-            // The scripted pointer is the shell's pointer too, so the seed the
-            // next frame carries must match what the shell just saw.
+            // The scripted pointer is the shell's pointer too, so the position
+            // the next frame starts from must match what the shell just saw.
             self.shell_cursor = Some(position);
         }
         if let InputEvent::MouseButton {
@@ -1266,8 +1272,9 @@ impl EditorWindow {
 
     /// Runs one parsed scripted command.
     ///
-    /// No grammar is left here: each arm names its side effect, so the verbs
-    /// and their arguments have one home, the core parser.
+    /// The matching here holds no grammar: each arm names the action it
+    /// queues, so the verbs and their arguments are parsed in one place, the
+    /// core parser.
     pub(super) fn run_scripted(&mut self, line: &str, command: ScriptedCommand) {
         match command {
             ScriptedCommand::Quit => {
@@ -1308,7 +1315,7 @@ impl EditorWindow {
                 key,
                 candidate,
             } => {
-                // This makes the choice a picker row makes: it writes the
+                // It picks the way a picker row does: it writes the
                 // candidate's own guid through the same settings edit the row
                 // queues.
                 let guid = self
@@ -1520,8 +1527,8 @@ impl EditorWindow {
 
     /// Queues one `edit asset` command as the recorded edit the Assets tab's
     /// actions also queue.
-    pub(super) fn scripted_asset_edit(&mut self, edit: AssetEdit) {
-        let (edit_command, label) = match edit {
+    pub(super) fn scripted_asset_edit(&mut self, asset_edit: AssetEdit) {
+        let (edit_command, label) = match asset_edit {
             AssetEdit::Create {
                 type_name,
                 folder,
@@ -1558,15 +1565,15 @@ impl EditorWindow {
     }
 
     /// Runs one scripted asset-settings edit (`edit asset-settings <path>
-    /// <key> <value>`): the same recorded `SetAssetSettings` batch the
-    /// Inspector's settings rows queue. The text is parsed against the leaf's
-    /// current JSON kind.
+    /// <key> <value>`): it queues the same recorded `SetAssetSettings` batch
+    /// the Inspector's settings rows queue. The text is parsed against the kind
+    /// of the value the key path holds today.
     ///
     /// # Errors
     ///
-    /// Returns a message when the key path is malformed, when no asset at
-    /// `path` has a settings document, or when the text is not a value of the
-    /// leaf's kind or the path cannot be reached in the document.
+    /// Returns a message when the key path is malformed, when the asset at
+    /// `path` has no settings document, when the text is not a value of that
+    /// kind, or when the key path cannot be reached in the document.
     pub(super) fn scripted_asset_settings(
         &mut self,
         path: &str,
@@ -1580,10 +1587,10 @@ impl EditorWindow {
         // A leaf the document does not hold yet is read as text. That happens
         // for a slot with no reference yet, whose picker value is a guid
         // string.
-        let kind = inspector::settings_field(&document, &key_path)
+        let leaf_kind = inspector::settings_field(&document, &key_path)
             .cloned()
             .unwrap_or_else(|| serde_json::Value::String(String::new()));
-        let parsed_value = inspector::parse_settings_value(value_text, &kind)?;
+        let parsed_value = inspector::parse_settings_value(value_text, &leaf_kind)?;
         let mut patched_document = document;
         // The same inserting rule the Inspector's settings rows use.
         inspector::patch_settings_inserting(&mut patched_document, &key_path, parsed_value)?;
@@ -1732,14 +1739,14 @@ impl EditorWindow {
 
     /// Runs `console search <text>`, which sets the Console tab's substring
     /// filter.
-    pub(super) fn scripted_console_search(&mut self, text: String) {
+    pub(super) fn scripted_console_search(&mut self, search_text: String) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(state) = world.get_resource_mut::<EditorShellState>() {
-            state.console_filters.search = text.clone();
+            state.console_filters.search = search_text.clone();
         }
         info!(
             target: telemetry_target::EDITOR,
-            search = text.as_str(),
+            search = search_text.as_str(),
             "console search"
         );
     }
@@ -1766,8 +1773,9 @@ impl EditorWindow {
     ///
     /// The type is named by its stable name (`pill_rendering::Material`),
     /// because that is what the dialog holds and what a file's `asset_type`
-    /// carries. A type the dialog does not offer is refused rather than
-    /// written, so a suite's typo cannot create the wrong kind of file.
+    /// carries. The name is written as given: nothing here checks it against
+    /// the types the dialog offers, and the submit refuses only an empty type
+    /// or name, so a suite's typo reaches the create instead of a refusal.
     pub(super) fn scripted_dialog_set_type(&mut self, type_name: &str) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let Some(state) = world.get_resource_mut::<EditorShellState>() else {
@@ -1854,11 +1862,15 @@ impl EditorWindow {
     ) -> Result<(), String> {
         let (entity, component, current_value) =
             self.resolve_edit_target(entity_text, component_text, field)?;
-        let recorded =
+        let recorded_edit =
             inspector::element_write(entity, &component, field, &current_value, index, value_text)?;
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push_recorded(recorded.commands, recorded.label, Some(recorded.coalesce));
+            pending.push_recorded(
+                recorded_edit.commands,
+                recorded_edit.label,
+                Some(recorded_edit.coalesce),
+            );
         }
         Ok(())
     }
@@ -1883,7 +1895,8 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push(vec![EditorCommand::ResetProjectSetting {
                 directory,
-                path: path.to_string(),
+                write_path: pill_editor_core::project_settings::base_write_path(path),
+                local: None,
             }]);
         }
         info!(
@@ -1901,16 +1914,16 @@ impl EditorWindow {
     /// The rows are the tab's own data, so a suite can check a write or a reset
     /// without reading the tab's pixels.
     pub(super) fn dump_project_settings(&mut self) {
-        let view = capture_project_settings(self.host.host());
+        let settings_view = capture_project_settings(self.host.host());
         info!(
             target: telemetry_target::EDITOR,
-            directory = view.directory.as_deref().unwrap_or("-"),
-            entries = view.entries().len(),
-            rows = view.rows.len(),
-            refusal = view.refusal.as_deref().unwrap_or("-"),
+            directory = settings_view.directory.as_deref().unwrap_or("-"),
+            entries = settings_view.entries().len(),
+            rows = settings_view.rows.len(),
+            refusal = settings_view.refusal.as_deref().unwrap_or("-"),
             "[test] settings"
         );
-        for row in &view.rows {
+        for row in &settings_view.rows {
             info!(
                 target: telemetry_target::EDITOR,
                 entry = row.entry.as_str(),
@@ -1970,7 +1983,7 @@ impl EditorWindow {
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push(vec![EditorCommand::SetProjectSetting {
                 directory,
-                path: path.to_string(),
+                write_path: pill_editor_core::project_settings::base_write_path(path),
                 value: value.to_string(),
                 local,
             }]);
@@ -1985,6 +1998,11 @@ impl EditorWindow {
         Ok(())
     }
 
+    /// Runs one scripted resource-field edit (`edit resource <name> <field>
+    /// <value>`): it queues the same recorded `SetResourceField` batch the
+    /// Inspector's resource rows queue. The text is parsed against the field's
+    /// current kind.
+    ///
     /// # Errors
     ///
     /// Returns a message when the resource has no such editable field, or when
@@ -2060,19 +2078,23 @@ impl EditorWindow {
         };
         let (entity, component, current_value) =
             self.resolve_edit_target(&primary_entity.to_string(), component_text, field)?;
-        let targets = inspector::selection_targets(&selected_details, entity, &component);
-        let recorded = inspector::selection_write(
-            &targets,
+        let selection_targets = inspector::selection_targets(&selected_details, entity, &component);
+        let recorded_edit = inspector::selection_write(
+            &selection_targets,
             entity,
             &component,
             field,
             &current_value,
             value_text,
         )?;
-        let written_command_count = recorded.commands.len();
+        let written_command_count = recorded_edit.commands.len();
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push_recorded(recorded.commands, recorded.label, Some(recorded.coalesce));
+            pending.push_recorded(
+                recorded_edit.commands,
+                recorded_edit.label,
+                Some(recorded_edit.coalesce),
+            );
         }
         info!(
             target: telemetry_target::EDITOR,
@@ -2102,11 +2124,15 @@ impl EditorWindow {
     ) -> Result<(), String> {
         let (entity, component, current_value) =
             self.resolve_edit_target(entity_text, component_text, field)?;
-        let recorded =
+        let recorded_edit =
             inspector::field_write(entity, &component, field, &current_value, value_text)?;
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            pending.push_recorded(recorded.commands, recorded.label, Some(recorded.coalesce));
+            pending.push_recorded(
+                recorded_edit.commands,
+                recorded_edit.label,
+                Some(recorded_edit.coalesce),
+            );
         }
         Ok(())
     }
@@ -2182,8 +2208,8 @@ impl EditorWindow {
     /// by a world delta, queued as the recorded write a gizmo drag ends with.
     ///
     /// The element's new transform comes from the active tool's own report, so
-    /// the editor never guesses where a tool keeps its data, and the write goes
-    /// back through the same `set_element_transforms` hook a drag uses.
+    /// the editor never guesses where a tool keeps its data, and the write
+    /// queues the same `SetElementTransforms` command a gizmo drag ends with.
     ///
     /// # Errors
     ///
@@ -2191,28 +2217,29 @@ impl EditorWindow {
     /// elements, or when it reports no element with that id.
     pub(super) fn scripted_drag_element(&mut self, id: u64, delta: [f32; 3]) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some((entity, kind, _selected)) = tools::element_selection_subject(world) else {
+        let Some((entity, element_kind, _selected)) = tools::element_selection_subject(world)
+        else {
             return Err("drag element needs a selected entity to own the elements".to_string());
         };
         let registry = tools::tool_registry_mut(world).clone();
-        let reported = registry.active_elements(entity, world);
-        let Some(element) = reported.iter().find(|element| element.id == id) else {
+        let reported_elements = registry.active_elements(entity, world);
+        let Some(element) = reported_elements.iter().find(|element| element.id == id) else {
             return Err(format!("the active tool reports no element {id}"));
         };
-        let moved = tools::ElementMove {
+        let element_move = tools::ElementMove {
             element: id,
             transform: tools::ElementTransform {
                 translation: gizmo::add(element.transform.translation, delta),
                 ..element.transform
             },
         };
-        let translation = moved.transform.translation;
+        let translation = element_move.transform.translation;
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(
                 vec![EditorCommand::SetElementTransforms {
                     entity,
-                    kind,
-                    moves: vec![moved],
+                    kind: element_kind,
+                    moves: vec![element_move],
                 }],
                 "nudge element",
                 None,
@@ -2233,10 +2260,11 @@ impl EditorWindow {
     /// Runs `element menu <item>`: the row of the active tool's element context
     /// menu a click on it queues.
     ///
-    /// The row is checked against the tool's own report first, so a line that
+    /// The row is checked against the rows the tool offers first, so a line that
     /// names a row the tool does not offer is refused instead of queueing a
     /// request nothing answers. The queued command is the same one the menu
-    /// draws, and the frame boundary asks the tool what it means.
+    /// draws, and the frame boundary hands it back to the tool, which decides
+    /// what it does.
     ///
     /// # Errors
     ///
@@ -2244,12 +2272,12 @@ impl EditorWindow {
     /// or when it does not offer that row.
     pub(super) fn scripted_element_menu(&mut self, item: &str) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some((entity, kind, selected)) = tools::element_selection_subject(world) else {
+        let Some((entity, element_kind, selected)) = tools::element_selection_subject(world) else {
             return Err("element menu needs a selected entity to own the elements".to_string());
         };
         let registry = tools::tool_registry_mut(world).clone();
         if !registry
-            .active_menu(entity, &kind, &selected, world)
+            .active_menu(entity, &element_kind, &selected, world)
             .iter()
             .any(|entry| entry.id == item)
         {
@@ -2283,8 +2311,8 @@ impl EditorWindow {
     /// nothing".
     pub(super) fn dump_elements(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let subject = tools::element_selection_subject(world);
-        let Some((entity, kind, selected)) = subject else {
+        let element_subject = tools::element_selection_subject(world);
+        let Some((entity, element_kind, selected)) = element_subject else {
             info!(
                 target: telemetry_target::EDITOR,
                 count = 0,
@@ -2294,18 +2322,18 @@ impl EditorWindow {
             return;
         };
         let registry = tools::tool_registry_mut(world).clone();
-        let reported = registry.active_elements(entity, world);
-        let kinds = registry.active_kinds(entity, world);
+        let reported_elements = registry.active_elements(entity, world);
+        let reported_kinds = registry.active_kinds(entity, world);
         info!(
             target: telemetry_target::EDITOR,
             entity = %entity,
-            count = reported.len(),
-            kinds = kinds.len(),
-            kind = kind.as_str(),
+            count = reported_elements.len(),
+            kinds = reported_kinds.len(),
+            kind = element_kind.as_str(),
             selected = selected.len(),
             "[test] elements"
         );
-        for element in &reported {
+        for element in &reported_elements {
             let translation = element.transform.translation;
             info!(
                 target: telemetry_target::EDITOR,
@@ -2319,7 +2347,7 @@ impl EditorWindow {
                 "[test] element"
             );
         }
-        for entry in registry.active_menu(entity, &kind, &selected, world) {
+        for entry in registry.active_menu(entity, &element_kind, &selected, world) {
             info!(
                 target: telemetry_target::EDITOR,
                 item = entry.id.as_str(),
@@ -2329,17 +2357,17 @@ impl EditorWindow {
         }
     }
 
-    /// Queues the tool's recorded removal of the element selection, and
-    /// answers whether there was one to remove.
+    /// Queues the tool's recorded removal of the element selection, and returns
+    /// whether there was one to remove.
     ///
-    /// The batch is the removal and then the slot's clear, in that order: the
-    /// undo runs the other way round, so it puts the full selection back first
-    /// and re-inserts the elements after it. A run with no element selection,
-    /// or a tool that cannot remove, answers `false` and leaves Delete to the
-    /// entity rule.
+    /// The batch removes the elements and then clears the selection, in that
+    /// order. The undo runs the other way round: it puts the full selection back
+    /// first and re-inserts the elements after it. A run with no element
+    /// selection, or a tool that cannot remove, returns `false` and leaves
+    /// Delete to the entity rule.
     pub(super) fn delete_selected_elements(&mut self) -> bool {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some((entity, kind, selected)) = tools::element_selection_subject(world) else {
+        let Some((entity, element_kind, selected)) = tools::element_selection_subject(world) else {
             return false;
         };
         if selected.is_empty() {
@@ -2354,7 +2382,7 @@ impl EditorWindow {
                 vec![
                     EditorCommand::RemoveElements {
                         entity,
-                        kind: kind.clone(),
+                        kind: element_kind.clone(),
                         elements: selected.clone(),
                     },
                     EditorCommand::SetElementSelection {
@@ -2369,51 +2397,51 @@ impl EditorWindow {
         info!(
             target: telemetry_target::EDITOR,
             entity = %entity,
-            kind = kind.as_str(),
+            kind = element_kind.as_str(),
             count = selected.len(),
             "delete elements queued"
         );
         true
     }
 
-    /// Offers one key press to the active tool's element selection, and
-    /// answers whether the tool took it.
+    /// Offers one key press to the active tool's element selection, and returns
+    /// whether the tool took it.
     ///
-    /// The tool hears the key before the keybindings do, so a component tool
-    /// can own a chord while its element selection is up; every other key - and
+    /// The tool hears the key before the keybindings do, so a component tool can
+    /// own a chord while its element selection is up. Every other key - and
     /// every key with no element selection - falls through to the editor.
     pub(super) fn tool_element_key(&mut self, key: KeyCode) -> bool {
-        let name = pill_editor_core::scripted::key_code_name(key);
+        let key_name = pill_editor_core::scripted::key_code_name(key);
         let world = self.host.host_mut().engine_mut().world_mut();
-        let Some((entity, kind, selected)) = tools::element_selection_subject(world) else {
+        let Some((entity, element_kind, selected)) = tools::element_selection_subject(world) else {
             return false;
         };
         if selected.is_empty() {
             return false;
         }
         let registry = tools::tool_registry_mut(world).clone();
-        let response = registry.active_key(entity, &kind, name, &selected, world);
-        match response {
+        let key_response = registry.active_key(entity, &element_kind, key_name, &selected, world);
+        match key_response {
             tools::KeyResponse::Default => false,
             tools::KeyResponse::Consume => {
                 info!(
                     target: telemetry_target::EDITOR,
                     entity = %entity,
-                    kind = kind.as_str(),
-                    key = name,
+                    kind = element_kind.as_str(),
+                    key = key_name,
                     "element key consumed"
                 );
                 true
             }
             tools::KeyResponse::Commands(commands) => {
-                let count = commands.len();
+                let command_count = commands.len();
                 crate::runner::element_tools::queue_tool_commands(world, commands);
                 info!(
                     target: telemetry_target::EDITOR,
                     entity = %entity,
-                    kind = kind.as_str(),
-                    key = name,
-                    commands = count,
+                    kind = element_kind.as_str(),
+                    key = key_name,
+                    commands = command_count,
                     "element key commands queued"
                 );
                 true
@@ -2455,14 +2483,13 @@ impl EditorWindow {
         if self.gizmo_drag.is_none() {
             return Err("gizmo release needs a drag in flight".to_string());
         }
-        self.synthetic_gizmo_press = None;
         self.end_gizmo_drag();
         Ok(())
     }
 
     /// Runs `editor.tool_space_toggle` from the scripted channel: it queues the
     /// same `CycleGizmoSpace` edit the toolbox's space row queues, so a suite
-    /// reaches a tool's own frame the way a click does.
+    /// switches a tool between world and local axes the way a click does.
     pub(super) fn scripted_space_cycle(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
@@ -2608,9 +2635,9 @@ impl EditorWindow {
     /// Runs `command <id> [entity <name> | asset <path>]` for a command a
     /// module registered.
     ///
-    /// The line names its subject the way a person would ("the Mesh"); this
-    /// resolves it to the handle the module reads, so a module never sees a
-    /// name and a suite never sees a handle it cannot predict.
+    /// The line names its subject with the `NvG` display handle a dump prints
+    /// (`3v1`), or with an asset key; this resolves that to the handle the
+    /// module reads, so a module never parses a display string.
     ///
     /// # Errors
     ///
@@ -2622,13 +2649,13 @@ impl EditorWindow {
         target: &ScriptedTarget,
     ) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
-        let registered = world
+        let is_registered = world
             .get_resource::<CommandRegistry>()
             .is_some_and(|registry| registry.command(id).is_some());
-        if !registered {
+        if !is_registered {
             return Err(format!("no command is registered as {id}"));
         }
-        let resolved = match target {
+        let command_target = match target {
             ScriptedTarget::None => CommandTarget::None,
             ScriptedTarget::Entity(name) => {
                 let Some(entity) = resolve_display_entity(world, name) else {
@@ -2646,12 +2673,12 @@ impl EditorWindow {
         };
         inbox.push(CommandInvocation {
             id: id.to_string(),
-            target: resolved.clone(),
+            target: command_target.clone(),
         });
         info!(
             target: telemetry_target::EDITOR,
             command = id,
-            target = command_target_label(&resolved).as_str(),
+            target = command_target_label(&command_target).as_str(),
             "command invoked"
         );
         Ok(())
@@ -2660,11 +2687,11 @@ impl EditorWindow {
     /// Queues the component-field write a module panel's own row would queue
     /// (`panel field <component> <field> <value>`).
     ///
-    /// The row is a drag value the test channel cannot press, so the write goes
-    /// where the row puts it: into the shared `PanelCommands` queue.
+    /// The row is a drag value that no scripted click can press, so the write
+    /// is queued in the shared `PanelCommands` queue.
     /// [`Self::apply_panel_commands`] applies that queue at the next frame
-    /// boundary. A test therefore drives the panel contract itself - the queue,
-    /// the recorded field edit and its undo step - and not a second write path.
+    /// boundary. A test therefore drives the panel's own path - the queue, the
+    /// recorded field edit and its undo step - instead of a second write path.
     ///
     /// # Errors
     ///
@@ -2682,7 +2709,7 @@ impl EditorWindow {
         else {
             return Err("panel field needs a selected entity".to_string());
         };
-        let mut queued = false;
+        let mut is_queued = false;
         if let Some(commands) = world.get_resource_mut::<PanelCommands>() {
             commands.push(PanelCommand::SetField {
                 entity,
@@ -2690,9 +2717,9 @@ impl EditorWindow {
                 field: field.to_string(),
                 value: value.to_string(),
             });
-            queued = true;
+            is_queued = true;
         }
-        if queued {
+        if is_queued {
             info!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
@@ -2708,7 +2735,8 @@ impl EditorWindow {
     /// Runs `panel restore <source>`, which binds that module's panels again.
     ///
     /// The requests the executable kept are registered against a fresh liveness
-    /// marker, which is what a reload's re-registration does.
+    /// marker (the token that says whether a module is still loaded), which is
+    /// what a module's re-registration after a reload does.
     pub(super) fn scripted_panel_restore(&mut self, source: &str) {
         // Step 1: Report a source that is still bound and stop.
         if self.module_markers.contains_key(source) {
@@ -2757,8 +2785,8 @@ impl EditorWindow {
 
     /// Runs `panel unload <source>`, which drops one module's liveness marker.
     ///
-    /// This leaves the registry in the state a module unload leaves it in,
-    /// because the marker is what an unload drops. The tab then reads
+    /// This does what a module unload does: it drops the marker, and the
+    /// registry keeps the panel while nothing may draw it. The tab then reads
     /// "module not loaded", and neither the panel's draw function nor the
     /// module's editor-API callbacks are handed out.
     pub(super) fn scripted_panel_unload(&mut self, source: &str) {
@@ -2795,8 +2823,8 @@ impl EditorWindow {
     }
 
     /// Runs `editor.pause_toggle` from the scripted channel: it queues the flip
-    /// of the engine's pause flag, applied but never recorded. That is the same
-    /// walk the Systems tab's Pause/Resume button takes.
+    /// of the engine's pause flag, applied but never recorded. The play bar's
+    /// Pause/Resume button and the View menu's row queue the same command.
     pub(super) fn scripted_pause_toggle(&mut self) {
         let paused = self.host.host_mut().engine_mut().systems_paused();
         let world = self.host.host_mut().engine_mut().world_mut();
@@ -2832,7 +2860,7 @@ impl EditorWindow {
         self.queue_play_command(command);
     }
 
-    /// Queues one play command for the frame boundary's drain.
+    /// Queues one play command for the frame boundary to apply.
     fn queue_play_command(&mut self, command: EditorCommand) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
@@ -2892,12 +2920,12 @@ impl EditorWindow {
             );
             return Ok(());
         };
-        let moved = if redock {
+        let did_move = if redock {
             shell_state.dock.redock(tab)
         } else {
             shell_state.dock.pop_out(tab)
         };
-        if moved {
+        if did_move {
             info!(
                 target: telemetry_target::EDITOR,
                 tab = tab.name().as_str(),
@@ -2918,8 +2946,8 @@ impl EditorWindow {
     ///
     /// The row opens at once, not at the next frame boundary. A suite that sends
     /// this line waits for the editor it launched, and one frame of delay would
-    /// make the assertion race the launch. The body is the one the frame drain
-    /// calls, so the two paths differ only in when they run.
+    /// make the assertion race the launch. The body is the one the frame
+    /// boundary calls, so the two paths differ only in when they run.
     pub(super) fn scripted_problem_open(&mut self, index: usize) {
         info!(
             target: telemetry_target::EDITOR,
@@ -2929,8 +2957,9 @@ impl EditorWindow {
         self.open_problem(index);
     }
 
-    /// Runs `editor.redo` from the scripted channel: the same walk, which
-    /// queues the next step's forward batch.
+    /// Runs `editor.redo` from the scripted channel: it calls the same history
+    /// helper the native and the browser editors call, which queues the next
+    /// step's forward batch.
     pub(super) fn scripted_redo(&mut self) {
         drain::step_history(self.host.host_mut().engine_mut(), HistoryDirection::Redo);
     }
@@ -3031,12 +3060,12 @@ impl EditorWindow {
     /// Runs `select element <ids>` / `select element add <id>`: the recorded
     /// element selection a tool's own click makes.
     ///
-    /// While a tool reports elements, every id is resolved against its report
-    /// and applied through the same click rule a pointer press uses: the first
-    /// id is the click the verb names, the rest extend it, and a kind mismatch
-    /// logs the same refusal a Ctrl-click across kinds does. Without a
-    /// reporting tool the ids are taken as given, under the kind the current
-    /// selection carries.
+    /// While a tool reports elements, every id is looked up in that report and
+    /// clicked through the same rule a pointer press uses. The first id is the
+    /// click the line names and the rest extend it, and an id of another kind
+    /// logs the same refusal a Ctrl-click across kinds does. Without a reporting
+    /// tool the ids are taken as given, under the kind the current selection
+    /// carries.
     ///
     /// # Errors
     ///
@@ -3047,10 +3076,10 @@ impl EditorWindow {
         ids: Vec<u64>,
         add: bool,
     ) -> Result<(), String> {
-        // Step 1: the owner and the active tool's report, in one borrow. The
-        // element selection's own owner wins: a tool edits the elements of
+        // Step 1: Read the owner and the active tool's report in one borrow.
+        // The element selection's own owner wins: a tool edits the elements of
         // the entity it was entered on.
-        let (owner, reported) = {
+        let (owner, reported_elements) = {
             let world = self.host.host_mut().engine_mut().world_mut();
             let Some(selection) = world.get_resource::<EditorSelection>() else {
                 return Ok(());
@@ -3060,21 +3089,21 @@ impl EditorWindow {
                     "select element needs a selected entity to own the elements".to_string()
                 );
             };
-            let reported = match world.get_resource::<tools::ToolRegistry>() {
+            let reported_elements = match world.get_resource::<tools::ToolRegistry>() {
                 Some(registry) if registry.active_reports_elements(owner, world) => {
                     registry.active_elements(owner, world)
                 }
                 _ => Vec::new(),
             };
-            (owner, reported)
+            (owner, reported_elements)
         };
-        if reported.is_empty() {
+        if reported_elements.is_empty() {
             return self.scripted_select_unreported_elements(owner, ids, add);
         }
-        // Step 2: apply the ids in the order given, through the click rule.
-        // The report is the order a range reads, exactly as the pointer's own
-        // path passes it.
-        let report: Vec<ElementRef> = reported
+        // Step 2: Apply the ids in the order given, through the click rule.
+        // The report supplies the order a range click reads, exactly as the
+        // pointer's own path passes it.
+        let element_report: Vec<ElementRef> = reported_elements
             .iter()
             .map(|element| ElementRef {
                 entity: owner,
@@ -3082,7 +3111,7 @@ impl EditorWindow {
             })
             .collect();
         for (index, id) in ids.iter().enumerate() {
-            let Some(element) = reported.iter().find(|element| element.id == *id) else {
+            let Some(element) = reported_elements.iter().find(|element| element.id == *id) else {
                 return Err(format!("the active tool reports no element {id}"));
             };
             let click = if add || index > 0 {
@@ -3097,7 +3126,7 @@ impl EditorWindow {
                     kind: element.kind.clone(),
                 },
                 click,
-                &report,
+                &element_report,
             );
         }
         Ok(())
@@ -3108,8 +3137,9 @@ impl EditorWindow {
     ///
     /// # Errors
     ///
-    /// Returns a message when the selection resource is missing; the owner has
-    /// already been resolved by the caller.
+    /// Never returns an error today: a missing selection resource is treated
+    /// as nothing to select. The owner has already been resolved by the
+    /// caller.
     fn scripted_select_unreported_elements(
         &mut self,
         owner: Entity,
@@ -3120,7 +3150,7 @@ impl EditorWindow {
         let Some(selection) = world.get_resource::<EditorSelection>() else {
             return Ok(());
         };
-        let kind = if selection.elements().kind().is_empty() {
+        let element_kind = if selection.elements().kind().is_empty() {
             "element".to_string()
         } else {
             selection.elements().kind().to_string()
@@ -3142,7 +3172,10 @@ impl EditorWindow {
         let count = elements.len();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
             pending.push_recorded(
-                vec![EditorCommand::SetElementSelection { kind, elements }],
+                vec![EditorCommand::SetElementSelection {
+                    kind: element_kind,
+                    elements,
+                }],
                 "select elements",
                 Some("editor.elements".to_string()),
             );
@@ -3161,8 +3194,7 @@ impl EditorWindow {
     ///
     /// A built-in's name also queues the gizmo-mode command its row would, so
     /// the scripted channel, the toolbox and the shortcuts all end in the same
-    /// place. An unknown name is refused with the tools that exist, which is
-    /// what the grammar's own line says.
+    /// place. An unknown name is refused with the list of registered tools.
     ///
     /// # Errors
     ///
@@ -3170,11 +3202,11 @@ impl EditorWindow {
     pub(super) fn scripted_tool(&mut self, name: Option<String>) -> Result<(), String> {
         let world = self.host.host_mut().engine_mut().world_mut();
         tools::activate_tool(world, name.as_deref())?;
-        let active = tools::tool_registry_mut(world).active().map(str::to_string);
+        let active_tool_name = tools::tool_registry_mut(world).active().map(str::to_string);
         // A built-in tool is a gizmo mode, so activating one queues the same
         // command its toolbox row does. Any other tool's effect is its element
         // reporting, which the next frame's publish reads.
-        if let Some(mode) = active
+        if let Some(mode) = active_tool_name
             .as_deref()
             .and_then(tools::BuiltinTool::from_name)
             .map(tools::BuiltinTool::gizmo_mode)
@@ -3193,7 +3225,7 @@ impl EditorWindow {
         }
         info!(
             target: telemetry_target::EDITOR,
-            tool = active.as_deref().unwrap_or("none"),
+            tool = active_tool_name.as_deref().unwrap_or("none"),
             "tool activated"
         );
         Ok(())
@@ -3201,20 +3233,20 @@ impl EditorWindow {
 
     /// Logs the registered tools and which one is active (`dump tools`).
     ///
-    /// Every extension follows the tool it extends, with the place it takes in
-    /// that tool's chain and whether it is attached to what is selected right
-    /// now. `attached` is what a reader compares between two entities: an
-    /// extension that requires a component is only attached to an entity that
-    /// carries it.
+    /// Every extension is listed under the tool it extends, with its order among
+    /// that tool's extensions and whether it is attached to the current
+    /// selection right now. `attached` is the field to compare between two
+    /// entities: an extension that requires a component is attached only to an
+    /// entity that carries it.
     pub(super) fn dump_tools(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         let registry = tools::tool_registry_mut(world).clone();
-        let active = registry.active().map(str::to_string);
-        let subject = tools::element_selection_subject(world);
+        let active_tool_name = registry.active().map(str::to_string);
+        let element_subject = tools::element_selection_subject(world);
         info!(
             target: telemetry_target::EDITOR,
             count = registry.tools().len(),
-            active = active.as_deref().unwrap_or("none"),
+            active = active_tool_name.as_deref().unwrap_or("none"),
             extensions = registry.extensions().len(),
             "[test] tools"
         );
@@ -3225,7 +3257,7 @@ impl EditorWindow {
                 label = tool.label.as_str(),
                 shortcut = tool.shortcut.as_deref().unwrap_or("none"),
                 global = tool.global,
-                active = active.as_deref() == Some(tool.name.as_str()),
+                active = active_tool_name.as_deref() == Some(tool.name.as_str()),
                 "[test] tool"
             );
             for extension in registry
@@ -3233,7 +3265,7 @@ impl EditorWindow {
                 .iter()
                 .filter(|extension| extension.base_tool.eq_ignore_ascii_case(&tool.name))
             {
-                let attached = subject.as_ref().is_some_and(|(entity, _, _)| {
+                let attached = element_subject.as_ref().is_some_and(|(entity, _, _)| {
                     registry.is_extension_attached(&extension.name, *entity, world)
                 });
                 info!(
@@ -3273,7 +3305,8 @@ impl EditorWindow {
     }
 
     /// Runs `editor.step` from the scripted channel: it queues one single step,
-    /// applied but never recorded. That is the same walk the Step button takes.
+    /// applied but never recorded. The play bar's Step button queues the same
+    /// `StepOnce` command.
     pub(super) fn scripted_step(&mut self) {
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
@@ -3292,11 +3325,11 @@ impl EditorWindow {
     pub(super) fn scripted_extensions(&mut self, enabled: bool) {
         let world = self.host.host_mut().engine_mut().world_mut();
         crate::runner::tool_fixture::set_extensions(world, enabled);
-        let registered = tools::tool_registry_mut(world).extensions().len();
+        let extension_count = tools::tool_registry_mut(world).extensions().len();
         info!(
             target: telemetry_target::EDITOR,
             enabled,
-            extensions = registered,
+            extensions = extension_count,
             "tool extensions"
         );
     }
@@ -3356,18 +3389,18 @@ impl EditorWindow {
         }
     }
 
-    /// Runs `editor.undo` from the scripted channel. The shared core walk pops
-    /// the newest step and queues its inverse, applied but never recorded, which
-    /// is the same walk the browser editor and the native editor take.
+    /// Runs `editor.undo` from the scripted channel. The shared core helper pops
+    /// the newest step and queues its inverse, applied but never recorded, and
+    /// the browser editor and the native editor use the same helper.
     pub(super) fn scripted_undo(&mut self) {
         drain::step_history(self.host.host_mut().engine_mut(), HistoryDirection::Undo);
     }
 
     /// Queues a scripted left-button drag. The press, the move and the release
-    /// arrive one per frame through [`Self::advance_scripted_drag`], which is
-    /// the shape egui's drag detection needs. The events enter through the same
-    /// input path a real drag enters, so a panel's drag handle reacts exactly as
-    /// it does for a user.
+    /// arrive one per frame through [`Self::advance_scripted_drag`], the spacing
+    /// egui's drag detection needs. The events enter through the same input path
+    /// a real drag enters, so a panel's drag handle reacts exactly as it does for
+    /// a user.
     ///
     /// # Errors
     ///

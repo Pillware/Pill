@@ -4,9 +4,9 @@
 //! # Responsibilities
 //!
 //! - Prove the order: a scene queued before the project initializes is in the
-//!   world by the time the project's own `init` body runs. A project that adds
-//!   entities until it reaches a target count therefore finds the scene's
-//!   entities already there, instead of adding its own over them.
+//!   world by the time the project's own `init` body runs. A project whose
+//!   `init` adds entities up to a target count therefore counts the scene's
+//!   entities and does not create duplicates.
 //!
 //! # Design
 //!
@@ -33,10 +33,10 @@ use pill_engine::{
 
 // The entity and beacon counts the project's `init` body saw.
 //
-// The two tests run in parallel and both pass `run_project_init` the same
-// function pointer, the only kind of function that signature accepts. A shared
-// static would therefore let either test read the other's counts, so each test
-// thread keeps its own copy.
+// Rust runs the two tests in parallel, and both give `run_project_init` the
+// same function, which is all that parameter accepts. One shared static would
+// let either test read the other's counts, so each test thread keeps its own
+// copy.
 thread_local! {
     static RECORDED_COUNTS_AT_INIT: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
@@ -58,8 +58,8 @@ pub struct Beacon {
 // Test Helpers
 // =============================================================================
 
-/// The project `init` both tests pass in: it records how many entities and
-/// beacons the world holds, then reports success.
+/// The `init` body both tests pass in. It records how many entities and
+/// beacons the world holds, then returns 0 for success.
 fn recording_init(engine: &mut Engine) -> u32 {
     let world = engine.world_mut();
     let entity_count = world.entity_rows().len();

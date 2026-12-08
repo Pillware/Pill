@@ -10,13 +10,17 @@
 //!
 //! # Design
 //!
-//! Four traits work together. [`SystemParam`] takes a system's arguments out of
-//! the [`World`] and the [`CommandQueue`], and reports what they access to the
-//! scheduler. [`SystemParamFunction`] adapts a `FnMut` that takes those
-//! arguments into something callable. [`IntoSystem`] boxes that function into a
-//! [`System`] the engine can store and call. [`SystemOutput`] turns the
-//! function's return value (`()` or `Result<(), SystemError>`) into one shared
-//! result type.
+//! Four traits work together:
+//!
+//! - [`SystemParam`] takes one argument of a system out of the [`World`] and
+//!   the [`CommandQueue`], and tells the scheduler what that argument reads and
+//!   writes.
+//! - [`SystemParamFunction`] makes the `FnMut` that receives those arguments
+//!   callable.
+//! - [`IntoSystem`] boxes that function into a [`System`] the engine can store
+//!   and call.
+//! - [`SystemOutput`] turns the function's return value, `()` or
+//!   `Result<(), SystemError>`, into the one result type the engine runs on.
 //!
 //! # Safety
 //!
@@ -64,8 +68,9 @@ use crate::world::World;
 
 /// A function the engine can run as a system.
 ///
-/// A system works on `World` data. It runs every frame and can read and write
-/// components, create entities, and more.
+/// A system works on the world's data. The engine calls it during a frame, in
+/// the phase it was registered for, and it can read and write components,
+/// create entities, and more.
 ///
 /// A system reports a failure through [`Result::Err`]. The engine records the
 /// failure and carries on with the other systems.
@@ -77,7 +82,13 @@ pub trait System: Send {
     /// # Errors
     ///
     /// Returns the [`SystemError`] that ended the call: the one the system
-    /// returned, or the one the engine built from a panic in a patched body.
+    /// returned, or the one the engine built from a panic it caught.
+    ///
+    /// # Panics
+    ///
+    /// A system registered without hot patching has no panic guard, so a panic
+    /// inside it unwinds out of this call. With hot patching on, the engine
+    /// catches the panic and returns it as a [`SystemError`] instead.
     fn run(&mut self, world: &mut World, queue: &mut CommandQueue) -> Result<(), SystemError>;
 }
 
@@ -131,8 +142,8 @@ impl SystemOutput for Result<(), SystemError> {
 ///
 /// # Safety
 ///
-/// Implementations change lifetimes with a transmutation. The module-level
-/// docs list the rules that keep this sound.
+/// The parameter types the engine provides change lifetimes with a
+/// transmutation. The module-level docs list the rules that keep this sound.
 ///
 /// A parameter must not escape the system function that received it.
 pub trait SystemParam: Sized {
@@ -169,27 +180,20 @@ pub trait SystemParam: Sized {
     /// that decides which systems may run at the same time. The default
     /// implementation records nothing, which suits a parameter that touches
     /// neither components nor resources.
-    fn report_access(_access: &mut SystemAccess) {
-        // The default records no access.
-    }
+    fn report_access(_access: &mut SystemAccess) {}
 }
 
 /// Lets a system queue entity changes that apply after it returns.
 impl SystemParam for Commands<'static> {
     unsafe fn fetch(world: &mut World, queue: &mut CommandQueue) -> Self {
-        // SAFETY: The lifetime of the borrow is transmuted to `'static`.
+        // SAFETY: The borrow's lifetime is changed to `'static`, which is sound
+        // only while the caller keeps the `SystemParam` contract. The
+        // `Commands<'static>` is dropped before the system returns, is never
+        // stored in static or global state, and never escapes into another
+        // thread, an async task or a closure that outlives the call.
         //
-        // This is sound only if the caller keeps the SystemParam contract:
-        // - the `Commands<'static>` must not escape the system function,
-        // - it must not be stored in global or static state, and
-        // - it must be dropped before the system returns.
-        //
-        // The engine's system runner calls systems as opaque functions that
-        // cannot return their parameters, so it keeps these rules.
-        //
-        // It is undefined behavior if `Commands` escapes: stored in a static,
-        // moved to another thread, or captured by a closure that outlives the
-        // call.
+        // The engine's runner calls systems as opaque functions that cannot
+        // return their parameters, so it keeps these rules.
         unsafe { std::mem::transmute(Commands::new(queue, world)) }
     }
 
@@ -206,19 +210,14 @@ impl SystemParam for Commands<'static> {
 /// separate implementation of this trait.
 impl<Q: QueryTarget + 'static, F: QueryFilter + 'static> SystemParam for Query<'static, Q, F> {
     unsafe fn fetch(world: &mut World, _queue: &mut CommandQueue) -> Self {
-        // SAFETY: The lifetime of the borrow is transmuted to `'static`.
+        // SAFETY: The borrow's lifetime is changed to `'static`, which is sound
+        // only while the caller keeps the `SystemParam` contract. The
+        // `Query<'static, Q, F>` is dropped before the system returns, is never
+        // stored in static or global state, and never escapes into another
+        // thread, an async task or a closure that outlives the call.
         //
-        // This is sound only if the caller keeps the SystemParam contract:
-        // - the `Query<'static, Q, F>` must not escape the system function,
-        // - it must not be stored in global or static state, and
-        // - it must be dropped before the system returns.
-        //
-        // The engine's system runner calls systems as opaque functions that
-        // cannot return their parameters, so it keeps these rules.
-        //
-        // It is undefined behavior if `Query` escapes: stored in a static,
-        // moved to another thread, or captured by a closure that outlives the
-        // call.
+        // The engine's runner calls systems as opaque functions that cannot
+        // return their parameters, so it keeps these rules.
         unsafe {
             let query: Query<Q, F> = Query::new(world);
             std::mem::transmute(query)
@@ -226,18 +225,18 @@ impl<Q: QueryTarget + 'static, F: QueryFilter + 'static> SystemParam for Query<'
     }
 
     fn report_access(access: &mut SystemAccess) {
-        let (reads, writes) = Q::report_component_access();
-        for component_id in reads {
-            access.add_read(component_id);
+        let (read_component_ids, write_component_ids) = Q::report_component_access();
+        for read_component_id in read_component_ids {
+            access.add_read(read_component_id);
         }
-        for component_id in writes {
-            access.add_write(component_id);
+        for write_component_id in write_component_ids {
+            access.add_write(write_component_id);
         }
         // A filter can require a component to be present or to have changed
         // (`With<T>`, `Changed<T>`). Such a filter needs read access to that
         // component, or the scheduler could run a writer of it in parallel.
-        for component_id in F::included_component_ids() {
-            access.add_read(component_id);
+        for included_component_id in F::included_component_ids() {
+            access.add_read(included_component_id);
         }
     }
 }
@@ -248,14 +247,14 @@ impl<Q: QueryTarget + 'static, F: QueryFilter + 'static> SystemParam for Query<'
 /// the same resource at the same time.
 impl<T: Resource> SystemParam for Res<'static, T> {
     unsafe fn fetch(world: &mut World, _queue: &mut CommandQueue) -> Self {
-        // SAFETY: The lifetime of the borrow is transmuted to `'static`.
+        // SAFETY: The borrow's lifetime is changed to `'static`, which is sound
+        // only while the caller keeps the `SystemParam` contract. The
+        // `Res<'static, T>` is dropped before the system returns, is never
+        // stored in static or global state, and never escapes into another
+        // thread, an async task or a closure that outlives the call.
         //
-        // This is sound only if the caller keeps the SystemParam contract:
-        // - the `Res<'static, T>` must not escape the system function,
-        // - it must not be stored in global or static state, and
-        // - it must be dropped before the system returns.
-        //
-        // It is undefined behavior if `Res` escapes.
+        // The engine's runner calls systems as opaque functions that cannot
+        // return their parameters, so it keeps these rules.
         unsafe {
             let resource: Res<T> = Res::new(&*world);
             std::mem::transmute(resource)
@@ -273,14 +272,14 @@ impl<T: Resource> SystemParam for Res<'static, T> {
 /// the same resource at the same time.
 impl<T: Resource> SystemParam for ResMut<'static, T> {
     unsafe fn fetch(world: &mut World, _queue: &mut CommandQueue) -> Self {
-        // SAFETY: The lifetime of the borrow is transmuted to `'static`.
+        // SAFETY: The borrow's lifetime is changed to `'static`, which is sound
+        // only while the caller keeps the `SystemParam` contract. The
+        // `ResMut<'static, T>` is dropped before the system returns, is never
+        // stored in static or global state, and never escapes into another
+        // thread, an async task or a closure that outlives the call.
         //
-        // This is sound only if the caller keeps the SystemParam contract:
-        // - the `ResMut<'static, T>` must not escape the system function,
-        // - it must not be stored in global or static state, and
-        // - it must be dropped before the system returns.
-        //
-        // It is undefined behavior if `ResMut` escapes.
+        // The engine's runner calls systems as opaque functions that cannot
+        // return their parameters, so it keeps these rules.
         unsafe {
             let resource: ResMut<T> = ResMut::new(world);
             std::mem::transmute(resource)
@@ -319,8 +318,8 @@ macro_rules! impl_system_param_tuple {
     };
 }
 
-// Tuples take 0 to 7 parameters. The empty tuple is written out here; the
-// macro below covers the rest.
+// System functions take zero to seven parameters, passed as a tuple. The empty
+// tuple is written out here; the macro invocations below cover one to seven.
 impl SystemParam for () {
     unsafe fn fetch(_world: &mut World, _queue: &mut CommandQueue) -> Self {}
 
@@ -344,12 +343,12 @@ impl_system_param_tuple!(A, B, C, D, E, F, G);
 /// A system parameter that only reads, so a
 /// [`run_if`](crate::SystemOptions::run_if) condition may take it.
 ///
-/// Read-only is decided by the parameter type, which is why this is a marker
-/// trait rather than a runtime check: `Res<T>` reads a resource, a query of
-/// shared references reads components, and a tuple reads whatever its members
-/// do. `ResMut<T>`, `Commands` and a query containing `&mut T` change the
-/// world, so none of them implements it, and a condition that asks for one
-/// does not compile.
+/// Read-only is decided by the parameter type, not by a runtime check, which is
+/// why this is a marker trait: `Res<T>` reads a resource, a query of shared
+/// references reads components, and a tuple reads whatever its members read.
+/// `ResMut<T>`, `Commands` and a query containing `&mut T` change the world, so
+/// none of them implements this trait, and a condition that asks for one does
+/// not compile.
 #[diagnostic::on_unimplemented(
     message = "a `run_if` condition may only read, and `{Self}` can change the world",
     label = "this parameter can write",
@@ -401,10 +400,10 @@ pub trait SystemParamFunction<Input: SystemParam>: 'static {
 
     /// Calls the wrapped function with the parameters it was given.
     ///
-    /// `input` is the tuple fetched from the [`World`] and the
-    /// [`CommandQueue`]. The return value goes through [`SystemOutput`] to
-    /// become a result.
-    fn run(&mut self, input: Input) -> Self::Output;
+    /// `system_parameters` is the tuple fetched from the [`World`] and the
+    /// [`CommandQueue`]. The caller turns the return value into a system result
+    /// through [`SystemOutput`].
+    fn run(&mut self, system_parameters: Input) -> Self::Output;
 }
 
 /// Implements [`SystemParamFunction`] for functions with one to seven
@@ -419,8 +418,8 @@ macro_rules! impl_system_param_function {
         {
             type Output = Output;
 
-            fn run(&mut self, input: ($($T,)*)) -> Self::Output {
-                let ($($T,)*) = input;
+            fn run(&mut self, system_parameters: ($($T,)*)) -> Self::Output {
+                let ($($T,)*) = system_parameters;
                 self($($T),*)
             }
         }
@@ -435,7 +434,7 @@ where
 {
     type Output = Output;
 
-    fn run(&mut self, _input: ()) -> Self::Output {
+    fn run(&mut self, _system_parameters: ()) -> Self::Output {
         self()
     }
 }
@@ -466,18 +465,19 @@ pub trait IntoSystem<Input: SystemParam> {
     /// Boxes this function so its body can be replaced while the game runs.
     ///
     /// It works like [`Self::into_system`], except that the call to the user's
-    /// function goes through `slot`. Replacing the body is then a single atomic
-    /// store: the returned box, its vtable, the scheduler graph and the
+    /// function goes through `slot`. Replacing the body is then one atomic
+    /// store. The returned box, its vtable, the scheduler graph and the
     /// system's metadata stay where they are, and the `World` is left alone.
     ///
     /// The slot is set up here because this is the only place that knows the
-    /// concrete `F` and `Input`. `name` is the identity a panicking patched body
-    /// is reported under, which lets the host roll that function back.
+    /// concrete `F` and `Input`. `faults_key` is the key a panicking patched
+    /// body is reported under, and the host finds the function to roll back by
+    /// that key.
     #[cfg(feature = "development")]
     fn into_hot_system(
         self,
         slot: std::sync::Arc<crate::hot_patch::HotSlot>,
-        name: String,
+        faults_key: String,
     ) -> Box<dyn System>;
 }
 
@@ -498,15 +498,16 @@ where
         Box::new(move |world: &mut World, queue: &mut CommandQueue| {
             // Step 1: Fetch the system's parameters from the world and queue.
             //
-            // SAFETY: `input` is dropped when this closure call ends, before
-            // `world` and `queue` - borrowed from the caller's frame - go out
-            // of scope, and the closure returns only the system's own result,
-            // so the parameter cannot escape. That is exactly the
-            // drop-before-return rule the `'static` marker on `fetch` assumes.
-            let input = unsafe { Input::fetch(world, queue) };
+            // SAFETY: `system_parameters` is dropped when this closure call
+            // ends, before `world` and `queue` - borrowed from the caller's
+            // frame - go out of scope, and the closure returns only the
+            // system's own result, so the parameters cannot escape. That is
+            // exactly the drop-before-return rule the `'static` marker on
+            // `fetch` assumes.
+            let system_parameters = unsafe { Input::fetch(world, queue) };
             // Step 2: Call the wrapped function and turn its return value into
             // a system result.
-            self.run(input).into_system_result()
+            self.run(system_parameters).into_system_result()
         })
     }
 
@@ -514,7 +515,7 @@ where
     fn into_hot_system(
         mut self,
         slot: std::sync::Arc<crate::hot_patch::HotSlot>,
-        name: String,
+        faults_key: String,
     ) -> Box<dyn System> {
         // Record the baseline implementation and the signature a replacement
         // has to match. This is the only place that knows the concrete `F` and
@@ -528,17 +529,17 @@ where
             // Step 1: Fetch the parameters exactly as the plain path does, so
             // a hot system and a plain one behave the same.
             //
-            // SAFETY: As in `into_system`, `input` is dropped before this
-            // closure returns, so the `'static` marker never outlives the
-            // borrows it stands for. A panicking callee unwinds through the
-            // call and drops `input` on the way out, before the `Err` arm
-            // below is reached.
-            let input = unsafe { Input::fetch(world, queue) };
+            // SAFETY: As in `into_system`, `system_parameters` is dropped
+            // before this closure returns, so the `'static` marker never
+            // outlives the borrows it stands for. A panicking callee unwinds
+            // through the call and drops `system_parameters` on the way out,
+            // before the `Err` arm below is reached.
+            let system_parameters = unsafe { Input::fetch(world, queue) };
 
-            // Step 2: Read the implementation to call. This costs one acquire
-            // load and an indirect call; measured at under 0.2 ns/call against
-            // a direct call, which is below the noise floor of ABI and
-            // register-allocation accidents.
+            // Step 2: Read the implementation to call. The read is one acquire
+            // load and the call is one indirect call. Measured, this costs
+            // under 0.2 ns per call more than a direct call, which is smaller
+            // than the difference ABI choices and register allocation cause.
             let address = slot.current();
 
             // SAFETY: `address` is one of two things. It is the baseline
@@ -550,7 +551,7 @@ where
             // host never unloads, so the address stays executable for the whole
             // process. The acquire load pairs with the release store in
             // `install`, so the replacement's code is visible before the call.
-            let run: fn(&mut F, Input) -> F::Output =
+            let run_implementation: fn(&mut F, Input) -> F::Output =
                 unsafe { std::mem::transmute::<usize, fn(&mut F, Input) -> F::Output>(address) };
 
             // Step 3: Call the implementation and catch a panic from a patched
@@ -563,14 +564,17 @@ where
             // lent to the call, and nothing inconsistent survives it. The
             // engine treats the run as failed and carries on at the next frame
             // boundary, just as it does for a system that returned an error.
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut self, input))) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_implementation(&mut self, system_parameters)
+            })) {
                 Ok(output) => {
-                    crate::hot_patch::record_success(&name);
+                    crate::hot_patch::record_success(&faults_key);
                     output.into_system_result()
                 }
-                Err(panic_payload) => {
-                    Err(crate::hot_patch::panic_into_failure(&name, panic_payload))
-                }
+                Err(panic_payload) => Err(crate::hot_patch::panic_into_failure(
+                    &faults_key,
+                    panic_payload,
+                )),
             }
         })
     }

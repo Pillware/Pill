@@ -4,7 +4,7 @@
 //!
 //! - Find a function's address and signature inside a loaded patch image.
 //! - Visit every image that may hold a copy: the loaded artifacts first, then
-//!   the patches already in the process.
+//!   the patches loaded earlier in this session.
 //! - Install, reset or prologue-patch that function in each of them.
 //!
 //! # Design
@@ -33,23 +33,23 @@ use crate::native_library::NativeLibrary;
 // Constants
 // =============================================================================
 
-/// Export a generated prologue patch carries, through which the host finds the
-/// patch's replacement body.
+/// Export that a generated prologue patch carries, to report where the patch's
+/// replacement body lives.
 ///
-/// The patch declares this one export rather than a registry: it replaces
+/// The patch declares this one export instead of a registry. It replaces
 /// exactly one function, so there is nothing to look up by name.
 const PATCH_ADDRESS_EXPORT: &[u8] = b"pill_patch_address";
 
 /// Export a generated patch uses to report the address and signature of the
-/// function it replaces. An artifact exports a different name for the same
-/// question.
+/// function it replaces. An artifact answers the same question under a
+/// different export name.
 const PATCH_ADDRESS_RESOLVER: &[u8] = b"pill_patch_resolve_address";
 
-/// Export through which a generated patch redirects its own copy of a function.
+/// Export a generated patch uses to redirect its own copy of a function.
 const PATCH_INSTALL_RESOLVER: &[u8] = b"pill_patch_resolve_install";
 
-/// Export through which a generated patch returns its own copy of a function to
-/// the body it was compiled with.
+/// Export a generated patch uses to return its own copy of a function to the
+/// body it was compiled with.
 const PATCH_RESET_RESOLVER: &[u8] = b"pill_patch_resolve_reset";
 
 // =============================================================================
@@ -71,7 +71,7 @@ enum PatchCopy<'a> {
 }
 
 impl PatchCopy<'_> {
-    /// Points this copy's redirect slot at `address`.
+    /// Points this copy's redirect slot at `replacement_address`.
     ///
     /// A copy's redirect slot is the pointer its compiled stub calls through.
     /// `Ok(false)` means this image has nothing to redirect, which is not a
@@ -79,33 +79,36 @@ impl PatchCopy<'_> {
     ///
     /// # Errors
     ///
-    /// Fails for the same reasons as the wrapped image: it cannot be asked for
-    /// its installer, or it refuses the replacement.
+    /// Fails when the image refuses the replacement. An artifact also fails when
+    /// `qualified` contains a NUL byte; a patch also fails when it exports no
+    /// installer.
     fn install_plain_function(
         &self,
         qualified: &str,
-        address: usize,
+        replacement_address: usize,
         signature: &str,
     ) -> Result<bool, String> {
         match self {
             Self::Artifact(artifact) => {
-                artifact.install_plain_function(qualified, address, signature)
+                artifact.install_plain_function(qualified, replacement_address, signature)
             }
-            Self::Patch(patch) => patch.install_plain_function(qualified, address, signature),
+            Self::Patch(patch) => {
+                patch.install_plain_function(qualified, replacement_address, signature)
+            }
         }
     }
 
     /// Empties this copy's redirect slot, so it runs its own body again.
     ///
-    /// Both arms pass the error text through unchanged. Like an artifact, a
-    /// patch reports a missing resolver export as an error, so a copy that
-    /// cannot be asked stops the rollback instead of being skipped as a copy
-    /// that declares nothing.
+    /// Both arms pass the error text through unchanged. An artifact reports a
+    /// missing reset export as `Ok(false)`, but a patch reports it as an error,
+    /// so a patch that cannot be asked stops the rollback instead of being
+    /// skipped like a copy that declares nothing.
     ///
     /// # Errors
     ///
-    /// Fails when the image cannot be asked for its reset export, or refuses
-    /// for a reason of its own.
+    /// Fails when a patch exports no reset export, and when `qualified`
+    /// contains a NUL byte.
     fn reset_plain_function(&self, qualified: &str) -> Result<bool, String> {
         match self {
             Self::Artifact(artifact) => artifact.reset_plain_function(qualified),
@@ -113,12 +116,12 @@ impl PatchCopy<'_> {
         }
     }
 
-    /// Returns where this copy's own compiled `qualified` lives, and the
+    /// Returns the address of this copy's own compiled `qualified`, and the
     /// declaration it was built with.
     ///
     /// The declaration is `None` when the image cannot report one. The prologue
-    /// gate refuses that case: a missing declaration must never pass as
-    /// "nothing to check".
+    /// gate refuses that case, because a missing declaration must never count
+    /// as nothing to check.
     fn function_address(&self, qualified: &str) -> Option<(usize, Option<String>)> {
         match self {
             Self::Artifact(artifact) => artifact.function_address(qualified),
@@ -126,11 +129,12 @@ impl PatchCopy<'_> {
         }
     }
 
-    /// Returns how many of this copy's functions have a known extent (their
-    /// length, as the exception directory records it), when it can answer.
+    /// Returns how many of this copy's functions have a known length, out of how
+    /// many it has in total, when this image can report the counts.
     ///
-    /// Only an artifact has the diagnostic export; a patch answers `None`, so a
-    /// prologue refusal quotes coverage for artifacts alone.
+    /// A prologue patch can only overwrite a function whose length is known.
+    /// Only an artifact exports these counts; a patch answers `None`, so a
+    /// prologue refusal quotes coverage for artifacts only.
     fn extent_coverage(&self) -> Option<(usize, usize)> {
         match self {
             Self::Artifact(artifact) => artifact.extent_coverage(),
@@ -142,28 +146,45 @@ impl PatchCopy<'_> {
 /// The two operations applied to one copy of the function: install and reset.
 ///
 /// The trait exists so the refusal handling below can be tested. In production
-/// both the copy that accepts a replacement and the copy that refuses it are
-/// loaded images, and a unit test can build neither. [`PatchCopy`] is the only
-/// implementation that ships.
+/// every copy is a loaded image, and a unit test cannot build one that accepts
+/// or refuses a replacement. [`PatchCopy`] is the only implementation that
+/// ships; the tests use a fake one.
 trait RedirectSlot {
-    /// Points this copy's redirect slot at `address`.
+    /// Points this copy's redirect slot at `replacement_address`.
+    ///
+    /// `Ok(false)` means this image has nothing to redirect, which is not a
+    /// failure.
     ///
     /// # Errors
     ///
-    /// Fails when the image cannot be asked, or refuses the replacement.
-    fn install(&self, qualified: &str, address: usize, signature: &str) -> Result<bool, String>;
+    /// Fails when the image cannot take the replacement. The install stops on
+    /// that error instead of skipping the copy; each implementation documents
+    /// which images report which case.
+    fn install(
+        &self,
+        qualified: &str,
+        replacement_address: usize,
+        signature: &str,
+    ) -> Result<bool, String>;
 
     /// Empties this copy's redirect slot, so it runs its own body again.
     ///
     /// # Errors
     ///
-    /// Fails when the image cannot be asked, or refuses the reset.
+    /// Fails when the copy cannot be returned to its own body. The rollback
+    /// stops on that error instead of skipping the copy; [`PatchCopy`] says
+    /// which images report it.
     fn reset(&self, qualified: &str) -> Result<bool, String>;
 }
 
 impl RedirectSlot for PatchCopy<'_> {
-    fn install(&self, qualified: &str, address: usize, signature: &str) -> Result<bool, String> {
-        self.install_plain_function(qualified, address, signature)
+    fn install(
+        &self,
+        qualified: &str,
+        replacement_address: usize,
+        signature: &str,
+    ) -> Result<bool, String> {
+        self.install_plain_function(qualified, replacement_address, signature)
     }
 
     fn reset(&self, qualified: &str) -> Result<bool, String> {
@@ -173,11 +194,11 @@ impl RedirectSlot for PatchCopy<'_> {
 
 /// A patch loaded earlier, which a later patch also has to reach.
 ///
-/// A patch links its own copy of everything its body calls, and those copies go
-/// stale as soon as a callee is patched. This target is what keeps a chain of
-/// hot functions moving: patch a caller of `pill_spline::math::hermite`, then
-/// patch `hermite` itself, and without this the caller's patch keeps running
-/// the `hermite` it was compiled with.
+/// A patch links its own copy of everything its body calls, and those copies
+/// stop matching the code as soon as a callee is patched. This type is what
+/// keeps a chain of hot functions correct: patch a caller of
+/// `pill_spline::math::hermite`, then patch `hermite` itself, and without this
+/// the caller's patch keeps running the `hermite` it was compiled with.
 pub(crate) struct LoadedPatch {
     /// The qualified name of the function this patch replaced. It also labels
     /// the patch in error messages.
@@ -204,41 +225,48 @@ impl LoadedPatch {
     pub(super) fn install_plain_function(
         &self,
         qualified: &str,
-        address: usize,
+        replacement_address: usize,
         signature: &str,
     ) -> Result<bool, String> {
         type InstallFn =
             unsafe extern "C" fn(*const std::ffi::c_char, usize, *const std::ffi::c_char) -> u32;
-        // SAFETY: the export is generated by `pill_hot_resolver!` with exactly
-        // this C ABI signature, so reading it as `InstallFn` is valid.
-        //
         // A missing export is an error, not `Ok(false)`. `Ok(false)` means
         // "asked, and this image does not link the crate", and every caller
         // skips those copies. An image that cannot be asked must not be folded
         // into that answer: its copies would keep running the old code while
         // the log reports the install as complete, so the caller gets an error
         // and falls back to a reload.
-        let install =
-            unsafe { self.library.get::<InstallFn>(PATCH_INSTALL_RESOLVER) }.map_err(|error| {
+        //
+        // SAFETY: the export is generated by `pill_hot_resolver!` with exactly
+        // this C ABI signature, so reading it as `InstallFn` is valid.
+        let install_export = unsafe { self.library.get::<InstallFn>(PATCH_INSTALL_RESOLVER) }
+            .map_err(|error| {
                 format!(
                     "the {} patch exports no {} to install through ({error})",
                     self.function,
                     String::from_utf8_lossy(PATCH_INSTALL_RESOLVER),
                 )
             })?;
-        let Ok(name) = std::ffi::CString::new(qualified) else {
+        let Ok(function_name_c_string) = std::ffi::CString::new(qualified) else {
             return Ok(false);
         };
-        let Ok(signature) = std::ffi::CString::new(signature) else {
+        let Ok(signature_c_string) = std::ffi::CString::new(signature) else {
             return Ok(false);
         };
         // SAFETY: both strings are NUL-terminated and live until the call
-        // returns, and `address` points into an image that is never unloaded.
-        let status = unsafe { install(name.as_ptr(), address, signature.as_ptr()) };
+        // returns, and `replacement_address` points into an image that is never
+        // unloaded.
+        let install_status = unsafe {
+            install_export(
+                function_name_c_string.as_ptr(),
+                replacement_address,
+                signature_c_string.as_ptr(),
+            )
+        };
         // The generated installer returns 0 when it installed the replacement,
         // 1 when this patch does not declare the function, and 2 when the
         // signature no longer matches.
-        match status {
+        match install_status {
             0 => Ok(true),
             1 => Ok(false),
             _ => Err(format!(
@@ -258,12 +286,12 @@ impl LoadedPatch {
     ///
     /// # Errors
     ///
-    /// Fails when the patch exports no reset symbol.
+    /// Fails when the patch exports no reset export.
     pub(super) fn reset_plain_function(&self, qualified: &str) -> Result<bool, String> {
         type ResetFn = unsafe extern "C" fn(*const std::ffi::c_char) -> u32;
         // SAFETY: the export is generated by `pill_hot_resolver!` with exactly
         // this C ABI signature, so reading it as `ResetFn` is valid.
-        let reset =
+        let reset_export =
             unsafe { self.library.get::<ResetFn>(PATCH_RESET_RESOLVER) }.map_err(|error| {
                 format!(
                     "the {} patch exports no {} to reset through ({error})",
@@ -271,12 +299,12 @@ impl LoadedPatch {
                     String::from_utf8_lossy(PATCH_RESET_RESOLVER),
                 )
             })?;
-        let Ok(name) = std::ffi::CString::new(qualified) else {
+        let Ok(function_name_c_string) = std::ffi::CString::new(qualified) else {
             return Ok(false);
         };
-        // SAFETY: the name is NUL-terminated and stays alive until the call
-        // returns.
-        Ok(unsafe { reset(name.as_ptr()) == 0 })
+        // SAFETY: `function_name_c_string` is NUL-terminated and stays alive
+        // until the call returns.
+        Ok(unsafe { reset_export(function_name_c_string.as_ptr()) == 0 })
     }
 
     /// Returns the address and recorded declaration of one function inside this
@@ -291,27 +319,32 @@ impl LoadedPatch {
             unsafe extern "C" fn(*const std::ffi::c_char, *mut *const u8, *mut usize) -> usize;
         // SAFETY: the export is generated by `pill_hot_resolver!` with exactly
         // this C ABI signature, so reading it as `AddressFn` is valid.
-        let resolve: Symbol<AddressFn> =
+        let resolve_export: Symbol<AddressFn> =
             unsafe { self.library.get(PATCH_ADDRESS_RESOLVER) }.ok()?;
-        let name = std::ffi::CString::new(qualified).ok()?;
+        let function_name_c_string = std::ffi::CString::new(qualified).ok()?;
         let mut signature_pointer: *const u8 = std::ptr::null();
         let mut signature_length: usize = 0;
-        // SAFETY: `name` is a NUL-terminated string and both out-parameters
-        // point at writable slots, as the export requires. A patch is never
+        // SAFETY: `function_name_c_string` is NUL-terminated, both
+        // out-parameters point at writable slots, and the patch is never
         // unloaded, so anything it reports stays valid for the process.
-        let address =
-            unsafe { resolve(name.as_ptr(), &mut signature_pointer, &mut signature_length) };
+        let address = unsafe {
+            resolve_export(
+                function_name_c_string.as_ptr(),
+                &mut signature_pointer,
+                &mut signature_length,
+            )
+        };
         if address == 0 {
             return None;
         }
         let signature = if signature_pointer.is_null() {
             None
         } else {
-            // SAFETY: the export wrote a pointer and a length describing a
-            // `&'static str` inside the loaded patch, so those bytes are
-            // readable for that length.
-            let bytes = unsafe { std::slice::from_raw_parts(signature_pointer, signature_length) };
-            Some(String::from_utf8_lossy(bytes).into_owned())
+            // SAFETY: the export wrote a pointer and a length that describe a
+            // `&'static str` inside the never-unloaded patch, so it is readable.
+            let signature_bytes =
+                unsafe { std::slice::from_raw_parts(signature_pointer, signature_length) };
+            Some(String::from_utf8_lossy(signature_bytes).into_owned())
         };
         Some((address, signature))
     }
@@ -321,10 +354,10 @@ impl LoadedPatch {
 /// before the patch.
 ///
 /// The bytes are saved so a rollback can put the function back exactly as the
-/// artifact was built; overwriting code in place has no other way back. A later
-/// rollback writes to the address, not to the artifact name: a reloaded
-/// artifact is a new image, so its old addresses are dropped instead of being
-/// used again.
+/// artifact was built. Overwriting code in place has no other way back. A later
+/// rollback writes to the address, not to the artifact name, because a reloaded
+/// artifact is a new image: its old addresses are dropped instead of being used
+/// again.
 #[derive(Debug, Clone)]
 pub(crate) struct PrologueRestore {
     /// The label of the artifact the patched copy lives in, used in error
@@ -351,7 +384,7 @@ pub(super) fn resolve_in(library: &Library, lookup_name: &str) -> Result<(usize,
 
     // SAFETY: the export is generated by `pill_hot_resolver!` with exactly this
     // C ABI signature, so reading it as `ResolveFn` is valid.
-    let resolve: Symbol<ResolveFn> =
+    let resolve_export: Symbol<ResolveFn> =
         unsafe { library.get(PATCH_RESOLVER_EXPORT) }.map_err(|_| {
             format!(
                 "the patch does not export `{}`",
@@ -359,12 +392,12 @@ pub(super) fn resolve_in(library: &Library, lookup_name: &str) -> Result<(usize,
             )
         })?;
 
-    let encoded = std::ffi::CString::new(lookup_name)
+    let lookup_name_c_string = std::ffi::CString::new(lookup_name)
         .map_err(|_| "the function name contains a NUL byte".to_string())?;
     let mut signature_hash: u64 = 0;
-    // SAFETY: `encoded` is a NUL-terminated string and `signature_hash` is a
+    // SAFETY: `lookup_name_c_string` is NUL-terminated and `signature_hash` is a
     // writable `u64`, as the export requires.
-    let address = unsafe { resolve(encoded.as_ptr(), &mut signature_hash) };
+    let address = unsafe { resolve_export(lookup_name_c_string.as_ptr(), &mut signature_hash) };
 
     if address == 0 {
         return Err(format!("the patch does not define `{lookup_name}`"));
@@ -392,25 +425,24 @@ pub(super) fn resolve_plain_in(
 
     // SAFETY: the export is generated by `pill_hot_resolver!` with exactly this
     // C ABI signature, so reading it as `ResolvePlainFn` is valid.
-    let resolve: Symbol<ResolvePlainFn> =
-        unsafe { library.get(PATCH_PLAIN_EXPORT) }.map_err(|_| {
+    let resolve_export: Symbol<ResolvePlainFn> = unsafe { library.get(PATCH_PLAIN_EXPORT) }
+        .map_err(|_| {
             format!(
                 "the patch does not export `{}`",
                 String::from_utf8_lossy(PATCH_PLAIN_EXPORT)
             )
         })?;
 
-    let encoded = std::ffi::CString::new(lookup_name)
+    let lookup_name_c_string = std::ffi::CString::new(lookup_name)
         .map_err(|_| "the function name contains a NUL byte".to_string())?;
     let mut signature_pointer: *const u8 = std::ptr::null();
     let mut signature_length: usize = 0;
-    // SAFETY: `encoded` is a NUL-terminated string and both out-parameters point
-    // at writable slots, as the export requires. On success the export writes a
-    // pointer into the patch's own static storage, which stays mapped because
-    // patches are never unloaded.
+    // SAFETY: `lookup_name_c_string` is NUL-terminated, both out-parameters
+    // point at writable slots, and the patch's own static storage stays mapped
+    // because patches are never unloaded.
     let address = unsafe {
-        resolve(
-            encoded.as_ptr(),
+        resolve_export(
+            lookup_name_c_string.as_ptr(),
             &mut signature_pointer,
             &mut signature_length,
         )
@@ -424,11 +456,11 @@ pub(super) fn resolve_plain_in(
             "the patch reported no signature for `{lookup_name}`"
         ));
     }
-    // SAFETY: the export wrote a pointer and a length describing a `&'static
-    // str` inside the patch image, which stays loaded, so the bytes are
-    // readable for that length.
-    let signature = unsafe { std::slice::from_raw_parts(signature_pointer, signature_length) };
-    let signature = std::str::from_utf8(signature)
+    // SAFETY: the export wrote a pointer and a length for a `&'static str`
+    // inside the loaded patch, so those bytes are readable for that length.
+    let signature_bytes =
+        unsafe { std::slice::from_raw_parts(signature_pointer, signature_length) };
+    let signature = std::str::from_utf8(signature_bytes)
         .map_err(|_| "the patch reported a signature that is not UTF-8".to_string())?;
     Ok((address, signature.to_string()))
 }
@@ -462,16 +494,16 @@ fn every_loaded_copy<'a>(
 ///
 /// # Errors
 ///
-/// Fails when `reached_labels` is empty, with the message `nothing_reached`
-/// builds.
+/// Fails when `reached_labels` is empty, with the message
+/// `nothing_reached_message` builds.
 fn report_reached_copies(
     reached_labels: &[String],
     function: &str,
-    nothing_reached: impl FnOnce() -> String,
+    nothing_reached_message: impl FnOnce() -> String,
     message: &'static str,
 ) -> Result<(), String> {
     if reached_labels.is_empty() {
-        return Err(nothing_reached());
+        return Err(nothing_reached_message());
     }
     debug!(
         target: telemetry_target::HOT_RELOAD,
@@ -489,9 +521,9 @@ fn report_reached_copies(
 /// only into the module's own DLL would leave that copy running the old code,
 /// which is what would otherwise force a cascading project reload.
 ///
-/// `previous` is what those copies are running now. If one copy refuses, the
-/// copies already redirected are put back on it. `None` means generation zero,
-/// so each copy belongs on its own body.
+/// `previous_install` is what those copies are running now. If one copy
+/// refuses, the copies already redirected are put back on it. `None` means
+/// generation zero, so each copy is put back on its own body.
 ///
 /// # Errors
 ///
@@ -502,12 +534,18 @@ pub(super) fn install_everywhere(
     targets: &[(&str, &NativeLibrary)],
     patches: &[LoadedPatch],
     qualified: &str,
-    address: usize,
+    replacement_address: usize,
     signature: &str,
-    previous: Option<(usize, &str)>,
+    previous_install: Option<(usize, &str)>,
 ) -> Result<usize, String> {
     let copies: Vec<(String, PatchCopy<'_>)> = every_loaded_copy(targets, patches).collect();
-    install_across(&copies, qualified, address, signature, previous)
+    install_across(
+        &copies,
+        qualified,
+        replacement_address,
+        signature,
+        previous_install,
+    )
 }
 
 /// Offers one replacement to every copy in `copies`, and reports how many took
@@ -521,14 +559,14 @@ pub(super) fn install_everywhere(
 fn install_across<C: RedirectSlot>(
     copies: &[(String, C)],
     qualified: &str,
-    address: usize,
+    replacement_address: usize,
     signature: &str,
-    previous: Option<(usize, &str)>,
+    previous_install: Option<(usize, &str)>,
 ) -> Result<usize, String> {
     let mut installed_labels = Vec::new();
     let mut redirected_copies = Vec::new();
     for (label, copy) in copies {
-        match copy.install(qualified, address, signature) {
+        match copy.install(qualified, replacement_address, signature) {
             Ok(true) => {
                 installed_labels.push(label.clone());
                 redirected_copies.push(copy);
@@ -536,16 +574,16 @@ fn install_across<C: RedirectSlot>(
             // Nothing to redirect here: this image does not link the crate, or
             // this patch declares nothing.
             Ok(false) => {}
-            // A refusal is reported, not tolerated: leaving some artifacts
+            // A refusal is reported, not tolerated. Leaving some artifacts
             // patched and others not would be worse than not patching at all,
             // and the caller falls back to a full reload. The copies that
-            // already took the replacement are put back on what they were
-            // running, so a half-finished install leaves no artifact on the new
-            // body while its siblings run the old one, and no copy silently
-            // loses a patch it already had.
+            // already took the replacement go back to what they were running,
+            // so no artifact keeps the new body while its siblings run the old
+            // one, and no copy silently loses a patch it already had.
             Err(detail) => {
                 let unwind_note =
-                    match restore_previous_install(&redirected_copies, qualified, previous) {
+                    match restore_previous_install(&redirected_copies, qualified, previous_install)
+                    {
                         Ok(()) => String::new(),
                         Err(unwind_detail) => {
                             format!("; the partial install could not be unwound: {unwind_detail}")
@@ -588,16 +626,18 @@ fn install_across<C: RedirectSlot>(
 ///
 /// # Errors
 ///
-/// Fails when a copy cannot be redirected again: it no longer exports the
-/// installer, or its own shape changed.
+/// Fails when a copy refuses the redirect: its own shape changed, or a patch no
+/// longer exports the installer.
 fn restore_previous_install<C: RedirectSlot>(
     redirected_copies: &[&C],
     qualified: &str,
-    previous: Option<(usize, &str)>,
+    previous_install: Option<(usize, &str)>,
 ) -> Result<(), String> {
     for copy in redirected_copies {
-        match previous {
-            Some((address, signature)) => copy.install(qualified, address, signature),
+        match previous_install {
+            Some((replacement_address, signature)) => {
+                copy.install(qualified, replacement_address, signature)
+            }
             None => copy.reset(qualified),
         }?;
     }
@@ -610,11 +650,11 @@ fn restore_previous_install<C: RedirectSlot>(
 ///
 /// Fails when the patch exports no address symbol, or reports a null address.
 pub(super) fn resolve_patch_address(library: &Library) -> Result<usize, String> {
-    type AddressFn = unsafe extern "C" fn() -> usize;
+    type PatchAddressFn = unsafe extern "C" fn() -> usize;
     // SAFETY: every prologue patch the host generates exports this symbol with
-    // exactly this C ABI signature, so reading it as `AddressFn` is valid.
-    let resolve: Symbol<AddressFn> =
-        unsafe { library.get(PATCH_ADDRESS_EXPORT) }.map_err(|_| {
+    // exactly this C ABI signature, so reading it as `PatchAddressFn` is valid.
+    let resolve_export: Symbol<PatchAddressFn> = unsafe { library.get(PATCH_ADDRESS_EXPORT) }
+        .map_err(|_| {
             format!(
                 "the patch does not export `{}`",
                 String::from_utf8_lossy(PATCH_ADDRESS_EXPORT)
@@ -622,7 +662,7 @@ pub(super) fn resolve_patch_address(library: &Library) -> Result<usize, String> 
         })?;
     // SAFETY: the export takes no arguments and returns the address of a
     // function inside the patch image, which is never unloaded.
-    let address = unsafe { resolve() };
+    let address = unsafe { resolve_export() };
     if address == 0 {
         return Err("the patch reported a null address".to_string());
     }
@@ -631,32 +671,33 @@ pub(super) fn resolve_patch_address(library: &Library) -> Result<usize, String> 
 
 /// The check one reachable copy must pass before its prologue is overwritten.
 ///
-/// A pure function, so the policy can be pinned by tests without a patch image:
-/// a copy that cannot report a declaration is refused, not exempted, and a copy
-/// whose declaration differs from the edit's is refused with both shapes named.
+/// The function is pure, so tests can pin down the policy without a patch
+/// image. A copy that cannot report a declaration is refused, not exempted, and
+/// a copy whose declaration differs from the edit's is refused with both shapes
+/// named.
 ///
 /// # Errors
 ///
 /// Returns the refusal naming the copy, the function and, for a mismatch, both
 /// declarations.
 fn check_recorded_declaration(
-    label: &str,
+    copy_label: &str,
     qualified: &str,
     recorded_declaration: Option<&str>,
     expected_declaration: &str,
 ) -> Result<(), String> {
-    let Some(recorded_declaration) = recorded_declaration else {
+    let Some(recorded_declaration_text) = recorded_declaration else {
         return Err(format!(
-            "{label}: `{qualified}` carries no recorded declaration, so its shape \
-             cannot be checked before its prologue is overwritten; rebuild {label} \
+            "{copy_label}: `{qualified}` carries no recorded declaration, so its shape \
+             cannot be checked before its prologue is overwritten; rebuild {copy_label} \
              so its build-script inventory records one"
         ));
     };
-    if recorded_declaration != expected_declaration {
+    if recorded_declaration_text != expected_declaration {
         return Err(format!(
-            "{label}: `{qualified}` was built as `{recorded_declaration}` but the edit \
-             declares `{expected_declaration}`; refusing to redirect callers compiled for \
-             the old shape"
+            "{copy_label}: `{qualified}` was built as `{recorded_declaration_text}` but the edit \
+             declares `{expected_declaration}`; refusing to redirect callers compiled for the \
+             old shape"
         ));
     }
     Ok(())
@@ -690,7 +731,7 @@ pub(super) fn prologue_patch_everywhere(
     // untouched. If instead each copy were patched as it was found, the first
     // copy would have to be patched and then unpatched again when a later copy
     // refuses.
-    let mut reachable = Vec::new();
+    let mut reachable_copies = Vec::new();
     for (label, copy) in every_loaded_copy(targets, patches) {
         let Some((address, signature)) = copy.function_address(qualified) else {
             // Nothing to overwrite here: this image does not link the crate, or
@@ -701,26 +742,24 @@ pub(super) fn prologue_patch_everywhere(
         // The gate. Overwriting a function's first bytes does not check what
         // it jumps to, so the declaration has to be checked before the write,
         // against what THIS artifact was built with and not against another
-        // copy. A copy that cannot report a declaration is refused rather than
+        // copy. A copy that cannot report a declaration is refused, not
         // exempted: a missing signature that passed silently is exactly how a
         // stale staged artifact would get patched. Classification should
-        // already have refused a changed signature; this catches it when it
-        // was wrong.
+        // already have refused a changed signature; this catches the case where
+        // it was wrong.
         check_recorded_declaration(&label, qualified, signature.as_deref(), expected_signature)?;
-        reachable.push((label, address, copy));
+        reachable_copies.push((label, address, copy));
     }
 
     // Step 2: write the jumps. A failed write is undone, which is the one case
     // the check above cannot rule out.
-    let mut restores: Vec<PrologueRestore> = Vec::new();
-    for (label, address, copy) in reachable {
-        // SAFETY: `address` came from the artifact's own inventory, so it names
-        // a real function in a library the host keeps mapped; `replacement`
-        // points into a patch image that is never unloaded. No thread is inside
-        // the overwritten bytes, because this runs at the frame boundary on the
-        // frame-loop thread with no system executing.
+    let mut prologue_restores: Vec<PrologueRestore> = Vec::new();
+    for (label, address, copy) in reachable_copies {
+        // SAFETY: `address` names a real function in a library the host keeps
+        // mapped and `replacement` points into a patch image that is never
+        // unloaded; this runs at the frame boundary with no system executing.
         match unsafe { pill_engine::hot_patch::patch_prologue(address, replacement) } {
-            Ok(original) => restores.push(PrologueRestore {
+            Ok(original) => prologue_restores.push(PrologueRestore {
                 artifact: label,
                 address,
                 original,
@@ -739,11 +778,10 @@ pub(super) fn prologue_patch_everywhere(
                     .unwrap_or_default();
                 // Undo every write that already happened, so a failure never
                 // leaves the process half-patched.
-                for restore in restores.iter().rev() {
-                    // SAFETY: the same contract as the write above:
-                    // `restore.address` is the address this function just
-                    // patched, so it still names that function, and
-                    // `restore.original` is exactly the bytes read from it.
+                for restore in prologue_restores.iter().rev() {
+                    // SAFETY: `restore.address` is the address this function
+                    // just patched and `restore.original` is exactly the bytes
+                    // read from it, under the same contract as the write above.
                     let _ = unsafe {
                         pill_engine::hot_patch::restore_prologue(restore.address, &restore.original)
                     };
@@ -752,7 +790,7 @@ pub(super) fn prologue_patch_everywhere(
             }
         }
     }
-    let reached_labels: Vec<String> = restores
+    let reached_labels: Vec<String> = prologue_restores
         .iter()
         .map(|restore| restore.artifact.clone())
         .collect();
@@ -767,7 +805,7 @@ pub(super) fn prologue_patch_everywhere(
         },
         "prologue redirected in every artifact that links it",
     )?;
-    Ok(restores)
+    Ok(prologue_restores)
 }
 
 /// Returns one function to its own body in every image that declares it.
@@ -839,13 +877,13 @@ mod tests {
         fn install(
             &self,
             _qualified: &str,
-            address: usize,
+            replacement_address: usize,
             _signature: &str,
         ) -> Result<bool, String> {
             if self.refuses_replacement {
                 return Err(String::from("`demo::function` changed shape"));
             }
-            self.generation.set(address as u32);
+            self.generation.set(replacement_address as u32);
             Ok(true)
         }
 

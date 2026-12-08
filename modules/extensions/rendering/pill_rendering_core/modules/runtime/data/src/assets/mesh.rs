@@ -138,8 +138,7 @@ impl Mesh {
     /// Decodes a Wavefront OBJ buffer into an indexed, tangent-space mesh.
     ///
     /// The C# bridge hands the host a model file's raw bytes and gets a mesh
-    /// back through this function, and the renderer's asset preview decodes a
-    /// file through it too.
+    /// back through this function.
     ///
     /// # Errors
     ///
@@ -171,11 +170,11 @@ impl Mesh {
         name: impl Into<String>,
         bytes: &[u8],
     ) -> Result<Self, AssetLoadError> {
-        let settings = MeshImportSettings {
+        let import_settings = MeshImportSettings {
             flip_v: false,
             ..MeshImportSettings::default()
         };
-        Self::decode_obj(name.into(), bytes, &settings)
+        Self::decode_obj(name.into(), bytes, &import_settings)
     }
 
     /// Rebuilds every vertex's tangent and bitangent from the triangles and
@@ -193,7 +192,7 @@ impl Mesh {
 
     /// The OBJ decode behind [`Self::from_obj_bytes`] and the metadata import.
     ///
-    /// `settings` says whether the decode flips V and whether it derives
+    /// `import_settings` says whether the decode flips V and whether it derives
     /// tangent space.
     ///
     /// # Errors
@@ -203,7 +202,7 @@ impl Mesh {
     fn decode_obj(
         name: String,
         bytes: &[u8],
-        settings: &MeshImportSettings,
+        import_settings: &MeshImportSettings,
     ) -> Result<Self, AssetLoadError> {
         // Step 1: parse the buffer, ignoring any material libraries it names.
         let mut byte_cursor = std::io::Cursor::new(bytes);
@@ -239,7 +238,7 @@ impl Mesh {
                     let v_coordinate = model_mesh.texcoords[index * 2 + 1];
                     [
                         model_mesh.texcoords[index * 2],
-                        if settings.flip_v {
+                        if import_settings.flip_v {
                             1.0 - v_coordinate
                         } else {
                             v_coordinate
@@ -274,7 +273,7 @@ impl Mesh {
         }
 
         // Step 3: derive tangent space when the settings ask for it.
-        if settings.calculate_tangents {
+        if import_settings.calculate_tangents {
             calculate_tangent_space(&mut vertices, &indices);
         }
         // Step 4: refuse a decode that produced nothing to draw.
@@ -429,14 +428,18 @@ f 1/1 2/2 3/3\n";
         let top_down = Mesh::from_obj_bytes_top_down("t", TRIANGLE_OBJ.as_bytes()).unwrap();
         assert_eq!(flipped.indices, top_down.indices);
         assert_eq!(flipped.vertices.len(), top_down.vertices.len());
-        for (flipped, top_down) in flipped.vertices.iter().zip(&top_down.vertices) {
-            assert_eq!(flipped.position, top_down.position);
+        for (flipped_vertex, top_down_vertex) in flipped.vertices.iter().zip(&top_down.vertices) {
+            assert_eq!(flipped_vertex.position, top_down_vertex.position);
             assert_eq!(
-                flipped.texture_coordinates[0],
-                top_down.texture_coordinates[0]
+                flipped_vertex.texture_coordinates[0],
+                top_down_vertex.texture_coordinates[0]
             );
-            let mirrored = flipped.texture_coordinates[1] + top_down.texture_coordinates[1];
-            assert!((mirrored - 1.0).abs() < 1.0e-6, "{mirrored}");
+            let v_coordinate_sum =
+                flipped_vertex.texture_coordinates[1] + top_down_vertex.texture_coordinates[1];
+            assert!(
+                (v_coordinate_sum - 1.0).abs() < 1.0e-6,
+                "{v_coordinate_sum}"
+            );
         }
     }
 
@@ -463,20 +466,20 @@ f 1/1 2/2 3/3\n";
 
     #[test]
     fn settings_control_the_v_flip_and_the_tangents() {
-        let settings = MeshImportSettings {
+        let import_settings = MeshImportSettings {
             flip_v: false,
             calculate_tangents: false,
         };
-        let mesh = Mesh::import("t", TRIANGLE_OBJ.as_bytes(), &settings).unwrap();
+        let mesh = Mesh::import("t", TRIANGLE_OBJ.as_bytes(), &import_settings).unwrap();
         assert_eq!(mesh.vertices[2].texture_coordinates, [0.0, 1.0]);
         assert!(mesh
             .vertices
             .iter()
             .all(|vertex| vertex.tangent == [0.0; 3]));
 
-        let with_tangents =
+        let mesh_with_tangents =
             Mesh::import("t", TRIANGLE_OBJ.as_bytes(), &MeshImportSettings::default()).unwrap();
-        assert!(with_tangents
+        assert!(mesh_with_tangents
             .vertices
             .iter()
             .any(|vertex| vertex.tangent != [0.0; 3]));
@@ -489,9 +492,10 @@ f 1/1 2/2 3/3\n";
             serde_json::to_string(&MeshImportSettings::default()).unwrap(),
             r#"{"flip_v":true,"calculate_tangents":true}"#
         );
-        let partial: MeshImportSettings = serde_json::from_str(r#"{"flip_v": false}"#).unwrap();
+        let partial_settings: MeshImportSettings =
+            serde_json::from_str(r#"{"flip_v": false}"#).unwrap();
         assert_eq!(
-            partial,
+            partial_settings,
             MeshImportSettings {
                 flip_v: false,
                 calculate_tangents: true

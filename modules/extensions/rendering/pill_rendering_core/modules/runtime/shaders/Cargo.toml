@@ -1,0 +1,32 @@
+[package]
+name = "pill_rendering_shaders"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+# Shader sources shared by both renderers, so neither depends on the other's
+# crate for them; the data crate ships none.
+[lib]
+# Named after the crate, not `lib.rs`, so the debugger's file-name fallback has one candidate.
+path = "src/pill_rendering_shaders.rs"
+# `rlib` only: each renderer compiles it into its own image.
+crate-type = ["rlib"]
+
+[dependencies]
+# The asset store the shader root is declared with, so shaders import by their path.
+pill_engine = { path = "../../../../../../engine/pill_engine" }
+# The `Shader` and `Material` assets the built-in materials are written in.
+pill_rendering = { path = "../data" }
+# The uniform blocks are plain bytes a renderer copies into a buffer.
+bytemuck = { version = "1.4", features = ["derive"] }
+
+[build-dependencies]
+# Turns `res/shaders/**/*.hlsl` into the WGSL the GPU renderer embeds.
+pill_assets = { path = "../../../../../../assets/pill_assets" }
+
+[features]
+# Cooks the shader tree and embeds its stages. On for the GPU renderer and the
+# development host; a device build leaves it off and needs no `slangc`.
+wgsl = []

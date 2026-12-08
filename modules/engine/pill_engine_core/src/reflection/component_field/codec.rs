@@ -17,10 +17,10 @@
 //!
 //! The standard library does not fix the field order of a `Vec` or a `String`
 //! header, so the code measures the offsets once at runtime
-//! (`std_container_offsets`) instead of assuming them. The two places that turn
-//! those words into a memory access explain in a `// SAFETY:` comment why the
-//! access is sound. Rows are native-endian, as the module's row byte convention
-//! states, so the scalar paths are plain `from_ne_bytes`/`to_ne_bytes`.
+//! (`std_container_offsets`) instead of assuming them. The two unsafe blocks
+//! here carry a `// SAFETY:` comment that says why the memory access is sound.
+//! Rows are native-endian, as the module's row byte convention states, so the
+//! scalar paths are plain `from_ne_bytes`/`to_ne_bytes`.
 
 // Standard library
 use std::sync::OnceLock;
@@ -38,8 +38,8 @@ use crate::entity::Entity;
 // Constants
 // =============================================================================
 
-/// The byte size of a handle: its `u32` index and `u32` generation.
-const HANDLE_SIZE: usize = 8;
+/// The byte size of an asset handle: its `u32` index and `u32` generation.
+const ASSET_HANDLE_SIZE: usize = 8;
 
 /// The byte size of an entity reference: the `u64` slot id, the `u32`
 /// generation, and the padding `#[repr(C)]` puts after them.
@@ -52,8 +52,8 @@ const ENTITY_REFERENCE_SIZE: usize = size_of::<Entity>();
 /// The scalar primitives the field vocabulary names.
 ///
 /// There is one entry per tag. The size table, the two codecs and the value
-/// labels all ask this type for the tag instead of repeating the strings, so a
-/// new scalar is added in one place. The derive emits its own tag text and must
+/// labels all ask this type for the tag instead of repeating the strings, so
+/// the tag text lives in one place. The derive emits its own tag text and must
 /// name the same tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScalarKind {
@@ -132,13 +132,14 @@ impl ScalarKind {
             Self::F64 | Self::I64 | Self::U64 => 8,
             Self::I8 | Self::U8 | Self::Bool => 1,
             Self::I16 | Self::U16 => 2,
-            // Pointer-sized: 4 bytes on wasm32, 8 on 64-bit targets.
+            // Pointer-sized: 4 bytes on a 32-bit target such as wasm32, 8 on a
+            // 64-bit target.
             Self::Usize => size_of::<usize>(),
             Self::Isize => size_of::<isize>(),
         }
     }
 
-    /// Append one value, reporting whether it is of this kind.
+    /// Appends one value, reporting whether it is of this kind.
     fn encode(self, field_value: &FieldValue, encoded_bytes: &mut Vec<u8>) -> bool {
         match (self, field_value) {
             (Self::F32, FieldValue::F32(value)) => {
@@ -179,7 +180,8 @@ impl ScalarKind {
         true
     }
 
-    /// Decode one value at `offset`, or `None` when the buffer is too short.
+    /// Decodes one value at `offset`. Returns `None` when the buffer is too
+    /// short.
     fn decode(self, bytes: &[u8], offset: usize) -> Option<FieldValue> {
         fn read_bytes<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
             bytes.get(offset..offset + N)?.try_into().ok()
@@ -220,7 +222,7 @@ pub(super) fn is_scalar_tag(tag: &str) -> bool {
     ScalarKind::from_tag(tag).is_some()
 }
 
-/// Encode one scalar value into `encoded_bytes`, returning whether the tag
+/// Encodes one scalar value into `encoded_bytes`, returning whether the tag
 /// matched.
 pub(super) fn encode_scalar(
     tag: &str,
@@ -230,7 +232,7 @@ pub(super) fn encode_scalar(
     ScalarKind::from_tag(tag).is_some_and(|kind| kind.encode(field_value, encoded_bytes))
 }
 
-/// Decode one scalar from a byte buffer at `offset`.
+/// Decodes one scalar from a byte buffer at `offset`.
 ///
 /// Returns `None` when the tag is not a scalar, or when the buffer ends before
 /// the value does.
@@ -238,9 +240,9 @@ pub(super) fn decode_scalar(bytes: &[u8], offset: usize, tag: &str) -> Option<Fi
     ScalarKind::from_tag(tag)?.decode(bytes, offset)
 }
 
-/// The scalar value of an enum's integer representation that holds
-/// `discriminant`, or `None` when the representation is not an integer scalar
-/// or the discriminant does not fit it.
+/// Returns an enum's integer representation as a scalar value for
+/// `discriminant`. Returns `None` when the representation is not an integer
+/// scalar, or when the discriminant does not fit it.
 pub(super) fn enum_discriminant_value(
     representation: &str,
     discriminant: i64,
@@ -260,10 +262,10 @@ pub(super) fn enum_discriminant_value(
     })
 }
 
-/// The discriminant an integer scalar holds, or `None` for a value that is not
-/// an integer or does not fit an `i64`.
-fn discriminant_of_scalar(value: &FieldValue) -> Option<i64> {
-    match *value {
+/// Returns the discriminant an integer scalar holds. Returns `None` for a value
+/// that is not an integer, or one that does not fit in an `i64`.
+fn discriminant_of_scalar(field_value: &FieldValue) -> Option<i64> {
+    match *field_value {
         FieldValue::I8(value) => Some(i64::from(value)),
         FieldValue::I16(value) => Some(i64::from(value)),
         FieldValue::I32(value) => Some(i64::from(value)),
@@ -289,7 +291,7 @@ fn array_element_size(descriptor: &ComponentFieldDescriptor) -> Option<usize> {
     Some(descriptor.size / descriptor.element_count)
 }
 
-/// Read one machine word out of a row image.
+/// Reads one machine word out of a row image.
 ///
 /// Returns `None` when the image ends before the whole word does.
 fn header_word(bytes: &[u8], byte_offset: usize) -> Option<usize> {
@@ -305,15 +307,21 @@ fn header_word(bytes: &[u8], byte_offset: usize) -> Option<usize> {
 /// header.
 ///
 /// The standard library gives `Vec`, and `String` with it, no `repr(C)`, so the
-/// compiler chooses the field order and it is not pointer-first on this build.
-/// The offsets are measured once from a live value rather than assumed: a
-/// guessed offset would read the length as an address and dereference it, or
-/// read the capacity as the number of elements.
+/// compiler chooses the field order and the code cannot assume which word comes
+/// first. The offsets are measured once from a live value instead of being
+/// guessed: a guessed offset would read the length as an address and
+/// dereference it, or read the capacity as the number of elements.
+///
+/// # Panics
+///
+/// Panics when the string's pointer or its length is not found among the three
+/// header words, or when both land on the same word. Either means the `String`
+/// layout differs from the one this file reads.
 fn std_container_offsets() -> (usize, usize) {
     static HEADER_OFFSETS: OnceLock<(usize, usize)> = OnceLock::new();
     *HEADER_OFFSETS.get_or_init(|| {
-        // The pointer, the capacity and the length are all different values,
-        // so each word can be identified: the string holds 12 bytes in a
+        // The pointer, the capacity and the length all differ here, so a word
+        // can be matched to the value it holds. This string holds 12 bytes in a
         // 64-byte allocation.
         let mut text = String::with_capacity(64);
         text.push_str("header probe");
@@ -339,6 +347,11 @@ fn std_container_offsets() -> (usize, usize) {
 
 /// The three header words of a `String`, in the order the compiler laid them
 /// out.
+///
+/// # Panics
+///
+/// Panics when a `String` is not exactly three machine words wide, which is the
+/// header size the field layer reads.
 fn header_words_of(text: &String) -> [usize; 3] {
     assert_eq!(
         size_of::<String>(),
@@ -351,7 +364,7 @@ fn header_words_of(text: &String) -> [usize; 3] {
     unsafe { std::mem::transmute_copy(text) }
 }
 
-/// Read the `(pointer, length)` header of a std heap container field.
+/// Reads the `(pointer, length)` header of a std heap container field.
 ///
 /// `vec:` and `string` tags reach here, and only from a row copied out of a
 /// live column. Fixed-array fields do not: their elements are read one by one,
@@ -363,7 +376,7 @@ fn container_header(bytes: &[u8], offset: usize) -> Option<(*const u8, usize)> {
     Some((pointer, length))
 }
 
-/// Read the `(pointer, length)` header of an engine-owned native buffer field.
+/// Reads the `(pointer, length)` header of an engine-owned native buffer field.
 ///
 /// `DynamicBuffer` fixes the word order with `repr(C)`, and the C# mirror reads
 /// the same three words straight out of the row. Unlike [`container_header`],
@@ -374,18 +387,18 @@ fn native_buffer_header(bytes: &[u8], offset: usize) -> Option<(*const u8, usize
     Some((pointer, length))
 }
 
-/// Decode one field (scalar, whole array, heap container, or opaque) from a
-/// row image.
+/// Decodes one field from a row image: a scalar, a handle, an entity reference,
+/// an enum, a whole array, a heap container, or opaque bytes.
 pub(super) fn decode_field(bytes: &[u8], descriptor: &ComponentFieldDescriptor) -> FieldValue {
-    // Heap-owning containers are reported, not copied out: a `vec:` or
-    // `dynbuf:` field becomes its element count, and a `string` field becomes
-    // its text. All three are read-only here; a write goes through the field's
-    // generated accessors, which edit the live buffer in place.
+    // Heap-backed containers are not copied out. A `vec:` or `dynbuf:` field
+    // comes back as its element count, and a `string` field comes back as its
+    // text. All three are read-only here. To write one, use the accessors the
+    // derive generates for that field: they edit the live buffer in place.
     //
-    // A `vec:` field and a `dynbuf:` field store their length at different
-    // offsets: `vec:` is a std `Vec`, whose word order the compiler chooses
-    // (see [`std_container_offsets`]), and `dynbuf:` is a `DynamicBuffer`,
-    // whose `repr(C)` order the engine owns.
+    // A `vec:` field and a `dynbuf:` field keep their length in different
+    // words. `vec:` is a std `Vec`, whose word order the compiler chooses (see
+    // [`std_container_offsets`]); `dynbuf:` is a `DynamicBuffer`, whose
+    // `repr(C)` order the engine owns.
     if let Some(element_tag) = descriptor.type_tag.strip_prefix("vec:") {
         let element_count = container_header(bytes, descriptor.offset)
             .map(|(_, length)| length)
@@ -411,10 +424,9 @@ pub(super) fn decode_field(bytes: &[u8], descriptor: &ComponentFieldDescriptor) 
             // live `String` holds, is refused here because `from_raw_parts`
             // requires a non-null pointer.
             Some((pointer, length)) if !pointer.is_null() => {
-                // SAFETY: the header came from a `String` in a row copied out
-                // of a live component column, so the buffer it points at is
-                // allocated, holds this many initialized bytes, and is not
-                // mutated during this shared borrow.
+                // SAFETY: this header came from a `String` in a row copied out
+                // of a live column, so the buffer holds this many initialized
+                // bytes and nothing mutates it during this shared borrow.
                 let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
                 String::from_utf8_lossy(slice).into_owned()
             }
@@ -448,12 +460,13 @@ pub(super) fn decode_field(bytes: &[u8], descriptor: &ComponentFieldDescriptor) 
     FieldValue::Array(elements)
 }
 
-/// Decode one value of a tag from a row image.
+/// Decodes one value of a tag from a row image.
 ///
-/// A scalar tag decodes its scalar. A handle tag of [`HANDLE_SIZE`] bytes
+/// A scalar tag decodes its scalar. A handle tag of [`ASSET_HANDLE_SIZE`] bytes
 /// decodes an asset reference, and an entity tag of [`ENTITY_REFERENCE_SIZE`]
-/// bytes decodes an entity reference. Any other tag is copied as an opaque
-/// payload of `field_size` bytes.
+/// bytes decodes an entity reference. An enum tag decodes its integer
+/// representation and reports that number, even when no variant declares it.
+/// Any other tag is copied as an opaque payload of `field_size` bytes.
 ///
 /// `type_tag` is `'static` because every tag an `Opaque` value can carry comes
 /// from a registered field layout (compile-time static data or a `Box::leak`ed
@@ -467,9 +480,10 @@ fn decode_tagged(
     if let Some(value) = decode_scalar(bytes, offset, type_tag) {
         return value;
     }
-    // A handle is two `u32`s. The asset type comes from the world's record of
-    // the field, which the caller that knows the component fills in.
-    if is_handle_tag(type_tag) && field_size == HANDLE_SIZE {
+    // A handle is two `u32`s: an index and then a generation. The asset type is
+    // not in the row; the caller that knows the component adds it from the
+    // world's record of the field.
+    if is_handle_tag(type_tag) && field_size == ASSET_HANDLE_SIZE {
         let index = decode_scalar(bytes, offset, "u32");
         let generation = decode_scalar(bytes, offset + 4, "u32");
         if let (Some(FieldValue::U32(index)), Some(FieldValue::U32(generation))) =
@@ -482,8 +496,9 @@ fn decode_tagged(
             };
         }
     }
-    // An entity reference is a slot id and then a generation, in the handle's
-    // `#[repr(C)]` order. The trailing padding is not read.
+    // An entity reference is a slot id and then a generation, which is the
+    // field order `#[repr(C)]` gives `Entity`. The trailing padding is not
+    // read.
     if is_entity_tag(type_tag) && field_size == ENTITY_REFERENCE_SIZE {
         let id = decode_scalar(bytes, offset, "u64");
         let generation = decode_scalar(bytes, offset + 8, "u32");
@@ -491,9 +506,9 @@ fn decode_tagged(
             return FieldValue::Entity { id, generation };
         }
     }
-    // An enum field is its representation's integer. The value is reported
-    // as read even when no variant declares it, so a reader can show what
-    // the row holds.
+    // An enum field is its representation's integer. The number is reported
+    // even when no variant declares it, so a reader can show what the row
+    // holds.
     if let Some(enum_tag) = parse_enum_tag(type_tag) {
         if scalar_size(enum_tag.representation) == Some(field_size) {
             if let Some(discriminant) = decode_scalar(bytes, offset, enum_tag.representation)
@@ -517,16 +532,25 @@ fn decode_tagged(
     }
 }
 
-/// Encode one field value into the bytes a row write should carry.
+/// Encodes one field value into the bytes a row write should carry.
+///
+/// `field_name` is copied into the error a refused write returns, so the
+/// caller can show which field it was.
 ///
 /// # Errors
 ///
-/// Returns [`ComponentFieldError::UnsupportedField`] for a heap-backed
-/// container, for a tag outside the editable vocabulary, or for a fixed array
-/// whose elements are not scalars. Returns
-/// [`ComponentFieldError::TypeMismatch`] when the value does not match the
-/// field's tag, and [`ComponentFieldError::ArrayLengthMismatch`] when an array
-/// value has a different number of elements than the descriptor declares.
+/// Returns [`ComponentFieldError::UnsupportedField`] for these refusals:
+///
+/// - a heap-backed container, whose buffer is only writable through the
+///   field's own accessors;
+/// - a tag outside the editable vocabulary, or a fixed array whose elements
+///   are not scalar primitives;
+/// - an enum field whose tag cannot be read, or whose value is not one of the
+///   enum's variants.
+///
+/// Returns [`ComponentFieldError::TypeMismatch`] when the value does not match
+/// the field's tag, and [`ComponentFieldError::ArrayLengthMismatch`] when an
+/// array value has a different number of elements than the descriptor declares.
 pub(super) fn encode_field_write(
     descriptor: &ComponentFieldDescriptor,
     field_name: &str,
@@ -536,9 +560,9 @@ pub(super) fn encode_field_write(
     // A heap-backed container is never writable through the generic path. Its
     // buffer is reached through the field's accessors, which edit the live
     // container in place instead of replacing it, so an editor holding a stale
-    // image cannot overwrite the real value here. `is_container_tag` is the
-    // crate's only test for a heap-backed field, so a container tag added there
-    // is refused here too.
+    // copy cannot overwrite the real value here. `is_container_tag` decides
+    // which tags are heap-backed, so a container tag added there is refused
+    // here too.
     if is_container_tag(type_tag) {
         return Err(ComponentFieldError::UnsupportedField {
             field: field_name.to_string(),
@@ -548,8 +572,9 @@ pub(super) fn encode_field_write(
     // A captured payload is written back byte for byte when its tag and its
     // size still match the field. A restore relies on this: the editor
     // re-creating a destroyed entity, or re-attaching a removed component,
-    // hands back the bytes an earlier read produced. Any other value goes
-    // through the editable rules below.
+    // hands back the bytes an earlier read produced. A payload whose tag or
+    // size does not match is refused, and every other kind of value goes
+    // through the checks below.
     if let FieldValue::Opaque {
         type_tag: captured_type_tag,
         bytes,
@@ -575,14 +600,14 @@ pub(super) fn encode_field_write(
         index, generation, ..
     } = field_value
     {
-        if !is_handle_tag(type_tag) || descriptor.size != HANDLE_SIZE {
+        if !is_handle_tag(type_tag) || descriptor.size != ASSET_HANDLE_SIZE {
             return Err(ComponentFieldError::TypeMismatch {
                 field: field_name.to_string(),
                 expected: type_tag,
                 found: field_value.variant_tag(),
             });
         }
-        let mut encoded_bytes = Vec::with_capacity(HANDLE_SIZE);
+        let mut encoded_bytes = Vec::with_capacity(ASSET_HANDLE_SIZE);
         encode_scalar("u32", &FieldValue::U32(*index), &mut encoded_bytes);
         encode_scalar("u32", &FieldValue::U32(*generation), &mut encoded_bytes);
         return Ok(FieldWrite {
@@ -599,8 +624,8 @@ pub(super) fn encode_field_write(
         });
     }
     // An entity reference takes an entity value. The row gets the slot id, then
-    // the generation, then zeros for the padding a `#[repr(C)]` handle leaves
-    // after them, so no row byte carries a stale value.
+    // the generation, then zeros for the padding `#[repr(C)]` inserts after
+    // them, so no row byte carries a stale value.
     if is_entity_tag(type_tag) {
         let FieldValue::Entity { id, generation } = field_value else {
             return Err(ComponentFieldError::TypeMismatch {
@@ -625,9 +650,9 @@ pub(super) fn encode_field_write(
             bytes: encoded_bytes,
         });
     }
-    // An enum field takes an enum value carrying the field's own tag, and only
-    // a discriminant one of its variants declares: any other integer in a Rust
-    // enum's bytes is undefined behaviour for the code that reads it.
+    // An enum field takes an enum value that carries the field's own tag, and
+    // only a discriminant that one of its variants declares. Any other integer
+    // in a Rust enum's bytes is undefined behaviour for the code that reads it.
     if is_enum_tag(type_tag) {
         let type_mismatch = || ComponentFieldError::TypeMismatch {
             field: field_name.to_string(),
@@ -679,7 +704,7 @@ pub(super) fn encode_field_write(
         });
     }
     if let Some(inner_tag) = type_tag.strip_prefix("array:") {
-        let FieldValue::Array(values) = field_value else {
+        let FieldValue::Array(element_values) = field_value else {
             return Err(ComponentFieldError::TypeMismatch {
                 field: field_name.to_string(),
                 expected: type_tag,
@@ -692,15 +717,15 @@ pub(super) fn encode_field_write(
                 reason: "array elements are not scalar primitives",
             });
         }
-        if values.len() != descriptor.element_count {
+        if element_values.len() != descriptor.element_count {
             return Err(ComponentFieldError::ArrayLengthMismatch {
                 field: field_name.to_string(),
                 expected: descriptor.element_count,
-                found: values.len(),
+                found: element_values.len(),
             });
         }
         let mut encoded_bytes = Vec::with_capacity(descriptor.size);
-        for element in values {
+        for element in element_values {
             if !encode_scalar(inner_tag, element, &mut encoded_bytes) {
                 return Err(ComponentFieldError::TypeMismatch {
                     field: field_name.to_string(),

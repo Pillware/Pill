@@ -12,11 +12,10 @@
 //!
 //! # Design
 //!
-//! The bridge owns everything needed to run C#: hosting .NET, the ABI,
-//! components, systems and the reload poll. A C# shipping bundle links the
-//! bridge without this crate. This module holds only what exists while
-//! developing: the generated mirrors and the compiler. The whole module is
-//! `hot_reload` only.
+//! The bridge owns everything a C# project needs at runtime: hosting .NET,
+//! the ABI, components, systems and the reload poll. A shipped C# bundle
+//! links the bridge without this crate. What is left here runs only during
+//! development: the generated mirrors and the in-process compiler.
 
 // Standard library
 use std::path::Path;
@@ -32,6 +31,10 @@ use pill_engine::Engine;
 // Current crate
 use crate::watchers::SourceTrigger;
 
+// =============================================================================
+// Module Declarations
+// =============================================================================
+
 /// Host-side generation of a module's `<module>_Components.g.cs` mirror file.
 mod codegen;
 /// In-process Roslyn compilation of the C# project, which replaces MSBuild on
@@ -40,6 +43,9 @@ mod fast_compile;
 /// The C# members, object classes, enums and resource markers generated from
 /// a module's mirror descriptors.
 mod mirror_codegen;
+/// The C# spelling of each Rust primitive tag, shared by both generated
+/// surfaces.
+mod mirror_vocabulary;
 
 // =============================================================================
 // Re-exports
@@ -52,11 +58,12 @@ pub(crate) use pill_csharp_bridge::{
 };
 
 /// Generates a module's `<module>_Components.g.cs` mirror file from the surface
-/// it exposes to managed code.
+/// it exposes to managed code. Returns whether the file on disk changed, so the
+/// caller rebuilds the C# project only when C# can see something different.
 pub(crate) use codegen::generate_module_components_csharp;
 /// What one in-process compile attempt produced.
 pub(crate) use fast_compile::FastCompileOutcome;
-/// The in-process Roslyn compiler, shared with the build thread and with the
+/// The in-process Roslyn compiler. A clone goes to the build thread and to the
 /// synchronous fallback build.
 pub(crate) use fast_compile::FastCompiler;
 
@@ -68,14 +75,14 @@ pub(crate) use fast_compile::FastCompiler;
 /// and the in-process compiler that rebuilds its assembly.
 pub(crate) struct CSharpProject {
     /// The managed runtime running the project's systems.
-    runtime: CSharpRuntime,
-    /// The in-process Roslyn compiler, when one could be loaded.
+    managed_runtime: CSharpRuntime,
+    /// The in-process Roslyn compiler, when the fast path could be set up.
     ///
-    /// `None` leaves every reload on the ordinary `dotnet build` path, the
-    /// fallback when the compiler cannot be built or loaded. It is shared
-    /// behind an `Arc` because a reload hands a clone to a build thread. Its
-    /// own state is a set of export addresses and paths, so sharing it is
-    /// safe.
+    /// `None` leaves every reload on the ordinary `dotnet build` path. That
+    /// happens when the compiler cannot be built or loaded, and when the
+    /// project has no captured command line to replay. The compiler is shared
+    /// behind an `Arc` because a reload hands a clone to a build thread, and
+    /// sharing is safe because it holds only export addresses and paths.
     fast_compiler: Option<Arc<fast_compile::FastCompiler>>,
     /// The assembly build running on its own thread, when one is.
     ///
@@ -96,16 +103,17 @@ pub(crate) struct CSharpProject {
 
 impl CSharpProject {
     /// Starts the project through the bridge and loads the in-process compiler
-    /// into the same .NET runtime as soon as it is running.
+    /// into the same .NET runtime.
     ///
-    /// The compiler is loaded before the project starts, not after, so its
-    /// background warmup runs during startup; see [`CSharpRuntime::start`].
+    /// The compiler is loaded before the project starts, so its warmup runs
+    /// during startup rather than on the developer's first edit; see
+    /// [`CSharpRuntime::start`].
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`CSharpRuntime::start`]. A compiler that
-    /// cannot be built or loaded is not an error: the failure is logged once,
-    /// and reloads run a full `dotnet build`.
+    /// cannot be built or loaded is not an error: it is logged as a warning,
+    /// and every reload then runs a full `dotnet build`.
     pub(crate) fn start(
         engine: &mut Engine,
         workspace_root: &Path,
@@ -113,8 +121,10 @@ impl CSharpProject {
         module_exposed_components: &[ModuleExposedComponent],
         mirror_methods: &[ResolvedMirrorMethod],
     ) -> Result<Self, CSharpError> {
+        // Step 1: Start the runtime, and build and load the compiler from the
+        // callback it runs once .NET is up.
         let mut fast_compiler = None;
-        let runtime = CSharpRuntime::start(
+        let managed_runtime = CSharpRuntime::start(
             engine,
             workspace_root,
             module_config,
@@ -126,53 +136,58 @@ impl CSharpProject {
                         .map(Arc::new);
             },
         )?;
+        // Step 2: Assemble the project once the runtime is up, with no build in
+        // flight and no reload timing armed yet.
         Ok(Self {
-            runtime,
+            managed_runtime,
             fast_compiler,
             assembly_build: None,
             reload_timing: None,
         })
     }
 
-    /// Asks the managed loader whether it can swap in a rebuilt assembly; see
+    /// Asks the managed loader whether it can swap in a rebuilt assembly.
+    ///
+    /// The returned status is one of the bridge's `POLL_*` values; see
     /// [`CSharpRuntime::poll_reload`].
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`CSharpRuntime::poll_reload`].
     pub(crate) fn poll_reload(&mut self, engine: &mut Engine) -> Result<u8, CSharpError> {
-        self.runtime.poll_reload(engine)
+        self.managed_runtime.poll_reload(engine)
     }
 
     /// Arms reload timing for the reload this signal starts.
     ///
-    /// `trigger` is the project watcher's record of the save that fired the
-    /// signal. `None` means the pipeline queued the reload itself, for example
-    /// because a module swap changed the mirror surface. That case times from
-    /// now and reports no detection delay, because there is no file save to
-    /// measure it from.
-    pub(crate) fn arm_reload_timing(&mut self, trigger: Option<SourceTrigger>) {
+    /// `source_trigger` is the project watcher's record of the save that fired
+    /// the signal. `None` means the pipeline queued the reload itself, for
+    /// example because a module swap changed the mirror surface. That case
+    /// times from now and stores `NaN` as the detection delay, because there is
+    /// no file save to measure it from.
+    pub(crate) fn arm_reload_timing(&mut self, source_trigger: Option<SourceTrigger>) {
         self.reload_timing = Some(ManagedReloadTiming {
-            detected_at: trigger.map_or_else(Instant::now, |trigger| trigger.fired_at),
-            detection_delay_ms: trigger.map_or(f64::NAN, |trigger| trigger.detection_delay_ms),
-            triggered_at: Instant::now(),
+            detected_at: source_trigger.map_or_else(Instant::now, |trigger| trigger.fired_at),
+            detection_delay_ms: source_trigger
+                .map_or(f64::NAN, |trigger| trigger.detection_delay_ms),
+            consumed_at: Instant::now(),
             rebuilt_assembly: None,
         });
     }
 
     /// Records that an assembly rebuild finished at `finished_at`.
     ///
-    /// The build worker reports the instant it finished, so a build that ran
-    /// between two frames still times the swap from its own end instead of the
-    /// wait before the frame collected it.
+    /// The instant comes from the build worker's report, so a build that ran
+    /// between two frames still times the swap from its own end rather than
+    /// from the moment the frame collected the result.
     pub(crate) fn record_assembly_rebuilt_at(&mut self, finished_at: Instant) {
-        if let Some(timing) = &mut self.reload_timing {
-            timing.rebuilt_assembly = Some(RebuiltAssembly { finished_at });
+        if let Some(reload_timing) = &mut self.reload_timing {
+            reload_timing.rebuilt_assembly = Some(RebuiltAssembly { finished_at });
         }
     }
 
     /// Returns a handle to the in-process compiler for one build, or `None`
-    /// when no compiler is loaded; that build then runs the full `dotnet build`
+    /// when no compiler is loaded. That build then runs the full `dotnet build`
     /// fallback.
     pub(crate) fn compiler_handle(&self) -> Option<Arc<fast_compile::FastCompiler>> {
         self.fast_compiler.clone()
@@ -180,10 +195,14 @@ impl CSharpProject {
 
     /// Stores a build that a worker thread has just started, so the frame loop
     /// can collect its report and complete the reload.
-    pub(crate) fn track_build(&mut self, receiver: Receiver<BuildReport>, thread: JoinHandle<()>) {
+    pub(crate) fn track_build(
+        &mut self,
+        report_receiver: Receiver<BuildReport>,
+        worker_thread: JoinHandle<()>,
+    ) {
         self.assembly_build = Some(InFlightAssemblyBuild {
-            receiver,
-            thread: Some(thread),
+            report_receiver,
+            worker_thread: Some(worker_thread),
         });
     }
 
@@ -199,18 +218,18 @@ impl CSharpProject {
     /// [`BuildCollection::Died`], so the caller can fall back to building on
     /// the frame thread.
     pub(crate) fn collect_build(&mut self) -> BuildCollection {
-        let Some(in_flight) = self.assembly_build.as_mut() else {
+        let Some(in_flight_build) = self.assembly_build.as_mut() else {
             return BuildCollection::Pending;
         };
-        match in_flight.receiver.try_recv() {
+        match in_flight_build.report_receiver.try_recv() {
             Ok(report) => {
-                in_flight.join();
+                in_flight_build.join();
                 self.assembly_build = None;
                 BuildCollection::Finished(report)
             }
             Err(TryRecvError::Empty) => BuildCollection::Pending,
             Err(TryRecvError::Disconnected) => {
-                in_flight.join();
+                in_flight_build.join();
                 self.assembly_build = None;
                 BuildCollection::Died
             }
@@ -218,11 +237,12 @@ impl CSharpProject {
     }
 
     /// Tells the managed loader that the in-process compiler has already
-    /// written a complete assembly. The loader's next poll can then skip its
-    /// debounce (the wait for the file to stop changing); see
-    /// [`CSharpRuntime::notify_assembly_replaced`].
+    /// written a complete assembly.
+    ///
+    /// The loader's next poll can then skip its debounce (the wait that lets a
+    /// half-copied file finish); see [`CSharpRuntime::notify_assembly_replaced`].
     pub(crate) fn notify_assembly_replaced(&mut self) {
-        self.runtime.notify_assembly_replaced();
+        self.managed_runtime.notify_assembly_replaced();
     }
 
     /// Drops an armed timing whose reload produced no swap.
@@ -240,25 +260,29 @@ impl CSharpProject {
     /// such as the loader picking up an assembly this host did not time,
     /// reports `NaN` for the build phase rather than a made-up number.
     pub(crate) fn finish_reload_timing(&mut self) -> Option<ManagedReloadSummary> {
-        let timing = self.reload_timing.take()?;
+        let reload_timing = self.reload_timing.take()?;
         let swapped_at = Instant::now();
-        let queue_ms = milliseconds(timing.triggered_at.duration_since(timing.detected_at));
-        let (build_ms, swap_ms) = match timing.rebuilt_assembly {
+        let queue_ms = milliseconds(
+            reload_timing
+                .consumed_at
+                .duration_since(reload_timing.detected_at),
+        );
+        let (build_ms, swap_ms) = match reload_timing.rebuilt_assembly {
             Some(rebuilt_assembly) => (
                 milliseconds(
                     rebuilt_assembly
                         .finished_at
-                        .duration_since(timing.triggered_at),
+                        .duration_since(reload_timing.consumed_at),
                 ),
                 milliseconds(swapped_at.duration_since(rebuilt_assembly.finished_at)),
             ),
             None => (
                 f64::NAN,
-                milliseconds(swapped_at.duration_since(timing.triggered_at)),
+                milliseconds(swapped_at.duration_since(reload_timing.consumed_at)),
             ),
         };
         Some(ManagedReloadSummary {
-            detect_ms: timing.detection_delay_ms,
+            detect_ms: reload_timing.detection_delay_ms,
             queue_ms,
             build_ms,
             swap_ms,
@@ -275,16 +299,17 @@ struct ManagedReloadTiming {
     /// Instant the project watcher fired the signal this reload came from.
     detected_at: Instant,
     /// How long the save waited before the watcher fired the signal, the
-    /// debounce wait included; `NaN` when there is no trigger to measure from.
-    /// A trigger also carries `NaN` when no file timestamp could be read.
+    /// debounce wait included. `NaN` when there is no trigger to measure from,
+    /// and also when the trigger has no usable timestamp: none could be read,
+    /// or the file's time was later than the clock.
     detection_delay_ms: f64,
     /// Instant the frame loop consumed the signal and armed this timing.
-    triggered_at: Instant,
+    consumed_at: Instant,
     /// The rebuilt assembly, once a build recorded it.
     rebuilt_assembly: Option<RebuiltAssembly>,
 }
 
-/// A finished assembly rebuild: when it was ready.
+/// A finished assembly rebuild, holding when it was ready.
 struct RebuiltAssembly {
     /// Instant the rebuild returned.
     finished_at: Instant,
@@ -292,32 +317,33 @@ struct RebuiltAssembly {
 
 /// A finished managed reload, broken down by phase, in milliseconds.
 pub(crate) struct ManagedReloadSummary {
-    /// Save to signal, the debounce wait included; `NaN` when the watcher
+    /// Save to signal, the debounce wait included. `NaN` when the watcher
     /// could not measure it.
     pub(crate) detect_ms: f64,
-    /// Signal to the frame loop consuming it.
+    /// The wait from the signal to the frame loop consuming it.
     pub(crate) queue_ms: f64,
-    /// Consume to rebuilt assembly; `NaN` when no build was recorded.
+    /// Consume to the rebuilt assembly. `NaN` when no build was recorded.
     pub(crate) build_ms: f64,
-    /// Rebuilt assembly to the loader's swap; measured from the signal when no
-    /// build was recorded.
+    /// The rebuilt assembly to the loader's swap. Measured from the signal when
+    /// no build was recorded.
     pub(crate) swap_ms: f64,
 }
 
 impl ManagedReloadSummary {
     /// The report's `stage` phase: the watcher's debounce plus the wait for the
-    /// frame loop, which is everything that precedes the build here.
+    /// frame loop. Together they are everything before the build.
     ///
-    /// The native report's `stage` is everything before its cargo build, so
-    /// adding the two waits is the honest mapping rather than two phases the
-    /// shared grammar has no name for. A `NaN` detect contributes nothing.
+    /// The native report's `stage` covers everything before its cargo build, so
+    /// adding the two waits reports the same thing for a managed reload, rather
+    /// than two phases the shared report has no column for. A `NaN` detect
+    /// counts as zero.
     pub(crate) fn stage_ms(&self) -> f64 {
-        let detect_ms = if self.detect_ms.is_finite() {
+        let detect_ms_or_zero = if self.detect_ms.is_finite() {
             self.detect_ms
         } else {
             0.0
         };
-        detect_ms + self.queue_ms
+        detect_ms_or_zero + self.queue_ms
     }
 }
 
@@ -333,17 +359,17 @@ impl ManagedReloadSummary {
 /// runtime that owns them was dropped.
 struct InFlightAssemblyBuild {
     /// The build's report, once the worker has one.
-    receiver: Receiver<BuildReport>,
+    report_receiver: Receiver<BuildReport>,
     /// The worker thread, waited for by [`Self::join`] or on drop.
-    thread: Option<JoinHandle<()>>,
+    worker_thread: Option<JoinHandle<()>>,
 }
 
 impl InFlightAssemblyBuild {
     /// Waits for the worker thread to end. Returns at once when it already
     /// finished, which is the case whenever a report was received.
     fn join(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let Some(worker_thread) = self.worker_thread.take() {
+            let _ = worker_thread.join();
         }
     }
 }
@@ -361,13 +387,13 @@ pub(crate) enum BuildOutcome {
         /// How long the compile took, for the reload log.
         milliseconds: f64,
     },
-    /// The project does not compile; the diagnostics say why.
+    /// The project does not compile. The diagnostics say why.
     Failed {
         /// Compiler and analyzer errors, already formatted the way csc prints them.
         diagnostics: String,
     },
     /// The in-process compiler could not handle the reload, or was never
-    /// loaded, so the full `dotnet build` ran instead; `Err` carries that
+    /// loaded, so the full `dotnet build` ran instead. `Err` carries that
     /// build's error text.
     Full(Result<(), String>),
 }
@@ -387,8 +413,8 @@ pub(crate) struct BuildReport {
 pub(crate) enum BuildCollection {
     /// No report was available: a build is still running, or none was started.
     Pending,
-    /// The worker stopped without a report; the caller falls back to building
-    /// on the frame thread.
+    /// The worker stopped without a report. The caller then falls back to
+    /// building on the frame thread.
     Died,
     /// The build finished; the report carries what it produced.
     Finished(BuildReport),

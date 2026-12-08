@@ -9,9 +9,9 @@
 //!   buffer, so reordering the slots would leave the packed buffer disagreeing
 //!   with the shader's own declarations.
 //! - Offer both ways in: [`ShaderBuilder::with_vertex_source`] and
-//!   [`ShaderBuilder::with_fragment_source`] name files to read when the shader
-//!   is built, and [`ShaderBuilder::with_wgsl`] takes both stages already in
-//!   memory.
+//!   [`ShaderBuilder::with_fragment_source`] name the source each stage reads
+//!   when the shader is built, and [`ShaderBuilder::with_wgsl`] takes both
+//!   stages already in memory.
 //!
 //! # Design
 //!
@@ -100,9 +100,9 @@ impl ShaderParameterSlot {
 ///
 /// A depth buffer is not an asset - no file decodes to one - so it is not a
 /// [`TextureType`], which is the texel layout a texture asset carries. A slot
-/// names both kinds because a shader can bind either, and the kind decides the
-/// binding wgpu accepts: a depth texture cannot be bound where a filterable
-/// colour texture is expected.
+/// names both kinds because a shader can bind either. The kind also decides
+/// the binding wgpu accepts: a depth texture cannot be bound where a
+/// filterable colour texture is expected.
 ///
 /// Serialized by variant name, so a `.hlsl.meta` writes `"type": "Color"` or
 /// `"type": "Depth"`, and renaming a variant changes that file format.
@@ -247,9 +247,10 @@ impl Shader {
     /// Starts a shader with its name and returns the builder that collects the
     /// rest.
     ///
-    /// [`RenderPass::new`](crate::RenderPass::new) starts a pass the same way:
-    /// the name comes first, then the parts, and [`ShaderBuilder::build`] reads
-    /// the sources and hands the asset back.
+    /// [`RenderPass::new`](crate::RenderPass::new) also takes the name first and
+    /// lets the parts follow through `with_*` calls. A shader goes one step
+    /// further: [`ShaderBuilder::build`] reads the stages and hands the asset
+    /// back, because reading them is the step that can fail.
     // `clippy::new_ret_no_self`: the chain returns the builder, not the shader,
     // because reading the sources is the one step that can fail.
     #[allow(clippy::new_ret_no_self)]
@@ -312,11 +313,11 @@ impl ShaderBuilder {
 
     /// Sets both WGSL stages from text already in hand.
     ///
-    /// For stages that are not files: `include_str!` gives a `&'static str`,
-    /// and a C# project can pass the text it holds, because the builder is
-    /// mirrored to C#. Nothing is resolved or read, so [`Self::build`] already
-    /// has both stages, where [`Self::with_vertex_source`] holds a path that
-    /// may turn out not to exist.
+    /// Use it for a stage that is not a file: `include_str!` gives a
+    /// `&'static str`, and a C# project can pass the text it holds because the
+    /// builder is mirrored to C#. Nothing is resolved or read, so [`Self::build`]
+    /// already has both stages. By contrast, [`Self::with_vertex_source`] can
+    /// hold a path that turns out not to exist.
     #[pill_mirror_method]
     pub fn with_wgsl(mut self, vertex: impl Into<String>, fragment: impl Into<String>) -> Self {
         self.vertex_source = Some(AssetLoader::Bytes(vertex.into().into_bytes().into()));
@@ -464,25 +465,27 @@ impl ImportedAsset for Shader {
 // Free Functions
 // =============================================================================
 
-/// Key a list of slots by the names they carry, keeping the list's order.
+/// Puts a list of slots in a map keyed by the name each carries, keeping the
+/// list's order.
 ///
-/// The shader stores its slots this way: a name says which slot, and the order
-/// stays the order the source declares, which is the order a parameter's value
-/// packs into the uniform buffer.
+/// The shader stores its slots this way. The name says which slot, and the
+/// order stays the order the source declares, which is the order a parameter's
+/// value takes in the uniform buffer.
 ///
-/// A name declared twice keeps its first declaration and logs a warning naming
-/// the later one. Keeping both would give the uniform buffer more slots than
-/// the shader declares.
+/// When two slots carry the same name, the first one is kept and a warning
+/// names the one that was dropped. Keeping both would give the uniform buffer
+/// more slots than the shader declares.
 ///
-/// `declared` names the slot kind in that warning - "parameter" or "texture".
+/// `declared` is the slot kind word that warning uses: "parameter" or
+/// "texture".
 pub fn slots_by_name<S: SlotName>(
     shader_name: &str,
     declared: &'static str,
     slots: impl IntoIterator<Item = S>,
 ) -> IndexMap<String, S> {
-    let mut keyed = IndexMap::new();
+    let mut keyed_slots = IndexMap::new();
     for slot in slots {
-        if keyed.contains_key(slot.slot_name()) {
+        if keyed_slots.contains_key(slot.slot_name()) {
             pill_core::warn!(
                 target: telemetry_target::RENDERING,
                 "shader `{shader_name}` declares {declared} slot `{}` twice; the later declaration is ignored",
@@ -490,20 +493,23 @@ pub fn slots_by_name<S: SlotName>(
             );
             continue;
         }
-        keyed.insert(slot.slot_name().to_owned(), slot);
+        keyed_slots.insert(slot.slot_name().to_owned(), slot);
     }
-    keyed
+    keyed_slots
 }
 
-/// The WGSL file this crate's build script cooked beside a shader source.
+/// The path of the WGSL file cooked beside a shader source.
+///
+/// The cook writes a `*.wgsl` file next to the `*.hlsl` source it came from,
+/// so the cooked file is found by swapping the extension.
 ///
 /// # Errors
 ///
 /// Returns [`AssetLoadError::Decode`] when the source names no file, so there
 /// is nothing to cook beside.
 fn cooked_wgsl_beside(source_path: &str) -> AssetLoadResult<PathBuf> {
-    let path = Path::new(source_path);
-    let cooked_path = path.with_extension("wgsl");
+    let source_file_path = Path::new(source_path);
+    let cooked_path = source_file_path.with_extension("wgsl");
     if cooked_path.file_name().is_none() {
         return Err(AssetLoadError::Decode {
             label: source_path.to_owned(),
@@ -525,7 +531,7 @@ mod tests {
     /// variant name, and a depth texture slot loads the same way.
     #[test]
     fn a_meta_declares_its_slots_as_the_slot_types() {
-        let settings: ShaderImportSettings = serde_json::from_str(
+        let import_settings: ShaderImportSettings = serde_json::from_str(
             r#"{
                 "vertex": "shaders/common_shaders/default_vertex.hlsl",
                 "parameters": [
@@ -542,16 +548,16 @@ mod tests {
         .expect("the meta shape loads");
 
         assert_eq!(
-            settings.parameters[1].parameter_type,
+            import_settings.parameters[1].parameter_type,
             ShaderParameterType::Scalar
         );
         assert_eq!(
-            settings.textures[0].kind.texture_type(),
+            import_settings.textures[0].kind.texture_type(),
             Some(TextureType::Color)
         );
-        assert_eq!(settings.textures[2].kind, ShaderTextureKind::Depth);
+        assert_eq!(import_settings.textures[2].kind, ShaderTextureKind::Depth);
         assert_eq!(
-            settings.textures[2].kind.texture_type(),
+            import_settings.textures[2].kind.texture_type(),
             None,
             "a depth buffer is no asset texel layout"
         );
@@ -562,13 +568,13 @@ mod tests {
     #[test]
     fn a_texture_slot_serializes_as_the_name_it_is_read_by() {
         let slot = ShaderTextureSlot::new("sky", ShaderTextureKind::Cubemap, (0, 1));
-        let json = serde_json::to_value(&slot).unwrap();
+        let slot_json = serde_json::to_value(&slot).unwrap();
 
-        assert_eq!(json["type"], serde_json::json!("Cubemap"));
-        assert_eq!(json["texture_binding"], serde_json::json!(0));
-        assert_eq!(json["sampler_binding"], serde_json::json!(1));
+        assert_eq!(slot_json["type"], serde_json::json!("Cubemap"));
+        assert_eq!(slot_json["texture_binding"], serde_json::json!(0));
+        assert_eq!(slot_json["sampler_binding"], serde_json::json!(1));
         assert_eq!(
-            serde_json::from_value::<ShaderTextureSlot>(json).unwrap(),
+            serde_json::from_value::<ShaderTextureSlot>(slot_json).unwrap(),
             slot
         );
     }
@@ -590,11 +596,12 @@ mod tests {
         }
     }
 
-    /// Keying a slot list keeps the source's order, and a repeated name keeps
-    /// its first declaration, so the packed layout agrees with the shader.
+    /// Puts a slot list in a map that keeps the source's order, and a repeated
+    /// name keeps its first declaration, so the packed layout agrees with the
+    /// shader.
     #[test]
     fn slots_keep_their_order_and_the_first_of_a_repeated_name() {
-        let keyed = slots_by_name(
+        let keyed_slots = slots_by_name(
             "test",
             "parameter",
             [
@@ -604,8 +611,11 @@ mod tests {
             ],
         );
 
-        let names: Vec<&str> = keyed.keys().map(String::as_str).collect();
-        assert_eq!(names, ["tint", "roughness"]);
-        assert_eq!(keyed["tint"].parameter_type, ShaderParameterType::Color);
+        let slot_names: Vec<&str> = keyed_slots.keys().map(String::as_str).collect();
+        assert_eq!(slot_names, ["tint", "roughness"]);
+        assert_eq!(
+            keyed_slots["tint"].parameter_type,
+            ShaderParameterType::Color
+        );
     }
 }

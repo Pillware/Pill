@@ -6,16 +6,11 @@ edition = "2021"
 [lints]
 workspace = true
 
-# `cdylib` for the host to load and reload as a module; `rlib` for its tests
-# and a shipping build that links it statically.
 [lib]
-# Named after the crate rather than `lib.rs`, so the debugger's file-name
-# fallback has one candidate.
+# Named after the crate so the debugger's file-name fallback has one candidate.
 path = "src/pill_renderer.rs"
-# `rlib` only: the artifact the host loads is built by the generated
-# `host_module_pill_renderer` wrapper, which links this crate as a library;
-# `pill_development_host` reaches the same hashed build through
-# `renderer_dependency_graph`.
+# `rlib` only: the generated `host_module_pill_renderer` wrapper builds the
+# loaded artifact from it.
 crate-type = ["rlib"]
 
 [dependencies]
@@ -38,61 +33,43 @@ wgpu = { version = "30.0.0", default-features = false, features = [
     "wgsl",
     "webgpu",
 ] }
-# Raw Vulkan, for the acceleration structures wgpu keeps private and the ray
-# tracing passes it does not expose. Pinned to the version wgpu-hal 30 links, so
-# the `ash::Device` it hands out is the same type as the one used here. It is
-# compiled only with the `ray_tracing` feature, and adds no feature of its own
-# because wgpu-hal already asks for ash's defaults.
+# Raw Vulkan for the acceleration structures wgpu keeps private; same version
+# as wgpu-hal 30, so the `ash::Device` type matches.
 ash = { version = "0.38", optional = true }
-# A texture preview decodes the file the tile names: a project brings a
-# texture in under its own asset name, and a file nothing loaded still
-# previews (W-0049 Stage 11).
-# The preview of a texture file nothing loaded yet decodes through the data
-# crate's own reader (`pill_rendering::decode_rgba8`), so this crate needs no
-# image codec of its own.
 # The GPU caches key their slot tables the way the shader assets do.
 indexmap = "2"
-# The renderer contract: the backend trait this crate implements, the frame it
-# draws, and the window it attaches to.
+# The renderer contract: the backend trait this crate implements and the frame
+# it draws.
 pill_renderer_api = { path = "../../../../../rendering/pill_renderer_api" }
-# The game's UI (plan decision: a UI pass after post-processing, Stage 12):
-# the shared draw data the `ui` module paints with this module's own device
-# (D8). The renderer names no UI library: `pill_ui_frame` carries the lists.
+# The game's UI draw data, painted with this module's device. The renderer
+# names no UI library; `pill_ui_frame` carries the lists.
 pill_ui_frame = { path = "../../../../../rendering/pill_ui_frame" }
-# The rendering logic a renderer shares with every other one: frame building,
-# the camera and projection maths, the draw-order key, material reads by slot
-# name and CPU picking. Plain functions, linked into this image.
+# Rendering logic every renderer shares: frame building, camera maths, draw
+# order, material reads by slot name and CPU picking.
 pill_rendering_core = { path = "../../../pill_rendering_core/modules/runtime/core" }
-# The rendering data this crate draws: its components, assets and the material
-# vocabulary. Everything wgpu-free a renderer needs lives there, shared with any
-# other renderer that names the same crate. The pipelines and their shaders are
-# this crate's own, as they exist for wgpu.
+# The rendering data this crate draws: components, assets and materials.
 pill_rendering = { path = "../../../pill_rendering_core/modules/runtime/data" }
+# Shader sources. The `wgsl` feature cooks and embeds them, so a device build
+# links this crate without it and needs no `slangc`.
+pill_rendering_shaders = { path = "../../../pill_rendering_core/modules/runtime/shaders", features = ["wgsl"] }
 
 [build-dependencies]
-# Turns `res/shaders/**/*.hlsl` into the WGSL this crate embeds, so a shader
-# that is not committed is still the one that compiles.
+# Cooks the ray tracing HLSL into the SPIR-V this crate embeds.
 pill_assets = { path = "../../../../../assets/pill_assets" }
 
 [features]
-# The hardware ray tracing path. Off by default: an ordinary build carries no
-# ray tracing code, and the renderer opens the device it always did. It is a
-# build option (`[package.metadata.pill.settings.build]` below), so a project
-# turns it on with `modules.pill_renderer.build.ray_tracing: true`, and a build
-# that carries it takes the path whenever the adapter supports it. A game turns
-# the shadows it produces on and off with `RayTracedShadows`.
+# Hardware ray tracing shadows, off by default. A project turns it on with
+# `modules.pill_renderer.build.ray_tracing: true`.
 ray_tracing = ["dep:ash"]
 
 [package.metadata.pill]
-# The data crate this renderer draws with: its components, asset types and
-# materials. Naming it here rather than deriving `<renderer>_data` is what lets
-# two renderers share one data crate.
+# Naming the data crate here, rather than deriving `<renderer>_data`, is what
+# lets two renderers share one.
 renderer_data = "pill_rendering"
+# A shipping bundle packs this crate's `res` beside the modules'.
+shader_crate = "pill_rendering_shaders"
 
-# The build options a project may turn on from `modules.pill_renderer.build`.
-# A row's name is the cargo feature it turns on; a feature this table does not
-# mention is internal to the module and always compiled in. The development
-# host's generated wrapper and the shipping bundle both read these rows, so the
-# module build and the shipped build carry the same features.
+# Build options a project may set from `modules.pill_renderer.build`; a row's
+# name is the cargo feature it turns on.
 [package.metadata.pill.settings.build]
 ray_tracing = { default = false, description = "Hardware ray tracing shadows" }

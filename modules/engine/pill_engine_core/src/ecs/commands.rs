@@ -3,10 +3,11 @@
 //! # Responsibilities
 //!
 //! - Provides [`Commands`], the handle a system uses to queue structural edits
-//!   without holding `&mut World`: creating and destroying entities, and
-//!   adding and removing components.
-//! - Implements the two-phase frame lifecycle: systems queue commands while
-//!   they run, and the engine applies them after the last system finishes.
+//!   without holding `&mut World`. It can create and destroy entities, and add
+//!   and remove components.
+//! - Implements the frame lifecycle. Systems queue commands while they run.
+//!   The engine then drains the queue after the pre-project systems, and again
+//!   after the project systems and the scripts.
 //! - Re-exports [`CommandError`], the failure a queued command reports when the
 //!   flush cannot apply it.
 //! - Provides [`DeferredEntityBuilder`], which collects the components of a new
@@ -15,7 +16,7 @@
 //! # Design
 //!
 //! Systems never mutate the world's structure directly. They queue, and the
-//! flush that follows the last system applies each command:
+//! flush between system phases applies each command:
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────┐
@@ -24,7 +25,7 @@
 //! │      Phase 1: System Execution  │  Phase 2: Command Apply   │
 //! │                                 │                           │
 //! │  ┌──────────┐  ┌──────────┐     │  Commands from Phase 1    │
-//! │  │System A  │  │System B  │     │  are now executed:        │
+//! │  │System A  │  │System B  │     │  execute in queue order:  │
 //! │  │(parallel)│  │(parallel)│     │                           │
 //! │  └────┬─────┘  └────┬─────┘     │  - Create entities        │
 //! │       │             │           │  - Destroy entities       │
@@ -54,8 +55,8 @@
 //!         }
 //!     }
 //! }
-//! // After all systems have run, the engine applies the queue and the dead
-//! // entities are actually removed.
+//! // The engine applies the queue between system phases, so these entities
+//! // are gone by the time the next phase runs.
 //! ```
 
 // External crates
@@ -83,21 +84,22 @@ pub trait ComponentAdder: Send {
     /// is written into storage.
     fn component_id(&self) -> ComponentId;
 
-    /// Writes the held component into the given type-erased storage.
+    /// Writes the held component into the given column storage, where each
+    /// component type has a column under its own id.
     ///
-    /// The caller is responsible for having created the storage row for this
-    /// adder's component type before invoking this method.
+    /// The caller must have created the storage row for this adder's component
+    /// type before calling this method.
     ///
     /// # Errors
     ///
     /// Returns the column's refusal when the column will not take the write. A
     /// caller must report that error and never drop it. By the time this method
-    /// runs, the entity's row is already in the archetype's other columns, so a
-    /// dropped failure leaves this column one row short. Every later lookup of
-    /// this component would then read another entity's value.
+    /// runs, the entity's row is already in the archetype's other columns. A
+    /// dropped failure therefore leaves this column one row short, and every
+    /// later lookup of this component reads another entity's value.
     fn add_component_to_storage(
         self: Box<Self>,
-        new_storage: &mut ComponentColumns,
+        columns: &mut ComponentColumns,
     ) -> Result<(), WorldError>;
 }
 
@@ -121,11 +123,11 @@ impl<T: Component + Send> ComponentAdder for TypedComponentAdder<T> {
 
     fn add_component_to_storage(
         self: Box<Self>,
-        new_storage: &mut ComponentColumns,
+        columns: &mut ComponentColumns,
     ) -> Result<(), WorldError> {
         // The storage row for `T` was allocated by the caller; append the
         // component value to it to finish the insertion.
-        new_storage.column_of_mut::<T>().push::<T>(self.component);
+        columns.column_of_mut::<T>().push::<T>(self.component);
         Ok(())
     }
 }
@@ -134,13 +136,14 @@ impl<T: Component + Send> ComponentAdder for TypedComponentAdder<T> {
 // ByteComponentAdder
 // =============================================================================
 
-/// Type-erased component adder that writes raw bytes into a native column.
+/// Component adder that writes raw bytes into a native column.
 ///
-/// It is how a caller that holds only a component id and its bytes - the C#
-/// backend, the editor's command batches, the scene loader - adds a component
-/// without naming the concrete Rust type. The bytes must match the component's
-/// layout in memory exactly; the caller that queues the command checks the
-/// size, not this adder.
+/// A caller that holds only a component id and its bytes uses this to add a
+/// component without naming the concrete Rust type. The C# backend, the
+/// editor's command batches and the scene loader all work this way. The bytes
+/// must match the component's layout in memory exactly. A column that will not
+/// take them refuses the write, and the flush reports that refusal as a command
+/// failure.
 pub struct ByteComponentAdder {
     /// Native component identity the bytes belong to.
     component_id: ComponentId,
@@ -164,9 +167,19 @@ impl ComponentAdder for ByteComponentAdder {
         self.component_id
     }
 
+    /// Writes the held bytes into the native column for this adder's id.
+    ///
+    /// The contract is the one [`ComponentAdder::add_component_to_storage`]
+    /// states. A refusal is returned to the caller, never dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the id is not a native storage id, or when the archetype
+    /// has no column for it. Either one means the queued id and the
+    /// archetype's columns disagree.
     fn add_component_to_storage(
         self: Box<Self>,
-        new_storage: &mut ComponentColumns,
+        columns: &mut ComponentColumns,
     ) -> Result<(), WorldError> {
         // The storage row for the native component was allocated by the
         // caller; copy the raw ABI bytes into it.
@@ -174,7 +187,7 @@ impl ComponentAdder for ByteComponentAdder {
             self.component_id.is_native_storage(),
             "byte component adder requires a native component id"
         );
-        let column = new_storage
+        let column = columns
             .get_mut(self.component_id)
             .expect("native column must exist for a registered component");
         // The refusal must not be dropped. By the time this runs, the entity's
@@ -191,10 +204,10 @@ impl ComponentAdder for ByteComponentAdder {
 
 /// A structural edit that waits in the queue for the flush to apply it.
 //
-// Every variant acts on one entity, so every variant name ends in `Entity`.
-// The suffix is the subject of the name, not noise: without it the variants
-// would be `Create`, `AddComponentTo` and `Destroy`, which read worse at the
-// match sites.
+// Every variant acts on one entity, so every variant name ends in `Entity`,
+// and the `#[allow]` below keeps that suffix. Without it the variants would be
+// `Create`, `AddComponentTo` and `Destroy`, which read worse where they are
+// matched.
 #[allow(clippy::enum_variant_names)]
 enum DeferredCommand {
     /// Create a new entity carrying native and type-erased components.
@@ -210,7 +223,7 @@ enum DeferredCommand {
     AddComponentToEntity {
         /// The target entity.
         entity: Entity,
-        /// The typed adder that writes the component during execution.
+        /// The adder that writes the component when the command runs.
         component_adder: Box<dyn ComponentAdder>,
     },
     /// Add a type-erased runtime component to an existing entity.
@@ -250,7 +263,7 @@ pub use crate::error::CommandError;
 ///
 /// A system that needs to create or destroy an entity, or add or remove a
 /// component, appends the edit here instead of changing the world. The engine
-/// applies every queued edit in a separate phase after all systems have run.
+/// applies the queue between system phases, never while a system runs.
 pub struct CommandQueue {
     /// The deferred operations queued this frame, in submission order.
     commands: Vec<DeferredCommand>,
@@ -266,9 +279,9 @@ impl CommandQueue {
 
     /// Throws away every queued command without applying it.
     ///
-    /// This is the rollback half of the queue-without-applying pair: a step
-    /// that queued commands and then failed calls it, so none of those commands
-    /// reaches the world.
+    /// This is the rollback half of the queue-without-applying pair. A piece of
+    /// engine code that queued commands and then failed calls it, so none of
+    /// those commands reaches the world.
     pub(crate) fn clear(&mut self) {
         self.commands.clear();
     }
@@ -279,10 +292,14 @@ impl CommandQueue {
     ///
     /// `entity` must already be allocated from the world's free list. The
     /// entity does not exist in the world until the queue is flushed.
-    pub fn create_entity(&mut self, entity: Entity, components: Vec<Box<dyn ComponentAdder>>) {
+    pub fn create_entity(
+        &mut self,
+        entity: Entity,
+        component_adders: Vec<Box<dyn ComponentAdder>>,
+    ) {
         self.commands.push(DeferredCommand::CreateEntity {
             entity,
-            component_adders: components,
+            component_adders,
             descriptor_components: Vec::new(),
         });
     }
@@ -292,12 +309,12 @@ impl CommandQueue {
     pub fn create_mixed_entity(
         &mut self,
         entity: Entity,
-        native_components: Vec<Box<dyn ComponentAdder>>,
+        component_adders: Vec<Box<dyn ComponentAdder>>,
         descriptor_components: Vec<(ComponentId, Vec<u8>)>,
     ) {
         self.commands.push(DeferredCommand::CreateEntity {
             entity,
-            component_adders: native_components,
+            component_adders,
             descriptor_components,
         });
     }
@@ -368,14 +385,15 @@ impl CommandQueue {
 
     /// Executes every queued command against the world and empties the queue.
     ///
-    /// The engine calls this at the end of a frame, after every system has run.
-    /// The one-shot `run_deferred_commands` and `flush_deferred_commands`
-    /// helpers call it too.
+    /// The engine calls it twice per frame, after the pre-project systems and
+    /// after the project systems and the scripts. The one-shot
+    /// `run_deferred_commands` and `flush_deferred_commands` helpers call it
+    /// too.
     ///
     /// # Errors
     ///
-    /// With `exit_on_error` set, returns every command failure the flush
-    /// collected. With it cleared, the same failures are logged through the
+    /// When `exit_on_error` is true, returns every command failure the flush
+    /// collected. When it is false, those failures are logged through the
     /// telemetry warn target and the profile error channel instead, and the
     /// flush reports success.
     pub(crate) fn execute_queued_commands(
@@ -391,12 +409,12 @@ impl CommandQueue {
             [("Deferred commands to execute: {}", pending_command_count)]
         );
 
-        // Step 2: Drain the queue and dispatch each command to its executor.
+        // Step 2: Take the commands out of the queue and run each one.
         //
-        // The commands are taken out first, so the executors can hand this
-        // queue to `on_destroy`: a component that is about to be removed
-        // tells its script, and that script may queue. What it queues lands in
-        // the now-empty queue and runs at the frame's next flush point.
+        // The commands are removed first so the executors can hand this queue
+        // to `on_destroy`. A component that is about to be removed tells its
+        // script, and that script may queue new commands. Those commands go
+        // into the now-empty queue and run at the frame's next flush point.
         let mut commands = std::mem::take(&mut self.commands);
         let mut errors = Vec::new();
         let mut succeeded_command_count = 0usize;
@@ -478,11 +496,11 @@ impl CommandQueue {
         } else if exit_on_error {
             Err(errors)
         } else {
-            for err in &errors {
-                crate::profile_error!("deferred command failed: {}", err);
+            for error in &errors {
+                crate::profile_error!("deferred command failed: {}", error);
                 warn!(
                     target: telemetry_target::ECS,
-                    error = %err,
+                    error = %error,
                     "deferred command failed"
                 );
             }
@@ -492,9 +510,9 @@ impl CommandQueue {
 
     /// Executes a queued entity-creation command.
     ///
-    /// Creates the archetype row for the entity and writes both its native
-    /// and type-erased components. The component data is trusted: the bytes
-    /// that arrive from the C# side are checked before they are queued.
+    /// Creates the entity's archetype row and writes its native and type-erased
+    /// components. The component bytes were checked when the command was
+    /// queued, so this executor does not check them again.
     ///
     /// # Errors
     ///
@@ -503,9 +521,9 @@ impl CommandQueue {
     /// caller was given is recycled.
     ///
     /// Returns `ComponentWriteFailed` for a component that could not be
-    /// written. That failure happens after the insert and cannot be undone:
-    /// the row is already in every other column, so there is nothing to roll
-    /// back to and the entity stays live.
+    /// written. That failure happens after the insert and cannot be undone. The
+    /// row is already in every other column, so there is nothing to roll back
+    /// to and the entity stays live.
     fn execute_create_entity(
         world: &mut World,
         entity: Entity,
@@ -519,13 +537,14 @@ impl CommandQueue {
             .collect();
         component_ids.extend(descriptor_components.iter().map(|(id, _)| *id));
 
-        // Step 2: Refuse a repeated id before the row exists. This set defines
-        // the archetype's columns, so a duplicate would push two rows for one
-        // entity row, and the archetype insert would panic when it found the id
-        // already present. The callers that can pass duplicates
-        // (`create_descriptor_entity` and the C# create path) remove them first;
-        // this entry point reports the duplicate instead of guessing which of
-        // the two values was meant.
+        // Step 2: Refuse a repeated id before the row exists. This id set
+        // defines the archetype's columns, so a duplicate would try to write
+        // two rows of one component for a single entity row, and the insert
+        // would panic on the id it already found. The callers that accept a
+        // component list from outside (`create_descriptor_entity` and the C#
+        // create path) refuse a repeat before they queue it. This executor
+        // still reports one that arrives, rather than guessing which of the two
+        // values was meant.
         component_ids.sort_unstable();
         if let Some(duplicate) = component_ids
             .windows(2)
@@ -539,17 +558,18 @@ impl CommandQueue {
             }]);
         }
 
-        // Step 3: Insert the entity row and write its native components into
+        // Step 3: Insert the entity row, then write its native components into
         // storage.
         //
-        // A command never supplies the stable id: the world creates one, and a
-        // `ReserveEntity` call from the C# side reads it back afterwards.
+        // A command never supplies the stable id. The world mints one as the
+        // row is inserted, and the C# side reads it back afterwards through
+        // `TryGetStableId`.
         //
         // By the time an adder runs, the entity's row is already in every other
         // column. An adder that refuses therefore cannot be retried or undone
         // here. Its failure is carried out of the closure and reported with the
-        // rest of the batch, because dropping it would leave the entity's
-        // columns out of step from then on.
+        // rest of the batch. Dropping it would leave one column a row short
+        // from then on.
         let mut write_failure: Option<(ComponentId, WorldError)> = None;
         world.insert_entity_with_components(entity, component_ids, None, |storage| {
             for component_adder in component_adders {
@@ -561,13 +581,15 @@ impl CommandQueue {
             }
         });
 
-        // Step 4: Write the type-erased components once the entity row exists.
+        // Step 4: Write the type-erased components now that the entity row
+        // exists.
         //
-        // These were checked when the command was queued, not now. A reload can
-        // retire a component type between the queue and the flush, and then
-        // this names storage that no longer exists. The failure is collected
-        // and reported with the rest of the batch. A panic here would unwind
-        // inside the flush and, for a C# project, across the C ABI.
+        // The bytes were checked when the command was queued, not now. A
+        // reload can retire a component type between the queue and the flush,
+        // and then the id names a column this world no longer has. That failure
+        // is collected and reported with the rest of the batch. A panic here
+        // would unwind inside the flush and, for a C# project, across the C
+        // ABI.
         let mut errors = Vec::new();
         if let Some((component_id, error)) = write_failure {
             errors.push(CommandError::ComponentWriteFailed {
@@ -627,11 +649,11 @@ impl CommandQueue {
         }
         // Step 3: Write the bytes into the component storage.
         //
-        // They were checked when the command was queued, not now. A reload can
-        // retire a component type between the queue and the flush, and then
-        // this names storage that no longer exists. That failure joins the rest
-        // of the batch, because a panic here would unwind inside the flush and,
-        // for a C# project, across the C ABI.
+        // The bytes were checked when the command was queued, not here. A
+        // reload can retire the component type in between, leaving an id with
+        // no column behind it. That failure joins the rest of the batch. A
+        // panic would unwind inside the flush and, for a C# project, across the
+        // C ABI.
         if let Err(error) = world.add_descriptor_component(entity, component_id, &bytes) {
             errors.push(CommandError::ComponentWriteFailed {
                 entity,
@@ -645,9 +667,8 @@ impl CommandQueue {
     ///
     /// Moves the entity to a new archetype that includes the component, copying
     /// every component it already has and writing the new one. It runs the same
-    /// code as the eager [`World::add_component`], so the checks for an
-    /// unregistered type and for a component the entity already has apply here
-    /// too.
+    /// code as the eager [`World::add_component`], so this path also rejects an
+    /// unregistered type and a component the entity already has.
     fn execute_add_component(
         world: &mut World,
         entity: Entity,
@@ -655,13 +676,13 @@ impl CommandQueue {
         errors: &mut Vec<CommandError>,
     ) {
         let component_id = component_adder.component_id();
-        // The closure given to the migration reports a refused write. On an
-        // error the migration puts the source archetype back and undoes the
-        // destination row, so a column that will not take the new component
-        // fails the whole migration instead of leaving a half-written archetype
-        // behind.
-        if let Err(error) = world.try_add_component_by_id(entity, component_id, |new_storage| {
-            component_adder.add_component_to_storage(new_storage)
+        // The closure given to the migration reports a refused write. When it
+        // reports one, the migration puts the source archetype back and undoes
+        // the destination row. A column that will not take the new component
+        // therefore fails the whole migration instead of leaving a half-written
+        // archetype behind.
+        if let Err(error) = world.try_add_component_by_id(entity, component_id, |columns| {
+            component_adder.add_component_to_storage(columns)
         }) {
             errors.push(Self::command_error_of(
                 entity,
@@ -675,18 +696,22 @@ impl CommandQueue {
     /// Executes a queued component removal.
     ///
     /// Moves the entity to a new archetype without the component, or destroys
-    /// it when no components are left. It runs the same code as the eager
-    /// removal, with the script lifecycle methods the queued path owes: a
-    /// script that is running stops, and the component is told it is being
-    /// destroyed, both before the row goes.
+    /// the entity when no components are left. Before the row goes, the queued
+    /// path also runs the script lifecycle calls. A running script is stopped,
+    /// and every script on the component is told it is being destroyed.
+    ///
+    /// `command_queue` must be the queue this flush is draining. Script
+    /// callbacks run during the removal and may queue commands. Those commands
+    /// go into that queue and are applied at the frame's next flush point, not
+    /// by this flush.
     fn execute_remove_component(
         world: &mut World,
-        commands: &mut CommandQueue,
+        command_queue: &mut CommandQueue,
         entity: Entity,
         component_id: ComponentId,
         errors: &mut Vec<CommandError>,
     ) {
-        world.run_script_removal_passes(entity, Some(component_id), commands);
+        world.run_script_removal_passes(entity, Some(component_id), command_queue);
         if let Err(error) = world.try_remove_component_by_id(entity, component_id) {
             errors.push(Self::command_error_of(
                 entity,
@@ -699,16 +724,21 @@ impl CommandQueue {
 
     /// Executes a queued entity destruction.
     ///
-    /// Records `CommandError::EntityNotFound` when the entity is already gone,
-    /// matching the behaviour of the other command executors. Every script on
-    /// the entity stops and is destroyed first.
+    /// Every script on the entity is stopped and then destroyed first. When the
+    /// entity is already gone, the failure is reported as
+    /// `CommandError::EntityNotFound`, the same way the other command executors
+    /// report it.
+    ///
+    /// `command_queue` must be the queue this flush is draining. The `on_stop`
+    /// and `on_destroy` callbacks receive a raw pointer to it while the world is
+    /// borrowed mutably, and anything they queue runs at the next flush point.
     fn execute_destroy_entity(
         world: &mut World,
-        commands: &mut CommandQueue,
+        command_queue: &mut CommandQueue,
         entity: Entity,
         errors: &mut Vec<CommandError>,
     ) {
-        world.run_script_removal_passes(entity, None, commands);
+        world.run_script_removal_passes(entity, None, command_queue);
         if !world.destroy_entity(entity) {
             errors.push(CommandError::EntityNotFound {
                 entity,
@@ -742,8 +772,9 @@ impl CommandQueue {
                 entity,
                 component_id,
             },
-            // A type this world no longer registers, so there is no column to
-            // write - the same report a queued creation gives.
+            // The type is one this world no longer registers, so there is no
+            // column to write. The report is the same one a queued creation
+            // gives.
             WorldError::DescriptorComponentNotRegistered { .. } => {
                 CommandError::ComponentWriteFailed {
                     entity,
@@ -758,7 +789,7 @@ impl CommandQueue {
         }
     }
 
-    /// Returns whether no commands are currently queued.
+    /// Returns true when no commands are currently queued.
     ///
     /// # Examples
     ///
@@ -786,8 +817,8 @@ impl Default for CommandQueue {
 ///
 /// It gives the system the command queue and the world the queued entities are
 /// allocated from. [`Self::create_entity`] takes the entity id from the world's
-/// free list right away, so the caller can keep it even though the entity does
-/// not exist in the world until the queue is flushed.
+/// free list right away, so the caller can keep it. The entity itself does not
+/// exist in the world until the queue is flushed.
 pub struct Commands<'a> {
     /// The queue that deferred operations are appended to.
     command_queue: &'a mut CommandQueue,
@@ -805,7 +836,7 @@ impl<'a> Commands<'a> {
         }
     }
 
-    /// Starts building a new entity; its creation is queued when it is built.
+    /// Starts building a new entity. Its creation is queued when it is built.
     ///
     /// The entity id is taken from the free list immediately and returned by
     /// [`.build()`](DeferredEntityBuilder::build). The entity does not appear in
@@ -821,7 +852,7 @@ impl<'a> Commands<'a> {
         }
     }
 
-    /// Queues adding a component to an entity; the flush applies it later.
+    /// Queues adding a component to an entity. The flush applies it later.
     pub fn add_component_to_entity<T>(&mut self, entity: Entity, component: T)
     where
         T: Component + Send,
@@ -830,12 +861,12 @@ impl<'a> Commands<'a> {
             .add_component_to_entity(entity, component);
     }
 
-    /// Queues removing a component from an entity; the flush applies it later.
+    /// Queues removing a component from an entity. The flush applies it later.
     pub fn remove_component_from_entity<T: Component>(&mut self, entity: Entity) {
         self.command_queue.remove_component_from_entity::<T>(entity);
     }
 
-    /// Queues destroying an entity; the entity is removed at the flush.
+    /// Queues destroying an entity. The world removes it at the flush.
     pub fn destroy_entity(&mut self, entity: Entity) {
         self.command_queue.destroy_entity(entity);
     }
@@ -890,8 +921,8 @@ impl<'a> DeferredEntityBuilder<'a> {
     /// Finishes the builder and queues the entity's creation.
     ///
     /// Returns the entity handle at once. The entity does not appear in world
-    /// queries until the queue is flushed at the end of the frame, but the
-    /// handle is valid and can be stored for later use.
+    /// queries until the queue is flushed at the end of the frame. The handle
+    /// is valid now and can be stored for later use.
     pub fn build(self) -> Entity {
         let entity = self.allocated_entity;
         self.command_queue
@@ -906,10 +937,11 @@ impl<'a> DeferredEntityBuilder<'a> {
 
 /// Boxes a component into a type-erased [`ComponentAdder`] that keeps `T`.
 ///
-/// The typed adder behind it (`TypedComponentAdder`) is private, so this is
-/// how a caller builds the list [`CommandQueue::create_mixed_entity`] takes, or
-/// the single adder [`CommandQueue::add_component_adder_to_entity`] takes. The
-/// adder reports `ComponentId::of::<T>()` and moves the value into its column.
+/// The typed adder behind it (`TypedComponentAdder`) is private, so a caller
+/// needs this function to make one. It assembles the list that
+/// [`CommandQueue::create_mixed_entity`] takes, and builds the single adder
+/// that [`CommandQueue::add_component_adder_to_entity`] takes. The adder
+/// reports `ComponentId::of::<T>()` and moves the value into its column.
 pub fn boxed_component_adder<T>(component: T) -> Box<dyn ComponentAdder>
 where
     T: Component + Send,
@@ -933,30 +965,31 @@ mod tests {
 
     /// Counts how many `OwningComponent` values are alive.
     ///
-    /// An archetype move must not change it: the row travels bitwise, so no
+    /// An archetype move must not change it. The row travels bitwise, so no
     /// value is created and none is destroyed on the way.
-    static OWNING_COMPONENTS_ALIVE: AtomicUsize = AtomicUsize::new(0);
+    static OWNING_COMPONENT_LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-    /// Serializes the tests that read the process-wide live count, which would
-    /// otherwise see each other's values while cargo runs them in parallel.
+    /// Keeps the tests that read the process-wide live count from running at the
+    /// same time. Otherwise they would see each other's values, because cargo
+    /// runs tests in parallel.
     static OWNING_COMPONENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Takes the live-count lock and resets the counter.
     ///
-    /// A poisoning left by an earlier failed test is ignored: the counter is
-    /// reset either way, and a second failure reported as a poisoned lock would
-    /// hide the assertion that actually matters.
+    /// A poisoned lock left by an earlier failed test is ignored. The counter
+    /// is reset either way, and reporting the poison instead would hide the
+    /// assertion that actually failed.
     fn owning_component_test_guard() -> MutexGuard<'static, ()> {
-        let guard = OWNING_COMPONENT_TEST_LOCK
+        let test_lock_guard = OWNING_COMPONENT_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        OWNING_COMPONENTS_ALIVE.store(0, Ordering::SeqCst);
-        guard
+        OWNING_COMPONENT_LIVE_COUNT.store(0, Ordering::SeqCst);
+        test_lock_guard
     }
 
-    /// A component that owns a heap allocation. A move that clones the row and
-    /// drops the original therefore looks different from a bitwise copy, and
-    /// not only in the live counter.
+    /// A component that owns a heap allocation. A move that cloned the row and
+    /// then dropped the original would therefore cost an allocation and a free,
+    /// which a plain bitwise copy never does.
     #[derive(Debug)]
     struct OwningComponent {
         owned_values: Vec<u32>,
@@ -964,7 +997,7 @@ mod tests {
 
     impl OwningComponent {
         fn new(owned_values: Vec<u32>) -> Self {
-            OWNING_COMPONENTS_ALIVE.fetch_add(1, Ordering::SeqCst);
+            OWNING_COMPONENT_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
             Self { owned_values }
         }
     }
@@ -977,7 +1010,7 @@ mod tests {
 
     impl Drop for OwningComponent {
         fn drop(&mut self) {
-            OWNING_COMPONENTS_ALIVE.fetch_sub(1, Ordering::SeqCst);
+            OWNING_COMPONENT_LIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -1063,7 +1096,7 @@ mod tests {
     fn type_erased_commands_create_add_remove_and_destroy_through_migrations() {
         let mut world = World::new();
         world.register_component::<Position>();
-        let descriptor_a = world
+        let descriptor_a_component_id = world
             .register_component_descriptor(
                 0xA1,
                 "Project.DescriptorA",
@@ -1073,7 +1106,7 @@ mod tests {
                 Blittability::engine_verified(),
             )
             .unwrap();
-        let descriptor_b = world
+        let descriptor_b_component_id = world
             .register_component_descriptor(
                 0xB2,
                 "Project.DescriptorB",
@@ -1089,7 +1122,7 @@ mod tests {
         queue.create_mixed_entity(
             entity,
             vec![boxed_component_adder(Position { x: 3.0, y: 4.0 })],
-            vec![(descriptor_a, 11_u32.to_ne_bytes().to_vec())],
+            vec![(descriptor_a_component_id, 11_u32.to_ne_bytes().to_vec())],
         );
         assert!(
             !world.is_entity_valid(entity),
@@ -1100,24 +1133,24 @@ mod tests {
         assert_eq!(world.get_component::<Position>(entity).unwrap().x, 3.0);
         assert_eq!(
             world
-                .descriptor_component_bytes(entity, descriptor_a)
+                .descriptor_component_bytes(entity, descriptor_a_component_id)
                 .unwrap(),
             11_u32.to_ne_bytes()
         );
 
         queue.add_descriptor_component_to_entity(
             entity,
-            descriptor_b,
+            descriptor_b_component_id,
             22_u32.to_ne_bytes().to_vec(),
         );
-        queue.remove_component_by_id(entity, descriptor_a);
+        queue.remove_component_by_id(entity, descriptor_a_component_id);
         queue.execute_queued_commands(&mut world, true).unwrap();
         assert!(world
-            .descriptor_component_bytes(entity, descriptor_a)
+            .descriptor_component_bytes(entity, descriptor_a_component_id)
             .is_none());
         assert_eq!(
             world
-                .descriptor_component_bytes(entity, descriptor_b)
+                .descriptor_component_bytes(entity, descriptor_b_component_id)
                 .unwrap(),
             22_u32.to_ne_bytes()
         );
@@ -1142,9 +1175,9 @@ mod tests {
             .build()
             .unwrap();
         assert!(world.destroy_entity(entity));
-        let replacement = world.reserve_entity();
-        assert_eq!(replacement.id(), entity.id());
-        assert_ne!(replacement.generation(), entity.generation());
+        let replacement_entity = world.reserve_entity();
+        assert_eq!(replacement_entity.id(), entity.id());
+        assert_ne!(replacement_entity.generation(), entity.generation());
 
         let mut queue = CommandQueue::new();
         queue.destroy_entity(entity);
@@ -1194,15 +1227,15 @@ mod tests {
         );
     }
 
-    /// A component that owns memory moves across an archetype migration; it is
+    /// A component that owns memory moves across an archetype migration and is
     /// never cloned and dropped.
     ///
     /// A deep clone followed by a drop would cost an allocation and a free on
-    /// every archetype change for a component that holds a `Vec`, and any
-    /// `Clone` impl with side effects would run during a move the engine treats
-    /// as a plain relocation. The live count proves it: the count may not change
-    /// while the entity moves, and it must reach zero exactly once when the
-    /// entity is destroyed.
+    /// every archetype change for a component that holds a `Vec`. Any `Clone`
+    /// impl with side effects would also run during a move the engine treats as
+    /// a plain relocation. The live count proves neither happens. It may not
+    /// change while the entity moves, and it must reach zero exactly once, when
+    /// the entity is destroyed.
     #[test]
     fn a_migration_moves_an_owning_component_rather_than_cloning_it() {
         let _guard = owning_component_test_guard();
@@ -1215,7 +1248,7 @@ mod tests {
             .with(OwningComponent::new(vec![7, 8, 9]))
             .build()
             .unwrap();
-        assert_eq!(OWNING_COMPONENTS_ALIVE.load(Ordering::SeqCst), 1);
+        assert_eq!(OWNING_COMPONENT_LIVE_COUNT.load(Ordering::SeqCst), 1);
 
         // Adding a component migrates the entity to another archetype, which is
         // what carries the owning component across.
@@ -1224,7 +1257,7 @@ mod tests {
         queue.execute_queued_commands(&mut world, true).unwrap();
 
         assert_eq!(
-            OWNING_COMPONENTS_ALIVE.load(Ordering::SeqCst),
+            OWNING_COMPONENT_LIVE_COUNT.load(Ordering::SeqCst),
             1,
             "a move creates no second value and destroys no first one"
         );
@@ -1238,11 +1271,13 @@ mod tests {
         );
 
         // Removing it migrates the entity back, again carrying the row.
-        let mut queue = CommandQueue::new();
-        queue.remove_component_from_entity::<Health>(entity);
-        queue.execute_queued_commands(&mut world, true).unwrap();
+        let mut removal_queue = CommandQueue::new();
+        removal_queue.remove_component_from_entity::<Health>(entity);
+        removal_queue
+            .execute_queued_commands(&mut world, true)
+            .unwrap();
         assert_eq!(
-            OWNING_COMPONENTS_ALIVE.load(Ordering::SeqCst),
+            OWNING_COMPONENT_LIVE_COUNT.load(Ordering::SeqCst),
             1,
             "the return migration is a move as well"
         );
@@ -1251,7 +1286,7 @@ mod tests {
         // is released exactly once.
         assert!(world.destroy_entity(entity));
         assert_eq!(
-            OWNING_COMPONENTS_ALIVE.load(Ordering::SeqCst),
+            OWNING_COMPONENT_LIVE_COUNT.load(Ordering::SeqCst),
             0,
             "the moved row is dropped exactly once, by whoever owns it last"
         );
@@ -1259,9 +1294,11 @@ mod tests {
 
     /// A component the migration leaves behind is dropped, not leaked.
     ///
-    /// The counterpart of the test above. The source archetype forgets the rows
-    /// it handed over and drops the ones it did not, so removing a component
-    /// that owns memory frees that memory at once.
+    /// This is the other half of
+    /// `a_migration_moves_an_owning_component_rather_than_cloning_it`. The
+    /// source archetype forgets the rows it handed over and drops the ones it
+    /// did not, so removing a component that owns memory frees that memory at
+    /// once.
     #[test]
     fn a_removed_owning_component_is_dropped_by_the_archetype_it_leaves() {
         let _guard = owning_component_test_guard();
@@ -1275,14 +1312,14 @@ mod tests {
             .with(Health(3))
             .build()
             .unwrap();
-        assert_eq!(OWNING_COMPONENTS_ALIVE.load(Ordering::SeqCst), 1);
+        assert_eq!(OWNING_COMPONENT_LIVE_COUNT.load(Ordering::SeqCst), 1);
 
         let mut queue = CommandQueue::new();
         queue.remove_component_from_entity::<OwningComponent>(entity);
         queue.execute_queued_commands(&mut world, true).unwrap();
 
         assert_eq!(
-            OWNING_COMPONENTS_ALIVE.load(Ordering::SeqCst),
+            OWNING_COMPONENT_LIVE_COUNT.load(Ordering::SeqCst),
             0,
             "the component that did not travel is released by the source archetype"
         );
@@ -1350,15 +1387,15 @@ mod tests {
             "Entity should still exist"
         );
 
-        let archetype = world.storage.archetypes.values().next().unwrap();
+        let smaller_archetype = world.storage.archetypes.values().next().unwrap();
         assert!(
-            !archetype
+            !smaller_archetype
                 .component_types
                 .contains(&ComponentId::of::<Velocity>()),
             "Archetype should not contain Velocity component"
         );
 
-        archetype.print_info(&world.component_registry);
+        smaller_archetype.print_info(&world.component_registry);
     }
 
     /// Three queued creates with different component sets produce three
@@ -1402,19 +1439,19 @@ mod tests {
         );
     }
 
-    /// A queued create that cannot write one of its components is reported; it
+    /// A queued create that cannot write one of its components is reported. It
     /// is neither counted as a success nor allowed to panic.
     ///
     /// The component's bytes were checked when the command was queued, but the
     /// world can change before the flush. Here the storage column disappears, as
     /// it does when a reload is only partly applied. `execute_create_entity`
-    /// must report `ComponentWriteFailed` through the error list, because a
-    /// panic here would unwind through `process_frame` and, for a C# project,
-    /// across the C ABI.
+    /// must report `ComponentWriteFailed` through the error list. A panic here
+    /// would unwind through `process_frame` and, for a C# project, across the C
+    /// ABI.
     #[test]
     fn a_queued_create_that_cannot_write_a_component_is_reported() {
         let mut world = World::new();
-        let descriptor_a = world
+        let descriptor_a_component_id = world
             .register_component_descriptor(
                 0xA1,
                 "Project.DescriptorA",
@@ -1425,19 +1462,19 @@ mod tests {
             )
             .unwrap();
 
-        // First flush materialises entity A, which creates the archetype with
-        // the descriptor storage column.
+        // The first flush inserts entity A, which builds the archetype that
+        // holds the descriptor storage column.
         let entity_a = world.reserve_entity();
         let mut queue = CommandQueue::new();
         queue.create_mixed_entity(
             entity_a,
             vec![],
-            vec![(descriptor_a, 11_u32.to_ne_bytes().to_vec())],
+            vec![(descriptor_a_component_id, 11_u32.to_ne_bytes().to_vec())],
         );
         queue.execute_queued_commands(&mut world, false).unwrap();
         assert!(world.is_entity_valid(entity_a));
 
-        // Simulate a reload that was only partly applied: the archetype keeps
+        // Simulate a reload that was only partly applied. The archetype keeps
         // the component in `component_types` but loses its storage column.
         world
             .storage
@@ -1446,15 +1483,15 @@ mod tests {
             .next()
             .unwrap()
             .component_storages
-            .remove(descriptor_a);
+            .remove(descriptor_a_component_id);
 
         // A second queued create reuses the existing archetype, so the row is
-        // materialised but the component write fails.
+        // created but the component write fails.
         let entity_b = world.reserve_entity();
         queue.create_mixed_entity(
             entity_b,
             vec![],
-            vec![(descriptor_a, 22_u32.to_ne_bytes().to_vec())],
+            vec![(descriptor_a_component_id, 22_u32.to_ne_bytes().to_vec())],
         );
         let errors = queue
             .execute_queued_commands(&mut world, true)
@@ -1466,7 +1503,7 @@ mod tests {
                 entity,
                 component_id,
                 ..
-            }] if *entity == entity_b && *component_id == descriptor_a
+            }] if *entity == entity_b && *component_id == descriptor_a_component_id
         ));
     }
 
@@ -1474,15 +1511,15 @@ mod tests {
     /// leaves the entity consistent.
     ///
     /// When the source archetype releases its rows, it only goes through the
-    /// components it actually has a column for. A component the destination does
-    /// not take therefore has nothing left to release. The removal is exactly
-    /// the repair the out-of-sync entity needs: it ends up in a well-formed
-    /// archetype and the broken one is retired.
+    /// components it actually has a column for, so a component the destination
+    /// does not take has nothing left to release. The removal is also the repair
+    /// the out-of-sync entity needs. The entity ends up in a well-formed
+    /// archetype, and the broken one is retired.
     #[test]
     fn a_queued_remove_of_a_component_whose_storage_vanished_completes() {
         let mut world = World::new();
         world.register_component::<Position>();
-        let descriptor_a = world
+        let descriptor_a_component_id = world
             .register_component_descriptor(
                 0xA1,
                 "Project.DescriptorA",
@@ -1500,12 +1537,12 @@ mod tests {
         queue.create_mixed_entity(
             entity,
             vec![boxed_component_adder(Position { x: 1.0, y: 2.0 })],
-            vec![(descriptor_a, 11_u32.to_ne_bytes().to_vec())],
+            vec![(descriptor_a_component_id, 11_u32.to_ne_bytes().to_vec())],
         );
         queue.execute_queued_commands(&mut world, false).unwrap();
         assert!(world.is_entity_valid(entity));
 
-        // Simulate the out-of-sync state: the descriptor column disappears from
+        // Simulate the out-of-sync state. The descriptor column disappears from
         // the archetype while its `component_types` entry survives.
         world
             .storage
@@ -1514,9 +1551,9 @@ mod tests {
             .next()
             .unwrap()
             .component_storages
-            .remove(descriptor_a);
+            .remove(descriptor_a_component_id);
 
-        queue.remove_component_by_id(entity, descriptor_a);
+        queue.remove_component_by_id(entity, descriptor_a_component_id);
         queue
             .execute_queued_commands(&mut world, true)
             .expect("removing the component whose column is gone has nothing to release");
@@ -1525,7 +1562,7 @@ mod tests {
         assert_eq!(world.get_component::<Position>(entity).unwrap().x, 1.0);
         assert!(
             world
-                .descriptor_component_bytes(entity, descriptor_a)
+                .descriptor_component_bytes(entity, descriptor_a_component_id)
                 .is_none(),
             "the removed component is gone from the entity"
         );
@@ -1546,7 +1583,7 @@ mod tests {
     fn a_queued_migration_that_cannot_carry_a_column_is_reported() {
         let mut world = World::new();
         world.register_component::<Position>();
-        let descriptor_a = world
+        let descriptor_a_component_id = world
             .register_component_descriptor(
                 0xA1,
                 "Project.DescriptorA",
@@ -1556,7 +1593,7 @@ mod tests {
                 Blittability::engine_verified(),
             )
             .unwrap();
-        let descriptor_b = world
+        let descriptor_b_component_id = world
             .register_component_descriptor(
                 0xA2,
                 "Project.DescriptorB",
@@ -1573,15 +1610,16 @@ mod tests {
             entity,
             vec![boxed_component_adder(Position { x: 1.0, y: 2.0 })],
             vec![
-                (descriptor_a, 11_u32.to_ne_bytes().to_vec()),
-                (descriptor_b, 22_u32.to_ne_bytes().to_vec()),
+                (descriptor_a_component_id, 11_u32.to_ne_bytes().to_vec()),
+                (descriptor_b_component_id, 22_u32.to_ne_bytes().to_vec()),
             ],
         );
         queue.execute_queued_commands(&mut world, false).unwrap();
 
         // The same out-of-sync state, this time on a component the migration has
-        // to carry: removing `descriptor_b` leaves `descriptor_a` to travel, and
-        // it has no column to travel from.
+        // to carry. Removing `descriptor_b_component_id` leaves
+        // `descriptor_a_component_id` to travel, and it has no column to travel
+        // from.
         world
             .storage
             .archetypes
@@ -1589,9 +1627,9 @@ mod tests {
             .next()
             .unwrap()
             .component_storages
-            .remove(descriptor_a);
+            .remove(descriptor_a_component_id);
 
-        queue.remove_component_by_id(entity, descriptor_b);
+        queue.remove_component_by_id(entity, descriptor_b_component_id);
         let errors = queue
             .execute_queued_commands(&mut world, true)
             .expect_err("a migration that cannot complete must fail the flush");
@@ -1602,7 +1640,7 @@ mod tests {
                 if *failed_entity == entity
         ));
         assert_eq!(
-            world.descriptor_component_bytes(entity, descriptor_b),
+            world.descriptor_component_bytes(entity, descriptor_b_component_id),
             Some(&22_u32.to_ne_bytes()[..]),
             "a refused migration leaves the entity where it was, with the component the removal targeted still on it"
         );
@@ -1614,8 +1652,8 @@ mod tests {
     ///
     /// By the time the adder runs, the archetype already holds the entity's row
     /// in every other column. A dropped refusal would leave this column one row
-    /// short: every later row of this component would read another entity's
-    /// value, and a debug build would trip the archetype's one-row-per-column
+    /// short, and every later row of this component would read another entity's
+    /// value. A debug build would also trip the archetype's one-row-per-column
     /// assertion at the next migration.
     #[test]
     fn a_native_component_write_the_column_refuses_is_reported() {
@@ -1624,15 +1662,15 @@ mod tests {
         let component_id = ComponentId::of::<Position>();
         let entity = world.reserve_entity();
 
-        // One byte short of the layout `Position` was registered with, which is
-        // what bytes sized for a layout that has since changed look like.
-        let short_payload = vec![0_u8; std::mem::size_of::<Position>() - 1];
+        // One byte short of the layout `Position` was registered with. Bytes
+        // sized for a layout that has since changed look like this.
+        let short_component_bytes = vec![0_u8; std::mem::size_of::<Position>() - 1];
 
         let mut queue = CommandQueue::new();
         queue.create_mixed_entity(
             entity,
             vec![
-                Box::new(ByteComponentAdder::new(component_id, short_payload))
+                Box::new(ByteComponentAdder::new(component_id, short_component_bytes))
                     as Box<dyn ComponentAdder>,
             ],
             Vec::new(),
@@ -1652,8 +1690,8 @@ mod tests {
     ///
     /// `Commands::create_entity` takes the handle from the free list before the
     /// command is queued. A create that the flush refuses must give that slot
-    /// back; otherwise it is never handed out again, and the handle the caller
-    /// holds names nothing forever.
+    /// back. Otherwise the slot is never handed out again, and the handle the
+    /// caller holds names nothing forever.
     #[test]
     fn a_refused_deferred_create_releases_its_entity_slot() {
         let mut world = World::new();
@@ -1680,24 +1718,24 @@ mod tests {
             !world.storage.entity_locations.contains_key(&entity),
             "a refused creation leaves no entity behind"
         );
-        let recycled = world.allocate_entity();
+        let recycled_entity = world.allocate_entity();
         assert_eq!(
-            recycled.id(),
+            recycled_entity.id(),
             entity.id(),
             "the refused create released its slot, so the next allocation reuses it"
         );
         assert_ne!(
-            recycled, entity,
+            recycled_entity, entity,
             "the recycled slot carries the next generation, so a handle the caller kept cannot name it"
         );
     }
 
     /// A queued add of a type this world never registered is refused.
     ///
-    /// The deferred counterpart of the eager refusal. An unregistered id has no
-    /// bit in the archetype's component mask, so the destination archetype works
-    /// out the same as the source, and the entity would store nothing while the
-    /// flush counted the command as done.
+    /// This is the deferred counterpart of the eager refusal. An unregistered id
+    /// has no bit in the archetype's component mask, so the destination
+    /// archetype works out the same as the source. The entity would store
+    /// nothing while the flush counted the command as done.
     #[test]
     fn a_queued_add_of_an_unregistered_component_is_refused() {
         let mut world = World::new();
@@ -1708,7 +1746,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let unregistered = ComponentId::of::<Health>();
+        let unregistered_component_id = ComponentId::of::<Health>();
         let mut queue = CommandQueue::new();
         queue.add_component_adder_to_entity(entity, boxed_component_adder(Health(5)));
         let errors = queue
@@ -1718,7 +1756,7 @@ mod tests {
         assert!(matches!(
             errors.as_slice(),
             [CommandError::ComponentWriteFailed { entity: failed_entity, component_id, .. }]
-                if *failed_entity == entity && *component_id == unregistered
+                if *failed_entity == entity && *component_id == unregistered_component_id
         ));
         assert!(
             world.get_component::<Health>(entity).is_none(),

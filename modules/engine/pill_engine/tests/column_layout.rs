@@ -2,9 +2,9 @@
 //!
 //! A descriptor component is one whose type lives in another language, so the
 //! column stores its rows as raw bytes. `ComponentColumn` copies rows with
-//! `ptr::copy`, frees them without running element destructors, and is
-//! `Send + Sync` because the `Blittability` its layout carries is evidence
-//! that the rows are plain data.
+//! `ptr::copy` and frees them without running element destructors. It is
+//! `Send + Sync`: the rows are plain data, and the scheduler keeps two
+//! systems off one column unless both only read.
 //!
 //! # Responsibilities
 //!
@@ -12,6 +12,7 @@
 //! - Cover both places a layout is checked: when the column is built and when
 //!   it first grows.
 
+// External crates
 use pill_engine::archetype::{Blittability, ColumnLayout, ComponentColumn};
 use pill_engine::world::WorldError;
 
@@ -22,17 +23,17 @@ use pill_engine::world::WorldError;
 fn degenerate_layouts_are_typed_errors() {
     // SAFETY: this test never builds a column from these layouts. Each is
     // refused before one exists, so the plain-data claim is never relied on.
-    let witness = unsafe { Blittability::assume() };
+    let blittability_proof = unsafe { Blittability::assume() };
     assert!(matches!(
-        ColumnLayout::new(0, 4, 1, witness),
+        ColumnLayout::new(0, 4, 1, blittability_proof),
         Err(WorldError::DescriptorSizeZero)
     ));
     assert!(matches!(
-        ColumnLayout::new(4, 3, 1, witness),
+        ColumnLayout::new(4, 3, 1, blittability_proof),
         Err(WorldError::DescriptorAlignmentInvalid)
     ));
     assert!(matches!(
-        ColumnLayout::new(usize::MAX, 1, 1, witness),
+        ColumnLayout::new(usize::MAX, 1, 1, blittability_proof),
         Err(WorldError::DescriptorLayoutInvalid)
     ));
 
@@ -62,12 +63,13 @@ fn degenerate_layouts_are_typed_errors() {
     ));
 }
 
-/// An element whose size cannot be multiplied by the first growth's capacity
-/// is reported as a layout error rather than tripping an `expect`.
+/// A size that overflows while the column grows is reported as a layout error,
+/// not as a panic.
 #[test]
 fn an_unrepresentable_growth_is_a_layout_error() {
-    // One element of this size still describes a layout. Four of them overflow
-    // `usize`, so `grow_to` refuses the buffer size before it allocates.
+    // One element of this size still describes a layout. The first growth makes
+    // room for four rows, and four of this size overflow `usize`, so `grow_to`
+    // refuses the buffer size before it allocates.
     let unallocatable_growth = ColumnLayout {
         size: usize::MAX / 4 + 8,
         align: 8,

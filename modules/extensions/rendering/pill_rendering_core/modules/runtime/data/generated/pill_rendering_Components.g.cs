@@ -76,6 +76,24 @@ public partial struct CameraComponent
 
 namespace pill_rendering {
 
+[StructLayout(LayoutKind.Explicit, Size = 20)]
+public partial struct DirectionalLightComponent
+{
+    [FieldOffset(0)] public float Color0;
+    [FieldOffset(4)] public float Color1;
+    [FieldOffset(8)] public float Color2;
+    [FieldOffset(12)] public float Intensity;
+    [FieldOffset(16)] public byte CastsShadows;
+    /// Live ABI bytes of this component row (safe code).
+    public readonly Span<byte> Raw =>
+        MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref Unsafe.AsRef(in this), 1));
+}
+
+
+}
+
+namespace pill_rendering {
+
 [StructLayout(LayoutKind.Explicit, Size = 16)]
 public partial struct MeshRendererComponent
 {
@@ -92,7 +110,7 @@ public partial struct MeshRendererComponent
 namespace pill_rendering {
 
 [StructLayout(LayoutKind.Explicit, Size = 16)]
-public partial struct DirectionalLightComponent
+public partial struct AmbientLightComponent
 {
     [FieldOffset(0)] public float Color0;
     [FieldOffset(4)] public float Color1;
@@ -669,6 +687,18 @@ public sealed partial class Texture : global::TracyLive.RustObject, global::Trac
         : this(New(name, texture_type, loader).TakeHandle())
     {
     }
+}
+
+}
+
+namespace pill_rendering {
+
+/// <summary>The Rust enum <c>pill_rendering::TexturePlacement</c>.</summary>
+public enum TexturePlacement : byte
+{
+    Auto = 0,
+    Ram = 1,
+    Flash = 2,
 }
 
 }

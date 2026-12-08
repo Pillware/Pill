@@ -40,8 +40,8 @@ pub enum SemanticRole {
 
 /// The sink a generated message is written into, one part at a time.
 ///
-/// Generated `EngineMessage` implementations call this protocol directly, so
-/// no intermediate list or rebuilt string is ever created.
+/// Generated `EngineMessage` implementations call this protocol directly, so a
+/// message goes straight into the writer instead of being assembled first.
 pub trait MessageRenderer {
     /// Write one piece of plain text.
     ///
@@ -74,7 +74,7 @@ pub trait MessageRenderer {
 
 /// The rendering interface `#[engine_error]` generates for every error enum.
 ///
-/// The generated implementation walks the one message definition the variant
+/// The generated implementation reads the one message definition the variant
 /// carries and writes it through [`MessageRenderer`], so the plain and the
 /// styled output always agree.
 pub trait EngineMessage {

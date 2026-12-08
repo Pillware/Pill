@@ -12,10 +12,10 @@
 //!
 //! Assets are named by path: a project writes `"models/helmet.obj"` and gets a
 //! `Handle<Mesh>`, instead of decoding the bytes itself and inventing a name for
-//! the result. The path is found through the mounted asset directory and the
-//! type comes from the file's extension. A file with no `.meta` gets one with a
-//! new guid, when its directory can be written, so a scene reference saves the
-//! same identity the game holds.
+//! the result. The asset store finds the file at that path, and the file's
+//! extension decides the type. A file with no `.meta` gets one with a new guid,
+//! when its directory can be written, so a scene reference saves the same
+//! identity the game holds.
 
 // Standard library
 use std::path::Path;
@@ -129,12 +129,12 @@ pub fn import_scene_document(
         .ok_or_else(|| "the engine has no AssetManager".to_string())?;
     // Step 3: Import the scene and read its document back out. The guid comes
     // from the file's own header, which a standalone scene always carries.
-    let imported = assets
+    let scene_import = assets
         .import_standalone::<Scene>(Path::new(path))
         .map_err(|error| format!("`{path}` did not load: {error}"))?;
-    let guid = imported.guid;
+    let guid = scene_import.guid;
     let document = assets
-        .get(imported.handle)
+        .get(scene_import.handle)
         .map(|scene| scene.document().clone())
         .ok_or_else(|| format!("`{path}` did not stay loaded"))?;
     Ok((document, guid))
@@ -152,11 +152,11 @@ pub fn scene_database(engine: &Engine) -> AssetDatabase {
     if let Some(database) = world.get_resource::<AssetDatabase>() {
         return database.clone();
     }
-    let Some(root) = asset_store::mounted_directory() else {
+    let Some(asset_directory) = asset_store::mounted_directory() else {
         return AssetDatabase::new();
     };
     match world.get_resource::<ImportRegistry>() {
-        Some(registry) => AssetDatabase::from_directory(&root, registry),
+        Some(registry) => AssetDatabase::from_directory(&asset_directory, registry),
         None => AssetDatabase::new(),
     }
 }
@@ -166,8 +166,9 @@ pub fn scene_database(engine: &Engine) -> AssetDatabase {
 /// The document comes from [`import_scene_document`] and the references
 /// resolve through [`scene_database`]. [`Engine::load_scene_file`] and the
 /// startup scene load through here, so both resolve a reference by guid under
-/// the same rules. The editor's Open calls those two helpers as well, but
-/// replaces the world itself because it keeps the scene's guid.
+/// the same rules. The editor's Open calls [`import_scene_document`] and
+/// [`scene_database`] as well, but clears the world and calls [`load_scene`]
+/// itself, because it also needs the scene's guid.
 ///
 /// # Errors
 ///
@@ -223,20 +224,22 @@ mod tests {
     /// A scratch asset directory, mounted while the test holds the lock.
     struct ScratchAssetDirectory {
         root_directory: std::path::PathBuf,
-        _mounted: std::sync::MutexGuard<'static, ()>,
+        _mount_lock_guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl ScratchAssetDirectory {
-        fn new(label: &str) -> Self {
-            let mounted = mounted_directory_test_lock();
-            let root_directory = std::env::temp_dir()
-                .join(format!("pill-load-asset-{label}-{}", std::process::id()));
+        fn new(directory_label: &str) -> Self {
+            let mount_lock_guard = mounted_directory_test_lock();
+            let root_directory = std::env::temp_dir().join(format!(
+                "pill-load-asset-{directory_label}-{}",
+                std::process::id()
+            ));
             let _ = std::fs::remove_dir_all(&root_directory);
             std::fs::create_dir_all(&root_directory).unwrap();
             mount_directory(&root_directory);
             Self {
                 root_directory,
-                _mounted: mounted,
+                _mount_lock_guard: mount_lock_guard,
             }
         }
 
@@ -274,20 +277,24 @@ mod tests {
 
         let mut world = World::new();
         world.register_imported_asset::<Prop>();
-        let first = world
+        let first_handle = world
             .load_asset::<Prop>("props/a.prop")
             .expect("the prop loads");
         let assets = world.get_resource::<crate::asset::AssetManager>().unwrap();
-        assert_eq!(assets.guid_of(first), Some(guid), "the sidecar's guid");
         assert_eq!(
-            assets.get(first).map(|prop| prop.0.as_str()),
+            assets.guid_of(first_handle),
+            Some(guid),
+            "the sidecar's guid"
+        );
+        assert_eq!(
+            assets.get(first_handle).map(|prop| prop.0.as_str()),
             Some("a note")
         );
 
-        let again = world
+        let second_handle = world
             .load_asset::<Prop>("props/a.prop")
             .expect("the second load reuses the asset");
-        assert_eq!(again, first, "one path is one handle");
+        assert_eq!(second_handle, first_handle, "one path is one handle");
     }
 
     /// A scene load resolves its references through the world's asset database
@@ -312,21 +319,21 @@ mod tests {
             .expect("an engine owns an import registry")
             .clone();
 
-        // ...and the index the host would insert maps it to another, so which
-        // one a load used is visible in the record it finds.
-        let other_root_directory =
+        // ...and the index the host would insert maps it to another, so the
+        // record a load finds shows which one it used.
+        let index_root_directory =
             std::env::temp_dir().join(format!("pill-load-asset-other-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&other_root_directory);
-        std::fs::create_dir_all(other_root_directory.join("props")).unwrap();
-        std::fs::write(other_root_directory.join("props/other.prop"), "a note").unwrap();
+        let _ = std::fs::remove_dir_all(&index_root_directory);
+        std::fs::create_dir_all(index_root_directory.join("props")).unwrap();
+        std::fs::write(index_root_directory.join("props/other.prop"), "a note").unwrap();
         std::fs::write(
-            other_root_directory.join("props/other.prop.meta"),
+            index_root_directory.join("props/other.prop.meta"),
             format!(
                 r#"{{"format_version": 1, "asset_type": "pill_engine_core::asset_loading::tests::Prop", "guid": "{guid}", "settings": null}}"#
             ),
         )
         .unwrap();
-        let asset_index = AssetDatabase::from_directory(&other_root_directory, &registry);
+        let asset_index = AssetDatabase::from_directory(&index_root_directory, &registry);
 
         engine.world_mut().insert_resource(asset_index);
         let database = scene_database(&engine);
@@ -336,7 +343,7 @@ mod tests {
             "the world's index is the one a scene load uses"
         );
 
-        let _ = std::fs::remove_dir_all(&other_root_directory);
+        let _ = std::fs::remove_dir_all(&index_root_directory);
     }
 
     /// A file with no sidecar gets one, so the handle it returns can be saved
@@ -348,14 +355,14 @@ mod tests {
 
         let mut world = World::new();
         world.register_imported_asset::<Prop>();
-        let handle = world
+        let prop_handle = world
             .load_asset::<Prop>("props/b.prop")
             .expect("the prop loads");
         assert!(
             world
                 .get_resource::<crate::asset::AssetManager>()
                 .unwrap()
-                .guid_of(handle)
+                .guid_of(prop_handle)
                 .is_some(),
             "the load recorded a guid"
         );
@@ -365,7 +372,7 @@ mod tests {
         );
     }
 
-    /// A scene file loads from code, entities and all, under the ids it
+    /// A scene file loads from code with its entities, keeping the ids it
     /// carries.
     #[test]
     fn a_scene_loads_from_code() {
@@ -383,15 +390,15 @@ mod tests {
             .get_resource::<ImportRegistry>()
             .cloned()
             .unwrap();
-        let (document, report) = {
+        let (document, save_report) = {
             let world = writer.world();
             let assets = world.get_resource::<crate::asset::AssetManager>().unwrap();
             save_scene(world, assets, &registry, None)
         };
         assert!(
-            report.skipped_fields.is_empty(),
+            save_report.skipped_fields.is_empty(),
             "{:?}",
-            report.skipped_fields
+            save_report.skipped_fields
         );
         let bytes =
             render_standalone::<Scene>(AssetGuid::random().expect("a fresh guid"), &document)
@@ -400,10 +407,10 @@ mod tests {
         std::fs::write(scratch.root_directory.join("scenes/a.scene"), bytes).unwrap();
 
         let mut engine = Engine::new();
-        let loaded = engine
+        let scene_load = engine
             .load_scene_file("scenes/a.scene")
             .expect("the scene loads");
-        assert_eq!(loaded.entities, 1);
+        assert_eq!(scene_load.entities, 1);
         assert!(
             engine.world().entity_by_id(id).is_some(),
             "the entity kept the id the document gave it"
@@ -441,9 +448,9 @@ mod tests {
             "a fresh engine lists the scene type: {:?}",
             registry.standalone_types()
         );
-        let loaded = engine
+        let scene_load = engine
             .load_scene_file("scenes/empty.scene")
             .expect("the scene loads without a caller registering it");
-        assert_eq!(loaded.entities, 0);
+        assert_eq!(scene_load.entities, 0);
     }
 }

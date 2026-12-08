@@ -1,136 +1,87 @@
 [workspace]
 members = [
-    # One folder per layer, each holding only crates, so every one is globbed:
-    # every path a member glob matches must be a crate.
-    #
-    # The engine: the shared `pill_core` and `pill_engine_core` dylibs, the
-    # `pill_engine` facade compiled into every DLL, and their proc macros.
+    # One folder per layer. Every member glob matches only crates, so each path
+    # it reaches must be a crate.
+
+    # The engine dylibs, the `pill_engine` facade compiled into every DLL, and
+    # their proc macros.
     "engine/*",
-    # The asset pipeline: cooking and moving source assets, and the pack format
-    # a shipping build embeds.
+    # Asset cooking and the pack format a shipping build embeds.
     "assets/*",
-    # The renderer contract (`pill_renderer_api`) and the plain UI frame it
-    # carries (`pill_ui_frame::UiFrame`, W-0032): one shared dylib, so the
-    # frame's UI type has one identity across every artifact that builds or
-    # draws it.
+    # The renderer contract and the plain UI frame it carries: one shared dylib,
+    # so a frame has one type identity across every artifact.
     "rendering/*",
-    # The in-game egui UI (W-0028): a shared dylib, so a project's egui context
-    # outlives a project reload and its frame is neutral data the renderer
-    # draws.
+    # The in-game egui UI: a shared dylib, so a project's egui context outlives
+    # a project reload.
     "ui/*",
-    # Hosting and running a project: the player, the development host and the
-    # source scanner the host patches through.
+    # The player, the development host and the source scanner it patches through.
     "hosting/*",
-    # The frontends - `pill_standalone`, `pill_web` - and the `pill_input`
-    # gamepad glue they and the editor share. Every crate here is named
-    # `pill_*`, the same convention as the extensions; the glob matches that
-    # prefix only, so `frontends/build_support/` (build-script source, not a
-    # crate) is left alone.
+    # The frontends and the input glue they share. Crates here are `pill_*`, so
+    # `frontends/build_support/` (not a crate) is left alone.
     "frontends/pill_*",
-    # The egui editor: its executable, its shared core dylib, its shell module
-    # (`pill_editor_shell`, the docked UI the editor loads and hot-reloads) and
-    # the browser editor frontend (`pill_web_editor`), in their own folder
-    # beside the other layers. Every crate here is named `pill_*`, so the glob
-    # leaves `editor/generated/` (the host-written wrappers, below) alone.
+    # The editor executable, its shared core dylib, the shell module it
+    # hot-reloads and the browser frontend. `editor/generated/` is matched below.
     "editor/pill_*",
-    # The C# half of the engine: the bridge crate, plus the managed runtime and
-    # compiler that live beside it. This one is named explicitly rather than
-    # globbed, because `csharp/` is not all crates - the other two are MSBuild
-    # projects with no manifest for cargo to read.
+    # The C# bridge; the other `csharp/` projects are MSBuild projects with no
+    # manifest, so this one is named explicitly.
     "csharp/pill_csharp_bridge",
-    # Extensions: one folder per extension, `extensions/<extension>/`, holding
-    # that extension's crates under a `modules/` folder. A crate is either
-    # `modules/runtime` (the extension itself) or `modules/editor` (its editor
-    # part). Every crate is named `pill_*`; adding an extension is just
-    # creating the folder.
+    # Extensions: `modules/runtime` is the extension, `modules/editor` its
+    # editor part.
     "extensions/*/modules/*",
-    # A group folder - a folder under `extensions/` with no `modules/` folder of
-    # its own - holds extension folders, each laid out like any other
-    # (`extensions/rendering/pill_renderer/modules/runtime`). A group never
-    # nests, so this glob reaches exactly one level into it.
+    # Group folders, one level deep:
+    # `extensions/rendering/pill_renderer/modules/runtime`.
     "extensions/*/*/modules/*",
-    # The rendering data crate sits one level below its group child's
-    # `modules/runtime` (`pill_rendering_core/modules/runtime/data`), deeper
-    # than the group glob reaches, so it is listed explicitly and its parent is
-    # excluded: every path a member glob matches must be a crate, and `runtime`
-    # itself is not one. The shared logic crate beside it
-    # (`.../runtime/core`, `pill_rendering_core`) is listed the same way, and it
-    # is a library the renderers link rather than a module anything loads.
+    # Deeper than the globs reach: `runtime` is a folder, not a crate, so its
+    # children are listed and `runtime` itself is excluded below.
     "extensions/rendering/pill_rendering_core/modules/runtime/data",
     "extensions/rendering/pill_rendering_core/modules/runtime/core",
-    # The host-generated `host_module_<crate>` wrappers, one per loaded
-    # extension crate, in the `generated/` folder of the extension they wrap -
-    # a grouped extension's wrappers live in its own `generated/` - and one per
-    # loaded editor module, in the editor folder's `generated/`.
+    "extensions/rendering/pill_rendering_core/modules/runtime/shaders",
+    # The software renderer's crates, grouped under `modules/runtime` the same way.
+    "extensions/rendering/pill_software_renderer/modules/runtime/core",
+    "extensions/rendering/pill_software_renderer/modules/runtime/config",
+    "extensions/rendering/pill_software_renderer/modules/runtime/shader_generated",
+    "extensions/rendering/pill_software_renderer/modules/runtime/shader_runtime",
+    "extensions/rendering/pill_software_renderer/modules/runtime/shader_translator",
+    "extensions/rendering/pill_software_renderer/modules/runtime/dev_interpreter",
+    # `host_module_<crate>` wrappers the host generates per loaded module.
     "extensions/*/generated/*",
     "extensions/*/*/generated/*",
     "editor/generated/*",
-    # The host-generated `host_project_<package>` members: projects live
-    # outside this workspace, so their members are generated here instead.
+    # `host_project_<package>` members the host generates for projects outside
+    # this workspace.
     "projects_generated/*",
 ]
-# The anchors keep the generated-member globs above from ever matching
-# nothing. Cargo reads a glob that matches nothing as a literal path and then
-# fails to load the workspace - which is exactly the state of a fresh clone,
-# before the host has generated anything, or of a group folder with no
-# extension in it yet. Each anchor is a tracked README the glob always matches,
-# excluded here so it never becomes a member.
-#
-# NOTE: do NOT exclude the generated `host_module_*` / `host_project_*` crates.
-# They are generated by the host at runtime and are gitignored, so a stale one
-# left by an earlier run can fail `cargo check --workspace` - but excluding them
-# breaks the host itself, which builds them with `cargo build --package
-# host_project_<name>` from this workspace root and needs them to resolve as
-# members. Membership is also what makes the project resolve the same
-# dependency graph as the host, which is what keeps component type identities
-# and the shared library's mangled symbol names in agreement. A stale generated
-# crate is fixed by letting the host regenerate it, not by excluding it.
+# Anchors so the generated-member globs above never match nothing: cargo fails
+# to load the workspace when a member glob matches nothing.
+
+# Keep the generated `host_module_*` / `host_project_*` crates as members: the
+# host builds them from this workspace and needs them resolved here.
 exclude = [
     "extensions/_workspace_anchor",
-    # The rendering crates' folder groups them by layer - data, core - and
-    # `runtime` is not a crate itself.
+    # `runtime` is a group folder, not a crate.
     "extensions/rendering/pill_rendering_core/modules/runtime",
+    "extensions/rendering/pill_software_renderer/modules/runtime",
+    "frontends/pill_embedded",
     "projects_generated/README.md",
     "editor/generated/README.md",
 ]
 resolver = "2"
 
-# Workspace-wide lint policy, inherited by every member via `lints.workspace = true`.
-#
-# These are the lints that pin conventions this codebase already follows -
-# unsafe operations inside `unsafe fn` bodies must be inside explicit `unsafe`
-# blocks, and every `unsafe` block must carry a `// SAFETY:` justification -
-# so enabling them costs nothing today and ratchets against regressions. Start
-# at `warn`; the project's 0-warning discipline means a lint can be promoted
-# to `deny` once it is known to be clean across every feature configuration.
+# Workspace-wide lint policy, inherited by every member via `lints.workspace`.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
 
-# Release profiles are defined here, at the workspace root, so every member
-# builds with the same optimization settings. They used to live in
-# `pill_engine/Cargo.toml`, where Cargo ignored them because profiles must be
-# declared by the root package; the host now logs the intent instead of a
-# "profiles for the non root package will be ignored" warning.
-#
-# NOTE: `panic = "abort"` was set here and could never build. `pill_core` is a
-# `dylib`, and a Rust dylib is always compiled with unwinding, so every release
-# build failed with "the linked panic runtime `panic_unwind` is not compiled
-# with this crate's panic strategy `abort`". Unwinding is also what the
-# `catch_unwind` guards extensions use across the C ABI boundary need:
-# with `abort`, a panicking module took the whole host down instead of being
-# caught and rolled back. The setting was incompatible with this workspace
-# twice over.
-#
-# NOTE: `lto = "fat"` cannot be combined with the `-C prefer-dynamic` that
-# `.cargo/config.toml` sets for the hot-reload build - rustc refuses the pairing
-# outright when targeting Windows. A release binary links everything into one
-# image and needs no shared engine, so it clears the flag; no cargo setting can,
-# because cargo merges config arrays rather than replacing them. Build with
-# `devops/ci_cd/build_shipping.sh`, which clears `RUSTFLAGS` and forwards its
-# arguments to cargo.
+# Profiles must be declared by the workspace root; cargo ignores them in a
+# member manifest.
+
+# `panic = "unwind"` is required: a dylib always unwinds, and extensions rely on
+# `catch_unwind` across the C ABI.
+
+# `lto = "fat"` cannot be combined with the `-C prefer-dynamic` hot reload
+# sets; build releases with `python devops/tools/pill.py build`.
 [profile.release]
 opt-level = "s"
 lto = "fat"
@@ -138,10 +89,7 @@ codegen-units = 1
 strip = true
 panic = "unwind"
 
-# Speed-optimized release profile: trades binary size for maximum throughput.
-# Uses opt-level=3 (aggressive inlining, loop unrolling, auto-vectorization)
-# instead of opt-level="s" (size-optimized). Recommended for production
-# deployments where throughput matters more than binary size.
+# Speed-focused release: `opt-level = 3` instead of the size-focused `"s"`.
 [profile.release-fast]
 inherits = "release"
 opt-level = 3
@@ -150,10 +98,12 @@ opt-level = 3
 inherits = "release"
 debug = true
 
-# Optimized development profile: the dev host with hot reload, at full speed.
-# `release` cannot host hot reload (its `lto = "fat"` refuses `-C prefer-dynamic`),
-# so measuring performance in a dev host needs a profile of its own. The host
-# builds every module with its own profile, so modules follow automatically.
+# A full-speed development host: `release` cannot host hot reload.
 [profile.development-optimized]
 inherits = "dev"
 opt-level = 3
+
+# The fork adds `espidf` to `inventory`'s `target_os` list, without which an
+# embedded image registers no components. See `forks/inventory/README.pill.md`.
+[patch.crates-io]
+inventory = { path = "forks/inventory" }

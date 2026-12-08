@@ -41,6 +41,7 @@ from core.editor_log_tokens import (
     PROJECT_EDITOR_RELOADED_TOKEN,
     PROJECT_HOOK_TOKEN,
     PROJECT_RELOAD_TOKEN,
+    SCENE_SAVED_TOKEN,
     SELECTION_CHANGED_TOKEN,
     TAB_ACTIVATED_TOKEN,
     TEST_COMMAND_INVOKED_TOKEN,
@@ -62,12 +63,12 @@ CONTEXT_COMMAND = "pill_test.editor_context_command"
 # The rectangle the shell logs for a placed command's button, once per
 # placement, so a suite can click it the way a person does.
 COMMAND_BUTTON_RECT = re.compile(
-    r'\[editor\] command button rect \|[^\n]*command="?pill_test\.editor_command"?'
+    r'command button rect \|[^\n]*command="?pill_test\.editor_command"?'
     r'[^\n]*slot="?inspector_component_header"?[^\n]*'
     r"x=([-\d.]+)\s+y=([-\d.]+)\s+width=([\d.]+)\s+height=([\d.]+)"
 )
 TOOLBAR_COMMAND_RECT = re.compile(
-    r'\[editor\] command button rect \|[^\n]*command="?pill_test\.editor_command"?'
+    r'command button rect \|[^\n]*command="?pill_test\.editor_command"?'
     r'[^\n]*slot="?toolbar"?[^\n]*'
     r"x=([-\d.]+)\s+y=([-\d.]+)\s+width=([\d.]+)\s+height=([\d.]+)"
 )
@@ -96,9 +97,13 @@ PROBE_COMPONENT = "ModuleTest"
 CALLBACK_COUNT = 11
 
 
-# The event names the executable reports for this crate's registrations.
+# The event names the executable reports for this crate's registrations. The
+# line's target is the editor's own, so the message text is what is matched.
 EXECUTABLE_REGISTERED = re.compile(
-    r'\[editor\] hook registered \|[^\n]*source="pill_test_editor"[^\n]*event="([a-z-]+)"'
+    log_layout.message_then_fields_pattern(
+        re.escape(HOOK_EXECUTABLE_REGISTERED_TOKEN),
+        r'\s+source="?pill_test_editor"?\s+event="([a-z-]+)"',
+    )
 )
 
 
@@ -142,7 +147,7 @@ def run_editor_api_steps(context: StepContext) -> None:
         test_seconds=420,
         binary=context.binary,
     )
-    session.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"})
+    session.start(preferences={"editor.continuous_redraw": True})
     try:
         _drive_api(session)
     finally:
@@ -301,7 +306,7 @@ def _drive_api(session: EditorSession) -> None:
     # Step 9: an asset command reaches the asset callback.
     begin = session.length()
     session.send("scene save res/api_probe.scene")
-    session.wait(r"\[editor\] scene saved[^\n]*", 60, "the scene saved", begin)
+    session.wait(re.escape(SCENE_SAVED_TOKEN), 60, "the scene saved", begin)
     begin = session.length()
     session.send("edit asset delete res/api_probe.scene")
     session.wait(

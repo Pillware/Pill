@@ -1,0 +1,30 @@
+[package]
+name = "cube_esp32_rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+# `cdylib` for hot reload: the host loads this as a DLL. `rlib` so a shipping build,
+# the ESP32 image included, can link it straight in; a cdylib cannot be a library dependency.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Draws the rotating cube to a 240x280 ST7789 display over SPI, and pulls in the
+# crates that needs. A desktop build without it compiles the scene and shows nothing.
+rendering = ["dep:pill_rendering", "dep:glam", "dep:bytemuck", "dep:esp-idf-hal"]
+
+[dependencies]
+pill_engine = { path = "../../../modules/engine/pill_engine" }
+# Renderer data only (components, assets, display output contract); the renderer is the frontend's.
+# `default-features = false` keeps its module exports out of this project's DLL.
+pill_rendering = { path = "../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false, optional = true }
+glam = { version = "0.33", optional = true }
+# Views the display's word-aligned staging buffer as bytes, without `unsafe`.
+bytemuck = { version = "1", optional = true }
+
+# The ESP32-C6's SPI bus and pins, for the display. The device's own SDK crate, so
+# only the device build resolves it.
+[target.'cfg(target_os = "espidf")'.dependencies]
+esp-idf-hal = { version = "0.44", optional = true }
+
+[workspace]

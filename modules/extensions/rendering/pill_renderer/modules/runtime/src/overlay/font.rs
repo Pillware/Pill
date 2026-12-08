@@ -1,19 +1,18 @@
-//! The bitmap font the debug labels are drawn in: one 5 by 7 pixel glyph per
-//! character, drawn into a single atlas, and the quads a line of text becomes.
+//! The bitmap font the debug labels are drawn in.
 //!
 //! # Responsibilities
 //!
-//! - Hold the glyphs as readable pixel art ([`GLYPHS`]) and draw them into one
-//!   single-channel atlas ([`build_atlas`]).
+//! - Re-export the glyph table the renderers share ([`GLYPHS`]) and draw it
+//!   into one single-channel atlas ([`build_atlas`]).
 //! - Hand that atlas to the UI painter as a texture under its own reserved
 //!   id ([`texture_set`], [`FONT_TEXTURE`]).
 //! - Turn a label into glyph quads at a pixel position ([`layout_text`]).
 //!
 //! # Design
 //!
-//! Debug labels need to be readable, not pretty, and they must not depend on a
-//! font file being found at runtime. The glyphs therefore live in the source,
-//! and the atlas is built from them when the renderer starts.
+//! Each character is a 5 by 7 pixel glyph. The glyphs live in the source rather
+//! than in a font file, so a debug label never depends on finding one at
+//! runtime, and the atlas is built from them when the renderer starts.
 //!
 //! A lowercase letter draws as its uppercase form, and a character the font
 //! does not have draws as `?`.
@@ -22,28 +21,30 @@
 use std::sync::Arc;
 
 // External crates
+pub(super) use pill_rendering_core::debug_font::{GLYPHS, GLYPH_HEIGHT, GLYPH_WIDTH};
 use pill_ui_frame::{TextureId, UiTextureFilter, UiTextureSet};
 
 // =============================================================================
 // Constants
 // =============================================================================
 
-pub(super) use pill_rendering_core::debug_font::{GLYPHS, GLYPH_HEIGHT, GLYPH_WIDTH};
-/// An atlas cell: the glyph plus one pixel of space to its right and below,
+/// How wide an atlas cell is: the glyph plus one pixel of space on its right,
 /// so sampling one glyph never bleeds into the next.
 const CELL_WIDTH: u32 = GLYPH_WIDTH + 1;
+/// How tall an atlas cell is: the glyph plus one pixel of space below it, for
+/// the same reason.
 const CELL_HEIGHT: u32 = GLYPH_HEIGHT + 1;
 /// How many cells one atlas row holds.
 const ATLAS_COLUMNS: u32 = 16;
 /// How many screen pixels one glyph pixel covers.
 pub(super) const GLYPH_SCALE: f32 = 2.0;
 
-/// The texture the label list samples the font from.
+/// The id of the texture the label list samples the font from.
 ///
-/// The id is reserved at the top of the UI's id space. `pill_project_ui` maps
-/// egui's managed textures to `1 << 63 | id` and its user textures below that
-/// ceiling, so the only managed texture that could reach this id is the
-/// largest one.
+/// The id is the very top of the UI's id space. `pill_project_ui` gives egui's
+/// managed textures (the ones egui builds itself) ids with bit 63 set, and
+/// application textures ids below that. Only the largest managed id could ever
+/// reach this one.
 pub(crate) const FONT_TEXTURE: TextureId = TextureId(u64::MAX);
 
 // =============================================================================
@@ -94,8 +95,8 @@ pub(super) fn line_height(scale: f32) -> f32 {
 /// The width is [`ATLAS_COLUMNS`] cells, and the height is as many rows of
 /// cells as the glyph table needs.
 pub(super) fn atlas_size() -> (u32, u32) {
-    let rows = (GLYPHS.len() as u32).div_ceil(ATLAS_COLUMNS);
-    (ATLAS_COLUMNS * CELL_WIDTH, rows * CELL_HEIGHT)
+    let row_count = (GLYPHS.len() as u32).div_ceil(ATLAS_COLUMNS);
+    (ATLAS_COLUMNS * CELL_WIDTH, row_count * CELL_HEIGHT)
 }
 
 /// Draw every glyph of [`GLYPHS`] into its cell, in table order.
@@ -145,25 +146,25 @@ pub(crate) fn texture_set() -> UiTextureSet {
     font_texture_set
 }
 
-/// The top-left texel of the cell that holds the glyph at `index`.
-fn cell_origin(index: usize) -> (u32, u32) {
-    let index = index as u32;
+/// The top-left texel of the cell that holds the glyph at `glyph_table_index`.
+fn cell_origin(glyph_table_index: usize) -> (u32, u32) {
+    let cell_index = glyph_table_index as u32;
     (
-        (index % ATLAS_COLUMNS) * CELL_WIDTH,
-        (index / ATLAS_COLUMNS) * CELL_HEIGHT,
+        (cell_index % ATLAS_COLUMNS) * CELL_WIDTH,
+        (cell_index / ATLAS_COLUMNS) * CELL_HEIGHT,
     )
 }
 
-/// The glyph to draw for `character`.
+/// The index in [`GLYPHS`] of the glyph to draw for `character`.
 ///
 /// A lowercase letter uses its uppercase form, and a character the font does
 /// not have uses `?`. If the table held no `?` either, the first glyph (the
 /// space) is used, so the returned index is always valid.
 fn glyph_index(character: char) -> usize {
     let wanted_character = character.to_ascii_uppercase();
-    let lookup = |target: char| GLYPHS.iter().position(|(glyph, _)| *glyph == target);
-    lookup(wanted_character)
-        .or_else(|| lookup('?'))
+    let find_glyph = |target: char| GLYPHS.iter().position(|(glyph, _)| *glyph == target);
+    find_glyph(wanted_character)
+        .or_else(|| find_glyph('?'))
         .unwrap_or(0)
 }
 
@@ -173,9 +174,9 @@ fn glyph_index(character: char) -> usize {
 /// A newline starts the next line under the first character of the line
 /// above.
 pub(super) fn layout_text(text: &str, x: f32, y: f32, scale: f32) -> Vec<GlyphQuad> {
-    let advance = CELL_WIDTH as f32 * GLYPH_SCALE * scale;
-    let line_height = (CELL_HEIGHT + 2) as f32 * GLYPH_SCALE * scale;
-    let size = [
+    let pen_advance = CELL_WIDTH as f32 * GLYPH_SCALE * scale;
+    let line_height_pixels = (CELL_HEIGHT + 2) as f32 * GLYPH_SCALE * scale;
+    let quad_size = [
         GLYPH_WIDTH as f32 * GLYPH_SCALE * scale,
         GLYPH_HEIGHT as f32 * GLYPH_SCALE * scale,
     ];
@@ -184,7 +185,7 @@ pub(super) fn layout_text(text: &str, x: f32, y: f32, scale: f32) -> Vec<GlyphQu
     for character in text.chars() {
         if character == '\n' {
             pen_x = x;
-            pen_y += line_height;
+            pen_y += line_height_pixels;
             continue;
         }
         // A space advances without drawing anything.
@@ -192,11 +193,11 @@ pub(super) fn layout_text(text: &str, x: f32, y: f32, scale: f32) -> Vec<GlyphQu
             let (atlas_x, atlas_y) = cell_origin(glyph_index(character));
             quads.push(GlyphQuad {
                 origin: [pen_x, pen_y],
-                size,
+                size: quad_size,
                 atlas_origin: [atlas_x, atlas_y],
             });
         }
-        pen_x += advance;
+        pen_x += pen_advance;
     }
     quads
 }
@@ -215,15 +216,18 @@ mod tests {
     fn the_texture_set_carries_the_atlas_as_white_coverage() {
         let atlas = build_atlas();
         let font_texture_set = texture_set();
-        let texture = &font_texture_set.textures[0];
-        assert_eq!((texture.width, texture.height), atlas_size());
-        let pixels = &texture.pixels;
-        let lit = atlas
+        let font_texture = &font_texture_set.textures[0];
+        assert_eq!((font_texture.width, font_texture.height), atlas_size());
+        let pixels = &font_texture.pixels;
+        let lit_texel_index = atlas
             .texels
             .iter()
             .position(|&texel| texel == 255)
             .expect("a lit texel");
-        assert_eq!(&pixels[lit * 4..lit * 4 + 4], &[255, 255, 255, 255]);
+        assert_eq!(
+            &pixels[lit_texel_index * 4..lit_texel_index * 4 + 4],
+            &[255, 255, 255, 255]
+        );
         assert_eq!(
             &pixels[..4],
             &[255, 255, 255, 0],

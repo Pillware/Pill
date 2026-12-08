@@ -4,8 +4,8 @@
 //! # Responsibilities
 //!
 //! - Show that a component registered through `register_all_components` with a
-//!   `Default` impl is built - as the editor's Add Component builds it - from
-//!   that default, and that a supplied field still overrides it.
+//!   `Default` impl is built from that default, the way the editor's Add
+//!   Component builds it, and that a supplied field still overrides it.
 //! - Show that a component without `Default` still derives, registers and
 //!   builds, starting from zeros.
 //! - Show that the engine's transform is built at unit scale.
@@ -41,7 +41,11 @@ struct PlainProbe {
 }
 
 /// Builds `T`'s image from `fields` and reads it back as a `T`.
-fn built<T: Copy>(world: &World, component_name: &str, fields: &[(String, FieldValue)]) -> T {
+fn build_and_read_component<T: Copy>(
+    world: &World,
+    component_name: &str,
+    fields: &[(String, FieldValue)],
+) -> T {
     let image = world
         .build_component_image(component_name, fields)
         .expect("the component builds");
@@ -52,16 +56,24 @@ fn built<T: Copy>(world: &World, component_name: &str, fields: &[(String, FieldV
 }
 
 /// The registered name of the component `T`, read from an entity carrying
-/// `value`.
-fn component_name<T: pill_engine::Component>(world: &mut World, value: T, suffix: &str) -> String {
+/// `component_value`.
+fn component_name<T: pill_engine::Component>(
+    world: &mut World,
+    component_value: T,
+    suffix: &str,
+) -> String {
     let entity = world
         .create_entity()
-        .with(value)
+        .with(component_value)
         .build()
         .expect("entity builds");
     world
         .entity_component_names(entity)
-        .and_then(|names| names.into_iter().find(|name| name.ends_with(suffix)))
+        .and_then(|component_names| {
+            component_names
+                .into_iter()
+                .find(|name| name.ends_with(suffix))
+        })
         .unwrap_or_else(|| panic!("`{suffix}` is registered"))
 }
 
@@ -69,15 +81,15 @@ fn component_name<T: pill_engine::Component>(world: &mut World, value: T, suffix
 fn a_component_is_built_from_its_default_and_fields_override_it() {
     let mut world = World::new();
     register_all_components(&mut world).expect("registration succeeds");
-    let name = component_name(&mut world, SizedProbe::default(), "SizedProbe");
+    let registered_name = component_name(&mut world, SizedProbe::default(), "SizedProbe");
 
-    let from_default: SizedProbe = built(&world, &name, &[]);
+    let from_default: SizedProbe = build_and_read_component(&world, &registered_name, &[]);
     assert_eq!(from_default.size, [1.0, 1.0, 1.0]);
     assert_eq!(from_default.weight, 2.5);
 
-    let overridden: SizedProbe = built(
+    let overridden: SizedProbe = build_and_read_component(
         &world,
-        &name,
+        &registered_name,
         &[("weight".to_string(), FieldValue::F32(7.0))],
     );
     assert_eq!(
@@ -92,8 +104,8 @@ fn a_component_is_built_from_its_default_and_fields_override_it() {
 fn a_component_without_default_starts_from_zeros() {
     let mut world = World::new();
     register_all_components(&mut world).expect("registration succeeds");
-    let name = component_name(&mut world, PlainProbe { count: 3 }, "PlainProbe");
-    let plain: PlainProbe = built(&world, &name, &[]);
+    let registered_name = component_name(&mut world, PlainProbe { count: 3 }, "PlainProbe");
+    let plain: PlainProbe = build_and_read_component(&world, &registered_name, &[]);
     assert_eq!(plain.count, 0);
 }
 
@@ -101,12 +113,12 @@ fn a_component_without_default_starts_from_zeros() {
 fn an_added_transform_has_unit_scale() {
     let mut world = World::new();
     pill_engine::register_transform_component(&mut world);
-    let name = component_name(
+    let registered_name = component_name(
         &mut world,
         TransformComponent::default(),
         "TransformComponent",
     );
-    let transform: TransformComponent = built(&world, &name, &[]);
+    let transform: TransformComponent = build_and_read_component(&world, &registered_name, &[]);
     assert_eq!(transform.scale, [1.0, 1.0, 1.0]);
     assert_eq!(transform.rotation, [0.0, 0.0, 0.0, 1.0]);
 }
