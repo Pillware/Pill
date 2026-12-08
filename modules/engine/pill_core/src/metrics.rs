@@ -280,7 +280,7 @@ impl MetricsExport {
         // Step 2: Append the scope recorder's frame summaries, as their own
         // line kinds. They never go through a metric cell, so no Tracy plot is
         // created for a scope node.
-        text.push_str(&self.scope_lines(seconds));
+        export_text.push_str(&self.scope_lines(elapsed_seconds));
         // Step 3: Append the whole pass in one write, so a reader never sees
         // half of a pass's lines.
         if !export_text.is_empty() {
@@ -850,7 +850,7 @@ mod tests {
             text.contains("\"metric\":\"profile.overhead_ms\""),
             "{text}"
         );
-        let export = recorder.export.as_ref().expect("the export exists");
+        let export = recorder.metrics_export.as_ref().expect("the export exists");
         assert!(
             export.cells.lock().expect("the cells lock").is_empty(),
             "a scope node never becomes a metric cell"

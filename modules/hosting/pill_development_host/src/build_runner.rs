@@ -170,6 +170,9 @@ pub(crate) const STAGED_DEPENDENCY_SUBDIRECTORY: &str = "target/hot/deps";
 /// Directory holding one stamp per module, recording what the host built.
 const ARTIFACT_STAMP_DIRECTORY: &str = "pill_standalone_temp/artifact_stamps";
 
+/// The file in the module build tree that records which host posture filled it.
+const MODULE_BUILD_POSTURE_FILE: &str = "posture";
+
 /// How many directory levels below the workspace root a member manifest can
 /// sit.
 ///
@@ -470,6 +473,44 @@ fn confirm_staged_artifacts(
 // Free Functions
 // =============================================================================
 
+/// The name of the posture a module build has to reproduce.
+///
+/// The engine dylibs a build produces are named after the features its
+/// dependency graph resolved, so a build tree filled by one host cannot serve
+/// another: the second host reuses the first one's engine copies, its modules
+/// link an engine it does not run, and the load fails as an engine-dylib
+/// mismatch. The cargo anchor (the host's own package) and the features the
+/// host forwards are what make two hosts' graphs differ, so they name the
+/// posture.
+fn module_build_posture_name() -> String {
+    let anchor_package = host_anchor_package().unwrap_or_else(|| "engine".to_owned());
+    let mut features = host_posture_features();
+    features.sort_unstable();
+    format!("{anchor_package}:{}", features.join(","))
+}
+
+/// Empties the module build tree when another posture filled it.
+///
+/// A tree left by a dev host makes an editor session's modules reuse that
+/// host's engine dylibs, which cannot resolve against the editor's, and the
+/// reverse holds too. Both orderings happen in one checkout: the editor suite
+/// runs after the host suites, and a person runs the game and then the editor.
+/// Clearing it costs one full module build per posture switch, and it is what
+/// keeps every artifact in the tree from one graph.
+fn reuse_module_build_tree_only_for_this_posture(workspace_root: &Path) {
+    let build_tree = workspace_root.join(crate::config::MODULE_BUILD_TARGET_DIRECTORY);
+    let posture_file = build_tree.join(MODULE_BUILD_POSTURE_FILE);
+    let posture = module_build_posture_name();
+    if std::fs::read_to_string(&posture_file).is_ok_and(|recorded| recorded == posture) {
+        return;
+    }
+    // A tree that cannot be cleared leaves artifacts of another graph behind;
+    // the load-time mismatch check names that, rather than this failing here.
+    let _ = std::fs::remove_dir_all(&build_tree);
+    let _ = std::fs::create_dir_all(&build_tree);
+    let _ = std::fs::write(&posture_file, posture);
+}
+
 /// Applies the environment and argument overrides that every host-spawned
 /// cargo build needs, whichever path starts it.
 ///
@@ -479,7 +520,9 @@ fn confirm_staged_artifacts(
 ///
 /// - `CARGO_TARGET_DIR` points into the private module build tree, so cargo
 ///   never has to delete a DLL the host has mapped (see
-///   [`crate::config::MODULE_BUILD_TARGET_DIRECTORY`]).
+///   [`crate::config::MODULE_BUILD_TARGET_DIRECTORY`]). A tree another posture
+///   filled is emptied first, so the build never reuses engine dylibs whose
+///   exported names hash a different graph.
 /// - The engine features ([`host_engine_features`]) are passed explicitly. When
 ///   the host was started by the dioxus CLI, is an editor, or is the windowed
 ///   standalone, they are instead reproduced by anchoring the build to the
@@ -493,6 +536,7 @@ fn confirm_staged_artifacts(
 ///
 /// Only cargo builds take these overrides; `dotnet` module builds ignore them.
 pub(crate) fn apply_cargo_host_overrides(command: &mut Command, workspace_root: &Path) {
+    reuse_module_build_tree_only_for_this_posture(workspace_root);
     command.env(
         "CARGO_TARGET_DIR",
         workspace_root.join(crate::config::MODULE_BUILD_TARGET_DIRECTORY),
@@ -2766,6 +2810,45 @@ mod tests {
     use super::*;
 
     use crate::scratch::{date_file, ScratchDirectory};
+
+    /// A module build tree another posture filled is emptied before it is used,
+    /// and one this posture filled is kept.
+    ///
+    /// The engine dylibs in the tree carry the exported names of one feature
+    /// graph, so a tree shared between an editor and a dev host makes the
+    /// second one load modules linked against an engine it does not run.
+    #[test]
+    fn the_module_build_tree_only_serves_one_posture() {
+        let workspace = ScratchDirectory::new("module_build_posture");
+        let build_tree = workspace.join(crate::config::MODULE_BUILD_TARGET_DIRECTORY);
+        std::fs::create_dir_all(&build_tree).expect("create the build tree");
+        let stale_artifact = build_tree.join("stale.dll");
+        std::fs::write(&stale_artifact, b"another posture").expect("write the stale artifact");
+        std::fs::write(
+            build_tree.join(MODULE_BUILD_POSTURE_FILE),
+            "pill_standalone:dev,development",
+        )
+        .expect("write the other posture");
+
+        reuse_module_build_tree_only_for_this_posture(&workspace);
+
+        assert!(
+            !stale_artifact.exists(),
+            "another posture's artifacts must be gone"
+        );
+        assert!(
+            build_tree.join(MODULE_BUILD_POSTURE_FILE).is_file(),
+            "the tree records the posture it now serves"
+        );
+
+        let kept_artifact = build_tree.join("fresh.dll");
+        std::fs::write(&kept_artifact, b"this posture").expect("write the fresh artifact");
+        reuse_module_build_tree_only_for_this_posture(&workspace);
+        assert!(
+            kept_artifact.exists(),
+            "a tree this posture filled is reused"
+        );
+    }
 
     /// The batch token: a file written after the batch invalidates it, a file
     /// written before it does not, and a missing directory counts as changed.

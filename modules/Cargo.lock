@@ -491,15 +491,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
-name = "cube_rust"
-version = "0.1.0"
-dependencies = [
- "glam 0.33.7",
- "pill_engine",
- "pill_rendering",
-]
-
-[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1173,6 +1164,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_module_pill_physics_editor"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_physics_editor",
+]
+
+[[package]]
 name = "host_module_pill_renderer"
 version = "0.1.0"
 dependencies = [
@@ -1213,6 +1212,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "host_module_pill_spline_editor"
+version = "0.1.0"
+dependencies = [
+ "pill_engine",
+ "pill_spline_editor",
+]
+
+[[package]]
 name = "host_module_pill_test"
 version = "0.1.0"
 dependencies = [
@@ -1229,16 +1236,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "host_project_native"
+name = "host_project_scene"
 version = "0.1.0"
 dependencies = [
- "pill_core",
+ "glam 0.33.7",
  "pill_engine",
+ "pill_project_ui",
  "pill_renderer_api",
  "pill_rendering",
- "pill_spline",
  "serde",
- "tracing",
 ]
 
 [[package]]
@@ -2801,13 +2807,6 @@ dependencies = [
 [[package]]
 name = "pill_shipping_bundle"
 version = "0.0.0"
-dependencies = [
- "cube_rust",
- "pill_assets",
- "pill_player",
- "pill_renderer",
- "pill_rendering",
-]
 
 [[package]]
 name = "pill_software_renderer"

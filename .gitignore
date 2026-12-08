@@ -16,6 +16,9 @@
 /modules/extensions/*/modules/*/target/
 /modules/extensions/**/modules/*/target/
 /modules/extensions/**/modules/runtime/*/target/
+# `pill_embedded` is a workspace of its own; a cargo command run from its
+# folder without CARGO_TARGET_DIR builds beside it.
+/modules/frontends/pill_embedded/target/
 
 # C# build output, wherever a project lives.
 bin/

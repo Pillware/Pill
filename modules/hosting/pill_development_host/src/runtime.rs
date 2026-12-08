@@ -4568,32 +4568,37 @@ mod tests {
     #[test]
     fn every_managed_swap_site_runs_the_same_bookkeeping() {
         let source = include_str!("runtime.rs");
+        // Matched with every space and line break removed, so a call rustfmt
+        // has wrapped still counts.
+        let compact: String = source.split_whitespace().collect();
         // Spelled in two pieces so this test does not match itself.
         let managed_call = concat!("note_managed_swap", "(host);");
         assert_eq!(
-            source.matches(managed_call).count(),
+            compact.matches(managed_call).count(),
             2,
             "the build completion and the loader poll each call the managed wrapper once"
         );
         // The native swap calls the one helper, so a missing step cannot
         // survive on that path.
-        let native_call = concat!("note_replaced_project", "(host, analytics::module_build_ms");
+        let native_call = concat!("note_replaced_project", "(host,analytics::module_build_ms(");
         assert_eq!(
-            source.matches(native_call).count(),
+            compact.matches(native_call).count(),
             1,
             "the native swap calls the shared bookkeeping rather than repeating it"
         );
-        let helper_body = source
+        let helper_body: String = source
             .split("fn note_replaced_project")
             .nth(1)
             .expect("a replaced-project helper")
             .split("\n}")
             .next()
-            .expect("a body");
+            .expect("a body")
+            .split_whitespace()
+            .collect();
         for step in [
             "forget_prologue_records(host)",
             "HostNotice::Reloaded",
-            "resync_patch_baselines(host, true, &[])",
+            "resync_patch_baselines(host,true,&[])",
             "bump_editor_revision()",
         ] {
             assert!(helper_body.contains(step), "the helper skips {step}");
