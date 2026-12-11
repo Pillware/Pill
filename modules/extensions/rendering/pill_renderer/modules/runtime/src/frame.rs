@@ -227,16 +227,16 @@ pub fn rendering_system(
     // a switch says nothing, and the default is what it drew before: both roles
     // wanted. A renderer whose device cannot trace ignores the answer and draws
     // its normal shading whatever it says.
-    frame.layer_toggles = pill_renderer_api::layers::LayerToggles::new();
-    frame.layer_toggles.set(
-        pill_renderer_api::layers::Role::ShadowVisibility.name(),
+    frame.provider_toggles = pill_renderer_api::providers::ProviderToggles::new();
+    frame.provider_toggles.set(
+        pill_renderer_api::providers::Role::ShadowVisibility.name(),
         ray_traced_shadows.get().map_or_else(
             || pill_renderer_api::RayTracedShadows::default().enabled,
             |switch| switch.enabled,
         ),
     );
-    frame.layer_toggles.set(
-        pill_renderer_api::layers::Role::ReflectionColour.name(),
+    frame.provider_toggles.set(
+        pill_renderer_api::providers::Role::ReflectionColour.name(),
         ray_traced_reflections.get().map_or_else(
             || pill_renderer_api::RayTracedReflections::default().enabled,
             |switch| switch.enabled,
@@ -393,8 +393,8 @@ mod tests {
             .get_resource::<RenderFrame>()
             .expect("inserted above");
         assert!(
-            frame.layer_toggles.resolves(
-                pill_renderer_api::layers::Role::ReflectionColour.name(),
+            frame.provider_toggles.resolves(
+                pill_renderer_api::providers::Role::ReflectionColour.name(),
                 false
             ),
             "reflections default to traced on the frame"
@@ -411,15 +411,15 @@ mod tests {
             .get_resource::<RenderFrame>()
             .expect("inserted above");
         assert!(
-            !frame.layer_toggles.resolves(
-                pill_renderer_api::layers::Role::ReflectionColour.name(),
+            !frame.provider_toggles.resolves(
+                pill_renderer_api::providers::Role::ReflectionColour.name(),
                 true
             ),
             "an off switch did not reach the frame"
         );
         assert!(
-            frame.layer_toggles.resolves(
-                pill_renderer_api::layers::Role::ShadowVisibility.name(),
+            frame.provider_toggles.resolves(
+                pill_renderer_api::providers::Role::ShadowVisibility.name(),
                 false
             ),
             "the reflection switch moved the shadow answer"

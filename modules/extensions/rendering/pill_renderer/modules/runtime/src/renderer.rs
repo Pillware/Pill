@@ -535,10 +535,11 @@ impl PillRenderer for Renderer {
             // from an embedded device profile, so it names no target profile. A frontend
             // then has no profile to tune its drawing for.
             software_renderer_config: None,
-            // No layer is hosted by this renderer yet: the framework that would
-            // host one arrives with the layer host, and ray tracing still runs
-            // as its own passes.
-            hosted_layers: Vec::new(),
+            // The provider host keeps the renderer's providers, and this value
+            // is where a caller reads what they declared. It stays empty until
+            // the host hands its declarations out; the renderer itself knows its
+            // providers from `State::provider_host`.
+            hosted_providers: Vec::new(),
         }
     }
 
@@ -984,12 +985,12 @@ pub struct State {
     /// struct's fields drop in declaration order.
     #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
     pub(crate) ray_tracing: Option<crate::ray_tracing::RayTracingScene>,
-    /// The layers the renderer hosts and what each of their gates decided.
+    /// The providers the renderer hosts and what each of their gates decided.
     ///
-    /// It sits beside the structures a layer owns, because the frame path reads
-    /// the two together: whether the ray tracing layer runs decides whether the
+    /// It sits beside the structures a provider owns, because the frame path reads
+    /// the two together: whether the ray tracing provider runs decides whether the
     /// scene is asked to trace.
-    pub(crate) layer_host: crate::layers::LayerHost,
+    pub(crate) provider_host: crate::providers::ProviderHost,
     /// The colour format every pipeline that renders to a surface declares.
     ///
     /// All surfaces use one format. A surface attached later is refused if it
@@ -1061,10 +1062,10 @@ impl State {
         height: u32,
     ) -> Result<(Self, SurfaceTarget)> {
         // Step 1: Build the surface and the device, queue, instance and
-        // adapter it needs, and the layer host that decided what the device was
+        // adapter it needs, and the provider host that decided what the device was
         // asked for.
         // SAFETY: forwarded from this function's own contract.
-        let (surface, device, queue, instance, adapter, layer_host) =
+        let (surface, device, queue, instance, adapter, provider_host) =
             unsafe { Surface::create(window, width, height) }.await?;
         // Step 2: Record the formats, and build the depth buffer and the
         // camera bind group layout every pass shares.
@@ -1207,8 +1208,8 @@ impl State {
         let state = Self {
             renderer_resource_storage,
             #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
-            ray_tracing: create_ray_tracing_scene(&layer_host, &device, &instance),
-            layer_host,
+            ray_tracing: create_ray_tracing_scene(&provider_host, &device, &instance),
+            provider_host,
             surface_format,
             device,
             queue,
@@ -1312,10 +1313,10 @@ impl State {
                 label: Some("render_encoder"),
             });
         // Step 1b: Ask the update gate once, before anything is traced. The
-        // frame carries the game's answer per role, and the layer runs while any
+        // frame carries the game's answer per role, and the provider runs while any
         // role it provides is wanted.
-        self.layer_host
-            .gate_update(crate::ray_tracing::LAYER_NAME, &frame.layer_toggles);
+        self.provider_host
+            .gate_update(crate::ray_tracing::PROVIDER_NAME, &frame.provider_toggles);
         // Step 2: Trace this surface's shadows when the frame asked for them,
         // before the passes that read the mask the dispatch writes.
         self.trace_surface_shadows(target, &draw);
@@ -1353,10 +1354,10 @@ impl State {
         target: &mut SurfaceTarget,
         draw: &SurfaceDraw<'_>,
     ) -> Option<(wgpu::Buffer, (u32, u32))> {
-        let traced = draw.frame.layer_toggles.resolves(
-            pill_renderer_api::layers::Role::ShadowVisibility.name(),
+        let traced = draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::ShadowVisibility.name(),
             true,
-        ) && self.layer_host.runs(crate::ray_tracing::LAYER_NAME);
+        ) && self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME);
         // A change of the switch is logged once, so an automated run that
         // toggles ray-traced shadows gets a line proving the toggle took
         // effect: the pass logs that it stopped, and logs its count again the
@@ -1452,10 +1453,10 @@ impl State {
     /// effect even when the machine cannot trace. The count itself comes from
     /// [`Self::report_reflection_evidence`].
     fn report_reflection_switch(&mut self, target: &mut SurfaceTarget, draw: &SurfaceDraw<'_>) {
-        let requested = draw.frame.layer_toggles.resolves(
-            pill_renderer_api::layers::Role::ReflectionColour.name(),
+        let requested = draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::ReflectionColour.name(),
             true,
-        ) && self.layer_host.runs(crate::ray_tracing::LAYER_NAME);
+        ) && self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME);
         if requested != target.reflection_traced {
             target.reflection_traced = requested;
             target.reflection_reported = false;
@@ -1500,10 +1501,10 @@ impl State {
         target: &mut SurfaceTarget,
         draw: &SurfaceDraw<'_>,
     ) -> Option<wgpu::Buffer> {
-        if !draw.frame.layer_toggles.resolves(
-            pill_renderer_api::layers::Role::ReflectionColour.name(),
+        if !draw.frame.provider_toggles.resolves(
+            pill_renderer_api::providers::Role::ReflectionColour.name(),
             true,
-        ) || !self.layer_host.runs(crate::ray_tracing::LAYER_NAME)
+        ) || !self.provider_host.runs(crate::ray_tracing::PROVIDER_NAME)
         {
             target.reflection_colour = None;
             target.reflection_frames = 0;
@@ -1600,7 +1601,7 @@ impl State {
                 device,
                 queue,
                 renderer_resource_storage,
-                layer_host,
+                provider_host,
                 ..
             } = self;
             let Some(scene) = ray_tracing.as_mut() else {
@@ -1636,7 +1637,7 @@ impl State {
             );
             match outcome {
                 Ok(()) => {
-                    layer_host.record(reflection_encoder);
+                    provider_host.record(reflection_encoder);
                 }
                 Err(error) => {
                     if !target.reflection_reported {
@@ -1688,7 +1689,7 @@ impl State {
                 device,
                 queue,
                 renderer_resource_storage,
-                layer_host,
+                provider_host,
                 ..
             } = self;
             let Some(scene) = ray_tracing.as_mut() else {
@@ -1725,7 +1726,7 @@ impl State {
             );
             match outcome {
                 Ok(()) => {
-                    layer_host.record(shadow_encoder);
+                    provider_host.record(shadow_encoder);
                 }
                 Err(error) => {
                     if !target.shadow_reported {
@@ -2167,18 +2168,18 @@ impl State {
         // command buffer when it is submitted, and a validation failure would
         // otherwise reach the uncaptured-error handler as a panic.
         //
-        // The layers' work goes first, at this one submission point: a dispatch
-        // a layer recorded writes what this frame's passes read, so it has to
+        // The providers' work goes first, at this one submission point: a dispatch
+        // a provider recorded writes what this frame's passes read, so it has to
         // reach the queue before them.
         let queue_submit_zone = pill_core::profile_scope!("renderer: queue submit");
         let State {
             device,
             queue,
-            layer_host,
+            provider_host,
             ..
         } = self;
         capturing_validation(device, || {
-            layer_host.submit(queue);
+            provider_host.submit(queue);
             queue.submit(std::iter::once(encoder.finish()));
         })
         .map_err(|detail| RendererError::Other {
@@ -2237,17 +2238,17 @@ impl State {
     }
 }
 
-/// Creates the raw acceleration structures, when the ray tracing layer runs.
+/// Creates the raw acceleration structures, when the ray tracing provider runs.
 ///
 /// The decision is the one [`Surface::create`] logged: the host asked the gates
 /// once, so the structures and the startup line cannot disagree.
 #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
 fn create_ray_tracing_scene(
-    layer_host: &crate::layers::LayerHost,
+    provider_host: &crate::providers::ProviderHost,
     device: &wgpu::Device,
     instance: &wgpu::Instance,
 ) -> Option<crate::ray_tracing::RayTracingScene> {
-    if !layer_host.runs(crate::ray_tracing::LAYER_NAME) {
+    if !provider_host.runs(crate::ray_tracing::PROVIDER_NAME) {
         return None;
     }
     match crate::ray_tracing::RayTracingScene::new(device, instance) {

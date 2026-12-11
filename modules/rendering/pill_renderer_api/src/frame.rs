@@ -217,7 +217,7 @@ pub enum MaterialParameter {
 /// keys its GPU objects by this value, which is how it notices that an object
 /// was built for an asset that is gone.
 ///
-/// The asset layer builds a key from a handle. The contract only carries it,
+/// The asset provider builds a key from a handle. The contract only carries it,
 /// which is why the type lives here beside the frame rather than with the
 /// store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -418,14 +418,14 @@ pub struct RenderFrame {
     /// instead of copied field by field, so an editor writes one resource and
     /// the renderer reads one value. An empty `entities` list means no outline.
     pub outlines: crate::editor::SelectionOutlines,
-    /// What the game wants of each rendering layer this update, by role name.
+    /// What the game wants of each rendering provider this update, by role name.
     ///
-    /// A layer a game says nothing about runs: the set only carries the
+    /// A provider a game says nothing about runs: the set only carries the
     /// answers a project actually gave, which is what keeps a frame from a
     /// world that never inserted a switch drawing exactly what it drew before.
     /// The values come from [`crate::RayTracedShadows`] and
     /// [`crate::RayTracedReflections`].
-    pub layer_toggles: crate::layers::LayerToggles,
+    pub provider_toggles: crate::providers::ProviderToggles,
     /// The distance between the scene grid's minor lines, in world units, when
     /// a frontend turned the grid on. `None` draws no grid.
     ///
@@ -477,7 +477,7 @@ impl Default for RenderFrame {
             surface_views: BTreeMap::new(),
             debug: crate::debug_draw::DebugFrame::default(),
             outlines: crate::editor::SelectionOutlines::default(),
-            layer_toggles: crate::layers::LayerToggles::new(),
+            provider_toggles: crate::providers::ProviderToggles::new(),
             grid_cell_size: None,
             editor_views: Vec::new(),
             snapshot_requests: Vec::new(),

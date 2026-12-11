@@ -1,5 +1,5 @@
 //! Where each role sits in the camera bind group, which is the one place a
-//! layer's value reaches the lit shaders.
+//! provider's value reaches the lit shaders.
 //!
 //! # Responsibilities
 //!
@@ -16,8 +16,8 @@
 //! checked against the same numbers, and adding a role is one row here plus the
 //! bindings that row names.
 //!
-//! A role's parameters say whether the layer ran and at what size; its value is
-//! the buffer the shader reads, or the layer's stand-in when it did not run.
+//! A role's parameters say whether the provider ran and at what size; its value is
+//! the buffer the shader reads, or the provider's stand-in when it did not run.
 //! Both roles bound today follow that pair, which is what lets a renderer build
 //! the group from this table instead of from one hard-coded entry per feature.
 
@@ -61,9 +61,9 @@ pub const BOUND_ROLES: [(Role, RoleSlot); 2] = [
 /// The two bindings one role occupies in the camera bind group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoleSlot {
-    /// The uniform block saying whether the layer ran, and at what size.
+    /// The uniform block saying whether the provider ran, and at what size.
     pub parameters: u32,
-    /// The buffer the shader reads: the layer's value, or its stand-in.
+    /// The buffer the shader reads: the provider's value, or its stand-in.
     pub value: u32,
 }
 
@@ -90,13 +90,13 @@ pub fn bound_roles() -> impl Iterator<Item = (Role, RoleSlot)> {
 
 /// Whether a role received a value for a view this frame, and at what size.
 ///
-/// The renderers turn this into the layer's parameter block and pick what to
+/// The renderers turn this into the provider's parameter block and pick what to
 /// bind: a filled role binds its provider's buffer, an unfilled one binds the
 /// stand-in. A filled role never reports a zero size, because the shaders divide
 /// a pixel coordinate by it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoleFill {
-    /// No provider filled the role, so the layer is off for this view.
+    /// No provider filled the role, so the provider is off for this view.
     StandIn,
     /// A provider filled the role at this size.
     Value { width: u32, height: u32 },

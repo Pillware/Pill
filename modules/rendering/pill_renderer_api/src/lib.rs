@@ -60,9 +60,9 @@ pub mod gizmos;
 /// The lights a frame is drawn with, in the layout every lit shader reads.
 pub mod lights;
 
-/// The roles a rendering layer fills, what a layer declares, the gates it passes
+/// The roles a rendering provider fills, what a provider declares, the gates it passes
 /// through and the report it leaves.
-pub mod layers;
+pub mod providers;
 
 /// Where a processor renderer's frames go when no window shows them.
 pub mod display_output;
@@ -104,9 +104,9 @@ pub use gizmos::{
     GizmoFrame, GizmoOverrideDeclaration, GizmoOverrideEntry, GizmoOverrideMode, GizmoRegistry,
     GizmoSelection, GizmoVisibility, GizmoWhen,
 };
-pub use layers::{
-    LayerBackend, LayerDecision, LayerDeclaration, LayerGate, LayerGranularity, LayerReport,
-    LayerReportRow, LayerToggles, Role, RoleStandIn,
+pub use providers::{
+    ProviderBackend, ProviderDecision, ProviderDeclaration, ProviderGate, ProviderGranularity, ProviderReport,
+    ProviderReportRow, ProviderToggles, Role, RoleStandIn,
 };
 pub use lights::{DirectionalLightBlock, LightBlock, DIRECTIONAL_LIGHT_CAPACITY};
 pub use raw_window::{RawWindowData, RawWindowKind};
