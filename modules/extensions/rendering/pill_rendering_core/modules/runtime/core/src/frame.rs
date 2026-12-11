@@ -41,7 +41,7 @@ use pill_renderer_api::{AppendPass, AssetKey, ChainSource, SurfaceCameras};
 use pill_rendering::assets::{asset_key, Material, Mesh, RenderingPipeline};
 use pill_rendering::components::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
-    TransformComponent,
+    SkyboxComponent, TransformComponent,
 };
 use pill_rendering::AppendPipeline;
 
@@ -113,6 +113,15 @@ pub struct FrameInput<'a> {
     /// The ambient lights the world declares. Their colours and intensities
     /// are summed into one term.
     pub ambient_lights: &'a [AmbientLightComponent],
+    /// The light the scene's sky gives it, already scaled by the sky's exposure
+    /// and tint: the panorama's average radiance, which is what a surface facing
+    /// the whole sky receives.
+    ///
+    /// It is added to the same ambient term the ambient lights feed, so a lit
+    /// shader reads one value whether the scene stands in a sky named by a
+    /// [`Skybox`](crate::SkyboxComponent), in ambient lights, or in both. A scene
+    /// with no sky passes zero and the frame is what it always was.
+    pub sky_irradiance: [f32; 3],
 }
 
 // =============================================================================
@@ -432,6 +441,7 @@ pub fn consumed_component_names() -> Vec<String> {
         MeshRendererComponent::shared_name(),
         DirectionalLightComponent::shared_name(),
         AmbientLightComponent::shared_name(),
+        SkyboxComponent::shared_name(),
     ]
     .into_iter()
     .flatten()
@@ -510,6 +520,11 @@ pub fn update_frame(
     ) > 0
     {
         note_ignored_lights();
+    }
+    // The sky's own radiance joins that ambient term, so a scene lit by a sky
+    // needs no ambient light to keep its shadows from going black.
+    if input.sky_irradiance != [0.0; 3] {
+        frame.lights.add_ambient(input.sky_irradiance, 1.0);
     }
 
     // Step 3: Choose a camera for each surface, and the surfaces the editor
@@ -1010,6 +1025,7 @@ mod tests {
                 ui: None,
                 directional_lights: &[],
                 ambient_lights: &[],
+                sky_irradiance: [0.0; 3],
             },
             [],
             [],
@@ -1033,6 +1049,7 @@ mod tests {
                 ui: None,
                 directional_lights: &[],
                 ambient_lights: &[],
+                sky_irradiance: [0.0; 3],
             },
             [],
             [],
@@ -1063,6 +1080,7 @@ mod tests {
                 ui: None,
                 directional_lights: &[],
                 ambient_lights: &[],
+                sky_irradiance: [0.0; 3],
             }
         }
 
@@ -1101,6 +1119,7 @@ mod tests {
                 ui: None,
                 directional_lights: &[],
                 ambient_lights: &[],
+                sky_irradiance: [0.0; 3],
             },
             [(entity, camera(0, true, 42.0), transform)],
             [],
@@ -1140,6 +1159,7 @@ mod tests {
                 ui: None,
                 directional_lights: &[],
                 ambient_lights: &[],
+                sky_irradiance: [0.0; 3],
             },
             [],
             [],
@@ -1180,6 +1200,7 @@ mod tests {
                 ui,
                 directional_lights: &[],
                 ambient_lights: &[],
+                sky_irradiance: [0.0; 3],
             }
         }
 

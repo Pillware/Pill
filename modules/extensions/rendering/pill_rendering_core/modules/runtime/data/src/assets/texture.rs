@@ -53,6 +53,15 @@ pub const DEFAULT_COLOR_TEXTURE: &str = "textures/default_color.png";
 /// `(128, 128, 255)`, the flat normal.
 pub const DEFAULT_NORMAL_TEXTURE: &str = "textures/default_normal.png";
 
+/// How many texels [`Texture::average_radiance`] reads at most.
+///
+/// A panorama holds millions of texels, and an average taken every nth of them
+/// is the same average to a fraction of a percent. Sampling a bounded number
+/// keeps the call cheap enough to make once per sky change instead of once per
+/// frame - reading all two million texels of a 2K `.hdr` in a debug build cost
+/// about a third of a second per call.
+const AVERAGE_SAMPLE_LIMIT_TEXELS: usize = 65_536;
+
 // =============================================================================
 // TextureType
 // =============================================================================
@@ -394,6 +403,44 @@ impl Texture {
             .flat_map(|value| half::f16::from_f32(*value).to_le_bytes())
             .collect();
         Self::from_rgba(name, texture_type, bytes, width, height)
+    }
+
+    /// The average colour of the texture: the one value that stands for the
+    /// whole image.
+    ///
+    /// An environment texture averages its linear radiance, which is what a
+    /// surface facing the whole sky receives, so a panorama's average is the
+    /// light it gives a scene. A colour map has already been decoded from sRGB
+    /// to linear by the import, so its bytes are averaged as the values they
+    /// hold.
+    ///
+    /// An empty texture averages to black rather than to a division by zero.
+    #[pill_mirror_method]
+    pub fn average_radiance(&self) -> [f32; 3] {
+        let texel_bytes = self.texture_type.bytes_per_texel();
+        if texel_bytes == 0 || self.rgba.len() < texel_bytes {
+            return [0.0; 3];
+        }
+        let texel_count = self.rgba.len() / texel_bytes;
+        // A panorama has millions of texels and an average does not need every
+        // one of them: walking a stride keeps the answer within a fraction of a
+        // percent and the call cheap enough to make while a scene loads.
+        let stride = texel_count.div_ceil(AVERAGE_SAMPLE_LIMIT_TEXELS).max(1);
+        let mut sum = [0.0_f32; 3];
+        let mut count = 0.0_f32;
+        for index in (0..texel_count).step_by(stride) {
+            let texel = &self.rgba[index * texel_bytes..(index + 1) * texel_bytes];
+            for (channel, total) in sum.iter_mut().enumerate() {
+                let value = if self.texture_type.is_high_dynamic_range() {
+                    half::f16::from_le_bytes([texel[channel * 2], texel[channel * 2 + 1]]).to_f32()
+                } else {
+                    texel[channel] as f32 / 255.0
+                };
+                *total += value;
+            }
+            count += 1.0;
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
     }
 }
 
@@ -747,6 +794,39 @@ mod tests {
         assert!((u - 0.75).abs() < 1.0e-6);
         let (_, v) = equirect_uv(Vec3::Y);
         assert!(v.abs() < 1.0e-6);
+    }
+
+    /// The average of a panorama is what a surface facing all of it receives,
+    /// so it is the light the sky gives a scene.
+    #[test]
+    fn the_average_radiance_is_the_light_the_panorama_gives() {
+        // Four texels: two of 2.0 and two of 0.0 in red, 1.0 everywhere in
+        // green, and 4.0 everywhere in blue. Their averages are 1.0, 1.0 and
+        // 4.0 - the blue one above 1.0, which is what a high dynamic range
+        // image is for.
+        let texels = [
+            2.0, 1.0, 4.0, 1.0, //
+            2.0, 1.0, 4.0, 1.0, //
+            0.0, 1.0, 4.0, 1.0, //
+            0.0, 1.0, 4.0, 1.0,
+        ];
+        let texture = Texture::from_rgba_f32("sky", TextureType::Equirect, &texels, 2, 2)
+            .expect("a panorama");
+        assert_eq!(texture.average_radiance(), [1.0, 1.0, 4.0]);
+    }
+
+    /// An empty texture averages to black rather than dividing by zero.
+    #[test]
+    fn an_empty_texture_averages_to_black() {
+        let texture = Texture {
+            name: "empty".to_owned(),
+            rgba: Vec::new(),
+            width: 0,
+            height: 0,
+            texture_type: TextureType::Equirect,
+            placement: TexturePlacement::Auto,
+        };
+        assert_eq!(texture.average_radiance(), [0.0; 3]);
     }
 
     #[test]

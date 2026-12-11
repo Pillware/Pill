@@ -204,7 +204,11 @@ impl ProviderHost {
             return;
         }
         hosted.update = next;
-        log_decision(provider, hosted.declaration.granularity.name(), &hosted.update);
+        log_decision(
+            provider,
+            hosted.declaration.granularity.name(),
+            &hosted.update,
+        );
     }
 
     /// What the host decided about every provider, one row each.
@@ -329,8 +333,14 @@ mod tests {
     /// gate and says which name it did not know.
     #[test]
     fn a_feature_name_this_renderer_does_not_know_refuses_the_provider() {
-        let host = ProviderHost::new(vec![probe("odd", &["subgroup_matrix"], ProviderDecision::On)]);
-        let decision = host.startup_decision("odd").expect("the provider is hosted");
+        let host = ProviderHost::new(vec![probe(
+            "odd",
+            &["subgroup_matrix"],
+            ProviderDecision::On,
+        )]);
+        let decision = host
+            .startup_decision("odd")
+            .expect("the provider is hosted");
         assert_eq!(decision.gate(), Some(ProviderGate::Device));
         assert!(decision
             .reason()

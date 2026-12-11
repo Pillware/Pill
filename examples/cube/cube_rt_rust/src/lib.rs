@@ -56,7 +56,8 @@ use std::path::{Path, PathBuf};
 use pill_engine::{pill_project, AssetLoader, AssetManager, Engine, Handle, Query, World};
 use pill_rendering::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
-    MeshRendererComponent, RayTracedReflections, RayTracedShadows, TransformComponent,
+    MeshRendererComponent, RayTracedReflections, RayTracedShadows, SkyboxComponent, Texture,
+    TransformComponent,
 };
 
 mod role_switches;
@@ -73,6 +74,20 @@ const GROUND_MATERIAL_PATH: &str = "materials/cube.material";
 /// The path to the smooth metal material, relative to `res`. The cubes wear it,
 /// because a smooth surface is where a traced reflection reads.
 const MIRROR_MATERIAL_PATH: &str = "materials/cube_mirror.material";
+
+/// The three assets the scene draws with: the cube's mesh, and the two
+/// materials - the ground's and the mirrors'.
+type SceneAssets = (Handle<Mesh>, Handle<Material>, Handle<Material>);
+
+/// The studio panorama the scene stands in, relative to `res`. Its `.meta`
+/// declares it an `Equirect`, which is what makes the importer keep it as linear
+/// half floats instead of decoding it to eight-bit colour.
+const SKY_TEXTURE_PATH: &str = "textures/ferndale_studio_12_2k.hdr";
+
+/// How bright the sky is drawn. The panorama is a studio with lamps in it, so its
+/// own values run well above 1; this keeps the sky behind the cubes readable and
+/// the light it gives the scene close to the fill light it replaces.
+const SKY_EXPOSURE: f32 = 0.35;
 
 /// Where the camera stands: above and in front of the cube, looking at it.
 const CAMERA_TRANSLATION: [f32; 3] = [0.0, 1.6, 6.5];
@@ -149,6 +164,16 @@ pub fn init(engine: &mut Engine) -> u32 {
         }
     };
 
+    // Step 2b: Load the panorama. A scene whose sky is missing still draws, so a
+    // failure here is logged and the light and the cubes are built anyway.
+    let sky_texture = match load_sky(engine.world_mut()) {
+        Ok(texture) => Some(texture),
+        Err(error) => {
+            pill_engine::tracing::error!("sky loading failed: {error}");
+            None
+        }
+    };
+
     // Step 3: Add the camera, the plane and the cubes to the world.
     if let Err(error) = create_scene(
         engine.world_mut(),
@@ -158,6 +183,29 @@ pub fn init(engine: &mut Engine) -> u32 {
     ) {
         pill_engine::tracing::error!("scene creation failed: {error}");
         return 1;
+    }
+
+    // Step 3b: Stand the scene in that sky, unless it already stands in one. The
+    // renderer turns this component into the chain's sky pass, and the sky's own
+    // radiance becomes the fill light the shaders read.
+    if let Some(sky_texture) = sky_texture {
+        let world = engine.world_mut();
+        if Query::<&SkyboxComponent>::new(world)
+            .iter_mut()
+            .next()
+            .is_none()
+        {
+            world
+                .create_entity()
+                .with(SkyboxComponent {
+                    exposure: SKY_EXPOSURE,
+                    ..SkyboxComponent::new(sky_texture)
+                })
+                .build()
+                .map_err(|error| error.to_string())
+                .map(|_| ())
+                .unwrap_or_else(|error| pill_engine::tracing::error!("sky entity failed: {error}"));
+        }
     }
 
     // Step 4: Give both roles a switch the keys can flip. The renderer reads
@@ -190,6 +238,14 @@ fn res_directory() -> PathBuf {
         .join("res")
 }
 
+/// Imports the panorama the scene stands in.
+///
+/// Returns the texture, or the engine's message when the file cannot be read or
+/// its `.meta` does not declare it an `Equirect`.
+fn load_sky(world: &mut World) -> Result<Handle<Texture>, String> {
+    world.load_asset::<Texture>(SKY_TEXTURE_PATH)
+}
+
 /// Imports the model and the two materials, in that order.
 ///
 /// The order matters: a material names its shader by guid, and a reference to a
@@ -202,9 +258,7 @@ fn res_directory() -> PathBuf {
 /// file cannot be read, does not decode as its type, or names an asset of
 /// another type. It returns its own message when the world has no
 /// `AssetManager` resource.
-fn load_assets(
-    world: &mut World,
-) -> Result<(Handle<Mesh>, Handle<Material>, Handle<Material>), String> {
+fn load_assets(world: &mut World) -> Result<SceneAssets, String> {
     let mesh_handle = world.load_asset::<Mesh>(CUBE_MESH_PATH)?;
     let asset_manager = world
         .get_resource_mut::<AssetManager>()
@@ -307,7 +361,6 @@ fn create_scene(
                 rotation: glam::Quat::from_rotation_y(SECOND_CUBE_YAW_DEGREES.to_radians())
                     .to_array(),
                 scale: [SECOND_CUBE_SCALE; 3],
-                ..Default::default()
             })
             .with(
                 MeshRendererComponent::builder()

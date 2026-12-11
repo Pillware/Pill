@@ -34,7 +34,7 @@ pub use pill_renderer_api::frame::{
 use crate::{
     components::{
         AmbientLightComponent, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
-        TransformComponent,
+        SkyboxComponent, TransformComponent,
     },
     resources::RenderingManager,
 };
@@ -89,6 +89,88 @@ type RenderingExtras<'w> = (
 /// component the system's queries read.
 pub(crate) use pill_rendering_core::frame::consumed_component_names;
 
+/// The light a sky gives the scene: the panorama's average radiance, scaled by
+/// the sky's exposure and tint, and divided by pi.
+///
+/// A surface facing a uniform radiance receives pi times it, and the lit shader
+/// multiplies its ambient term by the surface's albedo the way a diffuse term
+/// does, so the radiance is divided here to keep the two from being counted
+/// twice. An exposure of zero is an unlit sky, and a negative one is clamped to
+/// it rather than darkening the scene below nothing.
+fn sky_irradiance_of(skybox: SkyboxComponent, texture: &pill_rendering::Texture) -> [f32; 3] {
+    let average = texture.average_radiance();
+    let exposure = skybox.exposure.max(0.0) / std::f32::consts::PI;
+    [
+        average[0] * exposure * skybox.tint[0],
+        average[1] * exposure * skybox.tint[1],
+        average[2] * exposure * skybox.tint[2],
+    ]
+}
+
+/// The light the scene's sky gives it, cached between frames.
+///
+/// Reading a panorama's texels is not something a frame can afford: the sky's
+/// light only moves when its texture, exposure or tint does, so the answer is
+/// kept and recomputed on those three. The cache is one entry deep, because a
+/// scene stands in one sky.
+fn cached_sky_irradiance(assets: &pill_engine::AssetManager, skybox: &SkyboxComponent) -> [f32; 3] {
+    let cached = SKY_LIGHT.lock().ok().and_then(|cached| *cached);
+    if let Some(cached) = cached {
+        if cached.texture == skybox.texture
+            && cached.exposure == skybox.exposure
+            && cached.tint == skybox.tint
+        {
+            return cached.irradiance;
+        }
+    }
+    let Some(texture) = assets.get(skybox.texture) else {
+        return [0.0; 3];
+    };
+    let irradiance = sky_irradiance_of(*skybox, texture);
+    if let Ok(mut cached) = SKY_LIGHT.lock() {
+        *cached = Some(CachedSkyLight {
+            texture: skybox.texture,
+            exposure: skybox.exposure,
+            tint: skybox.tint,
+            irradiance,
+        });
+    }
+    irradiance
+}
+
+/// One sky's light, kept so a frame does not read the panorama again.
+#[derive(Clone, Copy)]
+struct CachedSkyLight {
+    texture: pill_engine::Handle<pill_rendering::Texture>,
+    exposure: f32,
+    tint: [f32; 3],
+    irradiance: [f32; 3],
+}
+
+/// The cache [`cached_sky_irradiance`] fills.
+///
+/// A static resets with each generation of this module, so a reload reads the
+/// panorama once and every frame after it costs three comparisons.
+static SKY_LIGHT: std::sync::Mutex<Option<CachedSkyLight>> = std::sync::Mutex::new(None);
+
+/// The world's lights and its sky, which the frame's light block is built from.
+///
+/// They share one parameter for the reason [`RenderingExtras`] gives: a system
+/// function can take at most seven parameters, and this system already has six
+/// others.
+type SceneLights<'w> = (
+    Query<
+        'w,
+        (
+            Entity,
+            &'w TransformComponent,
+            &'w DirectionalLightComponent,
+        ),
+    >,
+    Query<'w, &'w AmbientLightComponent>,
+    Query<'w, &'w SkyboxComponent>,
+);
+
 /// Fills the frame from the current world, once per update.
 ///
 /// It runs as the post-update `rendering` system, so gameplay has already
@@ -113,10 +195,7 @@ pub fn rendering_system(
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
-    mut lights: (
-        Query<(Entity, &TransformComponent, &DirectionalLightComponent)>,
-        Query<&AmbientLightComponent>,
-    ),
+    mut lights: SceneLights<'_>,
 ) -> Result<(), SystemError> {
     // Step 1: Return early when the world has no frame resource or no asset
     // store.
@@ -196,6 +275,16 @@ pub fn rendering_system(
         .map(|(_, transform, light)| (transform, light))
         .collect();
     let ambient_lights: Vec<AmbientLightComponent> = lights.1.iter_mut().copied().collect();
+    // The sky's own radiance, scaled by its exposure and tint. The panorama is
+    // read once per frame from the store; a scene with no sky, or with a handle
+    // that no longer resolves, contributes nothing and the ambient term is what
+    // it always was.
+    let sky_irradiance = lights
+        .2
+        .iter_mut()
+        .next()
+        .map(|skybox| cached_sky_irradiance(assets, skybox))
+        .unwrap_or([0.0; 3]);
 
     // Step 4: Fill the frame through the shared builder, then set the switches
     // and the icons it does not take as input.
@@ -215,6 +304,7 @@ pub fn rendering_system(
             ui,
             directional_lights: &directional_lights,
             ambient_lights: &ambient_lights,
+            sky_irradiance,
         },
         cameras
             .iter_mut()
@@ -267,6 +357,63 @@ mod tests {
     use super::*;
 
     use pill_engine::Engine;
+
+    /// The light the sky gives the scene is the panorama's average, scaled by
+    /// the exposure and the tint, so a brighter sky lights the scene more.
+    #[test]
+    fn the_sky_irradiance_is_its_average_scaled_by_exposure_and_tint() {
+        let texels = [
+            2.0, 1.0, 4.0, 1.0, //
+            0.0, 1.0, 4.0, 1.0,
+        ];
+        let texture = pill_rendering::Texture::from_rgba_f32(
+            "sky",
+            pill_rendering::TextureType::Equirect,
+            &texels,
+            2,
+            1,
+        )
+        .expect("a panorama");
+        let skybox = SkyboxComponent {
+            texture: pill_engine::Handle::INVALID,
+            exposure: 0.5,
+            tint: [1.0, 0.5, 0.25],
+            rotation_degrees: 0.0,
+        };
+
+        // The panorama averages 1.0, 1.0 and 4.0; half of that over pi, tinted.
+        let half_over_pi = 0.5 / std::f32::consts::PI;
+        let expected = [half_over_pi, half_over_pi * 0.5, 4.0 * half_over_pi * 0.25];
+        let measured = sky_irradiance_of(skybox, &texture);
+        for (measured, expected) in measured.into_iter().zip(expected) {
+            assert!(
+                (measured - expected).abs() < 1.0e-6,
+                "the exposure and the tint scale the sky's light: {measured} against {expected}"
+            );
+        }
+        // Ignoring the exposure would give the untinted average back.
+        assert_ne!(
+            sky_irradiance_of(
+                SkyboxComponent {
+                    exposure: 1.0,
+                    ..skybox
+                },
+                &texture
+            ),
+            measured
+        );
+        // An unlit sky gives no light, however bright the image is.
+        assert_eq!(
+            sky_irradiance_of(
+                SkyboxComponent {
+                    exposure: 0.0,
+                    ..skybox
+                },
+                &texture
+            ),
+            [0.0; 3]
+        );
+    }
 
     /// Builds an engine the rendering system can run in. The frame and the
     /// asset store are inserted as resources, and the artifact entry point

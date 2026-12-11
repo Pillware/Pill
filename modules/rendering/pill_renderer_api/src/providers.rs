@@ -354,7 +354,9 @@ impl ProviderToggles {
 
     /// Every provider the game has an opinion about, in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.entries.iter().map(|(provider, on)| (provider.as_str(), *on))
+        self.entries
+            .iter()
+            .map(|(provider, on)| (provider.as_str(), *on))
     }
 
     /// Whether the game has said nothing about any provider.

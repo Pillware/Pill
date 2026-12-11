@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Declare this renderer's own components, one per submodule: the mesh
-//!   renderer and the two lights.
+//!   renderer, the two lights and the sky.
 //! - Re-export the scene types every renderer shares - the camera component and
 //!   the viewport rectangle from the renderer contract, the transform component
 //!   from the engine - so a game imports them all from here.
@@ -29,6 +29,7 @@
 mod ambient_light;
 mod directional_light;
 mod mesh_renderer;
+mod skybox;
 
 // External crates
 pub use pill_engine::common_components::TransformComponent;
@@ -39,6 +40,7 @@ pub use pill_renderer_api::components::{CameraComponent, RenderViewport};
 pub use ambient_light::AmbientLightComponent;
 pub use directional_light::DirectionalLightComponent;
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
+pub use skybox::SkyboxComponent;
 
 // =============================================================================
 // Free Functions
@@ -58,6 +60,7 @@ pub fn register_components(world: &mut World) {
     mesh_renderer::register(world);
     directional_light::register(world);
     ambient_light::register(world);
+    skybox::register(world);
 }
 
 // =============================================================================
@@ -191,6 +194,10 @@ mod tests {
             AmbientLightComponent::shared_name(),
             Some("pill_rendering::AmbientLightComponent")
         );
+        assert_eq!(
+            SkyboxComponent::shared_name(),
+            Some("pill_rendering::SkyboxComponent")
+        );
     }
 
     /// Each component also declares the name it was stored under before the
@@ -217,6 +224,10 @@ mod tests {
         assert_eq!(
             AmbientLightComponent::former_shared_names(),
             ["pill_master_renderer::AmbientLightComponent"]
+        );
+        assert_eq!(
+            SkyboxComponent::former_shared_names(),
+            ["pill_master_renderer::SkyboxComponent"]
         );
     }
 }

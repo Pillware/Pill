@@ -168,6 +168,10 @@ pub fn rendering_system(
             ui,
             directional_lights: &directional_lights,
             ambient_lights: &ambient_lights,
+            // The software renderer has no sky of its own: the sky light is a
+            // GPU renderer's, and a processor renderer that never draws one
+            // contributes none.
+            sky_irradiance: [0.0; 3],
         },
         cameras
             .iter_mut()

@@ -64,6 +64,9 @@ mod ray_tracing;
 /// them and the report they leave behind.
 mod providers;
 
+/// The scene's sky: a `SkyboxComponent` becomes the chain's sky pass.
+mod skybox;
+
 /// Mapping a GPU buffer back to the CPU without stalling a frame.
 mod readback;
 

@@ -104,11 +104,11 @@ pub use gizmos::{
     GizmoFrame, GizmoOverrideDeclaration, GizmoOverrideEntry, GizmoOverrideMode, GizmoRegistry,
     GizmoSelection, GizmoVisibility, GizmoWhen,
 };
-pub use providers::{
-    ProviderBackend, ProviderDecision, ProviderDeclaration, ProviderGate, ProviderGranularity, ProviderReport,
-    ProviderReportRow, ProviderToggles, Role, RoleStandIn,
-};
 pub use lights::{DirectionalLightBlock, LightBlock, DIRECTIONAL_LIGHT_CAPACITY};
+pub use providers::{
+    ProviderBackend, ProviderDecision, ProviderDeclaration, ProviderGate, ProviderGranularity,
+    ProviderReport, ProviderReportRow, ProviderToggles, Role, RoleStandIn,
+};
 pub use raw_window::{RawWindowData, RawWindowKind};
 pub use reflections::RayTracedReflections;
 pub use shadows::RayTracedShadows;
