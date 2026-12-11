@@ -1,12 +1,17 @@
-//! A cube floating over a ground plane, with its shadows traced by hardware ray
-//! tracing.
+//! A cube floating over a ground plane: the renderer's ray tracing layer fills
+//! the shadow role on the matte plane and the reflection role on the mirror
+//! cube.
 //!
 //! # Responsibilities
 //!
-//! - Load `res/models/cube.obj` and `res/materials/cube.material` through the
-//!   project's asset store.
-//! - Place the camera, the light, the ground plane and the cube, so the light
-//!   throws the cube's shadow across the plane where the camera can see it.
+//! - Load `res/models/cube.obj` and two materials through the project's asset
+//!   store: `cube.material` for the plane and `cube_mirror.material` for the
+//!   cube.
+//! - Place the camera, the light, the ground plane and the two mirror cubes, so
+//!   the light throws the cubes' shadows across the plane where the camera can
+//!   see them, and so each cube stands in the other's reflection.
+//! - Insert the two switches the keys write, so each role can be turned off and
+//!   on while the scene runs ([`role_switches`]).
 //!
 //! # Design
 //!
@@ -16,6 +21,19 @@
 //! over is the surface the shadow lands on, and the light comes from the side
 //! the camera is on and high up, so the shadow falls to the left of the cube
 //! and stays in frame.
+//!
+//! The two materials are what show the two roles apart, and both are chosen for
+//! what the shader does with them. The ground is a polished dielectric: half
+//! its light is diffuse, so a traced shadow still reads on it, and half is a
+//! smooth reflection, so the cubes appear in the floor. The cubes are smooth
+//! metal, where the reflection is the strongest term.
+//!
+//! Two cubes, not one, for the same reason. A reflection ray leaves the pixel
+//! away from the camera, so a mirror face only shows what lies in front of it,
+//! and a lone cube's faces point into empty space: the trace returns black and
+//! the metal reads as a dark surface rather than a mirror. The second cube
+//! stands between the camera and the first, so each cube appears in the other
+//! and both appear in the floor.
 //!
 //! The cube's mesh is reused, scaled flat, for the plane rather than shipped as
 //! a second model: the path only needs a lit surface to receive the shadow, and
@@ -38,14 +56,23 @@ use std::path::{Path, PathBuf};
 use pill_engine::{pill_project, AssetLoader, AssetManager, Engine, Handle, Query, World};
 use pill_rendering::{
     AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
-    MeshRendererComponent, TransformComponent,
+    MeshRendererComponent, RayTracedReflections, RayTracedShadows, TransformComponent,
 };
+
+mod role_switches;
 
 /// The path to the cube's model, relative to `res`.
 const CUBE_MESH_PATH: &str = "models/cube.obj";
 
-/// The path to the cube's material, relative to `res`.
-const CUBE_MATERIAL_PATH: &str = "materials/cube.material";
+/// The path to the ground's material, relative to `res`. It is a polished
+/// dielectric: half its light is diffuse, which is where a traced shadow still
+/// reads, and half is a smooth reflection, which is where the cubes show up in
+/// the floor.
+const GROUND_MATERIAL_PATH: &str = "materials/cube.material";
+
+/// The path to the smooth metal material, relative to `res`. The cubes wear it,
+/// because a smooth surface is where a traced reflection reads.
+const MIRROR_MATERIAL_PATH: &str = "materials/cube_mirror.material";
 
 /// Where the camera stands: above and in front of the cube, looking at it.
 const CAMERA_TRANSLATION: [f32; 3] = [0.0, 1.6, 6.5];
@@ -67,6 +94,26 @@ const GROUND_TRANSLATION: [f32; 3] = [0.0, -1.05, 0.0];
 /// slab, wide enough for the whole shadow to land on it.
 const GROUND_SCALE: [f32; 3] = [4.0, 0.05, 4.0];
 
+/// Where the second cube stands: to the right and *towards the camera*, so it
+/// sits between the camera and the first cube.
+///
+/// That position is what makes the reflection read. A traced reflection shoots
+/// from the pixel away from the camera, so a mirror face only shows what lies
+/// in front of it: the first cube's front face reflects the second cube and the
+/// plane, and the second cube's left face reflects the first cube back. One
+/// mirror cube alone reflects empty space, which is a black reflection and
+/// looks like a dark surface rather than a mirror.
+const SECOND_CUBE_TRANSLATION: [f32; 3] = [2.3, -0.3, 1.9];
+
+/// How big the second cube is: smaller than the first, so it reads as a
+/// companion in the scene rather than a wall in front of the camera.
+const SECOND_CUBE_SCALE: f32 = 0.7;
+
+/// How far the second cube is turned around its up axis, in degrees. The turn
+/// angles its left face at the camera and the first cube, so the two see each
+/// other instead of standing edge to edge.
+const SECOND_CUBE_YAW_DEGREES: f32 = 30.0;
+
 /// The direction the scene's light travels: down, to the left and slightly away
 /// from the camera, which puts the cube's shadow on the visible side of it.
 const LIGHT_TRAVEL_DIRECTION: [f32; 3] = [-0.9, -1.2, -0.35];
@@ -74,6 +121,12 @@ const LIGHT_TRAVEL_DIRECTION: [f32; 3] = [-0.9, -1.2, -0.35];
 /// How strong the scene's fill light is, so the shadowed part of the plane is
 /// darker than the lit part without going black.
 const AMBIENT_INTENSITY: f32 = 0.05;
+
+/// How strong the key light is. Chosen so the lit plane sits in the middle of
+/// the range rather than at white: a surface that clips to white has no room
+/// left to show a reflection, because the shader adds the reflected colour to
+/// what the light already produced.
+const KEY_LIGHT_INTENSITY: f32 = 1.3;
 
 /// Registers the renderer's data, loads the cube's files and builds the scene.
 ///
@@ -87,8 +140,8 @@ pub fn init(engine: &mut Engine) -> u32 {
     pill_rendering::register(engine);
     AssetLoader::set_root(res_directory());
 
-    // Step 2: Load the mesh and the material.
-    let (mesh_handle, material_handle) = match load_assets(engine.world_mut()) {
+    // Step 2: Load the mesh and the two materials.
+    let (mesh_handle, ground_material, mirror_material) = match load_assets(engine.world_mut()) {
         Ok(asset_handles) => asset_handles,
         Err(error) => {
             pill_engine::tracing::error!("asset loading failed: {error}");
@@ -96,10 +149,27 @@ pub fn init(engine: &mut Engine) -> u32 {
         }
     };
 
-    // Step 3: Add the camera, the plane and the cube to the world.
-    if let Err(error) = create_scene(engine.world_mut(), &mesh_handle, &material_handle) {
+    // Step 3: Add the camera, the plane and the cubes to the world.
+    if let Err(error) = create_scene(
+        engine.world_mut(),
+        &mesh_handle,
+        &ground_material,
+        &mirror_material,
+    ) {
         pill_engine::tracing::error!("scene creation failed: {error}");
         return 1;
+    }
+
+    // Step 4: Give both roles a switch the keys can flip. The renderer reads
+    // them through the frame and traces both when they are absent, so inserting
+    // them only makes the project's answer reachable. A reload finds the ones
+    // the previous generation inserted and keeps them.
+    let world = engine.world_mut();
+    if world.get_resource::<RayTracedShadows>().is_none() {
+        world.insert_resource(RayTracedShadows::default());
+    }
+    if world.get_resource::<RayTracedReflections>().is_none() {
+        world.insert_resource(RayTracedReflections::default());
     }
     0
 }
@@ -120,11 +190,11 @@ fn res_directory() -> PathBuf {
         .join("res")
 }
 
-/// Imports the model and the material file, in that order.
+/// Imports the model and the two materials, in that order.
 ///
-/// The order matters: the material names its shader by guid, and a reference
-/// to a shader that is not loaded yet resolves to the renderer's built-in
-/// shader instead.
+/// The order matters: a material names its shader by guid, and a reference to a
+/// shader that is not loaded yet resolves to the renderer's built-in shader
+/// instead.
 ///
 /// # Errors
 ///
@@ -132,16 +202,22 @@ fn res_directory() -> PathBuf {
 /// file cannot be read, does not decode as its type, or names an asset of
 /// another type. It returns its own message when the world has no
 /// `AssetManager` resource.
-fn load_assets(world: &mut World) -> Result<(Handle<Mesh>, Handle<Material>), String> {
+fn load_assets(
+    world: &mut World,
+) -> Result<(Handle<Mesh>, Handle<Material>, Handle<Material>), String> {
     let mesh_handle = world.load_asset::<Mesh>(CUBE_MESH_PATH)?;
     let asset_manager = world
         .get_resource_mut::<AssetManager>()
         .ok_or("the engine AssetManager resource is missing")?;
-    let material_handle = asset_manager
-        .import_standalone::<Material>(Path::new(CUBE_MATERIAL_PATH))
+    let ground_material = asset_manager
+        .import_standalone::<Material>(Path::new(GROUND_MATERIAL_PATH))
         .map_err(|error| error.to_string())?
         .handle;
-    Ok((mesh_handle, material_handle))
+    let mirror_material = asset_manager
+        .import_standalone::<Material>(Path::new(MIRROR_MATERIAL_PATH))
+        .map_err(|error| error.to_string())?
+        .handle;
+    Ok((mesh_handle, ground_material, mirror_material))
 }
 
 /// Adds the camera, the light, the ground plane and the cube, unless the world
@@ -157,7 +233,8 @@ fn load_assets(world: &mut World) -> Result<(Handle<Mesh>, Handle<Material>), St
 fn create_scene(
     world: &mut World,
     mesh_handle: &Handle<Mesh>,
-    material_handle: &Handle<Material>,
+    ground_material: &Handle<Material>,
+    mirror_material: &Handle<Material>,
 ) -> Result<(), String> {
     // Step 1: Add a camera unless the world already has one.
     if Query::<&CameraComponent>::new(world)
@@ -183,9 +260,12 @@ fn create_scene(
             .map_err(|error| error.to_string())?;
     }
 
-    // Step 2: Add the ground plane and the cube unless an entity is already
-    // drawn. The plane goes first so it exists on the first frame, which is
-    // when the renderer starts counting the pixels its traced mask shadowed.
+    // Step 2: Add the ground plane and the two cubes unless an entity is
+    // already drawn. The plane goes first so it exists on the first frame,
+    // which is when the renderer starts counting the pixels its traced mask
+    // shadowed. The plane wears the polished material, which shows both roles:
+    // the shadow darkens its diffuse half and the reflection shows the cubes in
+    // it. The cubes wear the metal.
     if Query::<&MeshRendererComponent>::new(world)
         .iter_mut()
         .next()
@@ -201,7 +281,7 @@ fn create_scene(
             .with(
                 MeshRendererComponent::builder()
                     .mesh(mesh_handle)
-                    .material(material_handle)
+                    .material(ground_material)
                     .build(),
             )
             .build()
@@ -215,7 +295,24 @@ fn create_scene(
             .with(
                 MeshRendererComponent::builder()
                     .mesh(mesh_handle)
-                    .material(material_handle)
+                    .material(mirror_material)
+                    .build(),
+            )
+            .build()
+            .map_err(|error| error.to_string())?;
+        world
+            .create_entity()
+            .with(TransformComponent {
+                translation: SECOND_CUBE_TRANSLATION,
+                rotation: glam::Quat::from_rotation_y(SECOND_CUBE_YAW_DEGREES.to_radians())
+                    .to_array(),
+                scale: [SECOND_CUBE_SCALE; 3],
+                ..Default::default()
+            })
+            .with(
+                MeshRendererComponent::builder()
+                    .mesh(mesh_handle)
+                    .material(mirror_material)
                     .build(),
             )
             .build()
@@ -240,7 +337,7 @@ fn create_scene(
             })
             .with(DirectionalLightComponent {
                 color: [1.0, 0.97, 0.92],
-                intensity: 3.0,
+                intensity: KEY_LIGHT_INTENSITY,
                 casts_shadows: true,
             })
             .build()

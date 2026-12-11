@@ -51,3 +51,7 @@ pub mod picking;
 
 /// Projecting debug geometry to the screen, and clipping it at the near side.
 pub mod projection;
+
+/// Where each role sits in the camera bind group, and what a shader reads when
+/// no layer fills it.
+pub mod roles;

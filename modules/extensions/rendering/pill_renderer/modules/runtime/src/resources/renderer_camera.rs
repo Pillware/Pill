@@ -38,6 +38,10 @@ use crate::components::{CameraComponent, TransformComponent};
 // The camera values themselves, and the maths that fills them, are shared by
 // every renderer; only the GPU objects below belong to this one.
 pub use pill_rendering_core::camera::CameraParameters;
+// Where each role sits in this bind group, which is the one place a layer's
+// value reaches the lit shaders.
+use pill_renderer_api::Role;
+use pill_rendering_core::roles;
 
 // =============================================================================
 // RendererCameraHandle
@@ -151,10 +155,18 @@ impl RendererCamera {
             device,
             &camera_bind_group_layout,
             &parameters_uniform_buffer,
-            &shadow_parameters_uniform_buffer,
-            &shadow_stand_in,
-            &reflection_parameters_uniform_buffer,
-            &reflection_stand_in,
+            [
+                (
+                    Role::ShadowVisibility,
+                    &shadow_parameters_uniform_buffer,
+                    &shadow_stand_in,
+                ),
+                (
+                    Role::ReflectionColour,
+                    &reflection_parameters_uniform_buffer,
+                    &reflection_stand_in,
+                ),
+            ],
         );
 
         Self {
@@ -179,8 +191,9 @@ impl RendererCamera {
     /// `None` turns the pass off: the shaders read the stand-in and the
     /// `enabled` flag says not to. The bind group is rebuilt only when what it
     /// should point at changed, so a frame that draws the same surface again
-    /// costs nothing.
-    pub fn bind_shadow_mask(
+    /// costs nothing. Reached through [`Self::bind_role`], which is the seam
+    /// every layer uses.
+    fn bind_shadow_mask(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -191,14 +204,11 @@ impl RendererCamera {
         if wanted_binding_size == self.shadow_binding_size {
             return;
         }
-        let shadow_parameters = match mask {
-            Some(_) => ShadowParametersData {
-                enabled: 1,
-                mask_width: mask_size.0.max(1),
-                mask_height: mask_size.1.max(1),
-                reserved: 0,
-            },
-            None => ShadowParametersData::off(),
+        let fill = roles::RoleFill::from_size(wanted_binding_size);
+        let shadow_parameters = if fill.is_filled() {
+            ShadowParametersData::traced(fill.size().0, fill.size().1)
+        } else {
+            ShadowParametersData::off()
         };
         queue.write_buffer(
             &self.shadow_parameters_uniform_buffer,
@@ -215,8 +225,8 @@ impl RendererCamera {
     ///
     /// `None` turns the pass off, the same way [`Self::bind_shadow_mask`] does
     /// for the mask. The bind group is rebuilt only when what it points at
-    /// changed.
-    pub fn bind_reflection_colour(
+    /// changed. Reached through [`Self::bind_role`].
+    fn bind_reflection_colour(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -227,14 +237,11 @@ impl RendererCamera {
         if wanted_binding_size == self.reflection_binding_size {
             return;
         }
-        let reflection_parameters = match colour {
-            Some(_) => ReflectionParametersData {
-                enabled: 1,
-                width: reflection_size.0.max(1),
-                height: reflection_size.1.max(1),
-                reserved: 0,
-            },
-            None => ReflectionParametersData::off(),
+        let fill = roles::RoleFill::from_size(wanted_binding_size);
+        let reflection_parameters = if fill.is_filled() {
+            ReflectionParametersData::traced(fill.size().0, fill.size().1)
+        } else {
+            ReflectionParametersData::off()
         };
         queue.write_buffer(
             &self.reflection_parameters_uniform_buffer,
@@ -244,6 +251,33 @@ impl RendererCamera {
         self.reflection_colour_buffer = colour.cloned();
         self.reflection_binding_size = wanted_binding_size;
         self.rebuild_bind_group(device);
+    }
+
+    /// Points a role at `value` for `size`, or back at its stand-in.
+    ///
+    /// This is the seam every layer goes through: a provider hands the role its
+    /// buffer, and the binding the shaders read is the one
+    /// [`pill_rendering_core::roles`] states for it. `None` turns the role off,
+    /// which writes the layer's parameters as off and binds the stand-in, so the
+    /// shaders read a value that changes no pixel.
+    pub fn bind_role(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        role: Role,
+        value: Option<&wgpu::Buffer>,
+        size: (u32, u32),
+    ) {
+        match role {
+            Role::ShadowVisibility => self.bind_shadow_mask(device, queue, value, size),
+            Role::ReflectionColour => self.bind_reflection_colour(device, queue, value, size),
+            // A role this renderer does not carry has no binding to point at;
+            // the contract's table is what decides that, not this match.
+            _ => debug_assert!(
+                roles::slot(role).is_none(),
+                "a bound role has no binding in this camera"
+            ),
+        }
     }
 
     /// Rebuilds the bind group from whatever the two ray tracing bindings
@@ -261,48 +295,50 @@ impl RendererCamera {
             device,
             &self.bind_group_layout,
             &self.parameters_uniform_buffer,
-            &self.shadow_parameters_uniform_buffer,
-            shadow_mask,
-            &self.reflection_parameters_uniform_buffer,
-            reflection_colour,
+            [
+                (
+                    Role::ShadowVisibility,
+                    &self.shadow_parameters_uniform_buffer,
+                    shadow_mask,
+                ),
+                (
+                    Role::ReflectionColour,
+                    &self.reflection_parameters_uniform_buffer,
+                    reflection_colour,
+                ),
+            ],
         );
     }
 
-    /// Builds the bind group the lit shaders bind for their camera, their
-    /// shadow state, their mask and their reflected colours.
+    /// Builds the bind group the lit shaders bind, entry by entry from the
+    /// contract's role table: the camera's own values first, then each role's
+    /// parameters and its value.
     fn create_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         parameters: &wgpu::Buffer,
-        shadow_parameters: &wgpu::Buffer,
-        shadow_mask: &wgpu::Buffer,
-        reflection_parameters: &wgpu::Buffer,
-        reflection_colour: &wgpu::Buffer,
+        role_values: [(Role, &wgpu::Buffer, &wgpu::Buffer); 2],
     ) -> wgpu::BindGroup {
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: roles::CAMERA_VALUES_BINDING,
+            resource: parameters.as_entire_binding(),
+        }];
+        for (role, role_parameters, value) in role_values {
+            let slot = roles::slot(role)
+                .unwrap_or_else(|| panic!("{} has no binding in the camera", role.name()));
+            entries.push(wgpu::BindGroupEntry {
+                binding: slot.parameters,
+                resource: role_parameters.as_entire_binding(),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: slot.value,
+                resource: value.as_entire_binding(),
+            });
+        }
+        entries.sort_by_key(|entry| entry.binding);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0, // the camera values
-                    resource: parameters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1, // the shadow block
-                    resource: shadow_parameters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2, // the shadow mask
-                    resource: shadow_mask.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3, // the reflection block
-                    resource: reflection_parameters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4, // the reflected colours
-                    resource: reflection_colour.as_entire_binding(),
-                },
-            ],
+            entries: &entries,
             label: Some("camera_parameters_bind_group"),
         })
     }

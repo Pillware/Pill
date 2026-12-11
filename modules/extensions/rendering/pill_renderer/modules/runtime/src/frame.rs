@@ -223,18 +223,24 @@ pub fn rendering_system(
             .iter_mut()
             .map(|(entity, transform, mesh_renderer)| (entity, *transform, *mesh_renderer)),
     );
-    // Whether the game wants ray-traced shadows. A world that never inserts the
-    // switch takes the default, which is shadows traced. A renderer whose
-    // device cannot trace draws its normal shading whatever the flag says.
-    frame.ray_traced_shadows = ray_traced_shadows.get().map_or_else(
-        || pill_renderer_api::RayTracedShadows::default().enabled,
-        |switch| switch.enabled,
+    // What the game wants of each role this update. A world that never inserts
+    // a switch says nothing, and the default is what it drew before: both roles
+    // wanted. A renderer whose device cannot trace ignores the answer and draws
+    // its normal shading whatever it says.
+    frame.layer_toggles = pill_renderer_api::layers::LayerToggles::new();
+    frame.layer_toggles.set(
+        pill_renderer_api::layers::Role::ShadowVisibility.name(),
+        ray_traced_shadows.get().map_or_else(
+            || pill_renderer_api::RayTracedShadows::default().enabled,
+            |switch| switch.enabled,
+        ),
     );
-    // Whether the game wants ray-traced reflections, read the same way and kept
-    // apart from the shadow flag, because one pass can run without the other.
-    frame.ray_traced_reflections = ray_traced_reflections.get().map_or_else(
-        || pill_renderer_api::RayTracedReflections::default().enabled,
-        |switch| switch.enabled,
+    frame.layer_toggles.set(
+        pill_renderer_api::layers::Role::ReflectionColour.name(),
+        ray_traced_reflections.get().map_or_else(
+            || pill_renderer_api::RayTracedReflections::default().enabled,
+            |switch| switch.enabled,
+        ),
     );
     // The scene icons an editor published, which are the sheet every icon
     // samples and one quad per entity per surface. A world without the resource
@@ -387,12 +393,15 @@ mod tests {
             .get_resource::<RenderFrame>()
             .expect("inserted above");
         assert!(
-            frame.ray_traced_reflections,
+            frame.layer_toggles.resolves(
+                pill_renderer_api::layers::Role::ReflectionColour.name(),
+                false
+            ),
             "reflections default to traced on the frame"
         );
 
-        // An off switch reaches the frame and leaves the shadow flag alone,
-        // because the two passes are switched separately.
+        // An off switch reaches the frame and leaves the shadow answer alone,
+        // because the two roles are switched separately.
         engine
             .world_mut()
             .insert_resource(pill_renderer_api::RayTracedReflections { enabled: false });
@@ -402,12 +411,18 @@ mod tests {
             .get_resource::<RenderFrame>()
             .expect("inserted above");
         assert!(
-            !frame.ray_traced_reflections,
+            !frame.layer_toggles.resolves(
+                pill_renderer_api::layers::Role::ReflectionColour.name(),
+                true
+            ),
             "an off switch did not reach the frame"
         );
         assert!(
-            frame.ray_traced_shadows,
-            "the reflection switch moved the shadow flag"
+            frame.layer_toggles.resolves(
+                pill_renderer_api::layers::Role::ShadowVisibility.name(),
+                false
+            ),
+            "the reflection switch moved the shadow answer"
         );
     }
 }

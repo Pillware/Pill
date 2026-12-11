@@ -1,10 +1,16 @@
-# A cube floating over a ground plane, with its shadows traced by hardware ray
-# tracing.
+# A cube floating over a ground plane, whose shadows and reflections are traced
+# by hardware ray tracing.
 #
 # Its sibling `cube_rust` draws the same cube; this project exists to give the
-# ray tracing path a scene it can be seen on. A cube alone shadows nothing - it
-# is convex, so every face the camera can see is either lit or turned away from
-# the light - so the plane below it is what a traced shadow lands on.
+# ray tracing layer a scene both of its roles can be seen in. A cube alone
+# shadows nothing - it is convex, so every face the camera can see is either lit
+# or turned away from the light - so the plane below it is what a traced shadow
+# lands on. The plane wears the rough material for that reason, and the cube
+# wears a smooth metal one, because a reflected colour is weighted by the
+# surface's smoothness and Fresnel and a matte surface shows almost none of it.
+#
+# While it runs, `1` toggles traced shadows and `2` toggles traced reflections,
+# so each role can be seen filling and standing in without a rebuild.
 #
 # The build option is the whole point of the project: `ray_tracing` compiles
 # the renderer's raw Vulkan path into the renderer module, and without it the

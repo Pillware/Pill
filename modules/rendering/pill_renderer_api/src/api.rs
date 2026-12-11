@@ -92,6 +92,12 @@ pub struct RenderCapabilities {
     /// The config describes what the target offers: its shading methods, its
     /// budgets and its limits.
     pub software_renderer_config: Option<String>,
+    /// The layers this renderer hosts, as each one declares itself.
+    ///
+    /// Empty for a renderer that hosts none, like the headless stub, and for a
+    /// renderer whose layers are all compiled out. A caller reads it to know
+    /// which roles something could fill before it asks a renderer to fill them.
+    pub hosted_layers: Vec<crate::LayerDeclaration>,
 }
 
 // =============================================================================

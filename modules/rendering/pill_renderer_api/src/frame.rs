@@ -418,20 +418,14 @@ pub struct RenderFrame {
     /// instead of copied field by field, so an editor writes one resource and
     /// the renderer reads one value. An empty `entities` list means no outline.
     pub outlines: crate::editor::SelectionOutlines,
-    /// Whether the game asked for the frame's shadows to be traced with ray
-    /// tracing.
+    /// What the game wants of each rendering layer this update, by role name.
     ///
-    /// A renderer that cannot trace rays ignores it and shades the frame the
-    /// way it always does. The value comes from [crate::RayTracedShadows].
-    pub ray_traced_shadows: bool,
-    /// Whether the game asked for the frame's reflections to be traced with ray
-    /// tracing.
-    ///
-    /// A renderer that cannot trace rays ignores it and shades the frame the
-    /// way it always does. The value comes from [crate::RayTracedReflections],
-    /// and it is separate from [`Self::ray_traced_shadows`] because a game can
-    /// want one pass and not the other.
-    pub ray_traced_reflections: bool,
+    /// A layer a game says nothing about runs: the set only carries the
+    /// answers a project actually gave, which is what keeps a frame from a
+    /// world that never inserted a switch drawing exactly what it drew before.
+    /// The values come from [`crate::RayTracedShadows`] and
+    /// [`crate::RayTracedReflections`].
+    pub layer_toggles: crate::layers::LayerToggles,
     /// The distance between the scene grid's minor lines, in world units, when
     /// a frontend turned the grid on. `None` draws no grid.
     ///
@@ -483,8 +477,7 @@ impl Default for RenderFrame {
             surface_views: BTreeMap::new(),
             debug: crate::debug_draw::DebugFrame::default(),
             outlines: crate::editor::SelectionOutlines::default(),
-            ray_traced_shadows: false,
-            ray_traced_reflections: false,
+            layer_toggles: crate::layers::LayerToggles::new(),
             grid_cell_size: None,
             editor_views: Vec::new(),
             snapshot_requests: Vec::new(),

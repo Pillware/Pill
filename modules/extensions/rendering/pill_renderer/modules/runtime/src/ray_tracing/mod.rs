@@ -27,6 +27,9 @@
 //! [`pill_renderer_api::RayTracedShadows`].
 
 // External crates
+use pill_renderer_api::layers::{
+    LayerBackend, LayerDecision, LayerDeclaration, LayerGate, LayerGranularity, Role,
+};
 use wgpu::Features;
 
 // =============================================================================
@@ -64,6 +67,10 @@ pub(crate) use acceleration::RayTracingScene;
 /// Whether this build carries the `ray_tracing` feature.
 pub(crate) const COMPILED: bool = cfg!(feature = "ray_tracing");
 
+/// The layer's name, as its log line, its report row and the game's toggle use
+/// it.
+pub(crate) const LAYER_NAME: &str = "ray_tracing";
+
 // =============================================================================
 // Decision
 // =============================================================================
@@ -73,21 +80,27 @@ pub(crate) const COMPILED: bool = cfg!(feature = "ray_tracing");
 pub(crate) enum Decision {
     /// The path runs: the device is opened with the ray tracing features.
     On,
-    /// The path does not run, and this is the reason the startup line prints.
-    Off(&'static str),
+    /// The path does not run: `gate` is the first gate that said no, and
+    /// `reason` is what the startup line prints.
+    Off {
+        /// The gate that refused the path.
+        gate: LayerGate,
+        /// The reason the startup line prints.
+        reason: &'static str,
+    },
 }
 
 impl Decision {
-    /// Whether the ray tracing path runs.
-    pub(crate) fn is_on(self) -> bool {
-        matches!(self, Self::On)
+    /// The decision that `gate` refused the path for `reason`.
+    fn off(gate: LayerGate, reason: &'static str) -> Self {
+        Self::Off { gate, reason }
     }
 
-    /// The reason the path is off, or `None` when it runs.
-    pub(crate) fn reason(self) -> Option<&'static str> {
+    /// The decision in the contract's own words, for the layer report.
+    pub(crate) fn as_layer_decision(self) -> LayerDecision {
         match self {
-            Self::On => None,
-            Self::Off(reason) => Some(reason),
+            Self::On => LayerDecision::On,
+            Self::Off { gate, reason } => LayerDecision::off(gate, reason),
         }
     }
 }
@@ -108,15 +121,49 @@ pub(crate) fn decide(
     adapter_features: Features,
 ) -> Decision {
     if !compiled {
-        return Decision::Off("feature not compiled");
+        return Decision::off(LayerGate::Compile, "feature not compiled");
     }
     if backend != wgpu::Backend::Vulkan {
-        return Decision::Off("not the Vulkan backend");
+        return Decision::off(LayerGate::Device, "not the Vulkan backend");
     }
     if !adapter_features.contains(device_features()) {
-        return Decision::Off("adapter without the ray tracing extensions");
+        return Decision::off(
+            LayerGate::Device,
+            "adapter without the ray tracing extensions",
+        );
     }
     Decision::On
+}
+
+/// What the layer says about itself, before there is a device to ask.
+///
+/// The features are named in words rather than as wgpu flags, because the
+/// contract cannot name wgpu's types; the renderer maps the names back to the
+/// device request.
+pub(crate) fn declaration() -> LayerDeclaration {
+    LayerDeclaration {
+        name: LAYER_NAME.to_owned(),
+        backend: LayerBackend::Vulkan,
+        device_features: vec![
+            "experimental_ray_query".to_owned(),
+            "experimental_ray_tracing_pipelines".to_owned(),
+        ],
+        provides: vec![Role::ShadowVisibility, Role::ReflectionColour],
+        reads: Vec::new(),
+        granularity: LayerGranularity::PerView,
+    }
+}
+
+/// The layer's declaration beside its own startup decision, which is what the
+/// renderer's host takes for this layer.
+pub(crate) fn probe(
+    backend: wgpu::Backend,
+    adapter_features: Features,
+) -> crate::layers::LayerProbe {
+    crate::layers::LayerProbe {
+        declaration: declaration(),
+        decision: decide(COMPILED, backend, adapter_features).as_layer_decision(),
+    }
 }
 
 /// The device features the renderer adds when the path runs.
@@ -141,7 +188,7 @@ mod tests {
     fn a_build_without_the_feature_says_so_before_anything_else() {
         assert_eq!(
             decide(false, wgpu::Backend::Vulkan, Features::all()),
-            Decision::Off("feature not compiled")
+            Decision::off(LayerGate::Compile, "feature not compiled")
         );
     }
 
@@ -149,7 +196,7 @@ mod tests {
     fn another_backend_is_refused_and_a_vulkan_one_with_the_extensions_runs() {
         assert_eq!(
             decide(true, wgpu::Backend::Dx12, Features::all()),
-            Decision::Off("not the Vulkan backend")
+            Decision::off(LayerGate::Device, "not the Vulkan backend")
         );
         assert_eq!(
             decide(true, wgpu::Backend::Vulkan, Features::all()),
@@ -165,19 +212,45 @@ mod tests {
                 wgpu::Backend::Vulkan,
                 Features::EXPERIMENTAL_RAY_QUERY
             ),
-            Decision::Off("adapter without the ray tracing extensions")
+            Decision::off(
+                LayerGate::Device,
+                "adapter without the ray tracing extensions"
+            )
         );
     }
 
+    /// The layer states the names the renderer's host maps back to device
+    /// features, and the roles it fills are the two the shaders read.
     #[test]
-    fn the_decision_carries_its_reason_for_the_startup_line() {
-        assert_eq!(Decision::On.reason(), None);
-        assert!(Decision::On.is_on());
+    fn the_declaration_names_the_features_and_the_roles_it_fills() {
+        let declaration = declaration();
+        assert_eq!(declaration.name, LAYER_NAME);
+        assert_eq!(declaration.backend, LayerBackend::Vulkan);
         assert_eq!(
-            Decision::Off("not requested").reason(),
-            Some("not requested")
+            declaration.device_features,
+            vec![
+                "experimental_ray_query".to_owned(),
+                "experimental_ray_tracing_pipelines".to_owned()
+            ]
         );
-        assert!(!Decision::Off("not requested").is_on());
+        assert_eq!(
+            declaration.provides,
+            vec![Role::ShadowVisibility, Role::ReflectionColour]
+        );
+        assert!(declaration.reads.is_empty());
+        assert_eq!(declaration.granularity, LayerGranularity::PerView);
+    }
+
+    /// The layer's own decision becomes the report's, gate and reason both, so
+    /// a refused path names the gate in the log.
+    #[test]
+    fn the_decision_becomes_the_reports_own_words() {
+        assert_eq!(Decision::On.as_layer_decision(), LayerDecision::On);
+        let refused = Decision::off(LayerGate::Device, "not the Vulkan backend");
+        assert_eq!(
+            refused.as_layer_decision(),
+            LayerDecision::off(LayerGate::Device, "not the Vulkan backend")
+        );
     }
 }
 

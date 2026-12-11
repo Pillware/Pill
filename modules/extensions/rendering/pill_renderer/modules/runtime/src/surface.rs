@@ -60,8 +60,10 @@ impl Surface {
     /// Builds the GPU bootstrap: instance, surface, adapter, device and queue.
     ///
     /// Returns the surface beside the device and queue it was configured with,
-    /// and the instance and adapter it was built from:
-    /// [`Surface::create_additional`] needs both to build further surfaces.
+    /// the instance and adapter it was built from, and the layer host it built
+    /// from the layers' declarations:
+    /// [`Surface::create_additional`] needs the instance and the adapter to
+    /// build further surfaces.
     ///
     /// # Errors
     ///
@@ -84,6 +86,7 @@ impl Surface {
         wgpu::Queue,
         wgpu::Instance,
         wgpu::Adapter,
+        crate::layers::LayerHost,
     )> {
         // Step 1: Clamp the requested size, then build the instance and the
         // window surface. A zero-sized window still needs a surface it can
@@ -138,7 +141,15 @@ impl Surface {
         let adapter_info = adapter.get_info();
         let backend = adapter_info.backend;
         info!(target: telemetry_target::RENDERING, adapter = adapter_info.name.as_str(), backend = ?adapter_info.backend, "using GPU");
-        let mut wanted_features = wgpu::Features::DEPTH_CLIP_CONTROL;
+        // The layers are stated before the device exists, because the device has
+        // to be opened with the features they need. Their declarations are what
+        // the request below is built from.
+        let layer_host = crate::layers::LayerHost::new(vec![crate::ray_tracing::probe(
+            backend,
+            adapter.features(),
+        )]);
+        let mut wanted_features =
+            wgpu::Features::DEPTH_CLIP_CONTROL | layer_host.requirements().features;
         // Added only when GPU profiling was asked for: the query features
         // change nothing until a query is recorded, and the renderer asks the
         // device only for what it uses. Occlusion queries need no feature,
@@ -149,8 +160,12 @@ impl Surface {
         // Step 3: Decide whether this run traces rays. The answer is logged
         // either way, so a run that expected the path and did not get it can
         // read the reason in the log.
-        let ray_tracing_decision =
-            crate::ray_tracing::decide(crate::ray_tracing::COMPILED, backend, adapter.features());
+        let ray_tracing_decision = layer_host
+            .startup_decision(crate::ray_tracing::LAYER_NAME)
+            .cloned()
+            .ok_or_else(|| RendererError::Backend {
+                detail: "the layer host does not carry the ray tracing layer".to_owned(),
+            })?;
         match ray_tracing_decision.reason() {
             None => info!(
                 target: telemetry_target::RENDERING,
@@ -166,9 +181,9 @@ impl Surface {
                 "ray tracing"
             ),
         }
-        if ray_tracing_decision.is_on() {
-            wanted_features |= crate::ray_tracing::device_features();
-        }
+        // One generic line per layer, beside the line above: the report a run
+        // reads when it expected a layer and did not get it.
+        layer_host.log();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("pill renderer device"),
@@ -180,8 +195,9 @@ impl Surface {
                 // device cannot ask for them without the token that says the
                 // caller accepted an in-progress API. The path is opt-in and
                 // its own code is behind the `ray_tracing` feature, so the
-                // token is only taken when that path runs.
-                experimental_features: if ray_tracing_decision.is_on() {
+                // token is only taken when a layer asked for an experimental
+                // feature and can run.
+                experimental_features: if layer_host.requirements().experimental {
                     // SAFETY: the opt-in token for wgpu's experimental features.
                     // The ray tracing path asked for it: the build carries the
                     // feature and the adapter reports the extensions.
@@ -246,6 +262,7 @@ impl Surface {
             queue,
             instance,
             adapter,
+            layer_host,
         ))
     }
 

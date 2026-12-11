@@ -60,6 +60,10 @@ pub mod profiler;
 /// trace rays, and the device features the path asks for.
 mod ray_tracing;
 
+/// The layers the renderer hosts: their declarations, the gates that decide
+/// them and the report they leave behind.
+mod layers;
+
 /// Mapping a GPU buffer back to the CPU without stalling a frame.
 mod readback;
 
