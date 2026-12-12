@@ -3,7 +3,7 @@
 //! # Responsibilities
 //!
 //! - Declare this renderer's own components, one per submodule: the mesh
-//!   renderer, the two lights and the sky.
+//!   renderer, the two lights, the sky and the fog.
 //! - Re-export the scene types every renderer shares - the camera component and
 //!   the viewport rectangle from the renderer contract, the transform component
 //!   from the engine - so a game imports them all from here.
@@ -28,6 +28,7 @@
 
 mod ambient_light;
 mod directional_light;
+mod fog;
 mod mesh_renderer;
 mod skybox;
 
@@ -39,6 +40,7 @@ pub use pill_renderer_api::components::{CameraComponent, RenderViewport};
 // Current crate
 pub use ambient_light::AmbientLightComponent;
 pub use directional_light::DirectionalLightComponent;
+pub use fog::{FogColor, FogColorSource, FogComponent};
 pub use mesh_renderer::{MeshRendererComponent, MeshRendererComponentBuilder};
 pub use skybox::SkyboxComponent;
 
@@ -61,6 +63,7 @@ pub fn register_components(world: &mut World) {
     directional_light::register(world);
     ambient_light::register(world);
     skybox::register(world);
+    fog::register(world);
 }
 
 // =============================================================================
@@ -98,6 +101,7 @@ mod tests {
                 "AmbientLightComponent",
                 ComponentId::of::<AmbientLightComponent>(),
             ),
+            ("FogComponent", ComponentId::of::<FogComponent>()),
         ];
         for (name, component_id) in components {
             let fields = world
@@ -126,6 +130,7 @@ mod tests {
             3
         );
         assert_eq!(field_count(ComponentId::of::<AmbientLightComponent>()), 2);
+        assert_eq!(field_count(ComponentId::of::<FogComponent>()), 3);
     }
 
     /// Each type declares the same schema hash its registration records. If the
@@ -164,6 +169,10 @@ mod tests {
             AmbientLightComponent::declared_schema_hash(),
             registered_schema_hash(ComponentId::of::<AmbientLightComponent>())
         );
+        assert_eq!(
+            FogComponent::declared_schema_hash(),
+            registered_schema_hash(ComponentId::of::<FogComponent>())
+        );
         assert!(TransformComponent::declared_schema_hash().is_some());
     }
 
@@ -198,6 +207,10 @@ mod tests {
             SkyboxComponent::shared_name(),
             Some("pill_rendering::SkyboxComponent")
         );
+        assert_eq!(
+            FogComponent::shared_name(),
+            Some("pill_rendering::FogComponent")
+        );
     }
 
     /// Each component also declares the name it was stored under before the
@@ -229,5 +242,7 @@ mod tests {
             SkyboxComponent::former_shared_names(),
             ["pill_master_renderer::SkyboxComponent"]
         );
+        // Fog is new under this name: no stored scene names it anything else.
+        assert!(FogComponent::former_shared_names().is_empty());
     }
 }

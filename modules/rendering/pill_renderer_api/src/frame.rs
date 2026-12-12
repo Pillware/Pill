@@ -224,6 +224,63 @@ pub enum MaterialParameter {
 pub struct AssetKey(pub u64);
 
 // =============================================================================
+// SkyView
+// =============================================================================
+
+/// The scene's sky, as the frame names it.
+///
+/// The panorama is the equirectangular texture a skybox pass draws behind the
+/// scene, and the appearance travels with it because a renderer that samples the
+/// sky by direction - the reflection of a polished surface, for instance - has
+/// to draw the same sky the pass draws, not the image as it was stored.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkyView {
+    /// The equirectangular panorama.
+    pub texture: AssetKey,
+    /// Multiplies the panorama's radiance. 1 is the image as it was stored.
+    pub exposure: f32,
+    /// Linear RGB colour multiplied into the panorama: a tint.
+    pub tint: [f32; 3],
+    /// Degrees the panorama is turned about the world's up axis.
+    pub rotation_degrees: f32,
+    /// The sky's average radiance, scaled by the exposure and the tint and
+    /// divided by pi: the value the frame folds into the ambient term, so a
+    /// shader that lights each pixel from the panorama can take it back out
+    /// instead of counting the sky twice.
+    pub irradiance: [f32; 3],
+}
+
+// =============================================================================
+// FogView
+// =============================================================================
+
+/// The fog a frame draws, with its colour already resolved.
+///
+/// The scene stores *where* its colour comes from - a colour of its own, or the
+/// sky's horizon. By the time a frame carries it the answer is one colour, so a
+/// renderer draws fog without looking at the sky.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FogView {
+    /// Colour the lit shaders blend toward with distance.
+    pub color: [f32; 3],
+    /// Fog thickness: how quickly the colour builds up with distance. 0 draws
+    /// no fog, which leaves every lit surface as it was.
+    pub density: f32,
+}
+
+// =============================================================================
+// Background
+// =============================================================================
+
+/// The colour a frame starts from when its scene names no sky.
+///
+/// Linear red, green, blue and alpha, in the units the frame's floating-point
+/// targets hold, and the same value every renderer clears to. A scene's sky
+/// draws over it, so this is the fallback behind a scene, never a colour that
+/// competes with a sky.
+pub const DEFAULT_BACKGROUND: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
+
+// =============================================================================
 // RenderInstance
 // =============================================================================
 
@@ -458,6 +515,20 @@ pub struct RenderFrame {
     /// light components once per frame. A frame with no light in it shades
     /// every surface black.
     pub lights: crate::lights::LightBlock,
+    /// The panorama the scene's sky draws, when the scene stands in one: the
+    /// equirectangular texture the skybox pass samples.
+    ///
+    /// A renderer keeps that image where its own shaders can sample it by
+    /// direction, which is how a reflected ray that leaves the scene sees the
+    /// sky instead of a flat colour. `None` means the scene stands in no sky and
+    /// the frame draws what it drew before skies existed.
+    pub sky: Option<SkyView>,
+    /// The fog the scene draws, with its colour already resolved. A density of
+    /// zero draws none and leaves every lit surface as it was.
+    pub fog: FogView,
+    /// The colour the frame starts from, which is what a scene with no sky
+    /// shows behind its geometry. A scene's sky draws over it.
+    pub background: [f32; 4],
     /// The UI to draw over the frame. It holds the draw lists that a game's or
     /// a tool's UI pass built this update, one per surface, and the textures
     /// those lists sample. An empty value means no UI.
@@ -485,6 +556,9 @@ impl Default for RenderFrame {
             icon_quads: BTreeMap::new(),
             sequence: 0,
             lights: crate::lights::LightBlock::new(),
+            sky: None,
+            fog: FogView::default(),
+            background: DEFAULT_BACKGROUND,
             ui: pill_ui_frame::UiFrame::default(),
         }
     }

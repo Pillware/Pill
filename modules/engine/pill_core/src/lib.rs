@@ -118,6 +118,13 @@ pub use ::metrics::{counter, gauge, histogram};
 ))]
 pub use tracy_client;
 
+// `ahash` is a feature pin, not a crate this code calls: the editor's stack
+// asks for `no-rng` + `serde` while a module build reaches the crate through
+// `trait_type_map` without them, so both must resolve it the same way (see
+// `Cargo.toml`). The anonymous import marks the pin as used, which keeps
+// Cargo's `unused_dependencies` lint from reporting it.
+use ahash as _;
+
 // =============================================================================
 // Simple Developer Logging Macros
 // =============================================================================

@@ -21,18 +21,18 @@ struct CameraParams_std140_0
 };
 
 @binding(0) @group(1) var<uniform> camera_0 : CameraParams_std140_0;
-struct EngineParams_std140_0
+struct FogParams_std140_0
 {
-    @align(16) fog_color_0 : vec3<f32>,
-    @align(4) fog_density_0 : f32,
+    @align(16) color_0 : vec3<f32>,
+    @align(4) density_0 : f32,
 };
 
-@binding(0) @group(0) var<uniform> engine_0 : EngineParams_std140_0;
-fn apply_fog_0( color_0 : vec3<f32>,  world_position_0 : vec3<f32>) -> vec3<f32>
+@binding(2) @group(0) var<uniform> fog_0 : FogParams_std140_0;
+fn apply_fog_0( color_1 : vec3<f32>,  world_position_0 : vec3<f32>) -> vec3<f32>
 {
     var fog_distance_0 : f32 = length(camera_0.camera_position_0 - world_position_0);
-    var fog_factor_0 : f32 = clamp(1.0f - exp(- engine_0.fog_density_0 * engine_0.fog_density_0 * fog_distance_0 * fog_distance_0), 0.0f, 1.0f);
-    return mix(color_0, engine_0.fog_color_0, vec3<f32>(fog_factor_0));
+    var fog_factor_0 : f32 = clamp(1.0f - exp(- fog_0.density_0 * fog_0.density_0 * fog_distance_0 * fog_distance_0), 0.0f, 1.0f);
+    return mix(color_1, fog_0.color_0, vec3<f32>(fog_factor_0));
 }
 
 struct PixelOutput_0

@@ -29,16 +29,16 @@ struct LitVaryings
 
 // Exponential-squared depth fog, the same in every lit stage.
 //
-// `engine.fog_density` of 0 leaves the colour bit-identical, which is what a
-// project that never sets fog gets: the factor is exactly 0 and the lerp
-// returns its input.
+// `fog.density` of 0 leaves the colour bit-identical, which is what a project
+// that never sets fog gets: the factor is exactly 0 and the lerp returns its
+// input.
 float3 apply_fog(float3 color, float3 world_position)
 {
     float fog_distance = length(camera.camera_position - world_position);
     float fog_factor = clamp(
-        1.0 - exp(-engine.fog_density * engine.fog_density * fog_distance * fog_distance),
+        1.0 - exp(-fog.density * fog.density * fog_distance * fog_distance),
         0.0,
         1.0
     );
-    return lerp(color, engine.fog_color, fog_factor);
+    return lerp(color, fog.color, fog_factor);
 }

@@ -116,7 +116,7 @@ pub mod components {
     pub use pill_engine::common_components::TransformComponent;
     pub use pill_renderer_api::components::CameraComponent;
     pub use pill_rendering::components::{
-        AmbientLightComponent, DirectionalLightComponent, MeshRendererComponent,
+        AmbientLightComponent, DirectionalLightComponent, FogComponent, MeshRendererComponent,
     };
 }
 

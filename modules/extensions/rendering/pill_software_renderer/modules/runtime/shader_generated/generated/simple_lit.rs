@@ -133,15 +133,15 @@ pub struct MaterialParams_std140_0 {
     pub specularity_0: Vec4,
 }
 
-/// The `EngineParams_std140_0` struct.
+/// The `FogParams_std140_0` struct.
 #[repr(C)]
 #[allow(non_camel_case_types, non_snake_case)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct EngineParams_std140_0 {
-    /// The `fog_color_0` member.
-    pub fog_color_0: Vec3,
-    /// The `fog_density_0` member.
-    pub fog_density_0: f32,
+pub struct FogParams_std140_0 {
+    /// The `color_0` member.
+    pub color_0: Vec3,
+    /// The `density_0` member.
+    pub density_0: f32,
 }
 
 /// The `PixelOutput_0` struct.
@@ -255,14 +255,14 @@ pub fn vertex(
 /// The apply_fog_0 function.
 #[allow(clippy::all, unused)]
 pub fn apply_fog_0(
-    color_0: Vec3,
+    color_1: Vec3,
     world_position_0: Vec3,
     camera_0: &CameraParams_std140_0,
-    engine_0: &EngineParams_std140_0,
+    fog_0: &FogParams_std140_0,
 ) -> Vec3 {
     let fog_distance_0 = length((camera_0.camera_position_0 - world_position_0));
-    let fog_factor_0 = clamp_scalar((1.0_f32 - exp(((((-engine_0.fog_density_0) * engine_0.fog_density_0) * fog_distance_0) * fog_distance_0))), 0.0_f32, 1.0_f32);
-    return mix(color_0, engine_0.fog_color_0, fog_factor_0);
+    let fog_factor_0 = clamp_scalar((1.0_f32 - exp(((((-fog_0.density_0) * fog_0.density_0) * fog_distance_0) * fog_distance_0))), 0.0_f32, 1.0_f32);
+    return mix(color_1, fog_0.color_0, fog_factor_0);
 }
 
 /// The fragment function.
@@ -275,7 +275,7 @@ pub fn fragment(
     camera_0: &CameraParams_std140_0,
     lights_0: &LightParams_std140_0,
     material_0: &MaterialParams_std140_0,
-    engine_0: &EngineParams_std140_0,
+    fog_0: &FogParams_std140_0,
 ) -> PixelOutput_0 {
     let mut result_0: PixelOutput_0 = Default::default();
     let mut light_index_0: u32 = 0_u32;
@@ -309,7 +309,7 @@ pub fn fragment(
             light_0 = light_1;
     }
     let final_color_0 = ((light_0 * Vec3::new(object_color_0.x, object_color_0.y, object_color_0.z)) * Vec3::new(material_0.tint_0.x, material_0.tint_0.y, material_0.tint_0.z));
-    let final_color_1 = apply_fog_0(final_color_0, input.world_position_1, camera_0, engine_0);
+    let final_color_1 = apply_fog_0(final_color_0, input.world_position_1, camera_0, fog_0);
     let _s8 = Vec4::new(final_color_1.x, final_color_1.y, final_color_1.z, 1.0_f32);
     result_0.output_0 = _s8;
     return result_0;
@@ -380,9 +380,9 @@ pub const SHADER_INFO: ShaderInfo = ShaderInfo {
         ShaderBinding {
             stage: "fragment",
             group: 0,
-            binding: 0,
+            binding: 2,
             kind: BindingKind::Uniform,
-            name: "engine_0",
+            name: "fog_0",
         },
     ],
     reads_fragment_position: false,

@@ -2299,9 +2299,9 @@ fn fs_main(@builtin(position) position_0 : vec4<f32>) -> PixelOutput_0 {
             camera_view_projection_0: Mat4::identity(),
             camera_inverse_view_projection_0: Mat4::identity(),
         };
-        let engine = generated_unlit::EngineParams_std140_0 {
-            fog_color_0: Vec3::new(0.0, 0.0, 0.0),
-            fog_density_0: 0.0,
+        let fog = generated_unlit::FogParams_std140_0 {
+            color_0: Vec3::new(0.0, 0.0, 0.0),
+            density_0: 0.0,
         };
         let material = generated_unlit::MaterialParams_std140_0 {
             tint_0: Vec4::new(1.0, 1.0, 1.0, 1.0),
@@ -2321,7 +2321,7 @@ fn fs_main(@builtin(position) position_0 : vec4<f32>) -> PixelOutput_0 {
             &texture,
             &material,
             &camera,
-            &engine,
+            &fog,
         );
         assert!(
             output.output_0.x > 0.99,

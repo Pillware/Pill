@@ -319,9 +319,9 @@ mod tests {
         ])
     }
 
-    /// The engine's fog, as its uniform buffer holds it: the colour and the
+    /// The frame's fog, as its uniform buffer holds it: the colour and the
     /// density.
-    fn engine_uniform(density: f32) -> Value {
+    fn fog_uniform(density: f32) -> Value {
         Value::Struct(vec![
             Value::Vector(vec![0.5, 0.6, 0.7]),
             Value::Float(density),
@@ -332,12 +332,12 @@ mod tests {
     fn draw_bindings<'a>(
         texture: Texture2d<'a>,
         camera: &'a Value,
-        engine: &'a Value,
+        fog: &'a Value,
         tint: &'a Value,
     ) -> Globals<'a> {
         Globals::new()
             .with("camera_0", Resource::Value(camera))
-            .with("engine_0", Resource::Value(engine))
+            .with("fog_0", Resource::Value(fog))
             .with("material_0", Resource::Value(tint))
             .with("color_texture_0", Resource::Texture(texture))
             .with("color_sampler_0", Resource::Sampler)
@@ -363,9 +363,9 @@ mod tests {
         let tint = [1.0, 0.5, 0.25, 1.0];
         let fog = 0.1;
         let camera = camera_uniform();
-        let engine = engine_uniform(fog);
+        let fog_block = fog_uniform(fog);
         let material = Value::Struct(vec![Value::Vector(tint.to_vec())]);
-        let globals = draw_bindings(texels, &camera, &engine, &material);
+        let globals = draw_bindings(texels, &camera, &fog_block, &material);
         let interpreted = program
             .run(
                 &globals,
@@ -393,9 +393,9 @@ mod tests {
                 camera_view_projection_0: empty_matrix(),
                 camera_inverse_view_projection_0: empty_matrix(),
             },
-            &unlit::EngineParams_std140_0 {
-                fog_color_0: Vec3::new(0.5, 0.6, 0.7),
-                fog_density_0: fog,
+            &unlit::FogParams_std140_0 {
+                color_0: Vec3::new(0.5, 0.6, 0.7),
+                density_0: fog,
             },
         );
         let generated_channels = vec![
@@ -432,9 +432,9 @@ mod tests {
 
         let texels = Texture2d::new(2, 2, &TEXELS);
         let camera = camera_uniform();
-        let engine = engine_uniform(0.0);
+        let fog_block = fog_uniform(0.0);
         let material = Value::Struct(vec![Value::Vector(vec![1.0, 0.5, 0.25, 1.0])]);
-        let globals = draw_bindings(texels, &camera, &engine, &material);
+        let globals = draw_bindings(texels, &camera, &fog_block, &material);
         let pixel_arguments = || vec![pixel_inputs(), Value::Vector(vec![0.0, 0.0, 0.0, 1.0])];
         let unmodified_program = Program::parse(UNLIT_SOURCE).expect("the unlit shader parses");
         let edited_channels = output_channels(
@@ -493,10 +493,10 @@ mod tests {
         let texels = Texture2d::new(2, 2, &TEXELS);
         let program = Program::parse(LAMBERT_SOURCE).expect("the lambert shader parses");
         let camera = camera_uniform();
-        let engine = engine_uniform(0.0);
+        let fog_block = fog_uniform(0.0);
         let material = Value::Struct(vec![Value::Vector(vec![1.0, 0.5, 0.25, 1.0])]);
         let lights = lights_uniform();
-        let globals = draw_bindings(texels, &camera, &engine, &material)
+        let globals = draw_bindings(texels, &camera, &fog_block, &material)
             .with("lights_0", Resource::Value(&lights));
         let interpreted = program
             .run(
@@ -532,9 +532,9 @@ mod tests {
                 camera_view_projection_0: empty_matrix(),
                 camera_inverse_view_projection_0: empty_matrix(),
             },
-            &lambert::EngineParams_std140_0 {
-                fog_color_0: Vec3::new(0.5, 0.6, 0.7),
-                fog_density_0: 0.0,
+            &lambert::FogParams_std140_0 {
+                color_0: Vec3::new(0.5, 0.6, 0.7),
+                density_0: 0.0,
             },
         );
         let generated_channels = vec![
@@ -651,10 +651,10 @@ mod tests {
         let texels = Texture2d::new(2, 2, &TEXELS);
         let program = Program::parse(TOON_SOURCE).expect("the toon shader parses");
         let camera = camera_uniform();
-        let engine = engine_uniform(0.05);
+        let fog_block = fog_uniform(0.05);
         let material = Value::Struct(vec![Value::Vector(vec![1.0, 0.5, 0.25, 1.0])]);
         let lights = one_light_uniform();
-        let globals = draw_bindings(texels, &camera, &engine, &material)
+        let globals = draw_bindings(texels, &camera, &fog_block, &material)
             .with("lights_0", Resource::Value(&lights));
         let interpreted = program
             .run(
@@ -686,9 +686,9 @@ mod tests {
                 camera_view_projection_0: empty_matrix(),
                 camera_inverse_view_projection_0: empty_matrix(),
             },
-            &toon::EngineParams_std140_0 {
-                fog_color_0: Vec3::new(0.5, 0.6, 0.7),
-                fog_density_0: 0.05,
+            &toon::FogParams_std140_0 {
+                color_0: Vec3::new(0.5, 0.6, 0.7),
+                density_0: 0.05,
             },
         );
         let generated_channels = vec![
@@ -713,7 +713,7 @@ mod tests {
         let texels = Texture2d::new(2, 2, &TEXELS);
         let program = Program::parse(SIMPLE_LIT_SOURCE).expect("the simple-lit shader parses");
         let camera = camera_uniform();
-        let engine = engine_uniform(0.05);
+        let fog_block = fog_uniform(0.05);
         let material = Value::Struct(vec![
             Value::Vector(vec![1.0, 0.5, 0.25, 1.0]),
             Value::Vector(vec![0.5, 0.0, 0.0, 0.0]),
@@ -721,7 +721,7 @@ mod tests {
         let lights = one_light_uniform();
         let globals = Globals::new()
             .with("camera_0", Resource::Value(&camera))
-            .with("engine_0", Resource::Value(&engine))
+            .with("fog_0", Resource::Value(&fog_block))
             .with("material_0", Resource::Value(&material))
             .with("lights_0", Resource::Value(&lights))
             .with("diffuse_texture_0", Resource::Texture(texels))
@@ -760,9 +760,9 @@ mod tests {
                 tint_0: Vec4::new(1.0, 0.5, 0.25, 1.0),
                 specularity_0: Vec4::new(0.5, 0.0, 0.0, 0.0),
             },
-            &simple_lit::EngineParams_std140_0 {
-                fog_color_0: Vec3::new(0.5, 0.6, 0.7),
-                fog_density_0: 0.05,
+            &simple_lit::FogParams_std140_0 {
+                color_0: Vec3::new(0.5, 0.6, 0.7),
+                density_0: 0.05,
             },
         );
         let generated_channels = vec![
@@ -816,7 +816,7 @@ mod tests {
         let blocks = program.uniform_blocks().expect("the module lays out");
         let mut block_names: Vec<&str> = blocks.iter().map(|block| block.name.as_str()).collect();
         block_names.sort_unstable();
-        assert_eq!(block_names, ["camera_0", "engine_0", "material_0"]);
+        assert_eq!(block_names, ["camera_0", "fog_0", "material_0"]);
         let material_block = blocks
             .iter()
             .find(|block| block.name == "material_0")
@@ -887,14 +887,14 @@ fn fs_main() -> @location(0) vec4<f32>
     fn a_uniform_bound_as_bytes_agrees_with_the_generated_shader() {
         let texels = Texture2d::new(2, 2, &TEXELS);
         let program = Program::parse(UNLIT_SOURCE).expect("the unlit shader parses");
-        // The camera's position, the engine's fog colour and density, and the
+        // The camera's position, the fog's colour and density, and the
         // tint, each at the offset its struct declares.
         let camera = uniform_bytes(&[(0, 0.0), (4, 0.0), (8, -4.0)], 144);
-        let engine = uniform_bytes(&[(0, 0.5), (4, 0.6), (8, 0.7), (12, 0.1)], 16);
+        let fog_block = uniform_bytes(&[(0, 0.5), (4, 0.6), (8, 0.7), (12, 0.1)], 16);
         let material = uniform_bytes(&[(0, 1.0), (4, 0.5), (8, 0.25), (12, 1.0)], 16);
         let globals = Globals::new()
             .with("camera_0", Resource::Bytes(&camera))
-            .with("engine_0", Resource::Bytes(&engine))
+            .with("fog_0", Resource::Bytes(&fog_block))
             .with("material_0", Resource::Bytes(&material))
             .with("color_texture_0", Resource::Texture(texels))
             .with("color_sampler_0", Resource::Sampler);
@@ -925,9 +925,9 @@ fn fs_main() -> @location(0) vec4<f32>
                 camera_view_projection_0: empty_matrix(),
                 camera_inverse_view_projection_0: empty_matrix(),
             },
-            &unlit::EngineParams_std140_0 {
-                fog_color_0: Vec3::new(0.5, 0.6, 0.7),
-                fog_density_0: 0.1,
+            &unlit::FogParams_std140_0 {
+                color_0: Vec3::new(0.5, 0.6, 0.7),
+                density_0: 0.1,
             },
         );
         let generated_channels = vec![

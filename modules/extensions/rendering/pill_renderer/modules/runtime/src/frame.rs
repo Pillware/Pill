@@ -33,8 +33,8 @@ pub use pill_renderer_api::frame::{
 // Current crate
 use crate::{
     components::{
-        AmbientLightComponent, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
-        SkyboxComponent, TransformComponent,
+        AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogColor, FogComponent,
+        MeshRendererComponent, SkyboxComponent, TransformComponent,
     },
     resources::RenderingManager,
 };
@@ -107,35 +107,63 @@ fn sky_irradiance_of(skybox: SkyboxComponent, texture: &pill_rendering::Texture)
     ]
 }
 
-/// The light the scene's sky gives it, cached between frames.
+/// The colour the sky shows at eye level, drawn the way the skybox pass draws
+/// it: the panorama's horizon radiance times the sky's exposure and tint.
 ///
-/// Reading a panorama's texels is not something a frame can afford: the sky's
-/// light only moves when its texture, exposure or tint does, so the answer is
-/// kept and recomputed on those three. The cache is one entry deep, because a
-/// scene stands in one sky.
-fn cached_sky_irradiance(assets: &pill_engine::AssetManager, skybox: &SkyboxComponent) -> [f32; 3] {
+/// Fog blends toward this, so fog and sky stay one environment: swapping or
+/// rotating the panorama moves both. There is no division by pi here, unlike
+/// the irradiance above, because this is the radiance a viewer sees rather than
+/// the light a surface receives.
+fn sky_horizon_of(skybox: SkyboxComponent, texture: &pill_rendering::Texture) -> [f32; 3] {
+    let horizon = texture.horizon_radiance();
+    let exposure = skybox.exposure.max(0.0);
+    [
+        horizon[0] * exposure * skybox.tint[0],
+        horizon[1] * exposure * skybox.tint[1],
+        horizon[2] * exposure * skybox.tint[2],
+    ]
+}
+
+/// What the scene's sky gives the frame, cached between frames: the light it
+/// casts and the colour it shows at eye level.
+///
+/// Reading a panorama's texels is not something a frame can afford: both
+/// answers only move when the sky's texture, exposure or tint does, so they are
+/// kept together and recomputed on those three. The cache is one entry deep,
+/// because a scene stands in one sky.
+fn cached_sky_light(
+    assets: &pill_engine::AssetManager,
+    skybox: &SkyboxComponent,
+) -> CachedSkyLight {
     let cached = SKY_LIGHT.lock().ok().and_then(|cached| *cached);
     if let Some(cached) = cached {
         if cached.texture == skybox.texture
             && cached.exposure == skybox.exposure
             && cached.tint == skybox.tint
         {
-            return cached.irradiance;
+            return cached;
         }
     }
     let Some(texture) = assets.get(skybox.texture) else {
-        return [0.0; 3];
-    };
-    let irradiance = sky_irradiance_of(*skybox, texture);
-    if let Ok(mut cached) = SKY_LIGHT.lock() {
-        *cached = Some(CachedSkyLight {
+        return CachedSkyLight {
             texture: skybox.texture,
             exposure: skybox.exposure,
             tint: skybox.tint,
-            irradiance,
-        });
+            irradiance: [0.0; 3],
+            horizon: [0.0; 3],
+        };
+    };
+    let light = CachedSkyLight {
+        texture: skybox.texture,
+        exposure: skybox.exposure,
+        tint: skybox.tint,
+        irradiance: sky_irradiance_of(*skybox, texture),
+        horizon: sky_horizon_of(*skybox, texture),
+    };
+    if let Ok(mut cached) = SKY_LIGHT.lock() {
+        *cached = Some(light);
     }
-    irradiance
+    light
 }
 
 /// One sky's light, kept so a frame does not read the panorama again.
@@ -144,21 +172,52 @@ struct CachedSkyLight {
     texture: pill_engine::Handle<pill_rendering::Texture>,
     exposure: f32,
     tint: [f32; 3],
+    /// The light the sky casts, which the ambient term carries.
     irradiance: [f32; 3],
+    /// The colour it shows at eye level, which fog blends toward.
+    horizon: [f32; 3],
 }
 
-/// The cache [`cached_sky_irradiance`] fills.
+/// The cache [`cached_sky_light`] fills.
 ///
 /// A static resets with each generation of this module, so a reload reads the
 /// panorama once and every frame after it costs three comparisons.
 static SKY_LIGHT: std::sync::Mutex<Option<CachedSkyLight>> = std::sync::Mutex::new(None);
 
-/// The world's lights and its sky, which the frame's light block is built from.
+/// The fog a frame draws, with its colour resolved.
+///
+/// The scene stores where its colour comes from, not the colour itself: a fog
+/// that asks for the sky's horizon follows the panorama, and one that names a
+/// colour keeps it. A sky whose handle does not resolve leaves the component's
+/// own colour in place, so missing an asset never turns the scene into a black
+/// wall.
+fn resolve_fog(
+    fog: Option<&FogComponent>,
+    sky_light: Option<(&SkyboxComponent, CachedSkyLight)>,
+) -> pill_renderer_api::FogView {
+    let Some(fog) = fog else {
+        return pill_renderer_api::FogView::default();
+    };
+    let color = match fog.color() {
+        FogColor::Fixed(color) => color,
+        FogColor::Sky => sky_light
+            .map(|(_, light)| light.horizon)
+            .unwrap_or(fog.color),
+    };
+    pill_renderer_api::FogView {
+        color,
+        // The shader squares the density, so a negative one would thicken the
+        // fog: clamp it to the zero that draws none.
+        density: fog.density.max(0.0),
+    }
+}
+
+/// The world's lights, its sky and its fog, which the frame is built from.
 ///
 /// They share one parameter for the reason [`RenderingExtras`] gives: a system
 /// function can take at most seven parameters, and this system already has six
 /// others.
-type SceneLights<'w> = (
+type SceneEnvironment<'w> = (
     Query<
         'w,
         (
@@ -169,6 +228,7 @@ type SceneLights<'w> = (
     >,
     Query<'w, &'w AmbientLightComponent>,
     Query<'w, &'w SkyboxComponent>,
+    Query<'w, &'w FogComponent>,
 );
 
 /// Fills the frame from the current world, once per update.
@@ -195,7 +255,7 @@ pub fn rendering_system(
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
-    mut lights: SceneLights<'_>,
+    mut lights: SceneEnvironment<'_>,
 ) -> Result<(), SystemError> {
     // Step 1: Return early when the world has no frame resource or no asset
     // store.
@@ -275,16 +335,34 @@ pub fn rendering_system(
         .map(|(_, transform, light)| (transform, light))
         .collect();
     let ambient_lights: Vec<AmbientLightComponent> = lights.1.iter_mut().copied().collect();
-    // The sky's own radiance, scaled by its exposure and tint. The panorama is
-    // read once per frame from the store; a scene with no sky, or with a handle
-    // that no longer resolves, contributes nothing and the ambient term is what
-    // it always was.
-    let sky_irradiance = lights
-        .2
-        .iter_mut()
-        .next()
-        .map(|skybox| cached_sky_irradiance(assets, skybox))
-        .unwrap_or([0.0; 3]);
+    // The sky's own image and radiance: the average, scaled by its exposure and
+    // tint, is what the ambient term carries, and the appearance travels with
+    // the texels so a shader can sample the panorama itself. The panorama is read
+    // once per frame from the store through a cache; a scene with no sky, or with
+    // a handle that no longer resolves, contributes nothing and the ambient term
+    // is what it always was.
+    let skybox = lights.2.iter_mut().next();
+    let sky_light = skybox
+        .filter(|skybox| assets.get(skybox.texture).is_some())
+        .map(|skybox| (skybox, cached_sky_light(assets, skybox)));
+    let sky = sky_light.map(|(skybox, light)| pill_renderer_api::SkyView {
+        texture: pill_renderer_api::AssetKey(pill_rendering::assets::asset_key(skybox.texture)),
+        exposure: skybox.exposure,
+        tint: skybox.tint,
+        rotation_degrees: skybox.rotation_degrees,
+        irradiance: light.irradiance,
+    });
+    let sky_irradiance = sky.map(|sky| sky.irradiance).unwrap_or([0.0; 3]);
+    // The fog's colour: the scene's own, or the horizon of the sky resolved
+    // just above, so a scene that changes its sky changes its fog with it.
+    let fog = resolve_fog(lights.3.iter_mut().next(), sky_light);
+    // The colour the frame starts from: whatever the world's rendering manager
+    // names, or the engine default when it names nothing. A scene's sky draws
+    // over it, so a scene that stands in a sky never shows it.
+    let background = rendering_manager
+        .get()
+        .map(RenderingManager::background)
+        .unwrap_or(pill_renderer_api::DEFAULT_BACKGROUND);
 
     // Step 4: Fill the frame through the shared builder, then set the switches
     // and the icons it does not take as input.
@@ -305,6 +383,9 @@ pub fn rendering_system(
             directional_lights: &directional_lights,
             ambient_lights: &ambient_lights,
             sky_irradiance,
+            sky,
+            fog,
+            background,
         },
         cameras
             .iter_mut()
@@ -412,6 +493,106 @@ mod tests {
                 &texture
             ),
             [0.0; 3]
+        );
+    }
+
+    /// The colour fog takes from the sky is the panorama's horizon, scaled the
+    /// way the skybox pass draws it: no division by pi, because fog shows a
+    /// colour rather than receiving light.
+    #[test]
+    fn the_sky_horizon_is_scaled_the_way_the_skybox_draws_it() {
+        // One column of four rows: dark, dark, bright, dark. The two middle
+        // rows average to 4.0, which is the horizon.
+        let texels = [
+            0.0, 1.0, 0.0, 1.0, //
+            0.0, 1.0, 0.0, 1.0, //
+            8.0, 1.0, 0.0, 1.0, //
+            0.0, 1.0, 0.0, 1.0,
+        ];
+        let texture = pill_rendering::Texture::from_rgba_f32(
+            "sky",
+            pill_rendering::TextureType::Equirect,
+            &texels,
+            1,
+            4,
+        )
+        .expect("a panorama");
+        let skybox = SkyboxComponent {
+            texture: pill_engine::Handle::INVALID,
+            exposure: 0.5,
+            tint: [1.0, 1.0, 0.5],
+            rotation_degrees: 0.0,
+        };
+
+        assert_eq!(sky_horizon_of(skybox, &texture), [2.0, 0.5, 0.0]);
+    }
+
+    /// A scene that declares no fog draws none: the engine block reads zero
+    /// density, which the shaders document as a bit-identical no-op.
+    #[test]
+    fn a_scene_without_a_fog_component_draws_none() {
+        let fog = resolve_fog(None, None);
+        assert_eq!(fog.density, 0.0);
+    }
+
+    /// A fog that names its colour keeps it, whatever sky the scene stands in.
+    #[test]
+    fn a_fixed_fog_keeps_its_own_colour() {
+        let fog = FogComponent {
+            density: 0.02,
+            color: [0.2, 0.3, 0.4],
+            color_source: crate::components::FogColorSource::Fixed,
+        };
+        let skybox = SkyboxComponent::default();
+        let light = CachedSkyLight {
+            texture: pill_engine::Handle::INVALID,
+            exposure: 1.0,
+            tint: [1.0; 3],
+            irradiance: [0.0; 3],
+            horizon: [0.9, 0.9, 0.9],
+        };
+
+        assert_eq!(
+            resolve_fog(Some(&fog), Some((&skybox, light))),
+            pill_renderer_api::FogView {
+                color: [0.2, 0.3, 0.4],
+                density: 0.02
+            }
+        );
+    }
+
+    /// A fog that asks for the horizon follows the sky, and falls back to its
+    /// own colour when the scene stands in no sky. A negative density draws no
+    /// fog, because the shader squares it.
+    #[test]
+    fn a_sky_fog_follows_the_horizon_and_falls_back_to_its_colour() {
+        let fog = FogComponent {
+            density: -1.0,
+            color: [0.1, 0.2, 0.3],
+            color_source: crate::components::FogColorSource::Sky,
+        };
+        let skybox = SkyboxComponent::default();
+        let light = CachedSkyLight {
+            texture: pill_engine::Handle::INVALID,
+            exposure: 1.0,
+            tint: [1.0; 3],
+            irradiance: [0.0; 3],
+            horizon: [0.7, 0.8, 0.9],
+        };
+
+        assert_eq!(
+            resolve_fog(Some(&fog), Some((&skybox, light))),
+            pill_renderer_api::FogView {
+                color: [0.7, 0.8, 0.9],
+                density: 0.0
+            }
+        );
+        assert_eq!(
+            resolve_fog(Some(&fog), None),
+            pill_renderer_api::FogView {
+                color: [0.1, 0.2, 0.3],
+                density: 0.0
+            }
         );
     }
 

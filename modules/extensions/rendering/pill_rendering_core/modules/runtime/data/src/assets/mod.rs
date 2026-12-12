@@ -58,9 +58,9 @@ pub use shader::{
     ShaderTextureKind, ShaderTextureSlot,
 };
 pub use texture::{
-    cube_face_direction, equirect_uv, load_shipped_texture, project_equirect_to_cubemap, Texture,
-    TextureImportSettings, TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE,
-    DEFAULT_NORMAL_TEXTURE,
+    cube_face_direction, equirect_footprint, equirect_uv, load_shipped_texture,
+    project_equirect_to_cubemap, EquirectFootprint, Texture, TextureImportSettings,
+    TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE, DEFAULT_NORMAL_TEXTURE,
 };
 
 // =============================================================================

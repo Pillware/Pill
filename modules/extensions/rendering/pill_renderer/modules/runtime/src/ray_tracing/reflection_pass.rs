@@ -33,6 +33,11 @@ use std::mem;
 
 // External crates
 use ash::vk;
+// Only for the handle trait: two buffers are the same when their raw handles
+// are, which is how a set learns that its sky changed.
+use ash::vk::Handle as _;
+// The sky's uniform block, shared with the lit shader's binding.
+use pill_rendering_shaders::layouts::SkyBlock;
 
 // Current crate
 use crate::ray_tracing::{
@@ -66,6 +71,44 @@ const SHADER_GROUP_COUNT: usize = 3;
 /// One: the ray generation stage traces the shadow ray itself, so no closest
 /// hit ever starts another ray.
 const MAXIMUM_RECURSION_DEPTH: u32 = 1;
+
+// =============================================================================
+// Sky
+// =============================================================================
+
+/// What a frame's sky looks like to a ray that leaves the scene: how the sky
+/// pass draws the panorama the dispatch binds, and the panorama's size.
+///
+/// A size of zero means the frame has no sky, and the shader keeps the flat
+/// colour it used before skies existed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SkyAppearance {
+    /// The panorama's width and height in texels.
+    pub(crate) size: (u32, u32),
+    /// Multiplies the panorama's radiance.
+    pub(crate) exposure: f32,
+    /// Linear RGB multiplied into it.
+    pub(crate) tint: [f32; 3],
+    /// Degrees the panorama is turned about the world's up axis.
+    pub(crate) rotation_degrees: f32,
+    /// The sky's average radiance, which the lit shader takes back out of its
+    /// ambient term. A reflection is added on top of a surface's shading, so
+    /// this stage never reads it; it travels because one block serves both.
+    pub(crate) irradiance: [f32; 3],
+}
+
+impl SkyAppearance {
+    /// The block the ray generation stage reads for this sky.
+    fn block(self) -> SkyBlock {
+        SkyBlock::of(
+            self.size,
+            self.exposure,
+            self.tint,
+            self.rotation_degrees,
+            self.irradiance,
+        )
+    }
+}
 
 // =============================================================================
 // Tables
@@ -138,6 +181,18 @@ pub(crate) struct ReflectionDispatch {
     pub(crate) slot: usize,
     /// The frame's lights, which the reflected hits are shaded with.
     pub(crate) lights: super::shadow_pass::RayTracingLights,
+    /// The panorama the rays that leave the scene return, as a Vulkan handle,
+    /// and how the sky pass draws it.
+    pub(crate) sky: ReflectionSky,
+}
+
+/// The sky one dispatch shows, and where its texels are.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReflectionSky {
+    /// The panorama's texels, when the frame stands in a sky.
+    pub(crate) texels: Option<vk::Buffer>,
+    /// How the sky pass draws that panorama.
+    pub(crate) appearance: SkyAppearance,
 }
 
 // =============================================================================
@@ -154,8 +209,9 @@ pub(crate) struct ReflectionPass {
     descriptor_layout: vk::DescriptorSetLayout,
     /// Where the sets above are allocated from.
     descriptor_pool: vk::DescriptorPool,
-    /// One set per (frame slot, surface).
-    sets: HashMap<(usize, u32), vk::DescriptorSet>,
+    /// One set per (frame slot, surface, panorama buffer), because a set points
+    /// at one sky's texels for as long as that sky is the scene's.
+    sets: HashMap<(usize, u32, u64), vk::DescriptorSet>,
     /// The modules the pipeline was built from, kept until it is destroyed.
     shader_modules: Vec<vk::ShaderModule>,
     /// The shader binding table: one record per group.
@@ -166,6 +222,14 @@ pub(crate) struct ReflectionPass {
     miss_region: vk::StridedDeviceAddressRegionKHR,
     /// The hit region of the table.
     hit_region: vk::StridedDeviceAddressRegionKHR,
+    /// What the sky looks like this dispatch: exposure, tint, rotation and the
+    /// panorama's size, rewritten for every frame because a game may animate
+    /// any of them.
+    sky_parameters: RawBuffer,
+    /// The texel binding points here when the frame has no panorama, so the
+    /// descriptor is always a live buffer. The parameter block's zero size is
+    /// what tells the shader to ignore it.
+    sky_stand_in: RawBuffer,
 }
 
 impl ReflectionPass {
@@ -246,6 +310,19 @@ impl ReflectionPass {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::CLOSEST_HIT_KHR),
+            // The panorama's texels, and how the sky pass draws them: both
+            // read by the ray generation stage, which is where a ray that
+            // leaves the scene is answered.
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::RAYGEN_KHR),
         ];
         // SAFETY: the bindings are valid, and the device outlives the layout.
         let descriptor_layout = unsafe {
@@ -375,7 +452,10 @@ impl ReflectionPass {
                 .descriptor_count(8),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(32),
+                .descriptor_count(40),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(8),
         ];
         // SAFETY: the pool sizes name live descriptor types, and the pool is
         // created on this pass's own device.
@@ -389,6 +469,25 @@ impl ReflectionPass {
         }
         .map_err(|error| format!("reflection descriptor pool: {error}"))?;
 
+        // Step 7: What a frame with no sky still has to bind, and the block a
+        // frame with one rewrites. Both live on the host, so a frame writes the
+        // parameters without a wgpu buffer of its own.
+        let sky_stand_in = RawBuffer::new(
+            raw,
+            8,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            "reflection sky stand-in",
+            MemoryUse::Upload,
+        )?;
+        sky_stand_in.write(raw, &[0u8; 8])?;
+        let sky_parameters = RawBuffer::new(
+            raw,
+            mem::size_of::<SkyBlock>() as vk::DeviceSize,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            "reflection sky parameters",
+            MemoryUse::Upload,
+        )?;
+
         Ok(Self {
             pipeline,
             layout,
@@ -400,6 +499,8 @@ impl ReflectionPass {
             raygen_region,
             miss_region,
             hit_region,
+            sky_parameters,
+            sky_stand_in,
         })
     }
 
@@ -416,6 +517,12 @@ impl ReflectionPass {
         command_buffer: vk::CommandBuffer,
         dispatch: ReflectionDispatch,
     ) -> Result<(), String> {
+        // The sky's block is rewritten first: the set this dispatch binds reads
+        // it, and the sky's exposure and rotation can move without the
+        // panorama's texels changing.
+        let sky_parameters = dispatch.sky.appearance.block();
+        self.sky_parameters
+            .write(raw, bytemuck::bytes_of(&sky_parameters))?;
         let set = self.set_for(raw, &dispatch)?;
         let push_constants = ReflectionPushConstants {
             inverse_view_projection: dispatch.inverse_view_projection,
@@ -471,7 +578,8 @@ impl ReflectionPass {
         raw: &RawDevice,
         dispatch: &ReflectionDispatch,
     ) -> Result<vk::DescriptorSet, String> {
-        let set_key = (dispatch.slot, dispatch.surface);
+        let sky_texels = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
+        let set_key = (dispatch.slot, dispatch.surface, sky_texels.as_raw());
         let set = match self.sets.get(&set_key) {
             Some(set) => *set,
             None => {
@@ -510,6 +618,12 @@ impl ReflectionPass {
         let instance_info = buffer_info(dispatch.instances);
         let pool_info = buffer_info(dispatch.pool);
         let index_info = buffer_info(dispatch.pool_indices);
+        let sky_texels = dispatch.sky.texels.unwrap_or(self.sky_stand_in.handle());
+        let sky_texels_info = buffer_info(sky_texels);
+        let sky_parameters_info = [vk::DescriptorBufferInfo::default()
+            .buffer(self.sky_parameters.handle())
+            .offset(0)
+            .range(mem::size_of::<SkyBlock>() as vk::DeviceSize)];
         // Each write is spelled out instead of being built by a helper closure.
         // A `WriteDescriptorSet` borrows the buffer info it points at, and a
         // closure cannot tie the life of what it returns to the life of its
@@ -538,12 +652,26 @@ impl ReflectionPass {
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .buffer_info(&index_info);
+        let sky_texels_write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(5)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .buffer_info(&sky_texels_info);
+        let sky_parameters_write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(6)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .buffer_info(&sky_parameters_info);
         let writes = [
             structure_write,
             colour_write,
             instance_write,
             pool_write,
             index_write,
+            sky_texels_write,
+            sky_parameters_write,
         ];
         // SAFETY: the set belongs to this pool, and every write names a live
         // object of this device.
@@ -571,6 +699,8 @@ impl ReflectionPass {
                 raw.device().destroy_shader_module(module, None);
             }
             self.binding_table.destroy(raw);
+            self.sky_parameters.destroy(raw);
+            self.sky_stand_in.destroy(raw);
         }
     }
 }
@@ -590,5 +720,36 @@ mod tests {
     #[test]
     fn a_push_constant_block_holds_the_matrix_the_size_and_the_lights() {
         assert_eq!(mem::size_of::<ReflectionPushConstants>(), 128);
+    }
+
+    /// A dispatch with no panorama says so in the block, whatever exposure it
+    /// carries, so the ray generation stage never reads the stand-in texel as a
+    /// sky.
+    #[test]
+    fn a_dispatch_with_no_panorama_says_so() {
+        let block = SkyAppearance {
+            size: (0, 0),
+            exposure: 4.0,
+            ..Default::default()
+        }
+        .block();
+        assert_eq!(block.size_and_rotation[3], 0.0);
+    }
+
+    /// A dispatch with a panorama carries its size, so the shader can turn a uv
+    /// into a texel, and the appearance the sky pass draws it with.
+    #[test]
+    fn a_dispatch_carries_the_panorama_size_and_appearance() {
+        let block = SkyAppearance {
+            size: (2048, 1024),
+            exposure: 2.0,
+            tint: [1.0, 0.5, 0.25],
+            rotation_degrees: 10.0,
+            irradiance: [0.3, 0.2, 0.1],
+        }
+        .block();
+        assert_eq!(block.exposure_and_tint, [2.0, 1.0, 0.5, 0.25]);
+        assert_eq!(block.size_and_rotation, [2048.0, 1024.0, 10.0, 1.0]);
+        assert_eq!(block.irradiance, [0.3, 0.2, 0.1, 0.0]);
     }
 }

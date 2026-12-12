@@ -58,9 +58,9 @@ pub struct AppendPipeline {
 // RenderingManager
 // =============================================================================
 
-/// The renderer's pipeline selection: the chain a surface runs, and the
-/// pipelines owners append after it.
-#[derive(Clone, Debug, Default)]
+/// The renderer's pipeline selection: the chain a surface runs, the pipelines
+/// owners append after it, and the colour a frame with no sky starts from.
+#[derive(Clone, Debug)]
 #[pill_mirror_resource(
     "pill_rendering::RenderingManager",
     former = "pill_master_renderer::RenderingManager",
@@ -69,14 +69,46 @@ pub struct AppendPipeline {
 pub struct RenderingManager {
     pipeline: Option<Handle<RenderingPipeline>>,
     append_pipelines: BTreeMap<String, AppendPipeline>,
+    background: [f32; 4],
+}
+
+impl Default for RenderingManager {
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            append_pipelines: BTreeMap::new(),
+            background: pill_renderer_api::DEFAULT_BACKGROUND,
+        }
+    }
 }
 
 #[pill_mirror_impl]
 impl RenderingManager {
     /// Creates a manager with no pipeline, which leaves the renderer on its
-    /// built-in chain.
+    /// built-in chain, and the engine's default background.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The colour a frame starts from, in linear red, green, blue and alpha.
+    ///
+    /// It is what a scene shows behind its geometry: a scene that names no sky
+    /// shows it directly, and a scene that draws a
+    /// [`Skybox`](crate::SkyboxComponent) has the sky drawn over it, so the sky
+    /// always wins. Both renderers clear to this value.
+    #[pill_mirror_method]
+    pub fn background(&self) -> [f32; 4] {
+        self.background
+    }
+
+    /// Sets the colour a frame starts from.
+    ///
+    /// The channels are linear, the units the frame's floating-point targets
+    /// hold, so a value of 1 is white and 0.15 is the engine default. A
+    /// renderer displays it the way it displays any other colour.
+    #[pill_mirror_method]
+    pub fn set_background(&mut self, background: [f32; 4]) {
+        self.background = background;
     }
 
     /// Hands the renderer a pipeline to run.
@@ -162,6 +194,17 @@ mod tests {
     #[test]
     fn a_new_manager_has_no_pipeline() {
         assert_eq!(RenderingManager::new().pipeline(), None);
+    }
+
+    /// A manager nobody configured starts at the engine's own background, and
+    /// setting one moves the value both renderers clear to.
+    #[test]
+    fn the_background_starts_at_the_engine_default_and_can_be_set() {
+        let mut manager = RenderingManager::new();
+        assert_eq!(manager.background(), pill_renderer_api::DEFAULT_BACKGROUND);
+
+        manager.set_background([0.2, 0.3, 0.4, 1.0]);
+        assert_eq!(manager.background(), [0.2, 0.3, 0.4, 1.0]);
     }
 
     #[test]

@@ -163,7 +163,14 @@ pub struct Draw<'a> {
     /// The material's normal map, whose texels are numbers rather than colour.
     /// A shader that reads none gets a map pointing straight out.
     pub normal_texture: Texture2d<'a>,
-    /// The fog colour, in linear light; the frame gives none today.
+    /// The surface's size in pixels, which a project shader reads from the
+    /// engine block beside the reciprocal of each dimension.
+    pub frame_size: [f32; 2],
+    /// x = seconds since the frame loop started, y = this frame's duration,
+    /// z = the frame's sequence number, which a project shader reads from the
+    /// engine block.
+    pub time: [f32; 4],
+    /// The fog colour, in linear light.
     pub fog_colour: Vec3,
     /// How quickly fog thickens with distance; zero draws no fog.
     pub fog_density: f32,
@@ -1173,6 +1180,7 @@ impl<'a> InterpretedDraw<'a> {
         let blocks = vec![
             ("camera_0".to_string(), camera_struct(draw)),
             ("engine_0".to_string(), engine_struct(draw)),
+            ("fog_0".to_string(), fog_struct(draw)),
             ("material_0".to_string(), material_block),
             ("lights_0".to_string(), lights_value(draw.lights)),
         ];
@@ -1277,6 +1285,8 @@ fn project_blocks(program: &Program, draw: &Draw<'_>) -> Option<Vec<(String, Val
             camera_struct(draw)
         } else if block.name.starts_with("engine") {
             engine_struct(draw)
+        } else if block.name.starts_with("fog") {
+            fog_struct(draw)
         } else if block.name.starts_with("lights") {
             lights_value(draw.lights)
         } else if block.name.starts_with("material") {
@@ -1337,9 +1347,23 @@ fn camera_struct(draw: &Draw<'_>) -> Value {
     ])
 }
 
-/// The engine block, which carries the fog.
+/// The engine block: the surface size, then the frame's clock.
 #[cfg(feature = "interpreter")]
 fn engine_struct(draw: &Draw<'_>) -> Value {
+    Value::Struct(vec![
+        Value::Vector(vec![
+            draw.frame_size[0],
+            draw.frame_size[1],
+            1.0 / draw.frame_size[0].max(1.0),
+            1.0 / draw.frame_size[1].max(1.0),
+        ]),
+        Value::Vector(draw.time.to_vec()),
+    ])
+}
+
+/// The fog block: the colour, then the density.
+#[cfg(feature = "interpreter")]
+fn fog_struct(draw: &Draw<'_>) -> Value {
     Value::Struct(vec![
         Value::Vector(vec![
             draw.fog_colour.x,
@@ -1425,7 +1449,7 @@ fn shade_generated(
                 &draw.texture,
                 &unlit::MaterialParams_std140_0 { tint_0: draw.tint },
                 &camera(draw),
-                &engine(draw),
+                &fog(draw),
             )
             .output_0
         }
@@ -1465,7 +1489,7 @@ fn shade_generated(
                 },
                 &light_params,
                 &camera_lambert(draw),
-                &engine_lambert(draw),
+                &fog_lambert(draw),
             )
             .output_0
         }
@@ -1505,7 +1529,7 @@ fn shade_generated(
                 },
                 &light_params,
                 &camera_toon(draw),
-                &engine_toon(draw),
+                &fog_toon(draw),
             )
             .output_0
         }
@@ -1547,7 +1571,7 @@ fn shade_generated(
                     tint_0: Vec4::new(draw.tint.x, draw.tint.y, draw.tint.z, 1.0),
                     specularity_0: Vec4::new(draw.specularity, 0.0, 0.0, 0.0),
                 },
-                &engine_simple_lit(draw),
+                &fog_simple_lit(draw),
             )
             .output_0
         }
@@ -1590,11 +1614,11 @@ macro_rules! camera_block {
     };
 }
 
-macro_rules! engine_block {
+macro_rules! fog_block {
     ($module:ident, $draw:ident) => {
-        $module::EngineParams_std140_0 {
-            fog_color_0: $draw.fog_colour,
-            fog_density_0: $draw.fog_density,
+        $module::FogParams_std140_0 {
+            color_0: $draw.fog_colour,
+            density_0: $draw.fog_density,
         }
     };
 }
@@ -1604,33 +1628,33 @@ fn camera(draw: &Draw<'_>) -> unlit::CameraParams_std140_0 {
     camera_block!(unlit, draw)
 }
 
-/// The engine block of the unlit shader.
-fn engine(draw: &Draw<'_>) -> unlit::EngineParams_std140_0 {
-    engine_block!(unlit, draw)
+/// The fog block of the unlit shader.
+fn fog(draw: &Draw<'_>) -> unlit::FogParams_std140_0 {
+    fog_block!(unlit, draw)
 }
 
 fn camera_lambert(draw: &Draw<'_>) -> lambert::CameraParams_std140_0 {
     camera_block!(lambert, draw)
 }
 
-fn engine_lambert(draw: &Draw<'_>) -> lambert::EngineParams_std140_0 {
-    engine_block!(lambert, draw)
+fn fog_lambert(draw: &Draw<'_>) -> lambert::FogParams_std140_0 {
+    fog_block!(lambert, draw)
 }
 
 fn camera_toon(draw: &Draw<'_>) -> toon::CameraParams_std140_0 {
     camera_block!(toon, draw)
 }
 
-fn engine_toon(draw: &Draw<'_>) -> toon::EngineParams_std140_0 {
-    engine_block!(toon, draw)
+fn fog_toon(draw: &Draw<'_>) -> toon::FogParams_std140_0 {
+    fog_block!(toon, draw)
 }
 
 fn camera_simple_lit(draw: &Draw<'_>) -> simple_lit::CameraParams_std140_0 {
     camera_block!(simple_lit, draw)
 }
 
-fn engine_simple_lit(draw: &Draw<'_>) -> simple_lit::EngineParams_std140_0 {
-    engine_block!(simple_lit, draw)
+fn fog_simple_lit(draw: &Draw<'_>) -> simple_lit::FogParams_std140_0 {
+    fog_block!(simple_lit, draw)
 }
 
 /// Returns the inverse of a matrix. Only the ray-traced builds read it, so this
@@ -1714,6 +1738,8 @@ mod tests {
             lights,
             texture: *texture,
             normal_texture: *texture,
+            frame_size: [16.0, 16.0],
+            time: [0.0; 4],
             fog_colour: Vec3::new(0.0, 0.0, 0.0),
             fog_density: 0.0,
         }

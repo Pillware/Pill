@@ -113,6 +113,11 @@ jobs:
         # verify.py prints each check as a collapsible log group and writes
         # its PASS/FAIL table to the job summary; --keep-going reports every
         # failing check, not only the first.
+        #
+        # Base ref for the commit policy's size check: a detached checkout has
+        # no upstream, and `origin/main` is hundreds of commits behind `golden`.
+        env:
+          PILL_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}
         run: python devops/ci_cd/verify.py --keep-going --quick
 
 

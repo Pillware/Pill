@@ -74,6 +74,9 @@ mod readback;
 /// sharing a shader, material and mesh next to each other.
 pub mod render_queue;
 
+/// The scene's sky as texels a shader samples by direction.
+mod sky_panorama;
+
 /// The wgpu renderer: the surfaces, the GPU caches and the frame submission.
 pub mod renderer;
 

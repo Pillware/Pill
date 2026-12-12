@@ -76,6 +76,25 @@ public partial struct CameraComponent
 
 namespace pill_rendering {
 
+[StructLayout(LayoutKind.Explicit, Size = 28)]
+public partial struct SkyboxComponent
+{
+    [FieldOffset(0)] public global::TracyLive.Handle<global::pill_rendering.Texture> Texture;
+    [FieldOffset(8)] public float Exposure;
+    [FieldOffset(12)] public float Tint0;
+    [FieldOffset(16)] public float Tint1;
+    [FieldOffset(20)] public float Tint2;
+    [FieldOffset(24)] public float RotationDegrees;
+    /// Live ABI bytes of this component row (safe code).
+    public readonly Span<byte> Raw =>
+        MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref Unsafe.AsRef(in this), 1));
+}
+
+
+}
+
+namespace pill_rendering {
+
 [StructLayout(LayoutKind.Explicit, Size = 20)]
 public partial struct DirectionalLightComponent
 {
@@ -644,6 +663,15 @@ public sealed partial class Texture : global::TracyLive.RustObject, global::Trac
     static Texture global::TracyLive.IRustObject<Texture>.Wrap(global::TracyLive.RustObjectHandle handle) => new(handle);
 
     internal Texture(global::TracyLive.RustObjectHandle handle) : base(handle, RustType) { }
+
+    /// <summary>Calls the Rust function <c>pill_rendering::Texture::average_radiance</c>.</summary>
+    public global::System.Numerics.Vector3 AverageRadiance()
+    {
+        var __call = global::TracyLive.MirrorCall.Begin("pill_rendering::Texture", "average_radiance");
+        __call.PushBorrowed(this);
+        __call.Invoke();
+        return __call.Result<global::System.Numerics.Vector3>();
+    }
 
     /// <summary>Calls the Rust function <c>pill_rendering::Texture::from_rgba</c>.</summary>
     public static global::pill_rendering.Texture FromRgba(string name, global::pill_rendering.TextureType texture_type, global::System.ReadOnlySpan<byte> rgba, uint width, uint height)

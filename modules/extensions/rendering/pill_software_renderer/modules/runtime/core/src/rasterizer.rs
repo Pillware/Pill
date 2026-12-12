@@ -60,7 +60,7 @@ use pill_core::warn;
 use pill_engine::{Asset, AssetManager, Handle};
 use pill_renderer_api::lights::LightBlock;
 use pill_renderer_api::{
-    AssetKey, CullMode, PixelByteOrder, RenderInstance, RenderViewport, RendererError,
+    AssetKey, CullMode, FogView, PixelByteOrder, RenderInstance, RenderViewport, RendererError,
 };
 use pill_rendering::assets::{Material, Mesh};
 use pill_rendering_core::instance::model_rows;
@@ -343,6 +343,12 @@ pub struct ScenePass<'a> {
     pub camera_position: [f32; 3],
     /// The lights the scene declares, as the GPU chains read them.
     pub lights: &'a LightBlock,
+    /// The fog the scene draws, its colour already resolved. A zero density
+    /// draws none.
+    pub fog: FogView,
+    /// x = seconds since the frame loop started, y = this frame's duration,
+    /// z = the frame's sequence number, which a project shader reads.
+    pub time: [f32; 4],
     /// One entry per mesh instance, in frame order.
     pub instances: &'a [RenderInstance],
     /// The store the meshes and materials are read from.
@@ -602,6 +608,8 @@ impl SceneRasterizer {
             viewport,
             camera_position,
             lights,
+            fog,
+            time,
             instances,
             assets,
             cull,
@@ -613,6 +621,10 @@ impl SceneRasterizer {
         self.ensure_depth(framebuffer);
         crate::framebuffer::fill_halfwords(&mut self.depth, DEPTH_AT_FAR_PLANE);
         self.stats = RasterStats::default();
+        // The surface's size, which a project shader reads from the engine
+        // block. It is the target this pass draws into, not the viewport inside
+        // it.
+        let frame_size = [framebuffer.width() as f32, framebuffer.height() as f32];
 
         let mut drew = false;
         // One four-wide value per material slot of the instance being drawn,
@@ -811,8 +823,10 @@ impl SceneRasterizer {
                         lights,
                         texture,
                         normal_texture,
-                        fog_colour: Vec3::new(0.0, 0.0, 0.0),
-                        fog_density: 0.0,
+                        frame_size,
+                        time,
+                        fog_colour: Vec3::new(fog.color[0], fog.color[1], fog.color[2]),
+                        fog_density: fog.density,
                     };
                     // The shader's own text when the processor runs it, and the
                     // generated code otherwise; an interpreted draw fills its

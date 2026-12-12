@@ -40,8 +40,8 @@ use pill_renderer_api::lights::DirectionalLightBlock;
 use pill_renderer_api::{AppendPass, AssetKey, ChainSource, SurfaceCameras};
 use pill_rendering::assets::{asset_key, Material, Mesh, RenderingPipeline};
 use pill_rendering::components::{
-    AmbientLightComponent, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
-    SkyboxComponent, TransformComponent,
+    AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogComponent,
+    MeshRendererComponent, SkyboxComponent, TransformComponent,
 };
 use pill_rendering::AppendPipeline;
 
@@ -122,6 +122,18 @@ pub struct FrameInput<'a> {
     /// [`Skybox`](crate::SkyboxComponent), in ambient lights, or in both. A scene
     /// with no sky passes zero and the frame is what it always was.
     pub sky_irradiance: [f32; 3],
+    /// The panorama that light comes from, with the appearance its pass draws
+    /// it with, so a renderer can keep the image on the GPU and sample it by
+    /// direction. `None` when the scene stands in no sky, alongside a zero
+    /// irradiance.
+    pub sky: Option<pill_renderer_api::SkyView>,
+    /// The fog the scene declares, its colour already resolved from the colour
+    /// the scene asked for or from the sky's horizon. A zero density draws no
+    /// fog and leaves the picture as it was.
+    pub fog: pill_renderer_api::FogView,
+    /// The colour the frame starts from, which is what a scene with no sky
+    /// shows behind its geometry. A scene's sky draws over it.
+    pub background: [f32; 4],
 }
 
 // =============================================================================
@@ -442,6 +454,7 @@ pub fn consumed_component_names() -> Vec<String> {
         DirectionalLightComponent::shared_name(),
         AmbientLightComponent::shared_name(),
         SkyboxComponent::shared_name(),
+        FogComponent::shared_name(),
     ]
     .into_iter()
     .flatten()
@@ -526,6 +539,10 @@ pub fn update_frame(
     if input.sky_irradiance != [0.0; 3] {
         frame.lights.add_ambient(input.sky_irradiance, 1.0);
     }
+    // The same sky's image, which the ray tracing path samples by direction.
+    frame.sky = input.sky;
+    frame.fog = input.fog;
+    frame.background = input.background;
 
     // Step 3: Choose a camera for each surface, and the surfaces the editor
     // draws on.
@@ -1006,6 +1023,45 @@ mod tests {
     // Filling the frame
     // =========================================================================
 
+    /// The fog and the background the input carries reach the frame, so a
+    /// renderer draws the scene's own values without reading the world.
+    #[test]
+    fn the_frames_fog_and_background_are_the_inputs() {
+        let assets = AssetManager::new();
+        let mut frame = RenderFrame::default();
+        let fog = pill_renderer_api::FogView {
+            color: [0.1, 0.2, 0.3],
+            density: 0.25,
+        };
+        let background = [0.2, 0.3, 0.4, 1.0];
+
+        update_frame(
+            &mut frame,
+            FrameInput {
+                assets: &assets,
+                pipeline: None,
+                append_pipelines: &[],
+                delta_seconds: None,
+                debug: Default::default(),
+                outlines: Default::default(),
+                snapshot_requests: Vec::new(),
+                surface_cameras: None,
+                ui: None,
+                directional_lights: &[],
+                ambient_lights: &[],
+                sky_irradiance: [0.0; 3],
+                sky: None,
+                fog,
+                background,
+            },
+            [],
+            [],
+        );
+
+        assert_eq!(frame.fog, fog);
+        assert_eq!(frame.background, background);
+    }
+
     #[test]
     fn the_clock_advances_by_the_step_the_world_reported() {
         let assets = AssetManager::new();
@@ -1026,6 +1082,9 @@ mod tests {
                 directional_lights: &[],
                 ambient_lights: &[],
                 sky_irradiance: [0.0; 3],
+                sky: None,
+                fog: pill_renderer_api::FogView::default(),
+                background: pill_renderer_api::DEFAULT_BACKGROUND,
             },
             [],
             [],
@@ -1050,6 +1109,9 @@ mod tests {
                 directional_lights: &[],
                 ambient_lights: &[],
                 sky_irradiance: [0.0; 3],
+                sky: None,
+                fog: pill_renderer_api::FogView::default(),
+                background: pill_renderer_api::DEFAULT_BACKGROUND,
             },
             [],
             [],
@@ -1081,6 +1143,9 @@ mod tests {
                 directional_lights: &[],
                 ambient_lights: &[],
                 sky_irradiance: [0.0; 3],
+                sky: None,
+                fog: pill_renderer_api::FogView::default(),
+                background: pill_renderer_api::DEFAULT_BACKGROUND,
             }
         }
 
@@ -1120,6 +1185,9 @@ mod tests {
                 directional_lights: &[],
                 ambient_lights: &[],
                 sky_irradiance: [0.0; 3],
+                sky: None,
+                fog: pill_renderer_api::FogView::default(),
+                background: pill_renderer_api::DEFAULT_BACKGROUND,
             },
             [(entity, camera(0, true, 42.0), transform)],
             [],
@@ -1160,6 +1228,9 @@ mod tests {
                 directional_lights: &[],
                 ambient_lights: &[],
                 sky_irradiance: [0.0; 3],
+                sky: None,
+                fog: pill_renderer_api::FogView::default(),
+                background: pill_renderer_api::DEFAULT_BACKGROUND,
             },
             [],
             [],
@@ -1201,6 +1272,9 @@ mod tests {
                 directional_lights: &[],
                 ambient_lights: &[],
                 sky_irradiance: [0.0; 3],
+                sky: None,
+                fog: pill_renderer_api::FogView::default(),
+                background: pill_renderer_api::DEFAULT_BACKGROUND,
             }
         }
 

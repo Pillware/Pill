@@ -13,8 +13,9 @@
 //   result is the whole output.
 // * No IBL. The reference samples cooked irradiance, a prefiltered specular
 //   chain and a BRDF LUT. This port has no f32 or mipped texture upload, so
-//   ambient is a flat term in `pbr_surface.hlsl` instead - the one place the
-//   lighting model is visibly cheaper than the reference.
+//   ambient is a flat term in `pbr_surface.hlsl` - or, when the scene stands in
+//   a sky, the panorama's radiance along the surface normal - and the specular
+//   half is the ray traced reflection rather than a prefiltered chain.
 // * The lights come from the frame's light block, which the renderer fills from
 //   the world's `DirectionalLightComponent` and `AmbientLightComponent` values.
 //   A scene that declares no light is black.

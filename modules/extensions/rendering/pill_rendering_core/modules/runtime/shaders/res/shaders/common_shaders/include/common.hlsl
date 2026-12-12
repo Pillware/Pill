@@ -6,15 +6,31 @@
 // layouts themselves are `pill_renderer_api::lights`, which both renderers
 // read.
 
-// `EngineParametersData` carries the fog pair and nothing else, in that order.
+// `EngineParametersData` carries these two vectors, in this order. Every
+// default stage declares them, so a project shader can read the surface size
+// and the clock.
 struct EngineParams
 {
-    float3 fog_color;
-    float  fog_density;
+    // x and y = the surface's size in pixels, z and w = one over each.
+    float4 frame_size;
+    // x = seconds since the frame loop started, y = this frame's duration,
+    // z = the frame's sequence number. w is unused.
+    float4 time;
 };
 
 [[vk::binding(0, 0)]]
 ConstantBuffer<EngineParams> engine;
+
+// `FogParametersData` carries the fog a frame draws. It has a block of its own
+// so fog can grow a model without changing the values every shader reads.
+struct FogParams
+{
+    float3 color;
+    float  density;
+};
+
+[[vk::binding(2, 0)]]
+ConstantBuffer<FogParams> fog;
 
 struct CameraParams
 {

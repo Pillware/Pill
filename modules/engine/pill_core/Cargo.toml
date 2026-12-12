@@ -62,7 +62,8 @@ bytemuck = { version = "1", features = [
     "wasm_simd",
 ] }
 # Pin: the editor's stack asks for `no-rng` + `serde`; `epaint` reaches it
-# without them.
+# without them. `lib.rs` imports it as `_`, so Cargo's `unused_dependencies`
+# lint does not report it.
 ahash = { version = "0.8", features = ["no-rng", "serde"] }
 crossbeam-utils = "0.8"
 either = { version = "1", features = ["std", "use_std"] }

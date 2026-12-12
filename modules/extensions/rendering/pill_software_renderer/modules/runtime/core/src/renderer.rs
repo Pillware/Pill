@@ -54,7 +54,6 @@ use pill_renderer_api::{
     SurfaceId,
 };
 use pill_rendering::assets::{Shader, Texture};
-use pill_rendering::color_space::srgb_to_linear;
 use pill_rendering_core::camera::CameraParameters;
 use pill_rendering_core::frame::consumed_component_names;
 use pill_shader_generated::GeneratedShader;
@@ -63,7 +62,7 @@ use pill_software_renderer_config::{DoubleBuffering, SkyboxSupport, SoftwareRend
 
 // Current crate
 use crate::debug_draw;
-use crate::framebuffer::{pack_rgb565, Framebuffer};
+use crate::framebuffer::{pack_rgb565_linear, Framebuffer};
 use crate::materials;
 use crate::rasterizer::{RasterStats, ScenePass, SceneRasterizer};
 use crate::shaded;
@@ -81,13 +80,6 @@ pub const DEFAULT_DISPLAY_SIZE: DisplaySize = DisplaySize {
     width: 240,
     height: 240,
 };
-
-/// The colour an empty frame clears to, as sRGB channel values in
-/// `0.0..=1.0`.
-///
-/// The dark blue-grey `#23282F`. Nothing is converted to linear: the display
-/// takes sRGB values as stored.
-const BACKGROUND_SRGB: [f32; 3] = [35.0 / 255.0, 40.0 / 255.0, 47.0 / 255.0];
 
 /// The breakdown section the framebuffer clear is reported under.
 ///
@@ -622,6 +614,13 @@ impl SoftwareRenderer {
             viewport,
             camera_position: [camera.position.x, camera.position.y, camera.position.z],
             lights: &frame.lights,
+            fog: frame.fog,
+            time: [
+                frame.seconds,
+                frame.delta_seconds,
+                frame.sequence as f32,
+                0.0,
+            ],
             instances: &frame.instances,
             assets,
             cull: settings.cull,
@@ -653,7 +652,7 @@ impl SoftwareRenderer {
                 // it replaces would do. The plan records that outcome for the
                 // pass, and it was decided from the config's `skybox` field.
                 if !self.config_draws_sky_per_pixel() {
-                    self.clear_target_to_background(&settings.target);
+                    self.clear_target_to_background(&settings.target, frame.background);
                     return false;
                 }
                 self.run_fullscreen_pass(frame, camera, assets, pass)
@@ -712,6 +711,16 @@ impl SoftwareRenderer {
                 }
             }
         };
+        // The surface this pass writes, which is the size a project shader
+        // reads from the engine block.
+        let frame_size = match &settings.target {
+            PassTarget::Surface => [self.display.width as f32, self.display.height as f32],
+            PassTarget::Offscreen(name) => self
+                .targets
+                .target(name)
+                .map(|target| [target.width() as f32, target.height() as f32])
+                .unwrap_or([0.0, 0.0]),
+        };
         let draw = shaded::Draw {
             camera_position: Vec3::new(camera.position.x, camera.position.y, camera.position.z),
             view_projection: shaded::view_projection(&camera.view_projection_matrix),
@@ -722,8 +731,15 @@ impl SoftwareRenderer {
             lights: &frame.lights,
             texture: base_texture,
             normal_texture: shaded::neutral_normal_texture(),
-            fog_colour: Vec3::new(0.0, 0.0, 0.0),
-            fog_density: 0.0,
+            frame_size,
+            time: [
+                frame.seconds,
+                frame.delta_seconds,
+                frame.sequence as f32,
+                0.0,
+            ],
+            fog_colour: Vec3::new(frame.fog.color[0], frame.fog.color[1], frame.fog.color[2]),
+            fog_density: frame.fog.density,
         };
         match &settings.target {
             PassTarget::Surface => {
@@ -770,24 +786,19 @@ impl SoftwareRenderer {
         })
     }
 
-    /// Wipes the target a pass names to the display's background colour, which is
+    /// Wipes the target a pass names to the frame's background colour, which is
     /// what a config with no per-pixel sky shows in place of one.
-    fn clear_target_to_background(&mut self, target: &PassTarget) {
+    fn clear_target_to_background(&mut self, target: &PassTarget, background: [f32; 4]) {
         match target {
-            PassTarget::Surface => self.clear(),
+            PassTarget::Surface => self.clear(background),
             PassTarget::Offscreen(name) => {
-                let [red, green, blue] = BACKGROUND_SRGB;
-                let linear = [
-                    srgb_to_linear(red),
-                    srgb_to_linear(green),
-                    srgb_to_linear(blue),
-                    1.0,
-                ];
                 if let Some(target) = self.targets.target_mut(name) {
                     // Unconditionally, unlike `clear_for_frame`: a clear pass
                     // replaces the picture its target already holds, and that is
-                    // what stands in for the sky this config cannot draw.
-                    target.clear(linear);
+                    // what stands in for the sky this config cannot draw. The
+                    // channels are already linear, which is what a float target
+                    // holds.
+                    target.clear(background);
                 }
             }
         }
@@ -807,10 +818,16 @@ impl SoftwareRenderer {
         );
     }
 
-    /// Clears the display to the background colour.
-    fn clear(&mut self) {
-        let [red, green, blue] = BACKGROUND_SRGB;
-        self.framebuffer.clear(pack_rgb565(red, green, blue));
+    /// Clears the display to the frame's background colour.
+    ///
+    /// The colour is linear, so it is encoded on the way into the display's
+    /// framebuffer, exactly as a shaded pixel is.
+    fn clear(&mut self, background: [f32; 4]) {
+        self.framebuffer.clear(pack_rgb565_linear(
+            background[0],
+            background[1],
+            background[2],
+        ));
     }
 }
 
@@ -941,7 +958,7 @@ impl PillRenderer for SoftwareRenderer {
         // breakdown can say where the draw's time went.
         self.frame_number = self.frame_number.wrapping_add(1);
         let clear_started = Instant::now();
-        self.clear();
+        self.clear(frame.background);
         let clear_micros = clear_started.elapsed().as_micros() as u64;
         let scene_started = Instant::now();
         let (passes_with_draws, stats) = self.run_chain(frame, &camera, viewport, assets);
@@ -1095,8 +1112,8 @@ mod tests {
 
     /// The display's background as one packed pixel.
     fn background() -> u16 {
-        let [red, green, blue] = BACKGROUND_SRGB;
-        pack_rgb565(red, green, blue)
+        let [red, green, blue, _] = pill_renderer_api::DEFAULT_BACKGROUND;
+        pack_rgb565_linear(red, green, blue)
     }
 
     /// The colour channels of one display pixel.
@@ -1365,6 +1382,40 @@ mod tests {
             )
             .expect("a frame from a camera");
         renderer.framebuffer().pixels().to_vec()
+    }
+
+    /// The fog the frame carries reaches the drawn surface: a thick red fog
+    /// changes the picture, and taking it away restores the picture exactly.
+    #[test]
+    fn the_frames_fog_is_drawn_over_the_surface() {
+        let (assets, mesh, material) = lit_assets(None);
+        let mut renderer = SoftwareRenderer::default();
+        // The per-pixel method draws through the generated shader, which is
+        // where the fog is applied.
+        renderer.set_shading_method(ShadingMethod::PerPixel);
+        let mut frame = frame_with(vec![instance(
+            mesh,
+            material,
+            [0.0; 3],
+            [0.0, 0.0, 0.0, 1.0],
+        )]);
+
+        renderer.render(&frame, &assets).expect("a frame");
+        let unfogged = renderer.framebuffer().pixels().to_vec();
+
+        frame.fog = pill_renderer_api::FogView {
+            color: [1.0, 0.0, 0.0],
+            density: 1.0,
+        };
+        renderer.render(&frame, &assets).expect("a frame");
+        let fogged = renderer.framebuffer().pixels().to_vec();
+        assert_ne!(fogged, unfogged, "a thick red fog drew the same picture");
+
+        // The same frame with no fog draws exactly the picture it drew before,
+        // which is the promise a scene without fog relies on.
+        frame.fog = pill_renderer_api::FogView::default();
+        renderer.render(&frame, &assets).expect("a frame");
+        assert_eq!(renderer.framebuffer().pixels().to_vec(), unfogged);
     }
 
     /// A material may name the cheapest shading method it still looks right at. It is
@@ -2023,7 +2074,7 @@ mod tests {
 
         let target = renderer.targets.target("sky").expect("the target");
         let shown = target.pixel(120, 120).expect("in bounds");
-        let [red, green, blue] = BACKGROUND_SRGB.map(srgb_to_linear);
+        let [red, green, blue, _] = pill_renderer_api::DEFAULT_BACKGROUND;
         for (channel, expected) in shown.iter().zip([red, green, blue]) {
             assert!(
                 (channel - expected).abs() < 0.02,
@@ -2209,6 +2260,38 @@ mod tests {
         assert_eq!(renderer.framebuffer().pixel(10, 10), Some(background()));
         assert_eq!(renderer.framebuffer().pixel(230, 220), Some(background()));
         assert_eq!(renderer.metrics().passes_with_draws, 1);
+    }
+
+    /// The frame's own background is what the display shows where nothing drew,
+    /// so the colour a project sets in the rendering manager reaches the
+    /// picture. A sky draws over it, which the skybox tests cover.
+    #[test]
+    fn the_frames_background_is_drawn_where_nothing_covered_it() {
+        let mut assets = AssetManager::new();
+        let mesh = assets
+            .add_named("triangle", screen_triangle())
+            .expect("a free name");
+        let material = assets
+            .add_named("red", painted("red", [1.0, 0.0, 0.0]))
+            .expect("a free name");
+        let mut renderer = SoftwareRenderer::default();
+        let mut frame = frame_with(vec![instance(
+            mesh,
+            material,
+            [0.0; 3],
+            [0.0, 0.0, 0.0, 1.0],
+        )]);
+        frame.background = [0.0, 1.0, 0.0, 1.0];
+
+        renderer
+            .render(&frame, &assets)
+            .expect("a frame from a camera");
+
+        assert_eq!(
+            renderer.framebuffer().pixel(10, 10),
+            Some(pack_rgb565_linear(0.0, 1.0, 0.0)),
+            "the frame's background did not reach the display"
+        );
     }
 
     /// The per-pixel shading method runs a material's generated shader for every pixel.

@@ -32,6 +32,18 @@ use pill_renderer_api::Role;
 /// its inverse.
 pub const CAMERA_VALUES_BINDING: u32 = 0;
 
+/// The binding the panorama's texels occupy, one `Rgba16Float` texel per
+/// `uint2`, so a lit shader can read the sky it faces without a sampler.
+pub const SKY_TEXELS_BINDING: u32 = 5;
+
+/// The binding the scene's sky block occupies: exposure, tint, the panorama's
+/// size, its rotation, and the average radiance the ambient term already
+/// carries.
+///
+/// The sky is not a provider's role: no game fills it, and a scene without one
+/// still draws. It sits beside the roles because the numbers are the same ABI.
+pub const SKY_PARAMETERS_BINDING: u32 = 6;
+
 /// The roles this contract binds in the camera group, each with the two
 /// bindings it occupies, in binding order.
 ///
@@ -164,6 +176,8 @@ mod tests {
             claimed.push(slot.parameters);
             claimed.push(slot.value);
         }
+        claimed.push(SKY_PARAMETERS_BINDING);
+        claimed.push(SKY_TEXELS_BINDING);
         let mut sorted = claimed.clone();
         sorted.sort_unstable();
         sorted.dedup();

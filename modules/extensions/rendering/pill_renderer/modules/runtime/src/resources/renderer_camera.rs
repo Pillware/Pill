@@ -28,7 +28,7 @@ use pill_core::telemetry::telemetry_target;
 // both renderers read the same bytes, so the layout and the code that fills it
 // live next to the HLSL header that declares them.
 use pill_rendering_shaders::layouts::{
-    ReflectionBlock as ReflectionParametersData, ShadowBlock as ShadowParametersData,
+    ReflectionBlock as ReflectionParametersData, ShadowBlock as ShadowParametersData, SkyBlock,
 };
 use wgpu::util::DeviceExt;
 
@@ -96,6 +96,19 @@ pub struct RendererCamera {
     /// One zero value, bound in the reflection buffer's place while the pass
     /// does not run.
     reflection_stand_in: wgpu::Buffer,
+    /// The sky block the lit shaders read: whether the scene stands in a sky,
+    /// how its pass draws the panorama, and the average radiance the ambient
+    /// term already carries.
+    sky_parameters_uniform_buffer: wgpu::Buffer,
+    /// The panorama's asset key the bind group currently points at, or zero for
+    /// the stand-in, so the group is rebuilt only when the scene's sky changes.
+    sky_key: u64,
+    /// The panorama the bind group currently points at, kept so the group can be
+    /// rebuilt when another binding changes.
+    sky_texture_buffer: Option<wgpu::Buffer>,
+    /// One zeroed texel, bound in the panorama's place while the scene stands in
+    /// no sky.
+    sky_stand_in: wgpu::Buffer,
     /// Whether the last update already found unusable projection values and
     /// warned about them. It keeps that warning to once per change instead of
     /// once per frame, and clears when the values become usable.
@@ -151,6 +164,20 @@ impl RendererCamera {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
+        // The sky starts off: a block with no panorama and no average light, and
+        // one zeroed texel for the binding to point at.
+        let sky_parameters_uniform_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sky_parameters_buffer"),
+                contents: bytemuck::bytes_of(&SkyBlock::off()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let sky_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sky_texels_stand_in"),
+            contents: bytemuck::cast_slice(&[[0u32; 2]]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
         let bind_group = Self::create_bind_group(
             device,
             &camera_bind_group_layout,
@@ -167,6 +194,8 @@ impl RendererCamera {
                     &reflection_stand_in,
                 ),
             ],
+            &sky_parameters_uniform_buffer,
+            &sky_stand_in,
         );
 
         Self {
@@ -182,8 +211,43 @@ impl RendererCamera {
             reflection_binding_size: None,
             reflection_colour_buffer: None,
             reflection_stand_in,
+            sky_parameters_uniform_buffer,
+            sky_key: 0,
+            sky_texture_buffer: None,
+            sky_stand_in,
             unusable_projection_reported: false,
         }
+    }
+
+    /// Points the lit shaders at the scene's sky, or at the stand-in when the
+    /// scene stands in none.
+    ///
+    /// `sky` carries the panorama's asset key, its texels and the block saying
+    /// how the sky pass draws them. The block is written every frame - a game
+    /// may animate the exposure or the rotation - and the bind group is rebuilt
+    /// only when the panorama itself changes, because that is when the binding
+    /// would point somewhere else.
+    pub fn bind_sky(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sky: Option<(u64, &wgpu::Buffer, SkyBlock)>,
+    ) {
+        let (key, texels, block) = match sky {
+            Some((key, texels, block)) => (key, Some(texels), block),
+            None => (0, None, SkyBlock::off()),
+        };
+        queue.write_buffer(
+            &self.sky_parameters_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&block),
+        );
+        if key == self.sky_key && texels.is_some() == self.sky_texture_buffer.is_some() {
+            return;
+        }
+        self.sky_key = key;
+        self.sky_texture_buffer = texels.cloned();
+        self.rebuild_bind_group(device);
     }
 
     /// Points the shaders at `mask` for `mask_size`, or back at the stand-in.
@@ -291,6 +355,10 @@ impl RendererCamera {
             .reflection_colour_buffer
             .as_ref()
             .unwrap_or(&self.reflection_stand_in);
+        let sky_texels = self
+            .sky_texture_buffer
+            .as_ref()
+            .unwrap_or(&self.sky_stand_in);
         self.bind_group = Self::create_bind_group(
             device,
             &self.bind_group_layout,
@@ -307,17 +375,21 @@ impl RendererCamera {
                     reflection_colour,
                 ),
             ],
+            &self.sky_parameters_uniform_buffer,
+            sky_texels,
         );
     }
 
     /// Builds the bind group the lit shaders bind, entry by entry from the
     /// contract's role table: the camera's own values first, then each role's
-    /// parameters and its value.
+    /// parameters and its value, then the sky's block and its texels.
     fn create_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         parameters: &wgpu::Buffer,
         role_values: [(Role, &wgpu::Buffer, &wgpu::Buffer); 2],
+        sky_parameters: &wgpu::Buffer,
+        sky_texels: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: roles::CAMERA_VALUES_BINDING,
@@ -335,6 +407,14 @@ impl RendererCamera {
                 resource: value.as_entire_binding(),
             });
         }
+        entries.push(wgpu::BindGroupEntry {
+            binding: roles::SKY_PARAMETERS_BINDING,
+            resource: sky_parameters.as_entire_binding(),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: roles::SKY_TEXELS_BINDING,
+            resource: sky_texels.as_entire_binding(),
+        });
         entries.sort_by_key(|entry| entry.binding);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout,

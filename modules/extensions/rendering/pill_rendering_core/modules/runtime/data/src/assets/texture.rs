@@ -429,18 +429,72 @@ impl Texture {
         let mut sum = [0.0_f32; 3];
         let mut count = 0.0_f32;
         for index in (0..texel_count).step_by(stride) {
-            let texel = &self.rgba[index * texel_bytes..(index + 1) * texel_bytes];
-            for (channel, total) in sum.iter_mut().enumerate() {
-                let value = if self.texture_type.is_high_dynamic_range() {
-                    half::f16::from_le_bytes([texel[channel * 2], texel[channel * 2 + 1]]).to_f32()
-                } else {
-                    texel[channel] as f32 / 255.0
-                };
+            let radiance = self.texel_radiance(index, texel_bytes);
+            for (total, value) in sum.iter_mut().zip(radiance) {
                 *total += value;
             }
             count += 1.0;
         }
         [sum[0] / count, sum[1] / count, sum[2] / count]
+    }
+
+    /// The colour the panorama shows at eye level: the average of its horizon
+    /// band, which is what fog reads against.
+    ///
+    /// The band is the rows either side of the image's middle, where a
+    /// direction level with the camera lands. It is one row's worth of samples,
+    /// so the call is as cheap as [`average_radiance`](Self::average_radiance).
+    ///
+    /// Only an equirectangular panorama has a horizon, and only it is read by
+    /// direction. Any other texture answers with its average, and an image
+    /// whose texels are not all there does too.
+    pub fn horizon_radiance(&self) -> [f32; 3] {
+        let texel_bytes = self.texture_type.bytes_per_texel();
+        let width = self.width as usize;
+        let height = self.height as usize;
+        if self.texture_type != TextureType::Equirect
+            || texel_bytes == 0
+            || width == 0
+            || height == 0
+            || self.rgba.len() < width * height * texel_bytes
+        {
+            return self.average_radiance();
+        }
+        let middle = height / 2;
+        let rows = [middle.saturating_sub(1), middle];
+        // Two rows of samples share the one limit `average_radiance` applies to
+        // the whole image.
+        let stride = (width * rows.len())
+            .div_ceil(AVERAGE_SAMPLE_LIMIT_TEXELS)
+            .max(1);
+        let mut sum = [0.0_f32; 3];
+        let mut count = 0.0_f32;
+        for row in rows {
+            for column in (0..width).step_by(stride) {
+                let radiance = self.texel_radiance(row * width + column, texel_bytes);
+                for (total, value) in sum.iter_mut().zip(radiance) {
+                    *total += value;
+                }
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    }
+
+    /// The linear radiance of the texel at `index`: its channels decoded the way
+    /// the import stored them, half floats for an environment image and bytes
+    /// for a colour map.
+    fn texel_radiance(&self, index: usize, texel_bytes: usize) -> [f32; 3] {
+        let texel = &self.rgba[index * texel_bytes..(index + 1) * texel_bytes];
+        let mut radiance = [0.0_f32; 3];
+        for (channel, value) in radiance.iter_mut().enumerate() {
+            *value = if self.texture_type.is_high_dynamic_range() {
+                half::f16::from_le_bytes([texel[channel * 2], texel[channel * 2 + 1]]).to_f32()
+            } else {
+                texel[channel] as f32 / 255.0
+            };
+        }
+        radiance
     }
 }
 
@@ -518,6 +572,53 @@ pub fn equirect_uv(direction: Vec3) -> (f32, f32) {
     let u = 0.5 + direction.x.atan2(-direction.z) / (2.0 * PI);
     let v = 0.5 - direction.y.clamp(-1.0, 1.0).asin() / PI;
     (u, v)
+}
+
+/// Where a direction lands on a panorama, as the four texels a bilinear read
+/// blends and how much of the far one it takes.
+///
+/// This is [`equirect_uv`] carried through to texels, and it is the rule the
+/// shaders follow: the skybox, the reflected rays and the lit shaders all turn
+/// a direction into a sample this way, so a panorama shows the same sky
+/// wherever it is read.
+///
+/// Columns wrap around the panorama's seam. Rows clamp at the poles, where a
+/// direction above or below the image would read outside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EquirectFootprint {
+    /// The two columns the sample lies between, left to right.
+    pub columns: [u32; 2],
+    /// The two rows the sample lies between, top to bottom. Both are the same
+    /// row at a pole.
+    pub rows: [u32; 2],
+    /// How much of the second column and of the second row the sample takes,
+    /// each in `[0, 1]`.
+    pub fraction: [f32; 2],
+}
+
+/// Returns the texels a direction reads from a `width` x `height` panorama, and
+/// the weight the second texel of each pair carries.
+///
+/// A size of zero is read as one texel, so a texture that never loaded still
+/// answers a sample.
+pub fn equirect_footprint(direction: Vec3, width: u32, height: u32) -> EquirectFootprint {
+    let (u, v) = equirect_uv(direction);
+    let width = width.max(1);
+    let height = height.max(1);
+    // A texel's centre sits half a texel in from its edge, so the sample's
+    // position in texels is half a texel back from the uv the direction names.
+    let x = u * width as f32 - 0.5;
+    let y = v * height as f32 - 0.5;
+    let left = x.floor();
+    let top = y.floor();
+    let column = |offset: i64| (left as i64 + offset).rem_euclid(i64::from(width)) as u32;
+    let last_row = height - 1;
+    let row = |offset: f32| ((top + offset).clamp(0.0, last_row as f32)) as u32;
+    EquirectFootprint {
+        columns: [column(0), column(1)],
+        rows: [row(0.0), row(1.0)],
+        fraction: [x - left, y - top],
+    }
 }
 
 /// Returns the direction a texel of a cubemap face looks along.
@@ -796,6 +897,69 @@ mod tests {
         assert!(v.abs() < 1.0e-6);
     }
 
+    /// The sample sits exactly where the direction's uv points: the two texels
+    /// the footprint names blend to that position.
+    #[test]
+    fn a_footprint_lands_where_the_panorama_uv_points() {
+        let (width, height) = (16_u32, 8_u32);
+        for direction in [
+            Vec3::NEG_Z,
+            Vec3::X,
+            Vec3::new(-0.3, 0.4, 0.8),
+            Vec3::new(1.0, -0.9, -0.2),
+        ] {
+            let (u, v) = equirect_uv(direction);
+            let footprint = equirect_footprint(direction, width, height);
+            // A sample between a texel's centre and the next is
+            // `column + fraction`; a column half a texel in from its centre
+            // puts the blend on the uv. Measured within one turn of the
+            // panorama, because a sample past the last column wraps.
+            let blended_column = (footprint.columns[0] as f32 + footprint.fraction[0] + 0.5)
+                .rem_euclid(width as f32);
+            let pointed_column = (u * width as f32).rem_euclid(width as f32);
+            let column_gap = (blended_column - pointed_column)
+                .abs()
+                .min(width as f32 - (blended_column - pointed_column).abs());
+            assert!(
+                column_gap < 1.0e-3,
+                "the sample of {direction:?} sits at {blended_column}, not {pointed_column}"
+            );
+            let blended_row = footprint.rows[0] as f32 + footprint.fraction[1] + 0.5;
+            assert!(
+                (blended_row - v * height as f32).abs() < 1.0e-3,
+                "the sample of {direction:?} sits at {blended_row}, not {}",
+                v * height as f32
+            );
+        }
+    }
+
+    /// A direction through a texel's centre reads that texel alone, the seam
+    /// wraps around the panorama, and a pole reads its own edge row.
+    #[test]
+    fn a_texel_centre_reads_one_texel_and_the_edges_wrap() {
+        let (width, height) = (8_u32, 4_u32);
+        // The direction whose uv is the centre of column 4.
+        let angle = (4.5 / width as f32 - 0.5) * 2.0 * PI;
+        let direction = Vec3::new(angle.sin(), 0.0, -angle.cos());
+        let centred = equirect_footprint(direction, width, height);
+        assert_eq!(centred.columns, [4, 5]);
+        assert!(
+            centred.fraction[0] < 1.0e-5,
+            "a texel's centre takes none of its neighbour: {centred:?}"
+        );
+
+        // Looking along +Z is the seam, so the sample blends the last column
+        // with the first instead of reading past the image.
+        assert_eq!(equirect_footprint(Vec3::Z, width, height).columns, [7, 0]);
+
+        // Straight up and straight down have no row beyond the edge.
+        assert_eq!(equirect_footprint(Vec3::Y, width, height).rows, [0, 0]);
+        assert_eq!(
+            equirect_footprint(Vec3::NEG_Y, width, height).rows,
+            [height - 1, height - 1]
+        );
+    }
+
     /// The average of a panorama is what a surface facing all of it receives,
     /// so it is the light the sky gives a scene.
     #[test]
@@ -815,6 +979,40 @@ mod tests {
         assert_eq!(texture.average_radiance(), [1.0, 1.0, 4.0]);
     }
 
+    /// The horizon is the middle of the panorama, which is what a viewer sees
+    /// level with the camera - not the average of the whole image.
+    #[test]
+    fn the_horizon_radiance_is_the_middle_of_the_panorama() {
+        // One column of four rows: dark, dark, bright, dark. The whole image
+        // averages to 2.0, while the two middle rows average to 4.0.
+        let texels = [
+            0.0, 1.0, 0.0, 1.0, //
+            0.0, 1.0, 0.0, 1.0, //
+            8.0, 1.0, 0.0, 1.0, //
+            0.0, 1.0, 0.0, 1.0,
+        ];
+        let texture = Texture::from_rgba_f32("sky", TextureType::Equirect, &texels, 1, 4)
+            .expect("a panorama");
+        assert_eq!(texture.horizon_radiance(), [4.0, 1.0, 0.0]);
+        assert_eq!(texture.average_radiance(), [2.0, 1.0, 0.0]);
+    }
+
+    /// A texture that is not a panorama has no horizon, so it answers with its
+    /// average instead of reading rows that mean nothing.
+    #[test]
+    fn a_texture_that_is_not_a_panorama_answers_with_its_average() {
+        // Two 8-bit texels: red and black, so the average is a half-lit red.
+        let texture = Texture::from_rgba(
+            "colour",
+            TextureType::Color,
+            vec![255, 0, 0, 255, 0, 0, 0, 255],
+            2,
+            1,
+        )
+        .expect("a colour map");
+        assert_eq!(texture.horizon_radiance(), texture.average_radiance());
+    }
+
     /// An empty texture averages to black rather than dividing by zero.
     #[test]
     fn an_empty_texture_averages_to_black() {
@@ -827,6 +1025,7 @@ mod tests {
             placement: TexturePlacement::Auto,
         };
         assert_eq!(texture.average_radiance(), [0.0; 3]);
+        assert_eq!(texture.horizon_radiance(), [0.0; 3]);
     }
 
     #[test]

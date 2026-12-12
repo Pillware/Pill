@@ -29,8 +29,8 @@ use pill_rendering::RenderingManager;
 
 // Current crate
 use crate::components::{
-    AmbientLightComponent, CameraComponent, DirectionalLightComponent, MeshRendererComponent,
-    TransformComponent,
+    AmbientLightComponent, CameraComponent, DirectionalLightComponent, FogComponent,
+    MeshRendererComponent, TransformComponent,
 };
 
 // =============================================================================
@@ -62,6 +62,23 @@ type RenderingExtras<'w> = (
     ResMut<'w, pill_renderer_api::editor::SnapshotRequests>,
 );
 
+/// The world's lights and its fog, which the frame is built from.
+///
+/// They share one parameter for the reason [`RenderingExtras`] gives: a system
+/// function can take at most seven parameters.
+type SceneEnvironment<'w> = (
+    Query<
+        'w,
+        (
+            Entity,
+            &'w TransformComponent,
+            &'w DirectionalLightComponent,
+        ),
+    >,
+    Query<'w, &'w AmbientLightComponent>,
+    Query<'w, &'w FogComponent>,
+);
+
 // =============================================================================
 // Free Functions
 // =============================================================================
@@ -90,10 +107,7 @@ pub fn rendering_system(
     ): RenderingExtras<'_>,
     mut cameras: Query<(Entity, &TransformComponent, &CameraComponent)>,
     mut drawables: Query<(Entity, &TransformComponent, &MeshRendererComponent)>,
-    mut lights: (
-        Query<(Entity, &TransformComponent, &DirectionalLightComponent)>,
-        Query<&AmbientLightComponent>,
-    ),
+    mut lights: SceneEnvironment<'_>,
 ) -> Result<(), SystemError> {
     let Some(mut frame) = frame.get_mut() else {
         return Ok(());
@@ -151,6 +165,24 @@ pub fn rendering_system(
             .map(|(_, transform, light)| (transform, light))
             .collect();
     let ambient_lights: Vec<AmbientLightComponent> = lights.1.iter_mut().copied().collect();
+    // The fog the scene declares. This renderer has no sky, so a fog that asks
+    // for the horizon keeps the colour beside the request, which is the same
+    // fallback the GPU renderer uses when a sky does not resolve.
+    let fog = lights
+        .2
+        .iter_mut()
+        .next()
+        .map(|fog| pill_renderer_api::FogView {
+            color: fog.color,
+            density: fog.density.max(0.0),
+        })
+        .unwrap_or_default();
+    // The colour the frame starts from: whatever the world's rendering manager
+    // names, or the engine default when it names nothing.
+    let background = rendering_manager
+        .get()
+        .map(pill_rendering::RenderingManager::background)
+        .unwrap_or(pill_renderer_api::DEFAULT_BACKGROUND);
 
     pill_rendering_core::frame::update_frame(
         &mut frame,
@@ -172,6 +204,9 @@ pub fn rendering_system(
             // GPU renderer's, and a processor renderer that never draws one
             // contributes none.
             sky_irradiance: [0.0; 3],
+            sky: None,
+            fog,
+            background,
         },
         cameras
             .iter_mut()

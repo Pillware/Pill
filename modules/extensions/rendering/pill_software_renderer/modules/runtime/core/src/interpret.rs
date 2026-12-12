@@ -441,6 +441,8 @@ mod tests {
             lights: &lights,
             texture,
             normal_texture: shaded::neutral_normal_texture(),
+            frame_size: [16.0, 16.0],
+            time: [0.0; 4],
             fog_colour: Vec3::new(0.0, 0.0, 0.0),
             fog_density: 0.0,
         };
@@ -625,6 +627,8 @@ mod tests {
                 lights: &lights,
                 texture,
                 normal_texture: shaded::neutral_normal_texture(),
+                frame_size: [16.0, 16.0],
+                time: [0.0; 4],
                 fog_colour: Vec3::new(0.0, 0.0, 0.0),
                 fog_density: 0.0,
             };

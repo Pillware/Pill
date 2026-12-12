@@ -44,6 +44,8 @@ use pill_engine::AssetManager;
 use pill_renderer_api::{
     CameraComponent, PassSurfaces, RawWindowData, ResolvedPass, Role, SurfaceId, SurfaceOptions,
 };
+// The sky's uniform block, which the lit shaders read beside the camera.
+use pill_rendering_shaders::layouts::SkyBlock;
 
 // Current crate
 use crate::{
@@ -85,14 +87,6 @@ pub(crate) const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg
 /// sample so they stay readable.
 const GPU_REPORT_INTERVAL: u32 = 120;
 
-/// Colour every frame starts from, whatever the first pass is.
-const CLEAR_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.15,
-    g: 0.15,
-    b: 0.15,
-    a: 1.0,
-};
-
 /// What a frame leaves outside a viewport that does not cover the whole target.
 ///
 /// Zero in every channel. That is transparent whether the surface stores
@@ -104,16 +98,6 @@ const CLEAR_TRANSPARENT: wgpu::Color = wgpu::Color {
     b: 0.0,
     a: 0.0,
 };
-
-/// Fog values the engine parameters keep so their layout matches what a shader
-/// expects.
-///
-/// The parameter block declares a fog colour and density first, because a
-/// project's shader may read them, but no frontend sets fog yet. The frame
-/// therefore writes zero density and black, rather than leaving whatever the
-/// previous frame wrote.
-const NO_FOG_DENSITY: f32 = 0.0;
-const NO_FOG_COLOR: [f32; 3] = [0.0; 3];
 
 /// How many bytes one pixel of the shadow mask takes: one `f32`, the key
 /// light's visibility.
@@ -977,6 +961,13 @@ pub struct State {
     /// The per-type cache of every GPU resource - shaders, textures, meshes,
     /// materials and cameras - and the engine parameters table.
     pub(crate) renderer_resource_storage: RendererResourceStorage,
+    /// The panorama texels of every equirectangular texture, by asset key.
+    ///
+    /// A shader that samples the sky by direction reads these instead of an
+    /// image: the ray tracing pass builds its descriptor set by hand and has no
+    /// sampler to give, and the texels are the ones the texture upload already
+    /// holds. Only an equirectangular texture has an entry.
+    pub(crate) sky_panoramas: HashMap<u64, crate::sky_panorama::SkyPanorama>,
     /// The raw acceleration structures the frame's ray tracing reads, when the
     /// ray tracing path runs.
     ///
@@ -1142,6 +1133,29 @@ impl State {
                         },
                         count: None,
                     },
+                    // The panorama's texels, and the block saying how the sky
+                    // pass draws them: what a surface facing the sky is lit by,
+                    // and the light the skybox pass draws behind it.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             })
         })
@@ -1207,6 +1221,7 @@ impl State {
         };
         let state = Self {
             renderer_resource_storage,
+            sky_panoramas: HashMap::new(),
             #[cfg(all(feature = "ray_tracing", not(target_arch = "wasm32")))]
             ray_tracing: create_ray_tracing_scene(&provider_host, &device, &instance),
             provider_host,
@@ -1602,6 +1617,7 @@ impl State {
                 queue,
                 renderer_resource_storage,
                 provider_host,
+                sky_panoramas,
                 ..
             } = self;
             let Some(scene) = ray_tracing.as_mut() else {
@@ -1627,6 +1643,21 @@ impl State {
                 });
             let lights =
                 crate::ray_tracing::shadow_pass::RayTracingLights::from_block(&draw.frame.lights);
+            // The sky the reflected rays see when they leave the scene: the
+            // panorama the frame names, with the appearance the sky pass draws
+            // it with. A frame with no sky leaves the dispatch on its flat
+            // colour.
+            let sky = draw.frame.sky.and_then(|view| {
+                sky_panoramas.get(&view.texture.0).map(|panorama| {
+                    crate::ray_tracing::acceleration::SkySample {
+                        panorama,
+                        exposure: view.exposure,
+                        tint: view.tint,
+                        rotation_degrees: view.rotation_degrees,
+                        irradiance: view.irradiance,
+                    }
+                })
+            });
             let outcome = scene.trace_reflections(
                 &mut reflection_encoder,
                 surface,
@@ -1634,6 +1665,7 @@ impl State {
                 size,
                 inverse_view_projection,
                 lights,
+                sky,
             );
             match outcome {
                 Ok(()) => {
@@ -1799,8 +1831,8 @@ impl State {
         // and open the profiler's frame.
         self.renderer_resource_storage.engine_parameters.update(
             &self.queue,
-            NO_FOG_DENSITY,
-            NO_FOG_COLOR,
+            frame.fog.density,
+            frame.fog.color,
             [size.0, size.1],
             [
                 frame.seconds,
@@ -1826,6 +1858,23 @@ impl State {
             transform,
             viewport.width as f32 / viewport.height as f32,
         );
+        // The sky the lit shaders sample along each surface normal: the frame
+        // names it, and the texels are the ones the texture upload kept. A frame
+        // with no sky, or one whose panorama is not on the GPU yet, binds the
+        // stand-in and the shaders keep the flat ambient term.
+        let sky = frame.sky.and_then(|view| {
+            self.sky_panoramas.get(&view.texture.0).map(|panorama| {
+                let block = SkyBlock::of(
+                    panorama.size(),
+                    view.exposure,
+                    view.tint,
+                    view.rotation_degrees,
+                    view.irradiance,
+                );
+                (view.texture.0, panorama.buffer(), block)
+            })
+        });
+        renderer_camera.bind_sky(&self.device, &self.queue, sky);
         if let Some(profiler) = &mut self.gpu_profiler {
             profiler.begin_frame(&self.device, &self.queue);
         }
@@ -1917,7 +1966,7 @@ impl State {
                         PassOutput::Surface if shared_target => {
                             wgpu::LoadOp::Clear(CLEAR_TRANSPARENT)
                         }
-                        _ => color_load(clear),
+                        _ => color_load(clear, draw.frame.background),
                     };
                     Some(wgpu::RenderPassColorAttachment {
                         view,
@@ -2434,8 +2483,8 @@ fn draw_scene_snapshot(
         .engine_parameters
         .update(
             &renderer.state.queue,
-            NO_FOG_DENSITY,
-            NO_FOG_COLOR,
+            frame.fog.density,
+            frame.fog.color,
             [size, size],
             [0.0, 0.0, 0.0, 0.0],
             &lights,
@@ -2668,9 +2717,18 @@ fn depth_attachment(
 }
 
 /// The colour a pass opens its target with, or the values already in it.
-fn color_load(clear: bool) -> wgpu::LoadOp<wgpu::Color> {
+///
+/// `background` is the frame's own fallback colour, which is what a scene with
+/// no sky shows behind its geometry; the mix is not clamped here, so a value
+/// above 1 reaches a floating-point target as the light it stands for.
+fn color_load(clear: bool, background: [f32; 4]) -> wgpu::LoadOp<wgpu::Color> {
     if clear {
-        wgpu::LoadOp::Clear(CLEAR_COLOR)
+        wgpu::LoadOp::Clear(wgpu::Color {
+            r: f64::from(background[0]),
+            g: f64::from(background[1]),
+            b: f64::from(background[2]),
+            a: f64::from(background[3]),
+        })
     } else {
         wgpu::LoadOp::Load
     }
@@ -2681,7 +2739,7 @@ fn color_load(clear: bool) -> wgpu::LoadOp<wgpu::Color> {
 /// Only a frame that covers the target owns it. One that does not shares the
 /// window with another painter and has to leave the rest of it alone - which is
 /// why every pass is clipped to the frame's rectangle, and why the swapchain
-/// image is opened transparent rather than in [`CLEAR_COLOR`].
+/// image is opened transparent rather than in the frame's background.
 fn covers_target(viewport: RenderViewport, width: u32, height: u32) -> bool {
     viewport.x == 0 && viewport.y == 0 && viewport.width >= width && viewport.height >= height
 }

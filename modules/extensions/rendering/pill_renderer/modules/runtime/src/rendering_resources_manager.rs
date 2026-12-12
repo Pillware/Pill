@@ -51,6 +51,7 @@ use crate::{
         RendererMaterial, RendererMaterialHandle, RendererMesh, RendererMeshHandle, RendererShader,
         RendererShaderHandle, RendererTexture, RendererTextureHandle, UniformGroups, Vertex,
     },
+    sky_panorama::SkyPanorama,
     Instance,
 };
 
@@ -446,6 +447,7 @@ impl RenderingResourcesManager {
                         .insert(texture_object);
                     self.textures.insert(key, gpu_handle, version);
                     texture_object_moved = true;
+                    self.upload_panorama(state, key, texture);
                 }
                 // The key stays unrecorded, so a later revision tries again,
                 // and the warning names the asset that is not on the GPU.
@@ -470,8 +472,29 @@ impl RenderingResourcesManager {
                 self.changed_asset_keys.insert(key);
                 texture_object_moved = true;
             }
+            state.sky_panoramas.remove(&key);
         }
         texture_object_moved
+    }
+
+    /// Rebuilds the panorama texels behind one texture, replacing whatever the
+    /// last upload left for it.
+    ///
+    /// Only an equirectangular texture has any: the sky is the one thing a
+    /// shader samples by direction, and a texture of another type leaves
+    /// nothing behind.
+    /// Rebuilds the panorama texels behind one texture, replacing whatever the
+    /// last upload left for it.
+    ///
+    /// Only an equirectangular texture has any: the sky is the one thing a
+    /// shader samples by direction, and a texture of another type leaves
+    /// nothing behind. The texture column's version record decides when this
+    /// runs, so an unchanged image is not uploaded twice.
+    fn upload_panorama(&mut self, state: &mut State, key: u64, texture: &Texture) {
+        state.sky_panoramas.remove(&key);
+        if let Some(panorama) = SkyPanorama::new(&state.device, &texture.name, texture) {
+            state.sky_panoramas.insert(key, panorama);
+        }
     }
 
     /// Drops and rebuilds the shaders whose asset changed.
@@ -721,9 +744,7 @@ impl RenderingResourcesManager {
 
 // =============================================================================
 // Free Functions
-// =============================================================================
-
-/// The asset key of the shader a material draws with.
+// =============================================================================/// The asset key of the shader a material draws with.
 ///
 /// A material that names no shader draws with the chain's, so that is the key
 /// its GPU object depends on. `None` when neither names one.

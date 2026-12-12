@@ -43,12 +43,39 @@ use crate::{
     ray_tracing::{
         device::RawDevice,
         memory::{MemoryUse, RawBuffer},
-        reflection_pass::{self, ReflectionDispatch, ReflectionInstance},
+        reflection_pass::{
+            self, ReflectionDispatch, ReflectionInstance, ReflectionSky, SkyAppearance,
+        },
         shadow_pass,
     },
     render_queue::RenderQueueItem,
     resources::{RendererMesh, RendererMeshHandle, RendererResourceStorage},
+    sky_panorama::SkyPanorama,
 };
+
+// =============================================================================
+// SkySample
+// =============================================================================
+
+/// The scene's sky as one dispatch shows it: the panorama's texels, and how the
+/// sky pass draws them.
+///
+/// A ray that leaves the scene returns the part of the panorama it points at,
+/// so a polished surface shows the studio it stands in rather than one colour.
+pub(crate) struct SkySample<'a> {
+    /// The panorama, uploaded beside its texture.
+    pub(crate) panorama: &'a SkyPanorama,
+    /// Multiplies the panorama's radiance.
+    pub(crate) exposure: f32,
+    /// Linear RGB multiplied into it.
+    pub(crate) tint: [f32; 3],
+    /// Degrees the panorama is turned about the world's up axis.
+    pub(crate) rotation_degrees: f32,
+    /// The sky's average radiance, which the lit shader takes back out of its
+    /// ambient term. This stage adds a reflection on top of a surface's shading
+    /// instead of lighting it, so it never reads the value directly.
+    pub(crate) irradiance: [f32; 3],
+}
 
 // =============================================================================
 // Constants
@@ -621,6 +648,10 @@ impl RayTracingScene {
     ///
     /// Returns a message when the pipeline cannot be built, when this frame has
     /// no structure, or when a buffer or a table has no Vulkan handle.
+    // Every argument is one value the dispatch needs and no smaller group of
+    // them travels together, the same reason the shadow pass names them one by
+    // one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn trace_reflections(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -629,6 +660,7 @@ impl RayTracingScene {
         size: (u32, u32),
         inverse_view_projection: [[f32; 4]; 4],
         lights: shadow_pass::RayTracingLights,
+        sky: Option<SkySample<'_>>,
     ) -> Result<(), String> {
         let slot = self
             .current_slot
@@ -671,6 +703,32 @@ impl RayTracingScene {
                 .map(|hal_buffer| hal_buffer.raw_handle())
         }
         .ok_or_else(|| "the reflection index pool has no Vulkan handle".to_string())?;
+        let raw_sky = match &sky {
+            Some(sky) => Some(
+                // SAFETY: the buffer is alive for the submission this encoder
+                // becomes, and it was built on the Vulkan backend.
+                unsafe {
+                    sky.panorama
+                        .buffer()
+                        .as_hal::<wgpu::hal::api::Vulkan>()
+                        .map(|hal_buffer| hal_buffer.raw_handle())
+                }
+                .ok_or_else(|| "the sky panorama has no Vulkan handle".to_string())?,
+            ),
+            None => None,
+        };
+        let reflection_sky = ReflectionSky {
+            texels: raw_sky,
+            appearance: sky
+                .map(|sky| SkyAppearance {
+                    size: sky.panorama.size(),
+                    exposure: sky.exposure,
+                    tint: sky.tint,
+                    rotation_degrees: sky.rotation_degrees,
+                    irradiance: sky.irradiance,
+                })
+                .unwrap_or_default(),
+        };
 
         let mut pass = match self.reflection_pass.take() {
             Some(pass) => pass,
@@ -698,6 +756,7 @@ impl RayTracingScene {
                     surface,
                     slot,
                     lights,
+                    sky: reflection_sky,
                 };
                 if let Err(error) = pass.record(raw, command_buffer, dispatch) {
                     failure = Some(error);
