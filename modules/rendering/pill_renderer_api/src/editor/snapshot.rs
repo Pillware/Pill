@@ -1,5 +1,5 @@
-//! Snapshots: one small off-screen render a renderer draws for an editor, and
-//! the value it reads back.
+//! Snapshots: one small off-screen render that a renderer draws for an editor,
+//! and the value it reads back.
 //!
 //! # Responsibilities
 //!
@@ -13,15 +13,15 @@
 //!
 //! # Design
 //!
-//! A renderer keeps only the drawing it alone can do: draw these instances
-//! through this camera into a small target and read the result back. The
-//! editor decides everything around that: which instances a preview shows,
-//! which camera frames them, which instances a pick may hit, and what an id
-//! means. So no editor colour or asset kind is in this contract.
+//! A renderer only draws: it puts these instances through this camera into a
+//! small target, and reads the result back. The editor decides everything
+//! around that: which instances a preview shows, which camera frames them, and
+//! which instances a pick may hit. The editor also decides what an id means, so
+//! no editor colour or asset kind is in this contract.
 //!
-//! The camera arrives as matrices rather than as a component, because a pick
-//! needs a projection cropped to the area around one pixel, and no camera
-//! component can express that. An instance-id answer is `0` for nothing, or
+//! The camera arrives as matrices rather than as a component. A pick needs a
+//! projection cropped to the area around one pixel, and no camera component
+//! can express that. An instance-id answer is `0` for nothing, or
 //! `1 + index` into the request's own instance list. The editor uses that to
 //! map the answer to an entity, without the renderer knowing entities exist.
 
@@ -31,13 +31,14 @@ use pill_engine::Resource;
 // Current crate
 use crate::frame::RenderInstance;
 
+// Current module
 use super::PreviewImage;
 
 // =============================================================================
 // SnapshotCamera
 // =============================================================================
 
-/// The camera one scene snapshot draws through.
+/// The camera that a scene snapshot draws through.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SnapshotCamera {
     /// Where the camera stands in world space. Lighting shaders read it to
@@ -57,20 +58,21 @@ pub struct SnapshotCamera {
 /// What one snapshot draws.
 #[derive(Clone, Debug)]
 pub enum SnapshotContent {
-    /// Instances drawn through the renderer's own chain, one frame's worth.
+    /// Instances drawn through the renderer's own chain of passes, the way it
+    /// draws a frame.
     Scene {
-        /// The instances to draw. An instance-id answer counts a position in
-        /// this list, so the order matters.
+        /// The instances to draw. An instance-id answer is one more than a
+        /// position in this list, so the order matters.
         instances: Vec<RenderInstance>,
         /// The camera to draw them through.
         camera: SnapshotCamera,
     },
     /// One texture file, drawn as a quad that keeps its aspect.
     ///
-    /// The request names the file instead of an asset, because a project
-    /// imports its textures under names of its own and may not have loaded
-    /// one at all, so an asset guid cannot lead to the pixels. The renderer
-    /// decodes the file and caches it.
+    /// The request names the file instead of an asset. A project imports its
+    /// textures under names of its own and may not have loaded one at all, so
+    /// an asset guid cannot lead to the pixels. The renderer decodes the file
+    /// and caches it.
     TextureFile {
         /// The file to decode, as the frontend resolves it (absolute).
         path: String,
@@ -146,8 +148,8 @@ pub struct SnapshotResult {
 
 /// The snapshots waiting for a renderer.
 ///
-/// It is a world resource. An editor writes requests into it before the frame
-/// and the renderer takes them, the same way it takes the frame's instances.
+/// It is a world resource. An editor writes requests into it before the frame,
+/// and the renderer empties it when it draws the frame.
 #[derive(Default)]
 pub struct SnapshotRequests {
     /// Every request asked for since the last frame.
@@ -161,6 +163,8 @@ impl Resource for SnapshotRequests {
         pill_engine::resource::PlayState::Keep
     }
 
+    /// Gives every artifact one identity for this resource, so a reload finds
+    /// the same pending requests under the literal below.
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::SnapshotRequests")
     }
@@ -191,6 +195,8 @@ impl Resource for SnapshotResults {
         pill_engine::resource::PlayState::Keep
     }
 
+    /// Gives every artifact one identity for this resource, so a reload finds
+    /// the same undelivered answers under the literal below.
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::SnapshotResults")
     }
@@ -201,7 +207,7 @@ impl Resource for SnapshotResults {
 // =============================================================================
 
 /// Inserts [`SnapshotRequests`] and [`SnapshotResults`] unless the world
-/// already has them, so a reload keeps the work already asked for.
+/// already has them, so a reload keeps the requests and answers in flight.
 pub fn ensure_snapshot_resources(world: &mut pill_engine::World) {
     if !world.has_resource::<SnapshotRequests>() {
         world.insert_resource(SnapshotRequests::default());

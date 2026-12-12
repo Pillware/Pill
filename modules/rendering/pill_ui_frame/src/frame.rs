@@ -1,22 +1,22 @@
-//! A frame of UI output, made of draw lists per surface and the textures
-//! they sample.
+//! A frame of UI output, holding one draw list per surface and the textures
+//! those lists sample.
 //!
 //! # Responsibilities
 //!
-//! - [`UiFrame`]: everything a UI producer (a game's overlay, a tool's
-//!   panels) built this update, as owned plain data.
-//! - [`UiDraw`]: one surface's draw list and the monitor scale its logical
-//!   pixels are in.
+//! - [`UiFrame`]: everything a UI producer (a game's overlay, a tool's panels)
+//!   built in this update, as owned plain data.
+//! - [`UiDraw`]: one surface's draw list, and the monitor scale its logical
+//!   pixels are measured in.
 //!
 //! # Design
 //!
 //! This value crosses a DLL boundary: a project's system builds it inside one
 //! DLL, and a renderer in another DLL draws it. Everything it carries is
-//! therefore owned data. The draw list holds plain vertex data, and the
-//! textures are a versioned set of copies (see [`crate::texture`]), never a
-//! pointer into the producer's atlas. The renderer keeps its own GPU textures,
-//! and it uploads an image only when the set carries a revision it has not
-//! applied yet.
+//! therefore owned data. The draw list holds plain vertices, indices and
+//! commands. The textures are a versioned set of whole images (see
+//! [`crate::texture`]), never pointers into the producer's memory. The
+//! renderer keeps its own GPU textures, and it uploads an image only when the
+//! set carries a revision it has not applied yet.
 
 // Current crate
 use crate::draw::DrawList;
@@ -31,9 +31,10 @@ use crate::texture::UiTextureSet;
 pub struct UiDraw {
     /// The id of the surface to draw into. The primary surface has id `0`.
     pub surface: u32,
-    /// The scale factor of the monitor this list was built for. The list's
-    /// positions are in logical pixels, and the backend multiplies them by
-    /// this factor when it draws.
+    /// The scale factor of the monitor this list was built for.
+    ///
+    /// Positions in the list are logical pixels. The backend multiplies them
+    /// by this factor when it draws.
     pub scale_factor: f32,
     /// The vertices, indices and commands to draw for this surface.
     pub list: DrawList,
@@ -53,8 +54,8 @@ pub struct UiFrame {
     ///
     /// The producer sends a texture only when its content changed, or when a
     /// renderer that was just rebuilt asked for the whole set again (see
-    /// [`crate::texture`]), so an empty set means there is nothing to upload
-    /// or free.
+    /// [`crate::texture`]). An empty set therefore means there is nothing to
+    /// upload or free.
     pub textures: UiTextureSet,
 }
 
@@ -64,7 +65,8 @@ impl UiFrame {
         self.draws.is_empty() && self.textures.is_empty()
     }
 
-    /// Forget the previous frame's work, keeping the allocations.
+    /// Clears the draws and the textures, keeping the memory they allocated so
+    /// the next frame can reuse it.
     pub fn clear(&mut self) {
         self.draws.clear();
         self.textures.clear();

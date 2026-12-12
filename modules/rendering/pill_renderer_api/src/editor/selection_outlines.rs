@@ -1,16 +1,16 @@
-//! Selection outlines: the entities an editor draws an outline around.
+//! Selection outlines: the entities a renderer outlines for an editor.
 //!
 //! # Responsibilities
 //!
-//! - Name the entities to outline and the colour to outline them in
-//!   ([`SelectionOutlines`], a world resource).
+//! - Carry the selection an editor wants outlined: the entities to outline and
+//!   the colour to outline them in ([`SelectionOutlines`], a world resource).
 //!
 //! # Design
 //!
 //! An editor asks for an outline the same way it supplies its other inputs:
 //! through the world. A frontend writes the selection into the resource, and
-//! the frame carries it to the renderer. An entity that draws nothing is not
-//! outlined, so a stale entity in the list costs nothing.
+//! the frame carries it to the renderer. An entity that draws nothing gets no
+//! outline, so one that has since been deleted is harmless in the list.
 
 // External crates
 use pill_engine::{Entity, Resource};
@@ -22,9 +22,10 @@ use pill_engine::{Entity, Resource};
 /// The entities a renderer outlines, in one colour.
 #[derive(Debug, Clone)]
 pub struct SelectionOutlines {
-    /// The entities to outline. An entity that draws nothing shows no outline.
+    /// The entities to outline. An empty list outlines nothing.
     pub entities: Vec<Entity>,
-    /// The outline colour, linear RGBA.
+    /// The outline colour: red, green, blue and alpha in linear light, each
+    /// value in `0..=1`.
     pub color: [f32; 4],
 }
 

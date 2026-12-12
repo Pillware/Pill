@@ -1,37 +1,39 @@
-//! The frame the renderer draws: plain data a project's world hands the
-//! renderer once per update.
+//! The frame the renderer draws: the plain data a project's world hands it
+//! once per update.
 //!
 //! # Responsibilities
 //!
 //! - Define [`RenderFrame`], the per-update renderer input, and the values it
 //!   holds: [`RenderInstance`] for each drawable, [`ResolvedPass`] for each
 //!   pass of the chain, [`AppendPass`] for a pass an owner added and
-//!   [`ChainSource`] for what the chain was resolved from. An asset the frame
+//!   [`ChainSource`] for what the chain was built from. An asset the frame
 //!   names is an [`AssetKey`].
 //! - Define the vocabulary a resolved pass is written in: [`PassSettings`],
 //!   [`PassKind`], [`PassTarget`], [`PassSurfaces`], [`CullMode`] and
 //!   [`MaterialParameter`].
+//! - Define what the frame draws around the scene: its sky ([`SkyView`]), its
+//!   fog ([`FogView`]) and the colour behind them ([`DEFAULT_BACKGROUND`]).
 //! - Reserve the input name a pass uses to read the surface's depth buffer
 //!   ([`DEPTH_INPUT`]).
 //!
 //! # Design
 //!
-//! Only the types live here. The system that fills them from the world belongs
-//! to the renderer module.
+//! Only the types live here. The code that fills them from the world lives in
+//! the rendering modules.
 //!
 //! The frame crosses the artifact boundary, so it carries plain data only:
 //! asset keys instead of handles, and a copy of the camera instead of a
-//! borrow. The assets behind those keys are read from the world's
-//! `AssetManager` when the frame is drawn, so the frame never copies the asset
+//! borrow. The renderer reads the assets behind those keys from the world's
+//! `AssetManager` as it draws, so the frame never holds a copy of the asset
 //! store.
 //!
 //! This module is the renderer contract. `PillRenderer::render` takes a
-//! [`RenderFrame`], so everything the frame names has to be available to every
+//! [`RenderFrame`], so everything the frame names must be available to every
 //! renderer and to the host, whichever renderer's data crate a project uses.
-//! That is why this module uses nothing from a renderer's own data crate: the
-//! pass and parameter types it needs are defined here, and the asset types that
-//! use them import them from here. The camera is contract for the same reason.
-//! The transform comes from the engine.
+//! That is why nothing here comes from a renderer's own data crate: the pass
+//! and parameter types are defined here, and the asset types that use them
+//! import them from here. The camera is part of the contract for the same
+//! reason, and the transform comes from the engine.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -48,6 +50,14 @@ use pill_engine::resource;
 /// buffer, rather than an offscreen target an earlier pass wrote.
 pub const DEPTH_INPUT: &str = "depth";
 
+/// The colour a frame starts from behind its scene, when the scene names no
+/// sky.
+///
+/// Linear red, green, blue and alpha, in the units the frame's floating-point
+/// targets hold. It is the value every renderer clears to. A scene's sky draws
+/// over it, so it never competes with a sky.
+pub const DEFAULT_BACKGROUND: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
+
 // =============================================================================
 // PassKind
 // =============================================================================
@@ -62,10 +72,10 @@ pub enum PassKind {
     /// Draws one fullscreen triangle, which is the shape a post-processing pass
     /// takes.
     Fullscreen,
-    /// Draws one fullscreen triangle at the far plane, depth-tested against
-    /// what the geometry passes left, so it shows only where no mesh was drawn.
-    /// Its shader, usually the one its material names, turns each pixel into a
-    /// view direction and samples a sky along it.
+    /// Draws one fullscreen triangle at the far plane and tests it against the
+    /// depth the geometry passes wrote, so it shows only where no mesh was
+    /// drawn. Its shader, usually the one its material names, turns each pixel
+    /// into a view direction and samples the sky along it.
     Skybox,
 }
 
@@ -83,10 +93,10 @@ pub enum PassTarget {
     Surface,
     /// An offscreen colour target, named so that later passes can sample it.
     ///
-    /// The renderer owns these targets. A pass that reads a name no earlier
-    /// pass declares is refused: building it fails with an error that names the
-    /// pass and the target, the renderer logs the error, and the pass is
-    /// skipped instead of drawing with a missing input.
+    /// The renderer owns these targets. A pass may read only a target that an
+    /// earlier pass declared. Any other name is refused when the chain is
+    /// built: the error names the pass and the target, the renderer logs it,
+    /// and the pass is skipped rather than drawn with a missing input.
     Offscreen(String),
 }
 
@@ -114,15 +124,15 @@ pub enum CullMode {
 /// How one pass draws: what it renders, where it writes, and how the draw is
 /// set up.
 ///
-/// One block describes a pass in all three places that write one down: the
-/// `RenderPass` asset a game builds, the document its `.render_pass` file
-/// holds, and the [`ResolvedPass`] the frame carries. Adding a setting is
-/// therefore one field here plus one line in [`Self::default`], not a separate
-/// field with its own default in each of those types.
+/// The same block describes a pass in all three places that write one down:
+/// the `RenderPass` asset a game builds, the document its `.render_pass` file
+/// holds, and the [`ResolvedPass`] the frame carries. Adding a setting is one
+/// field here and one line in [`Self::default`], not a separate field with its
+/// own default in each of those types.
 ///
 /// The block is serializable and flattened into the pass document, so a
-/// `.render_pass` file carries these fields at its top level, next to the
-/// shader and parameter maps.
+/// `.render_pass` file holds these fields at its top level, next to the shader
+/// and parameter maps.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct PassSettings {
@@ -133,23 +143,23 @@ pub struct PassSettings {
     /// Further targets the pass writes in the same draw, in the order the
     /// shader's `SV_TARGET1`, `SV_TARGET2` and so on name them.
     ///
-    /// This is how a geometry pass leaves a normal buffer behind for a later
-    /// pass to read: one draw writes several pictures.
+    /// This is how a geometry pass writes a normal buffer for a later pass to
+    /// read: one draw writes several pictures.
     pub extra_targets: Vec<PassTarget>,
     /// How much smaller than the surface this pass's targets are: their size
     /// is the surface size divided by this value. `1` (the default) keeps them
-    /// at full size, and `2` makes them half the surface on each axis, which is
-    /// a quarter of the pixels.
+    /// at full size, and `2` makes them half the surface on each axis, which
+    /// is a quarter of the pixels.
     ///
-    /// A target belongs to the chain rather than to one pass, so the first pass
-    /// that names it decides its size. Drawing at half size is how the
-    /// expensive, blurry steps - ambient occlusion, depth of field, a bloom
-    /// level - cost fewer pixels.
+    /// A target belongs to the chain, not to one pass, so the first pass that
+    /// names it decides its size. Drawing at half size is how the expensive,
+    /// blurry steps cost fewer pixels: ambient occlusion, depth of field, a
+    /// bloom level.
     ///
-    /// Only a fullscreen pass can be scaled. A pass's attachments must all have
-    /// one size, and a geometry or skybox pass pairs its colour target with the
-    /// surface's depth buffer, so the renderer refuses a scaled pass of either
-    /// kind instead of drawing it at the wrong size.
+    /// Only a fullscreen pass can be scaled. Every attachment of a pass must
+    /// have one size, and a geometry or skybox pass pairs its colour target
+    /// with the surface's depth buffer, so the renderer refuses a scaled pass
+    /// of either kind instead of drawing it at the wrong size.
     pub target_scale: u32,
     /// Whether the pass blends its output over what the target already holds,
     /// instead of replacing it.
@@ -187,10 +197,10 @@ impl Default for PassSettings {
 
 /// One named value a shader reads.
 ///
-/// Parameters are keyed by the slot name the shader declares. The packer walks
-/// the shader's own slots rather than this map, so a name the shader never
-/// declares is ignored instead of shifting the values after it. Each value
-/// fills one 16-byte uniform slot, padding included.
+/// Parameters are keyed by the slot name the shader declares. The packer reads
+/// the slots the shader declares rather than the entries of this map, so a
+/// name the shader never declares is ignored instead of shifting the values
+/// after it. Each value fills one 16-byte uniform slot, padding included.
 ///
 /// The type is serializable because a material file stores each parameter as a
 /// tagged value, as written: `Scalar: 1.0`, `Bool: true` or
@@ -214,8 +224,8 @@ pub enum MaterialParameter {
 /// A key packs the asset's generation in its high 32 bits and its index in the
 /// low 32 bits. A slot reused for a new asset gets a new generation, so a key
 /// taken before that reuse never equals a key from the live store. A renderer
-/// keys its GPU objects by this value, which is how it notices that an object
-/// was built for an asset that is gone.
+/// keeps its GPU objects by this value, so a key that does not match an
+/// object's key means that object was built for an asset that is gone.
 ///
 /// The asset provider builds a key from a handle. The contract only carries it,
 /// which is why the type lives here beside the frame rather than with the
@@ -230,9 +240,10 @@ pub struct AssetKey(pub u64);
 /// The scene's sky, as the frame names it.
 ///
 /// The panorama is the equirectangular texture a skybox pass draws behind the
-/// scene, and the appearance travels with it because a renderer that samples the
+/// scene. Its appearance travels with it, because a renderer that samples the
 /// sky by direction - the reflection of a polished surface, for instance - has
-/// to draw the same sky the pass draws, not the image as it was stored.
+/// to apply the same exposure and tint the pass applies, rather than sampling
+/// the image as it was stored.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkyView {
     /// The equirectangular panorama.
@@ -243,10 +254,10 @@ pub struct SkyView {
     pub tint: [f32; 3],
     /// Degrees the panorama is turned about the world's up axis.
     pub rotation_degrees: f32,
-    /// The sky's average radiance, scaled by the exposure and the tint and
-    /// divided by pi: the value the frame folds into the ambient term, so a
-    /// shader that lights each pixel from the panorama can take it back out
-    /// instead of counting the sky twice.
+    /// The sky's average radiance, scaled by the exposure and the tint, then
+    /// divided by pi. The frame adds it to the ambient term, and a shader that
+    /// lights each pixel from the panorama subtracts it again so the sky is not
+    /// counted twice.
     pub irradiance: [f32; 3],
 }
 
@@ -254,7 +265,7 @@ pub struct SkyView {
 // FogView
 // =============================================================================
 
-/// The fog a frame draws, with its colour already resolved.
+/// The fog a frame draws, with its colour already chosen.
 ///
 /// The scene stores *where* its colour comes from - a colour of its own, or the
 /// sky's horizon. By the time a frame carries it the answer is one colour, so a
@@ -264,21 +275,9 @@ pub struct FogView {
     /// Colour the lit shaders blend toward with distance.
     pub color: [f32; 3],
     /// Fog thickness: how quickly the colour builds up with distance. 0 draws
-    /// no fog, which leaves every lit surface as it was.
+    /// no fog, which leaves every lit surface unchanged.
     pub density: f32,
 }
-
-// =============================================================================
-// Background
-// =============================================================================
-
-/// The colour a frame starts from when its scene names no sky.
-///
-/// Linear red, green, blue and alpha, in the units the frame's floating-point
-/// targets hold, and the same value every renderer clears to. A scene's sky
-/// draws over it, so this is the fallback behind a scene, never a colour that
-/// competes with a sky.
-pub const DEFAULT_BACKGROUND: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
 
 // =============================================================================
 // RenderInstance
@@ -287,10 +286,10 @@ pub const DEFAULT_BACKGROUND: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
 /// One drawable the frame collected, with where it stands and what it draws
 /// with.
 ///
-/// The frame writer adds an instance only for a mesh renderer whose mesh and
-/// material both still resolve. The renderer turns each instance into GPU work,
-/// and instances that share a shader, a material and a mesh become one
-/// instanced draw.
+/// The code that builds the frame adds an instance only for a mesh renderer
+/// whose mesh and material both still exist in the asset store. The renderer
+/// turns each instance into GPU work, and instances that share a shader, a
+/// material and a mesh become one instanced draw.
 #[derive(Clone, Debug)]
 pub struct RenderInstance {
     /// The entity this instance belongs to, which is what outlining and picking
@@ -312,19 +311,20 @@ pub struct RenderInstance {
 // ResolvedPass
 // =============================================================================
 
-/// One pass of the chain the renderer runs, with every handle resolved to a
+/// One pass of the chain the renderer runs, with every handle turned into a
 /// key.
 ///
-/// Its maps are `BTreeMap`s, never `HashMap`s. An empty `HashMap` does not
-/// allocate: it points at a static inside the binary that created it. This
+/// Both maps are `BTreeMap`s, never `HashMap`s. An empty `HashMap` points at a
+/// static inside the binary that created it, so it does not allocate. This
 /// value lives in the world and outlives that binary, because a project or
 /// module that built it can be reloaded and its retired image is eventually
 /// unmapped. Reading such a map after that faults, and a `BTreeMap` holds no
 /// such pointer.
 ///
-/// Equality is the renderer's rebuild test: it rebuilds a chain when a pass is
-/// no longer equal to the pass its GPU objects were built from. A field added
-/// here is therefore compared too, without anything else learning about it.
+/// The renderer uses equality as its rebuild test: it rebuilds a chain when a
+/// pass no longer equals the pass its GPU objects were built from. A field
+/// added here is therefore compared too, without anything else having to know
+/// about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedPass {
     /// Label used in logs, profiling and error messages.
@@ -369,19 +369,19 @@ impl ResolvedPass {
 // ChainSource
 // =============================================================================
 
-/// What the frame's resolved pass chain was read from. When any of these values
-/// changes, the chain is resolved again.
+/// What the frame's pass chain was built from. When any of these values
+/// changes, the chain is built again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainSource {
-    /// The asset manager's revision when the chain was resolved.
+    /// The asset manager's revision when the chain was built.
     pub revision: u64,
     /// Key of the pipeline asset the chain came from, when one is selected.
     pub pipeline: Option<AssetKey>,
-    /// The pipelines the frame's append passes were resolved from, in the order
+    /// The pipelines the frame's append passes were built from, in the order
     /// they run.
     ///
-    /// An owner that sets, clears or reorders an append pipeline moves this
-    /// list, which is what makes the frame resolve the whole chain again.
+    /// An owner that sets, clears or reorders an append pipeline changes this
+    /// list, which is what makes the frame build the whole chain again.
     pub append_pipelines: Vec<AssetKey>,
 }
 
@@ -403,7 +403,7 @@ pub enum PassSurfaces {
 /// One owner's pass, appended after a surface's chain.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppendPass {
-    /// The pass to run, resolved the way a chain pass is.
+    /// The pass to run, built the way a chain pass is.
     pub pass: ResolvedPass,
     /// The surfaces it runs on.
     pub surfaces: PassSurfaces,
@@ -414,16 +414,15 @@ pub struct AppendPass {
 // =============================================================================
 
 /// One frame's renderer input: the instances, the pass chain, the surface
-/// cameras and the clock, extracted from the world and handed to the renderer.
+/// cameras and the clock, taken from the world and handed to the renderer.
 ///
 /// Everything in it is an owned plain value, so a frame outlives the artifact
 /// that filled it.
 ///
 /// The shared name is a fixed identity rather than a path: the host and the
 /// renderer module find the same resource by this string across the artifact
-/// boundary. The name `pill_master_renderer::RenderFrame` is declared as a
-/// former one as well, so a resource snapshot saved under it still restores
-/// this type.
+/// boundary. `pill_master_renderer::RenderFrame` is declared as a former name
+/// too: a reload snapshot taken before the rename carries that name.
 #[resource(
     shared = "pill_rendering::RenderFrame",
     former = "pill_master_renderer::RenderFrame"
@@ -432,63 +431,67 @@ pub struct AppendPass {
 pub struct RenderFrame {
     /// Every drawable collected from the world this update, in traversal order.
     pub instances: Vec<RenderInstance>,
-    /// The chain to run this frame, resolved from the pipeline the game
-    /// selected. An empty chain asks for a cleared frame and nothing else,
-    /// which is what a pipeline with every pass disabled means.
+    /// The chain to run this frame, built from the pipeline the game selected.
+    /// An empty chain asks for a cleared frame and nothing else, which is what
+    /// a pipeline with every pass disabled means.
     pub passes: Vec<ResolvedPass>,
     /// The passes owners appended after the chain, in the order they run.
     ///
-    /// Each one says which surfaces it runs on, so an editor's own pass can stay
-    /// off a game's window. They run after [`Self::passes`] and before the
+    /// Each one says which surfaces it runs on, so an editor's own pass can
+    /// stay off a game's window. They run after [`Self::passes`] and before the
     /// renderer's own overlay, so an appended pass draws over the picture the
     /// chain produced.
     pub append_passes: Vec<AppendPass>,
-    /// What the current `passes` were resolved from.
+    /// What the current `passes` were built from.
     ///
-    /// Resolving clones every pass's strings and maps, so it only happens again
-    /// when this value moves. `chain_generation` is the renderer's cheap test
-    /// that the chain it built its pipelines from is still this chain.
+    /// Building that list copies every pass's strings and maps, so it happens
+    /// again only when this value changes. `chain_generation` is the renderer's
+    /// cheap test that the chain its pipelines were built from is still this
+    /// chain.
     pub chain_source: Option<ChainSource>,
-    /// Increased by one each time `passes` is resolved again.
+    /// Increased by one each time `passes` is built again.
     pub chain_generation: u64,
     /// Seconds since the frame loop started.
     ///
     /// It travels in the engine's parameters, so a shader can animate without
-    /// the game passing a value through a pass parameter. A pass parameter is
-    /// read once, when the chain is built, not once per frame.
+    /// the game passing a value through a pass parameter. A pass parameter
+    /// cannot do that: it is uploaded once, when the chain is built, not once
+    /// per frame.
     pub seconds: f32,
     /// This frame's own duration: the amount `seconds` grows by.
     pub delta_seconds: f32,
     /// The camera each surface draws through this frame, by surface id.
     ///
-    /// A surface missing here is not drawn, the primary one included: the
-    /// primary's camera is the one [`crate::SurfaceCameras`] binds to it, or
-    /// else the world camera the frame chose. The renderer's frame writer fills
-    /// this once per frame.
+    /// A surface missing here is not drawn, the primary one included. The
+    /// primary surface draws through the camera [`crate::SurfaceCameras`] binds
+    /// to it, or, with no binding, through the world camera the frame chose.
+    /// The code that builds the frame fills this once per frame.
     pub surface_views: BTreeMap<crate::SurfaceId, crate::SurfaceView>,
     /// What systems debug-drew for this frame: lines, labels and gizmo handles.
     /// It is empty while debug drawing is off.
     pub debug: crate::debug_draw::DebugFrame,
     /// The entities to outline this frame, and the outline colour.
     ///
-    /// This is the [`crate::editor::SelectionOutlines`] resource's value, carried whole
-    /// instead of copied field by field, so an editor writes one resource and
-    /// the renderer reads one value. An empty `entities` list means no outline.
+    /// This is the [`crate::editor::SelectionOutlines`] resource's value,
+    /// carried whole instead of copied field by field, so an editor writes one
+    /// resource and the renderer reads one value. An empty `entities` list
+    /// means no outline.
     pub outlines: crate::editor::SelectionOutlines,
-    /// What the game wants of each rendering provider this update, by role name.
+    /// What the game wants of each rendering provider this update, by role
+    /// name.
     ///
-    /// A provider a game says nothing about runs: the set only carries the
-    /// answers a project actually gave, which is what keeps a frame from a
-    /// world that never inserted a switch drawing exactly what it drew before.
+    /// A provider the game says nothing about keeps the host's default, which
+    /// is on. The set therefore carries only the answers a project actually
+    /// gave, and a world that never inserted a switch draws the full picture.
     /// The values come from [`crate::RayTracedShadows`] and
     /// [`crate::RayTracedReflections`].
     pub provider_toggles: crate::providers::ProviderToggles,
     /// The distance between the scene grid's minor lines, in world units, when
     /// a frontend turned the grid on. `None` draws no grid.
     ///
-    /// The grid is drawn only on the surfaces in [`Self::editor_views`], the
-    /// same view-bound surfaces that carry the editor's other drawing, so the
-    /// frame needs one surface list rather than two.
+    /// The grid is drawn only on the surfaces in [`Self::editor_views`], which
+    /// are the same view-bound surfaces that carry the editor's other drawing.
+    /// One surface list therefore serves both.
     pub grid_cell_size: Option<f32>,
     /// The surfaces this frame marks as editor views, in ascending order.
     ///
@@ -505,7 +508,9 @@ pub struct RenderFrame {
     /// every scene icon samples.
     pub icon_sheet: Option<pill_ui_frame::UiTexture>,
     /// The scene icons an editor published, per surface. The renderer draws
-    /// each one depth-tested, so geometry in front of it hides it.
+    /// each one against the scene's depth, and draws the part that geometry
+    /// covers again in the muted hidden look, so an icon behind a mesh still
+    /// shows.
     pub icon_quads:
         std::collections::BTreeMap<crate::SurfaceId, Vec<crate::editor::icons::IconQuad>>,
     /// The number of this frame, counting from one. It is packed into the
@@ -520,11 +525,11 @@ pub struct RenderFrame {
     ///
     /// A renderer keeps that image where its own shaders can sample it by
     /// direction, which is how a reflected ray that leaves the scene sees the
-    /// sky instead of a flat colour. `None` means the scene stands in no sky and
-    /// the frame draws what it drew before skies existed.
+    /// sky instead of a flat colour. `None` means the scene stands in no sky,
+    /// and the shaders keep the flat ambient term.
     pub sky: Option<SkyView>,
-    /// The fog the scene draws, with its colour already resolved. A density of
-    /// zero draws none and leaves every lit surface as it was.
+    /// The fog the scene draws, with its colour already chosen. A density of
+    /// zero draws none and leaves every lit surface unchanged.
     pub fog: FogView,
     /// The colour the frame starts from, which is what a scene with no sky
     /// shows behind its geometry. A scene's sky draws over it.

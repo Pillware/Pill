@@ -11,27 +11,29 @@
 //!
 //! # Design
 //!
-//! The editor's own UI cannot draw these badges. It has no way to know what is
-//! in front of the entity a badge marks, so a badge would always be drawn on
-//! top. A renderer can draw each badge at the entity's world position instead:
-//! the scene's depth then hides the badge in the same places it hides the
+//! The editor's own UI draws no mark for these icons. It cannot tell what is in
+//! front of the entity an icon marks, so any mark it drew itself would sit on
+//! top of the scene. A renderer draws each mark at the entity's world position
+//! instead, and the scene's depth hides it in the same places it hides the
 //! entity. The editor hands over plain numbers, not pixels.
 //!
-//! Nothing here names an editor: no icon type, no font and no UI library. The
-//! sheet is the whole image the editor rasterized (`icon_sheet` in
-//! `pill_editor_core`), the `uv` of a quad is the cell that icon occupies, and
-//! the tint is linear light with a brightness multiplier. That is what lets the
-//! editor brighten an icon under the pointer without a second image.
+//! Nothing here depends on an editor: there is no icon type, no font and no UI
+//! library. The sheet is the whole image the editor rasterized (`icon_sheet` in
+//! `pill_editor_core`), the `uv` of a quad is the cell that icon occupies, the
+//! tint is linear light, and the brightness is a separate multiplier on the
+//! mark. That is what lets the editor brighten an icon under the pointer
+//! without a second image.
 //!
 //! The sheet travels as a [`UiTexture`]: a whole image at a revision, the same
-//! contract `pill_ui_frame` uses for a UI texture. A renderer uploads the sheet
-//! when its revision differs from the one it holds, so a renderer that starts
-//! after the editor published still gets it. No request and no other handshake
-//! is needed for that.
+//! value `pill_ui_frame` hands a renderer for a UI texture. A renderer uploads
+//! the sheet when its revision differs from the one it holds, so a renderer
+//! that starts after the editor published still gets it. That needs no request
+//! and no other handshake.
 //!
 //! `world_position` is what makes the depth test possible: a renderer projects
 //! it like any other point of the scene and draws a screen-space quad around
-//! it. The part behind geometry is then drawn again in the hidden look.
+//! it. The part behind geometry is drawn again in a dimmed look, so the icon
+//! reads as behind that geometry.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -49,13 +51,13 @@ use crate::SurfaceId;
 
 /// The texture id the icon sheet is uploaded under.
 ///
-/// Every editor uses this one value, so the sheet does not collide with a
-/// project's own UI texture.
+/// Every editor uses this one value, so the sheet's id cannot clash with the
+/// ids a project gives its own UI textures.
 pub const SHEET_TEXTURE_ID: TextureId = TextureId(u64::MAX - 1);
 
 /// The shared name [`EditorIcons`] registers under.
 ///
-/// The editor and the renderer are separate artifacts, and each gets its own
+/// The editor and the renderer are separate builds, and each gets its own
 /// `TypeId` for this type. The shared name gives them one identity, so the
 /// renderer finds the value the editor published.
 pub const RESOURCE_NAME: &str = "pill_renderer_api::editor::icons::EditorIcons";
@@ -70,7 +72,8 @@ pub enum IconShape {
     /// A cell of the sheet, addressed by the quad's `uv`.
     Sheet,
     /// A plain filled dot, for an entity no type gives an icon to. The quad's
-    /// `uv` is not read.
+    /// `uv` is ignored: the renderer spans the whole image and fills a soft
+    /// circle at its centre.
     Dot,
 }
 
@@ -81,21 +84,21 @@ pub enum IconShape {
 /// One icon an editor asks a renderer to draw.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IconQuad {
-    /// The world position the icon marks, which is also the point the depth
-    /// test compares against.
+    /// The world position the icon marks, and the point whose depth every
+    /// corner of the quad uses.
     pub world_position: [f32; 3],
     /// The icon's side length as it is drawn, in the surface's pixels.
     pub size_pixels: f32,
-    /// The sheet cell to sample: left, top, right and bottom, each in
-    /// `0.0..=1.0`. Ignored by [`IconShape::Dot`].
+    /// The sheet cell to sample, as left, top, right and bottom, each in
+    /// `0.0..=1.0`. [`IconShape::Dot`] ignores it.
     pub uv: [f32; 4],
     /// What the quad draws.
     pub shape: IconShape,
     /// The linear colour the mark is drawn in.
     pub tint: [f32; 4],
-    /// How much of the tint the mark keeps. A value of `1.0` draws the full
-    /// colour, an idle mark is dimmer, and a pressed one is brighter. The
-    /// editor raises it under the pointer and lowers it for an idle mark.
+    /// How strongly the mark is drawn: `1.0` is the full colour, an idle mark
+    /// is dimmer, and a pressed one is brighter. The editor raises it while the
+    /// pointer is over a mark and lowers it for an idle one.
     pub brightness: f32,
 }
 
@@ -109,8 +112,8 @@ pub struct EditorIcons {
     /// The icon sheet, at the revision it was rasterized at, or `None` when the
     /// editor has built none.
     pub sheet: Option<UiTexture>,
-    /// The quads of every surface that shows icons, in the order the editor
-    /// placed them.
+    /// The quads of every surface that shows icons. Each surface keeps its own
+    /// list in the order the editor placed them.
     pub quads: BTreeMap<SurfaceId, Vec<IconQuad>>,
 }
 

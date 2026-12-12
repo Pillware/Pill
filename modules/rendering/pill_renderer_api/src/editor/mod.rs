@@ -19,29 +19,36 @@
 //!
 //! # Design
 //!
-//! Everything here is reached through `pill_renderer_api::editor::`, and
-//! nothing here is re-exported at the crate root. A frontend that is not an
-//! editor never needs any of it, so the contract says on its surface which
-//! types only an editor uses. The values still travel as world resources
-//! between a frontend and a renderer, which is why they live in the contract
-//! at all.
+//! Everything here is reached through `pill_renderer_api::editor::`, and none
+//! of it is re-exported at the crate root. A frontend that is not an editor
+//! never needs any of it, so the module layout alone shows which types only an
+//! editor uses.
+//!
+//! Most of these values are world resources, so an editor and a renderer can
+//! share them without either one linking the other. That is why they live in
+//! the contract at all.
 //!
 //! The editor's inputs reach a renderer inside one frame
 //! ([`crate::RenderFrame`]), as plain fields such as `editor_views`,
-//! `grid_cell_size`, `snapshot_requests`, `outlines` and `icon_quads`. So
-//! `PillRenderer::render` takes one frame and nothing else from the editor.
+//! `grid_cell_size`, `snapshot_requests`, `outlines` and `icon_quads`.
+//! `PillRenderer::render` therefore receives the editor's input only through
+//! that frame.
 
 // =============================================================================
 // Modules
 // =============================================================================
 
-/// The shader a newly created material or pass should name, as the renderer
-/// that owns the chain reports it.
+/// The shader a newly created material or pass should name. The renderer that
+/// owns the chain reports which one it is.
 pub mod defaults;
 
-/// Whether the editor's own surfaces draw the scene grid, how far apart its
-/// lines are, and the spacing one frame uses.
+/// The scene grid the editor's own surfaces draw: whether the grid is on, how
+/// far apart its lines sit, and the spacing one frame ends up using.
 pub mod grid;
+
+/// The scene icons an editor asks a renderer to draw, and the sheet they are
+/// sampled from.
+pub mod icons;
 
 /// Picking: the requests a frontend sends and the answers a renderer delivers.
 pub mod picking;
@@ -52,10 +59,6 @@ pub mod preview;
 /// Snapshots: one off-screen render of the scene, answered with its colours or
 /// with the instance id under each pixel.
 pub mod snapshot;
-
-/// The scene icons an editor asks a renderer to draw, and the sheet they are
-/// sampled from.
-pub mod icons;
 
 /// The entities an editor outlines.
 pub mod selection_outlines;

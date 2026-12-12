@@ -3,26 +3,27 @@
 //!
 //! # Responsibilities
 //!
-//! - Define [`RawWindowData`], a `#[repr(C)]` value holding the handles a GPU
-//!   surface is created from, and [`RawWindowKind`], the tag that names the
-//!   platform those handles belong to.
-//! - Build it from any window that implements `raw-window-handle` 0.6 (winit
-//!   and tao do), and convert it back to the `raw-window-handle` values wgpu
-//!   takes.
+//! - Define [`RawWindowData`], a `#[repr(C)]` value that holds the handles a
+//!   GPU surface is created from.
+//! - Define [`RawWindowKind`], the tag that says which platform those handles
+//!   belong to.
+//! - Build the value from any window that implements `raw-window-handle` 0.6
+//!   (winit and tao do), and turn it back into the `raw-window-handle` values
+//!   that wgpu takes.
 //!
 //! # Design
 //!
 //! The frontend owns the window and runs its event loop. The renderer only
-//! needs to create a surface on that window. Passing a window *type* across
-//! the boundary would make the renderer depend on the frontend's windowing
-//! crate: each DLL would link its own copy of that crate, and a renderer
-//! could not accept a window from a frontend built with a different one.
-//! The handles are integers and pointers, so they can travel as plain data.
-//! Every field is a fixed-width integer, which keeps the layout the same in
-//! every artifact that exchanges the value.
+//! needs to create a surface on that window. If the window *type* itself
+//! crossed the boundary, the renderer would depend on the frontend's windowing
+//! crate. Each DLL would link its own copy of that crate, so a renderer could
+//! not accept a window from a frontend that was built with a different one.
 //!
-//! The value does not keep the window alive. Whoever hands it out guarantees
-//! that the window outlives every surface created from it.
+//! So the handles travel as plain numbers: a tag plus four integer fields,
+//! each of a fixed width. That keeps the layout the same in every artifact
+//! that exchanges the value. The value does not keep the window alive:
+//! whoever hands it out guarantees that the window outlives every surface
+//! created from it.
 
 // External crates
 pub use raw_window_handle;
@@ -40,7 +41,7 @@ use crate::error::RendererError;
 // RawWindowKind
 // =============================================================================
 
-/// The platform whose handles a [`RawWindowData`] carries.
+/// The platform that the handles in a [`RawWindowData`] belong to.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawWindowKind {
@@ -49,26 +50,27 @@ pub enum RawWindowKind {
     Win32 = 1,
     /// X11 through Xlib: `window` holds the window id and `window_aux` the
     /// visual id, which is 0 when the window has none. `display` holds the
-    /// `Display*`, or 0, and `screen` is the screen number.
+    /// address of the `Display`, or 0, and `screen` is the screen number.
     Xlib = 2,
     /// X11 through XCB: `window` holds the window id and `window_aux` the
     /// visual id, which is 0 when the window has none. `display` holds the
-    /// connection, or 0, and `screen` is the screen number.
+    /// address of the connection, or 0, and `screen` is the screen number.
     Xcb = 3,
-    /// Wayland: `window` holds the `wl_surface*` and `display` the
-    /// `wl_display*`.
+    /// Wayland: `window` holds the address of the `wl_surface` and `display`
+    /// the address of the `wl_display`.
     Wayland = 4,
-    /// macOS: `window` is the `NSView*`.
+    /// macOS: `window` holds the address of the `NSView`.
     AppKit = 5,
-    /// The web: `window` points at the `JsValue` of the page's
-    /// `HtmlCanvasElement`, as winit hands it out. That pointer is only valid
-    /// inside the wasm module that owns the value.
+    /// The web: `window` holds the address of the `JsValue` of the page's
+    /// `HtmlCanvasElement`, as winit hands it out. That value is only valid
+    /// inside the wasm module that owns it.
     WebCanvas = 6,
-    /// No window at all: the renderer draws into its own pixel buffer and
-    /// hands every frame over through
-    /// [`PillRenderer::display_frame`](crate::PillRenderer::display_frame). Every
-    /// handle is zero, and the width and height passed to an attach are the
-    /// display's resolution. A renderer that needs a GPU surface refuses a display.
+    /// No window at all: the renderer draws into its own pixel buffer, and
+    /// the frontend shows each frame through
+    /// [`PillRenderer::display_frame`](crate::PillRenderer::display_frame).
+    /// Every handle is zero, and the `width` and `height` of an attach are the
+    /// display's resolution. A renderer that needs a GPU surface refuses a
+    /// display.
     Display = 7,
 }
 
@@ -78,26 +80,30 @@ pub enum RawWindowKind {
 
 /// A window's platform handles, as plain data.
 ///
-/// The variant of [`RawWindowKind`] in `kind` says which fields are
-/// meaningful; every other field is zero.
+/// The [`RawWindowKind`] in `kind` says which fields carry a value. Every
+/// other field is zero in the values this module builds.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawWindowData {
     /// Which platform the handles belong to.
     pub kind: RawWindowKind,
-    /// The window, as a handle, an id or a pointer, depending on `kind`.
+    /// The window, as a handle, an id or a pointer address, depending on
+    /// `kind`.
     pub window: u64,
-    /// A second value on the window side; only some platforms use it.
+    /// A second window-side value that only some platforms use: the
+    /// `HINSTANCE` on Windows, the visual id on X11.
     pub window_aux: u64,
-    /// The display connection, on the platforms that have one.
+    /// The display connection, on the platforms that have one: the `Display`
+    /// or connection address on X11, the `wl_display` address on Wayland, and
+    /// 0 everywhere else.
     pub display: u64,
     /// The X11 screen number. Zero on every other platform.
     pub screen: i32,
 }
 
 impl RawWindowData {
-    /// Returns the data for a renderer that is attached with no window and
-    /// draws into a display of its own ([`RawWindowKind::Display`]).
+    /// Returns the window data for a renderer that is attached with no window
+    /// and draws into its own pixel buffer ([`RawWindowKind::Display`]).
     pub fn display() -> Self {
         Self {
             kind: RawWindowKind::Display,
@@ -113,9 +119,9 @@ impl RawWindowData {
     /// # Errors
     ///
     /// Returns [`RendererError::SurfaceCreation`] when the window cannot
-    /// provide its handles at that moment, when its platform is one this type
-    /// does not carry, or when its window and display handles come from
-    /// different platforms.
+    /// provide its handles at that moment. It returns the same error when the
+    /// platform is one this type does not carry, and when the window and
+    /// display handles come from different platforms.
     pub fn from_window(
         window: &(impl HasWindowHandle + HasDisplayHandle + ?Sized),
     ) -> Result<Self, RendererError> {
@@ -161,9 +167,8 @@ impl RawWindowData {
             }),
             (RawWindowHandle::Xlib(handle), RawDisplayHandle::Xlib(xlib_display)) => Ok(Self {
                 // `XlibWindowHandle`'s fields are `c_ulong`: `u32` on Windows
-                // and `u64` on a 64-bit Unix, so the cast is a widening on one
-                // and a no-op on the other. `to_raw` writes them back the same
-                // way.
+                // and `u64` on a 64-bit Unix. The cast to `u64` widens on
+                // Windows and changes nothing on Unix; `to_raw` casts back.
                 window: handle.window as _,
                 window_aux: handle.visual_id as _,
                 display: pointer_as_integer(xlib_display.display),
@@ -202,19 +207,19 @@ impl RawWindowData {
 
     /// Returns the `raw-window-handle` values a GPU surface is created from.
     ///
-    /// Nothing here keeps the window alive: the values only carry the numbers
+    /// Nothing here keeps the window alive. The values only carry the numbers
     /// stored in `self`, so the window must still be alive when a surface is
     /// created from them.
     ///
     /// # Errors
     ///
     /// Returns [`RendererError::SurfaceCreation`] when a handle the platform
-    /// needs is missing: the Win32 window handle, the XCB window id, the
-    /// Wayland surface or display, the AppKit view, or the web canvas. It also
-    /// returns that error for a display, which has no window to create a surface
-    /// on. An Xlib window id is not checked, so a zero id is accepted.
+    /// needs is missing. That is the Win32 window handle, the XCB window id,
+    /// the Wayland surface or display, the AppKit view, or the web canvas. A
+    /// display also gets this error, because it has no window to create a
+    /// surface on. An Xlib window id is not checked, so a zero id is accepted.
     pub fn to_raw(&self) -> Result<(RawWindowHandle, RawDisplayHandle), RendererError> {
-        let missing_handle = |handle_name: &str| RendererError::SurfaceCreation {
+        let missing_handle_error = |handle_name: &str| RendererError::SurfaceCreation {
             detail: format!("the window data carries no {handle_name}"),
         };
         let integer_as_pointer =
@@ -222,49 +227,54 @@ impl RawWindowData {
         match self.kind {
             RawWindowKind::Win32 => {
                 let hwnd = std::num::NonZeroIsize::new(self.window as isize)
-                    .ok_or_else(|| missing_handle("window handle"))?;
-                let mut window_handle = Win32WindowHandle::new(hwnd);
-                window_handle.hinstance = std::num::NonZeroIsize::new(self.window_aux as isize);
-                Ok((window_handle.into(), WindowsDisplayHandle::new().into()))
+                    .ok_or_else(|| missing_handle_error("window handle"))?;
+                let mut win32_window_handle = Win32WindowHandle::new(hwnd);
+                win32_window_handle.hinstance =
+                    std::num::NonZeroIsize::new(self.window_aux as isize);
+                Ok((
+                    win32_window_handle.into(),
+                    WindowsDisplayHandle::new().into(),
+                ))
             }
             RawWindowKind::Xlib => {
-                let mut window_handle = XlibWindowHandle::new(self.window as _);
-                window_handle.visual_id = self.window_aux as _;
+                let mut xlib_window_handle = XlibWindowHandle::new(self.window as _);
+                xlib_window_handle.visual_id = self.window_aux as _;
                 Ok((
-                    window_handle.into(),
+                    xlib_window_handle.into(),
                     XlibDisplayHandle::new(integer_as_pointer(self.display), self.screen).into(),
                 ))
             }
             RawWindowKind::Xcb => {
                 let window_id = std::num::NonZeroU32::new(self.window as u32)
-                    .ok_or_else(|| missing_handle("window id"))?;
-                let mut window_handle = XcbWindowHandle::new(window_id);
-                window_handle.visual_id = std::num::NonZeroU32::new(self.window_aux as u32);
+                    .ok_or_else(|| missing_handle_error("window id"))?;
+                let mut xcb_window_handle = XcbWindowHandle::new(window_id);
+                xcb_window_handle.visual_id = std::num::NonZeroU32::new(self.window_aux as u32);
                 Ok((
-                    window_handle.into(),
+                    xcb_window_handle.into(),
                     XcbDisplayHandle::new(integer_as_pointer(self.display), self.screen).into(),
                 ))
             }
             RawWindowKind::Wayland => {
-                let surface =
-                    integer_as_pointer(self.window).ok_or_else(|| missing_handle("surface"))?;
-                let display_handle =
-                    integer_as_pointer(self.display).ok_or_else(|| missing_handle("display"))?;
+                let surface = integer_as_pointer(self.window)
+                    .ok_or_else(|| missing_handle_error("surface"))?;
+                let display_handle = integer_as_pointer(self.display)
+                    .ok_or_else(|| missing_handle_error("display"))?;
                 Ok((
                     WaylandWindowHandle::new(surface).into(),
                     WaylandDisplayHandle::new(display_handle).into(),
                 ))
             }
             RawWindowKind::AppKit => {
-                let view = integer_as_pointer(self.window).ok_or_else(|| missing_handle("view"))?;
+                let view =
+                    integer_as_pointer(self.window).ok_or_else(|| missing_handle_error("view"))?;
                 Ok((
                     AppKitWindowHandle::new(view).into(),
                     AppKitDisplayHandle::new().into(),
                 ))
             }
             RawWindowKind::WebCanvas => {
-                let canvas =
-                    integer_as_pointer(self.window).ok_or_else(|| missing_handle("canvas"))?;
+                let canvas = integer_as_pointer(self.window)
+                    .ok_or_else(|| missing_handle_error("canvas"))?;
                 Ok((
                     WebCanvasWindowHandle::new(canvas).into(),
                     WebDisplayHandle::new().into(),
@@ -328,8 +338,8 @@ mod tests {
         assert_eq!(display_back, RawDisplayHandle::Web(WebDisplayHandle::new()));
     }
 
-    /// Xcb handles come back unchanged after a round trip, the screen
-    /// included.
+    /// Xcb handles come back unchanged after a round trip, including the
+    /// screen.
     #[test]
     fn xcb_handles_round_trip() {
         let mut window = XcbWindowHandle::new(std::num::NonZeroU32::new(42).unwrap());

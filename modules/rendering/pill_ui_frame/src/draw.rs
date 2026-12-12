@@ -2,27 +2,30 @@
 //!
 //! # Responsibilities
 //!
-//! - Defines the data a backend draws: [`DrawList`], with its vertices, its
-//!   indices and the commands that use them (clip changes and draws), plus the
-//!   values those commands carry ([`UiVertex`], [`Color`], [`Rect`],
+//! - Defines the data a backend draws: [`DrawList`] with its vertices, its
+//!   indices and the commands that use them (clip changes and draws), plus
+//!   the values those commands use ([`UiVertex`], [`Color`], [`Rect`],
 //!   [`TextureId`]).
-//! - Joins consecutive quads that share a texture and have no clip change
-//!   between them into one command, so a run of glyph quads becomes one draw.
+//! - Joins consecutive quads that use one texture into a single draw command
+//!   when no clip change sits between them, so a run of glyph quads costs one
+//!   draw.
 //!
 //! # Design
 //!
 //! The list only grows while a frame is built. The owner clears it before it
-//! builds the next frame. Positions are logical pixels, with the origin at the
-//! UI's top-left corner and y growing down. The backend multiplies them by the
-//! monitor's scale factor when it draws.
+//! builds the next frame. Positions are in logical pixels, the size before the
+//! display scale factor is applied. The origin is at the UI's top-left corner
+//! and y grows down. When it draws, the backend multiplies each position by
+//! the scale factor of the monitor the list was built for.
 //!
 //! Clips nest. The backend intersects each [`DrawList::push_clip`] rectangle
-//! with the clip already in force. Every draw between a push and its matching
-//! [`DrawList::pop_clip`] is clipped to that result.
+//! with the clip that is already active, so every draw between a push and its
+//! matching [`DrawList::pop_clip`] is cut to that overlap.
 //!
 //! Every draw samples a texture that the UI code put in the frame's texture
-//! set. A solid fill samples a white texel, because a draw command can only
-//! sample a texture and has no separate fill mode.
+//! set. A solid fill samples a white texel (one pixel of an all-white
+//! texture), because a draw command can only sample a texture and has no
+//! separate fill mode.
 
 // External crates
 use pill_core::math::Vector2f;
@@ -33,8 +36,8 @@ use pill_core::math::Vector2f;
 
 /// A colour in sRGB. Each channel is an `f32` in `0.0..=1.0`.
 ///
-/// Alpha is straight, which means it is stored on its own and is not
-/// multiplied into the colour channels first.
+/// Alpha is straight, so it is stored on its own and is not multiplied into
+/// the colour channels.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Color {
     /// Red channel.
@@ -51,12 +54,12 @@ impl Color {
     /// Opaque white.
     pub const WHITE: Color = Color::rgba(1.0, 1.0, 1.0, 1.0);
 
-    /// A colour from straight alpha components in `0.0..=1.0`.
+    /// A colour from four channel values in `0.0..=1.0` (red, green, blue, alpha).
     pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Color {
         Color { r, g, b, a }
     }
 
-    /// A colour from 8-bit sRGB components.
+    /// A colour from four 8-bit sRGB channel values (red, green, blue, alpha).
     pub fn from_rgba8(rgba: [u8; 4]) -> Color {
         Color {
             r: rgba[0] as f32 / 255.0,
@@ -95,7 +98,7 @@ impl Rect {
         }
     }
 
-    /// A rectangle from its top-left corner and its size.
+    /// A rectangle from its top-left corner and its width and height.
     pub fn from_min_size(min: Vector2f, size: Vector2f) -> Rect {
         Rect {
             min,
@@ -103,12 +106,12 @@ impl Rect {
         }
     }
 
-    /// The width, along x.
+    /// The width, along the x axis.
     pub fn width(&self) -> f32 {
         self.max.x - self.min.x
     }
 
-    /// The height, along y.
+    /// The height, along the y axis.
     pub fn height(&self) -> f32 {
         self.max.y - self.min.y
     }
@@ -133,7 +136,7 @@ impl Rect {
 
 /// Identifies the texture a draw samples.
 ///
-/// The same number names the texture in the frame's texture set.
+/// The frame's texture set uses the same value as the id of that texture.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextureId(pub u64);
 
@@ -143,8 +146,9 @@ pub struct TextureId(pub u64);
 
 /// One vertex of a UI triangle.
 ///
-/// `position` is in logical pixels, and `uv` is a texture coordinate in
-/// `0.0..=1.0`. `color` is multiplied into the sampled texel.
+/// `position` is in logical pixels, `uv` is a texture coordinate in
+/// `0.0..=1.0`, and `color` is multiplied into the colour of the texel the
+/// draw samples.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct UiVertex {
     /// Position in logical pixels, y down.
@@ -159,12 +163,13 @@ pub struct UiVertex {
 // DrawCommand
 // =============================================================================
 
-/// One entry in a [`DrawList`]'s command stream. It opens a clip, closes a
+/// One entry in a [`DrawList`]'s command list. It opens a clip, closes a
 /// clip, or draws an index range from one texture.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DrawCommand {
-    /// Clips every draw after this one to `rect`. The backend also keeps the
-    /// clip that is already active, so a draw is clipped to the overlap.
+    /// Clips every draw after this one to `rect`. The backend also applies the
+    /// clip that is already active, so a draw is cut to the overlap of the
+    /// two.
     PushClip(Rect),
     /// Return to the clip that was active before the matching push.
     PopClip,
@@ -185,20 +190,20 @@ pub enum DrawCommand {
 
 /// Everything one surface's UI asks a backend to draw in one frame.
 ///
-/// It holds the vertices, the indices and the commands that use them, in
-/// submission order. The owner clears and rebuilds it every frame. The list
-/// owns no GPU resources and is plain data any backend can read.
+/// It holds the vertices, the indices and the commands that use them, in the
+/// order they were added. The owner clears and rebuilds it every frame. The
+/// list owns no GPU resources, so any backend can read it as plain data.
 #[derive(Clone, Debug, Default)]
 pub struct DrawList {
     /// The list's vertices, referenced by index.
     pub vertices: Vec<UiVertex>,
     /// The list's indices, in draw order.
     pub indices: Vec<u32>,
-    /// Clip changes and draws, in submission order.
+    /// Clip changes and draws, in the order they were added.
     pub commands: Vec<DrawCommand>,
-    /// The number of clips that are open now. A pop checks it, so an extra pop
-    /// is caught in debug builds.
-    clip_depth: u32,
+    /// How many clips are open right now. A pop checks it, so an extra pop is
+    /// caught in debug builds.
+    open_clip_count: u32,
 }
 
 impl DrawList {
@@ -213,12 +218,13 @@ impl DrawList {
         self.vertices.is_empty() && self.commands.is_empty()
     }
 
-    /// Forget the previous frame's work, keeping the allocations.
+    /// Empties the list for the next frame, keeping the memory the vectors
+    /// already allocated.
     pub fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();
         self.commands.clear();
-        self.clip_depth = 0;
+        self.open_clip_count = 0;
     }
 
     /// Clips every following draw to `rect` until the matching
@@ -227,7 +233,7 @@ impl DrawList {
     /// Clips nest, and the backend intersects this one with the clip that is
     /// already active.
     pub fn push_clip(&mut self, rect: Rect) {
-        self.clip_depth += 1;
+        self.open_clip_count += 1;
         self.commands.push(DrawCommand::PushClip(rect));
     }
 
@@ -239,18 +245,20 @@ impl DrawList {
     /// more pop than push. A release build still records the pop as a
     /// [`DrawCommand::PopClip`].
     pub fn pop_clip(&mut self) {
-        debug_assert!(self.clip_depth > 0, "pop_clip without a matching push_clip");
-        self.clip_depth = self.clip_depth.saturating_sub(1);
+        debug_assert!(
+            self.open_clip_count > 0,
+            "pop_clip without a matching push_clip"
+        );
+        self.open_clip_count = self.open_clip_count.saturating_sub(1);
         self.commands.push(DrawCommand::PopClip);
     }
 
-    /// Appends a rectangle that samples the part of the texture `texture_id`
-    /// names between `uv_min` and `uv_max`.
+    /// Appends a rectangle that samples the rectangular part of `texture_id`
+    /// between `uv_min` and `uv_max`.
     ///
     /// The four vertices are added in top-left, top-right, bottom-right,
-    /// bottom-left order. `uv_min` therefore sits on the rectangle's top-left
-    /// corner and `uv_max` on its bottom-right corner, whichever way the
-    /// texture itself is stored.
+    /// bottom-left order, so `uv_min` sits on the rectangle's top-left corner
+    /// and `uv_max` on its bottom-right corner. All four corners get `color`.
     pub fn push_quad(
         &mut self,
         texture_id: TextureId,
@@ -287,14 +295,14 @@ impl DrawList {
             base_vertex_index + 3,
         ]);
 
-        // Step 3: Record the draw for those six indices, or extend the draw
-        // command before it.
+        // Step 3: Record a draw for those six indices, or extend the draw
+        // command just before it.
         self.append_draw(texture_id, first_index, 6);
     }
 
-    /// Extends the previous draw command when it samples the same texture and
-    /// the new indices start where the old ones end. Otherwise it starts a new
-    /// draw command.
+    /// Extends the last draw command when it samples the same texture and the
+    /// new indices start where that command's indices end. Otherwise it adds a
+    /// new draw command.
     fn append_draw(&mut self, texture_id: TextureId, first_index: u32, index_count: u32) {
         if let Some(DrawCommand::Draw {
             texture: previous_texture_id,
@@ -332,7 +340,7 @@ mod tests {
         )
     }
 
-    /// Pushes one white quad onto `draw_list` that samples the whole texture.
+    /// Pushes one white quad onto `draw_list`, sampling the whole texture.
     fn push_white_quad(draw_list: &mut DrawList, texture_id: u64, rect: Rect) {
         draw_list.push_quad(
             TextureId(texture_id),
@@ -404,7 +412,7 @@ mod tests {
         draw_list.clear();
         assert!(draw_list.is_empty());
         assert_eq!(draw_list.commands.len(), 0);
-        // `clear` resets the clip depth, so a new frame can push a clip
+        // `clear` resets the open clip count, so a new frame can push a clip
         // without the debug assertion failing.
         draw_list.push_clip(quad_rect(0.0, 0.0, 10.0));
         draw_list.pop_clip();
@@ -416,15 +424,16 @@ mod tests {
         assert_eq!(normalized_rect.min, Vector2f::ZERO);
         assert_eq!(normalized_rect.max, Vector2f::new(10.0, 10.0));
 
-        let overlap = Rect::from_min_size(Vector2f::new(5.0, 5.0), Vector2f::new(10.0, 10.0));
+        let overlapping_rect =
+            Rect::from_min_size(Vector2f::new(5.0, 5.0), Vector2f::new(10.0, 10.0));
         assert_eq!(
-            normalized_rect.intersection(&overlap),
+            normalized_rect.intersection(&overlapping_rect),
             Some(Rect::from_min_size(
                 Vector2f::new(5.0, 5.0),
                 Vector2f::new(5.0, 5.0)
             ))
         );
-        let apart = Rect::from_min_size(Vector2f::new(50.0, 50.0), Vector2f::new(1.0, 1.0));
-        assert_eq!(normalized_rect.intersection(&apart), None);
+        let disjoint_rect = Rect::from_min_size(Vector2f::new(50.0, 50.0), Vector2f::new(1.0, 1.0));
+        assert_eq!(normalized_rect.intersection(&disjoint_rect), None);
     }
 }

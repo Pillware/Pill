@@ -6,14 +6,18 @@
 //! - Name the asset one preview draws ([`PreviewAsset`]) and the request that
 //!   carries it ([`PreviewRequest`], [`PreviewRequests`]).
 //! - Carry the pixels back ([`PreviewImage`], [`PreviewResults`]).
+//! - Count renderer generations, so an editor can drop the pictures an
+//!   earlier renderer drew ([`PreviewGeneration`]).
 //!
 //! # Design
 //!
 //! A preview is asked for through the world, the same way a pick is. The
-//! editor writes a request into [`PreviewRequests`]. The renderer draws one
-//! request per frame into a small target of its own and reads the pixels back
+//! editor writes a request into [`PreviewRequests`], and a system on the
+//! editor's side turns it into the snapshot a renderer draws
+//! ([`super::snapshot::SnapshotRequest`]). The renderer draws one colour
+//! snapshot per frame into a small target of its own and reads the pixels back
 //! over the next frames. The editor then moves them into [`PreviewResults`].
-//! Nothing is written to disk, and the editor needs no GPU device of its own.
+//! Nothing is written to disk, and the renderer does all the drawing.
 
 // External crates
 use pill_engine::{Resource, World};
@@ -27,27 +31,29 @@ use pill_engine::{Resource, World};
 pub enum PreviewAsset {
     /// A 2D texture file, drawn as a quad that keeps its aspect.
     ///
-    /// The preview names the file instead of looking up an asset, because a
-    /// project imports its textures under names of its own and may not have
-    /// loaded one at all. Decoding the file also means a texture that was
-    /// imported again shows its new pixels.
+    /// The preview names a file instead of an asset, so a texture that a
+    /// project imported under a name of its own, or never loaded at all,
+    /// still shows. The renderer decodes the file, and decodes it again when
+    /// the file changes, so a texture that was imported again shows its new
+    /// pixels.
     Texture {
-        /// The file to decode, as the frontend resolves it (absolute).
+        /// The file to decode, as an absolute path.
         path: String,
     },
     /// A material, drawn on a preview sphere.
     Material {
-        /// The asset's guid, in hex.
+        /// The asset's guid, written as 32 hex digits.
         guid: String,
     },
     /// A mesh, drawn from the asset store with the neutral preview material.
     ///
-    /// The mesh is named the way the store names it: its file path below the
-    /// root that resolves it. The caller loads that file when the store does
-    /// not hold the mesh yet, so the name must be the one the importer gave it.
+    /// The store names a mesh by its file path below its asset root, and the
+    /// preview uses that same name. The caller loads that file when the store
+    /// does not hold the mesh yet, so the name has to be the one the importer
+    /// gave it.
     Mesh {
-        /// The mesh's file path below the root that resolves it, which is the
-        /// name the asset store holds it under.
+        /// The mesh's file path below its asset root, which is also the name
+        /// the asset store holds the mesh under.
         path: String,
     },
 }
@@ -69,17 +75,19 @@ pub struct PreviewRequest {
 // PreviewRequests
 // =============================================================================
 
-/// The previews waiting for the renderer.
+/// The queue of preview requests.
 #[derive(Default)]
 pub struct PreviewRequests {
-    /// Every request asked for since the last frame.
+    /// Requests waiting to be drawn. The editor's exchange system takes every
+    /// one of them each frame.
     pub pending: Vec<PreviewRequest>,
     /// The next id [`Self::request`] hands out.
     next_request_id: u64,
 }
 
 impl PreviewRequests {
-    /// Queues one preview of `asset` and returns the id its answer carries.
+    /// Adds one request for `asset` to the queue and returns the id its answer
+    /// will carry.
     pub fn request(&mut self, asset: PreviewAsset) -> u64 {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
@@ -104,13 +112,13 @@ impl Resource for PreviewRequests {
 // PreviewGeneration
 // =============================================================================
 
-/// How many renderer generations have installed preview drawing.
+/// The number of times a renderer has installed its preview drawing.
 ///
-/// A reloaded renderer keeps the same assets but draws them with new code: a
-/// new framing, a new chain, a new shader. A picture drawn before the swap may
-/// therefore not match what the new code draws. An editor records the
-/// generation each picture was drawn by and drops the pictures when this
-/// number changes.
+/// A reloaded renderer draws with new code, so it can frame an asset
+/// differently or shade it with a different chain or shader. A picture drawn
+/// before the swap may therefore not match what the new code draws. An editor
+/// records the generation each picture was drawn by, and drops its pictures
+/// when this number changes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewGeneration(pub u64);
 
@@ -144,15 +152,15 @@ pub struct PreviewImage {
 }
 
 impl PreviewImage {
-    /// The answer to a request the renderer could not draw: the id, and no
+    /// The answer for a request the renderer could not draw: the id, and no
     /// pixels.
     ///
-    /// Every request the renderer takes is answered. An editor asks for one
-    /// preview at a time, so a request that never came back would stop the grid
-    /// for good. A file that cannot be decoded, a renderer that is still busy
-    /// with another picture and a readback that fails all answer this way. A
-    /// refusal says "no preview for this", so the caller forgets the request and
-    /// takes the next one.
+    /// Every request the renderer takes is answered, because an editor keeps
+    /// only one preview in flight. A request that never came back would stop
+    /// the grid of tiles for good. Three things answer this way: a file that
+    /// cannot be decoded, a renderer that is still busy with another picture,
+    /// and a readback that fails. The caller then forgets the request and asks
+    /// for the next tile.
     pub fn refused(id: u64) -> Self {
         Self {
             id,
@@ -162,7 +170,7 @@ impl PreviewImage {
         }
     }
 
-    /// Whether this answer carries no pixels. Only a refused preview has none.
+    /// Whether this answer carries no pixels. Only a refused answer has none.
     pub fn is_empty(&self) -> bool {
         self.rgba.is_empty()
     }
@@ -172,7 +180,7 @@ impl PreviewImage {
 // PreviewResults
 // =============================================================================
 
-/// The previews the renderer finished.
+/// The preview answers the renderer handed over.
 #[derive(Default)]
 pub struct PreviewResults {
     /// Every answer handed over since the last [`Self::take`].
@@ -204,7 +212,7 @@ impl Resource for PreviewResults {
 
 /// Inserts [`PreviewRequests`], [`PreviewResults`] and [`PreviewGeneration`]
 /// unless the world already has them, so a reload keeps the requests and
-/// answers already waiting.
+/// answers already waiting, and the generation an editor compares against.
 pub fn ensure_preview_resources(world: &mut World) {
     if !world.has_resource::<PreviewRequests>() {
         world.insert_resource(PreviewRequests::default());

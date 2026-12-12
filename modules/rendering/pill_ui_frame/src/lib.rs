@@ -1,37 +1,42 @@
-//! The plain draw data a UI producer builds and a renderer draws.
+//! The plain data a UI producer builds and a renderer draws.
 //!
 //! # Responsibilities
 //!
-//! - [`draw`]: the draw vocabulary a backend consumes. [`DrawList`] holds the
-//!   vertices, the indices and one command list of clip changes and draws,
-//!   with the values they use ([`UiVertex`], [`DrawCommand`], [`Color`],
-//!   [`Rect`], [`TextureId`]).
+//! - [`draw`]: what a UI asks a backend to draw. [`DrawList`] holds the
+//!   vertices, the indices and the commands that use them (clip changes and
+//!   draws). The module also defines the values those commands use
+//!   ([`UiVertex`], [`DrawCommand`], [`Color`], [`Rect`], [`TextureId`]).
 //! - [`frame`]: a frame of UI output. [`UiFrame`] holds one [`UiDraw`] per
-//!   surface, and the frame carries the textures those lists sample.
-//! - [`texture`]: the versioned texture set ([`UiTextureSet`], [`UiTexture`],
-//!   [`UiTextureFilter`]). A backend uploads a texture when its revision
-//!   changes, and a rebuilt backend asks for the whole set again, so it
-//!   uploads what it lacks instead of drawing nothing.
+//!   surface, and the frame carries the textures those draws sample.
+//! - [`texture`]: the texture set ([`UiTextureSet`], [`UiTexture`],
+//!   [`UiTextureFilter`]). Each texture carries a revision number, and a
+//!   backend uploads it when that number changes. A rebuilt backend asks for
+//!   every texture again, so it uploads what it lacks instead of drawing
+//!   nothing.
 //! - [`slot`]: the world resource ([`UiFrameSlot`]) that carries a frame from
 //!   the producer to the renderer.
+//! - The crate root re-exports every type named above, so a consumer can
+//!   write `pill_ui_frame::DrawList` instead of the module path.
 //!
 //! # Design
 //!
-//! These types cross DLL boundaries: one DLL builds the UI data and another
-//! draws it (`pill_renderer_api::RenderFrame.ui`). They live in their own
-//! shared crate so every artifact that builds or draws UI uses the same
-//! types, and so the renderer contract can carry them without depending on
-//! the UI library. Everything here is owned plain data.
+//! These types cross DLL boundaries. One DLL builds the UI data and another
+//! one draws it (see `pill_renderer_api::RenderFrame.ui`). They live in their
+//! own shared crate, so every artifact that builds or draws UI uses the same
+//! types. Keeping them here also means the renderer contract can carry them
+//! without depending on the UI library. Everything here owns its data, so a
+//! consumer never borrows memory from the producer.
 
-/// The draw vocabulary a backend consumes.
+/// The values a UI asks a backend to draw.
 pub mod draw;
 /// A frame of UI output.
 pub mod frame;
 /// The world resource that carries a frame from the producer to the renderer.
 pub mod slot;
-/// The versioned textures a frame carries.
+/// The textures a frame carries, with a revision number on each.
 pub mod texture;
 
+// Current crate
 pub use draw::{Color, DrawCommand, DrawList, Rect, TextureId, UiVertex};
 pub use frame::{UiDraw, UiFrame};
 pub use slot::UiFrameSlot;

@@ -1,30 +1,30 @@
-//! The scene grid: the infinite ground the view-bound surfaces draw.
+//! The scene grid: the endless ground plane the view-bound surfaces draw.
 //!
 //! # Responsibilities
 //!
 //! - Carry a frontend's grid settings ([`SceneGrid`]: whether the grid is on
 //!   and the distance between its lines) beside the surface camera bindings.
-//! - Compute the spacing one frame's grid uses ([`frame_grid`]).
+//! - Work out the spacing one frame's grid uses ([`frame_grid`]).
 //!
 //! # Design
 //!
 //! The grid belongs to the editor, not to the world. It is drawn only on the
 //! surfaces bound to a view camera ([`CameraBinding::View`](crate::CameraBinding::View)),
-//! the editor's own viewports. Such a camera is plain data, never an entity,
-//! so a surface drawn through a camera entity never shows the grid. An editor
-//! gets the grid by turning one setting on; a game leaves that setting alone
-//! and its window stays unchanged.
+//! which are the editor's own viewports. A view camera is plain data, never an
+//! entity, so a surface that draws through a camera entity never shows the
+//! grid. An editor turns the grid on with one setting. A game leaves that
+//! setting alone, so its window stays unchanged.
 //!
-//! The renderer draws the grid as one fullscreen triangle. The fragment shader
-//! casts a ray through each pixel and finds where it meets the ground plane.
-//! So the grid never runs out of size, and nothing needs rebuilding when the
-//! view moves. The frame carries only the spacing; the fade and the colours
-//! live in the shader.
+//! The renderer draws the grid as one fullscreen triangle. For each pixel, the
+//! fragment shader follows the view ray out until it meets the ground plane,
+//! so the grid never ends and nothing needs rebuilding when the view moves.
+//! Only the spacing travels in the frame; the fade and the colours are in the
+//! shader.
 //!
-//! The frame carries the grid as that one spacing value, and the surfaces it
-//! is drawn on as the frame's editor views. Everything else the editor draws
-//! over the scene uses the same list, so the grid and the rest can never
-//! disagree about where they belong.
+//! The frame carries that spacing value, and it carries the surfaces the grid
+//! goes on as its editor views. Everything else the editor draws over the
+//! scene uses the same list, so the grid and the rest always agree about which
+//! surfaces belong to the editor.
 
 // Current crate
 use crate::SurfaceCameras;
@@ -36,32 +36,32 @@ use super::views::view_bound_surfaces;
 // Constants
 // =============================================================================
 
-/// The cell size the grid uses when the frontend's value is unusable. The
-/// shader divides world positions by the cell size, so it must be positive and
-/// finite.
+/// The cell size the grid falls back to when a frontend sets a value the
+/// shader cannot use. The shader divides world positions by the cell size, so
+/// the value has to be positive and finite.
 const DEFAULT_CELL_SIZE: f32 = 1.0;
 
 // =============================================================================
 // SceneGrid
 // =============================================================================
 
-/// The scene grid's on/off switch and the distance between its lines.
+/// Whether the scene grid is on, and how far apart its lines are.
 ///
-/// A frontend writes it through [`SurfaceCameras`], beside the surface camera
+/// A frontend sets it through [`SurfaceCameras`], next to the surface camera
 /// bindings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneGrid {
     /// Whether the surfaces bound to a view camera draw the grid.
     pub enabled: bool,
-    /// How far apart the grid's minor lines sit, in world units.
+    /// The distance between the grid's minor lines, in world units.
     pub cell_size: f32,
 }
 
 impl Default for SceneGrid {
     fn default() -> Self {
-        // The grid stays off until a frontend asks for it. Turning it on is
-        // the editor's decision, so a game's window and every other consumer
-        // of the renderer keep the default.
+        // The grid starts off, and only an editor turns it on. A game and
+        // every other consumer of the renderer keep this default, so their
+        // windows stay as they are.
         Self {
             enabled: false,
             cell_size: DEFAULT_CELL_SIZE,
@@ -73,14 +73,14 @@ impl Default for SceneGrid {
 // Free Functions
 // =============================================================================
 
-/// Returns the spacing between the grid's lines for one frame, in world units,
-/// or `None` when the frame draws no grid.
+/// Returns the spacing between the grid's lines, in world units, or `None`
+/// when the frame draws no grid.
 ///
-/// The grid is drawn on the surfaces bound to a view camera. Those are the
+/// The grid is drawn on the surfaces bound to a view camera, which are the
 /// surfaces [`editor_view_surfaces`](super::views::editor_view_surfaces)
-/// returns, so this function answers only the spacing. The answer is `None`
-/// when the grid is off or when no surface is bound to a view camera. A cell
-/// size that is not a positive, finite number falls back to the default.
+/// returns. This function works out only the spacing. It returns `None` when
+/// the grid is off, or when no surface is bound to a view camera. A cell size
+/// that is not positive and finite becomes `DEFAULT_CELL_SIZE`.
 pub fn frame_grid(surface_cameras: &SurfaceCameras) -> Option<f32> {
     if !surface_cameras.grid.enabled {
         return None;
@@ -115,8 +115,8 @@ mod tests {
     // Current module
     use crate::editor::views::editor_view_surfaces;
 
-    /// Builds a binding to a view camera, the way an editor binds its own
-    /// viewport.
+    /// Builds a binding to a view camera, the way an editor binds one of its
+    /// own viewports.
     fn view_camera_binding() -> CameraBinding {
         CameraBinding::View {
             camera: crate::CameraComponent::default(),
@@ -124,7 +124,7 @@ mod tests {
         }
     }
 
-    /// The grid is off by default, and a grid that is off gives no spacing.
+    /// The grid is off by default, and a grid that is off has no spacing.
     #[test]
     fn a_disabled_grid_gives_no_spacing() {
         assert!(!SceneGrid::default().enabled);
@@ -133,8 +133,8 @@ mod tests {
         assert_eq!(frame_grid(&surface_cameras), None);
     }
 
-    /// With the grid on, only the surfaces bound to a view camera draw it. A
-    /// surface bound to an entity never draws it.
+    /// With the grid on, the editor views hold only the surfaces bound to a
+    /// view camera. A surface bound to an entity is not on the list.
     #[test]
     fn only_view_bound_surfaces_draw_the_grid() {
         let mut world = pill_engine::World::new();
@@ -154,8 +154,8 @@ mod tests {
         );
     }
 
-    /// The primary surface draws the grid when a frontend bound it to a view
-    /// camera.
+    /// A frontend that binds the primary surface to a view camera gets the
+    /// grid on it.
     #[test]
     fn a_view_bound_primary_draws_the_grid() {
         let mut surface_cameras = SurfaceCameras::default();
@@ -171,8 +171,8 @@ mod tests {
         );
     }
 
-    /// No view binding gives no grid, and a cell size the shader cannot use
-    /// becomes the default.
+    /// With no view binding there is no grid. A cell size the shader cannot
+    /// use becomes the default.
     #[test]
     fn an_empty_binding_set_draws_nothing_and_a_bad_cell_falls_back() {
         let mut surface_cameras = SurfaceCameras {

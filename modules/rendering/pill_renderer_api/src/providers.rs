@@ -1,32 +1,37 @@
-//! The roles a rendering provider fills, what a provider declares, the gates it
-//! passes through and the report it leaves behind.
+//! The roles a rendering provider can fill, what a provider declares, the gates
+//! it passes through, and the report it leaves behind.
 //!
 //! # Responsibilities
 //!
-//! - Name the roles ([`Role`]) and the value a shader reads when no provider
+//! - Name the roles ([`Role`]) and the value a shader uses when no provider
 //!   supplies one ([`RoleStandIn`]).
 //! - Describe what a provider states before a graphics device exists
 //!   ([`ProviderDeclaration`]): its name, the backend it needs, the device features
 //!   it wants, the roles it fills and reads, and how finely it can work.
-//! - Carry the game's per-update answer for each provider ([`ProviderToggles`]).
+//! - Carry the game's per-update answer for what each provider supplies
+//!   ([`ProviderToggles`]).
 //! - Record which gate decided a provider runs or not ([`ProviderGate`],
 //!   [`ProviderDecision`]) and collect one row per provider ([`ProviderReport`]).
 //!
 //! # Design
 //!
 //! This is vocabulary, not machinery. It holds no handle, names no graphics
-//! library and does nothing: `pill_rendering_core` resolves roles and orders
-//! providers, a renderer's own module gates them against its device, and this
-//! crate is only where the two meet so both speak the same names.
+//! library and does nothing. `pill_rendering_core` gives each role its binding
+//! in the camera bind group, a renderer's own module gates the providers against
+//! its device, and this crate is only where the two meet so both speak the same
+//! names.
 //!
 //! A provider's device features are plain names rather than a GPU library's
 //! feature set, for the same reason: the contract cannot depend on wgpu, and a
-//! processor renderer has no device features at all. A GPU renderer maps a name
-//! to what it has, and reports the gate with the reason when it cannot.
+//! renderer that draws on the CPU has no device features at all. A GPU renderer
+//! maps a name to what it has, and reports the gate with the reason when it
+//! cannot.
 //!
-//! Every role has a stand-in, so a shader reads one binding whether a provider ran
-//! or not and never branches on it. The stand-ins are the values the shaders
-//! already fall back to: a fully lit mask, and black reflections.
+//! Every role has a stand-in, so a shader always has a value to draw with. When
+//! no provider filled a role, the role's parameters say so and the shader uses
+//! the stand-in instead of reading the role's buffer. The stand-ins are the
+//! values the shaders fall back to with no provider: a fully lit mask, and black
+//! reflections.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -37,12 +42,12 @@ use std::collections::BTreeMap;
 
 /// A value a rendering provider can supply for the lit shaders to read.
 ///
-/// A role names the question, never the technique that answers it: a
-/// `ShadowVisibility` may come from traced rays, from a shadow map or from
-/// nothing at all.
+/// A role names the question, not the technique that answers it. A
+/// `ShadowVisibility` may come from traced rays, from a shadow map, or from no
+/// provider at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Role {
-    /// How much of the key light reaches each pixel.
+    /// How much of the key light (the scene's main light) reaches each pixel.
     ShadowVisibility,
     /// What a smooth, metallic pixel reflects.
     ReflectionColour,
@@ -56,7 +61,7 @@ pub enum Role {
     UpscaledColour,
     /// Which lights reach a drawable or a pixel.
     ///
-    /// A planning role: it is answered before the chain is planned, not written
+    /// A planning role. It is answered while the chain is planned, not written
     /// per pixel.
     LightSelection,
     /// Which instance slots each view draws.
@@ -68,9 +73,9 @@ pub enum Role {
 impl Role {
     /// Every role, in binding order.
     ///
-    /// The order is the contract: a GPU renderer binds the roles in a fixed
-    /// place in the camera bind group, so this list is also the order a shader
-    /// source sees them in.
+    /// The roles a shader reads come first, in the order their bindings take in
+    /// the camera bind group, so this list reads the same way the shader sources
+    /// do.
     pub const ALL: [Self; 8] = [
         Self::ShadowVisibility,
         Self::ReflectionColour,
@@ -82,7 +87,7 @@ impl Role {
         Self::VisibleInstanceSet,
     ];
 
-    /// The role's name, as a log line and a shader source spell it.
+    /// The role's name, which keys the game's provider toggles.
     pub fn name(self) -> &'static str {
         match self {
             Self::ShadowVisibility => "shadow_visibility",
@@ -96,13 +101,13 @@ impl Role {
         }
     }
 
-    /// Whether the role is answered before the chain is planned, rather than
-    /// written per pixel.
+    /// Whether the role is answered while the render chain is planned, before
+    /// any pixel is written.
     pub fn is_planning(self) -> bool {
         matches!(self, Self::LightSelection | Self::VisibleInstanceSet)
     }
 
-    /// What a shader reads for this role when no provider supplies it.
+    /// What a shader uses for this role when no provider supplies it.
     pub fn stand_in(self) -> RoleStandIn {
         match self {
             Self::ShadowVisibility => RoleStandIn::Lit,
@@ -116,28 +121,33 @@ impl Role {
     }
 }
 
-/// The value a shader reads for a role no provider supplied.
+// =============================================================================
+// RoleStandIn
+// =============================================================================
+
+/// The value a shader uses for a role that no provider supplied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoleStandIn {
-    /// One `1.0` per pixel: the light reaches everything.
+    /// Every pixel reads `1.0`: the light reaches all of it.
     Lit,
-    /// One `0.0` per pixel, which reads as black: the surface keeps its own
-    /// shading.
+    /// Every pixel reads `0.0`, so nothing is reflected and the surface keeps
+    /// its own shading.
     Black,
-    /// One `1.0` per pixel: nothing is darkened.
+    /// Every pixel reads `1.0`, so nothing is darkened.
     Clear,
     /// The chain's own picture at native size, which is what a project without
-    /// an upscaler already draws.
+    /// an upscaler draws anyway.
     NativePicture,
-    /// No value per pixel: a planning role answered before the chain is planned.
+    /// No per-pixel value: the role is answered while the chain is planned.
     Planning,
 }
 
 impl RoleStandIn {
-    /// The value written per pixel, for the roles that hold one.
+    /// The number the shader uses per pixel, for the stand-ins that are one
+    /// value.
     ///
-    /// Returns `None` for a planning role and for a picture a provider has to
-    /// produce itself.
+    /// Returns `None` for a planning role and for a picture that only a
+    /// provider can produce.
     pub fn scalar(self) -> Option<f32> {
         match self {
             Self::Lit | Self::Clear => Some(1.0),
@@ -146,7 +156,7 @@ impl RoleStandIn {
         }
     }
 
-    /// What the stand-in means, for a report a person reads.
+    /// The stand-in in words, for a report a person reads.
     pub fn describe(self) -> &'static str {
         match self {
             Self::Lit => "fully lit",
@@ -159,7 +169,7 @@ impl RoleStandIn {
 }
 
 // =============================================================================
-// ProviderDeclaration
+// ProviderBackend / ProviderGranularity / ProviderDeclaration
 // =============================================================================
 
 /// The backend a provider's code runs on.
@@ -173,7 +183,7 @@ pub enum ProviderBackend {
 }
 
 impl ProviderBackend {
-    /// The backend's name, as a log line spells it.
+    /// The backend's name, as a plain word a person reads.
     pub fn name(self) -> &'static str {
         match self {
             Self::Any => "any",
@@ -185,12 +195,12 @@ impl ProviderBackend {
 /// How finely a provider can answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderGranularity {
-    /// Once per update, over everything the queue holds.
+    /// One answer per update, for everything in that update.
     PerUpdate,
-    /// Once per view: its own screen-sized buffers.
+    /// One answer per view, with its own screen-sized buffers.
     #[default]
     PerView,
-    /// Per drawable, which an embedded device uses to degrade one asset at a
+    /// One answer per drawable, so a small device can degrade one asset at a
     /// time.
     PerDrawable,
 }
@@ -208,16 +218,16 @@ impl ProviderGranularity {
 
 /// What a provider states about itself before a graphics device exists.
 ///
-/// The declaration is separate from the provider because the device has to be
-/// created with the features the provider needs: the answer has to exist before
-/// there is a device to ask.
+/// The declaration is separate from the provider because the device is created
+/// with the features the providers need. The answer therefore has to exist
+/// before there is a device to ask.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProviderDeclaration {
-    /// The provider's name, as its own log line and the project's toggle name it.
+    /// The provider's name, which its log line prints.
     pub name: String,
     /// The backend its code needs.
     pub backend: ProviderBackend,
-    /// The device features it asks for, by the plain name a person reads.
+    /// The device features it asks for, each written as a plain name.
     pub device_features: Vec<String>,
     /// The roles it fills.
     pub provides: Vec<Role>,
@@ -228,11 +238,12 @@ pub struct ProviderDeclaration {
 }
 
 impl ProviderDeclaration {
-    /// A declaration for a provider of `name` that runs anywhere and fills
+    /// A declaration for a provider called `name` that runs anywhere and fills
     /// `provides`.
     ///
-    /// Everything else starts empty or at its widest: a provider states what it
-    /// needs on top of this.
+    /// Everything else starts empty, the backend is [`ProviderBackend::Any`] and
+    /// the granularity is [`ProviderGranularity::PerView`]. A provider states
+    /// what it needs on top of this.
     pub fn new(name: impl Into<String>, provides: Vec<Role>) -> Self {
         Self {
             name: name.into(),
@@ -243,10 +254,10 @@ impl ProviderDeclaration {
 }
 
 // =============================================================================
-// Gates
+// ProviderGate / ProviderDecision
 // =============================================================================
 
-/// The gate a provider passes through, in the order the host asks them.
+/// The gates a provider passes through, in the order the host asks them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderGate {
     /// Is the provider's code in this build?
@@ -260,7 +271,7 @@ pub enum ProviderGate {
 }
 
 impl ProviderGate {
-    /// The gate's name, as the report spells it.
+    /// The gate's name, as the log line spells it.
     pub fn name(self) -> &'static str {
         match self {
             Self::Compile => "compile",
@@ -286,7 +297,7 @@ pub enum ProviderDecision {
 }
 
 impl ProviderDecision {
-    /// The decision that the gate `gate` turned the provider off, for `reason`.
+    /// Returns the decision that `gate` turned the provider off for `reason`.
     pub fn off(gate: ProviderGate, reason: impl Into<String>) -> Self {
         Self::Off {
             gate,
@@ -320,48 +331,51 @@ impl ProviderDecision {
 // ProviderToggles
 // =============================================================================
 
-/// The game's answer for each provider this update.
+/// The game's answer for what a provider supplies this update.
 ///
-/// The switch travels in the render frame, so a renderer never reads the world
-/// for it and a project can drop a provider for speed without rebuilding anything.
-/// A provider the game says nothing about keeps the host's default: on.
+/// The answer travels in the render frame, so the renderer never reads the world
+/// for it and a project can drop a provider for speed without rebuilding
+/// anything. The host keys each answer by role name, and a role the game says
+/// nothing about stays wanted, so a provider nobody switched off keeps running.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderToggles {
-    /// One entry per provider the game has an opinion about.
-    entries: BTreeMap<String, bool>,
+    /// One answer per role the game has an opinion about.
+    enabled_by_role: BTreeMap<String, bool>,
 }
 
 impl ProviderToggles {
-    /// A toggle set in which every provider keeps the host's default.
+    /// A toggle set in which the game has not said anything yet.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets what the game wants for `provider`.
+    /// Sets what the game wants for the role named `provider`.
     pub fn set(&mut self, provider: impl Into<String>, enabled: bool) {
-        self.entries.insert(provider.into(), enabled);
+        self.enabled_by_role.insert(provider.into(), enabled);
     }
 
-    /// What the game wants for `provider`, or `None` when it said nothing.
+    /// What the game wants for the role `provider`, or `None` when it said
+    /// nothing.
     pub fn get(&self, provider: &str) -> Option<bool> {
-        self.entries.get(provider).copied()
+        self.enabled_by_role.get(provider).copied()
     }
 
-    /// Whether `provider` is wanted, keeping `default` when the game said nothing.
+    /// Whether the role `provider` is wanted, using `default` when the game said
+    /// nothing.
     pub fn resolves(&self, provider: &str, default: bool) -> bool {
         self.get(provider).unwrap_or(default)
     }
 
-    /// Every provider the game has an opinion about, in name order.
+    /// Every role the game has an opinion about, with its answer, in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.entries
+        self.enabled_by_role
             .iter()
-            .map(|(provider, on)| (provider.as_str(), *on))
+            .map(|(provider, enabled)| (provider.as_str(), *enabled))
     }
 
-    /// Whether the game has said nothing about any provider.
+    /// Whether the game has said nothing about any role.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.enabled_by_role.is_empty()
     }
 }
 
@@ -369,7 +383,7 @@ impl ProviderToggles {
 // ProviderReport
 // =============================================================================
 
-/// One line of the report: a provider and what was decided about it.
+/// One row of the report: a provider and what was decided about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderReportRow {
     /// The provider's name.
@@ -415,7 +429,7 @@ impl ProviderReport {
             .map(|row| row.name.as_str())
     }
 
-    /// The name of the provider `provider`, if it was reported.
+    /// What was decided about `provider`, if it was reported.
     pub fn decision(&self, provider: &str) -> Option<&ProviderDecision> {
         self.rows
             .iter()
@@ -452,19 +466,19 @@ mod tests {
         );
     }
 
-    /// The mask and the reflections keep the stand-ins the shaders fall back to
-    /// today, so binding them changes no pixel.
+    /// The mask and the reflection colour use the values the shaders fall back
+    /// to with no provider, so binding them changes no pixel.
     #[test]
-    fn the_two_live_roles_keep_the_values_the_shaders_expect() {
+    fn the_two_bound_roles_keep_the_values_the_shaders_use() {
         assert_eq!(Role::ShadowVisibility.stand_in(), RoleStandIn::Lit);
         assert_eq!(Role::ReflectionColour.stand_in(), RoleStandIn::Black);
         assert_eq!(RoleStandIn::Lit.describe(), "fully lit");
     }
 
-    /// A declaration states its provider and fills in the rest with the widest
-    /// answer, so a provider only writes what it needs on top.
+    /// A declaration states its provider and leaves the rest empty or at its
+    /// defaults, so a provider only writes what it needs on top.
     #[test]
-    fn a_declaration_starts_at_its_widest_answer() {
+    fn a_declaration_starts_at_its_defaults() {
         let declaration = ProviderDeclaration::new(
             "ray_tracing",
             vec![Role::ShadowVisibility, Role::ReflectionColour],
@@ -481,16 +495,16 @@ mod tests {
     /// prints.
     #[test]
     fn a_decision_carries_the_gate_and_its_reason() {
-        let off = ProviderDecision::off(ProviderGate::Device, "adapter without tracing");
-        assert!(!off.is_on());
-        assert_eq!(off.gate(), Some(ProviderGate::Device));
-        assert_eq!(off.reason(), Some("adapter without tracing"));
+        let refused = ProviderDecision::off(ProviderGate::Device, "adapter without tracing");
+        assert!(!refused.is_on());
+        assert_eq!(refused.gate(), Some(ProviderGate::Device));
+        assert_eq!(refused.reason(), Some("adapter without tracing"));
         assert_eq!(ProviderDecision::On.gate(), None);
         assert_eq!(ProviderGate::Device.name(), "device");
     }
 
-    /// A provider the game says nothing about keeps the host's default; one it
-    /// names follows the game.
+    /// A name the game says nothing about keeps the default passed in, and one
+    /// it names follows the game.
     #[test]
     fn the_toggles_keep_the_default_where_the_game_says_nothing() {
         let mut toggles = ProviderToggles::new();

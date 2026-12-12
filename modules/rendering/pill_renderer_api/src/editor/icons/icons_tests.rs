@@ -1,17 +1,17 @@
-//! Unit tests for the icons an editor publishes: the values one quad carries,
-//! the quad list each surface keeps, and the resource a play session leaves
-//! alone.
+//! Unit tests for the icons an editor publishes, and for the helpers that
+//! store them in the world.
 //!
 //! # Responsibilities
 //!
 //! - Prove a surface returns only its own quads, and an unknown surface returns
 //!   none.
 //! - Prove an empty list removes the surface instead of keeping an empty entry.
-//! - Prove a sheet alone makes the value non-empty, and keeps the sheet id it
-//!   was given.
-//! - Prove a dot reads no sheet cell.
+//! - Prove a sheet on its own makes `EditorIcons` non-empty, and keeps the
+//!   sheet id it was given.
+//! - Prove a dot quad carries the dot shape and keeps its `uv` at zero.
 //! - Prove Play keeps the resource under its shared name.
-//! - Prove the world returns one icon list, created on first use.
+//! - Prove the world helpers create one `EditorIcons` value on first use, and
+//!   later calls find the same one.
 
 // External crates
 use pill_engine::World;
@@ -19,7 +19,8 @@ use pill_engine::World;
 // Current crate
 use super::*;
 
-/// One quad on the sheet, at the world height `world_y`.
+/// Builds one quad that samples the icon sheet, with `world_y` as its world
+/// height. Every other field is the same for every quad these tests build.
 fn quad_at_height(world_y: f32) -> IconQuad {
     IconQuad {
         world_position: [1.0, world_y, 2.0],

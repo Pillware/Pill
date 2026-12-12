@@ -4,27 +4,30 @@
 //! # Responsibilities
 //!
 //! - [`UiFrameSlot`]: the world resource that holds the newest [`UiFrame`] a UI
-//!   producer built. It offers `publish` and `take` for the frame, `is_empty`,
-//!   and `clear` to drop a frame but keep the memory it allocated.
+//!   producer built. It offers `publish` and `take` for the frame, plus
+//!   `is_empty`, and `clear` to empty the waiting frame but keep the memory it
+//!   allocated.
 //! - `request_texture_resend` and `texture_resend_generation`: the pair a
 //!   painter uses to ask for every texture again, and a producer uses to see
 //!   whether that request is new.
 //!
 //! # Design
 //!
-//! A UI producer and a renderer meet here instead of naming each other. The
-//! producer (a project's egui pass) writes what it drew, and the renderer
-//! takes the frame and draws it. Neither side depends on the other's crate,
-//! so a project can link the game-UI library while the renderer module draws
-//! without linking it too. On Windows, one link unit cannot hold two copies of
-//! the same third-party dependency graph built in different ways.
+//! A UI producer and a renderer reach each other through this resource instead
+//! of depending on each other's crate. The producer (a project's egui pass)
+//! stores the frame it built, and the renderer takes it and draws it. A project
+//! can therefore link the game-UI library without the renderer module linking
+//! it too. On Windows, one link unit (one binary) cannot hold two copies of the
+//! same third-party dependency graph built in different ways.
 //!
 //! The slot lives beside the data it holds rather than in the engine core, so
-//! the core names no UI types. Both sides link this crate, so they share one
-//! slot type, and its [`Resource::shared_name`] is pinned. The resource id
-//! comes from that name rather than from a per-artifact type id, so the
-//! project's DLL and the renderer module reach one resource. A changed name
-//! would register a second one.
+//! the core names no UI types. Every artifact that builds or draws a frame
+//! links this crate, so they all share one slot type. Its
+//! [`Resource::shared_name`] is pinned, and the resource id is derived from
+//! that name instead of from the Rust type id, which differs between builds.
+//! The project's DLL and the renderer module therefore reach one resource. A
+//! changed name would produce a different id, so each side would keep its own
+//! separate slot.
 
 // External crates
 use pill_engine_core::resource::Resource;
@@ -44,22 +47,21 @@ pub struct UiFrameSlot {
     frame: Option<UiFrame>,
     /// The number of the newest request to send every texture again.
     ///
-    /// A rebuilt renderer module starts with an empty texture map. The
-    /// producer, a shared library that outlives it, has already sent every
-    /// image once, so nothing new is waiting to go out. A painter in that
-    /// state asks for everything again. The producer compares this number
-    /// with the one it last served, and when the two differ it sends every
-    /// texture it holds again.
+    /// A rebuilt renderer module starts with no textures at all. The producer
+    /// (a shared library that outlives it) has already sent every image once,
+    /// so nothing new is waiting to be sent. A painter in that state asks for
+    /// all of them. The producer compares this number with the last one it
+    /// served; when the two differ, it sends every texture it holds again.
     texture_resend_generation: u64,
 }
 
 impl UiFrameSlot {
-    /// Creates an empty slot.
+    /// Creates a slot with no frame waiting.
     pub fn new() -> UiFrameSlot {
         UiFrameSlot::default()
     }
 
-    /// Whether the slot holds no frame, or only an empty one.
+    /// Returns `true` when no frame is waiting, or the waiting frame is empty.
     pub fn is_empty(&self) -> bool {
         self.frame.as_ref().is_none_or(UiFrame::is_empty)
     }
@@ -80,7 +82,8 @@ impl UiFrameSlot {
         self.frame.take().unwrap_or_default()
     }
 
-    /// Empties the waiting frame but keeps the memory it allocated.
+    /// Empties the waiting frame but keeps its allocated memory, so the next
+    /// frame reuses it.
     pub fn clear(&mut self) {
         if let Some(frame) = self.frame.as_mut() {
             frame.clear();
@@ -92,8 +95,8 @@ impl UiFrameSlot {
     /// A painter calls this when its texture map starts empty, which happens
     /// after a renderer module is rebuilt. The producer sends a texture only
     /// when its revision changed, so without this request a rebuilt painter
-    /// would wait for each image to change again. The full rule, covering the
-    /// revision set and this request, is in [`crate::texture`].
+    /// would wait for each image to change again. The full rule, for both
+    /// texture revisions and this request, is in [`crate::texture`].
     pub fn request_texture_resend(&mut self) {
         self.texture_resend_generation = self.texture_resend_generation.wrapping_add(1);
     }
@@ -108,15 +111,15 @@ impl UiFrameSlot {
 }
 
 impl Resource for UiFrameSlot {
-    /// Infrastructure, not game state: Play leaves this value alone and
-    /// Stop does not restore it.
+    /// This resource is infrastructure, not game state, so Play leaves its
+    /// value alone and Stop does not restore it.
     fn play_state() -> pill_engine_core::resource::PlayState {
         pill_engine_core::resource::PlayState::Keep
     }
 
-    /// Names this resource across DLLs, so the project's DLL and a renderer
-    /// module built separately find one slot. Changing the string would
-    /// register a second resource.
+    /// Names this resource across DLLs, so the project's DLL and a separately
+    /// built renderer module find one slot. A different string would give each
+    /// side its own resource.
     fn shared_name() -> Option<&'static str> {
         Some("pill_ui_frame::UiFrameSlot")
     }
@@ -201,10 +204,10 @@ mod tests {
         assert_eq!(slot.texture_resend_generation(), generation_after_request);
     }
 
-    /// A frame's textures still reach the renderer when the frame draws
-    /// nothing: they belong to the frame update, not to a surface. The
-    /// renderer applies them before it decides what to draw, so a frame with
-    /// no draws still hands them over.
+    /// A frame's textures reach the renderer even when the frame draws
+    /// nothing, because they belong to the frame update, not to a surface. The
+    /// renderer applies them before it decides what to draw. The slot must
+    /// therefore keep such a frame instead of reporting it empty.
     #[test]
     fn a_frame_keeps_its_textures_until_a_renderer_takes_it() {
         let mut slot = UiFrameSlot::new();

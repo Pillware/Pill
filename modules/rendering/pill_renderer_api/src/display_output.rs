@@ -2,37 +2,40 @@
 //!
 //! # Responsibilities
 //!
-//! - Define [`DisplayOutput`], what a statically linked build implements to show
-//!   the frames a processor renderer draws: a small display wired to an embedded device,
-//!   for example.
+//! - Define [`DisplayOutput`], the trait a statically linked build implements to
+//!   show the frames a processor renderer draws, on a small display wired to an
+//!   embedded device for example.
 //! - Define [`DisplayOutputSlot`], the world resource a project fills with its
 //!   output and a windowless frontend reads after every frame.
+//! - Define [`FrameHandover`], what a renderer reports about how it hands frames
+//!   over, and [`StripHandover`], the frontend's side of a hand-over in bands.
 //!
 //! # Design
 //!
-//! A frontend that owns a window shows a [`DisplayFrame`] itself. An embedded device has no
-//! window, and which display is wired to it, and how, is the project's choice,
-//! so the project owns the output and the frontend only hands each finished
-//! frame to it. The frame is lent, not copied: at display resolution one frame
-//! can be most of a small chip's free memory. An output that takes the frame in
-//! bands ([`StripHandover`]) gets a copy of one band at a time, never of the
-//! whole frame.
+//! A frontend that owns a window shows a [`DisplayFrame`] itself. An embedded
+//! device has no window, and which display is wired to it, and how, is the
+//! project's choice. So the project owns the output, and the frontend only
+//! hands each finished frame to it. The frame is borrowed, not copied, because
+//! at display resolution one frame can be most of a small chip's free memory.
+//! An output that takes the frame in bands ([`StripHandover`]) gets a copy of
+//! one band at a time, never of the whole frame.
 //!
 //! The slot holds a trait object whose code lives in the image that filled it.
-//! Only a statically linked build may fill it: a development host reloads a
+//! Only a statically linked build may fill it. A development host reloads a
 //! project's image, and an output left in the slot would then point at code
 //! that is no longer the project's.
 //!
 //! The output sits behind a [`Mutex`] because a world resource must be `Sync`
-//! and a display driver usually is not. Nothing contends for the lock: the
-//! frontend presents from the frame loop's one thread.
+//! and a display driver usually is not. The frame loop is the only code that
+//! takes the lock, from one thread, so it is not contended.
 //!
 //! Three things differ from one display, bus and chip to the next, so the
 //! output declares them rather than the frontend assuming them:
 //!
-//! - **The byte order** a pixel is read in ([`DisplayOutput::byte_order`]). The
-//!   frontend tells the renderer, which stores its pixels that way, so the
-//!   driver sends the frame's memory as it is instead of swapping every pixel.
+//! - **The byte order** a pixel is read in ([`DisplayOutput::byte_order`]).
+//!   The frontend tells the renderer, which stores its pixels that way, so the
+//!   driver can send the frame's memory as it is instead of swapping every
+//!   pixel.
 //! - **Whether a frame is sent while the next one is prepared.** Sending a
 //!   frame over a serial bus takes about as long as drawing it, and a bus with
 //!   DMA moves it without the processor. An output that can do that starts the
@@ -43,7 +46,8 @@
 //! - **Whether a frame can be sent in bands** ([`DisplayOutput::strip_rows`]).
 //!   A display controller that can set its row window takes the frame a band
 //!   at a time, so the display reads one band while the processor copies the
-//!   next. That is how a target with no second framebuffer still overlaps.
+//!   next. That is how a target with no second framebuffer still overlaps when
+//!   the renderer draws in bands as well.
 
 // Standard library
 use std::sync::{Mutex, PoisonError};
@@ -63,10 +67,11 @@ use crate::api::{DisplayFrame, PixelByteOrder};
 /// The frontend asks for [`Self::size`] and [`Self::byte_order`] once, before
 /// the first frame, and sets the renderer up to match. It asks
 /// [`Self::strip_rows`] once while attaching, to learn whether it can hand the
-/// frame over in bands. After every frame the renderer drew it calls
-/// [`Self::begin_present`], and before the renderer draws into the same pixels
-/// again it calls [`Self::finish_present`]. An output that sends a frame in one
-/// go implements [`Self::present`] alone; the other two then default to it.
+/// frame over in bands. After every frame the renderer drew, it calls
+/// [`Self::begin_present`]. Before the renderer draws into the same pixels
+/// again, it calls [`Self::finish_present`]. An output that sends a frame in one
+/// go implements [`Self::present`] alone: `begin_present` then calls it, and
+/// `finish_present` returns at once.
 pub trait DisplayOutput: Send + 'static {
     /// The display's resolution in pixels, as `(width, height)`.
     fn size(&self) -> (u32, u32);
@@ -83,21 +88,23 @@ pub trait DisplayOutput: Send + 'static {
     /// Shows one finished frame, and returns once the display has every pixel.
     ///
     /// `frame` is borrowed from the renderer for this call only. It holds
-    /// `size().0 * size().1` packed RGB565 pixels, row by row from the top, in
-    /// `frame.byte_order`. A display that cannot send the frame reports that
-    /// itself, and the frame loop goes on either way.
+    /// `frame.width * frame.height` packed RGB565 pixels, one row after
+    /// another, for the display rows that start at `frame.first_row`. A whole
+    /// frame starts at row zero. Each pixel is stored in `frame.byte_order`. A
+    /// display that cannot send the frame reports that itself, and the frame
+    /// loop goes on either way.
     fn present(&mut self, frame: DisplayFrame<'_>);
 
-    /// Starts showing one finished frame, and may return before the display has
+    /// Starts showing one finished frame. It may return before the display has
     /// read all of it.
     ///
-    /// An output whose bus moves a frame without the processor - SPI with
-    /// DMA, for example - queues the transfer here and returns. The frame loop
-    /// then runs the next frame while the display receives this one. The default
-    /// is [`Self::present`]: the frame is sent before the call returns.
+    /// An output whose bus moves a frame without the processor, SPI with DMA
+    /// for example, queues the transfer here and returns. The frame loop then
+    /// draws the next frame while the display receives this one. The default is
+    /// [`Self::present`], so the frame is sent before the call returns.
     ///
-    /// An output that queues waits for the transfer it started before it
-    /// begins the next one, so the caller does not have to.
+    /// An output that queues waits for the transfer it started before it begins
+    /// the next one, so the caller does not have to.
     ///
     /// # Safety
     ///
@@ -112,12 +119,12 @@ pub trait DisplayOutput: Send + 'static {
     /// band of the display.
     ///
     /// A display controller that writes a band sets its row window to that
-    /// band, and finds the rows in [`DisplayFrame::first_row`]. Returning
-    /// `Some(rows)` lets a target with no second framebuffer still send one
-    /// band while the next is copied: the frame loop copies the frame out one
-    /// band of `rows` rows at a time and starts each band's transfer while it
-    /// copies the next. The default is `None`, which means a frame is always
-    /// handed over whole.
+    /// band, and finds the rows in [`DisplayFrame::first_row`]. When the
+    /// renderer draws in bands as well, returning `Some(rows)` lets a target
+    /// with no second framebuffer send one band while the next is copied: the
+    /// frame loop copies the frame out one band of `rows` rows at a time, and
+    /// each band's transfer runs while the next band is copied. The default is
+    /// `None`, which means a frame is always handed over whole.
     fn strip_rows(&self) -> Option<u32> {
         None
     }
@@ -187,13 +194,13 @@ impl DisplayOutputSlot {
     /// caller keeps that memory allocated and unchanged until
     /// [`Self::finish_present`] has returned.
     pub unsafe fn begin_present(&self, frame: DisplayFrame<'_>) {
-        let mut display_output = self
+        let mut display_output_guard = self
             .display_output
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // SAFETY: the caller upholds this function's contract, which is the
-        // output's.
-        unsafe { display_output.begin_present(frame) };
+        // SAFETY: the caller upholds this function's contract, which is exactly
+        // the `begin_present` contract of `DisplayOutput`.
+        unsafe { display_output_guard.begin_present(frame) };
     }
 
     /// Waits until the output has read every pixel of the frame
@@ -222,8 +229,8 @@ impl Resource for DisplayOutputSlot {
         pill_engine::PlayState::Keep
     }
 
-    /// The name that gives the slot one identity across artifacts, so an output
-    /// a project inserted is still found when the frontend was compiled
+    /// The name that gives the slot the same identity in every artifact, so the
+    /// output a project inserted is still found when the frontend was compiled
     /// separately.
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::DisplayOutputSlot")
@@ -236,28 +243,29 @@ impl Resource for DisplayOutputSlot {
 
 /// How a renderer hands its frames to a display output.
 ///
-/// The renderer decides this from the profile its build carries, inside its own
-/// crate; the frontend only asks, and the profile never crosses the contract.
+/// The renderer works this out from the config its build carries, and keeps
+/// that config inside its own crate. The frontend only asks; no config value
+/// crosses this contract.
 pub struct FrameHandover {
     /// The renderer keeps a second framebuffer, so the frame it hands out is
     /// never the one the display was handed last.
     pub overlaps: bool,
     /// The renderer draws in bands, so the frontend hands over one band at a
-    /// time, to an output that takes bands ([`DisplayOutput::strip_rows`]),
-    /// instead of a whole frame.
+    /// time to an output that takes bands ([`DisplayOutput::strip_rows`]), not
+    /// a whole frame.
     pub strips: bool,
 }
 
 impl FrameHandover {
-    /// One whole frame at a time, waited for. That is what a renderer needs
-    /// when it keeps a single buffer.
+    /// Hands over one whole frame at a time and waits for it, which is what a
+    /// renderer needs when it keeps a single buffer.
     pub const SINGLE: Self = Self {
         overlaps: false,
         strips: false,
     };
 
-    /// The handover a renderer draws under. `overlaps` is set for a second
-    /// framebuffer and `strips` for a frame the display takes in bands.
+    /// The handover a renderer draws under. `overlaps` is set when it has a
+    /// second framebuffer, and `strips` when it draws in bands.
     pub const fn new(overlaps: bool, strips: bool) -> Self {
         Self { overlaps, strips }
     }
@@ -267,25 +275,24 @@ impl FrameHandover {
 // StripHandover
 // =============================================================================
 
-/// Hands a finished frame to an output in bands, so the display can read one band
+/// Hands a finished frame to an output in bands, so the display reads one band
 /// while the processor copies the next.
 ///
-/// This is for a target whose profile has no second framebuffer. Copying the
+/// This is for a target whose config has no second framebuffer. Copying the
 /// frame into two small buffers costs one pass over its pixels and saves a
-/// whole frame of RAM. The gain is that the band being sent and the band being
-/// copied are different memory: the copy of band `k + 1` runs while the display
-/// still reads band `k`, and the frame the renderer draws next is never the
+/// whole frame of RAM. The copy of band `k + 1` runs while the display still
+/// reads band `k`, and the buffer the renderer draws into next is never the
 /// memory the display is reading.
 ///
 /// A band holds as many rows as the output asked for
-/// ([`DisplayOutput::strip_rows`]). A frame whose rows do not divide evenly ends
-/// with a shorter band, and a frame that fits in one band is handed over in
-/// one.
+/// ([`DisplayOutput::strip_rows`]). A frame whose rows do not divide evenly
+/// ends with a shorter band, and a frame that fits in one band is handed over
+/// in one.
 ///
-/// A buffer is refilled only when the output says its previous band is done,
-/// which is what makes the hand-over safe for any output, whether it queues its
-/// transfers or waits in the call. The two buffers alternate, and once both
-/// have been used, every band begins by waiting for the transfer before it.
+/// The two buffers alternate. From the third band on, each band begins by
+/// waiting for the previous transfer. That is enough because an output that
+/// queues a transfer also waits for its own previous one before it starts the
+/// next, so the older buffer is always free by then.
 pub struct StripHandover {
     /// Rows per band, as the output asked for; at least one.
     band_row_count: u32,
@@ -314,7 +321,8 @@ impl StripHandover {
         self.band_row_count
     }
 
-    /// The bytes the two staging buffers hold, once they have been filled.
+    /// The bytes the two staging buffers hold now. Each one holds a band once it
+    /// has been filled.
     pub fn staging_bytes(&self) -> usize {
         self.staging_buffers
             .iter()
@@ -322,15 +330,15 @@ impl StripHandover {
             .sum()
     }
 
-    /// Copies `frame` out band by band, beginning each band's transfer once it
-    /// is copied.
+    /// Copies `frame` out band by band, and starts each band's transfer once the
+    /// band is copied.
     ///
     /// # Safety
     ///
-    /// The output may read a band after the call returns. The caller must keep
-    /// the hand-over alive, and must call
-    /// [`DisplayOutputSlot::finish_present`] before dropping it: a band is sent
-    /// straight out of a staging buffer that belongs to the hand-over.
+    /// The output may read a band after the call returns, and that band is sent
+    /// straight out of a staging buffer that belongs to the hand-over. The
+    /// caller must keep the hand-over alive, and must call
+    /// [`DisplayOutputSlot::finish_present`] before dropping it.
     pub unsafe fn present(
         &mut self,
         display_output_slot: &DisplayOutputSlot,
@@ -397,12 +405,12 @@ mod tests {
     #[test]
     fn the_slot_forwards_the_size_and_every_frame() {
         let first_pixels = Arc::new(Mutex::new(Vec::new()));
-        let output_slot = DisplayOutputSlot::new(RecordingOutput {
+        let display_output_slot = DisplayOutputSlot::new(RecordingOutput {
             first_pixels: Arc::clone(&first_pixels),
         });
-        assert_eq!(output_slot.size(), (2, 1));
+        assert_eq!(display_output_slot.size(), (2, 1));
         for first_pixel in [0x1234_u16, 0xABCD] {
-            output_slot.present(DisplayFrame {
+            display_output_slot.present(DisplayFrame {
                 width: 2,
                 height: 1,
                 pixels: &[first_pixel, 0],
@@ -416,7 +424,7 @@ mod tests {
         );
     }
 
-    /// An output that records what it was shown, band by band.
+    /// An output that records every band it is given.
     struct BandedOutput {
         /// One entry per band begun, holding its first display row, its row count
         /// and the value of its first pixel.
@@ -446,20 +454,20 @@ mod tests {
         }
     }
 
-    /// A frame handed over in bands arrives in display order, each band carrying
-    /// its own rows and the row it belongs at, with the last band short when the
-    /// frame's rows do not divide evenly.
+    /// A frame handed over in bands arrives in display order. Each band carries
+    /// its own rows and the row it belongs at, and the last band is short when
+    /// the frame's rows do not divide evenly.
     #[test]
     fn a_frame_is_handed_over_in_bands_of_the_outputs_own_size() {
         let bands = Arc::new(Mutex::new(Vec::new()));
-        let output_slot = DisplayOutputSlot::new(BandedOutput {
+        let display_output_slot = DisplayOutputSlot::new(BandedOutput {
             bands: Arc::clone(&bands),
             band_row_count: 2,
         });
-        assert_eq!(output_slot.strip_rows(), Some(2));
+        assert_eq!(display_output_slot.strip_rows(), Some(2));
 
-        // Each row starts with a different value, so a band's first pixel names
-        // its row.
+        // Each row starts with a different value, so the first pixel of a band
+        // tells which row it is.
         let pixels: Vec<u16> = [10_u16, 11, 20, 21, 30, 31, 40, 41, 50, 51].to_vec();
         let frame = DisplayFrame {
             width: 2,
@@ -471,7 +479,7 @@ mod tests {
         let mut handover = StripHandover::new(2);
         // SAFETY: `pixels` outlives the hand-over, and each band is copied into
         // the hand-over's own buffer before it is begun.
-        unsafe { handover.present(&output_slot, frame) };
+        unsafe { handover.present(&display_output_slot, frame) };
 
         assert_eq!(
             *bands.lock().unwrap_or_else(PoisonError::into_inner),
@@ -485,7 +493,7 @@ mod tests {
         );
     }
 
-    /// A band of a band is a band of the frame it came from, which is what lets
+    /// A band of a band is a band of the frame it came from. That is what lets
     /// an output take a smaller band than the one it was given.
     #[test]
     fn a_band_keeps_the_row_it_belongs_at() {
@@ -511,20 +519,20 @@ mod tests {
     }
 
     /// An output that only implements `present` reads the processor's byte
-    /// order and sends each frame whole when a frame is begun, so finishing
-    /// has nothing left to wait for.
+    /// order. It also sends each frame whole when a frame is begun, so
+    /// finishing has nothing left to wait for.
     #[test]
     fn an_output_without_a_queue_presents_when_a_frame_is_begun() {
         let first_pixels = Arc::new(Mutex::new(Vec::new()));
-        let output_slot = DisplayOutputSlot::new(RecordingOutput {
+        let display_output_slot = DisplayOutputSlot::new(RecordingOutput {
             first_pixels: Arc::clone(&first_pixels),
         });
-        assert_eq!(output_slot.byte_order(), PixelByteOrder::native());
+        assert_eq!(display_output_slot.byte_order(), PixelByteOrder::native());
 
         let pixels = [0x0F0F_u16, 0];
         // SAFETY: `pixels` outlives the call and the `finish_present` after it.
         unsafe {
-            output_slot.begin_present(DisplayFrame {
+            display_output_slot.begin_present(DisplayFrame {
                 width: 2,
                 height: 1,
                 pixels: &pixels,
@@ -537,12 +545,11 @@ mod tests {
             [0x0F0F],
             "the default begin presents before it returns"
         );
-        output_slot.finish_present();
+        display_output_slot.finish_present();
     }
 
-    /// A pixel stored in either byte order reads back as the value it was
-    /// stored from, and the high-byte-first order puts the high byte first in
-    /// memory.
+    /// A pixel stored in either byte order reads back as the same value. The
+    /// high-byte-first order also puts the high byte first in memory.
     #[test]
     fn a_stored_pixel_reads_back_in_its_byte_order() {
         let red = 0xF800_u16;

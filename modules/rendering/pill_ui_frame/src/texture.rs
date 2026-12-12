@@ -1,5 +1,6 @@
-//! The versioned texture set a UI frame carries, so a backend that was rebuilt
-//! mid-run can upload what it lacks instead of drawing nothing.
+//! The texture set a UI frame carries, with a revision number on each
+//! texture, so a backend rebuilt mid-run can upload the images it lacks
+//! instead of drawing nothing.
 //!
 //! # Responsibilities
 //!
@@ -11,27 +12,30 @@
 //!
 //! # Design
 //!
-//! The revision decides what gets uploaded. A painter remembers the revision
-//! it holds for each texture and uploads the image again only when the frame
-//! carries a different revision. The producer therefore sends a texture only
-//! when its revision changed, not every texture every frame
+//! The revision number decides what a painter uploads. A painter remembers the
+//! revision it holds for each texture and uploads the image again only when
+//! the frame carries a different revision. Apart from the resend request
+//! below, the producer sends a texture only when its revision changes, so a
+//! frame does not carry every texture every time
 //! ([`UiFrame`](crate::frame::UiFrame)).
 //!
 //! A frame's set is applied once per frame, before any surface decides whether
-//! it draws. The textures belong to the frame update, not to a surface, so a
-//! frame that draws nothing - a minimized window, a surface that may not
-//! present yet - still hands them over, and the next drawn frame has them.
-//! Applying the same set twice in one frame uploads nothing the second time,
-//! because the painter already holds those revisions. That is an optimisation,
-//! not the rule.
+//! it draws. The textures belong to the frame update, not to a surface. A frame
+//! that draws nothing, such as a minimized window or a surface that may not
+//! present yet, still hands them over. The next drawn frame has them.
 //!
-//! A painter that starts with no textures at all cannot wait for a change,
-//! because nothing has changed by then. A renderer module that was just
-//! rebuilt asks the producer to send every texture again with
-//! [`UiFrameSlot::request_texture_resend`](crate::slot::UiFrameSlot::request_texture_resend),
-//! and the producer sends its whole set again when the request number
-//! changes. Each entry carries the whole image rather than a patch, so a
-//! texture that is sent again needs no earlier data to apply.
+//! Applying the same set twice in one frame uploads nothing the second time,
+//! because the painter already holds those revisions. That saves work, but
+//! nothing should depend on it.
+//!
+//! A painter that starts with no textures cannot wait for a change: the
+//! producer sends only the images it marked as changed, and those sends have
+//! already happened. A renderer module that was just rebuilt instead asks the
+//! producer for every texture again with
+//! [`UiFrameSlot::request_texture_resend`](crate::slot::UiFrameSlot::request_texture_resend).
+//! The producer sends its whole set again when the request number changes.
+//! Every entry holds the whole image, not a patch, so a texture that is sent
+//! again needs no earlier data to apply.
 //!
 //! Every image is an [`Arc`] allocated by the code that produced it and passed
 //! over as plain data. A project reload can drop the producer while a renderer
@@ -94,7 +98,8 @@ pub struct UiTextureSet {
     /// The textures whose content changed since the producer last sent them,
     /// one entry per texture. Empty when nothing changed.
     pub textures: Vec<UiTexture>,
-    /// Textures the producer no longer uses. A backend drops them.
+    /// The ids of the textures the producer no longer uses. A backend frees
+    /// them.
     pub frees: Vec<TextureId>,
 }
 
@@ -109,7 +114,8 @@ impl UiTextureSet {
         self.textures.is_empty() && self.frees.is_empty()
     }
 
-    /// Forget the previous frame's set, keeping the allocations.
+    /// Clears the previous frame's textures and frees, keeping the memory they
+    /// allocated.
     pub fn clear(&mut self) {
         self.textures.clear();
         self.frees.clear();
@@ -117,9 +123,10 @@ impl UiTextureSet {
 
     /// Adds the whole image of `id` at `revision`.
     ///
-    /// `pixels` is straight-alpha sRGB RGBA8 and exactly `width * height * 4`
-    /// bytes. Any other length is a producer bug that the backend cannot
-    /// upload, so it is refused here rather than when a frame is drawn.
+    /// `width` and `height` are in texels. `pixels` is straight-alpha sRGB
+    /// RGBA8 and exactly `width * height * 4` bytes. A producer that passes any
+    /// other length has a bug. The backend cannot upload such an image, so the
+    /// call panics here instead of failing later while a frame is drawn.
     ///
     /// # Panics
     ///
