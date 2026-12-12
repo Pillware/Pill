@@ -43,7 +43,7 @@ pub use pill_renderer_api::frame::{CullMode, MaterialParameter, PassKind, PassTa
 // Current crate
 pub use image_decode::{decode_image, decode_rgba8, DecodedImage};
 pub use material::{
-    neutral_material_parameters, new_material_parameters, Material, MaterialBuilder,
+    identity_material_parameters, new_material_parameters, Material, MaterialBuilder,
     MaterialDocument, MaterialTexture, DEFAULT_MATERIAL_PATH,
 };
 pub use mesh::{Mesh, MeshImportSettings, MeshVertex};
@@ -52,7 +52,7 @@ pub use render_pass::RenderPassDocument;
 pub use rendering_pipeline::{
     PipelinePass, PipelinePassDocument, RenderingPipeline, RenderingPipelineDocument,
 };
-pub use shader::{slots_by_name, SlotName};
+pub use shader::{slots_by_name, NamedSlot};
 pub use shader::{
     Shader, ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
     ShaderTextureKind, ShaderTextureSlot,
@@ -60,7 +60,7 @@ pub use shader::{
 pub use texture::{
     cube_face_direction, equirect_footprint, equirect_uv, load_shipped_texture,
     project_equirect_to_cubemap, EquirectFootprint, Texture, TextureImportSettings,
-    TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE, DEFAULT_NORMAL_TEXTURE,
+    TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_NORMAL_TEXTURE_PATH,
 };
 
 // =============================================================================
@@ -88,7 +88,7 @@ mod tests {
     /// for a type, so the exact strings are asserted here.
     #[test]
     fn the_asset_types_keep_their_pinned_shared_names() {
-        let shared_names = [
+        let shared_asset_type_names = [
             Mesh::shared_name(),
             Texture::shared_name(),
             Shader::shared_name(),
@@ -97,7 +97,7 @@ mod tests {
             RenderingPipeline::shared_name(),
         ];
         assert_eq!(
-            shared_names,
+            shared_asset_type_names,
             [
                 Some("pill_rendering::Mesh"),
                 Some("pill_rendering::Texture"),
@@ -161,11 +161,13 @@ mod tests {
                 RenderingPipeline::shared_name(),
             ),
         ] {
-            let name = name.expect("every renderer asset pins a name");
+            let pinned_name = name.expect("every renderer asset pins a name");
             assert_eq!(
                 identity,
-                Some(pill_engine::component::shared_component_identity(name)),
-                "`{name}`"
+                Some(pill_engine::component::shared_component_identity(
+                    pinned_name
+                )),
+                "`{pinned_name}`"
             );
         }
     }

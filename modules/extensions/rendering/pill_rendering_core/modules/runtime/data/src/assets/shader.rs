@@ -185,25 +185,25 @@ impl ShaderTextureSlot {
 }
 
 // =============================================================================
-// SlotName
+// NamedSlot
 // =============================================================================
 
 /// A slot that carries the name its source binds it under.
 ///
 /// Both slot kinds are keyed by this name, so [`slots_by_name`] accepts either
 /// of them.
-pub trait SlotName {
+pub trait NamedSlot {
     /// The name the source binds the slot under.
     fn slot_name(&self) -> &str;
 }
 
-impl SlotName for ShaderParameterSlot {
+impl NamedSlot for ShaderParameterSlot {
     fn slot_name(&self) -> &str {
         &self.name
     }
 }
 
-impl SlotName for ShaderTextureSlot {
+impl NamedSlot for ShaderTextureSlot {
     fn slot_name(&self) -> &str {
         &self.name
     }
@@ -384,11 +384,11 @@ impl ShaderBuilder {
 
         // Step 2: Key the slots by name, so a repeated name is reported before
         // the stages are read.
-        let name = self.name;
-        let parameter_slots = slots_by_name(&name, "parameter", self.parameter_slots);
-        let texture_slots = slots_by_name(&name, "texture", self.texture_slots);
+        let shader_name = self.name;
+        let parameter_slots = slots_by_name(&shader_name, "parameter", self.parameter_slots);
+        let texture_slots = slots_by_name(&shader_name, "texture", self.texture_slots);
         Ok(Shader {
-            name,
+            name: shader_name,
             vertex_wgsl: vertex_source.load_string()?,
             fragment_wgsl: fragment_source.load_string()?,
             parameter_slots,
@@ -449,7 +449,7 @@ impl ImportedAsset for Shader {
         }
         // Step 2: Build from the WGSL cooked beside this source and the vertex
         // stage the meta names. The HLSL bytes themselves are not read.
-        let fragment_path = cooked_wgsl_beside(name)?;
+        let fragment_path = cooked_wgsl_path_beside_source(name)?;
         Shader::new(name.to_owned())
             .with_vertex_source(AssetLoader::Path(settings.vertex.clone().into()))
             .with_fragment_source(AssetLoader::Path(fragment_path))
@@ -476,11 +476,11 @@ impl ImportedAsset for Shader {
 /// names the one that was dropped. Keeping both would give the uniform buffer
 /// more slots than the shader declares.
 ///
-/// `declared` is the slot kind word that warning uses: "parameter" or
+/// `declared_slot_kind` is the slot kind word that warning uses: "parameter" or
 /// "texture".
-pub fn slots_by_name<S: SlotName>(
+pub fn slots_by_name<S: NamedSlot>(
     shader_name: &str,
-    declared: &'static str,
+    declared_slot_kind: &'static str,
     slots: impl IntoIterator<Item = S>,
 ) -> IndexMap<String, S> {
     let mut keyed_slots = IndexMap::new();
@@ -488,7 +488,7 @@ pub fn slots_by_name<S: SlotName>(
         if keyed_slots.contains_key(slot.slot_name()) {
             pill_core::warn!(
                 target: telemetry_target::RENDERING,
-                "shader `{shader_name}` declares {declared} slot `{}` twice; the later declaration is ignored",
+                "shader `{shader_name}` declares {declared_slot_kind} slot `{}` twice; the later declaration is ignored",
                 slot.slot_name()
             );
             continue;
@@ -507,16 +507,16 @@ pub fn slots_by_name<S: SlotName>(
 ///
 /// Returns [`AssetLoadError::Decode`] when the source names no file, so there
 /// is nothing to cook beside.
-fn cooked_wgsl_beside(source_path: &str) -> AssetLoadResult<PathBuf> {
+fn cooked_wgsl_path_beside_source(source_path: &str) -> AssetLoadResult<PathBuf> {
     let source_file_path = Path::new(source_path);
-    let cooked_path = source_file_path.with_extension("wgsl");
-    if cooked_path.file_name().is_none() {
+    let cooked_wgsl_path = source_file_path.with_extension("wgsl");
+    if cooked_wgsl_path.file_name().is_none() {
         return Err(AssetLoadError::Decode {
             label: source_path.to_owned(),
             detail: "it names no file to cook".to_owned(),
         });
     }
-    Ok(cooked_path)
+    Ok(cooked_wgsl_path)
 }
 
 // =============================================================================

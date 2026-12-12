@@ -226,18 +226,18 @@ impl Mesh {
         for model in models {
             let model_mesh = model.mesh;
             let first_vertex_index = vertices.len() as u32;
-            for index in 0..model_mesh.positions.len() / 3 {
+            for vertex_index in 0..model_mesh.positions.len() / 3 {
                 let position = [
-                    model_mesh.positions[index * 3],
-                    model_mesh.positions[index * 3 + 1],
-                    model_mesh.positions[index * 3 + 2],
+                    model_mesh.positions[vertex_index * 3],
+                    model_mesh.positions[vertex_index * 3 + 1],
+                    model_mesh.positions[vertex_index * 3 + 2],
                 ];
-                let texture_coordinates = if model_mesh.texcoords.len() >= index * 2 + 2 {
+                let texture_coordinates = if model_mesh.texcoords.len() >= vertex_index * 2 + 2 {
                     // A file counts V upward from the bottom edge, but the
                     // renderer samples from the top.
-                    let v_coordinate = model_mesh.texcoords[index * 2 + 1];
+                    let v_coordinate = model_mesh.texcoords[vertex_index * 2 + 1];
                     [
-                        model_mesh.texcoords[index * 2],
+                        model_mesh.texcoords[vertex_index * 2],
                         if import_settings.flip_v {
                             1.0 - v_coordinate
                         } else {
@@ -247,11 +247,11 @@ impl Mesh {
                 } else {
                     [0.0; 2]
                 };
-                let normal = if model_mesh.normals.len() >= index * 3 + 3 {
+                let normal = if model_mesh.normals.len() >= vertex_index * 3 + 3 {
                     [
-                        model_mesh.normals[index * 3],
-                        model_mesh.normals[index * 3 + 1],
-                        model_mesh.normals[index * 3 + 2],
+                        model_mesh.normals[vertex_index * 3],
+                        model_mesh.normals[vertex_index * 3 + 1],
+                        model_mesh.normals[vertex_index * 3 + 2],
                     ]
                 } else {
                     [0.0, 1.0, 0.0]
@@ -268,7 +268,7 @@ impl Mesh {
                 model_mesh
                     .indices
                     .into_iter()
-                    .map(|index| first_vertex_index + index),
+                    .map(|vertex_index| first_vertex_index + vertex_index),
             );
         }
 
@@ -296,9 +296,9 @@ impl ImportedAsset for Mesh {
     fn import(
         name: &str,
         source_bytes: &[u8],
-        settings: &MeshImportSettings,
+        import_settings: &MeshImportSettings,
     ) -> AssetLoadResult<Self> {
-        Self::decode_obj(name.to_owned(), source_bytes, settings)
+        Self::decode_obj(name.to_owned(), source_bytes, import_settings)
     }
 }
 
@@ -343,32 +343,36 @@ impl Default for MeshImportSettings {
 fn calculate_tangent_space(vertices: &mut [MeshVertex], indices: &[u32]) {
     // Step 1: add each triangle's tangent and bitangent to its three corners.
     for triangle in indices.as_chunks::<3>().0 {
-        let [a, b, c] = [
+        let [first_corner_index, second_corner_index, third_corner_index] = [
             triangle[0] as usize,
             triangle[1] as usize,
             triangle[2] as usize,
         ];
-        let p0 = glam::Vec3::from(vertices[a].position);
-        let p1 = glam::Vec3::from(vertices[b].position);
-        let p2 = glam::Vec3::from(vertices[c].position);
-        let uv0 = glam::Vec2::from(vertices[a].texture_coordinates);
-        let uv1 = glam::Vec2::from(vertices[b].texture_coordinates);
-        let uv2 = glam::Vec2::from(vertices[c].texture_coordinates);
-        let edge1 = p1 - p0;
-        let edge2 = p2 - p0;
-        let delta1 = uv1 - uv0;
-        let delta2 = uv2 - uv0;
-        let determinant = delta1.x * delta2.y - delta1.y * delta2.x;
+        let first_position = glam::Vec3::from(vertices[first_corner_index].position);
+        let second_position = glam::Vec3::from(vertices[second_corner_index].position);
+        let third_position = glam::Vec3::from(vertices[third_corner_index].position);
+        let first_uv = glam::Vec2::from(vertices[first_corner_index].texture_coordinates);
+        let second_uv = glam::Vec2::from(vertices[second_corner_index].texture_coordinates);
+        let third_uv = glam::Vec2::from(vertices[third_corner_index].texture_coordinates);
+        let first_edge = second_position - first_position;
+        let second_edge = third_position - first_position;
+        let first_uv_delta = second_uv - first_uv;
+        let second_uv_delta = third_uv - first_uv;
+        let determinant =
+            first_uv_delta.x * second_uv_delta.y - first_uv_delta.y * second_uv_delta.x;
         if determinant.abs() < 1.0e-8 {
             continue;
         }
         let determinant_reciprocal = determinant.recip();
-        let tangent = (edge1 * delta2.y - edge2 * delta1.y) * determinant_reciprocal;
-        let bitangent = (edge2 * delta1.x - edge1 * delta2.x) * determinant_reciprocal;
-        for index in [a, b, c] {
-            vertices[index].tangent = (glam::Vec3::from(vertices[index].tangent) + tangent).into();
-            vertices[index].bitangent =
-                (glam::Vec3::from(vertices[index].bitangent) + bitangent).into();
+        let triangle_tangent = (first_edge * second_uv_delta.y - second_edge * first_uv_delta.y)
+            * determinant_reciprocal;
+        let triangle_bitangent = (second_edge * first_uv_delta.x - first_edge * second_uv_delta.x)
+            * determinant_reciprocal;
+        for vertex_index in [first_corner_index, second_corner_index, third_corner_index] {
+            vertices[vertex_index].tangent =
+                (glam::Vec3::from(vertices[vertex_index].tangent) + triangle_tangent).into();
+            vertices[vertex_index].bitangent =
+                (glam::Vec3::from(vertices[vertex_index].bitangent) + triangle_bitangent).into();
         }
     }
     // Step 2: normalize each vertex's pair, using an axis when a vertex got no

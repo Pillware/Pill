@@ -179,7 +179,7 @@ fn sky_material(
     texture: Handle<Texture>,
     skybox: &SkyboxComponent,
 ) -> Material {
-    let mut parameters = skybox::default_parameters();
+    let mut parameters = skybox::default_sky_material_parameters();
     parameters.insert(
         "skybox_tint".to_owned(),
         MaterialParameter::Color(skybox.tint),

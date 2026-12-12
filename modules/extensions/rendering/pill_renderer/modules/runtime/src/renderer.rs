@@ -1864,7 +1864,7 @@ impl State {
         // stand-in and the shaders keep the flat ambient term.
         let sky = frame.sky.and_then(|view| {
             self.sky_panoramas.get(&view.texture.0).map(|panorama| {
-                let block = SkyBlock::of(
+                let block = SkyBlock::with_sky_panorama(
                     panorama.size(),
                     view.exposure,
                     view.tint,

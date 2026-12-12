@@ -116,16 +116,16 @@ mod tests {
         let material_slot = SlotIdentity::new(5, 6);
         let mesh_slot = SlotIdentity::new(7, 8);
 
-        let key = compose_draw_key(0, shader_slot, material_slot, mesh_slot);
+        let draw_key = compose_draw_key(0, shader_slot, material_slot, mesh_slot);
 
-        assert_eq!(key >> 56, u64::from(u8::MAX), "no rendering order");
-        assert_eq!((key >> 48) & 0xFF, 3, "the shader's index");
-        assert_eq!((key >> 40) & 0xFF, 4, "the shader's version");
-        assert_eq!((key >> 32) & 0xFF, 5, "the material's index");
-        assert_eq!((key >> 24) & 0xFF, 6, "the material's version");
-        assert_eq!((key >> 16) & 0xFF, 7, "the mesh's index");
-        assert_eq!((key >> 8) & 0xFF, 8, "the mesh's version");
-        assert_eq!(key & 0xFF, 0, "the lowest byte is unused");
+        assert_eq!(draw_key >> 56, u64::from(u8::MAX), "no rendering order");
+        assert_eq!((draw_key >> 48) & 0xFF, 3, "the shader's index");
+        assert_eq!((draw_key >> 40) & 0xFF, 4, "the shader's version");
+        assert_eq!((draw_key >> 32) & 0xFF, 5, "the material's index");
+        assert_eq!((draw_key >> 24) & 0xFF, 6, "the material's version");
+        assert_eq!((draw_key >> 16) & 0xFF, 7, "the mesh's index");
+        assert_eq!((draw_key >> 8) & 0xFF, 8, "the mesh's version");
+        assert_eq!(draw_key & 0xFF, 0, "the lowest byte is unused");
     }
 
     /// A slot version above 255 keeps only its low byte, which is why a draw

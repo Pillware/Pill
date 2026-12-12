@@ -46,7 +46,7 @@ const RESOURCES_DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/res");
 /// The store checks each one while the root is declared, so a missing file is
 /// reported by name instead of surfacing later as a shader that will not
 /// import.
-const REQUIRED_FILES: &[&str] = &[
+const REQUIRED_RESOURCE_FILES: &[&str] = &[
     "shaders/common_shaders/default_vertex.hlsl",
     "shaders/common_shaders/include/common.hlsl",
     "shaders/common_shaders/include/lit_common.hlsl",
@@ -254,7 +254,7 @@ pub fn declare_crate_roots() {
         pill_engine::asset_store::declare_module_root_hiding(
             MODULE_NAME,
             resources_directory,
-            REQUIRED_FILES,
+            REQUIRED_RESOURCE_FILES,
             &[COOKED_STAGE_EXTENSION],
         );
     }
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn every_required_file_exists() {
         let resources_directory = resources_directory();
-        for relative_path in REQUIRED_FILES {
+        for relative_path in REQUIRED_RESOURCE_FILES {
             assert!(
                 resources_directory.join(relative_path).is_file(),
                 "{relative_path} is missing"

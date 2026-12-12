@@ -53,15 +53,15 @@ pub const BOUND_ROLES: [(Role, RoleSlot); 2] = [
     (
         Role::ShadowVisibility,
         RoleSlot {
-            parameters: 1,
-            value: 2,
+            parameters_binding: 1,
+            value_binding: 2,
         },
     ),
     (
         Role::ReflectionColour,
         RoleSlot {
-            parameters: 3,
-            value: 4,
+            parameters_binding: 3,
+            value_binding: 4,
         },
     ),
 ];
@@ -74,9 +74,9 @@ pub const BOUND_ROLES: [(Role, RoleSlot); 2] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoleSlot {
     /// The uniform block saying whether the provider ran, and at what size.
-    pub parameters: u32,
+    pub parameters_binding: u32,
     /// The buffer the shader reads: the provider's value, or its stand-in.
-    pub value: u32,
+    pub value_binding: u32,
 }
 
 // =============================================================================
@@ -87,8 +87,8 @@ pub struct RoleSlot {
 pub fn slot(role: Role) -> Option<RoleSlot> {
     BOUND_ROLES
         .iter()
-        .find(|(bound, _)| *bound == role)
-        .map(|(_, slot)| *slot)
+        .find(|(bound_role, _)| *bound_role == role)
+        .map(|(_, role_slot)| *role_slot)
 }
 
 /// Every role the camera bind group carries, in binding order.
@@ -111,7 +111,7 @@ pub enum RoleFill {
     /// No provider filled the role, so the provider is off for this view.
     StandIn,
     /// A provider filled the role at this size.
-    Value { width: u32, height: u32 },
+    Filled { width: u32, height: u32 },
 }
 
 impl RoleFill {
@@ -119,7 +119,7 @@ impl RoleFill {
     /// provider filled the role.
     pub fn from_size(size: Option<(u32, u32)>) -> Self {
         match size {
-            Some((width, height)) => RoleFill::Value {
+            Some((width, height)) => RoleFill::Filled {
                 width: width.max(1),
                 height: height.max(1),
             },
@@ -130,14 +130,14 @@ impl RoleFill {
     /// Whether a provider filled the role, which is what its parameter block's
     /// enabled flag carries.
     pub fn is_filled(self) -> bool {
-        matches!(self, RoleFill::Value { .. })
+        matches!(self, RoleFill::Filled { .. })
     }
 
     /// The size to report to the shaders; a stand-in reports the single value
     /// it binds.
     pub fn size(self) -> (u32, u32) {
         match self {
-            RoleFill::Value { width, height } => (width, height),
+            RoleFill::Filled { width, height } => (width, height),
             RoleFill::StandIn => (1, 1),
         }
     }
@@ -159,29 +159,33 @@ mod tests {
         assert_eq!(
             slot(Role::ShadowVisibility),
             Some(RoleSlot {
-                parameters: 1,
-                value: 2
+                parameters_binding: 1,
+                value_binding: 2
             })
         );
         assert_eq!(
             slot(Role::ReflectionColour),
             Some(RoleSlot {
-                parameters: 3,
-                value: 4
+                parameters_binding: 3,
+                value_binding: 4
             })
         );
 
-        let mut claimed: Vec<u32> = vec![CAMERA_VALUES_BINDING];
+        let mut claimed_bindings: Vec<u32> = vec![CAMERA_VALUES_BINDING];
         for (_, slot) in bound_roles() {
-            claimed.push(slot.parameters);
-            claimed.push(slot.value);
+            claimed_bindings.push(slot.parameters_binding);
+            claimed_bindings.push(slot.value_binding);
         }
-        claimed.push(SKY_PARAMETERS_BINDING);
-        claimed.push(SKY_TEXELS_BINDING);
-        let mut sorted = claimed.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), claimed.len(), "a binding is claimed twice");
+        claimed_bindings.push(SKY_PARAMETERS_BINDING);
+        claimed_bindings.push(SKY_TEXELS_BINDING);
+        let mut sorted_bindings = claimed_bindings.clone();
+        sorted_bindings.sort_unstable();
+        sorted_bindings.dedup();
+        assert_eq!(
+            sorted_bindings.len(),
+            claimed_bindings.len(),
+            "a binding is claimed twice"
+        );
     }
 
     /// A role with no row is one no shader reads, and asking for it says so
@@ -197,16 +201,16 @@ mod tests {
     /// the size the shaders index with, never a zero one.
     #[test]
     fn a_fill_is_off_with_no_provider_and_sized_with_one() {
-        let unfilled = RoleFill::from_size(None);
-        assert!(!unfilled.is_filled());
-        assert_eq!(unfilled.size(), (1, 1));
+        let fill_without_provider = RoleFill::from_size(None);
+        assert!(!fill_without_provider.is_filled());
+        assert_eq!(fill_without_provider.size(), (1, 1));
 
-        let filled = RoleFill::from_size(Some((320, 180)));
-        assert!(filled.is_filled());
-        assert_eq!(filled.size(), (320, 180));
+        let fill_with_provider = RoleFill::from_size(Some((320, 180)));
+        assert!(fill_with_provider.is_filled());
+        assert_eq!(fill_with_provider.size(), (320, 180));
 
-        let empty = RoleFill::from_size(Some((0, 0)));
-        assert!(empty.is_filled());
-        assert_eq!(empty.size(), (1, 1));
+        let fill_with_zero_size = RoleFill::from_size(Some((0, 0)));
+        assert!(fill_with_zero_size.is_filled());
+        assert_eq!(fill_with_zero_size.size(), (1, 1));
     }
 }

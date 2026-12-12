@@ -181,7 +181,7 @@ impl EngineParameters {
         self.lights_data = *lights;
         self.lights_data.write_bytes(&mut self.light_block_bytes);
         queue.write_buffer(&self.lights_uniform_buffer, 0, &self.light_block_bytes);
-        self.fog_data = FogParametersData::of(fog_color, fog_density);
+        self.fog_data = FogParametersData::with_color_and_density(fog_color, fog_density);
         queue.write_buffer(
             &self.fog_uniform_buffer,
             0,

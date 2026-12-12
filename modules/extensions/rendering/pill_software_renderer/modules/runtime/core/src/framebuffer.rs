@@ -56,8 +56,8 @@ use std::sync::OnceLock;
 // External crates
 use pill_renderer_api::{PixelByteOrder, RendererError};
 use pill_rendering::color_space::{
-    linear_to_srgb_table, srgb_to_linear, srgb_to_linear_table, SRGB_ENCODE_STEPS,
-    SRGB_FIVE_BIT_STEPS, SRGB_SIX_BIT_STEPS,
+    linear_to_srgb_table, srgb_to_linear, srgb_to_linear_table, SRGB_ENCODE_STEP_COUNT,
+    SRGB_FIVE_BIT_STEP_COUNT, SRGB_SIX_BIT_STEP_COUNT,
 };
 
 /// Bytes per pixel in the RGB565 output, one `u16`.
@@ -68,29 +68,29 @@ pub const BYTES_PER_PIXEL: usize = 2;
 // =============================================================================
 
 /// The linear value of every 5-bit sRGB code, built on first use.
-static FIVE_BIT_DECODE_TABLE: OnceLock<[f32; SRGB_FIVE_BIT_STEPS]> = OnceLock::new();
+static FIVE_BIT_DECODE_TABLE: OnceLock<[f32; SRGB_FIVE_BIT_STEP_COUNT]> = OnceLock::new();
 
 /// The linear value of every 6-bit sRGB code, built on first use.
-static SIX_BIT_DECODE_TABLE: OnceLock<[f32; SRGB_SIX_BIT_STEPS]> = OnceLock::new();
+static SIX_BIT_DECODE_TABLE: OnceLock<[f32; SRGB_SIX_BIT_STEP_COUNT]> = OnceLock::new();
 
 /// The sRGB encoding of every linear step, built on first use.
-static ENCODE_TABLE: OnceLock<[f32; SRGB_ENCODE_STEPS]> = OnceLock::new();
+static ENCODE_TABLE: OnceLock<[f32; SRGB_ENCODE_STEP_COUNT]> = OnceLock::new();
 
 /// The 5-bit decode table.
 #[inline]
-fn five_bit_decode_table() -> &'static [f32; SRGB_FIVE_BIT_STEPS] {
+fn five_bit_decode_table() -> &'static [f32; SRGB_FIVE_BIT_STEP_COUNT] {
     FIVE_BIT_DECODE_TABLE.get_or_init(srgb_to_linear_table)
 }
 
 /// The 6-bit decode table.
 #[inline]
-fn six_bit_decode_table() -> &'static [f32; SRGB_SIX_BIT_STEPS] {
+fn six_bit_decode_table() -> &'static [f32; SRGB_SIX_BIT_STEP_COUNT] {
     SIX_BIT_DECODE_TABLE.get_or_init(srgb_to_linear_table)
 }
 
 /// The encode table.
 #[inline]
-fn encode_table() -> &'static [f32; SRGB_ENCODE_STEPS] {
+fn encode_table() -> &'static [f32; SRGB_ENCODE_STEP_COUNT] {
     ENCODE_TABLE.get_or_init(linear_to_srgb_table)
 }
 
@@ -103,7 +103,7 @@ fn encode_table() -> &'static [f32; SRGB_ENCODE_STEPS] {
 /// same table, so eight bits mean the same value on the display and in a target.
 #[inline]
 pub(crate) fn encode_channel(linear_channel: f32) -> f32 {
-    let last_step = SRGB_ENCODE_STEPS - 1;
+    let last_step = SRGB_ENCODE_STEP_COUNT - 1;
     let step = (linear_channel.clamp(0.0, 1.0) * last_step as f32 + 0.5) as usize;
     encode_table()[step.min(last_step)]
 }

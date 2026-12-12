@@ -57,7 +57,7 @@ pub enum DecodedImage {
         height: u32,
     },
     /// Linear RGBA floats, as a Radiance HDR file holds them.
-    LinearF32 {
+    LinearRgbaF32 {
         /// The texels, four floats each.
         pixels: Vec<f32>,
         /// Width in texels.
@@ -71,14 +71,14 @@ impl DecodedImage {
     /// Width in texels.
     pub fn width(&self) -> u32 {
         match self {
-            Self::Rgba8 { width, .. } | Self::LinearF32 { width, .. } => *width,
+            Self::Rgba8 { width, .. } | Self::LinearRgbaF32 { width, .. } => *width,
         }
     }
 
     /// Height in texels.
     pub fn height(&self) -> u32 {
         match self {
-            Self::Rgba8 { height, .. } | Self::LinearF32 { height, .. } => *height,
+            Self::Rgba8 { height, .. } | Self::LinearRgbaF32 { height, .. } => *height,
         }
     }
 }
@@ -122,7 +122,7 @@ pub fn decode_rgba8(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
             width,
             height,
         } => Ok((pixels, width, height)),
-        DecodedImage::LinearF32 {
+        DecodedImage::LinearRgbaF32 {
             pixels,
             width,
             height,
@@ -195,13 +195,13 @@ fn decode_jpeg(bytes: &[u8]) -> Result<DecodedImage, String> {
     let pixels = decoder
         .decode()
         .map_err(|error| format!("the JPEG pixels could not be decoded: {error}"))?;
-    let image_info = decoder
+    let image_dimensions = decoder
         .info()
         .ok_or_else(|| "the JPEG declares no frame".to_string())?;
     Ok(DecodedImage::Rgba8 {
         pixels,
-        width: u32::from(image_info.width),
-        height: u32::from(image_info.height),
+        width: u32::from(image_dimensions.width),
+        height: u32::from(image_dimensions.height),
     })
 }
 
@@ -212,48 +212,48 @@ fn decode_radiance(bytes: &[u8]) -> Result<DecodedImage, String> {
     // text.
     let mut byte_offset = 0;
     loop {
-        let line_end = bytes[byte_offset..]
+        let line_end_offset = bytes[byte_offset..]
             .iter()
             .position(|byte| *byte == b'\n')
             .map(|offset| byte_offset + offset)
             .ok_or_else(|| "the Radiance header has no end".to_string())?;
-        let raw_line = &bytes[byte_offset..line_end];
+        let raw_line = &bytes[byte_offset..line_end_offset];
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        byte_offset = line_end + 1;
+        byte_offset = line_end_offset + 1;
         if line.is_empty() {
             break;
         }
     }
     // Step 2: Read the resolution line.
-    let resolution_end = bytes[byte_offset..]
+    let resolution_end_offset = bytes[byte_offset..]
         .iter()
         .position(|byte| *byte == b'\n')
         .map(|offset| byte_offset + offset)
         .ok_or_else(|| "the Radiance resolution line is missing".to_string())?;
-    let resolution_line = std::str::from_utf8(&bytes[byte_offset..resolution_end])
+    let resolution_line = std::str::from_utf8(&bytes[byte_offset..resolution_end_offset])
         .map_err(|_| "the Radiance resolution line is not text".to_string())?;
     let (width, height) = parse_radiance_resolution(resolution_line)?;
-    byte_offset = resolution_end + 1;
+    byte_offset = resolution_end_offset + 1;
     // Step 3: Read the pixels, one scanline at a time.
-    let mut rgbe = vec![[0u8; 4]; width * height];
+    let mut rgbe_pixels = vec![[0u8; 4]; width * height];
     for row in 0..height {
         byte_offset = read_radiance_scanline(
             bytes,
             byte_offset,
             width,
-            &mut rgbe[row * width..(row + 1) * width],
+            &mut rgbe_pixels[row * width..(row + 1) * width],
         )?;
     }
     // Step 4: Convert the RGBE mantissas to linear floats.
     let mut pixels = Vec::with_capacity(width * height * 4);
-    for pixel in rgbe {
-        let scale = radiance_scale(pixel[3]);
-        pixels.push(f32::from(pixel[0]) * scale);
-        pixels.push(f32::from(pixel[1]) * scale);
-        pixels.push(f32::from(pixel[2]) * scale);
+    for pixel in rgbe_pixels {
+        let exponent_scale = radiance_exponent_scale(pixel[3]);
+        pixels.push(f32::from(pixel[0]) * exponent_scale);
+        pixels.push(f32::from(pixel[1]) * exponent_scale);
+        pixels.push(f32::from(pixel[2]) * exponent_scale);
         pixels.push(1.0);
     }
-    Ok(DecodedImage::LinearF32 {
+    Ok(DecodedImage::LinearRgbaF32 {
         pixels,
         width: width as u32,
         height: height as u32,
@@ -263,7 +263,7 @@ fn decode_radiance(bytes: &[u8]) -> Result<DecodedImage, String> {
 /// Reads the `-Y height +X width` line.
 fn parse_radiance_resolution(line: &str) -> Result<(usize, usize), String> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
-    let [first_axis, first_value, second_axis, second_value] = tokens[..] else {
+    let [first_axis, height_text, second_axis, width_text] = tokens[..] else {
         return Err(format!("the Radiance resolution line is malformed: {line}"));
     };
     if first_axis != "-Y" || second_axis != "+X" {
@@ -271,12 +271,12 @@ fn parse_radiance_resolution(line: &str) -> Result<(usize, usize), String> {
             "the Radiance image is not stored top-down and left-to-right: {line}"
         ));
     }
-    let height: usize = first_value
+    let height: usize = height_text
         .parse()
-        .map_err(|_| format!("the Radiance height is not a number: {first_value}"))?;
-    let width: usize = second_value
+        .map_err(|_| format!("the Radiance height is not a number: {height_text}"))?;
+    let width: usize = width_text
         .parse()
-        .map_err(|_| format!("the Radiance width is not a number: {second_value}"))?;
+        .map_err(|_| format!("the Radiance width is not a number: {width_text}"))?;
     Ok((width, height))
 }
 
@@ -291,8 +291,9 @@ fn read_radiance_scanline(
     let mut byte_offset = start_byte_offset;
     // Step 1: A scanline of a wide image may be run-length encoded. Its first
     // four bytes say so: a `2`, a `2`, and the width.
-    let wide_enough = (RADIANCE_RLE_MINIMUM_WIDTH..=RADIANCE_RLE_MAXIMUM_WIDTH).contains(&width);
-    if wide_enough && bytes.len() >= byte_offset + 4 {
+    let in_rle_width_range =
+        (RADIANCE_RLE_MINIMUM_WIDTH..=RADIANCE_RLE_MAXIMUM_WIDTH).contains(&width);
+    if in_rle_width_range && bytes.len() >= byte_offset + 4 {
         let scanline_header = &bytes[byte_offset..byte_offset + 4];
         if scanline_header[0] == 2 && scanline_header[1] == 2 && scanline_header[2] & 0x80 == 0 {
             let declared_width =
@@ -304,11 +305,16 @@ fn read_radiance_scanline(
         }
     }
     // Step 2: Otherwise the scanline is plain RGBE pixels.
-    for slot in scanline_pixels.iter_mut() {
-        let pixel = bytes
+    for texel in scanline_pixels.iter_mut() {
+        let pixel_bytes = bytes
             .get(byte_offset..byte_offset + 4)
             .ok_or_else(|| "the Radiance pixels ended early".to_string())?;
-        *slot = [pixel[0], pixel[1], pixel[2], pixel[3]];
+        *texel = [
+            pixel_bytes[0],
+            pixel_bytes[1],
+            pixel_bytes[2],
+            pixel_bytes[3],
+        ];
         byte_offset += 4;
     }
     Ok(byte_offset)
@@ -333,19 +339,19 @@ fn read_radiance_rle_scanline(
             if count_byte > 128 {
                 // A run: the next byte repeats as many times as the run length.
                 let run_length = usize::from(count_byte - 128);
-                let run_value = *bytes
+                let run_channel_byte = *bytes
                     .get(byte_offset)
                     .ok_or_else(|| "a Radiance run ended early".to_string())?;
                 byte_offset += 1;
-                for slot in scanline_pixels.iter_mut().skip(column).take(run_length) {
-                    slot[channel] = run_value;
+                for texel in scanline_pixels.iter_mut().skip(column).take(run_length) {
+                    texel[channel] = run_channel_byte;
                 }
                 column += run_length;
             } else {
                 // Literal bytes: the count byte says how many follow.
                 let literal_count = usize::from(count_byte);
-                for slot in scanline_pixels.iter_mut().skip(column).take(literal_count) {
-                    slot[channel] = *bytes
+                for texel in scanline_pixels.iter_mut().skip(column).take(literal_count) {
+                    texel[channel] = *bytes
                         .get(byte_offset)
                         .ok_or_else(|| "a Radiance run ended early".to_string())?;
                     byte_offset += 1;
@@ -358,11 +364,11 @@ fn read_radiance_rle_scanline(
 }
 
 /// The multiplier a Radiance exponent byte means.
-fn radiance_scale(exponent: u8) -> f32 {
-    if exponent == 0 {
+fn radiance_exponent_scale(exponent_byte: u8) -> f32 {
+    if exponent_byte == 0 {
         return 0.0;
     }
-    let scaled_exponent = i32::from(exponent) - 128 - 8;
+    let scaled_exponent = i32::from(exponent_byte) - 128 - 8;
     (2.0f32).powi(scaled_exponent)
 }
 
@@ -407,11 +413,11 @@ fn float_to_rgbe(pixel: [f32; 3]) -> [u8; 4] {
         return [0, 0, 0, 0];
     }
     let exponent = largest_channel.log2().floor() as i32 + 1;
-    let scale = f32::exp2(-(exponent as f32)) * 256.0;
+    let mantissa_scale = f32::exp2(-(exponent as f32)) * 256.0;
     [
-        (pixel[0] * scale).clamp(0.0, 255.0) as u8,
-        (pixel[1] * scale).clamp(0.0, 255.0) as u8,
-        (pixel[2] * scale).clamp(0.0, 255.0) as u8,
+        (pixel[0] * mantissa_scale).clamp(0.0, 255.0) as u8,
+        (pixel[1] * mantissa_scale).clamp(0.0, 255.0) as u8,
+        (pixel[2] * mantissa_scale).clamp(0.0, 255.0) as u8,
         (exponent + 128).clamp(0, 255) as u8,
     ]
 }
@@ -458,7 +464,7 @@ mod tests {
     fn a_radiance_file_keeps_its_range() {
         let bytes = encode_radiance(&[[8.0, 0.5, 0.25], [1.0, 2.0, 4.0]], 2, 1);
         let decoded = decode_image(&bytes).expect("the Radiance file decodes");
-        let DecodedImage::LinearF32 {
+        let DecodedImage::LinearRgbaF32 {
             pixels,
             width,
             height,
@@ -501,8 +507,8 @@ mod tests {
         rle.extend_from_slice(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n");
         rle.extend_from_slice(format!("-Y 1 +X {WIDTH}\n").as_bytes());
         rle.extend_from_slice(&[2, 2, 0, WIDTH as u8]);
-        let rgbe = float_to_rgbe(pixels[0]);
-        for channel_byte in rgbe {
+        let rgbe_texel = float_to_rgbe(pixels[0]);
+        for channel_byte in rgbe_texel {
             // One literal byte, then a run of the remaining seven.
             rle.push(1);
             rle.push(channel_byte);

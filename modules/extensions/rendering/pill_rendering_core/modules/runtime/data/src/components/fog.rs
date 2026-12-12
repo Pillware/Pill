@@ -20,7 +20,7 @@
 //! editor's dropdown, the scene file and the C# mirror all read a fieldless
 //! `#[repr(u8)]` enum, and none of them can describe a variant with a payload.
 //! [`FogColor`] is the code-facing spelling of the same choice, and
-//! [`FogComponent::color`] converts between them.
+//! [`FogComponent::requested_fog_color`] converts between them.
 //!
 //! `Sky` asks for the panorama's horizon, which the renderer resolves when it
 //! builds the frame: a scene that swaps or rotates its sky keeps one
@@ -103,7 +103,7 @@ impl Default for FogComponent {
 
 impl FogComponent {
     /// The colour this fog asks for.
-    pub fn color(&self) -> FogColor {
+    pub fn requested_fog_color(&self) -> FogColor {
         match self.color_source {
             FogColorSource::Sky => FogColor::Sky,
             FogColorSource::Fixed => FogColor::Fixed(self.color),
@@ -111,8 +111,8 @@ impl FogComponent {
     }
 
     /// Sets the colour this fog asks for.
-    pub fn set_color(&mut self, color: FogColor) {
-        match color {
+    pub fn set_requested_fog_color(&mut self, fog_color: FogColor) {
+        match fog_color {
             FogColor::Sky => self.color_source = FogColorSource::Sky,
             FogColor::Fixed(rgb) => {
                 self.color_source = FogColorSource::Fixed;
@@ -149,7 +149,7 @@ mod tests {
     fn a_default_fog_draws_nothing() {
         let fog = FogComponent::default();
         assert_eq!(fog.density, 0.0);
-        assert_eq!(fog.color(), FogColor::Sky);
+        assert_eq!(fog.requested_fog_color(), FogColor::Sky);
     }
 
     /// Setting a colour fixes it, and asking for the sky again stops the
@@ -157,12 +157,12 @@ mod tests {
     #[test]
     fn the_colour_round_trips_through_the_source() {
         let mut fog = FogComponent::default();
-        fog.set_color(FogColor::Fixed([0.1, 0.2, 0.3]));
+        fog.set_requested_fog_color(FogColor::Fixed([0.1, 0.2, 0.3]));
         assert_eq!(fog.color_source, FogColorSource::Fixed);
-        assert_eq!(fog.color(), FogColor::Fixed([0.1, 0.2, 0.3]));
+        assert_eq!(fog.requested_fog_color(), FogColor::Fixed([0.1, 0.2, 0.3]));
 
-        fog.set_color(FogColor::Sky);
+        fog.set_requested_fog_color(FogColor::Sky);
         assert_eq!(fog.color_source, FogColorSource::Sky);
-        assert_eq!(fog.color(), FogColor::Sky);
+        assert_eq!(fog.requested_fog_color(), FogColor::Sky);
     }
 }

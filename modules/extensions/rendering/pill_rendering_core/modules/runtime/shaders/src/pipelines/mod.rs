@@ -86,9 +86,9 @@ pub fn all_shader_sources() -> impl Iterator<Item = &'static ShaderSourceRecord>
 /// Imports one of the engine's own shaders, or hands back the one the store
 /// already holds.
 ///
-/// `relative_path` is the `.hlsl` source, relative to this crate's `res/`. The
-/// settings come from the `.hlsl.meta` beside it. The slots, the bindings and
-/// the guid are therefore declared once, next to the source, exactly as a
+/// `shader_source_path` is the `.hlsl` source, relative to this crate's `res/`.
+/// The settings come from the `.hlsl.meta` beside it. The slots, the bindings
+/// and the guid are therefore declared once, next to the source, exactly as a
 /// project's shader declares them.
 ///
 /// # Errors
@@ -102,23 +102,23 @@ pub fn all_shader_sources() -> impl Iterator<Item = &'static ShaderSourceRecord>
 /// shader like that would be one no material file could name.
 pub fn import_shader(
     assets: &mut AssetManager,
-    relative_path: &str,
+    shader_source_path: &str,
     asset_guid: AssetGuid,
 ) -> Result<Handle<Shader>, Box<dyn std::error::Error>> {
     // Step 1: Hand back the shader when the store already holds it, so calling
     // this again adds no second copy.
-    if let Some(handle) = assets.handle_by_name::<Shader>(relative_path) {
+    if let Some(handle) = assets.handle_by_name::<Shader>(shader_source_path) {
         return Ok(handle);
     }
     // Step 2: Import the source and check the guid its meta declares.
     let imported_shader = assets.import(AssetImport::<Shader>::new(
-        relative_path,
+        shader_source_path,
         MetadataPolicy::ReadIfPresent,
     ))?;
     assert_eq!(
         imported_shader.guid,
         Some(asset_guid),
-        "`{relative_path}` must carry the guid its module declares"
+        "`{shader_source_path}` must carry the guid its module declares"
     );
     Ok(imported_shader.handle)
 }

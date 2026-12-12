@@ -98,7 +98,7 @@ impl RenderingPipeline {
     }
 
     /// Appends one pass to the chain, switched on.
-    pub fn add(&mut self, pass: Handle<RenderPass>) {
+    pub fn add_pass(&mut self, pass: Handle<RenderPass>) {
         self.passes.push(PipelinePass::new(pass));
     }
 
@@ -174,9 +174,9 @@ impl StandaloneAsset for RenderingPipeline {
             passes: document
                 .passes
                 .iter()
-                .map(|entry| PipelinePass {
-                    pass: entry.pass.resolve(assets),
-                    enabled: entry.enabled,
+                .map(|pass_document| PipelinePass {
+                    pass: pass_document.pass.resolve(assets),
+                    enabled: pass_document.enabled,
                 })
                 .collect(),
         })
@@ -207,13 +207,13 @@ mod tests {
         let second = Handle::from_raw(1, 1);
         let mut pipeline = RenderingPipeline::new().with_pass(first);
 
-        pipeline.add(second);
+        pipeline.add_pass(second);
 
         assert_eq!(
             pipeline
                 .passes
                 .iter()
-                .map(|entry| entry.pass)
+                .map(|pipeline_pass| pipeline_pass.pass)
                 .collect::<Vec<_>>(),
             vec![first, second]
         );
@@ -294,7 +294,7 @@ mod tests {
             pipeline
                 .passes
                 .iter()
-                .map(|entry| entry.pass)
+                .map(|pipeline_pass| pipeline_pass.pass)
                 .collect::<Vec<_>>(),
             vec![second, first]
         );

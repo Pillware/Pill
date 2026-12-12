@@ -65,13 +65,13 @@ pub use pill_renderer_api::{
 
 // Current crate
 pub use assets::{
-    decode_image, decode_rgba8, load_shipped_texture, neutral_material_parameters,
+    decode_image, decode_rgba8, identity_material_parameters, load_shipped_texture,
     new_material_parameters, DecodedImage, Material, MaterialBuilder, MaterialDocument,
     MaterialTexture, Mesh, MeshImportSettings, MeshVertex, PipelinePass, PipelinePassDocument,
     RenderPass, RenderPassDocument, RenderingPipeline, RenderingPipelineDocument, Shader,
     ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
     ShaderTextureKind, ShaderTextureSlot, Texture, TextureImportSettings, TexturePlacement,
-    TextureType, DEFAULT_COLOR_TEXTURE, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE,
+    TextureType, DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_MATERIAL_PATH, DEFAULT_NORMAL_TEXTURE_PATH,
 };
 pub use components::*;
 pub use rendering_manager::{AppendPipeline, RenderingManager};
@@ -206,8 +206,8 @@ pub fn declare_crate_roots() {
             resources_directory,
             &[
                 assets::DEFAULT_MATERIAL_PATH,
-                assets::DEFAULT_COLOR_TEXTURE,
-                assets::DEFAULT_NORMAL_TEXTURE,
+                assets::DEFAULT_COLOR_TEXTURE_PATH,
+                assets::DEFAULT_NORMAL_TEXTURE_PATH,
             ],
             &[],
         );
@@ -275,7 +275,7 @@ mod tests {
             "the component the renderer reads holds the new mesh"
         );
 
-        let refused = world.write_component_field(
+        let refused_write = world.write_component_field(
             entity,
             &component_name,
             "mesh",
@@ -287,10 +287,10 @@ mod tests {
         );
         assert!(
             matches!(
-                refused,
+                refused_write,
                 Err(pill_engine::component_field::ComponentFieldError::AssetTypeMismatch { .. })
             ),
-            "{refused:?}"
+            "{refused_write:?}"
         );
     }
 
@@ -344,17 +344,17 @@ f 1/1 2/2 3/3
             .remove_resource::<ImportRegistry>()
             .unwrap()
             .expect("register records the imported types");
-        let assets = world.get_resource_mut::<AssetManager>().unwrap();
+        let asset_manager = world.get_resource_mut::<AssetManager>().unwrap();
         let texture_import = import_registry
             .import(
-                assets,
+                asset_manager,
                 std::path::Path::new("pixel.png"),
                 MetadataPolicy::ReadIfPresent,
             )
             .unwrap();
         let mesh_import = import_registry
             .import(
-                assets,
+                asset_manager,
                 std::path::Path::new("triangle.obj"),
                 MetadataPolicy::ReadIfPresent,
             )
@@ -362,8 +362,8 @@ f 1/1 2/2 3/3
 
         assert_eq!(texture_import.type_name, "pill_rendering::Texture");
         assert_eq!(mesh_import.type_name, "pill_rendering::Mesh");
-        assert!(assets.get_by_name::<Texture>("pixel.png").is_some());
-        assert!(assets.get_by_name::<Mesh>("triangle.obj").is_some());
+        assert!(asset_manager.get_by_name::<Texture>("pixel.png").is_some());
+        assert!(asset_manager.get_by_name::<Mesh>("triangle.obj").is_some());
         std::fs::remove_dir_all(&asset_root_directory).unwrap();
     }
 

@@ -7,7 +7,7 @@
 //!   guids ([`install_shaders`]), so a `.material` file can name them.
 //! - Build the pass that draws a sky material behind the scene
 //!   ([`skybox_pass`]), and give the values a sky material's parameters start
-//!   from ([`default_parameters`]).
+//!   from ([`default_sky_material_parameters`]).
 //!
 //! # Design
 //!
@@ -120,16 +120,16 @@ pub const SHADER_SOURCES: &[ShaderSourceRecord] = &[
 pub fn install_shaders(
     assets: &mut AssetManager,
 ) -> Result<(Handle<Shader>, Handle<Shader>), Box<dyn std::error::Error>> {
-    let equirect =
+    let equirect_shader =
         crate::pipelines::import_shader(assets, EQUIRECT_SHADER_PATH, EQUIRECT_SHADER_GUID)?;
-    let cubemap =
+    let cubemap_shader =
         crate::pipelines::import_shader(assets, CUBEMAP_SHADER_PATH, CUBEMAP_SHADER_GUID)?;
-    Ok((equirect, cubemap))
+    Ok((equirect_shader, cubemap_shader))
 }
 
 /// Returns the neutral values of a sky material's parameters: a white tint,
 /// exposure 1, and no rotation (0 degrees).
-pub fn default_parameters() -> BTreeMap<String, MaterialParameter> {
+pub fn default_sky_material_parameters() -> BTreeMap<String, MaterialParameter> {
     BTreeMap::from([
         (
             "skybox_tint".to_owned(),
@@ -140,26 +140,26 @@ pub fn default_parameters() -> BTreeMap<String, MaterialParameter> {
     ])
 }
 
-/// Builds a skybox pass named `name` that draws `material` into `target`.
+/// Builds a skybox pass named `pass_name` that draws `material` into `target`.
 ///
-/// `order` places the pass among the geometry passes it sits behind. The pass
-/// reads the depth those passes wrote, so `target` has to be the target they
-/// wrote.
+/// `pass_order` places the pass among the geometry passes it sits behind. The
+/// pass reads the depth those passes wrote, so `target` has to be the target
+/// they wrote.
 ///
 /// A pass with no material ([`Handle::INVALID`]) cannot be drawn, so the pass
 /// starts disabled.
 pub fn skybox_pass(
-    name: impl Into<String>,
+    pass_name: impl Into<String>,
     material: Handle<Material>,
     target: PassTarget,
-    order: u8,
+    pass_order: u8,
 ) -> RenderPass {
-    RenderPass::new(name)
+    RenderPass::new(pass_name)
         .with_kind(PassKind::Skybox)
         .with_material(material)
         .with_target(target)
         .with_depth_write(false)
-        .with_order(order)
+        .with_order(pass_order)
         .with_enabled(material != Handle::INVALID)
 }
 
@@ -192,24 +192,33 @@ mod tests {
         let mut assets = AssetManager::new();
         crate::declare_crate_roots();
 
-        let first = install_shaders(&mut assets).expect("free names");
-        let second = install_shaders(&mut assets).expect("already installed");
+        let first_install_shader_handles = install_shaders(&mut assets).expect("free names");
+        let second_install_shader_handles =
+            install_shaders(&mut assets).expect("already installed");
 
-        assert_eq!(first, second);
-        assert_eq!(assets.guid_of(first.0), Some(EQUIRECT_SHADER_GUID));
-        assert_eq!(assets.guid_of(first.1), Some(CUBEMAP_SHADER_GUID));
+        assert_eq!(first_install_shader_handles, second_install_shader_handles);
+        assert_eq!(
+            assets.guid_of(first_install_shader_handles.0),
+            Some(EQUIRECT_SHADER_GUID)
+        );
+        assert_eq!(
+            assets.guid_of(first_install_shader_handles.1),
+            Some(CUBEMAP_SHADER_GUID)
+        );
     }
 
     #[test]
     fn each_shader_declares_its_sky_slot_by_type() {
         let mut assets = AssetManager::new();
         crate::declare_crate_roots();
-        let (equirect, cubemap) = install_shaders(&mut assets).expect("free names");
+        let (equirect_shader, cubemap_shader) = install_shaders(&mut assets).expect("free names");
 
-        let slot_kind = |handle| assets.get::<Shader>(handle).unwrap().texture_slots[SKY_SLOT].kind;
+        let slot_kind = |shader_handle| {
+            assets.get::<Shader>(shader_handle).unwrap().texture_slots[SKY_SLOT].kind
+        };
 
-        assert_eq!(slot_kind(equirect), ShaderTextureKind::Equirect);
-        assert_eq!(slot_kind(cubemap), ShaderTextureKind::Cubemap);
+        assert_eq!(slot_kind(equirect_shader), ShaderTextureKind::Equirect);
+        assert_eq!(slot_kind(cubemap_shader), ShaderTextureKind::Cubemap);
     }
 
     #[test]

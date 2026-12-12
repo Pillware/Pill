@@ -100,7 +100,7 @@ pub(crate) struct SkyAppearance {
 impl SkyAppearance {
     /// The block the ray generation stage reads for this sky.
     fn block(self) -> SkyBlock {
-        SkyBlock::of(
+        SkyBlock::with_sky_panorama(
             self.size,
             self.exposure,
             self.tint,

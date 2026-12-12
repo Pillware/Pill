@@ -56,21 +56,21 @@ use pill_rendering::AppendPipeline;
 /// through the renderer contract, while the producer belongs to the world this
 /// code last filled a frame from. A reload gives the image fresh statics, so
 /// the next frame logs its producer again.
-static UI_PRODUCER: AtomicU8 = AtomicU8::new(PRODUCER_UNSET);
+static LAST_UI_PRODUCER_CODE: AtomicU8 = AtomicU8::new(UI_PRODUCER_UNSET);
 
 /// Whether this renderer image has already said that a scene declares more
 /// directional lights than the light block holds.
 ///
 /// The count is a fact about the world, not about one frame, so the log states
 /// it once per image instead of on every frame.
-static IGNORED_LIGHTS_REPORTED: AtomicBool = AtomicBool::new(false);
+static IGNORED_DIRECTIONAL_LIGHTS_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// No frame has been filled since this image started.
-const PRODUCER_UNSET: u8 = 0;
+const UI_PRODUCER_UNSET: u8 = 0;
 /// The game's own UI.
-const PRODUCER_GAME: u8 = 1;
+const UI_PRODUCER_GAME: u8 = 1;
 /// No producer: the frame carries no UI.
-const PRODUCER_NONE: u8 = 2;
+const UI_PRODUCER_NONE: u8 = 2;
 
 // =============================================================================
 // Types
@@ -140,12 +140,12 @@ pub struct FrameInput<'a> {
 // Free Functions
 // =============================================================================
 
-/// Builds the key the frame uses for `handle`.
+/// Builds the key the frame uses for `asset_handle`.
 ///
 /// The asset layer packs the handle into a number; the renderer contract
 /// carries that value as an [`AssetKey`].
-pub fn frame_asset_key<T: pill_engine::Asset>(handle: Handle<T>) -> AssetKey {
-    AssetKey(asset_key(handle))
+pub fn frame_asset_key<T: pill_engine::Asset>(asset_handle: Handle<T>) -> AssetKey {
+    AssetKey(asset_key(asset_handle))
 }
 
 /// Returns the pass chain this frame should run, taken from the pipeline the
@@ -230,7 +230,7 @@ pub fn resolve_passes(
         textures.extend(
             pass.textures
                 .iter()
-                .map(|(slot, handle)| (slot.clone(), frame_asset_key(*handle))),
+                .map(|(slot, texture_handle)| (slot.clone(), frame_asset_key(*texture_handle))),
         );
 
         passes.push(ResolvedPass {
@@ -255,22 +255,23 @@ pub fn resolve_passes(
     // A pass that writes the surface has to run last, or the window shows
     // something other than what the chain produced. Checking that here, where
     // the chain changes, reports it once instead of once a frame.
-    let surface_positions: Vec<usize> = passes
+    let surface_pass_positions: Vec<usize> = passes
         .iter()
         .enumerate()
         .filter(|(_, pass)| matches!(pass.settings.target, PassTarget::Surface))
         .map(|(index, _)| index)
         .collect();
-    let surface_is_last = surface_positions.len() == 1 && surface_positions[0] + 1 == passes.len();
-    if !surface_positions.is_empty() && !surface_is_last {
+    let is_surface_pass_last =
+        surface_pass_positions.len() == 1 && surface_pass_positions[0] + 1 == passes.len();
+    if !surface_pass_positions.is_empty() && !is_surface_pass_last {
         warn!(
             target: telemetry_target::RENDERING,
-            positions = %surface_positions
+            positions = %surface_pass_positions
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", "),
-            surface_passes = surface_positions.len(),
+            surface_passes = surface_pass_positions.len(),
             "more than one surface pass, or one before the end; only the last pass's writes reach the window"
         );
     }
@@ -296,7 +297,7 @@ pub fn resolve_append_passes(
         if assets.get(append_pipeline.pipeline).is_none() {
             warn!(
                 target: telemetry_target::RENDERING,
-                owner = append_pipeline.owner.as_str(),
+                owner = append_pipeline.owner_package.as_str(),
                 "an appended pipeline no longer resolves and is left out"
             );
             continue;
@@ -322,23 +323,24 @@ pub fn resolve_append_passes(
 pub fn pick_camera(
     cameras: impl IntoIterator<Item = (u64, CameraComponent, TransformComponent)>,
 ) -> Option<(CameraComponent, TransformComponent)> {
-    let mut selected: Option<(u64, CameraComponent, TransformComponent)> = None;
+    let mut selected_camera: Option<(u64, CameraComponent, TransformComponent)> = None;
     for (entity, camera, transform) in cameras {
         if !camera.enabled {
             continue;
         }
-        let better = match &selected {
-            Some((selected_entity, selected_camera, _)) => {
-                camera.priority > selected_camera.priority
-                    || (camera.priority == selected_camera.priority && entity < *selected_entity)
+        let should_select_camera = match &selected_camera {
+            Some((selected_entity, selected_camera_component, _)) => {
+                camera.priority > selected_camera_component.priority
+                    || (camera.priority == selected_camera_component.priority
+                        && entity < *selected_entity)
             }
             None => true,
         };
-        if better {
-            selected = Some((entity, camera, transform));
+        if should_select_camera {
+            selected_camera = Some((entity, camera, transform));
         }
     }
-    selected.map(|(_, camera, transform)| (camera, transform))
+    selected_camera.map(|(_, camera, transform)| (camera, transform))
 }
 
 /// Adds one instance to `instances` for every drawable the world offers.
@@ -358,19 +360,20 @@ pub fn collect_instances(
     instances: &mut Vec<RenderInstance>,
 ) {
     let mut last_resolved_pair: Option<(Handle<Mesh>, Handle<Material>, Option<u8>)> = None;
-    for (entity, transform, renderer) in drawables {
+    for (entity, transform, mesh_renderer) in drawables {
         let rendering_order = match last_resolved_pair {
             Some((mesh, material, rendering_order))
-                if mesh == renderer.mesh && material == renderer.material =>
+                if mesh == mesh_renderer.mesh && material == mesh_renderer.material =>
             {
                 rendering_order
             }
             _ => {
                 let rendering_order = assets
-                    .get(renderer.material)
-                    .filter(|_| assets.contains(renderer.mesh))
+                    .get(mesh_renderer.material)
+                    .filter(|_| assets.contains(mesh_renderer.mesh))
                     .map(|material| material.rendering_order);
-                last_resolved_pair = Some((renderer.mesh, renderer.material, rendering_order));
+                last_resolved_pair =
+                    Some((mesh_renderer.mesh, mesh_renderer.material, rendering_order));
                 rendering_order
             }
         };
@@ -380,14 +383,14 @@ pub fn collect_instances(
         instances.push(RenderInstance {
             entity,
             transform,
-            mesh: frame_asset_key(renderer.mesh),
-            material: frame_asset_key(renderer.material),
+            mesh: frame_asset_key(mesh_renderer.mesh),
+            material: frame_asset_key(mesh_renderer.material),
             rendering_order,
         });
     }
 }
 
-/// Fills `block` from the lights the world declares.
+/// Fills `light_block` from the lights the world declares.
 ///
 /// The directional lights keep the order they arrive in, which the caller sorts
 /// by entity id, and only the first
@@ -404,25 +407,25 @@ pub fn collect_instances(
 /// Returns how many directional lights did not fit, so the caller can report
 /// that once instead of dropping them without a word.
 pub fn fill_light_block(
-    block: &mut pill_renderer_api::LightBlock,
+    light_block: &mut pill_renderer_api::LightBlock,
     directional_lights: &[(TransformComponent, DirectionalLightComponent)],
     ambient_lights: &[AmbientLightComponent],
 ) -> usize {
-    *block = pill_renderer_api::LightBlock::new();
+    *light_block = pill_renderer_api::LightBlock::new();
     let mut unplaced_light_count = 0;
     for (transform, light) in directional_lights {
-        let block_light = DirectionalLightBlock {
+        let directional_light_block = DirectionalLightBlock {
             direction: direction_toward_light(transform.rotation),
             intensity: light.intensity,
             colour: light.color,
             casts_shadows: if light.casts_shadows { 1.0 } else { 0.0 },
         };
-        if !block.push_directional(block_light) {
+        if !light_block.push_directional(directional_light_block) {
             unplaced_light_count += 1;
         }
     }
-    for light in ambient_lights {
-        block.add_ambient(light.color, light.intensity);
+    for ambient_light in ambient_lights {
+        light_block.add_ambient(ambient_light.color, ambient_light.intensity);
     }
     unplaced_light_count
 }
@@ -476,11 +479,11 @@ pub fn consumed_component_names() -> Vec<String> {
 /// has no views at all.
 pub fn update_frame(
     frame: &mut RenderFrame,
-    input: FrameInput<'_>,
+    frame_input: FrameInput<'_>,
     cameras: impl IntoIterator<Item = (Entity, CameraComponent, TransformComponent)>,
     drawables: impl IntoIterator<Item = (Entity, TransformComponent, MeshRendererComponent)>,
 ) {
-    let assets = input.assets;
+    let assets = frame_input.assets;
 
     // Step 1: Read the pipeline and resolve the chain when its inputs moved.
     // Read the pipeline every frame, because a game can set one, or switch a
@@ -491,8 +494,8 @@ pub fn update_frame(
     // whether the chain it built is still this chain.
     let chain_source = ChainSource {
         revision: assets.revision(),
-        pipeline: input.pipeline.map(frame_asset_key),
-        append_pipelines: input
+        pipeline: frame_input.pipeline.map(frame_asset_key),
+        append_pipelines: frame_input
             .append_pipelines
             .iter()
             .map(|append_pipeline| frame_asset_key(append_pipeline.pipeline))
@@ -500,8 +503,8 @@ pub fn update_frame(
     };
     if frame.chain_source.as_ref() != Some(&chain_source) {
         let _passes_zone = pill_core::profile_scope!("frame: resolve passes");
-        frame.passes = resolve_passes(assets, input.pipeline);
-        frame.append_passes = resolve_append_passes(assets, input.append_pipelines);
+        frame.passes = resolve_passes(assets, frame_input.pipeline);
+        frame.append_passes = resolve_append_passes(assets, frame_input.append_pipelines);
         frame.chain_source = Some(chain_source);
         frame.chain_generation = frame.chain_generation.wrapping_add(1);
     }
@@ -509,16 +512,16 @@ pub fn update_frame(
     // Step 2: Copy this update's values into the frame: the clock, the debug
     // geometry, the outlines, the instances and the lights.
     frame.sequence = frame.sequence.wrapping_add(1);
-    if let Some(delta_seconds) = input.delta_seconds {
+    if let Some(delta_seconds) = frame_input.delta_seconds {
         // Add the step to the frame's own clock instead of reading the world's,
         // because a shader is handed this value: it should grow by the same
         // step the game's update saw.
         frame.delta_seconds = delta_seconds;
         frame.seconds += frame.delta_seconds;
     }
-    frame.debug = input.debug;
-    frame.outlines = input.outlines;
-    frame.snapshot_requests = input.snapshot_requests;
+    frame.debug = frame_input.debug;
+    frame.outlines = frame_input.outlines;
+    frame.snapshot_requests = frame_input.snapshot_requests;
 
     let instances_zone = pill_core::profile_scope!("frame: collect instances");
     frame.instances.clear();
@@ -528,21 +531,21 @@ pub fn update_frame(
 
     if fill_light_block(
         &mut frame.lights,
-        input.directional_lights,
-        input.ambient_lights,
+        frame_input.directional_lights,
+        frame_input.ambient_lights,
     ) > 0
     {
-        note_ignored_lights();
+        report_ignored_directional_lights();
     }
     // The sky's own radiance joins that ambient term, so a scene lit by a sky
     // needs no ambient light to keep its shadows from going black.
-    if input.sky_irradiance != [0.0; 3] {
-        frame.lights.add_ambient(input.sky_irradiance, 1.0);
+    if frame_input.sky_irradiance != [0.0; 3] {
+        frame.lights.add_ambient(frame_input.sky_irradiance, 1.0);
     }
     // The same sky's image, which the ray tracing path samples by direction.
-    frame.sky = input.sky;
-    frame.fog = input.fog;
-    frame.background = input.background;
+    frame.sky = frame_input.sky;
+    frame.fog = frame_input.fog;
+    frame.background = frame_input.background;
 
     // Step 3: Choose a camera for each surface, and the surfaces the editor
     // draws on.
@@ -552,12 +555,12 @@ pub fn update_frame(
     // A binding for the primary surface chooses its camera outright. Without
     // one, the camera is picked from every enabled camera in the world;
     // [`pick_camera`] says which one wins when several are enabled.
-    let primary_binding = input.surface_cameras.and_then(|surface_cameras| {
+    let primary_surface_binding = frame_input.surface_cameras.and_then(|surface_cameras| {
         surface_cameras
             .bindings
             .get(&pill_renderer_api::SurfaceId::PRIMARY)
     });
-    let selected_camera = match primary_binding {
+    let selected_camera = match primary_surface_binding {
         Some(binding) => {
             pill_renderer_api::resolve_camera_binding(binding, world_cameras.iter().copied())
                 .map(|view| (view.camera, view.transform))
@@ -578,7 +581,7 @@ pub fn update_frame(
             pill_renderer_api::SurfaceView { camera, transform },
         );
     }
-    if let Some(surface_cameras) = input.surface_cameras {
+    if let Some(surface_cameras) = frame_input.surface_cameras {
         for (surface, binding) in &surface_cameras.bindings {
             if *surface == pill_renderer_api::SurfaceId::PRIMARY {
                 continue;
@@ -594,13 +597,13 @@ pub fn update_frame(
     // one surface is bound to a view camera. Only those view-bound surfaces draw
     // the grid, and they are the editor views listed below; a surface drawn
     // through a world camera never draws it.
-    frame.grid_cell_size = input
+    frame.grid_cell_size = frame_input
         .surface_cameras
         .and_then(pill_renderer_api::editor::frame_grid);
     // The surfaces the editor draws its own gizmo handles and selection
     // outlines on. This is the view-bound set whether the grid is on or off, so
     // switching the grid off never moves the gizmo onto the game's surface.
-    frame.editor_views = input
+    frame.editor_views = frame_input
         .surface_cameras
         .map(pill_renderer_api::editor::editor_view_surfaces)
         .unwrap_or_default();
@@ -612,14 +615,14 @@ pub fn update_frame(
     // nothing: a game that owns the UI must not have an empty frame read as "no
     // UI". A world with no producer carries no UI. The log names the producer
     // once, when it changes.
-    match input.ui {
+    match frame_input.ui {
         Some(ui) => {
             frame.ui = ui;
-            note_ui_producer(PRODUCER_GAME, "game");
+            report_ui_producer_change(UI_PRODUCER_GAME, "game");
         }
         None => {
             frame.ui.clear();
-            note_ui_producer(PRODUCER_NONE, "none");
+            report_ui_producer_change(UI_PRODUCER_NONE, "none");
         }
     }
 }
@@ -627,8 +630,8 @@ pub fn update_frame(
 /// Reports once that a scene declares more directional lights than the block
 /// holds, so the extra lights are known to be ignored rather than dropped
 /// without a word.
-fn note_ignored_lights() {
-    if !IGNORED_LIGHTS_REPORTED.swap(true, Ordering::Relaxed) {
+fn report_ignored_directional_lights() {
+    if !IGNORED_DIRECTIONAL_LIGHTS_REPORTED.swap(true, Ordering::Relaxed) {
         warn!(
             target: telemetry_target::RENDERING,
             capacity = pill_renderer_api::DIRECTIONAL_LIGHT_CAPACITY,
@@ -638,8 +641,8 @@ fn note_ignored_lights() {
 }
 
 /// Records which producer filled the frame, logging its name when that changed.
-fn note_ui_producer(producer: u8, producer_name: &str) {
-    if UI_PRODUCER.swap(producer, Ordering::Relaxed) != producer {
+fn report_ui_producer_change(producer_code: u8, producer_name: &str) {
+    if LAST_UI_PRODUCER_CODE.swap(producer_code, Ordering::Relaxed) != producer_code {
         info!(
             target: telemetry_target::UI,
             "producer={producer_name}"
@@ -680,15 +683,15 @@ mod tests {
     #[test]
     fn a_chain_entry_switched_off_is_left_out() {
         let mut assets = AssetManager::new();
-        let kept = assets
+        let kept_pass = assets
             .add_named("kept", RenderPass::new("kept"))
             .expect("a free name");
-        let left_out = assets
+        let left_out_pass = assets
             .add_named("left_out", RenderPass::new("left_out"))
             .expect("a free name");
-        let mut pipeline = RenderingPipeline::new().with_pass(kept);
+        let mut pipeline = RenderingPipeline::new().with_pass(kept_pass);
         pipeline.passes.push(PipelinePass {
-            pass: left_out,
+            pass: left_out_pass,
             enabled: false,
         });
         let pipeline_handle = assets.add_named("chain", pipeline).expect("a free name");
@@ -714,7 +717,7 @@ mod tests {
         let first = assets
             .add_named("first", RenderPass::new("first"))
             .expect("a free name");
-        let off = assets
+        let disabled_pass = assets
             .add_named("off", RenderPass::new("off").with_enabled(false))
             .expect("a free name");
         let pipeline = assets
@@ -723,7 +726,7 @@ mod tests {
                 RenderingPipeline::new()
                     .with_pass(second)
                     .with_pass(first)
-                    .with_pass(off),
+                    .with_pass(disabled_pass),
             )
             .expect("a free name");
 
@@ -909,33 +912,42 @@ mod tests {
 
     #[test]
     fn the_highest_priority_camera_is_selected() {
-        let selected = pick_camera([
+        let selected_camera = pick_camera([
             (1, camera(0, true, 60.0), TransformComponent::default()),
             (2, camera(5, true, 42.0), TransformComponent::default()),
         ]);
 
-        assert_eq!(selected.map(|(camera, _)| camera.vertical_fov), Some(42.0));
+        assert_eq!(
+            selected_camera.map(|(camera, _)| camera.vertical_fov),
+            Some(42.0)
+        );
     }
 
     #[test]
     fn equal_priorities_break_ties_by_the_lowest_entity_id() {
-        let selected = pick_camera([
+        let selected_camera = pick_camera([
             (7, camera(0, true, 60.0), TransformComponent::default()),
             (3, camera(0, true, 42.0), TransformComponent::default()),
             (5, camera(0, true, 20.0), TransformComponent::default()),
         ]);
 
-        assert_eq!(selected.map(|(camera, _)| camera.vertical_fov), Some(42.0));
+        assert_eq!(
+            selected_camera.map(|(camera, _)| camera.vertical_fov),
+            Some(42.0)
+        );
     }
 
     #[test]
     fn a_disabled_camera_is_never_selected() {
-        let selected = pick_camera([
+        let selected_camera = pick_camera([
             (1, camera(9, false, 42.0), TransformComponent::default()),
             (2, camera(0, true, 60.0), TransformComponent::default()),
         ]);
 
-        assert_eq!(selected.map(|(camera, _)| camera.vertical_fov), Some(60.0));
+        assert_eq!(
+            selected_camera.map(|(camera, _)| camera.vertical_fov),
+            Some(60.0)
+        );
         assert!(
             pick_camera([(1, camera(9, false, 42.0), TransformComponent::default())]).is_none()
         );
@@ -965,34 +977,41 @@ mod tests {
 
     #[test]
     fn a_drawable_becomes_one_instance_at_its_materials_order() {
-        let (assets, entity, renderer) = drawable_world(3);
+        let (assets, entity, mesh_renderer) = drawable_world(3);
         let transform = TransformComponent {
             translation: [1.0, 2.0, 3.0],
             ..TransformComponent::default()
         };
         let mut instances = Vec::new();
 
-        collect_instances(&assets, [(entity, transform, renderer)], &mut instances);
+        collect_instances(
+            &assets,
+            [(entity, transform, mesh_renderer)],
+            &mut instances,
+        );
 
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].entity, entity);
         assert_eq!(instances[0].transform.translation, [1.0, 2.0, 3.0]);
         assert_eq!(instances[0].rendering_order, 3);
-        assert_eq!(instances[0].mesh, frame_asset_key(renderer.mesh));
-        assert_eq!(instances[0].material, frame_asset_key(renderer.material));
+        assert_eq!(instances[0].mesh, frame_asset_key(mesh_renderer.mesh));
+        assert_eq!(
+            instances[0].material,
+            frame_asset_key(mesh_renderer.material)
+        );
     }
 
     /// A handle with no live asset behind it draws nothing: a removed mesh or
     /// material must not fail the frame.
     #[test]
     fn a_drawable_with_a_dead_handle_is_left_out() {
-        let (mut assets, entity, renderer) = drawable_world(0);
-        assets.remove(renderer.mesh);
+        let (mut assets, entity, mesh_renderer) = drawable_world(0);
+        assets.remove(mesh_renderer.mesh);
         let mut instances = Vec::new();
 
         collect_instances(
             &assets,
-            [(entity, TransformComponent::default(), renderer)],
+            [(entity, TransformComponent::default(), mesh_renderer)],
             &mut instances,
         );
 
@@ -1003,15 +1022,15 @@ mod tests {
     /// one still becomes its own instance.
     #[test]
     fn drawables_sharing_a_pair_each_become_an_instance() {
-        let (assets, entity, renderer) = drawable_world(0);
+        let (assets, entity, mesh_renderer) = drawable_world(0);
         let mut instances = Vec::new();
 
         collect_instances(
             &assets,
             [
-                (entity, TransformComponent::default(), renderer),
-                (entity, TransformComponent::default(), renderer),
-                (entity, TransformComponent::default(), renderer),
+                (entity, TransformComponent::default(), mesh_renderer),
+                (entity, TransformComponent::default(), mesh_renderer),
+                (entity, TransformComponent::default(), mesh_renderer),
             ],
             &mut instances,
         );
@@ -1150,12 +1169,12 @@ mod tests {
         }
 
         update_frame(&mut frame, frame_input(&assets), [], []);
-        let generation = frame.chain_generation;
+        let chain_generation = frame.chain_generation;
 
         update_frame(&mut frame, frame_input(&assets), [], []);
 
         assert_eq!(
-            frame.chain_generation, generation,
+            frame.chain_generation, chain_generation,
             "the same store and pipeline reuse the chain"
         );
     }
@@ -1193,12 +1212,12 @@ mod tests {
             [],
         );
 
-        let view = frame
+        let surface_view = frame
             .surface_views
             .get(&pill_renderer_api::SurfaceId::PRIMARY)
             .expect("the primary surface has a camera");
-        assert_eq!(view.camera.vertical_fov, 42.0);
-        assert_eq!(view.transform.translation, [4.0, 0.0, 0.0]);
+        assert_eq!(surface_view.camera.vertical_fov, 42.0);
+        assert_eq!(surface_view.transform.translation, [4.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -1302,7 +1321,7 @@ mod tests {
         }
     }
 
-    fn directional(intensity: f32, casts_shadows: bool) -> DirectionalLightComponent {
+    fn directional_light(intensity: f32, casts_shadows: bool) -> DirectionalLightComponent {
         DirectionalLightComponent {
             color: [1.0, 0.5, 0.25],
             intensity,
@@ -1318,15 +1337,15 @@ mod tests {
             .map(|index| {
                 (
                     light_transform([0.0, 0.0, 0.0, 1.0]),
-                    directional(index as f32, index % 2 == 0),
+                    directional_light(index as f32, index % 2 == 0),
                 )
             })
             .collect();
-        let mut block = pill_renderer_api::LightBlock::new();
+        let mut light_block = pill_renderer_api::LightBlock::new();
 
-        assert_eq!(fill_light_block(&mut block, &lights, &[]), 1);
-        assert_eq!(block.directional_count(), 4);
-        for (index, light) in block.directional.iter().enumerate() {
+        assert_eq!(fill_light_block(&mut light_block, &lights, &[]), 1);
+        assert_eq!(light_block.directional_count(), 4);
+        for (index, light) in light_block.directional.iter().enumerate() {
             assert_eq!(light.intensity, index as f32);
             assert_eq!(light.casts_shadows, if index % 2 == 0 { 1.0 } else { 0.0 });
         }
@@ -1339,15 +1358,18 @@ mod tests {
         // Turned a quarter about Y, the entity's forward axis `-Z` becomes
         // `-X`, so the light shines along `-X` and is toward `+X`.
         let rotation = glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
-        let mut block = pill_renderer_api::LightBlock::new();
+        let mut light_block = pill_renderer_api::LightBlock::new();
 
         fill_light_block(
-            &mut block,
-            &[(light_transform(rotation.to_array()), directional(1.0, true))],
+            &mut light_block,
+            &[(
+                light_transform(rotation.to_array()),
+                directional_light(1.0, true),
+            )],
             &[],
         );
 
-        let direction = block.directional[0].direction;
+        let direction = light_block.directional[0].direction;
         assert!((direction[0] - 1.0).abs() < 1e-6, "{direction:?}");
         assert!(direction[1].abs() < 1e-6, "{direction:?}");
         assert!(direction[2].abs() < 1e-6, "{direction:?}");
@@ -1357,10 +1379,10 @@ mod tests {
     /// intensity, and the block carries both sums.
     #[test]
     fn ambient_lights_are_summed() {
-        let mut block = pill_renderer_api::LightBlock::new();
+        let mut light_block = pill_renderer_api::LightBlock::new();
 
         fill_light_block(
-            &mut block,
+            &mut light_block,
             &[],
             &[
                 AmbientLightComponent {
@@ -1374,6 +1396,6 @@ mod tests {
             ],
         );
 
-        assert_eq!(block.ambient, [1.3, 0.5, 0.6, 5.0]);
+        assert_eq!(light_block.ambient, [1.3, 0.5, 0.6, 5.0]);
     }
 }

@@ -612,7 +612,11 @@ impl SoftwareRenderer {
         let mut scene = ScenePass {
             view_projection: &camera.view_projection_matrix,
             viewport,
-            camera_position: [camera.position.x, camera.position.y, camera.position.z],
+            camera_position: [
+                camera.camera_position.x,
+                camera.camera_position.y,
+                camera.camera_position.z,
+            ],
             lights: &frame.lights,
             fog: frame.fog,
             time: [
@@ -722,7 +726,11 @@ impl SoftwareRenderer {
                 .unwrap_or([0.0, 0.0]),
         };
         let draw = shaded::Draw {
-            camera_position: Vec3::new(camera.position.x, camera.position.y, camera.position.z),
+            camera_position: Vec3::new(
+                camera.camera_position.x,
+                camera.camera_position.y,
+                camera.camera_position.z,
+            ),
             view_projection: shaded::view_projection(&camera.view_projection_matrix),
             tint: Vec4::new(1.0, 1.0, 1.0, 1.0),
             specularity: 0.0,
@@ -923,7 +931,7 @@ impl PillRenderer for SoftwareRenderer {
         // the window's, because the display is what the frame is drawn into.
         let prepare_started = Instant::now();
         let mut camera = CameraParameters::new();
-        camera.update(
+        camera.update_from_components(
             &surface_view.camera,
             &surface_view.transform,
             self.display.width as f32 / self.display.height as f32,

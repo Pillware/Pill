@@ -83,7 +83,7 @@ mod tests {
         let mut world = World::new();
         register_components(&mut world);
 
-        let components = [
+        let named_component_ids = [
             (
                 "TransformComponent",
                 ComponentId::of::<TransformComponent>(),
@@ -103,7 +103,7 @@ mod tests {
             ),
             ("FogComponent", ComponentId::of::<FogComponent>()),
         ];
-        for (name, component_id) in components {
+        for (name, component_id) in named_component_ids {
             let fields = world
                 .component_field_layout(component_id)
                 .unwrap_or_else(|| panic!("{name} has no field layout after registration"));
@@ -113,24 +113,36 @@ mod tests {
         // One row per declared field, in the order the struct declares them.
         // The C# mirror is generated from these rows, so an empty layout would
         // leave it with nothing to bind by name.
-        let field_count = |component_id| {
+        let count_component_fields = |component_id| {
             world
                 .component_field_layout(component_id)
                 .map(<[_]>::len)
                 .unwrap_or(0)
         };
-        assert_eq!(field_count(ComponentId::of::<TransformComponent>()), 3);
+        assert_eq!(
+            count_component_fields(ComponentId::of::<TransformComponent>()),
+            3
+        );
         // Seven fields: the five camera fields plus `orthographic` and
         // `orthographic_height`. The declaration and the registration agree,
         // which the hash test below proves.
-        assert_eq!(field_count(ComponentId::of::<CameraComponent>()), 7);
-        assert_eq!(field_count(ComponentId::of::<MeshRendererComponent>()), 2);
         assert_eq!(
-            field_count(ComponentId::of::<DirectionalLightComponent>()),
+            count_component_fields(ComponentId::of::<CameraComponent>()),
+            7
+        );
+        assert_eq!(
+            count_component_fields(ComponentId::of::<MeshRendererComponent>()),
+            2
+        );
+        assert_eq!(
+            count_component_fields(ComponentId::of::<DirectionalLightComponent>()),
             3
         );
-        assert_eq!(field_count(ComponentId::of::<AmbientLightComponent>()), 2);
-        assert_eq!(field_count(ComponentId::of::<FogComponent>()), 3);
+        assert_eq!(
+            count_component_fields(ComponentId::of::<AmbientLightComponent>()),
+            2
+        );
+        assert_eq!(count_component_fields(ComponentId::of::<FogComponent>()), 3);
     }
 
     /// Each type declares the same schema hash its registration records. If the
@@ -142,7 +154,7 @@ mod tests {
         register_components(&mut world);
         // The registry hashes its registered descriptors with the same
         // function, so the two values are comparable.
-        let registered_schema_hash = |component_id: ComponentId| {
+        let registered_schema_hash_of_component = |component_id: ComponentId| {
             world
                 .component_field_layout(component_id)
                 .filter(|fields| !fields.is_empty())
@@ -151,27 +163,27 @@ mod tests {
 
         assert_eq!(
             TransformComponent::declared_schema_hash(),
-            registered_schema_hash(ComponentId::of::<TransformComponent>())
+            registered_schema_hash_of_component(ComponentId::of::<TransformComponent>())
         );
         assert_eq!(
             CameraComponent::declared_schema_hash(),
-            registered_schema_hash(ComponentId::of::<CameraComponent>())
+            registered_schema_hash_of_component(ComponentId::of::<CameraComponent>())
         );
         assert_eq!(
             MeshRendererComponent::declared_schema_hash(),
-            registered_schema_hash(ComponentId::of::<MeshRendererComponent>())
+            registered_schema_hash_of_component(ComponentId::of::<MeshRendererComponent>())
         );
         assert_eq!(
             DirectionalLightComponent::declared_schema_hash(),
-            registered_schema_hash(ComponentId::of::<DirectionalLightComponent>())
+            registered_schema_hash_of_component(ComponentId::of::<DirectionalLightComponent>())
         );
         assert_eq!(
             AmbientLightComponent::declared_schema_hash(),
-            registered_schema_hash(ComponentId::of::<AmbientLightComponent>())
+            registered_schema_hash_of_component(ComponentId::of::<AmbientLightComponent>())
         );
         assert_eq!(
             FogComponent::declared_schema_hash(),
-            registered_schema_hash(ComponentId::of::<FogComponent>())
+            registered_schema_hash_of_component(ComponentId::of::<FogComponent>())
         );
         assert!(TransformComponent::declared_schema_hash().is_some());
     }

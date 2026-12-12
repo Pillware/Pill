@@ -129,7 +129,7 @@ impl FogBlock {
     }
 
     /// The block a frame's resolved fog asks for.
-    pub fn of(color: [f32; 3], density: f32) -> Self {
+    pub fn with_color_and_density(color: [f32; 3], density: f32) -> Self {
         Self { color, density }
     }
 }
@@ -167,7 +167,7 @@ impl ShadowBlock {
     }
 
     /// The values of a surface whose shadows were traced into a mask.
-    pub fn traced(mask_width: u32, mask_height: u32) -> Self {
+    pub fn with_traced_mask(mask_width: u32, mask_height: u32) -> Self {
         Self {
             enabled: 1,
             mask_width,
@@ -209,7 +209,7 @@ impl ReflectionBlock {
     }
 
     /// The values of a surface whose reflections were traced into a buffer.
-    pub fn traced(width: u32, height: u32) -> Self {
+    pub fn with_traced_buffer(width: u32, height: u32) -> Self {
         Self {
             enabled: 1,
             width,
@@ -251,25 +251,33 @@ impl SkyBlock {
         Self::default()
     }
 
-    /// The values of a frame that stands in `size`'s panorama, drawn with
-    /// `exposure`, `tint` and `rotation_degrees`, whose average radiance is
+    /// The values of a frame that stands in `panorama_size`'s panorama, drawn
+    /// with `exposure`, `tint` and `rotation_degrees`, whose average radiance is
     /// `irradiance`.
     ///
     /// A panorama of no texels is read as no sky, because a shader indexing an
     /// empty buffer would read past it.
-    pub fn of(
-        size: (u32, u32),
+    pub fn with_sky_panorama(
+        panorama_size: (u32, u32),
         exposure: f32,
         tint: [f32; 3],
         rotation_degrees: f32,
         irradiance: [f32; 3],
     ) -> Self {
-        let has_panorama = size.0 > 0 && size.1 > 0;
+        let has_panorama = panorama_size.0 > 0 && panorama_size.1 > 0;
         Self {
             exposure_and_tint: [exposure, tint[0], tint[1], tint[2]],
             size_and_rotation: [
-                if has_panorama { size.0 as f32 } else { 0.0 },
-                if has_panorama { size.1 as f32 } else { 0.0 },
+                if has_panorama {
+                    panorama_size.0 as f32
+                } else {
+                    0.0
+                },
+                if has_panorama {
+                    panorama_size.1 as f32
+                } else {
+                    0.0
+                },
                 rotation_degrees,
                 if has_panorama { 1.0 } else { 0.0 },
             ],
@@ -333,13 +341,18 @@ mod tests {
     /// indexes an empty buffer.
     #[test]
     fn a_sky_block_says_whether_it_has_a_panorama() {
-        let sky = SkyBlock::of((2048, 1024), 2.0, [1.0, 0.5, 0.25], 10.0, [0.3, 0.2, 0.1]);
-        assert_eq!(sky.exposure_and_tint, [2.0, 1.0, 0.5, 0.25]);
-        assert_eq!(sky.size_and_rotation, [2048.0, 1024.0, 10.0, 1.0]);
-        assert_eq!(sky.irradiance, [0.3, 0.2, 0.1, 0.0]);
+        let sky_with_panorama =
+            SkyBlock::with_sky_panorama((2048, 1024), 2.0, [1.0, 0.5, 0.25], 10.0, [0.3, 0.2, 0.1]);
+        assert_eq!(sky_with_panorama.exposure_and_tint, [2.0, 1.0, 0.5, 0.25]);
+        assert_eq!(
+            sky_with_panorama.size_and_rotation,
+            [2048.0, 1024.0, 10.0, 1.0]
+        );
+        assert_eq!(sky_with_panorama.irradiance, [0.3, 0.2, 0.1, 0.0]);
 
-        let none = SkyBlock::of((0, 0), 4.0, [1.0, 1.0, 1.0], 90.0, [0.0; 3]);
-        assert_eq!(none.size_and_rotation[3], 0.0);
+        let sky_without_panorama =
+            SkyBlock::with_sky_panorama((0, 0), 4.0, [1.0, 1.0, 1.0], 90.0, [0.0; 3]);
+        assert_eq!(sky_without_panorama.size_and_rotation[3], 0.0);
         assert_eq!(SkyBlock::off().size_and_rotation[3], 0.0);
     }
 
@@ -351,8 +364,8 @@ mod tests {
         assert_eq!(ShadowBlock::off().mask_width, 1);
         assert_eq!(ReflectionBlock::off().enabled, 0);
         assert_eq!(ReflectionBlock::off().width, 1);
-        assert_eq!(ShadowBlock::traced(4, 2).enabled, 1);
-        assert_eq!(ReflectionBlock::traced(4, 2).width, 4);
+        assert_eq!(ShadowBlock::with_traced_mask(4, 2).enabled, 1);
+        assert_eq!(ReflectionBlock::with_traced_buffer(4, 2).width, 4);
     }
 
     /// A frame's values reach the blocks in the form the shaders read: the
@@ -360,11 +373,14 @@ mod tests {
     /// the fog unchanged in its own block.
     #[test]
     fn a_frame_fills_the_engine_and_fog_blocks() {
-        let block = EngineBlock::with_frame([640, 480], [1.0, 2.0, 3.0, 0.0]);
-        assert_eq!(block.frame_size, [640.0, 480.0, 1.0 / 640.0, 1.0 / 480.0]);
-        assert_eq!(block.time, [1.0, 2.0, 3.0, 0.0]);
+        let engine_block = EngineBlock::with_frame([640, 480], [1.0, 2.0, 3.0, 0.0]);
+        assert_eq!(
+            engine_block.frame_size,
+            [640.0, 480.0, 1.0 / 640.0, 1.0 / 480.0]
+        );
+        assert_eq!(engine_block.time, [1.0, 2.0, 3.0, 0.0]);
 
-        let fog = FogBlock::of([0.1, 0.2, 0.3], 0.5);
+        let fog = FogBlock::with_color_and_density([0.1, 0.2, 0.3], 0.5);
         assert_eq!(fog.color, [0.1, 0.2, 0.3]);
         assert_eq!(fog.density, 0.5);
         assert_eq!(FogBlock::new().density, 0.0);

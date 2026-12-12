@@ -40,7 +40,7 @@ use pill_renderer_api::editor::{
 };
 use pill_renderer_api::{AssetKey, CameraComponent, RenderInstance};
 use pill_rendering::assets::{Material, Mesh, MeshVertex};
-use pill_rendering_core::camera::{look_at_transform, projection_matrix, view_matrix};
+use pill_rendering_core::camera::{look_at_transform, perspective_matrix, view_matrix};
 use pill_rendering_core::frame::frame_asset_key;
 
 // =============================================================================
@@ -210,7 +210,7 @@ pub fn preview_material_key(assets: &AssetManager) -> AssetKey {
 /// Returns the camera a framing's snapshot draws through, with the matrices a
 /// renderer reads.
 pub fn snapshot_camera(framing: &PreviewFraming) -> SnapshotCamera {
-    let view_projection = projection_matrix(
+    let view_projection = perspective_matrix(
         framing.camera.vertical_fov,
         framing.camera.near,
         framing.camera.far,

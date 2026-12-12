@@ -40,12 +40,12 @@ use crate::RenderingPipeline;
 // AppendPipeline
 // =============================================================================
 
-/// One owner's pipeline, appended after a surface's chain.
+/// One package's pipeline, appended after a surface's chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendPipeline {
     /// The package that appended it; the same package's next call replaces this
     /// entry.
-    pub owner: String,
+    pub owner_package: String,
     /// The pipeline to run.
     pub pipeline: Handle<RenderingPipeline>,
     /// The surfaces its passes run on.
@@ -137,22 +137,22 @@ impl RenderingManager {
 
     /// Appends `pipeline` after the chain of the surfaces `surfaces` names.
     ///
-    /// The entry belongs to `owner` - the package that asked for it - so a
-    /// second call from the same owner replaces the first instead of stacking a
-    /// second copy. `order` places it among the other owners' appended
-    /// pipelines: the higher the number, the later it runs. It is not mirrored
-    /// to C#, because a managed host has no asset handle to pass.
+    /// The entry belongs to `owner_package` - the package that asked for it -
+    /// so a second call from the same package replaces the first instead of
+    /// stacking a second copy. `order` places it among the other packages'
+    /// appended pipelines: the higher the number, the later it runs. It is not
+    /// mirrored to C#, because a managed host has no asset handle to pass.
     pub fn set_append_pipeline(
         &mut self,
-        owner: &str,
+        owner_package: &str,
         pipeline: Handle<RenderingPipeline>,
         surfaces: PassSurfaces,
         order: i32,
     ) {
         self.append_pipelines.insert(
-            owner.to_owned(),
+            owner_package.to_owned(),
             AppendPipeline {
-                owner: owner.to_owned(),
+                owner_package: owner_package.to_owned(),
                 pipeline,
                 surfaces,
                 order,
@@ -160,23 +160,24 @@ impl RenderingManager {
         );
     }
 
-    /// Drops the pipeline `owner` appended, when it appended one.
+    /// Drops the pipeline `owner_package` appended, when it appended one.
     ///
-    /// An owner that stops appending clears its entry when it registers, and
+    /// A package that stops appending clears its entry when it registers, and
     /// registration runs again on every generation. A reload therefore never
     /// leaves a pass pointing at an asset the new image no longer holds.
-    pub fn clear_append_pipeline(&mut self, owner: &str) {
-        self.append_pipelines.remove(owner);
+    pub fn clear_append_pipeline(&mut self, owner_package: &str) {
+        self.append_pipelines.remove(owner_package);
     }
 
-    /// The appended pipelines, in the order they run: by `order`, then by owner
-    /// name, so two owners with the same number always run in the same order.
+    /// The appended pipelines, in the order they run: by `order`, then by
+    /// package name, so two packages with the same number always run in the
+    /// same order.
     pub fn append_pipelines(&self) -> impl Iterator<Item = &AppendPipeline> {
         let mut ordered_pipelines: Vec<&AppendPipeline> = self.append_pipelines.values().collect();
         ordered_pipelines.sort_by(|left, right| {
             left.order
                 .cmp(&right.order)
-                .then_with(|| left.owner.cmp(&right.owner))
+                .then_with(|| left.owner_package.cmp(&right.owner_package))
         });
         ordered_pipelines.into_iter()
     }
@@ -200,86 +201,110 @@ mod tests {
     /// setting one moves the value both renderers clear to.
     #[test]
     fn the_background_starts_at_the_engine_default_and_can_be_set() {
-        let mut manager = RenderingManager::new();
-        assert_eq!(manager.background(), pill_renderer_api::DEFAULT_BACKGROUND);
+        let mut rendering_manager = RenderingManager::new();
+        assert_eq!(
+            rendering_manager.background(),
+            pill_renderer_api::DEFAULT_BACKGROUND
+        );
 
-        manager.set_background([0.2, 0.3, 0.4, 1.0]);
-        assert_eq!(manager.background(), [0.2, 0.3, 0.4, 1.0]);
+        rendering_manager.set_background([0.2, 0.3, 0.4, 1.0]);
+        assert_eq!(rendering_manager.background(), [0.2, 0.3, 0.4, 1.0]);
     }
 
     #[test]
     fn setting_and_clearing_the_pipeline_moves_one_handle() {
         let pipeline = Handle::from_raw(3, 1);
-        let mut manager = RenderingManager::new();
+        let mut rendering_manager = RenderingManager::new();
 
-        manager.set_pipeline(pipeline);
-        assert_eq!(manager.pipeline(), Some(pipeline));
+        rendering_manager.set_pipeline(pipeline);
+        assert_eq!(rendering_manager.pipeline(), Some(pipeline));
 
-        manager.clear();
-        assert_eq!(manager.pipeline(), None);
+        rendering_manager.clear();
+        assert_eq!(rendering_manager.pipeline(), None);
     }
 
-    /// Appended pipelines run by order, then by owner name, and the same owner
-    /// replaces its own entry.
+    /// Appended pipelines run by order, then by package name, and the same
+    /// package replaces its own entry.
     #[test]
     fn appended_pipelines_run_by_order_then_owner() {
-        let mut manager = RenderingManager::new();
-        manager.set_append_pipeline("late", Handle::from_raw(1, 1), PassSurfaces::Every, 900);
-        manager.set_append_pipeline("early", Handle::from_raw(2, 1), PassSurfaces::Every, 100);
-        manager.set_append_pipeline("early", Handle::from_raw(3, 1), PassSurfaces::Every, 100);
+        let mut rendering_manager = RenderingManager::new();
+        rendering_manager.set_append_pipeline(
+            "late",
+            Handle::from_raw(1, 1),
+            PassSurfaces::Every,
+            900,
+        );
+        rendering_manager.set_append_pipeline(
+            "early",
+            Handle::from_raw(2, 1),
+            PassSurfaces::Every,
+            100,
+        );
+        rendering_manager.set_append_pipeline(
+            "early",
+            Handle::from_raw(3, 1),
+            PassSurfaces::Every,
+            100,
+        );
 
-        let owners: Vec<&str> = manager
+        let owners_in_run_order: Vec<&str> = rendering_manager
             .append_pipelines()
-            .map(|entry| entry.owner.as_str())
+            .map(|entry| entry.owner_package.as_str())
             .collect();
         assert_eq!(
-            owners,
+            owners_in_run_order,
             ["early", "late"],
-            "order first, one entry per owner"
+            "order first, one entry per package"
         );
         assert_eq!(
-            manager
+            rendering_manager
                 .append_pipelines()
                 .next()
                 .map(|entry| entry.pipeline),
             Some(Handle::from_raw(3, 1)),
-            "the second call from one owner replaced the first"
+            "the second call from one package replaced the first"
         );
 
-        manager.set_append_pipeline(
+        rendering_manager.set_append_pipeline(
             "also-early",
             Handle::from_raw(4, 1),
             PassSurfaces::Every,
             100,
         );
-        let owners: Vec<&str> = manager
+        let owners_after_the_extra_append: Vec<&str> = rendering_manager
             .append_pipelines()
-            .map(|entry| entry.owner.as_str())
+            .map(|entry| entry.owner_package.as_str())
             .collect();
         assert_eq!(
-            owners,
+            owners_after_the_extra_append,
             ["also-early", "early", "late"],
-            "equal orders go by owner name"
+            "equal orders go by package name"
         );
     }
 
-    /// Clearing an owner's appended pipeline leaves every other owner's alone.
+    /// Clearing one package's appended pipeline leaves every other package's
+    /// alone.
     #[test]
     fn clearing_an_appended_pipeline_keeps_the_others() {
-        let mut manager = RenderingManager::new();
-        manager.set_append_pipeline(
+        let mut rendering_manager = RenderingManager::new();
+        rendering_manager.set_append_pipeline(
             "first",
             Handle::from_raw(1, 1),
             PassSurfaces::EditorViews,
             10,
         );
-        manager.set_append_pipeline("second", Handle::from_raw(2, 1), PassSurfaces::Every, 20);
+        rendering_manager.set_append_pipeline(
+            "second",
+            Handle::from_raw(2, 1),
+            PassSurfaces::Every,
+            20,
+        );
 
-        manager.clear_append_pipeline("first");
+        rendering_manager.clear_append_pipeline("first");
 
-        let owner_surface_pairs: Vec<(&str, PassSurfaces)> = manager
+        let owner_surface_pairs: Vec<(&str, PassSurfaces)> = rendering_manager
             .append_pipelines()
-            .map(|entry| (entry.owner.as_str(), entry.surfaces))
+            .map(|entry| (entry.owner_package.as_str(), entry.surfaces))
             .collect();
         assert_eq!(owner_surface_pairs, [("second", PassSurfaces::Every)]);
     }

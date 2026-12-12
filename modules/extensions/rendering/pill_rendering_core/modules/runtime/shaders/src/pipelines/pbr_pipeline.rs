@@ -115,7 +115,7 @@ const OPAQUE_PASS: &str = "pill.pbr.pass.opaque";
 /// With nothing bound, the neutral set draws as a metallic white surface that
 /// gives off white light.
 pub fn neutral_parameters() -> BTreeMap<String, MaterialParameter> {
-    pill_rendering::neutral_material_parameters()
+    pill_rendering::identity_material_parameters()
 }
 
 /// Builds the sky pass: a fullscreen triangle at the far plane, into the lit
@@ -195,7 +195,7 @@ pub fn install(
     // imported with the `.hlsl.meta` beside it. The meta declares the four maps
     // the shader reads, the engine and camera groups it binds, and the guid the
     // materials that draw through it name.
-    let pbr_shader = install_pbr_shader(assets)?;
+    let pbr_shader_handle = install_pbr_shader(assets)?;
 
     // Step 3: Import the default material, the way every other `.material` is
     // imported: named by its path and keyed by the guid in its header. Each
@@ -214,7 +214,7 @@ pub fn install(
     // Step 4: Build the passes and store the chain. The lit pass writes a target
     // that can hold the range the lighting produces.
     let opaque_pass = RenderPass::new(OPAQUE_PASS)
-        .with_shader(pbr_shader)
+        .with_shader(pbr_shader_handle)
         .with_kind(PassKind::Geometry)
         .with_target(PassTarget::Offscreen(HDR_TARGET.to_owned()))
         .with_order(0);
@@ -227,16 +227,16 @@ pub fn install(
     // The sky draws behind the lit surface and into the same target, so it reads
     // the depth the lit pass left. It stays off until a project gives it a
     // material.
-    let sky_pass = assets.add_named(SKYBOX_PASS, default_sky_pass())?;
+    let sky_pass_handle = assets.add_named(SKYBOX_PASS, default_sky_pass())?;
 
     // The other half of the frame reads the target this one just wrote.
-    let post_processing_passes = post_processing::install(assets)?;
+    let post_processing_pass_handles = post_processing::install(assets)?;
 
     let mut pipeline = RenderingPipeline::new()
         .with_pass(opaque_pass_handle)
-        .with_pass(sky_pass);
-    for pass in post_processing_passes {
-        pipeline.add(pass);
+        .with_pass(sky_pass_handle);
+    for post_processing_pass_handle in post_processing_pass_handles {
+        pipeline.add_pass(post_processing_pass_handle);
     }
     let pipeline_handle = assets.add_named(PIPELINE_NAME, pipeline)?;
 
@@ -269,8 +269,8 @@ pub fn set_skybox(
 ) -> Result<Handle<RenderPass>, Box<dyn std::error::Error>> {
     let pipeline_handle = install(assets)?;
     let sky_material = material.unwrap_or(Handle::INVALID);
-    let sky_pass = match assets.handle_by_name::<RenderPass>(SKYBOX_PASS) {
-        Some(sky_pass) => sky_pass,
+    let sky_pass_handle = match assets.handle_by_name::<RenderPass>(SKYBOX_PASS) {
+        Some(sky_pass_handle) => sky_pass_handle,
         None => assets.add_named(SKYBOX_PASS, default_sky_pass())?,
     };
     // A chain that does not hold the pass yet gets it right after the lit pass,
@@ -279,7 +279,7 @@ pub fn set_skybox(
         chain
             .passes
             .iter()
-            .any(|pass_entry| pass_entry.pass == sky_pass)
+            .any(|pass_entry| pass_entry.pass == sky_pass_handle)
     });
     if !is_in_chain {
         let opaque_pass_handle = assets.handle_by_name::<RenderPass>(OPAQUE_PASS);
@@ -292,23 +292,24 @@ pub fn set_skybox(
                         .position(|pass_entry| pass_entry.pass == opaque_pass_handle)
                 })
                 .map_or(0, |position| position + 1);
-            chain
-                .passes
-                .insert(sky_pass_index, pill_rendering::PipelinePass::new(sky_pass));
+            chain.passes.insert(
+                sky_pass_index,
+                pill_rendering::PipelinePass::new(sky_pass_handle),
+            );
         }
     }
 
     let enabled = sky_material != Handle::INVALID;
     let unchanged = assets
-        .get(sky_pass)
+        .get(sky_pass_handle)
         .is_some_and(|sky| sky.material == sky_material && sky.enabled == enabled);
     if !unchanged {
-        if let Some(sky) = assets.get_mut(sky_pass) {
+        if let Some(sky) = assets.get_mut(sky_pass_handle) {
             sky.material = sky_material;
             sky.enabled = enabled;
         }
     }
-    Ok(sky_pass)
+    Ok(sky_pass_handle)
 }
 
 // =============================================================================
@@ -390,19 +391,19 @@ mod tests {
     /// draw through it name, so a material that names the shader resolves it.
     #[test]
     fn the_shader_file_carries_the_guid_its_materials_name() {
-        let source = std::fs::read_to_string(
+        let meta_text = std::fs::read_to_string(
             crate::resources_directory().join(format!("{SHADER_PATH}.meta")),
         )
         .expect("the shipped meta is in the shader crate");
-        let file_json =
-            pill_engine::asset_document::parse(source.as_bytes()).expect("the meta parses");
+        let meta_document =
+            pill_engine::asset_document::parse(meta_text.as_bytes()).expect("the meta parses");
         assert_eq!(
-            file_json["guid"].as_str(),
+            meta_document["guid"].as_str(),
             Some(SHADER_GUID.to_string().as_str()),
             "`{SHADER_PATH}.meta` must carry the guid every material names"
         );
         assert_eq!(
-            file_json["asset_type"].as_str(),
+            meta_document["asset_type"].as_str(),
             Some(<Shader as pill_engine::ImportedAsset>::metadata_type_name()),
             "the meta must describe a shader"
         );
@@ -447,24 +448,24 @@ mod tests {
         let sky_pass_handle =
             set_skybox(&mut assets, Some(material)).expect("the chain is installed");
 
-        let chain = &assets.get(pipeline_handle).unwrap().passes;
-        assert_eq!(chain.len(), 6);
-        assert_eq!(chain[1].pass, sky_pass_handle);
+        let chain_passes = &assets.get(pipeline_handle).unwrap().passes;
+        assert_eq!(chain_passes.len(), 6);
+        assert_eq!(chain_passes[1].pass, sky_pass_handle);
     }
 
     /// The cooked fragment keeps the shading as a function of its own and its
     /// entry point calls it, which is the shape a WGSL reader looks for.
     #[test]
     fn the_cooked_fragment_shades_through_its_own_function() {
-        let cooked = PBR_FRAGMENT.source;
+        let cooked_fragment_text = PBR_FRAGMENT.source;
         assert!(
-            cooked.contains("struct PbrSurface_0"),
+            cooked_fragment_text.contains("struct PbrSurface_0"),
             "the cooked fragment declares the surface struct"
         );
-        let shading_offset = cooked
+        let shading_offset = cooked_fragment_text
             .find("fn shade_pbr_surface_0")
             .expect("the cook keeps shade_pbr_surface as its own function");
-        let entry_offset = cooked
+        let entry_offset = cooked_fragment_text
             .find("fn fs_main")
             .expect("the cooked fragment keeps its entry point");
         assert!(
@@ -472,7 +473,7 @@ mod tests {
             "the shading function precedes the entry point"
         );
         assert!(
-            cooked[entry_offset..].contains("shade_pbr_surface_0("),
+            cooked_fragment_text[entry_offset..].contains("shade_pbr_surface_0("),
             "the entry point calls the shading function"
         );
     }

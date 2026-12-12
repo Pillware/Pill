@@ -30,11 +30,11 @@ pub const GLYPH_WIDTH: u32 = 5;
 pub const GLYPH_HEIGHT: u32 = 7;
 
 /// How many pixel rows one glyph has.
-pub const GLYPH_ROWS: usize = GLYPH_HEIGHT as usize;
+pub const GLYPH_ROW_COUNT: usize = GLYPH_HEIGHT as usize;
 
 /// The character to use for one the font does not have (`?`), which the table
 /// holds.
-pub const MISSING_GLYPH: char = '?';
+pub const MISSING_GLYPH_CHARACTER: char = '?';
 
 /// Every glyph the font has, as its character and its pixel art.
 ///
@@ -113,18 +113,18 @@ pub const GLYPHS: &[(char, &str)] = &[
 ///
 /// A lowercase letter uses its uppercase glyph. One row holds five pixels in
 /// its low bits, with the leftmost pixel in bit 4.
-pub fn glyph_rows(character: char) -> Option<[u8; GLYPH_ROWS]> {
+pub fn glyph_rows(character: char) -> Option<[u8; GLYPH_ROW_COUNT]> {
     let uppercase_character = character.to_ascii_uppercase();
     let (_, pixel_art) = GLYPHS
         .iter()
-        .find(|(candidate, _)| *candidate == uppercase_character)?;
-    let mut rows = [0_u8; GLYPH_ROWS];
+        .find(|(candidate_character, _)| *candidate_character == uppercase_character)?;
+    let mut pixel_rows = [0_u8; GLYPH_ROW_COUNT];
     for (row, pixels) in pixel_art.split('/').enumerate() {
         for (column, pixel) in pixels.chars().enumerate() {
             if pixel == '#' {
-                rows[row] |= 1 << (GLYPH_WIDTH as usize - 1 - column);
+                pixel_rows[row] |= 1 << (GLYPH_WIDTH as usize - 1 - column);
             }
         }
     }
-    Some(rows)
+    Some(pixel_rows)
 }

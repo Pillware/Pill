@@ -130,8 +130,8 @@ impl RenderPass {
     }
 
     /// Set one uniform parameter, by the slot name the shader declares.
-    pub fn with_parameter(mut self, slot: impl Into<String>, value: MaterialParameter) -> Self {
-        self.parameters.insert(slot.into(), value);
+    pub fn with_parameter(mut self, slot: impl Into<String>, parameter: MaterialParameter) -> Self {
+        self.parameters.insert(slot.into(), parameter);
         self
     }
 
@@ -142,8 +142,8 @@ impl RenderPass {
     }
 
     /// Sample one offscreen target in the named texture slot.
-    pub fn with_input(mut self, slot: impl Into<String>, target: impl Into<String>) -> Self {
-        self.inputs.insert(slot.into(), target.into());
+    pub fn with_input(mut self, slot: impl Into<String>, target_name: impl Into<String>) -> Self {
+        self.inputs.insert(slot.into(), target_name.into());
         self
     }
 
@@ -171,10 +171,10 @@ impl RenderPass {
         self
     }
 
-    /// Write this pass's targets at `1 / scale` of the surface size. A scale of
-    /// 0 is treated as 1.
-    pub fn with_target_scale(mut self, scale: u32) -> Self {
-        self.settings.target_scale = scale.max(1);
+    /// Write this pass's targets at `1 / target_scale` of the surface size. A
+    /// scale of 0 is treated as 1.
+    pub fn with_target_scale(mut self, target_scale: u32) -> Self {
+        self.settings.target_scale = target_scale.max(1);
         self
     }
 
@@ -271,7 +271,7 @@ impl StandaloneAsset for RenderPass {
         let textures = document
             .textures
             .into_iter()
-            .map(|(slot, texture)| (slot, texture.resolve(assets)))
+            .map(|(slot, texture_reference)| (slot, texture_reference.resolve(assets)))
             .collect();
         // Step 2: Build the pass.
         Ok(Self {
@@ -381,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_pass_writes_the_surface_with_the_builtin_shader() {
+    fn a_new_pass_is_a_geometry_pass_onto_the_surface() {
         let pass = RenderPass::new("opaque");
 
         assert_eq!(pass.name, "opaque");

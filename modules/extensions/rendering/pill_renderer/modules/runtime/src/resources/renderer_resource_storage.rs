@@ -172,7 +172,7 @@ impl RendererResourceStorage {
             device,
             queue,
             "default_color",
-            Some(pill_rendering::DEFAULT_COLOR_TEXTURE),
+            Some(pill_rendering::DEFAULT_COLOR_TEXTURE_PATH),
             TextureType::Color,
             &[255, 255, 255, 255],
         )?);
@@ -180,7 +180,7 @@ impl RendererResourceStorage {
             device,
             queue,
             "default_normal",
-            Some(pill_rendering::DEFAULT_NORMAL_TEXTURE),
+            Some(pill_rendering::DEFAULT_NORMAL_TEXTURE_PATH),
             TextureType::Normal,
             &[128, 128, 255, 255],
         )?);

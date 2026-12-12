@@ -47,11 +47,11 @@ use crate::color_space::srgb_to_linear;
 
 /// The file the renderer's colour stand-in is read from. It holds one white
 /// texel, for a slot that binds nothing.
-pub const DEFAULT_COLOR_TEXTURE: &str = "textures/default_color.png";
+pub const DEFAULT_COLOR_TEXTURE_PATH: &str = "textures/default_color.png";
 
 /// The file the renderer's normal stand-in is read from. It holds one texel of
 /// `(128, 128, 255)`, the flat normal.
-pub const DEFAULT_NORMAL_TEXTURE: &str = "textures/default_normal.png";
+pub const DEFAULT_NORMAL_TEXTURE_PATH: &str = "textures/default_normal.png";
 
 /// How many texels [`Texture::average_radiance`] reads at most.
 ///
@@ -234,8 +234,8 @@ impl Texture {
         texture_type: TextureType,
         loader: AssetLoader,
     ) -> AssetLoadResult<Self> {
-        let bytes = loader.load()?;
-        Self::decode(name.into(), texture_type, &bytes)
+        let source_bytes = loader.load()?;
+        Self::decode(name.into(), texture_type, &source_bytes)
     }
 
     /// Decodes an encoded image (PNG, JPEG or Radiance HDR) into a texture of
@@ -248,13 +248,18 @@ impl Texture {
     ///
     /// Returns [`AssetLoadError::Decode`] when the bytes are not an image this
     /// crate can decode.
-    fn decode(name: String, texture_type: TextureType, bytes: &[u8]) -> AssetLoadResult<Self> {
+    fn decode(
+        name: String,
+        texture_type: TextureType,
+        source_bytes: &[u8],
+    ) -> AssetLoadResult<Self> {
         // Step 1: Decode the file, keeping the texture's name for the error.
-        let decoded_image =
-            super::image_decode::decode_image(bytes).map_err(|detail| AssetLoadError::Decode {
+        let decoded_image = super::image_decode::decode_image(source_bytes).map_err(|detail| {
+            AssetLoadError::Decode {
                 label: name.clone(),
                 detail,
-            })?;
+            }
+        })?;
         // Step 2: An 8-bit colour or normal map is stored as RGBA8 texels.
         // An environment is stored as linear half floats. An 8-bit image holds
         // sRGB-encoded values, and reading those as linear light would
@@ -284,7 +289,7 @@ impl Texture {
                     .collect();
                 Self::from_rgba_f32(name, texture_type, &texels, width, height)
             }
-            super::image_decode::DecodedImage::LinearF32 {
+            super::image_decode::DecodedImage::LinearRgbaF32 {
                 pixels,
                 width,
                 height,
@@ -316,12 +321,12 @@ impl Texture {
         height: u32,
     ) -> AssetLoadResult<Self> {
         let name = name.into();
-        let expected_bytes = expected_byte_count(texture_type, width, height);
-        if rgba.len() != expected_bytes {
+        let expected_byte_count = expected_byte_count(texture_type, width, height);
+        if rgba.len() != expected_byte_count {
             return Err(AssetLoadError::Decode {
                 label: name,
                 detail: format!(
-                    "declares {width}x{height} {texture_type:?} but carries {} bytes (expected {expected_bytes})",
+                    "declares {width}x{height} {texture_type:?} but carries {} bytes (expected {expected_byte_count})",
                     rgba.len()
                 ),
             });
@@ -379,12 +384,12 @@ impl Texture {
                 detail: format!("float texels make an Equirect or a Cubemap, not {texture_type:?}"),
             });
         }
-        let expected_floats = width as usize * height as usize * 4;
-        if rgba.len() != expected_floats {
+        let expected_float_count = width as usize * height as usize * 4;
+        if rgba.len() != expected_float_count {
             return Err(AssetLoadError::Decode {
                 label: name,
                 detail: format!(
-                    "declares a {width}x{height} panorama but carries {} floats (expected {expected_floats})",
+                    "declares a {width}x{height} panorama but carries {} floats (expected {expected_float_count})",
                     rgba.len()
                 ),
             });
@@ -398,11 +403,11 @@ impl Texture {
             }
             _ => (rgba.to_vec(), width, height),
         };
-        let bytes = texels
+        let rgba_bytes = texels
             .iter()
-            .flat_map(|value| half::f16::from_f32(*value).to_le_bytes())
+            .flat_map(|channel_value| half::f16::from_f32(*channel_value).to_le_bytes())
             .collect();
-        Self::from_rgba(name, texture_type, bytes, width, height)
+        Self::from_rgba(name, texture_type, rgba_bytes, width, height)
     }
 
     /// The average colour of the texture: the one value that stands for the
@@ -426,16 +431,20 @@ impl Texture {
         // one of them: walking a stride keeps the answer within a fraction of a
         // percent and the call cheap enough to make while a scene loads.
         let stride = texel_count.div_ceil(AVERAGE_SAMPLE_LIMIT_TEXELS).max(1);
-        let mut sum = [0.0_f32; 3];
-        let mut count = 0.0_f32;
-        for index in (0..texel_count).step_by(stride) {
-            let radiance = self.texel_radiance(index, texel_bytes);
-            for (total, value) in sum.iter_mut().zip(radiance) {
-                *total += value;
+        let mut radiance_sum = [0.0_f32; 3];
+        let mut sample_count = 0.0_f32;
+        for texel_index in (0..texel_count).step_by(stride) {
+            let radiance = self.texel_radiance(texel_index, texel_bytes);
+            for (total, channel_value) in radiance_sum.iter_mut().zip(radiance) {
+                *total += channel_value;
             }
-            count += 1.0;
+            sample_count += 1.0;
         }
-        [sum[0] / count, sum[1] / count, sum[2] / count]
+        [
+            radiance_sum[0] / sample_count,
+            radiance_sum[1] / sample_count,
+            radiance_sum[2] / sample_count,
+        ]
     }
 
     /// The colour the panorama shows at eye level: the average of its horizon
@@ -460,38 +469,43 @@ impl Texture {
         {
             return self.average_radiance();
         }
-        let middle = height / 2;
-        let rows = [middle.saturating_sub(1), middle];
+        let middle_row = height / 2;
+        let rows = [middle_row.saturating_sub(1), middle_row];
         // Two rows of samples share the one limit `average_radiance` applies to
         // the whole image.
         let stride = (width * rows.len())
             .div_ceil(AVERAGE_SAMPLE_LIMIT_TEXELS)
             .max(1);
-        let mut sum = [0.0_f32; 3];
-        let mut count = 0.0_f32;
+        let mut radiance_sum = [0.0_f32; 3];
+        let mut sample_count = 0.0_f32;
         for row in rows {
             for column in (0..width).step_by(stride) {
                 let radiance = self.texel_radiance(row * width + column, texel_bytes);
-                for (total, value) in sum.iter_mut().zip(radiance) {
-                    *total += value;
+                for (total, channel_value) in radiance_sum.iter_mut().zip(radiance) {
+                    *total += channel_value;
                 }
-                count += 1.0;
+                sample_count += 1.0;
             }
         }
-        [sum[0] / count, sum[1] / count, sum[2] / count]
+        [
+            radiance_sum[0] / sample_count,
+            radiance_sum[1] / sample_count,
+            radiance_sum[2] / sample_count,
+        ]
     }
 
-    /// The linear radiance of the texel at `index`: its channels decoded the way
-    /// the import stored them, half floats for an environment image and bytes
-    /// for a colour map.
-    fn texel_radiance(&self, index: usize, texel_bytes: usize) -> [f32; 3] {
-        let texel = &self.rgba[index * texel_bytes..(index + 1) * texel_bytes];
+    /// The linear radiance of the texel at `texel_index`: its channels decoded
+    /// the way the import stored them, half floats for an environment image and
+    /// bytes for a colour map.
+    fn texel_radiance(&self, texel_index: usize, texel_bytes: usize) -> [f32; 3] {
+        let texel = &self.rgba[texel_index * texel_bytes..(texel_index + 1) * texel_bytes];
         let mut radiance = [0.0_f32; 3];
-        for (channel, value) in radiance.iter_mut().enumerate() {
-            *value = if self.texture_type.is_high_dynamic_range() {
-                half::f16::from_le_bytes([texel[channel * 2], texel[channel * 2 + 1]]).to_f32()
+        for (channel_index, channel_value) in radiance.iter_mut().enumerate() {
+            *channel_value = if self.texture_type.is_high_dynamic_range() {
+                half::f16::from_le_bytes([texel[channel_index * 2], texel[channel_index * 2 + 1]])
+                    .to_f32()
             } else {
-                texel[channel] as f32 / 255.0
+                texel[channel_index] as f32 / 255.0
             };
         }
         radiance
@@ -508,11 +522,11 @@ impl ImportedAsset for Texture {
     fn import(
         name: &str,
         source_bytes: &[u8],
-        settings: &TextureImportSettings,
+        import_settings: &TextureImportSettings,
     ) -> AssetLoadResult<Self> {
         Ok(
-            Self::decode(name.to_owned(), settings.texture_type, source_bytes)?
-                .with_placement(settings.placement),
+            Self::decode(name.to_owned(), import_settings.texture_type, source_bytes)?
+                .with_placement(import_settings.placement),
         )
     }
 }
@@ -593,7 +607,7 @@ pub struct EquirectFootprint {
     pub rows: [u32; 2],
     /// How much of the second column and of the second row the sample takes,
     /// each in `[0, 1]`.
-    pub fraction: [f32; 2],
+    pub fractions: [f32; 2],
 }
 
 /// Returns the texels a direction reads from a `width` x `height` panorama, and
@@ -609,26 +623,26 @@ pub fn equirect_footprint(direction: Vec3, width: u32, height: u32) -> EquirectF
     // position in texels is half a texel back from the uv the direction names.
     let x = u * width as f32 - 0.5;
     let y = v * height as f32 - 0.5;
-    let left = x.floor();
-    let top = y.floor();
-    let column = |offset: i64| (left as i64 + offset).rem_euclid(i64::from(width)) as u32;
+    let left_column = x.floor();
+    let top_row = y.floor();
+    let column = |offset: i64| (left_column as i64 + offset).rem_euclid(i64::from(width)) as u32;
     let last_row = height - 1;
-    let row = |offset: f32| ((top + offset).clamp(0.0, last_row as f32)) as u32;
+    let row = |offset: f32| ((top_row + offset).clamp(0.0, last_row as f32)) as u32;
     EquirectFootprint {
         columns: [column(0), column(1)],
         rows: [row(0.0), row(1.0)],
-        fraction: [x - left, y - top],
+        fractions: [x - left_column, y - top_row],
     }
 }
 
 /// Returns the direction a texel of a cubemap face looks along.
 ///
-/// `face` is the layer index: `+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`. `s` and `t`
-/// run from -1 to 1 across the face, left to right and top to bottom. This is
-/// the cube face table GPUs sample by, so a texel stored here is the one a
+/// `face_index` is the layer index: `+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`. `s` and
+/// `t` run from -1 to 1 across the face, left to right and top to bottom. This
+/// is the cube face table GPUs sample by, so a texel stored here is the one a
 /// shader reads for that direction.
-pub fn cube_face_direction(face: usize, s: f32, t: f32) -> Vec3 {
-    let direction = match face {
+pub fn cube_face_direction(face_index: usize, s: f32, t: f32) -> Vec3 {
+    let direction = match face_index {
         0 => Vec3::new(1.0, -t, -s),
         1 => Vec3::new(-1.0, -t, s),
         2 => Vec3::new(s, 1.0, t),
@@ -660,7 +674,7 @@ pub fn project_equirect_to_cubemap(
                 let s = 2.0 * (column as f32 + 0.5) / face_size as f32 - 1.0;
                 let t = 2.0 * (row as f32 + 0.5) / face_size as f32 - 1.0;
                 let (u, v) = equirect_uv(cube_face_direction(face, s, t));
-                faces.extend_from_slice(&sample_bilinear(panorama, width, height, u, v));
+                faces.extend_from_slice(&sample_panorama_bilinear(panorama, width, height, u, v));
             }
         }
     }
@@ -671,7 +685,7 @@ pub fn project_equirect_to_cubemap(
 ///
 /// `u` wraps around the seam and `v` clamps at the poles, so a sample never
 /// leaves the image.
-fn sample_bilinear(panorama: &[f32], width: u32, height: u32, u: f32, v: f32) -> [f32; 4] {
+fn sample_panorama_bilinear(panorama: &[f32], width: u32, height: u32, u: f32, v: f32) -> [f32; 4] {
     let x = u * width as f32 - 0.5;
     let y = (v * height as f32 - 0.5).clamp(0.0, (height - 1) as f32);
     let x_floor = x.floor();
@@ -687,12 +701,12 @@ fn sample_bilinear(panorama: &[f32], width: u32, height: u32, u: f32, v: f32) ->
     };
 
     let mut sampled_texel = [0.0; 4];
-    for (channel, value) in sampled_texel.iter_mut().enumerate() {
-        let top = texel(column(0), row(0))[channel] * (1.0 - x_blend)
-            + texel(column(1), row(0))[channel] * x_blend;
-        let bottom = texel(column(0), row(1))[channel] * (1.0 - x_blend)
-            + texel(column(1), row(1))[channel] * x_blend;
-        *value = top * (1.0 - y_blend) + bottom * y_blend;
+    for (channel_index, channel_value) in sampled_texel.iter_mut().enumerate() {
+        let top = texel(column(0), row(0))[channel_index] * (1.0 - x_blend)
+            + texel(column(1), row(0))[channel_index] * x_blend;
+        let bottom = texel(column(0), row(1))[channel_index] * (1.0 - x_blend)
+            + texel(column(1), row(1))[channel_index] * x_blend;
+        *channel_value = top * (1.0 - y_blend) + bottom * y_blend;
     }
     sampled_texel
 }
@@ -710,8 +724,8 @@ fn sample_bilinear(panorama: &[f32], width: u32, height: u32, u: f32, v: f32) ->
 /// Fails when the file does not resolve through the store, or when it does not
 /// decode.
 pub fn load_shipped_texture(path: &str, texture_type: TextureType) -> AssetLoadResult<Texture> {
-    let bytes = pill_engine::asset_store::read(std::path::Path::new(path))?;
-    Texture::decode(path.to_owned(), texture_type, &bytes)
+    let source_bytes = pill_engine::asset_store::read(std::path::Path::new(path))?;
+    Texture::decode(path.to_owned(), texture_type, &source_bytes)
 }
 
 // =============================================================================
@@ -723,10 +737,10 @@ mod tests {
     use super::*;
 
     /// A 1x1 PNG, encoded in the test so no fixture file is needed.
-    fn one_pixel_png() -> Vec<u8> {
-        let mut bytes = Vec::new();
+    fn encode_one_pixel_png() -> Vec<u8> {
+        let mut png_bytes = Vec::new();
         {
-            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header().expect("the PNG header writes");
@@ -734,12 +748,12 @@ mod tests {
                 .write_image_data(&[10, 20, 30, 255])
                 .expect("the PNG pixel writes");
         }
-        bytes
+        png_bytes
     }
 
     /// A panorama whose every texel stores the direction it looks along, so a
     /// projected face can be checked against the direction of its own texel.
-    fn direction_panorama(width: u32, height: u32) -> Vec<f32> {
+    fn build_direction_panorama(width: u32, height: u32) -> Vec<f32> {
         let mut texels = Vec::new();
         for row in 0..height {
             for column in 0..width {
@@ -766,7 +780,7 @@ mod tests {
             texture_type: TextureType::Normal,
         };
         let texture =
-            Texture::import("textures/n.png", &one_pixel_png(), &import_settings).unwrap();
+            Texture::import("textures/n.png", &encode_one_pixel_png(), &import_settings).unwrap();
         assert_eq!(texture.texture_type, TextureType::Normal);
         assert_eq!(texture.name, "textures/n.png");
         assert_eq!(texture.rgba, [10, 20, 30, 255]);
@@ -794,10 +808,10 @@ mod tests {
             serde_json::to_string(&import_settings).unwrap(),
             r#"{"texture_type":"Cubemap","placement":"Flash"}"#
         );
-        let defaulted: TextureImportSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(defaulted.texture_type, TextureType::Color);
+        let defaulted_import_settings: TextureImportSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaulted_import_settings.texture_type, TextureType::Color);
         assert_eq!(
-            defaulted.placement,
+            defaulted_import_settings.placement,
             TexturePlacement::Auto,
             "a file that names no placement lets the budget decide"
         );
@@ -811,8 +825,12 @@ mod tests {
             placement: TexturePlacement::Flash,
             texture_type: TextureType::Color,
         };
-        let texture = Texture::import("textures/grid.png", &one_pixel_png(), &import_settings)
-            .expect("a colour image imports");
+        let texture = Texture::import(
+            "textures/grid.png",
+            &encode_one_pixel_png(),
+            &import_settings,
+        )
+        .expect("a colour image imports");
         assert_eq!(texture.placement, TexturePlacement::Flash);
     }
 
@@ -825,12 +843,16 @@ mod tests {
             placement: TexturePlacement::Auto,
             texture_type: TextureType::Equirect,
         };
-        let texture = Texture::import("sky.png", &one_pixel_png(), &import_settings).unwrap();
+        let texture =
+            Texture::import("sky.png", &encode_one_pixel_png(), &import_settings).unwrap();
 
         assert_eq!(texture.rgba.len(), 8);
-        let channel = |index: usize| {
-            half::f16::from_le_bytes([texture.rgba[index * 2], texture.rgba[index * 2 + 1]])
-                .to_f32()
+        let channel = |channel_index: usize| {
+            half::f16::from_le_bytes([
+                texture.rgba[channel_index * 2],
+                texture.rgba[channel_index * 2 + 1],
+            ])
+            .to_f32()
         };
         assert!((channel(0) - srgb_to_linear(10.0 / 255.0)).abs() < 1.0e-3);
         assert!((channel(3) - 1.0).abs() < 1.0e-3);
@@ -839,13 +861,14 @@ mod tests {
     /// A Radiance file keeps values above 1.0, which is why skies are HDR.
     #[test]
     fn a_radiance_file_keeps_its_range() {
-        let bytes = super::super::image_decode::encode_radiance(&[[8.0, 0.5, 0.25]; 2], 2, 1);
+        let radiance_bytes =
+            super::super::image_decode::encode_radiance(&[[8.0, 0.5, 0.25]; 2], 2, 1);
         let import_settings = TextureImportSettings {
             placement: TexturePlacement::Auto,
             texture_type: TextureType::Equirect,
         };
 
-        let texture = Texture::import("sky.hdr", &bytes, &import_settings).unwrap();
+        let texture = Texture::import("sky.hdr", &radiance_bytes, &import_settings).unwrap();
 
         let red = half::f16::from_le_bytes([texture.rgba[0], texture.rgba[1]]).to_f32();
         assert!((red - 8.0).abs() < 0.1, "red {red}");
@@ -859,7 +882,7 @@ mod tests {
         let texture = Texture::from_rgba_f32(
             "sky",
             TextureType::Cubemap,
-            &direction_panorama(width, height),
+            &build_direction_panorama(width, height),
             width,
             height,
         )
@@ -868,7 +891,7 @@ mod tests {
         assert_eq!(texture.rgba.len(), 6 * 64 * 64 * 8);
 
         let faces =
-            project_equirect_to_cubemap(&direction_panorama(width, height), width, height, 8);
+            project_equirect_to_cubemap(&build_direction_panorama(width, height), width, height, 8);
         for face in 0..6 {
             for row in 0..8 {
                 for column in 0..8 {
@@ -914,7 +937,7 @@ mod tests {
             // `column + fraction`; a column half a texel in from its centre
             // puts the blend on the uv. Measured within one turn of the
             // panorama, because a sample past the last column wraps.
-            let blended_column = (footprint.columns[0] as f32 + footprint.fraction[0] + 0.5)
+            let blended_column = (footprint.columns[0] as f32 + footprint.fractions[0] + 0.5)
                 .rem_euclid(width as f32);
             let pointed_column = (u * width as f32).rem_euclid(width as f32);
             let column_gap = (blended_column - pointed_column)
@@ -924,7 +947,7 @@ mod tests {
                 column_gap < 1.0e-3,
                 "the sample of {direction:?} sits at {blended_column}, not {pointed_column}"
             );
-            let blended_row = footprint.rows[0] as f32 + footprint.fraction[1] + 0.5;
+            let blended_row = footprint.rows[0] as f32 + footprint.fractions[1] + 0.5;
             assert!(
                 (blended_row - v * height as f32).abs() < 1.0e-3,
                 "the sample of {direction:?} sits at {blended_row}, not {}",
@@ -939,13 +962,13 @@ mod tests {
     fn a_texel_centre_reads_one_texel_and_the_edges_wrap() {
         let (width, height) = (8_u32, 4_u32);
         // The direction whose uv is the centre of column 4.
-        let angle = (4.5 / width as f32 - 0.5) * 2.0 * PI;
-        let direction = Vec3::new(angle.sin(), 0.0, -angle.cos());
-        let centred = equirect_footprint(direction, width, height);
-        assert_eq!(centred.columns, [4, 5]);
+        let angle_radians = (4.5 / width as f32 - 0.5) * 2.0 * PI;
+        let direction = Vec3::new(angle_radians.sin(), 0.0, -angle_radians.cos());
+        let centred_footprint = equirect_footprint(direction, width, height);
+        assert_eq!(centred_footprint.columns, [4, 5]);
         assert!(
-            centred.fraction[0] < 1.0e-5,
-            "a texel's centre takes none of its neighbour: {centred:?}"
+            centred_footprint.fractions[0] < 1.0e-5,
+            "a texel's centre takes none of its neighbour: {centred_footprint:?}"
         );
 
         // Looking along +Z is the seam, so the sample blends the last column
@@ -1032,8 +1055,8 @@ mod tests {
     fn a_cubemap_with_unsquare_faces_is_refused() {
         // Two by one texels at eight bytes each, times six faces, is the right
         // length for the declared size. Only the shape is wrong.
-        let bytes = vec![0; 2 * 8 * 6];
-        assert!(Texture::from_rgba("sky", TextureType::Cubemap, bytes, 2, 1).is_err());
+        let rgba_bytes = vec![0; 2 * 8 * 6];
+        assert!(Texture::from_rgba("sky", TextureType::Cubemap, rgba_bytes, 2, 1).is_err());
     }
 
     /// The stand-ins the module ships are files that decode. A renderer that
@@ -1042,12 +1065,12 @@ mod tests {
     #[test]
     fn the_shipped_stand_in_textures_decode() {
         crate::declare_crate_roots();
-        let colour = load_shipped_texture(DEFAULT_COLOR_TEXTURE, TextureType::Color)
+        let colour = load_shipped_texture(DEFAULT_COLOR_TEXTURE_PATH, TextureType::Color)
             .expect("the colour stand-in is shipped");
         assert_eq!((colour.width, colour.height), (1, 1));
         assert_eq!(colour.rgba, [255, 255, 255, 255]);
 
-        let normal = load_shipped_texture(DEFAULT_NORMAL_TEXTURE, TextureType::Normal)
+        let normal = load_shipped_texture(DEFAULT_NORMAL_TEXTURE_PATH, TextureType::Normal)
             .expect("the normal stand-in is shipped");
         assert_eq!(normal.rgba, [128, 128, 255, 255]);
     }

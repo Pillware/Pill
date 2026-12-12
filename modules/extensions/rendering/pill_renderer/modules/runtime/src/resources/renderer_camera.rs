@@ -270,7 +270,7 @@ impl RendererCamera {
         }
         let fill = roles::RoleFill::from_size(wanted_binding_size);
         let shadow_parameters = if fill.is_filled() {
-            ShadowParametersData::traced(fill.size().0, fill.size().1)
+            ShadowParametersData::with_traced_mask(fill.size().0, fill.size().1)
         } else {
             ShadowParametersData::off()
         };
@@ -303,7 +303,7 @@ impl RendererCamera {
         }
         let fill = roles::RoleFill::from_size(wanted_binding_size);
         let reflection_parameters = if fill.is_filled() {
-            ReflectionParametersData::traced(fill.size().0, fill.size().1)
+            ReflectionParametersData::with_traced_buffer(fill.size().0, fill.size().1)
         } else {
             ReflectionParametersData::off()
         };
@@ -399,11 +399,11 @@ impl RendererCamera {
             let slot = roles::slot(role)
                 .unwrap_or_else(|| panic!("{} has no binding in the camera", role.name()));
             entries.push(wgpu::BindGroupEntry {
-                binding: slot.parameters,
+                binding: slot.parameters_binding,
                 resource: role_parameters.as_entire_binding(),
             });
             entries.push(wgpu::BindGroupEntry {
-                binding: slot.value,
+                binding: slot.value_binding,
                 resource: value.as_entire_binding(),
             });
         }
@@ -437,9 +437,11 @@ impl RendererCamera {
         aspect: f32,
     ) {
         // Step 1: Rebuild the values for this frame.
-        let substitution_report =
-            self.parameters_data
-                .update(camera_component, transform_component, aspect);
+        let substitution_report = self.parameters_data.update_from_components(
+            camera_component,
+            transform_component,
+            aspect,
+        );
         // Step 2: Warn once for each change, not once per frame.
         match substitution_report {
             Some(reason) if !self.unusable_projection_reported => {

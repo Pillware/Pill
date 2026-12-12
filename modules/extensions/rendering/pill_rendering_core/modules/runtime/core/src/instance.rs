@@ -39,7 +39,7 @@ pub fn model_rows(transform_component: &TransformComponent) -> [[f32; 4]; 3] {
     let rotation = Quat::from_array(pill_engine::common_components::rotation_or_identity(
         transform_component.rotation,
     ));
-    let model = glam::Affine3A::from_scale_rotation_translation(
+    let model_matrix = glam::Affine3A::from_scale_rotation_translation(
         Vec3::from_array(transform_component.scale),
         rotation,
         Vec3::from_array(transform_component.translation),
@@ -47,11 +47,11 @@ pub fn model_rows(transform_component: &TransformComponent) -> [[f32; 4]; 3] {
     // Step 2: Copy the matrix out by row. glam stores it by column, and a
     // shader wants rows.
     let axes = [
-        model.matrix3.x_axis,
-        model.matrix3.y_axis,
-        model.matrix3.z_axis,
+        model_matrix.matrix3.x_axis,
+        model_matrix.matrix3.y_axis,
+        model_matrix.matrix3.z_axis,
     ];
-    let translation = model.translation;
+    let translation = model_matrix.translation;
     let row = |index: usize| {
         [
             axes[0][index],
@@ -74,7 +74,7 @@ mod tests {
     /// Returns the world position a shader computes for a model-space `point`.
     /// It dots each of the three rows with `(point, 1)`, which is what a
     /// shader's `mul(model, v)` does once the fourth row is `0, 0, 0, 1`.
-    fn shader_transform(rows: [[f32; 4]; 3], point: Vec3) -> Vec3 {
+    fn shader_transformed_point(rows: [[f32; 4]; 3], point: Vec3) -> Vec3 {
         let homogeneous_point = point.extend(1.0);
         let row = |index: usize| glam::Vec4::from_array(rows[index]).dot(homogeneous_point);
         Vec3::new(row(0), row(1), row(2))
@@ -108,7 +108,7 @@ mod tests {
             let rows = model_rows(&transform([0.0; 3], rotation.to_array(), [1.0; 3]));
             for point in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(0.3, -1.2, 2.5)] {
                 let difference =
-                    largest_difference(shader_transform(rows, point), rotation * point);
+                    largest_difference(shader_transformed_point(rows, point), rotation * point);
                 assert!(
                     difference < 1e-5,
                     "the shader's point differs by {difference} for {rotation:?}"
@@ -127,10 +127,10 @@ mod tests {
         ));
 
         // +X scaled by 4, turned a quarter about Z onto +Y, then moved.
-        let moved = shader_transform(rows, Vec3::X);
+        let moved_point = shader_transformed_point(rows, Vec3::X);
         assert!(
-            largest_difference(moved, Vec3::new(1.0, 6.0, 3.0)) < 1e-5,
-            "{moved:?}"
+            largest_difference(moved_point, Vec3::new(1.0, 6.0, 3.0)) < 1e-5,
+            "{moved_point:?}"
         );
     }
 
@@ -138,6 +138,6 @@ mod tests {
     fn a_broken_rotation_draws_unrotated() {
         let rows = model_rows(&transform([0.0; 3], [0.0; 4], [1.0; 3]));
 
-        assert_eq!(shader_transform(rows, Vec3::X), Vec3::X);
+        assert_eq!(shader_transformed_point(rows, Vec3::X), Vec3::X);
     }
 }

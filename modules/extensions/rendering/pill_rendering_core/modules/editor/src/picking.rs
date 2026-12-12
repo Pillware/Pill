@@ -38,7 +38,8 @@ use pill_renderer_api::editor::{
 use pill_renderer_api::{resolve_camera_binding, SurfaceCameras, SurfaceView};
 use pill_rendering::components::{CameraComponent, MeshRendererComponent};
 use pill_rendering_core::camera::{
-    orthographic_matrix, projection_matrix, sanitize, sanitize_orthographic_height, view_matrix,
+    orthographic_matrix, perspective_matrix, sanitize_orthographic_height,
+    sanitize_projection_inputs, view_matrix,
 };
 use pill_rendering_core::frame::collect_instances;
 
@@ -210,11 +211,11 @@ pub fn cropped_view_projection(
     let aspect = surface_width as f32 / surface_height as f32;
     let projection = if surface_view.camera.orthographic {
         let (camera_height, _) = sanitize_orthographic_height(&surface_view.camera);
-        let (_, near, far, _) = sanitize(&surface_view.camera);
+        let (_, near, far, _) = sanitize_projection_inputs(&surface_view.camera);
         orthographic_matrix(camera_height, near, far, aspect)
     } else {
-        let (vertical_fov, near, far, _) = sanitize(&surface_view.camera);
-        projection_matrix(vertical_fov, near, far, aspect)
+        let (vertical_fov, near, far, _) = sanitize_projection_inputs(&surface_view.camera);
+        perspective_matrix(vertical_fov, near, far, aspect)
     };
     // Step 1: The pixel's centre in clip space. Pixel y runs down the screen
     // while clip y runs up.

@@ -30,7 +30,7 @@
 use pill_core::math::Matrix4f;
 use pill_renderer_api::RenderViewport;
 use pill_renderer_api::{DebugDepth, DebugFrame, DebugLabel, LabelAlign};
-use pill_rendering_core::debug_font::{glyph_rows, GLYPH_ROWS, GLYPH_WIDTH};
+use pill_rendering_core::debug_font::{glyph_rows, GLYPH_ROW_COUNT, GLYPH_WIDTH};
 use pill_rendering_core::projection::{label_depth, label_origin, line_quad, to_pixels};
 
 // Current crate
@@ -307,7 +307,7 @@ fn draw_label(
             start_x,
             origin_y,
             text_width,
-            to_display_pixels(GLYPH_ROWS as u32),
+            to_display_pixels(GLYPH_ROW_COUNT as u32),
             background,
         );
     }
@@ -345,7 +345,7 @@ fn fill_plate(
 /// Draws one glyph's lit font pixels at `origin_x` and `origin_y`, scaled up.
 fn draw_glyph(
     framebuffer: &mut Framebuffer,
-    glyph: [u8; GLYPH_ROWS],
+    glyph: [u8; GLYPH_ROW_COUNT],
     origin_x: f32,
     origin_y: f32,
     color: [f32; 4],
@@ -381,7 +381,7 @@ mod tests {
 
     use pill_renderer_api::CameraComponent;
     use pill_renderer_api::{DebugColor, DebugDepth, DebugLine, LabelAlign, LabelAnchor};
-    use pill_rendering_core::camera::{projection_matrix, view_matrix};
+    use pill_rendering_core::camera::{perspective_matrix, view_matrix};
 
     /// A camera three units in front of the origin, looking down `-Z`.
     fn view_projection() -> Matrix4f {
@@ -391,7 +391,7 @@ mod tests {
             rotation: [0.0, 0.0, 0.0, 1.0],
             scale: [1.0; 3],
         };
-        projection_matrix(camera.vertical_fov, camera.near, camera.far, 1.0)
+        perspective_matrix(camera.vertical_fov, camera.near, camera.far, 1.0)
             * view_matrix(&transform)
     }
 
@@ -505,7 +505,7 @@ mod tests {
     fn a_lowercase_label_uses_its_uppercase_glyph() {
         assert_eq!(glyph_rows('a'), glyph_rows('A'));
         assert_eq!(glyph_rows('@'), None);
-        assert_eq!(glyph_rows(' '), Some([0; GLYPH_ROWS]));
+        assert_eq!(glyph_rows(' '), Some([0; GLYPH_ROW_COUNT]));
     }
 
     /// A line behind the camera draws nothing instead of a streak across the

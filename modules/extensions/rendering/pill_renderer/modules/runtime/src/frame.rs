@@ -198,7 +198,7 @@ fn resolve_fog(
     let Some(fog) = fog else {
         return pill_renderer_api::FogView::default();
     };
-    let color = match fog.color() {
+    let color = match fog.requested_fog_color() {
         FogColor::Fixed(color) => color,
         FogColor::Sky => sky_light
             .map(|(_, light)| light.horizon)

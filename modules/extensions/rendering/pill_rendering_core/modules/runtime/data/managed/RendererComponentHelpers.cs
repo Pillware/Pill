@@ -106,19 +106,19 @@ namespace pill_engine
         /// </remarks>
         public static TransformComponent Facing(Vector3 direction)
         {
-            Vector3 from = -Vector3.UnitZ;
-            Vector3 to = Vector3.Normalize(direction);
-            float dot = Vector3.Dot(from, to);
+            Vector3 forwardAxis = -Vector3.UnitZ;
+            Vector3 targetDirection = Vector3.Normalize(direction);
+            float directionDotProduct = Vector3.Dot(forwardAxis, targetDirection);
 
             var transform = Identity;
-            if (dot > 0.999999f)
+            if (directionDotProduct > 0.999999f)
                 transform.Rotation = Quaternion.Identity;
-            else if (dot < -0.999999f)
+            else if (directionDotProduct < -0.999999f)
                 transform.Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.PI);
             else
                 transform.Rotation = Quaternion.CreateFromAxisAngle(
-                    Vector3.Normalize(Vector3.Cross(from, to)),
-                    MathF.Acos(Math.Clamp(dot, -1f, 1f)));
+                    Vector3.Normalize(Vector3.Cross(forwardAxis, targetDirection)),
+                    MathF.Acos(Math.Clamp(directionDotProduct, -1f, 1f)));
             return transform;
         }
     }

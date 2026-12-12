@@ -6,12 +6,12 @@
 //!   that matrix into the layout the shaders' `CameraParams` constant buffer
 //!   expects ([`CameraParameters`]).
 //! - Replace every projection input a perspective matrix cannot use, and name
-//!   each replacement in a report ([`sanitize`]). That covers a field of view
-//!   outside `(0, 180)`, a near plane that is not positive, and a far plane at
-//!   or inside the near one. Without this, a matrix full of NaN values draws a
-//!   blank frame and nothing says why.
+//!   each replacement in a report ([`sanitize_projection_inputs`]). That covers
+//!   a field of view outside `(0, 180)`, a near plane that is not positive, and
+//!   a far plane at or inside the near one. Without this, a matrix full of NaN
+//!   values draws a blank frame and nothing says why.
 //! - Do the same for the world height an orthographic camera covers, and build
-//!   either projection: [`orthographic_matrix`] beside [`projection_matrix`],
+//!   either projection: [`orthographic_matrix`] beside [`perspective_matrix`],
 //!   with [`sanitize_orthographic_height`] cleaning the height.
 //!
 //! # Design
@@ -46,7 +46,7 @@ pub struct CameraParameters {
     /// The shader declares three components, so the fourth stays zero. Those
     /// four bytes are the padding that puts the matrix after it at the offset
     /// both sides expect.
-    pub position: Vector4f,
+    pub camera_position: Vector4f,
     /// The view and projection matrices combined, applied to world-space
     /// positions by the vertex shader.
     pub view_projection_matrix: Matrix4f,
@@ -70,7 +70,7 @@ impl CameraParameters {
     /// what "empty" means.
     pub fn new() -> Self {
         Self {
-            position: Vector4f::ZERO,
+            camera_position: Vector4f::ZERO,
             view_projection_matrix: Matrix4f::IDENTITY,
             inverse_view_projection_matrix: Matrix4f::IDENTITY,
         }
@@ -84,14 +84,14 @@ impl CameraParameters {
     ///
     /// Returns a description of every projection input that had to be
     /// replaced, or `None` when the component's values were all usable.
-    pub fn update(
+    pub fn update_from_components(
         &mut self,
         camera_component: &CameraComponent,
         transform_component: &TransformComponent,
         aspect_ratio: f32,
     ) -> Option<String> {
         // Step 1: Copy the camera's world position out of the transform.
-        self.position = Vector4f::new(
+        self.camera_position = Vector4f::new(
             transform_component.translation[0],
             transform_component.translation[1],
             transform_component.translation[2],
@@ -102,19 +102,21 @@ impl CameraParameters {
         // it cannot use. An impossible field of view or near/far pair would
         // otherwise become an infinity or a NaN in the matrix, which draws
         // nothing and leaves no error to look at.
-        let (vertical_fov, near, far, perspective_report) = sanitize(camera_component);
+        let (vertical_fov, near, far, perspective_report) =
+            sanitize_projection_inputs(camera_component);
         // An orthographic view covers a world height instead of an angle, so
-        // its size is what has to be usable. `sanitize` still checks the field
-        // of view above, but no matrix here reads it.
+        // its size is what has to be usable. `sanitize_projection_inputs` still
+        // checks the field of view above, but no matrix here reads it.
         let (projection, orthographic_report) = if camera_component.orthographic {
-            let (orthographic_height, report) = sanitize_orthographic_height(camera_component);
+            let (orthographic_height, orthographic_report) =
+                sanitize_orthographic_height(camera_component);
             (
                 orthographic_matrix(orthographic_height, near, far, aspect_ratio),
-                report,
+                orthographic_report,
             )
         } else {
             (
-                projection_matrix(vertical_fov, near, far, aspect_ratio),
+                perspective_matrix(vertical_fov, near, far, aspect_ratio),
                 None,
             )
         };
@@ -138,8 +140,17 @@ impl CameraParameters {
     /// A renderer that draws an off-screen snapshot is handed its camera this
     /// way. A pick crops the projection to the one pixel under the pointer, and
     /// no camera component can express that.
-    pub fn update_from_matrices(&mut self, position: [f32; 3], view_projection_matrix: Matrix4f) {
-        self.position = Vector4f::new(position[0], position[1], position[2], 0.0);
+    pub fn update_from_matrices(
+        &mut self,
+        camera_position: [f32; 3],
+        view_projection_matrix: Matrix4f,
+    ) {
+        self.camera_position = Vector4f::new(
+            camera_position[0],
+            camera_position[1],
+            camera_position[2],
+            0.0,
+        );
         self.view_projection_matrix = view_projection_matrix;
         self.inverse_view_projection_matrix = view_projection_matrix.inverse();
     }
@@ -157,9 +168,9 @@ impl CameraParameters {
 /// the view matrix that reads it. Two points at the same place have no
 /// direction to aim along, and the camera keeps the unturned rotation.
 pub fn look_at_transform(eye: Vector3f, target: Vector3f) -> TransformComponent {
-    let forward = target - eye;
-    let rotation = if forward.length_squared() > f32::EPSILON {
-        glam::Quat::from_rotation_arc(Vector3f::NEG_Z, forward.normalize())
+    let look_direction = target - eye;
+    let rotation = if look_direction.length_squared() > f32::EPSILON {
+        glam::Quat::from_rotation_arc(Vector3f::NEG_Z, look_direction.normalize())
     } else {
         glam::Quat::IDENTITY
     };
@@ -177,7 +188,7 @@ pub fn look_at_transform(eye: Vector3f, target: Vector3f) -> TransformComponent 
 /// has no length would spread NaN values through every basis vector, so it is
 /// replaced before this function uses it.
 pub fn view_matrix(transform_component: &TransformComponent) -> Matrix4f {
-    let position = Vector3f::from_array(transform_component.translation);
+    let camera_position = Vector3f::from_array(transform_component.translation);
     // The shared helper normalizes the quaternion, and reads a value that is
     // not finite or is too close to zero as the identity. That keeps NaN
     // values out of the view direction.
@@ -185,7 +196,7 @@ pub fn view_matrix(transform_component: &TransformComponent) -> Matrix4f {
         transform_component.rotation,
     ));
     glam::camera::rh::view::look_to_mat4(
-        position,
+        camera_position,
         rotation * Vector3f::NEG_Z,
         rotation * Vector3f::Y,
     )
@@ -196,10 +207,10 @@ pub fn view_matrix(transform_component: &TransformComponent) -> Matrix4f {
 ///
 /// That is the DirectX convention, which is why glam is asked for it rather
 /// than for the OpenGL one. `vertical_fov` is in degrees, as the component
-/// stores it. The inputs are expected to come from [`sanitize`], so
-/// `perspective` never divides by a zero angle or a non-positive plane
-/// distance.
-pub fn projection_matrix(vertical_fov: f32, near: f32, far: f32, aspect_ratio: f32) -> Matrix4f {
+/// stores it. The inputs are expected to come from
+/// [`sanitize_projection_inputs`], so `perspective` never divides by a zero
+/// angle or a non-positive plane distance.
+pub fn perspective_matrix(vertical_fov: f32, near: f32, far: f32, aspect_ratio: f32) -> Matrix4f {
     glam::camera::rh::proj::directx::perspective(vertical_fov.to_radians(), aspect_ratio, near, far)
 }
 
@@ -209,8 +220,9 @@ pub fn projection_matrix(vertical_fov: f32, near: f32, far: f32, aspect_ratio: f
 /// `orthographic_height` is the world height the view covers from top to
 /// bottom, so the width is `orthographic_height * aspect_ratio`. Every parallel
 /// edge keeps its length on screen. The inputs are expected to come from
-/// [`sanitize`] and [`sanitize_orthographic_height`], so neither a zero size
-/// nor a zero thickness between the planes reaches the matrix.
+/// [`sanitize_projection_inputs`] and [`sanitize_orthographic_height`], so
+/// neither a zero size nor a zero thickness between the planes reaches the
+/// matrix.
 pub fn orthographic_matrix(
     orthographic_height: f32,
     near: f32,
@@ -234,8 +246,8 @@ pub fn orthographic_matrix(
 /// The matrix divides nothing by the height, but a height of zero would flatten
 /// the view to a line and a negative one would mirror the world. So a height
 /// that is not a finite positive number is replaced with the component's
-/// default. The returned text names the replacement, the way [`sanitize`] does
-/// for the perspective inputs.
+/// default. The returned text names the replacement, the way
+/// [`sanitize_projection_inputs`] does for the perspective inputs.
 pub fn sanitize_orthographic_height(camera_component: &CameraComponent) -> (f32, Option<String>) {
     let orthographic_height = camera_component.orthographic_height;
     if orthographic_height.is_finite() && orthographic_height > 0.0 {
@@ -262,7 +274,9 @@ pub fn sanitize_orthographic_height(camera_component: &CameraComponent) -> (f32,
 /// default far distance, because a world may place its near plane past the
 /// default far plane. The returned text names each replacement, so the caller
 /// can report what it did.
-pub fn sanitize(camera_component: &CameraComponent) -> (f32, f32, f32, Option<String>) {
+pub fn sanitize_projection_inputs(
+    camera_component: &CameraComponent,
+) -> (f32, f32, f32, Option<String>) {
     let mut replacement_reasons = Vec::new();
     let default_camera_component = CameraComponent::default();
 
@@ -327,7 +341,7 @@ mod tests {
             ..CameraComponent::default()
         };
 
-        let (vertical_fov, near, far, replacement_report) = sanitize(&camera);
+        let (vertical_fov, near, far, replacement_report) = sanitize_projection_inputs(&camera);
 
         assert_eq!((vertical_fov, near, far), (45.0, 0.5, 250.0));
         assert!(replacement_report.is_none());
@@ -342,7 +356,7 @@ mod tests {
             ..CameraComponent::default()
         };
 
-        let (vertical_fov, near, far, replacement_report) = sanitize(&camera);
+        let (vertical_fov, near, far, replacement_report) = sanitize_projection_inputs(&camera);
 
         assert_eq!(vertical_fov, 60.0);
         assert_eq!(near, 0.1);
@@ -361,7 +375,7 @@ mod tests {
             ..CameraComponent::default()
         };
 
-        let (_, near, far, replacement_report) = sanitize(&camera);
+        let (_, near, far, replacement_report) = sanitize_projection_inputs(&camera);
 
         assert_eq!(near, 10.0);
         assert!(far > near);
@@ -383,7 +397,9 @@ mod tests {
         };
 
         assert!(
-            parameters.update(&camera, &transform, 1.0).is_none(),
+            parameters
+                .update_from_components(&camera, &transform, 1.0)
+                .is_none(),
             "the default camera's values are usable"
         );
 
@@ -411,9 +427,12 @@ mod tests {
             scale: [1.0; 3],
         };
 
-        parameters.update(&CameraComponent::default(), &transform, 1.5);
+        parameters.update_from_components(&CameraComponent::default(), &transform, 1.5);
 
-        assert_eq!(parameters.position, Vector4f::new(3.0, -2.0, 7.0, 0.0));
+        assert_eq!(
+            parameters.camera_position,
+            Vector4f::new(3.0, -2.0, 7.0, 0.0)
+        );
     }
 
     /// The inverse matrix takes a clip-space point back to where it came from,
@@ -426,15 +445,18 @@ mod tests {
             rotation: glam::Quat::from_rotation_y(0.8).to_array(),
             scale: [1.0; 3],
         };
-        parameters.update(&CameraComponent::default(), &transform, 16.0 / 9.0);
+        parameters.update_from_components(&CameraComponent::default(), &transform, 16.0 / 9.0);
 
-        let world = glam::Vec4::new(-4.0, 1.5, 6.0, 1.0);
-        let clip = parameters.view_projection_matrix * world;
-        let restored = parameters.inverse_view_projection_matrix * clip;
+        let world_position = glam::Vec4::new(-4.0, 1.5, 6.0, 1.0);
+        let clip_position = parameters.view_projection_matrix * world_position;
+        let restored_position = parameters.inverse_view_projection_matrix * clip_position;
 
         assert!(
-            (restored / restored.w - world).abs().max_element() < 1e-4,
-            "{restored:?}"
+            (restored_position / restored_position.w - world_position)
+                .abs()
+                .max_element()
+                < 1e-4,
+            "{restored_position:?}"
         );
     }
 
@@ -454,7 +476,9 @@ mod tests {
             scale: [1.0; 3],
         };
         assert!(
-            parameters.update(&camera, &transform, 2.0).is_none(),
+            parameters
+                .update_from_components(&camera, &transform, 2.0)
+                .is_none(),
             "an orthographic camera's values are usable"
         );
 
@@ -484,7 +508,7 @@ mod tests {
             ..CameraComponent::default()
         };
         let transform = TransformComponent::default();
-        parameters.update(&camera, &transform, 1.0);
+        parameters.update_from_components(&camera, &transform, 1.0);
 
         let near_point = parameters.view_projection_matrix * glam::Vec4::new(1.0, 0.0, -2.0, 1.0);
         let far_point = parameters.view_projection_matrix * glam::Vec4::new(1.0, 0.0, -40.0, 1.0);
@@ -506,7 +530,7 @@ mod tests {
             vertical_fov: 20.0,
             ..CameraComponent::default()
         };
-        parameters.update(&camera, &TransformComponent::default(), 1.0);
+        parameters.update_from_components(&camera, &TransformComponent::default(), 1.0);
 
         let (orthographic_height, replacement_report) = sanitize_orthographic_height(&camera);
         assert_eq!(
@@ -518,7 +542,7 @@ mod tests {
         let mut camera_with_negative_height = camera;
         camera_with_negative_height.orthographic_height = -4.0;
         let replacement_report = CameraParameters::new()
-            .update(
+            .update_from_components(
                 &camera_with_negative_height,
                 &TransformComponent::default(),
                 1.0,
@@ -543,12 +567,13 @@ mod tests {
             orthographic_height: 3.0,
             ..CameraComponent::default()
         };
-        parameters.update(&camera, &TransformComponent::default(), 1.5);
+        parameters.update_from_components(&camera, &TransformComponent::default(), 1.5);
 
-        let expected = projection_matrix(camera.vertical_fov, camera.near, camera.far, 1.5);
+        let expected_view_projection =
+            perspective_matrix(camera.vertical_fov, camera.near, camera.far, 1.5);
         assert_eq!(
             parameters.view_projection_matrix,
-            expected * view_matrix(&TransformComponent::default())
+            expected_view_projection * view_matrix(&TransformComponent::default())
         );
     }
 
@@ -558,14 +583,19 @@ mod tests {
     fn a_look_at_camera_faces_its_target() {
         let transform = look_at_transform(Vector3f::new(3.0, 2.0, 5.0), Vector3f::ZERO);
         let mut parameters = CameraParameters::new();
-        parameters.update(&CameraComponent::default(), &transform, 1.0);
+        parameters.update_from_components(&CameraComponent::default(), &transform, 1.0);
 
-        let target = parameters.view_projection_matrix * glam::Vec4::new(0.0, 0.0, 0.0, 1.0);
+        let target_clip_position =
+            parameters.view_projection_matrix * glam::Vec4::new(0.0, 0.0, 0.0, 1.0);
 
-        assert!(target.w > 0.0, "the target is in front of the camera");
         assert!(
-            (target.x / target.w).abs() < 1e-5 && (target.y / target.w).abs() < 1e-5,
-            "and in the middle of the view: {target:?}"
+            target_clip_position.w > 0.0,
+            "the target is in front of the camera"
+        );
+        assert!(
+            (target_clip_position.x / target_clip_position.w).abs() < 1e-5
+                && (target_clip_position.y / target_clip_position.w).abs() < 1e-5,
+            "and in the middle of the view: {target_clip_position:?}"
         );
     }
 }

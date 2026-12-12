@@ -205,13 +205,23 @@ pub fn install(
     assets: &mut AssetManager,
 ) -> Result<Vec<Handle<RenderPass>>, Box<dyn std::error::Error>> {
     // Step 1: Hand back the passes when the store already holds all four.
-    if let (Some(bloom_pass), Some(composite_pass), Some(tonemap_pass), Some(lens_pass)) = (
+    if let (
+        Some(bloom_pass_handle),
+        Some(composite_pass_handle),
+        Some(tonemap_pass_handle),
+        Some(lens_pass_handle),
+    ) = (
         assets.handle_by_name::<RenderPass>(BLOOM_PASS),
         assets.handle_by_name::<RenderPass>(COMPOSITE_PASS),
         assets.handle_by_name::<RenderPass>(TONEMAP_PASS),
         assets.handle_by_name::<RenderPass>(LENS_PASS),
     ) {
-        return Ok(vec![bloom_pass, composite_pass, tonemap_pass, lens_pass]);
+        return Ok(vec![
+            bloom_pass_handle,
+            composite_pass_handle,
+            tonemap_pass_handle,
+            lens_pass_handle,
+        ]);
     }
 
     // Step 2: Generate the grain tile the lens pass samples. The pattern only
@@ -220,10 +230,10 @@ pub fn install(
     let grain_texture_handle = assets.add_named(GRAIN_TEXTURE_NAME, grain_texture())?;
 
     // Step 3: Build the four passes in the order the frame runs them.
-    let prefilter_shader =
+    let prefilter_shader_handle =
         crate::pipelines::import_shader(assets, PREFILTER_SHADER, PREFILTER_GUID)?;
     let bloom_pass = RenderPass::new(BLOOM_PASS)
-        .with_shader(prefilter_shader)
+        .with_shader(prefilter_shader_handle)
         .with_kind(PassKind::Fullscreen)
         .with_input("hdr", HDR_TARGET)
         .with_parameter(
@@ -241,10 +251,10 @@ pub fn install(
         bloom_pass,
     )?;
 
-    let composite_shader =
+    let composite_shader_handle =
         crate::pipelines::import_shader(assets, COMPOSITE_SHADER, COMPOSITE_GUID)?;
     let composite_pass = RenderPass::new(COMPOSITE_PASS)
-        .with_shader(composite_shader)
+        .with_shader(composite_shader_handle)
         .with_kind(PassKind::Fullscreen)
         .with_input("hdr", HDR_TARGET)
         .with_input("bloom", BLOOM_TARGET)
@@ -269,9 +279,10 @@ pub fn install(
         MID_GREY_IN,
         MID_GREY_OUT,
     );
-    let tonemap_shader = crate::pipelines::import_shader(assets, TONEMAP_SHADER, TONEMAP_GUID)?;
+    let tonemap_shader_handle =
+        crate::pipelines::import_shader(assets, TONEMAP_SHADER, TONEMAP_GUID)?;
     let tonemap_pass = RenderPass::new(TONEMAP_PASS)
-        .with_shader(tonemap_shader)
+        .with_shader(tonemap_shader_handle)
         .with_kind(PassKind::Fullscreen)
         .with_input("hdr", LIT_TARGET)
         .with_parameter("contrast", MaterialParameter::Scalar(TONEMAP_CONTRAST))
@@ -287,9 +298,9 @@ pub fn install(
     )?;
 
     // The last pass writes the surface, so the chain ends here.
-    let lens_shader = crate::pipelines::import_shader(assets, LENS_SHADER, LENS_GUID)?;
+    let lens_shader_handle = crate::pipelines::import_shader(assets, LENS_SHADER, LENS_GUID)?;
     let lens_pass = RenderPass::new(LENS_PASS)
-        .with_shader(lens_shader)
+        .with_shader(lens_shader_handle)
         .with_kind(PassKind::Fullscreen)
         .with_input("source", LDR_TARGET)
         .with_texture("grain", grain_texture_handle)
@@ -346,13 +357,16 @@ fn lottes_bc(
     mid_grey_in: f32,
     mid_grey_out: f32,
 ) -> (f32, f32) {
-    let hdr_a = hdr_max.powf(contrast);
-    let mid_a = mid_grey_in.powf(contrast);
-    let hdr_ad = hdr_a.powf(shoulder);
-    let mid_ad = mid_a.powf(shoulder);
-    let denominator = (hdr_ad - mid_ad) * mid_grey_out;
-    let b = (-mid_a + hdr_a * mid_grey_out) / denominator;
-    let c = (hdr_ad * mid_a - hdr_a * mid_ad * mid_grey_out) / denominator;
+    let hdr_contrast_power = hdr_max.powf(contrast);
+    let mid_grey_contrast_power = mid_grey_in.powf(contrast);
+    let hdr_contrast_shoulder_power = hdr_contrast_power.powf(shoulder);
+    let mid_grey_contrast_shoulder_power = mid_grey_contrast_power.powf(shoulder);
+    let denominator =
+        (hdr_contrast_shoulder_power - mid_grey_contrast_shoulder_power) * mid_grey_out;
+    let b = (-mid_grey_contrast_power + hdr_contrast_power * mid_grey_out) / denominator;
+    let c = (hdr_contrast_shoulder_power * mid_grey_contrast_power
+        - hdr_contrast_power * mid_grey_contrast_shoulder_power * mid_grey_out)
+        / denominator;
     (b, c)
 }
 

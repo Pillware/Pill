@@ -49,20 +49,20 @@ fn main() {
     // a source added in a directory the last run never saw still re-runs this
     // script; the per-file watches below cover only what existed then.
     println!("cargo:rerun-if-changed={}", resources_directory.display());
-    let cook_report = pill_assets::cook_shader_tree(&resources_directory)
+    let shader_tree_report = pill_assets::cook_shader_tree(&resources_directory)
         .unwrap_or_else(|error| panic!("shader cooking failed: {error}"));
 
     // Step 3: Tell cargo what to watch: the layout's directories, every header
     // and every source the cook found. Headers go in too, because a source can
     // include any of them through the include path and cargo's directives take
     // no glob.
-    for directory in cook_report.layout.watched_directories() {
-        println!("cargo:rerun-if-changed={}", directory.display());
+    for watched_directory in shader_tree_report.layout.watched_directories() {
+        println!("cargo:rerun-if-changed={}", watched_directory.display());
     }
-    for header_path in &cook_report.header_files {
+    for header_path in &shader_tree_report.header_files {
         println!("cargo:rerun-if-changed={}", header_path.display());
     }
-    for source_path in &cook_report.discovered_sources {
+    for source_path in &shader_tree_report.discovered_sources {
         println!("cargo:rerun-if-changed={}", source_path.display());
     }
 }

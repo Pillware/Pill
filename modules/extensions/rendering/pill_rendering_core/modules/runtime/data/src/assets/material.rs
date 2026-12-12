@@ -220,7 +220,7 @@ pub const DEFAULT_MATERIAL_PATH: &str = "materials/pill.pbr.material";
 /// material expects to see shading from, and to be able to change the colour
 /// of.
 ///
-/// [`neutral_material_parameters`] is the other kind of default: the
+/// [`identity_material_parameters`] is the other kind of default: the
 /// multipliers the shipped default material carries, so that a bound map passes
 /// through unchanged. With no maps bound it is a fully metallic white surface
 /// that gives off white light.
@@ -249,7 +249,7 @@ pub fn new_material_parameters() -> BTreeMap<String, MaterialParameter> {
 /// bound map unchanged, and a slot left unset would pack as zero instead. The
 /// names are the material slot vocabulary the shipped shaders use; a renderer
 /// whose shader declares other slots ignores them.
-pub fn neutral_material_parameters() -> BTreeMap<String, MaterialParameter> {
+pub fn identity_material_parameters() -> BTreeMap<String, MaterialParameter> {
     BTreeMap::from([
         (
             "pbr_base".to_owned(),
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(material.parameters, new_material_parameters());
         assert_ne!(
             material.parameters,
-            neutral_material_parameters(),
+            identity_material_parameters(),
             "a new material is a surface to look at, not the identity multipliers"
         );
         assert_eq!(material.rendering_order, u8::MAX);
@@ -384,7 +384,7 @@ mod tests {
         assert_eq!(shipped_material.shader, material.shader);
         assert_eq!(
             shipped_material.parameters,
-            neutral_material_parameters(),
+            identity_material_parameters(),
             "the shipped file keeps the identity multipliers"
         );
         assert!(shipped_material.textures.is_empty());
