@@ -2569,6 +2569,7 @@ name = "pill_dev_interpreter"
 version = "0.1.0"
 dependencies = [
  "naga 30.0.1",
+ "pill_rendering_shaders",
  "pill_shader_generated",
  "pill_shader_runtime",
 ]

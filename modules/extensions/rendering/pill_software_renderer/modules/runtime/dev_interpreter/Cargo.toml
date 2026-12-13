@@ -13,6 +13,14 @@ naga = { version = "30", features = ["wgsl-in"] }
 pill_shader_runtime = { path = "../shader_runtime" }
 # The generated built-in shaders; an edit is compared against its text.
 pill_shader_generated = { path = "../shader_generated" }
+# Cooks `res/shaders/**/*.hlsl` into the WGSL this crate reads, and is where the
+# stage text in `BUILT_IN_SOURCES` comes from: the crate embeds every cooked
+# stage, so a shader has one copy of its text in the build. It is also the
+# ordering edge - cargo builds a dependency before this crate, so the cook has
+# finished before anything here compiles. Without it a workspace build compiled
+# this crate while the cook was still running, and a fresh checkout failed with
+# "couldn't read ... .wgsl".
+pill_rendering_shaders = { path = "../../../../pill_rendering_core/modules/runtime/shaders", features = ["wgsl"] }
 
 [lib]
 # Named after the crate so the debugger's file-name fallback has one candidate.

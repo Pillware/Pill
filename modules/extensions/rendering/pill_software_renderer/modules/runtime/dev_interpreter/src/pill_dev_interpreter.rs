@@ -33,6 +33,9 @@ pub mod value;
 
 // External crates
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+use pill_rendering_shaders::{
+    DEFAULT_LIT_FRAGMENT, LAMBERT_FRAGMENT, TOON_FRAGMENT, UNLIT_FRAGMENT,
+};
 use pill_shader_generated::GeneratedShader;
 
 // Current crate
@@ -164,27 +167,25 @@ impl Program {
 /// The shader text that each built-in shader's generated code was built from.
 ///
 /// A shader asset carries its own text, so comparing the two shows whether the
-/// generated code still matches the shader the project has.
+/// generated code still matches the shader the project has. The text comes from
+/// the crate that embeds every cooked stage, so this table holds no copy of its
+/// own and no path that could drift from it.
 const BUILT_IN_SOURCES: [(&str, GeneratedShader, &str); 4] = [
     (
         "unlit_fragment",
         GeneratedShader::Unlit,
-        include_str!("../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/unlit_fragment.wgsl"),
+        UNLIT_FRAGMENT.source,
     ),
     (
         "lambert_fragment",
         GeneratedShader::Lambert,
-        include_str!("../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/lambert_fragment.wgsl"),
+        LAMBERT_FRAGMENT.source,
     ),
-    (
-        "toon_fragment",
-        GeneratedShader::Toon,
-        include_str!("../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/toon_fragment.wgsl"),
-    ),
+    ("toon_fragment", GeneratedShader::Toon, TOON_FRAGMENT.source),
     (
         "default_lit_fragment",
         GeneratedShader::SimpleLit,
-        include_str!("../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/simple_pipeline/default_lit_fragment.wgsl"),
+        DEFAULT_LIT_FRAGMENT.source,
     ),
 ];
 
@@ -271,8 +272,7 @@ mod tests {
 
     /// The shader text this test interprets, which is the one the built-in
     /// fragment stage is generated from.
-    const UNLIT_SOURCE: &str =
-        include_str!("../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/unlit_fragment.wgsl");
+    const UNLIT_SOURCE: &str = pill_rendering_shaders::UNLIT_FRAGMENT.source;
 
     /// Four texels a sample can land on: red, green, blue and white.
     const TEXELS: [u16; 4] = [0xF800, 0x07E0, 0x001F, 0xFFFF];
@@ -462,8 +462,7 @@ mod tests {
 
     /// The lambert shader's text, whose fragment stage sums its lights in a
     /// loop over the counts the draw hands it.
-    const LAMBERT_SOURCE: &str =
-        include_str!("../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/lambert_fragment.wgsl");
+    const LAMBERT_SOURCE: &str = pill_rendering_shaders::LAMBERT_FRAGMENT.source;
 
     /// What the lights buffer holds when the draw has no light. The loop that
     /// sums the lights runs zero times, so the interpreted shader and the
@@ -641,8 +640,7 @@ mod tests {
     }
 
     /// The toon shader's text, whose fragment stage turns the light into bands.
-    const TOON_SOURCE: &str =
-        include_str!("../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/builtin_shaders/toon_fragment.wgsl");
+    const TOON_SOURCE: &str = pill_rendering_shaders::TOON_FRAGMENT.source;
 
     /// A shader that branches on a value it computed, the toon band, agrees with
     /// its generated code when there is a light to band.
@@ -703,8 +701,7 @@ mod tests {
 
     /// The simple-lit shader's text, which reads a normal map and adds a
     /// specular term.
-    const SIMPLE_LIT_SOURCE: &str =
-        include_str!("../../../../../pill_rendering_core/modules/runtime/shaders/res/shaders/simple_pipeline/default_lit_fragment.wgsl");
+    const SIMPLE_LIT_SOURCE: &str = pill_rendering_shaders::DEFAULT_LIT_FRAGMENT.source;
 
     /// A shader that samples a second texture and raises the light to a power
     /// agrees with its generated code when there is a light to reflect.
