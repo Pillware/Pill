@@ -1,0 +1,17 @@
+[package]
+name = "embedded_device_display"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+# `cdylib` for the host's hot-reloading DLL, `rlib` so a shipping or web build links it in.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pill_core = { path = "../../../../../engine/pill_core" }
+pill_engine = { path = "../../../../../engine/pill_engine" }
+pill_rendering = { path = "../../../pill_rendering_core/modules/runtime/data" }
+pill_ui_frame = { path = "../../../../../rendering/pill_ui_frame" }
+
+# Not a workspace member: the host generates a `host_project_*` crate against this manifest.
+[workspace]

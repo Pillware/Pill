@@ -1,0 +1,15 @@
+format_version: 1
+asset_type: pill_rendering::Shader
+guid: 8c3b4e5f6d7048c9be0f2a3142536677
+settings:
+  vertex: shaders/common_shaders/default_vertex.wgsl
+  parameters:
+  - name: base_color
+    type: Color
+  textures:
+  - name: color
+    type: Color
+    texture_binding: 0
+    sampler_binding: 1
+  engine_parameters: true
+  camera_parameters: true

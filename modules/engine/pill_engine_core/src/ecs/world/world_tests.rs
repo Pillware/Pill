@@ -12,8 +12,8 @@
 //! # Design
 //!
 //! One test module that can reach every private part of the world, so a test
-//! builds a world out of the parts it needs instead of declaring its own
-//! fixtures.
+//! can set up the exact state it needs and read the world's own bookkeeping
+//! back.
 
 // Current crate
 use super::*;
@@ -265,15 +265,15 @@ fn relayout_leaves_change_ticks_alone() {
         .row_ticks_mut(location.index_in_archetype)
         .unwrap()
         .set_changed(changed_tick);
-    let before = ticks_of_row(&world, entity, component_id);
+    let ticks_before_relayout = ticks_of_row(&world, entity, component_id);
 
     world
         .relayout_descriptor_component(component_id, 16, 8, 200, &FieldPlan::new())
         .unwrap();
 
-    let after = ticks_of_row(&world, entity, component_id);
-    assert_eq!(after.added, before.added);
-    assert_eq!(after.changed, changed_tick);
+    let ticks_after_relayout = ticks_of_row(&world, entity, component_id);
+    assert_eq!(ticks_after_relayout.added, ticks_before_relayout.added);
+    assert_eq!(ticks_after_relayout.changed, changed_tick);
 }
 
 /// A remap moves the rows from the predecessor registration to the successor.
@@ -456,14 +456,14 @@ fn remap_reshapes_rows_through_the_plan() {
         .remap_descriptor_component(source_component_id, successor_component_id, &plan)
         .unwrap();
 
-    let mut expected = 2_u32.to_ne_bytes().to_vec();
-    expected.extend_from_slice(&1_u32.to_ne_bytes());
-    expected.extend_from_slice(&0_u32.to_ne_bytes());
+    let mut expected_row_bytes = 2_u32.to_ne_bytes().to_vec();
+    expected_row_bytes.extend_from_slice(&1_u32.to_ne_bytes());
+    expected_row_bytes.extend_from_slice(&0_u32.to_ne_bytes());
     assert_eq!(
         world
             .descriptor_component_bytes(entity, successor_component_id)
             .unwrap(),
-        expected.as_slice()
+        expected_row_bytes.as_slice()
     );
 }
 
@@ -535,14 +535,14 @@ fn a_plan_default_fills_an_added_field_and_never_overrides_a_copied_one() {
         .relayout_descriptor_component(component_id, 12, 4, 101, &plan)
         .unwrap();
 
-    let mut expected = 1_u32.to_ne_bytes().to_vec();
-    expected.extend_from_slice(&2_u32.to_ne_bytes());
-    expected.extend_from_slice(&6_u32.to_ne_bytes());
+    let mut expected_row_bytes = 1_u32.to_ne_bytes().to_vec();
+    expected_row_bytes.extend_from_slice(&2_u32.to_ne_bytes());
+    expected_row_bytes.extend_from_slice(&6_u32.to_ne_bytes());
     assert_eq!(
         world
             .descriptor_component_bytes(entity, component_id)
             .unwrap(),
-        expected.as_slice(),
+        expected_row_bytes.as_slice(),
         "the added field takes its default and the copied fields keep their values"
     );
 }
@@ -605,7 +605,7 @@ fn retire_component_storage_frees_a_descriptor_component() {
     );
 
     // The name and the bit can be taken by a later declaration.
-    let replacement = world
+    let replacement_component_id = world
         .register_component_descriptor(
             0xCB,
             "Project.Retired",
@@ -619,7 +619,7 @@ fn retire_component_storage_frees_a_descriptor_component() {
         world
             .resolve_component_id_by_name_any("Project.Retired")
             .unwrap(),
-        Some(replacement)
+        Some(replacement_component_id)
     );
 }
 
@@ -735,11 +735,11 @@ fn relayout_reaches_an_archetype_that_lost_its_last_row() {
             Blittability::engine_verified(),
         )
         .unwrap();
-    let disposable = world
+    let disposable_entity = world
         .create_descriptor_entity(&[(component_id, two_u32_row(1, 2))])
         .unwrap();
-    let archetype_id = world.storage.entity_locations[&disposable].archetype_id;
-    assert!(world.destroy_entity(disposable));
+    let archetype_id = world.storage.entity_locations[&disposable_entity].archetype_id;
+    assert!(world.destroy_entity(disposable_entity));
 
     world
         .relayout_descriptor_component(component_id, 16, 8, 200, &FieldPlan::new())
@@ -813,20 +813,21 @@ fn relayout_refuses_what_it_cannot_migrate() {
     // A column that goes missing is reported before the first migration,
     // so the archetypes holding rows keep them. The destination archetype
     // is made to list the component without storing a column for it.
-    let holder = world
+    let holder_entity = world
         .create_descriptor_entity(&[(component_id, 8_u64.to_ne_bytes().to_vec())])
         .unwrap();
-    let stripped = world.get_or_create_archetype(vec![component_id, ComponentId::of::<Position>()]);
+    let stripped_archetype_id =
+        world.get_or_create_archetype(vec![component_id, ComponentId::of::<Position>()]);
     assert!(world
         .storage
         .archetypes
-        .get_mut(&stripped)
+        .get_mut(&stripped_archetype_id)
         .unwrap()
         .component_storages
         .remove(component_id)
         .is_some());
     let row_bytes_before = world
-        .descriptor_component_bytes(holder, component_id)
+        .descriptor_component_bytes(holder_entity, component_id)
         .expect("the entity has a row")
         .to_vec();
     assert!(matches!(
@@ -834,19 +835,19 @@ fn relayout_refuses_what_it_cannot_migrate() {
         Err(WorldError::DescriptorStorageMissing { .. })
     ));
     assert_eq!(
-        world.descriptor_component_bytes(holder, component_id),
+        world.descriptor_component_bytes(holder_entity, component_id),
         Some(row_bytes_before.as_slice()),
         "a refused relayout left the row it would have migrated alone"
     );
 
     // Put the stripped column back, then give the live column a shape the
-    // factory does not know about: 16 bytes while the factory still says 8.
-    // The mismatch is reported too, and the column keeps its shape instead of
-    // being silently rewritten.
+    // factory does not know about. The column is set to 16 bytes while the
+    // factory still says 8, and that mismatch is reported too. The column
+    // keeps its shape instead of being quietly rewritten.
     world
         .storage
         .archetypes
-        .get_mut(&stripped)
+        .get_mut(&stripped_archetype_id)
         .unwrap()
         .component_storages
         .insert(
@@ -860,7 +861,7 @@ fn relayout_refuses_what_it_cannot_migrate() {
             .expect("the drifted layout is still a valid allocation layout"),
         );
     {
-        let location = world.storage.entity_locations[&holder];
+        let location = world.storage.entity_locations[&holder_entity];
         let column = world
             .storage
             .archetypes
@@ -885,7 +886,7 @@ fn relayout_refuses_what_it_cannot_migrate() {
         Err(WorldError::ComponentColumnLayoutMismatch { .. })
     ));
     assert_eq!(
-        world.storage.archetypes[&world.storage.entity_locations[&holder].archetype_id]
+        world.storage.archetypes[&world.storage.entity_locations[&holder_entity].archetype_id]
             .component_storages
             .get(component_id)
             .expect("column")
@@ -1085,10 +1086,10 @@ fn descriptor_component_ticks_survive_archetype_migration() {
         .is_none());
 }
 
-/// The native byte-chunk accessor exposes a native column's rows as raw
-/// bytes with the correct element size, mirroring the descriptor path used
-/// by the C# backend for extension components. Descriptor components
-/// are rejected by it.
+/// The native byte-chunk accessor hands out a native column's rows as raw
+/// bytes and reports the size of one element, the same shape the descriptor
+/// accessor gives the C# backend for extension components. Descriptor
+/// components themselves are refused, because that other path owns them.
 #[test]
 fn native_component_chunk_mut_exposes_raw_rows() {
     let mut world = World::new();
@@ -1140,7 +1141,7 @@ fn native_component_chunk_mut_exposes_raw_rows() {
     assert!(world
         .native_component_chunk_mut(descriptor_component_id, 0)
         .is_none());
-    // A registered descriptor id with no rows is refused too.
+    // A second descriptor id, never given a row, is refused for the same reason.
     let unused_descriptor_id = world
         .register_component_descriptor(
             0xD2,
@@ -1189,10 +1190,10 @@ fn byte_component_adder_writes_native_bytes() {
     assert_eq!(position.y, -3.25);
 }
 
-/// The sweep by id frees a column whose factory is gone, whether the column
-/// still holds rows or not. The archetype stops listing the id, so the host
-/// can unmap a retired image without leaving a column whose drop code lived in
-/// it.
+/// The sweep over component ids frees a column whose factory is gone, even
+/// while the column still holds a row. The archetype stops listing the id,
+/// so the host can unmap a retired image without leaving behind a column
+/// whose drop code lived in that image.
 #[cfg(feature = "development")]
 #[test]
 fn a_column_whose_factory_vanished_is_dropped_before_eviction() {
@@ -1240,9 +1241,10 @@ fn a_column_whose_factory_vanished_is_dropped_before_eviction() {
     );
 }
 
-/// A descriptor declaration with a zero width, a bad alignment, an oversized
-/// width, a reused id or a reused schema hash is refused, and so is a row
-/// whose payload does not match the declared size.
+/// A descriptor declaration is refused when its width is zero, its alignment
+/// is bad, or its width is too large. It is refused too when its id or its
+/// schema hash is already taken, and a row whose payload does not match the
+/// declared size is refused as well.
 #[test]
 fn invalid_descriptor_component_layouts_are_rejected() {
     let mut world = World::new();
@@ -1334,7 +1336,7 @@ fn test_create_entities_with_different_components() {
     for (archetype_id, archetype) in world.storage.archetypes.iter() {
         println!("\n--- Verifying Archetype {:?} ---", archetype_id);
 
-        let comp_names: Vec<String> = archetype
+        let component_names: Vec<String> = archetype
             .component_types
             .iter()
             .filter_map(|component_id| {
@@ -1345,7 +1347,7 @@ fn test_create_entities_with_different_components() {
             })
             .collect();
 
-        println!("Components: {:?}", comp_names);
+        println!("Components: {:?}", component_names);
 
         // Build expected mask from component types
         let mut expected_mask = ComponentMask::empty();
@@ -1438,10 +1440,11 @@ impl crate::component::Component for UnregisteredComponent {}
 
 /// Adding a component whose type the world never registered is refused.
 ///
-/// The destination archetype is derived from component bits, so an
-/// unregistered type contributes none and the destination resolves to the
-/// entity's current archetype. Without the refusal the migration would
-/// short-circuit, and the add would report success while storing nothing.
+/// The destination archetype is built from the component bits, so an
+/// unregistered type adds no bit and the destination comes out as the
+/// entity's current archetype. Without the refusal the migration would find
+/// the archetype the entity is already in and return early, reporting success
+/// while storing nothing.
 #[test]
 fn test_add_component_refuses_unregistered_type() {
     let mut world = setup_world();
@@ -1640,11 +1643,14 @@ fn test_destroy_already_destroyed_entity() {
         .build()
         .unwrap();
 
-    let result1 = world.destroy_entity(entity);
-    assert!(result1);
+    let first_destroy_result = world.destroy_entity(entity);
+    assert!(first_destroy_result);
 
-    let result2 = world.destroy_entity(entity);
-    assert!(!result2, "Should fail to destroy already-destroyed entity");
+    let second_destroy_result = world.destroy_entity(entity);
+    assert!(
+        !second_destroy_result,
+        "Should fail to destroy already-destroyed entity"
+    );
 }
 
 /// `cleanup_empty_archetypes` drops the archetype an entity left behind and
@@ -1668,15 +1674,15 @@ fn test_cleanup_empty_archetypes() {
         .build()
         .unwrap();
 
-    let initial_archetypes = world.storage.archetypes.len();
-    assert_eq!(initial_archetypes, 2);
+    let initial_archetype_count = world.storage.archetypes.len();
+    assert_eq!(initial_archetype_count, 2);
 
     // Destroy one entity, leaving one archetype empty
     let _ = world.destroy_entity(entity1);
 
     world.cleanup_empty_archetypes();
 
-    assert!(world.storage.archetypes.len() < initial_archetypes);
+    assert!(world.storage.archetypes.len() < initial_archetype_count);
     assert!(world.storage.entity_locations.contains_key(&entity2));
 }
 
@@ -1805,7 +1811,7 @@ fn test_archetype_print_info() {
         "Archetype should have 2 component types"
     );
 
-    let comp_names: Vec<String> = archetype
+    let component_names: Vec<String> = archetype
         .component_types
         .iter()
         .filter_map(|component_id| {
@@ -1816,23 +1822,23 @@ fn test_archetype_print_info() {
         })
         .collect();
 
-    assert_eq!(comp_names.len(), 2, "Should have 2 component names");
+    assert_eq!(component_names.len(), 2, "Should have 2 component names");
 
-    let has_position = comp_names.iter().any(|name| name.contains("Position"));
-    let has_velocity = comp_names.iter().any(|name| name.contains("Velocity"));
+    let has_position = component_names.iter().any(|name| name.contains("Position"));
+    let has_velocity = component_names.iter().any(|name| name.contains("Velocity"));
 
     assert!(
         has_position,
         "Should contain Position component, found: {:?}",
-        comp_names
+        component_names
     );
     assert!(
         has_velocity,
         "Should contain Velocity component, found: {:?}",
-        comp_names
+        component_names
     );
 
-    println!("âœ“ Component names verified: {:?}", comp_names);
+    println!("âœ“ Component names verified: {:?}", component_names);
 }
 
 /// A recycled id carries the next generation, so the stale handle keeps
@@ -2046,28 +2052,28 @@ fn slot_at_generation_max_is_retired_not_wrapped() {
 
     // Start the slot's first life with a real entity one generation below the
     // ceiling.
-    let stale = world
+    let stale_entity = world
         .create_entity()
         .with(Position { x: 0.0, y: 0.0 })
         .build()
         .unwrap();
-    assert_eq!(stale.id, 7);
-    assert_eq!(stale.generation, u32::MAX - 1);
+    assert_eq!(stale_entity.id, 7);
+    assert_eq!(stale_entity.generation, u32::MAX - 1);
 
     // Destroying it recycles the slot one step closer to the ceiling.
-    assert!(world.destroy_entity(stale));
+    assert!(world.destroy_entity(stale_entity));
     assert_eq!(world.storage.free_entity_ids.as_slice(), &[(7, u32::MAX)]);
 
     // The slot's second life starts at the ceiling itself.
-    let ceiling = world
+    let ceiling_entity = world
         .create_entity()
         .with(Position { x: 0.0, y: 0.0 })
         .build()
         .unwrap();
-    assert_eq!(ceiling.generation, u32::MAX);
+    assert_eq!(ceiling_entity.generation, u32::MAX);
 
     // Destroying at the ceiling retires the slot instead of wrapping to 0.
-    assert!(world.destroy_entity(ceiling));
+    assert!(world.destroy_entity(ceiling_entity));
     assert!(
         world.storage.free_entity_ids.is_empty(),
         "the slot must be retired, not wrapped back to generation 0"
@@ -2075,13 +2081,19 @@ fn slot_at_generation_max_is_retired_not_wrapped() {
 
     // The id is never handed out again, so the stale handle can never
     // validate against a recycled entity.
-    let replacement = world
+    let replacement_entity = world
         .create_entity()
         .with(Position { x: 0.0, y: 0.0 })
         .build()
         .unwrap();
-    assert_ne!(replacement.id, 7, "a retired slot must not be recycled");
-    assert!(!world.is_entity_valid(stale), "the stale handle stays dead");
+    assert_ne!(
+        replacement_entity.id, 7,
+        "a retired slot must not be recycled"
+    );
+    assert!(
+        !world.is_entity_valid(stale_entity),
+        "the stale handle stays dead"
+    );
 }
 
 /// Component removal keeps an entity's id and generation, and ids freed from
@@ -2281,29 +2293,32 @@ fn test_component_swap_remove_on_destroy() {
 
     // entity1 sits at index 1, which the removal did not touch, so its values
     // stay.
-    let pos1 = world.get_component::<Position>(entity1).unwrap();
-    assert_eq!(pos1.x, 1.0, "entity1 Position.x should be 1.0");
-    assert_eq!(pos1.y, 1.0, "entity1 Position.y should be 1.0");
+    let entity1_position = world.get_component::<Position>(entity1).unwrap();
+    assert_eq!(entity1_position.x, 1.0, "entity1 Position.x should be 1.0");
+    assert_eq!(entity1_position.y, 1.0, "entity1 Position.y should be 1.0");
 
-    // entity2 now sits at index 0 and must read the row that followed it.
-    let pos2 = world.get_component::<Position>(entity2).unwrap();
+    // entity2 now sits at index 0, where the swap moved its own row.
+    let entity2_position = world.get_component::<Position>(entity2).unwrap();
 
     println!(
         "entity2 Position after entity0 destroyed: ({}, {})",
-        pos2.x, pos2.y
+        entity2_position.x, entity2_position.y
     );
-    println!("Expected: (2.0, 2.0), Got: ({}, {})", pos2.x, pos2.y);
+    println!(
+        "Expected: (2.0, 2.0), Got: ({}, {})",
+        entity2_position.x, entity2_position.y
+    );
 
     // The row entity2 reads is its own.
     assert_eq!(
-        pos2.x, 2.0,
+        entity2_position.x, 2.0,
         "BUG: entity2 should have Position.x = 2.0, but got {} (entity0's old data)",
-        pos2.x
+        entity2_position.x
     );
     assert_eq!(
-        pos2.y, 2.0,
+        entity2_position.y, 2.0,
         "BUG: entity2 should have Position.y = 2.0, but got {} (entity0's old data)",
-        pos2.y
+        entity2_position.y
     );
 
     println!("âœ“ Component swap_remove works correctly!");
@@ -2364,22 +2379,25 @@ fn test_component_cleanup_on_archetype_migration() {
     // the index entity0 left, so a column that did not swap-remove would give
     // it entity0's data.
 
-    let pos1 = world.get_component::<Position>(entity1).unwrap();
-    let vel1 = world.get_component::<Velocity>(entity1).unwrap();
-    assert_eq!(pos1.x, 1.0, "entity1 Position.x should be 1.0");
-    assert_eq!(vel1.x, 101.0, "entity1 Velocity.x should be 101.0");
-
-    let pos2 = world.get_component::<Position>(entity2).unwrap();
-    let vel2 = world.get_component::<Velocity>(entity2).unwrap();
+    let entity1_position = world.get_component::<Position>(entity1).unwrap();
+    let entity1_velocity = world.get_component::<Velocity>(entity1).unwrap();
+    assert_eq!(entity1_position.x, 1.0, "entity1 Position.x should be 1.0");
     assert_eq!(
-        pos2.x, 2.0,
+        entity1_velocity.x, 101.0,
+        "entity1 Velocity.x should be 101.0"
+    );
+
+    let entity2_position = world.get_component::<Position>(entity2).unwrap();
+    let entity2_velocity = world.get_component::<Velocity>(entity2).unwrap();
+    assert_eq!(
+        entity2_position.x, 2.0,
         "entity2 Position.x should be 2.0, but got {} (possible swap_remove bug)",
-        pos2.x
+        entity2_position.x
     );
     assert_eq!(
-        vel2.x, 102.0,
+        entity2_velocity.x, 102.0,
         "entity2 Velocity.x should be 102.0, but got {} (possible swap_remove bug)",
-        vel2.x
+        entity2_velocity.x
     );
 
     assert_eq!(
@@ -2394,10 +2412,16 @@ fn test_component_cleanup_on_archetype_migration() {
 
     // entity2 is now alone in the Position+Velocity archetype, and its values
     // must be unchanged.
-    let pos2 = world.get_component::<Position>(entity2).unwrap();
-    let vel2 = world.get_component::<Velocity>(entity2).unwrap();
-    assert_eq!(pos2.x, 2.0, "entity2 Position.x should still be 2.0");
-    assert_eq!(vel2.x, 102.0, "entity2 Velocity.x should still be 102.0");
+    let entity2_position_after_removal = world.get_component::<Position>(entity2).unwrap();
+    let entity2_velocity_after_removal = world.get_component::<Velocity>(entity2).unwrap();
+    assert_eq!(
+        entity2_position_after_removal.x, 2.0,
+        "entity2 Position.x should still be 2.0"
+    );
+    assert_eq!(
+        entity2_velocity_after_removal.x, 102.0,
+        "entity2 Velocity.x should still be 102.0"
+    );
 
     assert!(world.get_component::<Position>(entity1).is_some());
     assert!(world.get_component::<Velocity>(entity1).is_none());
@@ -2493,20 +2517,20 @@ fn entity_rows_list_live_entities_with_components() {
         .build()
         .unwrap();
 
-    let rows = world.entity_rows();
-    assert_eq!(rows.len(), 2);
+    let entity_rows = world.entity_rows();
+    assert_eq!(entity_rows.len(), 2);
     // The order follows the slot id, and `a` was created first with slot id 0.
-    assert_eq!(rows[0].entity, a);
-    assert_eq!(rows[0].components.len(), 2);
-    assert!(rows[0]
+    assert_eq!(entity_rows[0].entity, a);
+    assert_eq!(entity_rows[0].components.len(), 2);
+    assert!(entity_rows[0]
         .components
         .iter()
         .any(|name| name.contains("Position")));
-    assert!(rows[0]
+    assert!(entity_rows[0]
         .components
         .iter()
         .any(|name| name.contains("Velocity")));
-    assert_eq!(rows[1].components.len(), 1);
+    assert_eq!(entity_rows[1].components.len(), 1);
 
     // A destroyed entity no longer appears and reports no names.
     let _ = world.destroy_entity(a);
@@ -2521,7 +2545,7 @@ fn live_entities_match_entity_rows_in_slot_order() {
     let mut world = World::new();
     world.register_component::<Position>();
 
-    let created: Vec<Entity> = (0..5)
+    let created_entities: Vec<Entity> = (0..5)
         .map(|index| {
             world
                 .create_entity()
@@ -2535,12 +2559,12 @@ fn live_entities_match_entity_rows_in_slot_order() {
         .collect();
     let row_entities: Vec<Entity> = world.entity_rows().iter().map(|row| row.entity).collect();
     assert_eq!(world.live_entities(), row_entities);
-    assert_eq!(world.live_entities(), created);
+    assert_eq!(world.live_entities(), created_entities);
 
-    let _ = world.destroy_entity(created[2]);
-    let remaining = world.live_entities();
-    assert_eq!(remaining.len(), 4);
-    assert!(!remaining.contains(&created[2]));
+    let _ = world.destroy_entity(created_entities[2]);
+    let remaining_entities = world.live_entities();
+    assert_eq!(remaining_entities.len(), 4);
+    assert!(!remaining_entities.contains(&created_entities[2]));
 }
 
 /// `entity_component_names` includes runtime-defined (descriptor)
@@ -2570,10 +2594,10 @@ fn descriptor_components_appear_and_resolution_is_archetype_scoped() {
         .build()
         .unwrap();
 
-    let names = world
+    let component_names = world
         .entity_component_names(with_descriptor)
         .expect("entity alive");
-    assert_eq!(names, vec!["Demo.Thing"]);
+    assert_eq!(component_names, vec!["Demo.Thing"]);
 
     // Resolution is per entity. The descriptor component resolves only on the
     // entity that carries it, and Position only on its own entity.
@@ -2608,13 +2632,16 @@ fn registered_components_lists_every_type_sorted() {
         )
         .unwrap();
 
-    let registered = world.registered_components();
-    assert_eq!(registered.len(), 3);
+    let registered_components = world.registered_components();
+    assert_eq!(registered_components.len(), 3);
     // Sorted by name: the uppercase demo name sorts before the full type paths.
-    let names: Vec<String> = registered.iter().map(|(name, _)| name.clone()).collect();
-    assert_eq!(names[0], "Demo.Alpha");
-    assert!(names[1].contains("Position"));
-    assert!(names[2].contains("Velocity"));
+    let component_names: Vec<String> = registered_components
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert_eq!(component_names[0], "Demo.Alpha");
+    assert!(component_names[1].contains("Position"));
+    assert!(component_names[2].contains("Velocity"));
 }
 
 // =============================================================================
@@ -2622,10 +2649,10 @@ fn registered_components_lists_every_type_sorted() {
 // =============================================================================
 
 /// Counts its own drops, so a re-home that corrupted the stored function
-/// table shows up as a missing or doubled drop rather than as silence.
+/// table shows up as a missing or doubled drop instead of passing silently.
 ///
-/// The counter is owned per instance rather than being a `static`: the
-/// harness runs these tests in parallel, and a shared counter makes every
+/// Each probe owns its counter instead of sharing a `static` one. The test
+/// harness runs these tests in parallel, and a shared counter would make every
 /// drop-count assertion race with the others.
 #[derive(Debug)]
 struct RehomeProbe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -2702,12 +2729,12 @@ fn rehoming_resources_preserves_the_value_and_its_drop() {
     );
 }
 
-/// The registration log reports what one `init` claimed, which is what
-/// distinguishes a retired owner from a live one.
+/// The registration log says what one `init` claimed, and that is how a
+/// retired owner is told apart from a live one.
 ///
-/// `resource_factories` cannot answer that: it records which ids are declared,
-/// not when or by which generation, so a retired module's entry looks identical
-/// to a live one's.
+/// `resource_factories` cannot answer that question. It records which ids are
+/// declared, but not when or by which generation, so a retired module's entry
+/// looks the same as a live one's.
 #[test]
 fn the_registration_log_reports_what_one_generation_claimed() {
     let mut world = World::new();
@@ -2782,7 +2809,7 @@ mod artifact_a {
         // The identity checks compare shapes, not values, so nothing reads
         // this field.
         #[allow(dead_code)]
-        pub value: u32,
+        pub setting_value: u32,
     }
     impl crate::resource::Resource for Settings {
         fn shared_name() -> Option<&'static str> {
@@ -2879,7 +2906,7 @@ fn a_re_registered_resource_stays_one_registration() {
     world.insert_resource(AccountedResource {
         registration_marker: 1,
     });
-    let sequence = world.resource_registration_sequence();
+    let registration_sequence = world.resource_registration_sequence();
 
     world.insert_resource(AccountedResource {
         registration_marker: 2,
@@ -2897,7 +2924,7 @@ fn a_re_registered_resource_stays_one_registration() {
     );
     let id = crate::resource::ResourceId::of::<AccountedResource>();
     assert_eq!(
-        world.resource_ids_registered_since(sequence),
+        world.resource_ids_registered_since(registration_sequence),
         vec![id],
         "a re-registration inside the window is reported, exactly once"
     );
@@ -2912,15 +2939,15 @@ fn a_re_registered_resource_stays_one_registration() {
             .registration_marker,
         4
     );
-    let mut claimed = world.resource_ids_registered_since(sequence);
-    claimed.sort_unstable();
-    let mut expected = vec![
+    let mut claimed_resource_ids = world.resource_ids_registered_since(registration_sequence);
+    claimed_resource_ids.sort_unstable();
+    let mut expected_resource_ids = vec![
         id,
         crate::resource::ResourceId::of::<FreshAccountedResource>(),
     ];
-    expected.sort_unstable();
+    expected_resource_ids.sort_unstable();
     assert_eq!(
-        claimed, expected,
+        claimed_resource_ids, expected_resource_ids,
         "the fresh id joins the window; nothing accumulates per insert"
     );
     assert_eq!(
@@ -3046,9 +3073,9 @@ fn a_foreign_declaration_hashes_to_the_rust_types_id() {
     );
 }
 
-/// The claim guard keeps the name check for two Rust registrations and uses
-/// the layout for a cross-language join. A matching declaration joins, and a
-/// mismatched one is refused.
+/// Claiming a resource id compares names when both registrations are Rust and
+/// compares the layout when another language joins. A matching declaration
+/// joins, and a mismatched one is refused.
 #[test]
 fn a_foreign_declaration_joins_by_layout_and_is_refused_by_a_mismatch() {
     let mut world = World::new();
@@ -3227,7 +3254,7 @@ fn relayout_refuses_a_rust_value_and_a_plan_that_leaves_the_payload() {
     // A Rust value stored under the id brings its own function table. From
     // then on the declaration belongs to the Rust type, so a foreign relayout
     // finds no declaration to write to.
-    world.insert_resource(artifact_a::Settings { value: 3 });
+    world.insert_resource(artifact_a::Settings { setting_value: 3 });
     assert!(matches!(
         world.relayout_foreign_resource(id, 8, 4, 2, &FieldPlan::new()),
         Err(WorldError::ForeignResourceNotRegistered { .. })
@@ -3247,7 +3274,7 @@ fn relayout_refuses_a_rust_value_and_a_plan_that_leaves_the_payload() {
     );
 
     // A declaration that was foreign from the start still checks its payload,
-    // so there only the plan can refuse a resize.
+    // so for that resource only the plan can refuse a resize.
     let fresh_resource_id = world
         .register_foreign_resource("demo::Other", "Project.Other", 4, 4, 1)
         .expect("a fresh name is claimed");
@@ -3282,7 +3309,7 @@ fn rehoming_leaves_a_foreign_box_alone() {
 
     // The Rust owner registers the same name, which makes the declaration
     // Rust's while the stored bytes stay foreign. A re-home has to respect that
-    // split: without the skip it would hand these bytes the Rust type's
+    // split. Without the skip it would hand these bytes the Rust type's
     // destructor, which frees memory that type never allocated.
     world.register_resource::<artifact_a::Settings>();
     assert!(world.resources[&id].is_foreign());
@@ -3312,7 +3339,7 @@ fn rehoming_leaves_a_foreign_box_alone() {
 fn foreign_registration_refuses_a_stored_rust_value() {
     let mut world = World::new();
     world.register_resource::<artifact_a::Settings>();
-    world.insert_resource(artifact_a::Settings { value: 7 });
+    world.insert_resource(artifact_a::Settings { setting_value: 7 });
     let id = crate::resource::ResourceId::of::<artifact_a::Settings>();
 
     assert!(matches!(
@@ -3327,20 +3354,20 @@ fn foreign_registration_refuses_a_stored_rust_value() {
     assert_eq!(
         world
             .get_resource::<artifact_a::Settings>()
-            .map(|v| v.value),
+            .map(|settings| settings.setting_value),
         Some(7),
         "the refusal left the value alone"
     );
 }
 
 /// Byte views exist for foreign payloads only. A Rust value that declares a
-/// shared name is not served as bytes, and the refusal changes nothing: no
-/// tick is stamped and no payload is replaced.
+/// shared name is not served as bytes, and the refusal changes nothing. No tick
+/// is stamped and no payload is replaced.
 #[test]
 fn foreign_byte_views_refuse_a_rust_owned_resource() {
     let mut world = World::new();
     world.register_resource::<artifact_a::Settings>();
-    world.insert_resource(artifact_a::Settings { value: 5 });
+    world.insert_resource(artifact_a::Settings { setting_value: 5 });
     let id = crate::resource::ResourceId::of::<artifact_a::Settings>();
 
     assert!(world.foreign_resource_bytes(id).is_none());
@@ -3352,7 +3379,7 @@ fn foreign_byte_views_refuse_a_rust_owned_resource() {
     assert_eq!(
         world
             .get_resource::<artifact_a::Settings>()
-            .map(|v| v.value),
+            .map(|settings| settings.setting_value),
         Some(5),
         "the value survived the refusals"
     );
@@ -3364,9 +3391,10 @@ fn foreign_byte_views_refuse_a_rust_owned_resource() {
 
 /// A zero-sized Rust type is a component like any other.
 ///
-/// This is the tag/marker idiom (`struct Enemy;`): a native declaration of zero
-/// width is a filter, and every path that treats it as a row - spawn, migration,
-/// removal, destruction - has to work on a column that allocates nothing.
+/// The usual case is the tag/marker idiom (`struct Enemy;`). A native
+/// declaration of zero width acts as a filter, so every path that treats it as
+/// a row has to work on a column that allocates nothing: spawn, migration,
+/// removal and destruction.
 #[test]
 fn a_zero_sized_component_lives_a_full_life() {
     #[derive(Clone, Debug, Default)]
@@ -3383,8 +3411,8 @@ fn a_zero_sized_component_lives_a_full_life() {
     world.register_component::<Enemy>();
     world.register_component::<Health>();
 
-    // Spawn: a marker alone, and a marker beside a sized component, so the
-    // zero-sized column is exercised both as an archetype's only column and as
+    // Step 1: Spawn a marker alone and a marker beside a sized component, so
+    // the zero-sized column is used both as an archetype's only column and as
     // one of several.
     let lone = world.create_entity().with(Enemy).build().unwrap();
     let paired = world
@@ -3397,8 +3425,9 @@ fn a_zero_sized_component_lives_a_full_life() {
     assert!(world.get_component::<Enemy>(lone).is_some());
     assert!(world.get_component::<Enemy>(paired).is_some());
 
-    // Column contents: a marker is a filter, which is the whole reason to
-    // declare one, so both rows have to be in the column the filter reads.
+    // Step 2: Check the column contents. A marker is a filter, which is the
+    // whole reason to declare one, so both rows have to be in the column the
+    // filter reads.
     let marker_id = ComponentId::of::<Enemy>();
     let row_count: usize = world
         .storage
@@ -3412,16 +3441,17 @@ fn a_zero_sized_component_lives_a_full_life() {
         "both markers occupy a row in the zero-sized column"
     );
 
-    // Archetype move: adding a component migrates every column, the zero-sized
-    // one included, and its rows have no bytes to carry.
+    // Step 3: Move the entity to another archetype by adding a component.
+    // Every column moves with it, the zero-sized one included, and its rows
+    // have no bytes to carry.
     world
         .add_component(lone, Health { points: 3 })
         .expect("the marker's entity accepts another component");
     assert!(world.get_component::<Enemy>(lone).is_some());
     assert_eq!(world.get_component::<Health>(lone).unwrap().points, 3);
 
-    // Removal: the swap-remove that closes the gap copies zero bytes, and the
-    // surviving row must still be found.
+    // Step 4: Remove the marker. The swap-remove that closes the gap copies
+    // zero bytes, and the surviving row must still be found.
     world
         .remove_component::<Enemy>(paired)
         .expect("the marker comes off");
@@ -3436,7 +3466,8 @@ fn a_zero_sized_component_lives_a_full_life() {
         "the sized companion is untouched by the marker's removal"
     );
 
-    // Destruction: the column frees a buffer it never allocated.
+    // Step 5: Destroy the entity. The column's drop runs with no allocation
+    // behind it.
     assert!(world.destroy_entity(lone), "the entity is destroyed");
     assert!(world.get_component::<Enemy>(lone).is_none());
 }
@@ -3466,9 +3497,10 @@ fn an_over_aligned_zero_sized_component_is_addressable() {
 
 /// A zero-width *descriptor* declaration is still refused.
 ///
-/// The rule differs by source: a descriptor's width comes from a manifest
-/// another language wrote, where zero means the declaration is wrong. The test
-/// keeps the two rules separate, so a malformed manifest stays refused.
+/// The rule depends on where the declaration came from. A descriptor's width
+/// is written by a manifest in another language, where zero means the
+/// declaration is wrong. The test keeps the two rules apart, so a malformed
+/// manifest stays refused even though a zero-sized Rust type is allowed.
 #[test]
 fn a_zero_width_descriptor_component_is_still_refused() {
     let mut world = World::new();
@@ -3544,10 +3576,10 @@ fn a_foreign_resource_serves_its_declared_field_layout() {
 
 /// A field layout that cannot describe the resource is refused.
 ///
-/// Both checks the descriptor-component path applies, for the same reason:
-/// a foreign resource's bytes are as opaque as a descriptor row, so a
-/// reader has to be kept inside the value and away from any pointer pair
-/// the bytes never held.
+/// The same two checks run on the descriptor-component path, for the same
+/// reason. A foreign resource's bytes are as opaque as a descriptor row, so a
+/// reader has to stay inside the value and never follow a pointer pair that
+/// the bytes do not hold.
 #[test]
 fn an_impossible_resource_field_layout_is_refused() {
     let mut world = World::new();
@@ -3654,9 +3686,9 @@ fn a_relayout_drops_the_stored_resource_field_layout() {
 // Entity creation and identity
 // =============================================================================
 
-/// The stable-id index. Every created entity gets an id, the id resolves back
-/// to the entity, and destroying the entity drops both directions, so a stale
-/// id names nothing instead of a later occupant of the recycled slot.
+/// The stable-id index. Every created entity gets an id, and that id resolves
+/// back to the entity. Destroying the entity drops both directions, so a stale
+/// id names nothing rather than a later occupant of the recycled slot.
 #[test]
 fn a_created_entity_has_an_id_that_dies_with_it() {
     let mut world = World::new();
@@ -3725,12 +3757,12 @@ fn a_supplied_id_is_kept_and_a_duplicate_is_refused() {
 
 /// A builder handed one component type twice is refused before the row exists.
 ///
-/// The columns are keyed by component id, so a second inserter would push into
-/// the column the first one already grew: one entity row and two component
-/// rows. Every later entity would then read the row before its own, which is
-/// what the assertion at the end measures. The archetype is created first,
-/// because on a fresh component set the duplicate panics inside it instead, so
-/// only the cached path shows the silent corruption.
+/// The columns are keyed by component id, so a second insert would push into
+/// the column the first one already grew. That leaves one entity row and two
+/// component rows, and every later entity reads the row before its own, which
+/// is what the assertion at the end checks. The test builds one entity first so
+/// the columns already exist when the duplicate arrives; that covers the path
+/// where a cached archetype would have accepted it.
 #[test]
 fn a_component_the_builder_is_given_twice_is_refused() {
     let mut world = World::new();
@@ -3756,16 +3788,16 @@ fn a_component_the_builder_is_given_twice_is_refused() {
         world.entity_count()
     );
 
-    // The damage the refusal prevents: with the duplicate accepted, the column
-    // ends one row ahead of the entity list, so this entity's component reads
-    // the duplicate's second value instead of its own.
-    let next = world
+    // This shows the damage the refusal prevents. With the duplicate accepted,
+    // the column ends one row ahead of the entity list, so this entity's
+    // component would read the duplicate's second value instead of its own.
+    let next_entity = world
         .create_entity()
         .with(Position { x: 3.0, y: 0.0 })
         .build()
         .unwrap();
     assert_eq!(
-        world.get_component::<Position>(next),
+        world.get_component::<Position>(next_entity),
         Some(&Position { x: 3.0, y: 0.0 })
     );
 }
@@ -3876,7 +3908,7 @@ fn removing_a_resource_drops_its_declared_field_layout() {
 /// registration is visible as a count above one after a single frame.
 #[derive(Debug, Default)]
 struct CountingScript {
-    dispatches: u32,
+    dispatch_count: u32,
 }
 
 impl Component for CountingScript {}
@@ -3887,7 +3919,7 @@ impl ScriptDeclaration for CountingScript {
 
 impl ScriptComponent for CountingScript {
     fn on_update(&mut self, _script_context: &mut ScriptContext) {
-        self.dispatches += 1;
+        self.dispatch_count += 1;
     }
 }
 
@@ -3895,20 +3927,20 @@ impl ScriptComponent for CountingScript {
 #[derive(Debug, Default)]
 struct ScriptRunLog {
     /// One entry per run, in the order the runs happened.
-    entries: Vec<&'static str>,
+    run_names: Vec<&'static str>,
 }
 
 impl Component for ScriptRunLog {}
 
-/// Appends `name` to the run log, which lives on an entity of its own so the
-/// borrow is never the running script's own row.
+/// Appends `name` to the run log. The log sits on an entity of its own, so
+/// writing it never borrows the row of the script that is running.
 fn append_run_log_entry(
     log_entity: Entity,
     script_context: &mut ScriptContext,
     name: &'static str,
 ) {
     if let Some(run_log) = script_context.get_component_mut::<ScriptRunLog>(log_entity) {
-        run_log.entries.push(name);
+        run_log.run_names.push(name);
     }
 }
 
@@ -4001,11 +4033,11 @@ impl ScriptDeclaration for CreateOnlyScript {
 impl ScriptComponent for CreateOnlyScript {}
 
 /// Returns the counting script's dispatch count as the world holds it.
-fn dispatches_of(world: &World, entity: Entity) -> u32 {
+fn dispatch_count_of(world: &World, entity: Entity) -> u32 {
     world
         .get_component::<CountingScript>(entity)
         .expect("the entity carries the script")
-        .dispatches
+        .dispatch_count
 }
 
 /// Registering one script type twice must still dispatch it once per frame.
@@ -4025,7 +4057,7 @@ fn registering_a_script_component_twice_dispatches_it_once_per_frame() {
     world.update_scripts(&mut commands, RunMode::Playing);
 
     assert_eq!(
-        dispatches_of(&world, entity),
+        dispatch_count_of(&world, entity),
         1,
         "a re-registered script type must not run twice per frame"
     );
@@ -4049,7 +4081,7 @@ fn a_re_registered_script_component_dispatches_on_its_new_bit() {
     world.update_scripts(&mut commands, RunMode::Playing);
 
     assert_eq!(
-        dispatches_of(&world, entity),
+        dispatch_count_of(&world, entity),
         1,
         "a re-registered script type must dispatch through its current bit"
     );
@@ -4082,13 +4114,13 @@ fn script_types_update_in_their_declared_order() {
     let mut commands = CommandQueue::new();
     world.update_scripts(&mut commands, RunMode::Playing);
 
-    let entries = world
+    let run_names = world
         .get_component::<ScriptRunLog>(log_entity)
         .expect("the run log is on its entity")
-        .entries
+        .run_names
         .clone();
     assert_eq!(
-        entries,
+        run_names,
         ["early", "late"],
         "the lower declared order runs first, not the earlier registration"
     );
@@ -4121,13 +4153,13 @@ fn script_types_with_equal_orders_update_in_type_name_order() {
     let mut commands = CommandQueue::new();
     world.update_scripts(&mut commands, RunMode::Playing);
 
-    let entries = world
+    let run_names = world
         .get_component::<ScriptRunLog>(log_entity)
         .expect("the run log is on its entity")
-        .entries
+        .run_names
         .clone();
     assert_eq!(
-        entries,
+        run_names,
         ["alpha", "zulu"],
         "equal orders fall back to the type name"
     );
@@ -4159,13 +4191,13 @@ fn a_script_without_on_update_is_left_out_of_the_update_pass() {
 // =============================================================================
 
 // A shipping build has no `development` feature, so the migration and
-// re-homing code - and every API that could reshape a registered type's storage
-// - is absent. The registration refusals below are what is left, and they run
-// in both postures; `verify.py`'s `test-shipping-engine` step runs them in the
-// build without `development`.
+// re-homing code is absent, and so is every API that could reshape the storage
+// of a registered type. What remains are the registration refusals below, and
+// they run in both postures. `verify.py`'s `test-shipping-engine` step runs
+// them in the build without `development`.
 
-/// A copy of one shared resource type from another artifact: the two module
-/// paths differ, so the declaring type's last segment is what matches.
+/// A copy of one shared resource type from another artifact. The two module
+/// paths differ, so only the last segment of the declaring type's path matches.
 mod shipping_schema_a {
     use crate::resource::Resource;
 
@@ -4253,16 +4285,16 @@ fn a_shared_resource_registered_again_with_a_changed_schema_is_refused() {
 /// The reload passes that walk archetypes reach the held storage too.
 ///
 /// A held storage is a second set of columns whose function tables point into
-/// the image that created them, so a reload that visits only the live storage
-/// would leave code calls into memory the reload has unmapped. This puts one
-/// entity in each storage and checks that one name-keyed drop removes both
-/// rows.
+/// the image that created them. A reload that visited only the live storage
+/// would leave calls into memory that the reload has already unmapped. This
+/// puts one entity in each storage and checks that one drop by name removes
+/// both rows.
 #[test]
 fn a_reload_pass_that_walks_archetypes_reaches_the_held_storage() {
-    // A component declared by hand carries no field layout, and a copy without
-    // one is refused because nothing would say the rows hold no heap data. This
-    // test is about the reload pass, not the refusal, so it declares the two
-    // `f32` fields exactly as the derive would.
+    // A component declared by hand carries no field layout, and copying the
+    // storage is refused unless one is recorded, because nothing else would say
+    // the rows hold no heap data. This test is about the reload pass, not that
+    // refusal, so it declares the two `f32` fields exactly as the derive would.
     static POSITION_FIELDS: &[crate::component_registry::ComponentFieldDescriptor] = &[
         crate::component_registry::ComponentFieldDescriptor {
             name: "x",
@@ -4320,9 +4352,12 @@ fn a_reload_pass_that_walks_archetypes_reaches_the_held_storage() {
         1
     );
 
-    let dropped = world.drop_forgotten_components(&[position_name]);
+    let dropped_row_count = world.drop_forgotten_components(&[position_name]);
 
-    assert_eq!(dropped, 3, "every entity lost its row in its own storage");
+    assert_eq!(
+        dropped_row_count, 3,
+        "every entity lost its row in its own storage"
+    );
     assert_eq!(world.entity_count(), 0, "the live storage kept its rows");
     assert_eq!(
         world

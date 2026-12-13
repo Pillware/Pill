@@ -1,0 +1,11 @@
+format_version: 1
+asset_type: pill_rendering::PostProcessProfile
+guid: f5e8abc6b3d45e6f7081920314253647
+asset:
+  # One material per pass, matched by the shader both name. A scene adds this
+  # profile with a PostProcessingComponent and copies it to make its own look.
+  materials:
+  - guid: b1a4c7e2d9f01a2b3c4d5e6f70819203
+  - guid: c2b5d8f3e0a12b3c4d5e6f7081920314
+  - guid: d3c6e9a4f1b23c4d5e6f708192031425
+  - guid: e4d7fab5a2c34d5e6f70819203142536

@@ -171,7 +171,7 @@ def step_11_layout_survives_restart(
         binary=binary,
         sandbox=session.sandbox,
     )
-    restart.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"})
+    restart.start(preferences={"editor.continuous_redraw": True})
     try:
         restart.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "restart startup"
         )
@@ -322,7 +322,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
         test_seconds=180,
         binary=binary,
     )
-    recovered.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"})
+    recovered.start(preferences={"editor.continuous_redraw": True})
     try:
         recovered.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "recovery startup"
         )
@@ -374,7 +374,7 @@ def step_11b_recovery_after_unclean_exit(binary: Path, project: str) -> None:
             binary=binary,
             sandbox=recovered.sandbox,
         )
-        survivor.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"})
+        survivor.start(preferences={"editor.continuous_redraw": True})
         try:
             survivor.wait_for_match(re.escape(RECOVERED_STATE_TOKEN),
                 120,
@@ -414,7 +414,7 @@ def step_12_redraw_cadence(binary: Path, project: str) -> None:
     cadence = EditorSession(
         "egui", "cadence", project=project, test_seconds=180, binary=binary
     )
-    cadence.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "0"})
+    cadence.start(preferences={"editor.continuous_redraw": False})
     try:
         cadence.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "cadence startup"
         )
@@ -471,17 +471,17 @@ def step_12_redraw_cadence(binary: Path, project: str) -> None:
 
 
 def step_13_no_overlay_posture(binary: Path, project: str) -> None:
-    # Step 13: the no-overlay posture. `PILL_EDITOR_NO_OVERLAY`
-    # puts the UI on the window's own surface instead of the composition
+    # Step 13: the no-overlay posture. The `editor.ui_overlay: false`
+    # preference puts the UI on the window's own surface instead of the composition
     # overlay; the editor must still start, dock and edit, and the warning must
     # be said once rather than every frame.
     plain = EditorSession(
         "egui", "no-overlay", project=project, test_seconds=180, binary=binary
     )
     plain.start(
-        extra_env={
-            "PILL_EDITOR_NO_OVERLAY": "1",
-            "PILL_EDITOR_CONTINUOUS_REDRAW": "1",
+        preferences={
+            "editor.ui_overlay": False,
+            "editor.continuous_redraw": True,
         }
     )
     try:
@@ -541,10 +541,8 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         "egui", "panels", project=project, test_seconds=240, binary=binary
     )
     panels.start(
-        extra_env={
-            "PILL_EDITOR_CONTINUOUS_REDRAW": "1",
-            "PILL_TEST_PANEL_SLOW": "1",
-        }
+        extra_env={"PILL_TEST_PANEL_SLOW": "1"},
+        preferences={"editor.continuous_redraw": True},
     )
     try:
         panels.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "panel startup"
@@ -916,7 +914,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
         binary=binary,
         sandbox=panels.sandbox,
     )
-    panels_restart.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"})
+    panels_restart.start(preferences={"editor.continuous_redraw": True})
     try:
         panels_restart.wait_for_match(re.escape(EDITOR_SHELL_LOADED_TOKEN),
             120,
@@ -966,7 +964,7 @@ def step_14_module_panels(session: EditorSession, binary: Path, project: str) ->
     staged_shell = MODULES_ROOT / "target" / "hot" / "pill_editor_shell.dll"
     staged_shell.unlink(missing_ok=True)
     try:
-        safe.start(extra_env={"PILL_EDITOR_CONTINUOUS_REDRAW": "1"})
+        safe.start(preferences={"editor.continuous_redraw": True})
         try:
             safe.wait_for_match(re.escape(EDITOR_WINDOW_CREATED_TOKEN), 120, "safe-mode startup"
             )

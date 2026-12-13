@@ -25,11 +25,11 @@
 //! The identity rules are the importer's (`metadata.rs`): one path is
 //! one asset, and the guid is the one its `.meta` holds (or, for a standalone
 //! file, the one in its own header). A guid that a second path claims is
-//! refused, not moved. The index takes only the identity out of a header -
+//! refused, not moved. The index reads only the identity out of a header -
 //! `format_version`, `asset_type` and `guid` - and never decodes an asset's
-//! settings, so indexing a large project costs one small YAML read per asset.
-//! A source with no `.meta` has no guid yet and is not indexed; the write that
-//! gives it one is a change [`AssetDatabase::refresh`] picks up.
+//! settings. Indexing a large project therefore costs one small YAML read per
+//! asset. A source with no `.meta` has no guid yet and is not indexed; the
+//! write that gives it one is a change [`AssetDatabase::refresh`] picks up.
 //!
 //! [`ImportRegistry::load_by_guid`]: crate::ImportRegistry::load_by_guid
 
@@ -55,21 +55,25 @@ pub struct AssetRecord {
     pub guid: AssetGuid,
     /// The path the asset loads under, relative to `res` and separated by `/`.
     pub path: String,
-    /// The asset type its header names, in its current form
-    /// (`pill_rendering::Mesh`), even when the file still spells it with the
-    /// module path it was written with or with a name the type has since
-    /// declared as a former one.
+    /// The asset type the file's header names, in its current form
+    /// (`pill_rendering::Mesh`). A header may use an older spelling, such as
+    /// a name that still carries its module path, or a name the type declared
+    /// it was stored under before.
     pub asset_type: String,
     /// Whether the file is the asset itself and holds its own header, rather
     /// than a source with a `.meta` sidecar.
     pub standalone: bool,
 }
 
+// =============================================================================
+// GuidConflict
+// =============================================================================
+
 /// Two paths that claim one guid. The first path keeps it; the second is not
 /// indexed.
 ///
-/// The importer refuses the same thing when a source is copied together with
-/// its `.meta`: the copied file needs a guid of its own.
+/// The importer refuses the same conflict when a source is copied together
+/// with its `.meta`: the copy needs a guid of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuidConflict {
     /// The guid both paths claim.
@@ -87,8 +91,7 @@ pub struct GuidConflict {
 /// Every asset of a project, indexed by guid and by path; see the module docs.
 ///
 /// The host inserts it as a world resource when it mounts the project's
-/// assets. Whatever resolves a reference or lists the assets of a type reads
-/// it from there.
+/// assets, and whatever resolves an asset by guid reads it from there.
 #[derive(Debug, Default, Clone)]
 pub struct AssetDatabase {
     /// Every indexed asset, keyed by path and kept sorted so listings are
@@ -96,8 +99,8 @@ pub struct AssetDatabase {
     records: BTreeMap<String, AssetRecord>,
     /// The path that holds each indexed guid.
     paths_by_guid: HashMap<AssetGuid, String>,
-    /// Guids that a second path claimed, as found by the build and by each
-    /// refresh.
+    /// One entry for each guid a second path claimed, added by the build and
+    /// by each refresh.
     conflicts: Vec<GuidConflict>,
 }
 
@@ -124,18 +127,18 @@ impl AssetDatabase {
     pub fn from_directory(root: &Path, registry: &ImportRegistry) -> Self {
         let mut database = Self::new();
         for relative_path in files_under(root) {
-            database.index_from_disk(root, &relative_path, registry);
+            database.index_path_from_disk(root, &relative_path, registry);
         }
         database
     }
 
-    /// Indexes every asset that a shipping pack carries, from the `.meta`
-    /// entries and the standalone files it holds beside the sources.
+    /// Indexes every asset that a shipping pack carries: the `.meta` entries
+    /// and the standalone asset files the pack holds.
     ///
     /// This needs no registry, because a shipping build indexes its pack before
-    /// any module has registered a type. An entry with a `.meta` beside it is a
-    /// sourced asset. An entry without one is a standalone asset when the entry
-    /// itself is an asset header, so a binary source is skipped.
+    /// any module has registered a type. An entry whose `.meta` holds a readable
+    /// header is a sourced asset. An entry without one is standalone when the
+    /// entry itself is an asset header, so a binary source is skipped.
     pub fn from_pack(pack: &AssetPack) -> Self {
         let mut database = Self::new();
         // Step 1: Collect every entry that is not a `.meta` file or a
@@ -145,8 +148,8 @@ impl AssetDatabase {
             .filter(|path| !is_metadata_path(path) && !is_hidden_path(path))
             .collect();
         paths.sort_unstable();
-        // Step 2: Read each entry's identity from its `.meta` when it has one,
-        // and from the entry itself when it does not.
+        // Step 2: Read each entry's identity from its `.meta` when that file
+        // can be read, and from the entry itself when it cannot.
         for path in paths {
             let sidecar_identity = pack
                 .get(&format!("{path}.{METADATA_EXTENSION}"))
@@ -172,16 +175,16 @@ impl AssetDatabase {
 
     /// Re-reads one path under `root` after the file changed on disk.
     ///
-    /// `relative_path` is the source's path relative to `root`. A change to a
-    /// `.meta` file is reported under its source's path. A file that is gone,
-    /// or that no longer has a header, leaves the index.
+    /// `relative_path` is the source's path relative to `root`. The watcher
+    /// reports a change to a `.meta` file under its source's path. A file that
+    /// is gone, or that no longer has a header, leaves the index.
     ///
-    /// A file whose guid another path holds takes the guid over when that other
-    /// path no longer exists, which is what a file moved with its `.meta`
-    /// looks like. While the other path still exists, the file is refused as a
-    /// conflict.
+    /// A file moved together with its `.meta` looks like this: the new path
+    /// claims a guid that the old path still holds. When the old path is gone
+    /// from disk, the new path takes the guid over. While the old path still
+    /// exists, the new one is refused as a conflict.
     pub fn refresh(&mut self, root: &Path, relative_path: &str, registry: &ImportRegistry) {
-        // Step 1: Drop what this path used to contribute.
+        // Step 1: Remove whatever this path added to the index before.
         let path = to_slash_path(relative_path);
         self.remove_path(&path);
         self.conflicts.retain(|conflict| conflict.refused != path);
@@ -193,8 +196,9 @@ impl AssetDatabase {
         let Some(record) = read_record(root, &path, registry) else {
             return;
         };
-        // The path that held this guid is gone from disk, so this record is
-        // the asset at its new path.
+        // When a file is moved together with its `.meta`, the guid it carries
+        // still belongs to the old path. If that path is gone from disk, its
+        // record is dropped here so this record can take the guid over.
         if let Some(owner_path) = self.paths_by_guid.get(&record.guid).cloned() {
             if !root.join(&owner_path).is_file() {
                 self.remove_path(&owner_path);
@@ -218,8 +222,10 @@ impl AssetDatabase {
         self.records.values()
     }
 
-    /// Every indexed asset of type `asset_type`, in path order. This is what a
-    /// reference picker lists.
+    /// Every indexed asset of type `asset_type`, in path order.
+    ///
+    /// A name matches with or without its module path, so a caller may pass
+    /// either spelling.
     pub fn records_of_type<'a>(
         &'a self,
         asset_type: &'a str,
@@ -229,8 +235,8 @@ impl AssetDatabase {
         })
     }
 
-    /// The guids that a second path claimed, as found by the build and by each
-    /// refresh.
+    /// The conflicts found so far, one entry for each guid that a second path
+    /// claimed.
     pub fn conflicts(&self) -> &[GuidConflict] {
         &self.conflicts
     }
@@ -247,7 +253,12 @@ impl AssetDatabase {
 
     /// Reads `relative_path` from disk under `root` and indexes it, when it
     /// carries a header.
-    fn index_from_disk(&mut self, root: &Path, relative_path: &str, registry: &ImportRegistry) {
+    fn index_path_from_disk(
+        &mut self,
+        root: &Path,
+        relative_path: &str,
+        registry: &ImportRegistry,
+    ) {
         if let Some(record) = read_record(root, relative_path, registry) {
             self.insert(record);
         }
@@ -314,21 +325,23 @@ fn read_record(root: &Path, relative_path: &str, registry: &ImportRegistry) -> O
 /// Returns the `asset_type` and the `guid` of a header that this engine can
 /// read, or `None` when it cannot.
 ///
-/// The header rules live in
+/// The rules for what a header must contain live in
 /// [`asset_metadata::read_header`](crate::asset_metadata::read_header), so the
-/// index and the importer agree on which format versions are readable and what
-/// a guid looks like. The index needs only the identity, not the body, and has
-/// no one to report a refusal to, so a refused header becomes `None`.
+/// index and the importer accept the same format versions and the same guids.
+/// The index needs only the identity, not the body, and has nobody to report a
+/// refusal to, so a refused header becomes `None`.
 ///
-/// `registry` is the one that knows which types have declared former names. A
-/// shipping build indexes its pack before any module registers a type, so it
-/// passes `None` and keeps the name the file spells.
+/// `registry` is the one that knows which types declared other names they were
+/// stored under. A shipping build indexes its pack before any module registers
+/// a type, so it passes `None` and records the name the file spells with only
+/// its module path shortened.
 fn read_identity(bytes: &[u8], registry: Option<&ImportRegistry>) -> Option<(String, AssetGuid)> {
     let (header, _) = crate::asset_metadata::read_header(bytes).ok()?;
-    // Indexed in its current form, so a picker, an icon and a listing all see
-    // one spelling of a type whatever form the file was written with: the
-    // module path names used to keep, and the names a type declares it was
-    // stored under before.
+    // Store the type in its current form, so every reader of a record sees one
+    // spelling whatever form the file was written with. A name that still
+    // carries its module path is shortened. A name the type declares it was
+    // stored under before gives way to the current name, when a registry is at
+    // hand.
     let asset_type =
         match registry.and_then(|registry| registry.current_type_name(&header.asset_type)) {
             Some(current) => current.to_owned(),
@@ -368,8 +381,8 @@ fn to_slash_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
-/// Every file under `root` as a `/`-separated relative path, sorted, with
-/// `.meta` files and dot-files left out. A directory that cannot be read
+/// Returns every file under `root` as a `/`-separated relative path, sorted,
+/// with `.meta` files and dot-files left out. A directory that cannot be read
 /// contributes nothing.
 fn files_under(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
@@ -484,7 +497,7 @@ mod tests {
 
     impl Scratch {
         fn new(label: &str) -> Self {
-            let mounted = mounted_directory_test_lock();
+            let mount_guard = mounted_directory_test_lock();
             let root = std::env::temp_dir().join(format!(
                 "pill-asset-database-{label}-{}",
                 std::process::id()
@@ -498,7 +511,7 @@ mod tests {
             Self {
                 root,
                 world,
-                _mount_guard: mounted,
+                _mount_guard: mount_guard,
             }
         }
 
@@ -510,11 +523,11 @@ mod tests {
 
         /// Writes a note at `relative_path` together with a `.meta` that holds
         /// `guid`.
-        fn note(&self, relative_path: &str, guid: &str) {
+        fn write_note(&self, relative_path: &str, guid: &str) {
             self.write(relative_path, "hello");
             self.write(
                 &format!("{relative_path}.meta"),
-                &header(Note::metadata_type_name(), guid, "settings"),
+                &build_header(Note::metadata_type_name(), guid, "settings"),
             );
         }
 
@@ -531,23 +544,23 @@ mod tests {
 
     /// Builds a header document naming `asset_type` and `guid`, with an empty
     /// body under `body_field`.
-    fn header(asset_type: &str, guid: &str, body_field: &str) -> String {
+    fn build_header(asset_type: &str, guid: &str, body_field: &str) -> String {
         format!(
             r#"{{"format_version": 1, "asset_type": "{asset_type}", "guid": "{guid}", "{body_field}": {{}}}}"#
         )
     }
 
-    fn guid(text: &str) -> AssetGuid {
-        AssetGuid::parse(text).unwrap()
+    fn guid(guid_text: &str) -> AssetGuid {
+        AssetGuid::parse(guid_text).unwrap()
     }
 
     #[test]
     fn a_directory_indexes_sourced_and_standalone_assets() {
         let scratch = Scratch::new("index");
-        scratch.note("notes/a.note", NOTE_GUID);
+        scratch.write_note("notes/a.note", NOTE_GUID);
         scratch.write(
             "cards/b.card",
-            &header(Card::metadata_type_name(), CARD_GUID, "asset"),
+            &build_header(Card::metadata_type_name(), CARD_GUID, "asset"),
         );
         // A source without a `.meta` has no guid yet, and a `.meta` is never
         // an asset of its own.
@@ -569,17 +582,17 @@ mod tests {
         assert_eq!(database.records_of_type("pill_engine::Card").count(), 1);
     }
 
-    /// A file written while stored names kept their module path still names
-    /// its type: the index records it under the current name, and a lookup
-    /// answers to either spelling.
+    /// The header keeps the module path the type name was written with. The
+    /// index records the current name anyway, and a lookup answers to either
+    /// spelling.
     #[test]
     fn an_old_module_path_spelling_still_names_its_type() {
-        const OLD_NOTE: &str = "pill_engine::asset_database::tests::Note";
+        const NOTE_NAME_WITH_MODULE_PATH: &str = "pill_engine::asset_database::tests::Note";
         let scratch = Scratch::new("old-spelling");
         scratch.write("notes/a.note", "hello");
         scratch.write(
             "notes/a.note.meta",
-            &header(OLD_NOTE, NOTE_GUID, "settings"),
+            &build_header(NOTE_NAME_WITH_MODULE_PATH, NOTE_GUID, "settings"),
         );
 
         let database = AssetDatabase::from_directory(&scratch.root, &scratch.registry());
@@ -590,21 +603,23 @@ mod tests {
             note.asset_type, "pill_engine::Note",
             "the index records the current name whatever the file spells"
         );
-        assert_eq!(database.records_of_type(OLD_NOTE).count(), 1);
+        assert_eq!(
+            database.records_of_type(NOTE_NAME_WITH_MODULE_PATH).count(),
+            1
+        );
         assert_eq!(database.records_of_type("pill_engine::Note").count(), 1);
     }
 
-    /// A file whose header names the type by the name it declared it was
-    /// stored under before is indexed under the current one, so a picker and a
-    /// listing show it beside the others instead of under a type nothing
-    /// declares any more.
+    /// A header may name the type with a name it declared it was stored under
+    /// before. The index records the current name, so a lookup by that name
+    /// finds the asset.
     #[test]
     fn a_declared_former_name_is_indexed_under_the_current_name() {
         let scratch = Scratch::new("former-name");
         scratch.write("notes/a.note", "hello");
         scratch.write(
             "notes/a.note.meta",
-            &header("pill_legacy::Note", NOTE_GUID, "settings"),
+            &build_header("pill_legacy::Note", NOTE_GUID, "settings"),
         );
 
         let database = AssetDatabase::from_directory(&scratch.root, &scratch.registry());
@@ -618,8 +633,8 @@ mod tests {
     #[test]
     fn a_guid_claimed_twice_keeps_the_first_path() {
         let scratch = Scratch::new("duplicate");
-        scratch.note("a.note", NOTE_GUID);
-        scratch.note("b.note", NOTE_GUID);
+        scratch.write_note("a.note", NOTE_GUID);
+        scratch.write_note("b.note", NOTE_GUID);
 
         let database = AssetDatabase::from_directory(&scratch.root, &scratch.registry());
         assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "a.note");
@@ -642,7 +657,7 @@ mod tests {
         assert!(database.is_empty());
 
         // New: a note and its `.meta` appear.
-        scratch.note("a.note", NOTE_GUID);
+        scratch.write_note("a.note", NOTE_GUID);
         database.refresh(&scratch.root, "a.note", &registry);
         assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "a.note");
 
@@ -678,9 +693,9 @@ mod tests {
     fn a_copy_with_its_meta_is_refused_while_the_original_exists() {
         let scratch = Scratch::new("copy");
         let registry = scratch.registry();
-        scratch.note("a.note", NOTE_GUID);
+        scratch.write_note("a.note", NOTE_GUID);
         let mut database = AssetDatabase::from_directory(&scratch.root, &registry);
-        scratch.note("copy.note", NOTE_GUID);
+        scratch.write_note("copy.note", NOTE_GUID);
         database.refresh(&scratch.root, "copy.note", &registry);
         assert_eq!(database.by_guid(guid(NOTE_GUID)).unwrap().path, "a.note");
         assert_eq!(database.conflicts().len(), 1);
@@ -689,7 +704,7 @@ mod tests {
     #[test]
     fn an_unloaded_asset_loads_by_guid_and_by_path_to_the_same_handle() {
         let mut scratch = Scratch::new("load");
-        scratch.note("a.note", NOTE_GUID);
+        scratch.write_note("a.note", NOTE_GUID);
         let registry = scratch.registry();
         let database = AssetDatabase::from_directory(&scratch.root, &registry);
         let assets = scratch.world.get_resource_mut::<AssetManager>().unwrap();
@@ -712,7 +727,7 @@ mod tests {
             (by_guid.index, by_guid.generation),
             (by_path.index, by_path.generation)
         );
-        let handle = registry
+        let note_handle = registry
             .load_handle_by_guid::<Note>(
                 assets,
                 &database,
@@ -721,11 +736,11 @@ mod tests {
             )
             .expect("the typed form finds the same asset");
         assert_eq!(
-            (handle.index(), handle.generation()),
+            (note_handle.index(), note_handle.generation()),
             (by_path.index, by_path.generation)
         );
         assert_eq!(
-            assets.get(handle).map(|note| note.0.as_str()),
+            assets.get(note_handle).map(|note| note.0.as_str()),
             Some("hello")
         );
     }
@@ -733,7 +748,7 @@ mod tests {
     #[test]
     fn a_handle_names_its_asset_through_the_registry() {
         let mut scratch = Scratch::new("identity");
-        scratch.note("a.note", NOTE_GUID);
+        scratch.write_note("a.note", NOTE_GUID);
         let registry = scratch.registry();
         let database = AssetDatabase::from_directory(&scratch.root, &registry);
         let assets = scratch.world.get_resource_mut::<AssetManager>().unwrap();
@@ -767,7 +782,7 @@ mod tests {
     #[test]
     fn an_unknown_guid_or_a_wrong_type_is_an_error() {
         let mut scratch = Scratch::new("errors");
-        scratch.note("a.note", NOTE_GUID);
+        scratch.write_note("a.note", NOTE_GUID);
         let registry = scratch.registry();
         let database = AssetDatabase::from_directory(&scratch.root, &registry);
         let assets = scratch.world.get_resource_mut::<AssetManager>().unwrap();
@@ -795,16 +810,16 @@ mod tests {
 
     #[test]
     fn a_pack_indexes_its_meta_entries() {
-        let pack_bytes = pack(&[
+        let pack_bytes = build_pack(&[
             ("a.note", b"hello".to_vec()),
             (
                 "a.note.meta",
-                header(Note::metadata_type_name(), NOTE_GUID, "settings").into_bytes(),
+                build_header(Note::metadata_type_name(), NOTE_GUID, "settings").into_bytes(),
             ),
             ("loose.txt", b"not an asset".to_vec()),
             (
                 "b.card",
-                header(Card::metadata_type_name(), CARD_GUID, "asset").into_bytes(),
+                build_header(Card::metadata_type_name(), CARD_GUID, "asset").into_bytes(),
             ),
         ]);
         let pack = AssetPack::parse(pack_bytes).unwrap();
@@ -825,8 +840,8 @@ mod tests {
     /// must not take the guid that its own asset holds.
     #[test]
     fn a_packed_metadata_temp_file_does_not_steal_the_guid() {
-        let meta = header(Note::metadata_type_name(), NOTE_GUID, "settings").into_bytes();
-        let pack_bytes = pack(&[
+        let meta = build_header(Note::metadata_type_name(), NOTE_GUID, "settings").into_bytes();
+        let pack_bytes = build_pack(&[
             ("textures/.a.note.meta.4242-0.tmp", meta.clone()),
             ("textures/a.note", b"hello".to_vec()),
             ("textures/a.note.meta", meta),
@@ -845,7 +860,7 @@ mod tests {
 
     /// Builds the bytes of a version-1 pack that holds `files`, laid out the
     /// way the pack writer does (see the pack format section of `store.rs`).
-    fn pack(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    fn build_pack(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut index_length = 0usize;
         for (path, _) in files {
             index_length += 4 + path.len() + 16;

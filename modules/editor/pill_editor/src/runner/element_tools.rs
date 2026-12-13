@@ -2,8 +2,9 @@
 //!
 //! # Responsibilities
 //!
-//! - Publish what the active tool reports for the selected entity as pickable
-//!   point handles, styled for selection and hover, and log where they land.
+//! - Publish what the active tool reports for the selected entity as point
+//!   handles the pointer can hit, styled for selection and hover, and log the
+//!   pixels each one projects to.
 //! - Answer which handle a pixel of one scene view hits, and apply an element
 //!   click to the shared selection as one recorded step.
 //! - Run the marquee: the drag a press in empty space starts while the active
@@ -15,15 +16,16 @@
 //! are, of which kind, and what a kind looks like
 //! ([`pill_editor_core::tools`]). This module turns that report into the
 //! frame's drawn handles, the handle-to-target map and the screen projections,
-//! so a click, an extend or a marquee needs no tool code at all - and a tool
-//! that reports nothing costs nothing.
+//! so a plain click, a Ctrl click, a Shift click or a marquee needs no tool
+//! code at all - and a tool that reports nothing costs nothing.
 //!
-//! An element is picked twice over. The CPU test here answers the hover and
-//! the press in the frame they happen in, against the exact pixels the handle
-//! was projected to; the renderer's pick buffer answers the same handles to a
-//! queued pick, because a point's pick quad carries the handle's element-band
-//! id. Both answers land in [`EditorWindow::apply_element_click`], so the two
-//! paths cannot disagree about what a click selects.
+//! The hover and the press are both decided by a CPU hit test in this module,
+//! against the exact pixels the handle was projected to. That is why the
+//! handle that lights up under the pointer is the handle a press grabs. A
+//! press that hits no handle is not an element press at all: the shell starts
+//! a marquee candidate, or queues a scene pick, and a pick answers with the
+//! entity under the pixel, never with a handle. An element press itself ends
+//! in [`EditorWindow::apply_element_click`].
 //!
 //! The handles are rebuilt from the tool every frame and never cached across
 //! one: a component edit can move or remove an element, and a handle that
@@ -33,55 +35,23 @@
 use super::*;
 
 // =============================================================================
-// Free Functions
-// =============================================================================
-
-/// Queues one recorded element-selection step.
-///
-/// No coalesce key: every click, extend, tool answer and clear is its own undo
-/// step, which is the gesture rule the transform gizmo follows.
-pub(super) fn queue_element_selection(
-    world: &mut pill_engine_core::World,
-    kind: String,
-    elements: Vec<ElementRef>,
-) {
-    if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-        pending.push_recorded(
-            vec![EditorCommand::SetElementSelection { kind, elements }],
-            "select elements",
-            None,
-        );
-    }
-}
-
-/// Queues the commands a tool answered a press or a key with, as one recorded
-/// step.
-pub(super) fn queue_tool_commands(
-    world: &mut pill_engine_core::World,
-    commands: Vec<EditorCommand>,
-) {
-    if commands.is_empty() {
-        return;
-    }
-    if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-        pending.push_recorded(commands, "tool edit", None);
-    }
-}
-
-// =============================================================================
 // Constants
 // =============================================================================
 
 /// How far a press must travel, in pixels, before its drag counts as a
-/// marquee instead of a click. A press and a release inside one pixel are the
-/// click that still asks the scene what is under the pointer.
+/// marquee instead of a click. A press and a release closer than this on both
+/// axes are the click that still asks the scene what is under the pointer.
 pub(super) const MARQUEE_DRAG_PIXELS: f32 = 3.0;
+
+// =============================================================================
+// Types
+// =============================================================================
 
 /// What a scene pixel hits among the editor's own handles.
 ///
-/// The two bands never overlap (`gizmo::element_handle_slot` asserts it), so a
-/// handle id says which kind of answer it is; this type carries that decision
-/// to the caller that acts on it.
+/// The element band and the gizmo's ids never overlap (`gizmo` keeps the
+/// element band far above its own ids), so a handle id says which kind of
+/// answer it is. This type carries that answer to the caller acting on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SceneHandle {
     /// One of the active tool's element handles.
@@ -90,46 +60,51 @@ pub(super) enum SceneHandle {
     Gizmo(u32),
 }
 
+// =============================================================================
+// EditorWindow
+// =============================================================================
+
 impl EditorWindow {
     /// Publishes the active tool's elements as this frame's handles.
     ///
-    /// The handles are drawn as the debug drawing's point primitive, so one
-    /// report reaches every scene view at its own pixel size; the same frame
-    /// keeps their world positions, kinds and handle ids for the press, the
-    /// hover and the marquee. A tool that reports nothing clears all of it, so
-    /// nothing from an earlier tool can be pressed.
+    /// Each handle is drawn as a debug-draw point, so it keeps the same pixel
+    /// size in every scene view. The same frame stores each handle's world
+    /// position, kind and handle id, which the press, the hover and the
+    /// marquee read. A tool that reports nothing clears all of them, so
+    /// nothing from an earlier tool can still be pressed.
     pub(super) fn publish_element_handles(&mut self) {
         // Step 1: read the frame's inputs and let go of the world before any
         // camera helper borrows `self`. The subject is the entity the element
         // selection belongs to, or the primary when nothing is selected yet.
-        let frame = {
+        let frame_report = {
             let world = self.host.host_mut().engine_mut().world_mut();
             let registry = world.get_resource::<tools::ToolRegistry>();
             let selection = world.get_resource::<EditorSelection>();
             match (registry, selection) {
                 (Some(registry), Some(selection)) => {
-                    let selected = selection.elements().clone();
+                    let selected_elements = selection.elements().clone();
                     selection
                         .elements()
                         .owner()
                         .or_else(|| selection.primary())
                         .filter(|entity| registry.active_reports_elements(*entity, world))
                         .map(|entity| {
-                            let kinds = registry.active_kinds(entity, world);
-                            let reported = registry.active_elements(entity, world);
-                            (entity, reported, kinds, selected)
+                            let element_kinds = registry.active_kinds(entity, world);
+                            let reported_elements = registry.active_elements(entity, world);
+                            (entity, reported_elements, element_kinds, selected_elements)
                         })
                 }
                 _ => None,
             }
         };
-        let Some((entity, reported, kinds, selected)) = frame else {
+        let Some((entity, reported_elements, element_kinds, selected_elements)) = frame_report
+        else {
             self.element_handles.clear();
             self.element_kinds.clear();
             self.element_map = gizmo::ElementHandleMap::new();
             self.element_logged = None;
             // A hover that pointed at an element handle belongs to handles
-            // that are no longer drawn, so it is dropped with them: leaving it
+            // that are no longer drawn, so it is dropped with them. Leaving it
             // set would report an interaction nothing on screen owns.
             if self
                 .hovered_handle
@@ -141,18 +116,24 @@ impl EditorWindow {
         };
         // Step 2: build the handles and hand them to the debug drawing the
         // renderer reads, beside the transform gizmo's own handles.
-        let states = HandleStates {
+        let handle_states = HandleStates {
             hovered: self.hovered_handle,
             active: None,
         };
-        let (handles, map) = tools::element_handles(&reported, &kinds, entity, &selected, states);
-        if !handles.is_empty() {
+        let (element_handles, handle_map) = tools::element_handles(
+            &reported_elements,
+            &element_kinds,
+            entity,
+            &selected_elements,
+            handle_states,
+        );
+        if !element_handles.is_empty() {
             let world = self.host.host_mut().engine_mut().world_mut();
             if world.get_resource::<DebugDraw>().is_none() {
                 world.insert_resource(DebugDraw::new(true));
             }
             if let Some(debug_draw) = world.get_resource_mut::<DebugDraw>() {
-                for element in &handles {
+                for element in &element_handles {
                     debug_draw.gizmo_point(
                         element.transform.translation,
                         element.size_pixels,
@@ -163,11 +144,11 @@ impl EditorWindow {
                 }
             }
         }
-        // Step 3: log where the handles land in the active view, on a change
-        // or on the heartbeat. A suite reads the pixels from these lines to
-        // hover, click and drag them.
+        // Step 3: log the pixels each handle projects to in the active view,
+        // on a change or on the heartbeat. The editor's step suites read those
+        // pixels to hover, click and drag the handles.
         let view = self.active_view;
-        let landed: Vec<(u64, i32, i32, bool)> = handles
+        let log_rows: Vec<(u64, i32, i32, bool)> = element_handles
             .iter()
             .map(|element| {
                 let (x, y) = self
@@ -177,19 +158,19 @@ impl EditorWindow {
                 (element.element, x, y, element.selected)
             })
             .collect();
-        let signature = (view, landed.clone());
-        if self.element_logged.as_ref() != Some(&signature)
+        let log_signature = (view, log_rows.clone());
+        if self.element_logged.as_ref() != Some(&log_signature)
             || self.frame_index.is_multiple_of(GIZMO_HEARTBEAT_FRAMES)
         {
-            self.element_logged = Some(signature);
+            self.element_logged = Some(log_signature);
             info!(
                 target: telemetry_target::EDITOR,
                 entity = %entity,
-                kind_count = kinds.len(),
-                handles = handles.len(),
+                kind_count = element_kinds.len(),
+                handles = element_handles.len(),
                 "element handles"
             );
-            for (element, (_, x, y, selected)) in handles.iter().zip(&landed) {
+            for (element, (_, x, y, selected)) in element_handles.iter().zip(&log_rows) {
                 info!(
                     target: telemetry_target::EDITOR,
                     view,
@@ -203,9 +184,9 @@ impl EditorWindow {
                 );
             }
         }
-        self.element_handles = handles;
-        self.element_kinds = kinds;
-        self.element_map = map;
+        self.element_handles = element_handles;
+        self.element_kinds = element_kinds;
+        self.element_map = handle_map;
         // A hover on an element that this frame no longer reports is dropped
         // with it, so the hover state names something that is on screen.
         if let Some(handle) = self.hovered_handle {
@@ -222,9 +203,10 @@ impl EditorWindow {
 
     /// The element handle under one pixel of one scene view.
     ///
-    /// The last drawn handle wins a tie, which is the order the renderer's own
-    /// pick buffer resolves, and the pixel test is the pick quad's square: a
-    /// press that lights a handle up is a press that selects it.
+    /// The list is read in reverse, so the last reported handle wins a tie,
+    /// which is also the handle drawn on top. The pixel test is the square
+    /// [`tools::ElementHandle::covers_pixel`] describes, so a handle that
+    /// lights up under the pointer is the handle a press selects.
     pub(super) fn element_handle_at(&self, view: usize, x: f32, y: f32) -> Option<u32> {
         self.element_handles
             .iter()
@@ -236,8 +218,8 @@ impl EditorWindow {
             .map(|element| element.handle)
     }
 
-    /// What one pixel of one scene view hits: an element handle first, because
-    /// the points draw on top of the gizmo, then a gizmo handle.
+    /// What one pixel of one scene view hits. An element handle wins over a
+    /// gizmo handle, because the element points draw on top of the gizmo.
     pub(super) fn scene_handle_at(&self, view: usize, x: f32, y: f32) -> Option<SceneHandle> {
         if let Some(handle) = self.element_handle_at(view, x, y) {
             return Some(SceneHandle::Element(handle));
@@ -264,28 +246,28 @@ impl EditorWindow {
 
     /// Applies one element click against an explicit report order.
     ///
-    /// The pointer path passes this frame's handles; the scripted channel
-    /// passes the report it just read, so neither has to depend on the other's
-    /// frame. The active tool is asked first: it may select what it likes, run
-    /// recorded commands, or swallow the press. Only an answer of
-    /// [`tools::PressResponse::Default`] reaches the editor's own rule, which
-    /// is what lets a component tool override a click without the editor
-    /// knowing anything about it. A refusal changes nothing and logs why.
+    /// The pointer path passes this frame's handles, and the scripted channel
+    /// passes the report it just read, so neither depends on the other's
+    /// frame. The active tool is asked first. It may select what it likes,
+    /// queue recorded commands, or stop the press; only
+    /// [`tools::PressResponse::Default`] lets the editor's own rule run, which
+    /// is how a component tool overrides a click without the editor knowing
+    /// anything about it. A refusal changes nothing and logs why.
     pub(super) fn apply_element_click_with(
         &mut self,
         target: gizmo::ElementHandleTarget,
         click: SelectionClick,
         report: &[ElementRef],
     ) {
-        let reference = ElementRef {
+        let clicked_element = ElementRef {
             entity: target.entity,
             id: target.element,
         };
         let world = self.host.host_mut().engine_mut().world_mut();
         // Step 1: offer the press to the tool, with what is selected now. The
         // answer is taken before the editor's own rule runs, so a tool can
-        // select what it likes, queue recorded commands, or swallow the press.
-        let selected: Vec<u64> = world
+        // select what it likes, queue recorded commands, or stop the press.
+        let selected_element_ids: Vec<u64> = world
             .get_resource::<EditorSelection>()
             .map(|selection| {
                 selection
@@ -297,15 +279,15 @@ impl EditorWindow {
             })
             .unwrap_or_default();
         let registry = tools::tool_registry_mut(world).clone();
-        let response = registry.active_press(
+        let press_response = registry.active_press(
             target.entity,
             target.element,
             &target.kind,
             click,
-            &selected,
+            &selected_element_ids,
             world,
         );
-        match response {
+        match press_response {
             tools::PressResponse::Default => {}
             tools::PressResponse::Consume => {
                 info!(
@@ -336,40 +318,41 @@ impl EditorWindow {
                 return;
             }
             tools::PressResponse::Commands(commands) => {
-                let count = commands.len();
+                let command_count = commands.len();
                 queue_tool_commands(world, commands);
                 info!(
                     target: telemetry_target::EDITOR,
                     entity = %target.entity,
                     element = target.element,
-                    commands = count,
+                    commands = command_count,
                     "element press commands queued"
                 );
                 return;
             }
         }
-        // Step 2: the editor's own rule, which is the select / extend / range
+        // Step 2: the editor's own rule, which is the replace, add and range
         // behaviour every click has when no tool overrides it.
         let Some(selection) = world.get_resource::<EditorSelection>() else {
             return;
         };
-        let next = match selection.clicked_elements(click, reference, &target.kind, report) {
-            Ok(next) => next,
-            Err(refusal) => {
-                warn!(
-                    target: telemetry_target::EDITOR,
-                    entity = %target.entity,
-                    kind = target.kind.as_str(),
-                    reason = %refusal,
-                    "element selection refused"
-                );
-                return;
-            }
-        };
-        let kind = next.kind().to_string();
-        let elements = next.elements().to_vec();
+        let next_selection =
+            match selection.clicked_elements(click, clicked_element, &target.kind, report) {
+                Ok(next) => next,
+                Err(refusal) => {
+                    warn!(
+                        target: telemetry_target::EDITOR,
+                        entity = %target.entity,
+                        kind = target.kind.as_str(),
+                        reason = %refusal,
+                        "element selection refused"
+                    );
+                    return;
+                }
+            };
+        let element_kind = next_selection.kind().to_string();
+        let elements = next_selection.elements().to_vec();
         let count = elements.len();
-        queue_element_selection(world, kind, elements);
+        queue_element_selection(world, element_kind, elements);
         info!(
             target: telemetry_target::EDITOR,
             entity = %target.entity,
@@ -395,8 +378,9 @@ impl EditorWindow {
     }
 
     /// Starts a marquee at a press in empty space. The drag only becomes a
-    /// marquee once the pointer moves past [`MARQUEE_DRAG_PIXELS`]; until then
-    /// it is still the click that asks what is under the pixel.
+    /// marquee once the pointer moves at least [`MARQUEE_DRAG_PIXELS`] pixels
+    /// along one axis. Until then it is still the click that asks what is
+    /// under the pixel.
     pub(super) fn begin_marquee(&mut self, view: usize, point: (f32, f32)) {
         self.marquee = Some(MarqueeDrag {
             view,
@@ -406,8 +390,8 @@ impl EditorWindow {
         });
     }
 
-    /// Feeds one move to a marquee, making it live on the move that passes the
-    /// drag threshold.
+    /// Feeds one move to a marquee, making it live on the move that reaches
+    /// the drag threshold.
     pub(super) fn update_marquee(&mut self, view: usize, point: (f32, f32)) {
         let Some(drag) = self.marquee.as_mut().filter(|drag| drag.view == view) else {
             return;
@@ -441,16 +425,16 @@ impl EditorWindow {
         self.marquee.take_if(|drag| drag.view == view)
     }
 
-    /// Applies a live marquee: the elements of one kind its rectangle covers
-    /// become the selection, in one recorded step.
+    /// Applies a live marquee. The elements of one kind that the rectangle
+    /// covers become the selection, in one recorded step.
     pub(super) fn apply_marquee(&mut self, drag: MarqueeDrag) {
-        let mut projected = Vec::new();
+        let mut projected_elements = Vec::new();
         for element in &self.element_handles {
             let Some((x, y)) = self.project_to_screen_in(drag.view, element.transform.translation)
             else {
                 continue;
             };
-            projected.push(tools::ProjectedElement {
+            projected_elements.push(tools::ProjectedElement {
                 element: ElementRef {
                     entity: element.entity,
                     id: element.element,
@@ -461,16 +445,19 @@ impl EditorWindow {
             });
         }
         let rect = tools::MarqueeRect::from_corners(drag.from, drag.to);
-        let selection = tools::marquee_selection(&projected, rect, &self.element_kinds);
-        let kind = selection.kind().to_string();
+        let selection = tools::marquee_selection(&projected_elements, rect, &self.element_kinds);
+        let element_kind = selection.kind().to_string();
         let elements = selection.elements().to_vec();
         let count = elements.len();
         let world = self.host.host_mut().engine_mut().world_mut();
         if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
-            // An empty selection is recorded too: a marquee over nothing is
+            // An empty selection is recorded too. A marquee over nothing is
             // the clear a person expects, in one undoable step.
             pending.push_recorded(
-                vec![EditorCommand::SetElementSelection { kind, elements }],
+                vec![EditorCommand::SetElementSelection {
+                    kind: element_kind,
+                    elements,
+                }],
                 "box select elements",
                 None,
             );
@@ -512,5 +499,45 @@ impl EditorWindow {
                 height: (rect.max_y - rect.min_y) / self.scale_factor,
             },
         })
+    }
+}
+
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Queues one recorded element-selection step.
+///
+/// No coalesce key: every plain, add and range click, every tool answer and
+/// every clear is its own undo step, which is the gesture rule the transform
+/// gizmo follows.
+pub(super) fn queue_element_selection(
+    world: &mut pill_engine_core::World,
+    element_kind: String,
+    elements: Vec<ElementRef>,
+) {
+    if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
+        pending.push_recorded(
+            vec![EditorCommand::SetElementSelection {
+                kind: element_kind,
+                elements,
+            }],
+            "select elements",
+            None,
+        );
+    }
+}
+
+/// Queues the commands a tool answered a press or a key with, as one recorded
+/// step.
+pub(super) fn queue_tool_commands(
+    world: &mut pill_engine_core::World,
+    commands: Vec<EditorCommand>,
+) {
+    if commands.is_empty() {
+        return;
+    }
+    if let Some(pending) = world.get_resource_mut::<PendingEditorCommands>() {
+        pending.push_recorded(commands, "tool edit", None);
     }
 }

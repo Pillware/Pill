@@ -5,7 +5,8 @@
 //!
 //! - Give engine code one set of names for `glam`'s vector and matrix types,
 //!   and for an RGB color.
-//! - Define [`Direction`], named axes for transform and input code.
+//! - Define [`Direction`], named axes that calling code can pass instead of a
+//!   `glam` vector.
 //!
 //! # Design
 //!
@@ -37,8 +38,8 @@ pub type Color = Vec3;
 /// `row` read one column or row.
 pub type Matrix3f = Mat3;
 /// A 3x3 matrix of `f32` values whose columns are `Vec3A` values. It does the
-/// same maths as [`Matrix3f`], but it is 16-byte aligned and 48 bytes wide,
-/// so the two memory layouts are not interchangeable.
+/// same maths as [`Matrix3f`], but it is 16-byte aligned and 48 bytes in
+/// size, so its memory layout is not interchangeable with [`Matrix3f`].
 pub type Matrix3fA = Mat3A;
 
 /// A 4x4 matrix of `f32` values.
@@ -51,8 +52,8 @@ pub type Matrix4f = Mat4;
 /// A direction along one of the coordinate axes.
 ///
 /// Variants without `World` name a direction on the object's own axes. The
-/// `World` variants name a direction on the scene's axes. Nothing in the
-/// workspace uses the enum yet.
+/// `World` variants name a direction on the scene's axes. No code in the
+/// workspace uses the enum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     /// Local forward.

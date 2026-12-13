@@ -1,0 +1,17 @@
+[package]
+name = "pill_shader_runtime"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+[lib]
+# Named after the crate so the debugger's file-name fallback has one candidate.
+path = "src/pill_shader_runtime.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+# Fixed-algorithm `pow`, `exp`, `sqrt`, `sin` and `cos`, so a shader's result does
+# not depend on the host's libm. Never a SIMD maths crate, never `f64`.
+libm = "0.2"

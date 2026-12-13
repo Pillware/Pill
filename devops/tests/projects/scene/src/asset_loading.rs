@@ -80,7 +80,7 @@ pub(crate) fn load(world: &mut World) -> Result<SceneAssets, Box<dyn std::error:
         .get_resource_mut::<AssetManager>()
         .ok_or_else(|| "the engine AssetManager resource is missing".to_owned())?;
     let material = assets
-        .import_standalone::<Material>(Path::new(MATERIAL_PATH))?
+        .import_standalone_asset::<Material>(Path::new(MATERIAL_PATH))?
         .handle;
 
     Ok(SceneAssets { mesh, material })
@@ -107,9 +107,9 @@ pub(crate) fn load_append_pipeline(
     let assets = world
         .get_resource_mut::<AssetManager>()
         .ok_or_else(|| "the engine AssetManager resource is missing".to_owned())?;
-    assets.import_standalone::<RenderPass>(Path::new(PASS_PATH))?;
+    assets.import_standalone_asset::<RenderPass>(Path::new(PASS_PATH))?;
     let pipeline = assets
-        .import_standalone::<RenderingPipeline>(Path::new(PIPELINE_PATH))?
+        .import_standalone_asset::<RenderingPipeline>(Path::new(PIPELINE_PATH))?
         .handle;
 
     Ok(pipeline)

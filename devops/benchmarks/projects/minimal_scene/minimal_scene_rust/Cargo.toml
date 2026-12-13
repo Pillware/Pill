@@ -4,20 +4,16 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-# `cdylib` for a hot-reloading build, where the host loads this as a DLL.
-# `rlib` so a shipping or web build can link the project straight into the
-# binary - a cdylib cannot be a Rust library dependency.
+# `cdylib` for hot reload: the host loads this as a DLL. `rlib` so a shipping or web
+# build can link it straight in; a cdylib cannot be a Rust library dependency.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 glam = "0.33"
 pill_engine = { path = "../../../../../modules/engine/pill_engine" }
-# The master renderer's data only - components, assets, pipelines. The GPU
-# renderer is the host's; `default-features = false`, as for every extension,
-# keeps its module exports out of this project's DLL.
+# Renderer data only (components, assets, pipelines); the GPU renderer is the host's.
+# `default-features = false` keeps its module exports out of this project's DLL.
 pill_rendering = { path = "../../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false }
-# Depended on, never named. The host reloads the project after a module it
-# loads swaps only when the project depends on that crate directly, and the hot
-# reload benchmark measures exactly that cascade with an edit to this module.
-# Nothing references it, so none of its code links into this project's DLL.
+# Depended on but never named: the host reloads the project after this module swaps only
+# when the project depends on it directly, which is what the hot reload benchmark measures.
 pill_spline = { path = "../../../../../modules/extensions/pill_spline/modules/runtime", default-features = false }

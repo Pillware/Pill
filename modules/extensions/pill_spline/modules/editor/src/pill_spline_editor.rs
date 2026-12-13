@@ -30,7 +30,7 @@
 //! the points after every edit, so switching to a stored mode later starts from
 //! the curve the reader was looking at, while an aligned or broken spline keeps
 //! the tangents it has. Aligned mirrors a written tangent onto the point's
-//! other side; broken leaves the two to part.
+//! other side; broken leaves the two free to differ.
 //!
 //! Registration takes a [`ToolRegistry`] rather than an engine, so a suite can
 //! drive the tool's hooks without starting a host. The record it writes holds
@@ -56,7 +56,8 @@ include!(concat!(env!("OUT_DIR"), "/function_inventory.rs"));
 // Constants
 // =============================================================================
 
-/// The name `tool spline` activates and the toolbox row shows.
+/// The name the scripted `tool spline` command activates. The registry keys the
+/// tool's record by it.
 pub const TOOL_NAME: &str = "spline";
 
 /// The label the toolbox row carries.
@@ -102,8 +103,8 @@ pub const MENU_DELETE: &str = "delete";
 /// The key that appends a control point after the selection.
 pub const KEY_INSERT: &str = "i";
 
-/// How far past the last point a new one is placed, along the curve's end
-/// tangent, in spline units.
+/// The distance a new control point is placed past the point it follows,
+/// measured along that point's out-tangent, in spline units.
 const INSERT_DISTANCE: f32 = 50.0;
 
 // =============================================================================
@@ -123,7 +124,7 @@ impl EditorTool for SplineTool {
     }
 
     /// A component tool: it acts on the selected entity's spline, so it is not
-    /// offered whatever the selection holds.
+    /// offered for every selection.
     fn is_global(&self) -> bool {
         false
     }
@@ -157,7 +158,8 @@ pub fn register_into(registry: &mut ToolRegistry) {
     );
 }
 
-/// Registers the tool against a host engine, which runs on every generation.
+/// Registers the tool against a host engine. A host calls it on every
+/// generation.
 ///
 /// # Errors
 ///
@@ -179,18 +181,18 @@ pub fn register(engine: &mut Engine) -> u32 {
 /// How many segments the curve is sampled into while the tool is active.
 const CURVE_SAMPLES: u32 = 32;
 
-/// The colour of the sampled curve, brighter than the declared cage so the
-/// shape reads over it.
+/// The colour of the sampled curve. It is brighter than the declared gizmo's
+/// control polygon so the curve stands out over it.
 const CURVE_COLOR: [f32; 4] = [0.55, 0.95, 1.0, 1.0];
 
 /// Draws a spline's curve while the spline tool is active, in place of the
 /// gizmo the component declares.
 ///
-/// The curve is a polyline sampled through the component, so an editing session
-/// shows the shape the points define rather than the declared cage. While
-/// another tool is active the declared gizmo draws instead, because a `Replace`
-/// override exists for as long as its owner is registered, not only while the
-/// tool is.
+/// The curve is a polyline sampled from the component, so an editing session
+/// shows the shape the points define rather than the control polygon the
+/// declared gizmo draws. While another tool is active the declared gizmo draws
+/// instead: a `Replace` override exists for as long as its owner is registered,
+/// not only while the tool is.
 #[gizmo_override(type = Spline, mode = Replace, order = 500)]
 fn spline_curve(
     spline: &Spline,
@@ -336,9 +338,9 @@ fn spline_set_transforms(entity: Entity, moves: &[ElementMove], world: &mut Worl
 
 /// Inserts one control point, answering the index it took.
 ///
-/// `id` is the index the editor asks the point to take, which is what an undo
-/// restoring a removed point passes; `None` appends, which is what the menu row
-/// and the key do.
+/// `id` is the index the editor asks the point to take, and an undo restoring a
+/// removed point passes it. `None` appends, which is what the menu row and the
+/// key do.
 fn spline_insert(
     entity: Entity,
     kind: &str,
@@ -390,10 +392,9 @@ fn spline_remove(entity: Entity, kind: &str, elements: &[u64], world: &mut World
 
 /// Answers a press on one of the tool's elements.
 ///
-/// The editor's own rule is what a spline wants: a press selects and starts a
-/// drag, and a Ctrl press extends the selection. Only a press on a tangent of a
-/// point that is not selected is taken over, because dragging a tangent is how
-/// a reader bends the curve.
+/// The editor's own rule already suits a spline: a press selects and starts a
+/// drag, and a Ctrl press extends the selection. The tool takes no press over,
+/// so this returns the default and every press reaches the editor unchanged.
 fn spline_press(
     _entity: Entity,
     _element: u64,
@@ -488,7 +489,8 @@ fn spline_key(entity: Entity, key: &str, selected: &[u64], world: &World) -> Key
 }
 
 /// The recorded insert a menu row and the key both mean: a point one insert
-/// step past the last selected one, along the curve's end.
+/// step past the last selected point, or past the last point when nothing is
+/// selected, along that point's out-tangent (the X axis when it is zero).
 fn insert_point_command(
     entity: Entity,
     selected: &[u64],
@@ -576,7 +578,7 @@ impl Placement {
     /// A direction in the spline's own space, in world space.
     ///
     /// Only the rotation applies: a direction has no place, and scaling it
-    /// would turn a tangent's length into a measurement of the entity.
+    /// would make the tangent's length depend on the entity's scale.
     fn to_world_direction(&self, direction: Vector3f) -> Vector3f {
         rotate(self.rotation, direction)
     }
@@ -609,10 +611,11 @@ impl Placement {
 // Rotation maths
 // =============================================================================
 
-/// Turns `vector` by the unit quaternion `rotation`, `x y z w` order.
+/// Turns `vector` by the unit quaternion `rotation`, given in `x y z w` order.
 fn rotate(rotation: [f32; 4], vector: Vector3f) -> Vector3f {
     let [x, y, z, w] = rotation;
-    // The standard quaternion sandwich, with the vector's `w` held at zero.
+    // The standard quaternion sandwich (rotate as q * v * q-inverse), with the
+    // vector's `w` held at zero.
     let axis = Vector3f::new(x, y, z);
     let twice_cross = axis.cross(vector) * 2.0;
     vector + twice_cross * w + axis.cross(twice_cross)
@@ -771,8 +774,8 @@ mod tests {
         );
     }
 
-    /// A dragged point lands in the spline's own space, not in world space, and
-    /// an auto spline refits its tangents afterwards.
+    /// A dragged point is written back in the spline's own space, not in world
+    /// space, and an auto spline refits its tangents afterwards.
     #[test]
     fn a_dragged_point_is_written_back_in_the_splines_space() {
         let (mut world, entity) = world_with_spline(

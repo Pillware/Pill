@@ -1,0 +1,86 @@
+# The cube example's device build.
+
+name: "Cube ESP32"
+build_binary_name: "CubeEsp32Rust"
+version: "0.1.0"
+description: "The cube example for the ESP32-C6: logs hello, and with rendering shows a rotating cube on an ST7789 display."
+
+# Every few seconds the console gets a block with the frame's time and each
+# step's and system's share of it.
+engine:
+  frame_breakdown: true
+
+# The renderer's data crate and the renderer that draws with it. Which renderer
+# a build links is the module list's answer, so every build links the same pair;
+# the targets below say which embedded device config each one is for.
+modules:
+  pill_software_renderer:
+    enabled: true
+
+# Every target builds the same cube; they differ in the embedded device config and in the values
+# the renderer draws with, which makes a flat-against-Gouraud comparison one
+# build apart. `device.embedded_device` names the folder under
+# `modules/frontends/pill_embedded/res/embedded_device_configs/` whose settings and
+# `embedded_device.yaml` the build reads, and `build.rs` reads the same name for the
+# pins; an embedded device target always names one. `esp32_c6_gouraud` and `esp32_c6_strips` build
+# the DevKitC with one value changed. The display is 240x280, so every target
+# raises the renderer's largest surface from the 240x240 the embedded device assumes.
+build_target_overrides:
+  embedded_device:
+    targets:
+      esp32_c6:
+        device:
+          embedded_device: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      # Seeed's XIAO ESP32C6: 4 MB of flash and the display on the D pads. The
+      # embedded device config folder carries those differences and the pins `build.rs` picks.
+      esp32_c6_xiao:
+        device:
+          embedded_device: xiao_esp32c6
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      esp32_c6_gouraud:
+        device:
+          embedded_device: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+            default_shading_method: gouraud
+      # The same embedded device handing the frame over in bands instead of whole, for the
+      # comparison against the whole-frame path.
+      esp32_c6_strips:
+        device:
+          embedded_device: esp32_c6_devkitc_1_n8
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+            double_buffering: internal_strips
+      # The S3 XIAO, with and without PSRAM. `esp32_s3` builds the `xiao_esp32s3`
+      # folder, which leaves PSRAM off and carries no second buffer;
+      # `esp32_s3_psram` builds `xiao_esp32s3_psram`, which turns PSRAM on and carries
+      # the second buffer that draws per pixel.
+      esp32_s3:
+        device:
+          embedded_device: xiao_esp32s3
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      esp32_s3_psram:
+        device:
+          embedded_device: xiao_esp32s3_psram
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]
+      # Seeed's XIAO ESP32S3: the same six `D` pads as the C6 XIAO, 8 MB of flash
+      # and PSRAM. The embedded device config folder carries the console move, the PSRAM settings
+      # and the partition layout. Its PSRAM profile draws a whole frame rather
+      # than bands, so this builds the same image as `esp32_s3_psram`.
+      esp32_s3_xiao:
+        device:
+          embedded_device: xiao_esp32s3_psram
+        modules:
+          pill_software_renderer:
+            max_resolution: [240, 280]

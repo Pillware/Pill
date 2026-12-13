@@ -1,0 +1,225 @@
+#!/bin/sh
+# Keeps a commit message within the repository's commit standard.
+#
+# # Responsibilities
+#
+# - Refuses a first line that is not `<type>(<scope>): <description>`.
+# - Refuses a type or scope the contributing guide does not define.
+# - Refuses a description that starts uppercase, ends with a period, or is
+#   longer than the word limit.
+# - Removes any line that credits an AI tool.
+#
+# # Design
+#
+# Git passes the message file as the first argument and drops the commit when
+# this hook exits non-zero. Only the first line is checked, as the guide fixes
+# its shape; the body and footers belong to the author. The one exception is an
+# AI credit, which is removed rather than refused: tools add it by themselves,
+# and the guide forbids it. The vocabulary comes from policy.env beside this
+# hook, which the gate reads too. Git's own messages (merges, reverts,
+# autosquash markers) pass unchanged.
+
+set -e
+
+# =============================================================================
+# Constants
+# =============================================================================
+
+# How many words a description may have, from the contributing guide. A longer
+# first line is usually two commits.
+MESSAGE_MAX_WORDS=10
+
+# The policy beside this hook. It defines COMMIT_TYPES and COMMIT_SCOPES.
+POLICY_FILE_NAME="policy.env"
+
+# =============================================================================
+# Policy
+# =============================================================================
+
+hooks_directory=$(dirname "$0")
+
+# Sources the vocabulary the checks read. A missing policy file stops the
+# commit: with no lists there is no standard, and accepting everything would be
+# worse than stopping.
+load_policy() {
+    policy_file="$hooks_directory/$POLICY_FILE_NAME"
+    if [ ! -f "$policy_file" ]; then
+        cat >&2 <<'MISSING'
+commit message refused: devops/hooks/policy.env is missing.
+  The hook reads the allowed types and scopes from that file.
+  fix: restore the file from the repository (it is tracked), then commit again.
+MISSING
+        exit 1
+    fi
+    . "$policy_file"
+}
+
+# =============================================================================
+# Attribution
+# =============================================================================
+
+# Builds the regular expression that marks a line as an AI credit, from the
+# vendors and verbs in policy.env. `grep -Ei` ignores case, so the pattern is
+# lowercase.
+#
+# The phrase part does not anchor at the start of the line: tools put an emoji
+# before "Generated with", and `grep` in a UTF-8 locale will not match a negated
+# letter class across those bytes.
+attribution_pattern() {
+    vendors=$(printf '%s' "$AI_ATTRIBUTION_VENDORS" | tr ' ' '|')
+    verbs=$(printf '%s' "$AI_ATTRIBUTION_VERBS" | tr ' ' '|')
+    printf '(^co-authored-by:.*(%s))|((%s) (with|by) +.*(%s))' "$vendors" "$verbs" "$vendors"
+}
+
+# Removes every AI credit from the message file, so a tool cannot put one in the
+# history, and reports what it removed.
+#
+# The rest of the message stays byte for byte. Only the trailing blank lines the
+# removal leaves go with it, and a message with nothing to remove is not
+# rewritten at all.
+strip_attribution() {
+    message_file="$1"
+    pattern=$(attribution_pattern)
+
+    if ! grep -Eiq "$pattern" "$message_file"; then
+        return 0
+    fi
+
+    removed_lines=$(grep -Eih "$pattern" "$message_file")
+    filtered="$message_file.pill-attribution"
+    grep -Eiv "$pattern" "$message_file" | awk '
+        { lines[NR] = $0 }
+        END {
+            last = NR
+            while (last > 0 && lines[last] ~ /^[[:space:]]*$/) {
+                last--
+            }
+            for (line_number = 1; line_number <= last; line_number++) {
+                print lines[line_number]
+            }
+        }
+    ' > "$filtered"
+
+    cat >&2 <<EOF
+commit message cleaned: removed an AI attribution.
+  A commit is authored by the people who made it, not by the tool that typed
+  it. The vendors it recognises are listed in devops/hooks/policy.env.
+  removed:
+$(printf '%s\n' "$removed_lines" | sed 's/^/    /')
+EOF
+
+    mv "$filtered" "$message_file"
+}
+
+# =============================================================================
+# Refusals
+# =============================================================================
+
+# States the rule, the vocabulary it allows, and the line that broke it.
+refuse_message() {
+    cat >&2 <<EOF
+commit message refused: $1
+  The first line follows Conventional Commits, as the contributing guide says:
+  <type>(<scope>): <description>, imperative, lowercase, no period, ten words at
+  most; leave the scope out when no feature owns the change, and put ! before
+  the colon for a breaking change.
+  types:  $COMMIT_TYPES
+  scopes: $COMMIT_SCOPES, or extension:<name>
+  This commit: $2
+EOF
+    exit 1
+}
+
+# =============================================================================
+# Checks
+# =============================================================================
+
+# Refuses a message file whose first line breaks the standard.
+check_commit_message() {
+    message_file="$1"
+
+    # Step 1: read the first line that is neither a comment nor blank.
+    first_line=$(grep -v '^#' "$message_file" | sed '/^[[:space:]]*$/d' | head -n 1)
+
+    # Step 2: pass git's own messages (a merge, a revert, autosquash markers) and
+    # an empty file, which git refuses by itself.
+    case "$first_line" in
+        '') return 0 ;;
+        Merge\ * | Revert\ \"* | fixup!\ * | squash!\ *) return 0 ;;
+    esac
+
+    # Step 3: check the shape first. A scope may hold digits, because an
+    # extension scope is a folder name.
+    if ! printf '%s\n' "$first_line" | grep -Eq '^[a-z]+(\([a-z0-9_:]+\))?!?: .+$'; then
+        refuse_message "the first line does not read <type>(<scope>): <description>" "$first_line"
+    fi
+
+    # Step 4: split the line into type, scope and description. An extension
+    # scope holds a colon of its own (`fix(extension:audio): ...`), so the
+    # description starts after the closing parenthesis, or after the first colon
+    # when there is no scope.
+    commit_type=$(printf '%s\n' "$first_line" | sed -n 's/^\([a-z][a-z]*\).*/\1/p')
+    commit_scope=$(printf '%s\n' "$first_line" | sed -n 's/^[a-z][a-z]*(\([^)]*\)).*/\1/p')
+    case "$first_line" in
+        *'): '*) description=${first_line#*'): '} ;;
+        *) description=${first_line#*': '} ;;
+    esac
+
+    # Step 5: the type must be one the guide defines.
+    type_known=0
+    for known_type in $COMMIT_TYPES; do
+        if [ "$commit_type" = "$known_type" ]; then
+            type_known=1
+        fi
+    done
+    if [ "$type_known" -eq 0 ]; then
+        refuse_message "the type '$commit_type' is not one of the guide's types" "$first_line"
+    fi
+
+    # Step 6: a scope, when given, is a general scope or `extension:<name>`.
+    if [ -n "$commit_scope" ]; then
+        case "$commit_scope" in
+            extension:*) ;;
+            *)
+                scope_known=0
+                for known_scope in $COMMIT_SCOPES; do
+                    if [ "$commit_scope" = "$known_scope" ]; then
+                        scope_known=1
+                    fi
+                done
+                if [ "$scope_known" -eq 0 ]; then
+                    refuse_message "the scope '$commit_scope' is not one of the guide's scopes" "$first_line"
+                fi
+                ;;
+        esac
+    fi
+
+    # Step 7: the description has text, no closing period, a lowercase first
+    # letter and no more words than the guide allows.
+    if [ -z "$description" ]; then
+        refuse_message "there is no description after the colon" "$first_line"
+    fi
+
+    case "$description" in
+        *.) refuse_message "the description ends with a period" "$first_line" ;;
+    esac
+
+    first_character=$(printf '%s' "$description" | cut -c 1)
+    case "$first_character" in
+        [a-z0-9]) ;;
+        *) refuse_message "the description starts with '$first_character'; it is written in lowercase, and imperatively" "$first_line" ;;
+    esac
+
+    word_count=$(printf '%s' "$description" | wc -w | tr -d ' ')
+    if [ "$word_count" -gt "$MESSAGE_MAX_WORDS" ]; then
+        refuse_message "the description is $word_count words long; the guide allows $MESSAGE_MAX_WORDS, because a longer commit is probably two commits" "$first_line"
+    fi
+}
+
+# =============================================================================
+# Run
+# =============================================================================
+
+load_policy
+strip_attribution "$1"
+check_commit_message "$1"

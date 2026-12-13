@@ -16,15 +16,16 @@
 //!
 //! # Design
 //!
-//! Everything here is a pure function over plain arrays, so a drag can be
-//! tested without a renderer or a window. The editor executable owns the
-//! camera and the world; this module only does the arithmetic.
+//! The geometry and the drag math are pure functions over plain arrays, so a
+//! drag can be tested without a renderer or a window. The editor executable
+//! owns the camera and the world; this module only does the arithmetic and
+//! carries the tool's settings.
 //!
 //! Handle ids are stable numbers: `1..=3` for translate axes, `4..=6` for
 //! translation planes, `11..=13` for rotate rings and `21..=23` for scale
-//! axes. A pick's `Handle(id)` decodes through [`handle_kind`] into the mode
-//! and the axis it belongs to (or the axis pair a plane spans), so the
-//! renderer never needs to know what a handle means.
+//! axes. A pick answers with the id alone, and [`handle_kind`] decodes it into
+//! the mode and the axis it belongs to (or the axis pair a plane spans), so
+//! the renderer never needs to know what a handle means.
 
 // External crates
 use pill_engine::{Entity, FieldValue};
@@ -96,12 +97,12 @@ pub struct ResourceField {
 ///
 /// One table serves three readers: the write path ([`set_resource_field`]),
 /// the read path ([`resource_field_value`]) and the Inspector's rows, through
-/// [`crate::resources::EDITABLE_RESOURCES`]. A field therefore cannot be
-/// offered by the tab and refused by the write, or be readable and not
-/// writable.
+/// [`crate::resources::EDITABLE_RESOURCES`]. Because they share it, a field the
+/// Inspector offers can always be written, and a field that can be read can
+/// always be written.
 ///
-/// An enum field travels as its `U32` discriminant, in declaration order. A
-/// step travels as an `F32`.
+/// An enum field is written as its `U32` discriminant, in declaration order. A
+/// step is written as an `F32`.
 pub const RESOURCE_FIELDS: &[ResourceField] = &[
     ResourceField {
         name: "settings.mode",
@@ -109,7 +110,8 @@ pub const RESOURCE_FIELDS: &[ResourceField] = &[
         read: |settings| FieldValue::U32(mode_discriminant(settings.mode)),
         write: |settings, field_value| {
             let previous = settings.mode;
-            settings.mode = mode_from_discriminant(field_u32("settings.mode", field_value)?)?;
+            settings.mode =
+                mode_from_discriminant(u32_from_field_value("settings.mode", field_value)?)?;
             Ok(FieldValue::U32(mode_discriminant(previous)))
         },
     },
@@ -119,7 +121,8 @@ pub const RESOURCE_FIELDS: &[ResourceField] = &[
         read: |settings| FieldValue::U32(space_discriminant(settings.space)),
         write: |settings, field_value| {
             let previous = settings.space;
-            settings.space = space_from_discriminant(field_u32("settings.space", field_value)?)?;
+            settings.space =
+                space_from_discriminant(u32_from_field_value("settings.space", field_value)?)?;
             Ok(FieldValue::U32(space_discriminant(previous)))
         },
     },
@@ -141,7 +144,7 @@ pub const RESOURCE_FIELDS: &[ResourceField] = &[
         label: "Move step",
         read: |settings| FieldValue::F32(settings.translate_step),
         write: |settings, field_value| {
-            swap_f32(
+            write_f32_field(
                 &mut settings.translate_step,
                 "settings.translate_step",
                 field_value,
@@ -153,7 +156,7 @@ pub const RESOURCE_FIELDS: &[ResourceField] = &[
         label: "Rotate step",
         read: |settings| FieldValue::F32(settings.rotate_step_degrees),
         write: |settings, field_value| {
-            swap_f32(
+            write_f32_field(
                 &mut settings.rotate_step_degrees,
                 "settings.rotate_step_degrees",
                 field_value,
@@ -165,7 +168,7 @@ pub const RESOURCE_FIELDS: &[ResourceField] = &[
         label: "Scale step",
         read: |settings| FieldValue::F32(settings.scale_step),
         write: |settings, field_value| {
-            swap_f32(&mut settings.scale_step, "settings.scale_step", field_value)
+            write_f32_field(&mut settings.scale_step, "settings.scale_step", field_value)
         },
     },
 ];
@@ -188,12 +191,12 @@ pub fn resource_field(field_name: &str) -> Option<&'static ResourceField> {
 /// [`RESOURCE_NAME`], when `field_name` is not in [`RESOURCE_FIELDS`], or when
 /// `field_value` has a kind the field cannot hold.
 pub fn set_resource_field(
-    settings: &mut GizmoSettings,
+    gizmo_settings: &mut GizmoSettings,
     resource_name: &str,
     field_name: &str,
     field_value: &FieldValue,
 ) -> Result<FieldValue, String> {
-    check_resource(resource_name)?;
+    refuse_other_resource_name(resource_name)?;
     let row = resource_field(field_name).ok_or_else(|| {
         let field_names: Vec<&str> = RESOURCE_FIELDS.iter().map(|row| row.name).collect();
         format!(
@@ -201,7 +204,7 @@ pub fn set_resource_field(
             field_names.join(", ")
         )
     })?;
-    (row.write)(settings, field_value)
+    (row.write)(gizmo_settings, field_value)
 }
 
 /// Reads one editable field of the gizmo settings: the reading half of the
@@ -212,18 +215,18 @@ pub fn set_resource_field(
 /// Returns the message to show the user when `resource_name` is not
 /// [`RESOURCE_NAME`] or when `field_name` is not in [`RESOURCE_FIELDS`].
 pub fn resource_field_value(
-    settings: &GizmoSettings,
+    gizmo_settings: &GizmoSettings,
     resource_name: &str,
     field_name: &str,
 ) -> Result<FieldValue, String> {
-    check_resource(resource_name)?;
+    refuse_other_resource_name(resource_name)?;
     let row = resource_field(field_name)
         .ok_or_else(|| format!("`{field_name}` is not a readable field of `{RESOURCE_NAME}`"))?;
-    Ok((row.read)(settings))
+    Ok((row.read)(gizmo_settings))
 }
 
-/// Refuse any resource but the gizmo state, naming it in the message.
-fn check_resource(resource_name: &str) -> Result<(), String> {
+/// Refuses any resource but the gizmo state, and names it in the message.
+fn refuse_other_resource_name(resource_name: &str) -> Result<(), String> {
     if resource_name == RESOURCE_NAME {
         Ok(())
     } else {
@@ -233,8 +236,8 @@ fn check_resource(resource_name: &str) -> Result<(), String> {
     }
 }
 
-/// A `U32` field value, accepting the wider unsigned forms too.
-fn field_u32(field_name: &str, field_value: &FieldValue) -> Result<u32, String> {
+/// Reads a `U32` out of a field value, also accepting the wider unsigned forms.
+fn u32_from_field_value(field_name: &str, field_value: &FieldValue) -> Result<u32, String> {
     match field_value {
         FieldValue::U32(value) => Ok(*value),
         FieldValue::U64(value) => {
@@ -244,19 +247,19 @@ fn field_u32(field_name: &str, field_value: &FieldValue) -> Result<u32, String> 
     }
 }
 
-/// Swap one `f32` field and hand back its previous value.
-fn swap_f32(
+/// Writes one `f32` field and returns its previous value.
+fn write_f32_field(
     field_slot: &mut f32,
     field_name: &str,
     field_value: &FieldValue,
 ) -> Result<FieldValue, String> {
-    let next = match field_value {
+    let next_value = match field_value {
         FieldValue::F32(value) => *value,
         FieldValue::F64(value) => *value as f32,
         other => return Err(format!("`{field_name}` expects an F32, got {other:?}")),
     };
     let previous = *field_slot;
-    *field_slot = next;
+    *field_slot = next_value;
     Ok(FieldValue::F32(previous))
 }
 
@@ -337,7 +340,7 @@ pub enum GizmoSpace {
 /// The tool's settings: what it edits, in which space, and how it snaps.
 ///
 /// The preferences file stores them, snapping steps included, so a step can be
-/// edited by hand and the panel and the file always show the same values.
+/// edited by hand and the Inspector and the file always show the same values.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GizmoSettings {
     /// The active mode.
@@ -408,7 +411,7 @@ impl GizmoSettings {
 // Handle ids
 // =============================================================================
 
-/// The handle one axis of a mode is pickable by.
+/// The handle id that picks one axis of a mode.
 pub const fn axis_handle(mode: GizmoMode, axis_index: usize) -> u32 {
     match mode {
         GizmoMode::Translate => 1 + axis_index as u32,
@@ -420,8 +423,8 @@ pub const fn axis_handle(mode: GizmoMode, axis_index: usize) -> u32 {
 /// The three translation planes, as the axis pairs they span.
 pub const PLANE_PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
 
-/// The handle one translation plane is pickable by: the square between its
-/// two axes. Planes only exist on the translation tool.
+/// The handle id that picks one translation plane: the square between its two
+/// axes. Only the translation tool has planes.
 pub const fn plane_handle(first_axis: usize, second_axis: usize) -> u32 {
     let plane_index = match (first_axis, second_axis) {
         (0, 1) => 0,
@@ -473,14 +476,14 @@ impl HandleKind {
 ///
 /// Ids are stable numbers: `1..=3` translate axes, `4..=6` translation
 /// planes, `11..=13` rotate rings, `21..=23` scale axes.
-pub fn handle_kind(handle: u32) -> Option<HandleKind> {
-    match handle {
+pub fn handle_kind(handle_id: u32) -> Option<HandleKind> {
+    match handle_id {
         1..=3 => Some(HandleKind::Axis {
             mode: GizmoMode::Translate,
-            axis: (handle - 1) as usize,
+            axis: (handle_id - 1) as usize,
         }),
         4..=6 => {
-            let (first_axis, second_axis) = PLANE_PAIRS[(handle - 4) as usize];
+            let (first_axis, second_axis) = PLANE_PAIRS[(handle_id - 4) as usize];
             Some(HandleKind::Plane {
                 first: first_axis,
                 second: second_axis,
@@ -488,11 +491,11 @@ pub fn handle_kind(handle: u32) -> Option<HandleKind> {
         }
         11..=13 => Some(HandleKind::Axis {
             mode: GizmoMode::Rotate,
-            axis: (handle - 11) as usize,
+            axis: (handle_id - 11) as usize,
         }),
         21..=23 => Some(HandleKind::Axis {
             mode: GizmoMode::Scale,
-            axis: (handle - 21) as usize,
+            axis: (handle_id - 21) as usize,
         }),
         _ => None,
     }
@@ -500,8 +503,8 @@ pub fn handle_kind(handle: u32) -> Option<HandleKind> {
 
 /// Which mode and axis a handle belongs to; `None` for an id this module never
 /// issues, or for a plane handle.
-pub fn handle_axis(handle: u32) -> Option<(GizmoMode, usize)> {
-    handle_kind(handle).and_then(HandleKind::axis)
+pub fn handle_axis(handle_id: u32) -> Option<(GizmoMode, usize)> {
+    handle_kind(handle_id).and_then(HandleKind::axis)
 }
 
 // =============================================================================
@@ -518,18 +521,19 @@ pub const ELEMENT_HANDLE_BASE: u32 = 1000;
 /// How many element handles one frame may address.
 pub const ELEMENT_HANDLE_LIMIT: u32 = 4096;
 
-/// The handle id the element in slot `index` of a frame's map is pickable by.
-pub const fn element_handle(index: u32) -> u32 {
-    ELEMENT_HANDLE_BASE + index
+/// The handle id the element in slot `element_index` of a frame's map is
+/// pickable by.
+pub const fn element_handle(element_index: u32) -> u32 {
+    ELEMENT_HANDLE_BASE + element_index
 }
 
 /// The slot a handle id addresses, or `None` when the id is not an element
 /// handle.
-pub fn element_handle_slot(handle: u32) -> Option<usize> {
-    if !(ELEMENT_HANDLE_BASE..ELEMENT_HANDLE_BASE + ELEMENT_HANDLE_LIMIT).contains(&handle) {
+pub fn element_handle_slot(handle_id: u32) -> Option<usize> {
+    if !(ELEMENT_HANDLE_BASE..ELEMENT_HANDLE_BASE + ELEMENT_HANDLE_LIMIT).contains(&handle_id) {
         return None;
     }
-    Some((handle - ELEMENT_HANDLE_BASE) as usize)
+    Some((handle_id - ELEMENT_HANDLE_BASE) as usize)
 }
 
 /// What one element handle of a frame points at.
@@ -543,11 +547,12 @@ pub struct ElementHandleTarget {
     pub kind: String,
 }
 
-/// One frame's element handles: the slot in this list a handle's id was built
-/// from answers what the handle points at.
+/// One frame's element handles.
 ///
-/// The editor rebuilds it every frame from the active tool's report, so a
-/// handle can never outlive the element it was drawn for.
+/// A handle id is built from the element's slot in this list, so the slot
+/// answers what the handle points at. The editor rebuilds the map every frame
+/// from the active tool's report, so a handle can never outlive the element it
+/// was drawn for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementHandleMap {
     targets: Vec<ElementHandleTarget>,
@@ -570,15 +575,15 @@ impl ElementHandleMap {
             (self.targets.len() as u32) < ELEMENT_HANDLE_LIMIT,
             "a frame cannot address more than {ELEMENT_HANDLE_LIMIT} element handles"
         );
-        let handle = element_handle(self.targets.len() as u32);
+        let handle_id = element_handle(self.targets.len() as u32);
         self.targets.push(target);
-        handle
+        handle_id
     }
 
-    /// What `handle` points at, or `None` when it is not one of this frame's
+    /// What `handle_id` points at, or `None` when it is not one of this frame's
     /// element handles.
-    pub fn target(&self, handle: u32) -> Option<&ElementHandleTarget> {
-        self.targets.get(element_handle_slot(handle)?)
+    pub fn target(&self, handle_id: u32) -> Option<&ElementHandleTarget> {
+        self.targets.get(element_handle_slot(handle_id)?)
     }
 
     /// The recorded handles in slot order.
@@ -647,10 +652,10 @@ pub struct HandleStates {
 
 impl HandleStates {
     /// The state one handle draws in: active wins over hovered.
-    pub fn of(self, handle: u32) -> HandleState {
-        if self.active == Some(handle) {
+    pub fn of(self, handle_id: u32) -> HandleState {
+        if self.active == Some(handle_id) {
             HandleState::Active
-        } else if self.hovered == Some(handle) {
+        } else if self.hovered == Some(handle_id) {
             HandleState::Hovered
         } else {
             HandleState::Idle
@@ -669,9 +674,9 @@ pub enum HandleState {
     Active,
 }
 
-/// `base_color` adjusted for the state `handle` is in.
-pub fn styled_color(base_color: [f32; 4], handle: u32, states: HandleStates) -> [f32; 4] {
-    match states.of(handle) {
+/// Returns `base_color` adjusted for the state `handle_id` is in.
+pub fn styled_color(base_color: [f32; 4], handle_id: u32, handle_states: HandleStates) -> [f32; 4] {
+    match handle_states.of(handle_id) {
         HandleState::Idle => base_color,
         HandleState::Hovered => [
             (base_color[0] * HOVER_BRIGHTEN).min(1.0),
@@ -688,8 +693,8 @@ pub fn styled_color(base_color: [f32; 4], handle: u32, states: HandleStates) -> 
     }
 }
 
-/// The colour a plane square draws in: its two axes' colours averaged, at
-/// [`PLANE_ALPHA`].
+/// Returns the colour a plane square draws in: its two axes' colours averaged,
+/// at [`PLANE_ALPHA`].
 pub fn plane_color(first_axis: usize, second_axis: usize) -> [f32; 4] {
     let first_color = AXIS_COLORS[first_axis];
     let second_color = AXIS_COLORS[second_axis];
@@ -743,43 +748,50 @@ pub fn build_geometry(
 /// Builds the handles of `mode` around `origin`, one per basis vector, each as
 /// long as `lengths` gives for its axis.
 ///
-/// `states` decides which handle is drawn hovered or active.
+/// `handle_states` decides which handle is drawn hovered or active.
 ///
-/// A scale drag passes the ratio it is writing as the dragged axis's length,
-/// so that handle grows and shrinks with the object's scale. The translation
-/// tool also builds its three plane squares here, one between each pair of
-/// axes.
+/// A scale drag passes the length [`scale_handle_lengths`] gives for the
+/// dragged axis, so that handle grows and shrinks with the object's scale. The
+/// translation tool also builds its three plane squares here, one between each
+/// pair of axes.
 pub fn build_geometry_styled(
     mode: GizmoMode,
     origin: [f32; 3],
     basis: [[f32; 3]; 3],
     lengths: [f32; 3],
-    states: HandleStates,
+    handle_states: HandleStates,
 ) -> GizmoGeometry {
     let mut geometry = GizmoGeometry::default();
     // Step 1: one handle per basis vector - a line, a ring or a cube head,
     // depending on the mode.
     for (axis_index, axis) in basis.iter().enumerate() {
-        let handle = axis_handle(mode, axis_index);
-        let color = styled_color(AXIS_COLORS[axis_index], handle, states);
+        let handle_id = axis_handle(mode, axis_index);
+        let color = styled_color(AXIS_COLORS[axis_index], handle_id, handle_states);
         let length = lengths[axis_index].max(1e-4);
         let tip = add(origin, scale(*axis, length));
         match mode {
             GizmoMode::Translate => {
-                geometry.lines.push((origin, tip, color, handle));
+                geometry.lines.push((origin, tip, color, handle_id));
                 // The arrow head: a square base part-way along the axis,
                 // with one triangle from each of its edges to the tip.
-                head_triangles(&mut geometry.triangles, origin, *axis, tip, color, handle);
+                head_triangles(
+                    &mut geometry.triangles,
+                    origin,
+                    *axis,
+                    tip,
+                    color,
+                    handle_id,
+                );
             }
             GizmoMode::Scale => {
-                geometry.lines.push((origin, tip, color, handle));
+                geometry.lines.push((origin, tip, color, handle_id));
                 cube_triangles(
                     &mut geometry.triangles,
                     tip,
                     *axis,
                     length * 0.08,
                     color,
-                    handle,
+                    handle_id,
                 );
             }
             GizmoMode::Rotate => {
@@ -793,7 +805,7 @@ pub fn build_geometry_styled(
                     let angle =
                         segment_index as f32 / ring_segment_count as f32 * std::f32::consts::TAU;
                     let point = ring_point(origin, u, v, length, angle);
-                    geometry.lines.push((previous, point, color, handle));
+                    geometry.lines.push((previous, point, color, handle_id));
                     previous = point;
                 }
             }
@@ -802,8 +814,12 @@ pub fn build_geometry_styled(
     // Step 2: the three plane squares, which only the translation tool has.
     if mode == GizmoMode::Translate {
         for (first_axis, second_axis) in PLANE_PAIRS {
-            let handle = plane_handle(first_axis, second_axis);
-            let color = styled_color(plane_color(first_axis, second_axis), handle, states);
+            let handle_id = plane_handle(first_axis, second_axis);
+            let color = styled_color(
+                plane_color(first_axis, second_axis),
+                handle_id,
+                handle_states,
+            );
             let length = (lengths[first_axis] + lengths[second_axis]) * 0.5;
             plane_square(
                 &mut geometry.triangles,
@@ -812,7 +828,7 @@ pub fn build_geometry_styled(
                 basis[second_axis],
                 length,
                 color,
-                handle,
+                handle_id,
             );
         }
     }
@@ -830,7 +846,7 @@ fn plane_square(
     second_axis_direction: [f32; 3],
     length: f32,
     color: [f32; 4],
-    handle: u32,
+    handle_id: u32,
 ) {
     let center_offset = length * PLANE_OFFSET;
     let half_size = length * PLANE_HALF;
@@ -856,8 +872,8 @@ fn plane_square(
         corner(1.0, 1.0),
         corner(-1.0, 1.0),
     ];
-    triangles.push(([corners[0], corners[1], corners[2]], color, handle));
-    triangles.push(([corners[0], corners[2], corners[3]], color, handle));
+    triangles.push(([corners[0], corners[1], corners[2]], color, handle_id));
+    triangles.push(([corners[0], corners[2], corners[3]], color, handle_id));
 }
 
 /// One point of a rotation ring.
@@ -869,15 +885,15 @@ fn ring_point(origin: [f32; 3], u: [f32; 3], v: [f32; 3], radius: f32, angle: f3
 /// Builds an arrow head at `tip`: a square base 80% of the way along `axis`,
 /// with one triangle from each of its edges to the tip.
 ///
-/// The head is small next to the axis length, so it reads as an arrow from any
-/// side.
+/// The head is small next to the axis length, so it looks like an arrow from
+/// any side.
 fn head_triangles(
     triangles: &mut Vec<GizmoTriangle>,
     origin: [f32; 3],
     axis: [f32; 3],
     tip: [f32; 3],
     color: [f32; 4],
-    handle: u32,
+    handle_id: u32,
 ) {
     let (u, v) = plane_axes(axis);
     let square_center = add(origin, scale(sub(tip, origin), 0.8));
@@ -902,7 +918,7 @@ fn head_triangles(
         triangles.push((
             [corners[corner_index], corners[next_index], tip],
             color,
-            handle,
+            handle_id,
         ));
     }
 }
@@ -914,7 +930,7 @@ fn cube_triangles(
     axis: [f32; 3],
     half_size: f32,
     color: [f32; 4],
-    handle: u32,
+    handle_id: u32,
 ) {
     let (u, v) = plane_axes(axis);
     let corner = |along_u: f32, along_v: f32, along_axis: f32| {
@@ -952,7 +968,7 @@ fn cube_triangles(
                 corners[third_corner],
             ],
             color,
-            handle,
+            handle_id,
         ));
         triangles.push((
             [
@@ -961,7 +977,7 @@ fn cube_triangles(
                 corners[fourth_corner],
             ],
             color,
-            handle,
+            handle_id,
         ));
     }
 }
@@ -971,7 +987,8 @@ fn cube_triangles(
 // =============================================================================
 
 /// Returns how far along `axis` the point closest to the cursor ray lies,
-/// measured from `origin`. `None` when the ray runs parallel to the axis.
+/// measured from `origin`. `None` when the ray runs parallel to the axis, or
+/// when either direction has zero length.
 ///
 /// This is where two lines come closest: the axis through `origin` and the
 /// cursor ray. A translation drag applies the difference between the value
@@ -1050,20 +1067,20 @@ pub fn wrap_angle(angle: f32) -> f32 {
     wrapped
 }
 
-/// Round `value` to the nearest multiple of `step`; a non-positive step
-/// leaves it alone.
-pub fn snap_value(value: f32, step: f32) -> f32 {
-    if step <= 0.0 {
-        return value;
+/// Round `unsnapped_value` to the nearest multiple of `snap_step`; a
+/// non-positive step leaves it alone.
+pub fn snap_value(unsnapped_value: f32, snap_step: f32) -> f32 {
+    if snap_step <= 0.0 {
+        return unsnapped_value;
     }
-    (value / step).round() * step
+    (unsnapped_value / snap_step).round() * snap_step
 }
 
 /// Returns the `[x, y, z, w]` quaternion that turns by `radians` around
 /// `axis`.
 ///
-/// A zero-length axis gives the identity quaternion. A drag with no axis
-/// cannot happen, but a caller must never get a NaN rotation from one.
+/// A zero-length axis gives the identity quaternion, so a caller never gets a
+/// NaN rotation from a degenerate axis.
 pub fn axis_angle_quaternion(axis: [f32; 3], radians: f32) -> [f32; 4] {
     let Some(axis) = normalize(axis) else {
         return [0.0, 0.0, 0.0, 1.0];
@@ -1089,15 +1106,15 @@ pub fn rotate_vector(quaternion: [f32; 4], vector: [f32; 3]) -> [f32; 3] {
     // v' = v + 2 * cross(q.xyz, cross(q.xyz, v) + w * v)
     let axis = [x, y, z];
     let axis_cross_vector = cross(axis, vector);
-    let axis_cross_corrected = cross(axis, add(axis_cross_vector, scale(vector, w)));
-    add(vector, scale(axis_cross_corrected, 2.0))
+    let axis_cross_with_w_term = cross(axis, add(axis_cross_vector, scale(vector, w)));
+    add(vector, scale(axis_cross_with_w_term, 2.0))
 }
 
-/// The `[x, y, z, w]` quaternion that applies `right` after `left`.
+/// The `[x, y, z, w]` quaternion that applies `left` after `right`.
 ///
-/// A drag's turn is composed onto the orientation the object had at the press,
-/// so the composition order is the one that keeps a local-space drag turning
-/// about the object's own axis.
+/// A drag's turn is composed onto the orientation the object had at the press.
+/// This order applies that orientation first and the turn second, which is what
+/// keeps a local-space drag turning about the object's own axis.
 pub fn quaternion_product(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
     let [lx, ly, lz, lw] = left;
     let [rx, ry, rz, rw] = right;
@@ -1142,13 +1159,15 @@ pub enum DragValue {
     Plane(f32, f32),
 }
 
-/// The world transform each of `elements` takes when one drag move is applied.
+/// The world transform each element in `element_transforms` takes when one
+/// drag move is applied.
 ///
 /// `origin` is the selection's pivot, so a turn and a scale both happen around
-/// it; `basis` is the frame the gizmo is drawn in, so a drag in a turned frame
-/// produces the world displacement that frame implies. `reference` is the
-/// handle length in world units, which a scale drag's distance is measured
-/// against - the same measure the entity drag uses.
+/// it. `basis` is the frame the gizmo is drawn in, so a drag in a turned frame
+/// produces the world displacement that frame implies.
+/// `reference_handle_length` is the handle length in world units, which a scale
+/// drag's distance is measured against - the same measure the entity drag
+/// uses.
 ///
 /// A scale never turns negative: the factor stops at the smallest value that
 /// keeps a positive scale, so elements cannot cross the pivot into a mirror.
@@ -1156,11 +1175,11 @@ pub fn moved_elements(
     kind: HandleKind,
     origin: [f32; 3],
     basis: [[f32; 3]; 3],
-    reference: f32,
-    elements: &[(u64, ElementTransform)],
-    value: DragValue,
+    reference_handle_length: f32,
+    element_transforms: &[(u64, ElementTransform)],
+    drag_value: DragValue,
 ) -> Vec<ElementMove> {
-    match (kind, value) {
+    match (kind, drag_value) {
         (
             HandleKind::Axis {
                 mode: GizmoMode::Translate,
@@ -1169,10 +1188,10 @@ pub fn moved_elements(
             DragValue::Distance(distance),
         ) => {
             let delta = scale(basis[axis], distance);
-            elements
+            element_transforms
                 .iter()
-                .map(|(element, transform)| ElementMove {
-                    element: *element,
+                .map(|(element_id, transform)| ElementMove {
+                    element: *element_id,
                     transform: ElementTransform {
                         translation: add(transform.translation, delta),
                         ..*transform
@@ -1188,12 +1207,12 @@ pub fn moved_elements(
             DragValue::Angle(radians),
         ) => {
             let turn = axis_angle_quaternion(basis[axis], radians);
-            elements
+            element_transforms
                 .iter()
-                .map(|(element, transform)| {
+                .map(|(element_id, transform)| {
                     let offset = add(transform.translation, scale(origin, -1.0));
                     ElementMove {
-                        element: *element,
+                        element: *element_id,
                         transform: ElementTransform {
                             translation: add(origin, rotate_vector(turn, offset)),
                             rotation: quaternion_product(turn, transform.rotation),
@@ -1210,20 +1229,23 @@ pub fn moved_elements(
             },
             DragValue::Distance(distance),
         ) => {
-            let factor = (1.0 + distance / reference.max(1e-4)).max(0.01);
-            elements
+            let factor = (1.0 + distance / reference_handle_length.max(1e-4)).max(0.01);
+            element_transforms
                 .iter()
-                .map(|(element, transform)| {
+                .map(|(element_id, transform)| {
                     let offset = add(transform.translation, scale(origin, -1.0));
                     // The axis component of the offset grows with the factor;
                     // the other two keep the element where it was across the
                     // axis.
-                    let along = dot(offset, basis[axis]);
-                    let moved_offset = add(offset, scale(basis[axis], along * (factor - 1.0)));
+                    let offset_along_axis = dot(offset, basis[axis]);
+                    let moved_offset = add(
+                        offset,
+                        scale(basis[axis], offset_along_axis * (factor - 1.0)),
+                    );
                     let mut moved_scale = transform.scale;
                     moved_scale[axis] = (moved_scale[axis] * factor).max(0.01);
                     ElementMove {
-                        element: *element,
+                        element: *element_id,
                         transform: ElementTransform {
                             translation: add(origin, moved_offset),
                             rotation: transform.rotation,
@@ -1238,10 +1260,10 @@ pub fn moved_elements(
                 scale(basis[first], first_value),
                 scale(basis[second], second_value),
             );
-            elements
+            element_transforms
                 .iter()
-                .map(|(element, transform)| ElementMove {
-                    element: *element,
+                .map(|(element_id, transform)| ElementMove {
+                    element: *element_id,
                     transform: ElementTransform {
                         translation: add(transform.translation, delta),
                         ..*transform
@@ -1272,12 +1294,14 @@ pub fn selection_pivot(translations: &[[f32; 3]]) -> Option<[f32; 3]> {
 // Space
 // =============================================================================
 
-/// The space the gizmo's space row switches to next.
+/// Returns the space the gizmo's space row moves to next.
 ///
-/// The cycle is World, Local, then each frame in the tool's own order, then
-/// World again. `tool_frame` is the frame in force - `None` while one of the
-/// settings' two spaces is - and `frame_count` is how many the active tool
-/// offers, so a tool with none leaves World and Local cycling into each other.
+/// The space row is the toolbox row that picks what the axes mean: World,
+/// Local, or one of the tool's own frames. The cycle is World, Local, then each
+/// frame in the tool's own order, then World again. `tool_frame` is the frame
+/// in force - `None` while one of the settings' two spaces is - and
+/// `frame_count` is how many the active tool offers, so a tool with no frames
+/// leaves World and Local cycling into each other.
 pub fn next_space(
     space: GizmoSpace,
     tool_frame: Option<u8>,
@@ -1294,27 +1318,30 @@ pub fn next_space(
     }
 }
 
-/// Puts the gizmo back on the space `tool` was last on, and answers whether
-/// that changed the state.
+/// Puts the gizmo back on the space `tool_name` was last on, and answers
+/// whether that changed the state.
 ///
 /// A tool that was never switched keeps the space that is in force: choosing a
 /// tool is not a space change on its own. A remembered frame the arriving tool
 /// no longer offers for this selection falls back to the remembered space, so
-/// a tool whose frame list shrank cannot strand the gizmo in a frame it cannot
+/// a tool whose frame list shrank cannot leave the gizmo in a frame it cannot
 /// name.
 pub fn follow_tool(
-    state: &mut GizmoState,
+    gizmo_state: &mut GizmoState,
     choices: &crate::tools::ToolSpaceChoices,
-    tool: Option<&str>,
+    tool_name: Option<&str>,
     frame_count: usize,
 ) -> bool {
-    let Some(choice) = tool.and_then(|tool| choices.choice(tool)) else {
+    let Some(choice) = tool_name.and_then(|tool_name| choices.choice(tool_name)) else {
         return false;
     };
-    let frame = choice.frame.filter(|index| (*index as usize) < frame_count);
-    let changed = state.settings.space != choice.space || state.tool_frame != frame;
-    state.settings.space = choice.space;
-    state.tool_frame = frame;
+    let tool_frame = choice
+        .frame
+        .filter(|frame_index| (*frame_index as usize) < frame_count);
+    let changed =
+        gizmo_state.settings.space != choice.space || gizmo_state.tool_frame != tool_frame;
+    gizmo_state.settings.space = choice.space;
+    gizmo_state.tool_frame = tool_frame;
     changed
 }
 
@@ -1326,9 +1353,9 @@ pub fn follow_tool(
 /// `origin`.
 ///
 /// A plane drag records both at the press and reads them again on every move,
-/// so the object follows the cursor without jumping to it.
-/// [`closest_axis_point`] does the same for a single axis. The two axes are the
-/// gizmo's basis vectors, so world and local space both work.
+/// so the object follows the cursor without jumping to it. The
+/// [`closest_axis_point`] function does the same for a single axis, and the two
+/// axes are the gizmo's basis vectors, so world and local space both work.
 pub fn plane_coordinates(
     origin: [f32; 3],
     first_axis_direction: [f32; 3],
@@ -1385,10 +1412,13 @@ pub fn axis_guide(origin: [f32; 3], axis: [f32; 3], span: f32) -> ([f32; 3], [f3
     )
 }
 
+/// The most dashes [`dotted_segments`] builds for one line.
+pub const DOTTED_SEGMENTS_MAX: usize = 96;
+
 /// Builds the dashes of a dotted line from `start` to `end`.
 ///
-/// Each dash is `dash_length` long, the gaps between them are the same size,
-/// and the line always ends exactly at `end`.
+/// Each dash is `dash_length` long except the last, which is stretched so the
+/// line ends exactly at `end`, and the gaps between them are all equal.
 ///
 /// The caller derives the dash length from the camera distance, so the dots
 /// look the same on screen at any zoom. A very long line is cut to
@@ -1406,11 +1436,11 @@ pub fn dotted_segments(
     let dash_count = ((line_length / dash_period).ceil() as usize).clamp(1, DOTTED_SEGMENTS_MAX);
     let direction = scale(sub(end, start), 1.0 / line_length);
     let mut segments = Vec::with_capacity(dash_count);
-    for index in 0..dash_count {
-        let dash_start = line_length * index as f32 / dash_count as f32;
+    for dash_index in 0..dash_count {
+        let dash_start = line_length * dash_index as f32 / dash_count as f32;
         // The last dash reaches the end exactly, so the line always shows
         // where the pivot is now, whatever the dash count rounds to.
-        let dash_end = if index + 1 == dash_count {
+        let dash_end = if dash_index + 1 == dash_count {
             line_length
         } else {
             (dash_start + dash_length).min(line_length)
@@ -1423,16 +1453,13 @@ pub fn dotted_segments(
     segments
 }
 
-/// The most dashes [`dotted_segments`] builds for one line.
-pub const DOTTED_SEGMENTS_MAX: usize = 96;
-
 // =============================================================================
 // Picking
 // =============================================================================
 
 /// Returns the handle under a cursor ray: the nearest one whose line passes
-/// within `radius` world units of the ray, or whose triangle the ray enters.
-/// `None` when the ray touches no handle.
+/// within `pick_radius` world units of the ray, or whose triangle the ray
+/// enters. `None` when the ray touches no handle.
 ///
 /// The test runs on the geometry the frame draws, the same numbers the
 /// renderer turns into pixels, so the highlight cannot disagree with what is
@@ -1441,37 +1468,37 @@ pub fn hit_test(
     geometry: &GizmoGeometry,
     ray_origin: [f32; 3],
     ray_direction: [f32; 3],
-    radius: f32,
+    pick_radius: f32,
 ) -> Option<u32> {
     let mut nearest_hit: Option<(f32, u32)> = None;
-    let mut consider = |distance_along_ray: f32, handle: u32| {
+    let mut consider = |distance_along_ray: f32, handle_id: u32| {
         let better = match nearest_hit {
             None => true,
             Some((current_distance, _)) => distance_along_ray < current_distance,
         };
         if better {
-            nearest_hit = Some((distance_along_ray, handle));
+            nearest_hit = Some((distance_along_ray, handle_id));
         }
     };
     // Step 1: the handle lines, within the pick radius of the ray.
-    for (start, end, _, handle) in &geometry.lines {
+    for (start, end, _, handle_id) in &geometry.lines {
         if let Some((distance_along_ray, distance_from_ray)) =
-            ray_segment_distance(ray_origin, ray_direction, *start, *end)
+            ray_segment_distances(ray_origin, ray_direction, *start, *end)
         {
-            if distance_from_ray <= radius {
-                consider(distance_along_ray, *handle);
+            if distance_from_ray <= pick_radius {
+                consider(distance_along_ray, *handle_id);
             }
         }
     }
     // Step 2: the handle triangles, which the ray has to enter.
-    for (corners, _, handle) in &geometry.triangles {
+    for (corners, _, handle_id) in &geometry.triangles {
         if let Some(distance_along_ray) =
             ray_triangle_intersection(ray_origin, ray_direction, *corners)
         {
-            consider(distance_along_ray, *handle);
+            consider(distance_along_ray, *handle_id);
         }
     }
-    nearest_hit.map(|(_, handle)| handle)
+    nearest_hit.map(|(_, handle_id)| handle_id)
 }
 
 /// Returns how far along the ray, and how far away from it, the ray comes
@@ -1480,7 +1507,7 @@ pub fn hit_test(
 /// A closest point behind the ray's origin is clamped to the origin. `None`
 /// for a zero-length ray direction, or for a zero-length segment that lies
 /// behind the origin.
-fn ray_segment_distance(
+fn ray_segment_distances(
     ray_origin: [f32; 3],
     ray_direction: [f32; 3],
     start: [f32; 3],
@@ -1494,8 +1521,8 @@ fn ray_segment_distance(
         if distance_along_ray < 0.0 {
             return None;
         }
-        let point = add(ray_origin, scale(ray_direction, distance_along_ray));
-        return Some((distance_along_ray, distance(point, start)));
+        let ray_point = add(ray_origin, scale(ray_direction, distance_along_ray));
+        return Some((distance_along_ray, distance(ray_point, start)));
     }
     let segment_direction = scale(segment, 1.0 / segment_length);
     let ray_origin_offset = sub(ray_origin, start);
@@ -1540,25 +1567,25 @@ pub fn ray_triangle_intersection(
     corners: [[f32; 3]; 3],
 ) -> Option<f32> {
     let ray_direction = normalize(ray_direction)?;
-    let edge_one = sub(corners[1], corners[0]);
-    let edge_two = sub(corners[2], corners[0]);
-    let pvec = cross(ray_direction, edge_two);
-    let determinant = dot(edge_one, pvec);
+    let first_edge = sub(corners[1], corners[0]);
+    let second_edge = sub(corners[2], corners[0]);
+    let ray_cross_second_edge = cross(ray_direction, second_edge);
+    let determinant = dot(first_edge, ray_cross_second_edge);
     if determinant.abs() < 1e-7 {
         return None;
     }
     let inverse_determinant = 1.0 / determinant;
-    let tvec = sub(ray_origin, corners[0]);
-    let u = dot(tvec, pvec) * inverse_determinant;
+    let first_corner_to_ray_origin = sub(ray_origin, corners[0]);
+    let u = dot(first_corner_to_ray_origin, ray_cross_second_edge) * inverse_determinant;
     if !(0.0..=1.0).contains(&u) {
         return None;
     }
-    let qvec = cross(tvec, edge_one);
-    let v = dot(ray_direction, qvec) * inverse_determinant;
+    let corner_offset_cross_first_edge = cross(first_corner_to_ray_origin, first_edge);
+    let v = dot(ray_direction, corner_offset_cross_first_edge) * inverse_determinant;
     if v < 0.0 || u + v > 1.0 {
         return None;
     }
-    let distance_along_ray = dot(edge_two, qvec) * inverse_determinant;
+    let distance_along_ray = dot(second_edge, corner_offset_cross_first_edge) * inverse_determinant;
     (distance_along_ray > 1e-4).then_some(distance_along_ray)
 }
 
@@ -1569,12 +1596,12 @@ pub fn ray_triangle_intersection(
 /// Two unit vectors spanning the plane whose normal is `normal`.
 pub fn plane_axes(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let normal = normalize(normal).unwrap_or([0.0, 1.0, 0.0]);
-    let helper_axis = if normal[0].abs() < 0.9 {
+    let reference_axis = if normal[0].abs() < 0.9 {
         [1.0, 0.0, 0.0]
     } else {
         [0.0, 1.0, 0.0]
     };
-    let u = normalize(cross(helper_axis, normal)).unwrap_or([1.0, 0.0, 0.0]);
+    let u = normalize(cross(reference_axis, normal)).unwrap_or([1.0, 0.0, 0.0]);
     let v = cross(normal, u);
     (u, v)
 }
@@ -1657,16 +1684,16 @@ pub fn release_edits(pressed_values: &[f32], released_values: &[f32]) -> Option<
 mod tests {
     use super::*;
 
-    /// The handles of each mode are distinguishable and land on their axis.
+    /// The handles of each mode are distinguishable and sit on their own axis.
     #[test]
     fn every_mode_builds_its_handles() {
         let origin = [1.0, 2.0, 3.0];
         let geometry = build_geometry(GizmoMode::Translate, origin, AXES, 2.0);
         assert_eq!(geometry.lines.len(), 3);
         assert!(!geometry.triangles.is_empty());
-        for (axis_index, (start, end, _, handle)) in geometry.lines.iter().enumerate() {
+        for (axis_index, (start, end, _, handle_id)) in geometry.lines.iter().enumerate() {
             assert_eq!(*start, origin);
-            assert_eq!(*handle, axis_handle(GizmoMode::Translate, axis_index));
+            assert_eq!(*handle_id, axis_handle(GizmoMode::Translate, axis_index));
             assert!((distance(*end, add(origin, scale(AXES[axis_index], 2.0)))).abs() < 1e-5);
         }
         let rings = build_geometry(GizmoMode::Rotate, origin, AXES, 1.0);
@@ -1793,13 +1820,13 @@ mod tests {
         let geometry = build_geometry(GizmoMode::Translate, origin, AXES, length);
         // Three axes plus three planes, two triangles per plane.
         let plane_handles: Vec<u32> = (4..=6).collect();
-        for handle in plane_handles {
+        for handle_id in plane_handles {
             let triangle_count = geometry
                 .triangles
                 .iter()
-                .filter(|(_, _, id)| *id == handle)
+                .filter(|(_, _, id)| *id == handle_id)
                 .count();
-            assert_eq!(triangle_count, 2, "plane {handle} is one square");
+            assert_eq!(triangle_count, 2, "plane {handle_id} is one square");
         }
         // The XY square sits at the offset along +X and +Y.
         let expected_offset = length * PLANE_OFFSET;
@@ -1840,21 +1867,24 @@ mod tests {
     /// direction: a picked id can only mean one thing.
     #[test]
     fn element_handles_and_gizmo_handles_never_overlap() {
-        for handle in [1_u32, 2, 3, 4, 5, 6, 11, 12, 13, 21, 22, 23] {
-            assert!(handle_kind(handle).is_some(), "{handle} is a gizmo handle");
+        for handle_id in [1_u32, 2, 3, 4, 5, 6, 11, 12, 13, 21, 22, 23] {
+            assert!(
+                handle_kind(handle_id).is_some(),
+                "{handle_id} is a gizmo handle"
+            );
             assert_eq!(
-                element_handle_slot(handle),
+                element_handle_slot(handle_id),
                 None,
-                "{handle} must not read as an element handle"
+                "{handle_id} must not read as an element handle"
             );
         }
-        for index in [0_u32, 1, 41, ELEMENT_HANDLE_LIMIT - 1] {
-            let handle = element_handle(index);
-            assert_eq!(element_handle_slot(handle), Some(index as usize));
+        for element_index in [0_u32, 1, 41, ELEMENT_HANDLE_LIMIT - 1] {
+            let handle_id = element_handle(element_index);
+            assert_eq!(element_handle_slot(handle_id), Some(element_index as usize));
             assert_eq!(
-                handle_kind(handle),
+                handle_kind(handle_id),
                 None,
-                "{handle} must not read as a gizmo handle"
+                "{handle_id} must not read as a gizmo handle"
             );
         }
         assert_eq!(element_handle_slot(ELEMENT_HANDLE_BASE - 1), None);
@@ -2052,8 +2082,8 @@ mod tests {
         );
 
         for field_row in RESOURCE_FIELDS {
-            let mut settings = GizmoSettings::default();
-            let before = (field_row.read)(&settings);
+            let mut gizmo_settings = GizmoSettings::default();
+            let before = (field_row.read)(&gizmo_settings);
             // A value the kind accepts and that differs from the current one.
             let changed_value = match &before {
                 FieldValue::Bool(value) => FieldValue::Bool(!*value),
@@ -2061,34 +2091,36 @@ mod tests {
                 FieldValue::U32(value) => FieldValue::U32(u32::from(*value == 0)),
                 other => panic!("{} reads an unexpected kind {other:?}", field_row.name),
             };
-            let previous =
-                set_resource_field(&mut settings, RESOURCE_NAME, field_row.name, &changed_value)
-                    .unwrap_or_else(|error| {
-                        panic!("{} refused its own kind: {error}", field_row.name)
-                    });
+            let previous = set_resource_field(
+                &mut gizmo_settings,
+                RESOURCE_NAME,
+                field_row.name,
+                &changed_value,
+            )
+            .unwrap_or_else(|error| panic!("{} refused its own kind: {error}", field_row.name));
             assert_eq!(
                 previous, before,
                 "{} answers the value it replaced, for the inverse",
                 field_row.name
             );
             assert_eq!(
-                (field_row.read)(&settings),
+                (field_row.read)(&gizmo_settings),
                 changed_value,
                 "{}",
                 field_row.name
             );
             assert_eq!(
-                resource_field_value(&settings, RESOURCE_NAME, field_row.name),
+                resource_field_value(&gizmo_settings, RESOURCE_NAME, field_row.name),
                 Ok(changed_value.clone()),
                 "{} reads back what the write took",
                 field_row.name
             );
-            set_resource_field(&mut settings, RESOURCE_NAME, field_row.name, &before)
+            set_resource_field(&mut gizmo_settings, RESOURCE_NAME, field_row.name, &before)
                 .unwrap_or_else(|error| {
                     panic!("{} could not be put back: {error}", field_row.name)
                 });
             assert_eq!(
-                (field_row.read)(&settings),
+                (field_row.read)(&gizmo_settings),
                 before,
                 "{} round-trips",
                 field_row.name
@@ -2100,13 +2132,18 @@ mod tests {
                 _ => FieldValue::Bool(true),
             };
             assert!(
-                set_resource_field(&mut settings, RESOURCE_NAME, field_row.name, &refused_value)
-                    .is_err(),
+                set_resource_field(
+                    &mut gizmo_settings,
+                    RESOURCE_NAME,
+                    field_row.name,
+                    &refused_value
+                )
+                .is_err(),
                 "{} accepted {refused_value:?}",
                 field_row.name
             );
             assert_eq!(
-                (field_row.read)(&settings),
+                (field_row.read)(&gizmo_settings),
                 before,
                 "{} changed on a refused write",
                 field_row.name
@@ -2114,8 +2151,8 @@ mod tests {
         }
     }
 
-    /// The space row walks World, Local and then the tool's own frames, and a
-    /// tool with no frames keeps walking the two settings' spaces.
+    /// The space row moves through World, Local and then the tool's own frames,
+    /// and a tool with no frames keeps cycling between the two settings' spaces.
     #[test]
     fn the_space_row_cycles_through_the_tools_frames() {
         // No frames: World, Local, World.
@@ -2125,11 +2162,11 @@ mod tests {
         assert_eq!((space, frame), (GizmoSpace::World, None));
 
         // Two frames: World, Local, the first frame, the second, World.
-        let mut state = (GizmoSpace::World, None);
+        let mut space_row = (GizmoSpace::World, None);
         let mut visited = Vec::new();
         for _ in 0..4 {
-            state = next_space(state.0, state.1, 2);
-            visited.push(state);
+            space_row = next_space(space_row.0, space_row.1, 2);
+            visited.push(space_row);
         }
         assert_eq!(
             visited,
@@ -2149,24 +2186,24 @@ mod tests {
         let mut choices = crate::tools::ToolSpaceChoices::default();
         choices.remember("fixture", GizmoSpace::Local, Some(1));
         choices.remember("spline", GizmoSpace::World, None);
-        let mut state = GizmoState::default();
-        state.settings.space = GizmoSpace::Local;
-        state.tool_frame = Some(0);
+        let mut gizmo_state = GizmoState::default();
+        gizmo_state.settings.space = GizmoSpace::Local;
+        gizmo_state.tool_frame = Some(0);
 
-        assert!(follow_tool(&mut state, &choices, Some("fixture"), 2));
-        assert_eq!(state.settings.space, GizmoSpace::Local);
-        assert_eq!(state.tool_frame, Some(1));
+        assert!(follow_tool(&mut gizmo_state, &choices, Some("fixture"), 2));
+        assert_eq!(gizmo_state.settings.space, GizmoSpace::Local);
+        assert_eq!(gizmo_state.tool_frame, Some(1));
 
-        assert!(follow_tool(&mut state, &choices, Some("spline"), 2));
-        assert_eq!(state.settings.space, GizmoSpace::World);
-        assert_eq!(state.tool_frame, None);
+        assert!(follow_tool(&mut gizmo_state, &choices, Some("spline"), 2));
+        assert_eq!(gizmo_state.settings.space, GizmoSpace::World);
+        assert_eq!(gizmo_state.tool_frame, None);
 
         // A tool nobody switched leaves the state as it is, and a remembered
         // frame past the tool's current list falls back to its space.
-        assert!(!follow_tool(&mut state, &choices, Some("unknown"), 2));
-        assert!(follow_tool(&mut state, &choices, Some("fixture"), 0));
-        assert_eq!(state.settings.space, GizmoSpace::Local);
-        assert_eq!(state.tool_frame, None);
+        assert!(!follow_tool(&mut gizmo_state, &choices, Some("unknown"), 2));
+        assert!(follow_tool(&mut gizmo_state, &choices, Some("fixture"), 0));
+        assert_eq!(gizmo_state.settings.space, GizmoSpace::Local);
+        assert_eq!(gizmo_state.tool_frame, None);
     }
 
     /// The elements a set of points turns into: one per id, in report order.
@@ -2337,7 +2374,7 @@ mod tests {
         assert!(distance(pivot, [2.0, 2.0, 2.0]) < 1e-4, "pivot {pivot:?}");
     }
 
-    /// A composed turn applies the right quaternion after the left one, and a
+    /// A composed turn applies the left quaternion after the right one, and a
     /// rotation's basis is the world's turned by it.
     #[test]
     fn turns_compose_and_build_a_basis() {

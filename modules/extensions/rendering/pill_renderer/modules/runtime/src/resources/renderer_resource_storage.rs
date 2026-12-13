@@ -9,10 +9,10 @@
 //! # Design
 //!
 //! One struct carries all five maps and the engine parameters, so asset sync,
-//! pass building, and drawing reach every GPU resource through the same
-//! reference. The stand-in textures are created at construction and their
-//! handles stay in this struct, so a slot that binds nothing falls back to the
-//! same white, flat-normal, or black environment texture.
+//! pass building and drawing all find the GPU resources in the same place. The
+//! stand-in textures are created at construction and their handles stay in this
+//! struct, so a slot that binds nothing falls back to the same white,
+//! flat-normal, or black environment texture.
 
 // External crates
 use pill_core::slot_map::SlotMap;
@@ -51,7 +51,7 @@ pub const INITIAL_CAMERA_CAPACITY: usize = 10;
 // RendererResourceStorage
 // =============================================================================
 
-/// Every GPU resource the renderer holds, keyed by the handles it hands out.
+/// Every GPU resource the renderer holds, in one slot map per resource kind.
 ///
 /// One storage carries all five maps plus the engine parameters, so asset
 /// sync, pass building, and drawing reach any resource through the same
@@ -136,14 +136,14 @@ impl RendererResourceStorage {
         Ok(storage)
     }
 
-    /// Returns the stand-in texture a slot of `kind` falls back to when it
-    /// binds nothing. Returns `None` for a depth slot, because only a pass's
-    /// own input can supply one.
+    /// Returns the handle of the stand-in texture that a slot of `slot_kind`
+    /// falls back to when it binds nothing. Returns `None` for a depth slot,
+    /// because only a pass's own input can supply one.
     pub(crate) fn default_texture_for(
         &self,
-        kind: ShaderTextureKind,
+        slot_kind: ShaderTextureKind,
     ) -> Option<RendererTextureHandle> {
-        match kind.texture_type()? {
+        match slot_kind.texture_type()? {
             TextureType::Color => Some(self.default_color_texture),
             TextureType::Normal => Some(self.default_normal_texture),
             TextureType::Equirect => Some(self.default_equirect_texture),
@@ -172,7 +172,7 @@ impl RendererResourceStorage {
             device,
             queue,
             "default_color",
-            Some(pill_rendering::DEFAULT_COLOR_TEXTURE),
+            Some(pill_rendering::DEFAULT_COLOR_TEXTURE_PATH),
             TextureType::Color,
             &[255, 255, 255, 255],
         )?);
@@ -180,7 +180,7 @@ impl RendererResourceStorage {
             device,
             queue,
             "default_normal",
-            Some(pill_rendering::DEFAULT_NORMAL_TEXTURE),
+            Some(pill_rendering::DEFAULT_NORMAL_TEXTURE_PATH),
             TextureType::Normal,
             &[128, 128, 255, 255],
         )?);
@@ -208,10 +208,11 @@ impl RendererResourceStorage {
 
     /// Creates one stand-in texture.
     ///
-    /// `name` labels the texture and names it in any error. When `path` names a
-    /// file the module ships and the file can be read, the texture is built
-    /// from it; otherwise it is a 1x1 texture built from `texel_bytes`. A file
-    /// that cannot be read is logged and replaced by that built-in texel.
+    /// `name` labels the texture and names it in any error. When
+    /// `shipped_texture_path` names a file the module ships and the file can be
+    /// read, the texture is built from it; otherwise it is a 1x1 texture built
+    /// from `texel_bytes`. A file that cannot be read is logged and replaced by
+    /// that built-in texel.
     ///
     /// # Errors
     ///
@@ -221,12 +222,12 @@ impl RendererResourceStorage {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         name: &str,
-        path: Option<&str>,
+        shipped_texture_path: Option<&str>,
         texture_type: TextureType,
         texel_bytes: &[u8],
     ) -> Result<RendererTexture> {
-        if let Some(path) = path {
-            match pill_rendering::load_shipped_texture(path, texture_type) {
+        if let Some(shipped_texture_path) = shipped_texture_path {
+            match pill_rendering::load_shipped_texture(shipped_texture_path, texture_type) {
                 Ok(texture) => {
                     return RendererTexture::new_texture(
                         device,
@@ -240,7 +241,7 @@ impl RendererResourceStorage {
                 }
                 Err(error) => pill_core::warn!(
                     target: telemetry_target::RENDERING,
-                    "stand-in texture `{path}` is not readable; using the built-in texel: {error}"
+                    "stand-in texture `{shipped_texture_path}` is not readable; using the built-in texel: {error}"
                 ),
             }
         }

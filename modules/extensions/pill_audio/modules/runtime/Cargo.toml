@@ -7,17 +7,11 @@ edition = "2021"
 workspace = true
 
 [lib]
-# The crate root is named after the crate rather than `lib.rs`. Every crate in
-# the dependency graph has a `src/lib.rs`, and the Windows debugger falls back
-# to matching a breakpoint by file name when the owning module is not mapped -
-# always true for a module the host loads at runtime - so a shared name gives
-# it hundreds of wrong candidates. `pill_hot_scan` reads this key to know
-# which file is the root and emits no module segment for it.
+# Own crate root, not `lib.rs`: the debugger matches breakpoints by file name for
+# runtime-loaded modules, and `pill_hot_scan` reads this key to find the root.
 path = "src/pill_audio.rs"
-# `rlib` only: the artifact the host loads is built by the generated
-# `host_module_pill_audio` wrapper, which links this crate as a library, and a
-# project can depend on it directly to name `AudioSource` in a query. Both
-# compile one identical copy of the sources.
+# `rlib` only: the host loads a generated wrapper that links this crate, and
+# projects depend on it directly to name `AudioSource` in a query.
 crate-type = ["rlib"]
 
 [build-dependencies]
@@ -26,20 +20,12 @@ pill_hot_scan = { path = "../../../../hosting/pill_hot_scan" }
 [dependencies]
 pill_core = { path = "../../../../engine/pill_core" }
 pill_engine = { path = "../../../../engine/pill_engine" }
-# `impl_trait_accessible!`, which registers `Sound` with the type-erased asset
-# columns. The engine depends on it too, and both must be the same crate for
-# the trait objects to match.
+# `impl_trait_accessible!` registers `Sound` with the type-erased asset columns.
+# The engine uses the same fork; both must be one crate for the trait objects to match.
 trait_type_map = { git = "https://github.com/MattSzymonski/Trait-Type-Map", rev = "25343a9eac856445b0fa8266df5b000326d1574b" }
 serde = { version = "1", features = ["derive"] }
-# The audio backend. Not optional: whether a project has audio at all is
-# decided by whether it loads this module, so a second switch inside the crate
-# would only be a way for the two to disagree. A project that wants no audio
-# stack in its dependency graph leaves the module out.
-#
-# The default feature set also compiles MP4/AAC decoding, the recording side of
-# `cpal` and a dither stage; this extension plays the four formats in
-# `SUPPORTED_AUDIO_FORMATS` and records nothing, so the features name exactly
-# those four.
+# `default-features = false`: this extension only plays the four formats in
+# `SUPPORTED_AUDIO_FORMATS`, so the default AAC, recording and dither stages stay out.
 rodio = { version = "0.23", default-features = false, features = [
     "playback",
     "flac",

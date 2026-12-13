@@ -60,7 +60,8 @@ impl<'w, T: Resource> Res<'w, T> {
 
     /// Returns an immutable reference to the resource.
     ///
-    /// Returns `None` if the resource has not been inserted into the World.
+    /// Returns `None` if the resource has not been inserted into the World, or
+    /// if the value stored under it cannot be read as `T`.
     pub fn get(&self) -> Option<&T> {
         self.world.get_resource::<T>()
     }
@@ -111,7 +112,7 @@ impl<'w, T: Resource> ResMut<'w, T> {
     /// still alive, because one resource may only be borrowed mutably once.
     pub fn new(world: &'w mut World) -> Self {
         // Take the debug write lock here and release it on drop, not around
-        // each `get_mut` call, so the lock covers the wrapper's whole life,
+        // each `get_mut` call. The lock then covers the wrapper's whole life,
         // which is one system call. See `World::debug_acquire_resource_lock`.
         #[cfg(debug_assertions)]
         world.debug_acquire_resource_lock(crate::resource::ResourceId::of::<T>());
@@ -123,7 +124,8 @@ impl<'w, T: Resource> ResMut<'w, T> {
 
     /// Returns an immutable reference to the resource.
     ///
-    /// Returns `None` if the resource has not been inserted into the World.
+    /// Returns `None` if the resource has not been inserted into the World, or
+    /// if the value stored under it cannot be read as `T`.
     pub fn get(&self) -> Option<&T> {
         self.world.get_resource::<T>()
     }
@@ -134,7 +136,13 @@ impl<'w, T: Resource> ResMut<'w, T> {
     /// change-detection ticks. Writing through it (`DerefMut`) sets
     /// `ticks.changed` to the current world tick.
     ///
-    /// Returns `None` if the resource has not been inserted into the World.
+    /// Returns `None` if the resource has not been inserted into the World, or
+    /// if the value stored under it cannot be read as `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the resource is stored but has no change tick beside it,
+    /// which means the world's value and tick tables fell out of step.
     pub fn get_mut(&mut self) -> Option<Mut<'_, T>> {
         self.world.get_resource_mut_tracked::<T>()
     }
@@ -144,7 +152,7 @@ impl<'w, T: Resource> ResMut<'w, T> {
 /// keeps the lock limited to one system.
 ///
 /// A system's parameters are fetched just before it runs and dropped when it
-/// returns, so the lock is held exactly while a second holder would be a bug.
+/// returns, so the lock covers exactly that span.
 #[cfg(debug_assertions)]
 impl<T: Resource> Drop for ResMut<'_, T> {
     fn drop(&mut self) {
@@ -237,8 +245,9 @@ mod tests {
         assert_eq!(engine.world().get_resource::<Counter>().unwrap().count, 2);
     }
 
-    /// Releasing on drop must not weaken the check: two `ResMut` wrappers alive
-    /// at once over one resource is exactly what it catches, and still panics.
+    /// Releasing on drop must not weaken the check. It still catches two
+    /// `ResMut` wrappers alive at once over one resource, which is the case it
+    /// exists for.
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "already mutably borrowed")]
@@ -246,14 +255,12 @@ mod tests {
         let mut world = crate::World::new();
         world.insert_resource(Counter::default());
 
-        let live_write_guard = ResMut::<Counter>::new(&mut world);
-        let world_pointer: *mut crate::World = live_write_guard.world;
-        // SAFETY: the alias is deliberate and is exactly what the test is
-        // about: a second `ResMut` built while the first is alive. The pointer
-        // comes from a live borrow, and only this thread touches the world.
-        // Neither wrapper is used to read or write, so the two `&mut World`
-        // never access memory at the same time.
-        let _second = ResMut::<Counter>::new(unsafe { &mut *world_pointer });
+        let live_resource_write_guard = ResMut::<Counter>::new(&mut world);
+        let world_pointer: *mut crate::World = live_resource_write_guard.world;
+        // SAFETY: the alias is the point of the test, a second `ResMut` built
+        // while the first is alive. The pointer comes from a live borrow, and no
+        // one reads or writes through either wrapper on this thread.
+        let _second_res_mut = ResMut::<Counter>::new(unsafe { &mut *world_pointer });
     }
 
     /// A lock released by one wrapper can be taken again by the next, which is

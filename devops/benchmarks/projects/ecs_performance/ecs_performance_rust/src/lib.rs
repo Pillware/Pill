@@ -118,7 +118,7 @@ fn load_assets(
         ))?
         .handle;
     let material = assets
-        .import_standalone::<Material>(Path::new(DEFAULT_MATERIAL_PATH))?
+        .import_standalone_asset::<Material>(Path::new(DEFAULT_MATERIAL_PATH))?
         .handle;
     Ok((mesh, material))
 }

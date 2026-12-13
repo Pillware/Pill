@@ -1,0 +1,17 @@
+format_version: 1
+asset_type: pill_rendering::Material
+guid: 9e5d6a7b8c9d4aeb0c1d2e3f40516273
+asset:
+  shader: 79ad2e2929813e8532c45794157f79d4
+  textures: {}
+  parameters:
+    sky_tint:
+      Color:
+      - 1.0
+      - 1.0
+      - 1.0
+    sky_exposure:
+      Scalar: 1.0
+    sky_rotation:
+      Scalar: 0.0
+  rendering_order: 255

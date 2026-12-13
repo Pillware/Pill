@@ -3,7 +3,7 @@
 //!
 //! # Responsibilities
 //!
-//! - Register the renderer's data and install the simple lit pipeline: one
+//! - Register the renderer's data and build the smallest chain there is: one
 //!   geometry pass drawn onto the surface, with none of the PBR chain's
 //!   post-processing.
 //! - Import `res/models/cube.obj` without writing metadata beside it, then
@@ -33,8 +33,9 @@ use pill_engine::{
     Query, Res, SystemError, Time, World,
 };
 use pill_rendering::{
-    config::simple_pipeline, CameraComponent, Material, Mesh, MeshRendererComponent,
-    RenderingManager, Shader, TransformComponent,
+    AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
+    MeshRendererComponent, PassKind, PassTarget, RenderPass, RenderingManager, RenderingPipeline,
+    TransformComponent,
 };
 
 /// The cube's model, relative to `res`. There is no `cube.obj.meta` beside
@@ -45,11 +46,25 @@ const CUBE_MESH: &str = "models/cube.obj";
 /// a reload reuse the live material instead of adding a second one.
 const CUBE_MATERIAL: &str = "cube.material";
 
+/// The single pass the project's chain holds.
+const CUBE_PASS: &str = "cube.pass";
+
+/// The chain's name in the asset store.
+const CUBE_PIPELINE: &str = "cube.pipeline";
+
 /// The cube's surface tint, the same colour as the `cube` example's material.
 const CUBE_TINT: [f32; 3] = [0.80, 0.80, 0.82];
 
 /// The camera's position: on the +Z axis, looking down -Z at the cube.
 const CAMERA_TRANSLATION: [f32; 3] = [0.0, 0.0, 5.0];
+
+/// The direction the scene's light travels: down and toward the camera, which
+/// is the key light the shaders used to hard-code.
+const LIGHT_TRAVEL_DIRECTION: [f32; 3] = [-0.5, -0.6, -1.0];
+
+/// How strong the scene's fill light is: the flat ambient term the shaders used
+/// to add by themselves.
+const AMBIENT_INTENSITY: f32 = 0.05;
 
 /// Spin speed around X, Y and Z, in radians per second.
 pub const SPIN_RADIANS_PER_SECOND: [f32; 3] = [2.0, 3.5, 1.0];
@@ -96,30 +111,45 @@ fn res_directory() -> PathBuf {
         .join("res")
 }
 
-/// Installs the simple pipeline, imports the model, finds or adds the
-/// material, and sets the pipeline the renderer runs.
+/// Builds the one-pass chain, imports the model, finds or adds the material,
+/// and sets the pipeline the renderer runs.
 ///
 /// # Errors
 ///
 /// Returns an error when:
 ///
 /// - the `AssetManager` or `RenderingManager` resource is missing;
-/// - the pipeline cannot be installed, or its shader is missing after the
-///   install;
+/// - the pass or the pipeline cannot be stored under its name;
 /// - the model file does not import;
 /// - the material cannot be stored under its name.
 fn create_assets(
     world: &mut World,
 ) -> Result<(Handle<Mesh>, Handle<Material>), Box<dyn std::error::Error>> {
-    // Step 1: Install the simple pipeline and find the shader it installed.
+    // Step 1: Build the smallest chain the renderer runs: one geometry pass
+    // drawn onto the surface. It names no shader, so every instance draws
+    // through its own material's shader, and none of the PBR chain's
+    // post-processing runs.
     let asset_manager = world
         .get_resource_mut::<AssetManager>()
         .ok_or("the engine AssetManager resource is missing")?;
 
-    let pipeline = simple_pipeline::install(asset_manager)?;
-    let shader = asset_manager
-        .handle_by_name::<Shader>(simple_pipeline::SHADER_PATH)
-        .ok_or("the simple pipeline installed without its shader")?;
+    let pipeline = match asset_manager.handle_by_name::<RenderingPipeline>(CUBE_PIPELINE) {
+        Some(pipeline) => pipeline,
+        None => {
+            let pass = RenderPass::new(CUBE_PASS)
+                .with_kind(PassKind::Geometry)
+                .with_target(PassTarget::Surface);
+            let pass = asset_manager.add_named_with_guid(
+                CUBE_PASS,
+                pill_engine::AssetGuid::from_name(CUBE_PASS),
+                pass,
+            )?;
+            asset_manager.add_named(
+                CUBE_PIPELINE,
+                RenderingPipeline::new().with_pass(pass),
+            )?
+        }
+    };
 
     // Step 2: Import the mesh, then find the material or add it. `ReadIfPresent`
     // is the point of this project: the model decodes with the importer's
@@ -137,13 +167,12 @@ fn create_assets(
         None => asset_manager.add_named(
             CUBE_MATERIAL,
             Material::builder(CUBE_MATERIAL)
-                .shader(&shader)
                 .color_parameter("tint", CUBE_TINT)
                 .build(),
         )?,
     };
 
-    // Step 3: Make the simple pipeline the one the renderer runs.
+    // Step 3: Make the one-pass chain the one the renderer runs.
     world
         .get_resource_mut::<RenderingManager>()
         .ok_or("the RenderingManager resource is missing")?
@@ -151,7 +180,10 @@ fn create_assets(
     Ok((mesh, material))
 }
 
-/// Adds the camera and the cube, unless the world already has them.
+/// Adds the camera, the light and the cube, unless the world already has them.
+///
+/// A scene is lit only by what it declares, so the light entity is what makes
+/// the cube visible.
 ///
 /// # Errors
 ///
@@ -193,6 +225,45 @@ fn create_scene(
                     .material(material)
                     .build(),
             )
+            .build()
+            .map_err(|error| error.to_string())?;
+    }
+
+    // Step 3: Add the light and the fill light, unless the world already has
+    // them. The rotation aims the light, which shines along its own forward
+    // axis, `-Z` turned by the rotation.
+    if Query::<&DirectionalLightComponent>::new(world)
+        .iter_mut()
+        .next()
+        .is_none()
+    {
+        let travel_direction = glam::Vec3::from_array(LIGHT_TRAVEL_DIRECTION).normalize();
+        let rotation = glam::Quat::from_rotation_arc(glam::Vec3::NEG_Z, travel_direction);
+        world
+            .create_entity()
+            .with(TransformComponent {
+                rotation: rotation.to_array(),
+                ..Default::default()
+            })
+            .with(DirectionalLightComponent {
+                color: [1.0, 0.97, 0.92],
+                intensity: 3.0,
+                casts_shadows: true,
+            })
+            .build()
+            .map_err(|error| error.to_string())?;
+    }
+    if Query::<&AmbientLightComponent>::new(world)
+        .iter_mut()
+        .next()
+        .is_none()
+    {
+        world
+            .create_entity()
+            .with(AmbientLightComponent {
+                color: [1.0; 3],
+                intensity: AMBIENT_INTENSITY,
+            })
             .build()
             .map_err(|error| error.to_string())?;
     }

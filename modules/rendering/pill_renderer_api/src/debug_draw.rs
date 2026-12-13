@@ -3,12 +3,15 @@
 //!
 //! # Responsibilities
 //!
-//! - Keep what systems ask to see, for one frame or for a set time, in
-//!   [`DebugDraw`], a world resource: line segments, shapes turned into line
-//!   segments, text labels placed in the world or on the screen, and gizmo
-//!   lines, triangles and points that carry a handle id.
-//! - Count down how long each item stays and return one frame of plain data
-//!   for the renderer. [`DebugDraw::collect_frame`] builds a [`DebugFrame`].
+//! - Keep what systems ask to see in [`DebugDraw`], a world resource. A
+//!   drawing is a line segment, a shape (stored as line segments), a text
+//!   label placed in the world or on the screen, or gizmo geometry: a line, a
+//!   triangle, or a point that either carries a handle id or only marks a
+//!   position.
+//! - Keep each drawing as long as its caller asked: one frame, or a set number
+//!   of seconds. Gizmo geometry always lasts one frame.
+//! - Count the times down and return one frame of plain data for the renderer.
+//!   [`DebugDraw::collect_frame`] builds a [`DebugFrame`].
 //! - Turn everything off. While drawing is disabled, no drawing call records
 //!   anything, so nothing reaches the renderer.
 //!
@@ -16,12 +19,12 @@
 //!
 //! The resource holds plain data and names no renderer, so a game, an
 //! extension or an editor crate can draw without depending on one. It lives in
-//! the contract because a renderer draws it and the engine has no drawing
-//! vocabulary of its own. Every renderer that implements the contract draws the
-//! same frame. Shapes are line segments by the time they leave here, so a
-//! renderer only has to draw a line, a triangle, a point and a text label.
-//! Label text is owned (`String`) rather than borrowed from the module that drew
-//! it, so a reload cannot leave a label pointing into memory that was unloaded.
+//! this contract crate because a renderer draws it, and the engine has no
+//! drawing vocabulary of its own. Every renderer receives the same frame.
+//! By the time shapes leave here they are line segments, so a renderer needs to
+//! draw only lines, triangles, points and text labels. Label text is owned
+//! (`String`) rather than borrowed from the module that drew it, so a reload
+//! cannot leave a label pointing into memory that was unloaded.
 
 // External crates
 use pill_engine::Resource;
@@ -30,8 +33,8 @@ use pill_engine::Resource;
 // Constants
 // =============================================================================
 
-/// Segments a circle is drawn with.
-const CIRCLE_SEGMENTS: usize = 32;
+/// The number of segments a circle is drawn with.
+const CIRCLE_SEGMENT_COUNT: usize = 32;
 
 // =============================================================================
 // DebugColor
@@ -47,15 +50,15 @@ pub type DebugColor = [f32; 4];
 /// How a drawn item relates to the scene's depth.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum DebugDepth {
-    /// Scene geometry in front of it hides it - the default, which is what a
-    /// drawing that marks a position in the world wants.
+    /// Scene geometry in front of it hides it. This is the default, and it
+    /// suits a drawing that marks a position in the world.
     #[default]
     Hidden,
     /// Drawn over everything, whatever is in front of it.
     OnTop,
-    /// Drawn over the geometry in front of it too, in [`HiddenLook`], so a
-    /// position hidden behind something is still readable without being
-    /// mistaken for a visible one.
+    /// Drawn like [`Self::Hidden`], and the part the scene covers is drawn
+    /// again in a [`HiddenLook`]. A position the scene hides stays readable,
+    /// and still looks hidden.
     Dimmed {
         /// The look the part behind the geometry is drawn in.
         hidden: HiddenLook,
@@ -77,11 +80,11 @@ impl DebugDepth {
 // HiddenLook
 // =============================================================================
 
-/// The look a drawing takes where scene geometry hides it.
+/// The look a drawing has where scene geometry hides it.
 ///
 /// A drawing that asks to be seen through geometry ([`DebugDepth::Dimmed`])
-/// still has to read as being behind it, or it looks like it floats in front.
-/// Muting the colour and dropping every other pixel does that.
+/// has to look like it is behind the geometry, or it seems to float in front.
+/// Muting its colour and dropping every other pixel does that.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HiddenLook {
     /// How much of the drawing's colour it keeps, from `0` to `1`.
@@ -124,11 +127,11 @@ pub enum DebugLifetime {
 /// Where a label's text sits relative to its anchor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LabelAlign {
-    /// The anchor is the text's left edge, level with its baseline - the
+    /// The anchor is the text's left edge, level with its top row - the
     /// default.
     #[default]
     Left,
-    /// The anchor is the middle of the text.
+    /// The anchor is the middle of the text's width.
     Center,
     /// The anchor is the text's right edge.
     Right,
@@ -143,12 +146,12 @@ pub enum LabelAlign {
 pub struct DebugStyle {
     /// Its colour.
     pub color: DebugColor,
-    /// Whether scene geometry in front of it hides it, it draws over
-    /// everything, or it shows through in a muted look.
+    /// How the drawing meets scene geometry. It is hidden behind it, drawn
+    /// over everything, or shown through in a muted look.
     pub depth: DebugDepth,
-    /// Whether this is the editor's own drawing - a drag guide, a constraint
-    /// line - rather than the game's. An editor view draws it. A game surface
-    /// does not.
+    /// Whether this is the editor's own drawing, such as a drag guide or a
+    /// constraint line, rather than the game's. An editor view draws it and a
+    /// game surface does not.
     pub editor_only: bool,
     /// How long it stays.
     pub lifetime: DebugLifetime,
@@ -232,8 +235,9 @@ pub struct DebugLine {
 pub struct DebugLabel {
     /// Where it is placed.
     pub anchor: LabelAnchor,
-    /// What it says. The renderer's bitmap font draws it in uppercase and
-    /// draws `?` for a character it does not have.
+    /// What it says. The bitmap font draws it in uppercase. A character the
+    /// font has no glyph for draws as `?` in the GPU renderer and is skipped
+    /// by the software renderer.
     pub text: String,
     /// Its colour.
     pub color: DebugColor,
@@ -254,6 +258,7 @@ pub struct DebugLabel {
 // =============================================================================
 
 /// One gizmo line, drawn on top of everything and pickable by its handle id.
+/// Only an editor view draws it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GizmoLine {
     /// Where it starts, in world space.
@@ -272,7 +277,7 @@ pub struct GizmoLine {
 // =============================================================================
 
 /// One gizmo triangle, drawn on top of everything and pickable by its handle
-/// id.
+/// id. Only an editor view draws it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GizmoTriangle {
     /// Its corners, in world space.
@@ -304,14 +309,13 @@ pub enum GizmoPointShape {
 // GizmoPoint
 // =============================================================================
 
-/// One gizmo point: a mark drawn on top of everything, whose size is given in
-/// pixels rather than in world units.
+/// One gizmo point: a mark drawn on top of everything, sized in pixels rather
+/// than in world units. Only an editor view draws it.
 ///
-/// A mark that keeps its size on screen stays as easy to hit in a small
-/// viewport as in a large one, which is why the size is pixels. A pickable
-/// one reports its [`Self::handle`]; a mark that only shows a position - a
-/// control point nothing can be grabbed by - says so with
-/// [`Self::pickable`] and a pick passes through it.
+/// A size in pixels keeps a mark as easy to hit in a small viewport as in a
+/// large one. A mark that can be picked reports its [`Self::handle`]. A mark
+/// that only shows a position, such as a control point that cannot be grabbed,
+/// sets [`Self::pickable`] to `false`, and a pick passes through it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GizmoPoint {
     /// Where it sits, in world space.
@@ -345,7 +349,7 @@ pub struct DebugFrame {
     pub gizmo_lines: Vec<GizmoLine>,
     /// Gizmo handle triangles.
     pub gizmo_triangles: Vec<GizmoTriangle>,
-    /// Gizmo handle points.
+    /// Gizmo points: pickable handles and marks that only show a position.
     pub gizmo_points: Vec<GizmoPoint>,
 }
 
@@ -359,8 +363,8 @@ impl DebugFrame {
             && self.gizmo_points.is_empty()
     }
 
-    /// The lines a surface draws: everything the game drew, and the
-    /// editor-only ones as well on an editor view.
+    /// The lines a surface draws. That is everything the game drew, plus the
+    /// editor-only lines when the surface is an editor view.
     ///
     /// Every renderer filters through here, so the rule for which surface
     /// shows an editor's own drawing lives in one place.
@@ -379,13 +383,13 @@ impl DebugFrame {
 }
 
 // =============================================================================
-// Timed
+// TimedDrawing
 // =============================================================================
 
-/// One item with the lifetime it has left.
+/// One drawing and the lifetime it has left.
 #[derive(Debug, Clone)]
-struct Timed<T> {
-    item: T,
+struct TimedDrawing<T> {
+    drawing: T,
     lifetime: DebugLifetime,
 }
 
@@ -396,15 +400,15 @@ struct Timed<T> {
 /// The debug drawing of a world.
 ///
 /// It is a world resource that systems draw into, and the renderer collects it
-/// once a frame. A development host and an editor create it enabled. A
-/// shipping or web build creates it disabled, unless the project's settings
-/// turn it on (`debug_draw: true`). [`Self::set_enabled`] switches it at any
-/// time.
+/// once a frame. A development host and an editor switch it on when a renderer
+/// attaches, so drawings made with no renderer never pile up. A shipping or web
+/// build starts from the project's `engine.debug_draw` setting.
+/// [`Self::set_enabled`] switches it at any time.
 #[derive(Debug, Clone)]
 pub struct DebugDraw {
     enabled: bool,
-    lines: Vec<Timed<DebugLine>>,
-    labels: Vec<Timed<DebugLabel>>,
+    lines: Vec<TimedDrawing<DebugLine>>,
+    labels: Vec<TimedDrawing<DebugLabel>>,
     gizmo_lines: Vec<GizmoLine>,
     gizmo_triangles: Vec<GizmoTriangle>,
     gizmo_points: Vec<GizmoPoint>,
@@ -450,8 +454,8 @@ impl DebugDraw {
     /// Draws a line segment from `start` to `end`.
     pub fn line(&mut self, start: [f32; 3], end: [f32; 3], style: DebugStyle) -> &mut Self {
         if self.enabled {
-            self.lines.push(Timed {
-                item: DebugLine {
+            self.lines.push(TimedDrawing {
+                drawing: DebugLine {
                     start,
                     end,
                     color: style.color,
@@ -482,6 +486,7 @@ impl DebugDraw {
                 center[2] + z * half_extents[2],
             ]
         };
+        // Step 1: work out where the eight corners are.
         let corners = [
             corner(-1.0, -1.0, -1.0),
             corner(1.0, -1.0, -1.0),
@@ -492,7 +497,8 @@ impl DebugDraw {
             corner(1.0, 1.0, 1.0),
             corner(-1.0, 1.0, 1.0),
         ];
-        // The near face, the far face, and the four edges joining them.
+        // Step 2: draw the near face, the far face, and the four edges
+        // joining them.
         for (from, to) in [
             (0, 1),
             (1, 2),
@@ -523,17 +529,19 @@ impl DebugDraw {
         if !self.enabled {
             return self;
         }
-        let (axis_u, axis_v) = plane_axes(normal);
+        // Step 1: find the two axes that span the plane the circle lies in.
+        let (plane_axis_u, plane_axis_v) = plane_axes(normal);
         let point = |index: usize| {
-            let angle = index as f32 / CIRCLE_SEGMENTS as f32 * std::f32::consts::TAU;
+            let angle = index as f32 / CIRCLE_SEGMENT_COUNT as f32 * std::f32::consts::TAU;
             let (sin, cos) = angle.sin_cos();
             [
-                center[0] + radius * (cos * axis_u[0] + sin * axis_v[0]),
-                center[1] + radius * (cos * axis_u[1] + sin * axis_v[1]),
-                center[2] + radius * (cos * axis_u[2] + sin * axis_v[2]),
+                center[0] + radius * (cos * plane_axis_u[0] + sin * plane_axis_v[0]),
+                center[1] + radius * (cos * plane_axis_u[1] + sin * plane_axis_v[1]),
+                center[2] + radius * (cos * plane_axis_u[2] + sin * plane_axis_v[2]),
             ]
         };
-        for index in 0..CIRCLE_SEGMENTS {
+        // Step 2: draw one segment for each step around the circle.
+        for index in 0..CIRCLE_SEGMENT_COUNT {
             self.line(point(index), point(index + 1), style);
         }
         self
@@ -553,20 +561,28 @@ impl DebugDraw {
         if !self.enabled {
             return self;
         }
+        // Step 1: draw the shaft, and measure it.
         self.line(start, end, style);
         let direction = subtract_vectors(end, start);
         let shaft_length = vector_length(direction);
         if shaft_length <= f32::EPSILON {
             return self;
         }
+        // Step 2: find the two axes the head's barbs spread along.
         let forward = scale_vector(direction, 1.0 / shaft_length);
-        let (side, up) = plane_axes(forward);
+        let (side_axis, up_axis) = plane_axes(forward);
+        // Step 3: draw the four barbs, from the tip back to the head's base.
         let head_length = shaft_length * 0.2;
-        let back = subtract_vectors(end, scale_vector(forward, head_length));
-        for offset in [side, scale_vector(side, -1.0), up, scale_vector(up, -1.0)] {
+        let head_base = subtract_vectors(end, scale_vector(forward, head_length));
+        for offset in [
+            side_axis,
+            scale_vector(side_axis, -1.0),
+            up_axis,
+            scale_vector(up_axis, -1.0),
+        ] {
             self.line(
                 end,
-                add_vectors(back, scale_vector(offset, head_length * 0.5)),
+                add_vectors(head_base, scale_vector(offset, head_length * 0.5)),
                 style,
             );
         }
@@ -586,8 +602,8 @@ impl DebugDraw {
     /// Draws a text label at `anchor`.
     pub fn label(&mut self, anchor: LabelAnchor, text: &str, style: DebugStyle) -> &mut Self {
         if self.enabled {
-            self.labels.push(Timed {
-                item: DebugLabel {
+            self.labels.push(TimedDrawing {
+                drawing: DebugLabel {
                     anchor,
                     text: text.to_owned(),
                     color: style.color,
@@ -663,12 +679,13 @@ impl DebugDraw {
         self
     }
 
-    /// Draws a gizmo mark on top for the next frame, which a pick ray passes
-    /// through.
+    /// Draws a gizmo mark on top for the next frame. A pick ray passes through
+    /// it.
     ///
-    /// It is the same shape as [`Self::gizmo_point`], for a position worth
-    /// showing rather than a handle worth grabbing: a control point while its
-    /// tool is idle, say. A click on it reaches whatever is behind.
+    /// A mark has the same shapes as [`Self::gizmo_point`]. Use it for a
+    /// position worth showing rather than a handle worth grabbing, such as a
+    /// control point while its tool is idle. A click on a mark reaches whatever
+    /// is behind it.
     pub fn gizmo_mark(
         &mut self,
         position: [f32; 3],
@@ -689,8 +706,8 @@ impl DebugDraw {
         self
     }
 
-    /// Returns the items to draw this frame and counts the lifetime of the
-    /// others down by `delta_seconds`.
+    /// Returns the items to draw this frame, and reduces the lifetime of the
+    /// items that stay by `delta_seconds`.
     ///
     /// Items that last one frame, and all gizmo geometry, are returned once
     /// and then dropped. Items with a timed lifetime are copied out and kept
@@ -701,13 +718,17 @@ impl DebugDraw {
         }
         // Step 1: build the frame from the items waiting to be drawn.
         let frame = DebugFrame {
-            lines: self.lines.iter().map(|timed| timed.item).collect(),
-            labels: self.labels.iter().map(|timed| timed.item.clone()).collect(),
+            lines: self.lines.iter().map(|timed| timed.drawing).collect(),
+            labels: self
+                .labels
+                .iter()
+                .map(|timed| timed.drawing.clone())
+                .collect(),
             gizmo_lines: std::mem::take(&mut self.gizmo_lines),
             gizmo_triangles: std::mem::take(&mut self.gizmo_triangles),
             gizmo_points: std::mem::take(&mut self.gizmo_points),
         };
-        // Step 2: age the items that stay, which drops the one-frame ones.
+        // Step 2: count down the items that stay, which drops the one-frame ones.
         age_timed_items(&mut self.lines, delta_seconds);
         age_timed_items(&mut self.labels, delta_seconds);
         frame
@@ -715,8 +736,7 @@ impl DebugDraw {
 }
 
 impl Default for DebugDraw {
-    /// Creates an enabled drawing, which is the state a development host
-    /// starts with.
+    /// Creates an enabled drawing.
     fn default() -> Self {
         Self::new(true)
     }
@@ -739,7 +759,7 @@ impl Resource for DebugDraw {
 // =============================================================================
 
 /// Drops the items whose time ran out and counts the rest down.
-fn age_timed_items<T>(timed_items: &mut Vec<Timed<T>>, delta_seconds: f32) {
+fn age_timed_items<T>(timed_items: &mut Vec<TimedDrawing<T>>, delta_seconds: f32) {
     timed_items.retain_mut(|timed| match &mut timed.lifetime {
         DebugLifetime::OneFrame => false,
         DebugLifetime::Seconds(remaining) => {
@@ -750,23 +770,25 @@ fn age_timed_items<T>(timed_items: &mut Vec<Timed<T>>, delta_seconds: f32) {
 }
 
 /// Returns two unit-length axes that span the plane whose normal is `normal`.
+/// A `normal` of zero length counts as the Y axis.
 fn plane_axes(normal: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let normal_length = vector_length(normal);
-    let normal = if normal_length > f32::EPSILON {
+    let unit_normal = if normal_length > f32::EPSILON {
         scale_vector(normal, 1.0 / normal_length)
     } else {
         [0.0, 1.0, 0.0]
     };
     // The reference axis must not be parallel to the normal, or the cross
-    // product would be zero. X works unless the normal points mostly along X.
-    let reference_axis = if normal[0].abs() < 0.9 {
+    // product would be zero. The X axis works unless the normal points mostly
+    // along X.
+    let reference_axis = if unit_normal[0].abs() < 0.9 {
         [1.0, 0.0, 0.0]
     } else {
         [0.0, 1.0, 0.0]
     };
-    let axis_u = normalize_vector(cross_vectors(normal, reference_axis));
-    let axis_v = cross_vectors(normal, axis_u);
-    (axis_u, axis_v)
+    let plane_axis_u = normalize_vector(cross_vectors(unit_normal, reference_axis));
+    let plane_axis_v = cross_vectors(unit_normal, plane_axis_u);
+    (plane_axis_u, plane_axis_v)
 }
 
 fn add_vectors(left: [f32; 3], right: [f32; 3]) -> [f32; 3] {
@@ -821,8 +843,7 @@ mod tests {
         assert!(draw.collect_frame(0.016).is_empty());
     }
 
-    /// A gizmo point keeps its pixel size and its handle, is drawn once, and
-    /// is the only reason the frame is non-empty.
+    /// A gizmo point keeps its pixel size and its handle, and is drawn once.
     #[test]
     fn a_gizmo_point_carries_its_size_and_handle() {
         let mut draw = DebugDraw::new(true);
@@ -851,32 +872,36 @@ mod tests {
         assert!(!mark.pickable, "a pick passes through a mark");
     }
 
-    /// A frame hides the editor's own drawings from a game surface, and shows
-    /// them on an editor view - for lines and labels alike.
+    /// A game surface leaves out the editor's own drawings, and an editor view
+    /// shows them, for lines and labels alike.
     #[test]
     fn editor_only_drawings_reach_an_editor_view_only() {
         let mut draw = DebugDraw::new(true);
-        let editor_only = DebugStyle {
+        let editor_style = DebugStyle {
             editor_only: true,
             ..DebugStyle::default()
         };
-        draw.line([0.0; 3], [1.0; 3], editor_only)
+        draw.line([0.0; 3], [1.0; 3], editor_style)
             .line([0.0; 3], [1.0; 3], DebugStyle::default())
-            .label_world([0.0; 3], "guide", editor_only)
+            .label_world([0.0; 3], "guide", editor_style)
             .label_world([0.0; 3], "game", DebugStyle::default());
         let frame = draw.collect_frame(0.0);
         assert_eq!(frame.visible_lines(false).count(), 1);
         assert_eq!(frame.visible_labels(false).count(), 1);
         assert_eq!(frame.visible_lines(true).count(), 2);
         assert_eq!(frame.visible_labels(true).count(), 2);
-        let game_label: Vec<&str> = frame
+        let game_label_texts: Vec<&str> = frame
             .visible_labels(false)
             .map(|label| label.text.as_str())
             .collect();
-        assert_eq!(game_label, ["game"], "the editor's label stays off it");
+        assert_eq!(
+            game_label_texts,
+            ["game"],
+            "the editor's label stays off it"
+        );
     }
 
-    /// The hidden look is the default a dimmed drawing uses: muted, checkered.
+    /// The hidden look a dimmed drawing gets by default is muted and checkered.
     #[test]
     fn the_default_hidden_look_is_muted_and_checkered() {
         let look = HiddenLook::default();
@@ -954,7 +979,10 @@ mod tests {
         draw.aabb([0.0; 3], [1.0; 3], DebugStyle::default());
         assert_eq!(draw.collect_frame(0.0).lines.len(), 12);
         draw.sphere([0.0; 3], 1.0, DebugStyle::default());
-        assert_eq!(draw.collect_frame(0.0).lines.len(), 3 * CIRCLE_SEGMENTS);
+        assert_eq!(
+            draw.collect_frame(0.0).lines.len(),
+            3 * CIRCLE_SEGMENT_COUNT
+        );
         draw.arrow([0.0; 3], [0.0, 0.0, 1.0], DebugStyle::default());
         assert_eq!(draw.collect_frame(0.0).lines.len(), 5);
     }

@@ -19,10 +19,12 @@ DESCRIPTION
     returns exactly what was recorded since the last call. A benchmark calls
     it once to discard the warm-up, then once per measuring window.
 
-    Every histogram the engine records - today `engine.frame_time_ms` (the
-    frontend's frame) and `ecs.frame_time_ms` (the engine's own pass) - is
-    there sample by sample, so a benchmark can report percentiles and the
-    worst frame instead of a window's average.
+    Every histogram the engine records - the loop's period
+    (`engine.loop_period_ms`), the frontend's frame up to the end of the
+    systems (`engine.frame_time_ms`), the engine's own pass
+    (`ecs.frame_time_ms`) and, from a windowed driver, the draw and present
+    (`engine.present_time_ms`) - is there sample by sample, so a benchmark can
+    report percentiles and the worst frame instead of a window's average.
 
 --- SCRIPT ---
 """

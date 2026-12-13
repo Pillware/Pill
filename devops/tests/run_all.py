@@ -39,10 +39,8 @@ DESCRIPTION
     test project sources and a later suite's result is not trustworthy while an
     earlier one left the tree mid-edit. `--keep-going` runs the rest anyway.
 
-    `--catalogue` prints the suite table with each suite's last recorded
-    run outcome, where one exists;
-    `--write-catalogue` writes the table without that column (it is local
-    state) into `devops/tests/README.md` between the catalogue markers.
+    `--catalogue` prints the suite table; `--write-catalogue` writes the same
+    table into `devops/tests/README.md` between the catalogue markers.
 
     The CI gate itself (fmt, clippy, cargo test, the posture checks) is
     `devops/ci_cd/verify.py`, run on its own.
@@ -71,14 +69,13 @@ EXAMPLE USAGE
 
 import argparse
 import ast
-import json
 import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 # Standalone-runnable: put `devops/` on `sys.path` before reaching `core`.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -87,7 +84,6 @@ from core.suite_common import WORKSPACE_ROOT, print  # noqa: E402
 
 SUITES_DIR = WORKSPACE_ROOT / "devops" / "tests"
 README = SUITES_DIR / "README.md"
-RUNS_DIR = WORKSPACE_ROOT / ".construction_site" / "runs"
 
 # Run order of the tiers: cheap and host-free first, build-heavy last.
 TIER_ORDER = ("static", "host", "editor", "build")
@@ -200,42 +196,15 @@ def select_suites(suites: List[Suite], arguments: argparse.Namespace) -> Optiona
     return [suite for suite in matching if not suite.manual], [suite for suite in matching if suite.manual]
 
 
-def last_results() -> Dict[str, str]:
-    """The newest recorded outcome per suite file, from agent_run records."""
-    results: Dict[str, Tuple[str, str]] = {}
-    if not RUNS_DIR.is_dir():
-        return {}
-    for status_path in RUNS_DIR.glob("*/status.json"):
-        try:
-            status = json.loads(status_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        finished = status.get("finished") or ""
-        state = status.get("state") or ""
-        for part in status.get("command") or []:
-            name = Path(str(part)).name
-            if name.startswith("test_") and name.endswith(".py") and finished:
-                if name not in results or finished > results[name][0]:
-                    results[name] = (finished, state)
-    return {name: f"{state} {finished[:10]}" for name, (finished, state) in results.items()}
-
-
-def catalogue_table(suites: List[Suite], with_runs: bool) -> str:
-    """The catalogue as a Markdown table, in run order.
-
-    `with_runs` adds each suite's last recorded result; it reads the local,
-    gitignored run records, so the README copy leaves it out to stay identical
-    on every machine.
-    """
-    recorded = last_results() if with_runs else {}
-    header = "| Suite | Tier | Sets | Protects |" + (" Last recorded run |" if with_runs else "")
-    lines = [header, "| --- | --- | --- | --- |" + (" --- |" if with_runs else "")]
+def catalogue_table(suites: List[Suite]) -> str:
+    """The catalogue as a Markdown table, in run order."""
+    lines = [
+        "| Suite | Tier | Sets | Protects |",
+        "| --- | --- | --- | --- |",
+    ]
     for suite in suites:
         tier = suite.tier + (" (manual)" if suite.manual else "")
-        row = f"| `{suite.name}` | {tier} | {', '.join(suite.sets)} | {suite.protects} |"
-        if with_runs:
-            row += f" {recorded.get(suite.name, '')} |"
-        lines.append(row)
+        lines.append(f"| `{suite.name}` | {tier} | {', '.join(suite.sets)} | {suite.protects} |")
     return "\n".join(lines)
 
 
@@ -247,7 +216,7 @@ def write_catalogue(suites: List[Suite]) -> int:
         return 2
     before = text[: text.index(CATALOGUE_START) + len(CATALOGUE_START)]
     after = text[text.index(CATALOGUE_END):]
-    README.write_text(before + "\n" + catalogue_table(suites, with_runs=False) + "\n" + after, encoding="utf-8", newline="\n")
+    README.write_text(before + "\n" + catalogue_table(suites) + "\n" + after, encoding="utf-8", newline="\n")
     print(f"wrote the catalogue of {len(suites)} suites into {README.relative_to(WORKSPACE_ROOT)}")
     return 0
 
@@ -280,7 +249,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if arguments.write_catalogue:
         return write_catalogue(suites)
     if arguments.catalogue:
-        print(catalogue_table(suites, with_runs=True))
+        print(catalogue_table(suites))
         return 0
 
     selected = select_suites(suites, arguments)

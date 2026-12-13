@@ -38,26 +38,30 @@ use crate::engine::Engine;
 /// # Safety
 ///
 /// `engine_handle` is only valid while the host's [`Engine`](crate::Engine)
-/// lives and while the artifact is loaded. The artifact must not keep the
-/// `&mut Engine` it builds from the handle once `pill_module_init` returns.
+/// lives. The artifact must not keep the `&mut Engine` it builds from the
+/// handle once `pill_module_init` returns.
 ///
 /// # Examples
 ///
 /// ```ignore
 /// #[no_mangle]
 /// pub unsafe extern "C" fn pill_module_init(api: *const EngineApi) -> u32 {
+///     // SAFETY: the host guarantees `api` points at a live table that
+///     // outlives this call.
 ///     let api = unsafe { &*api };
+///     // SAFETY: the handle addresses the host's engine, which outlives this
+///     // call and is borrowed by nothing else while an artifact loads.
 ///     let engine: &mut Engine = unsafe { &mut *(api.engine_handle as *mut Engine) };
 ///     run_artifact_entry(engine, |_engine| {}, register, init)
 /// }
 /// ```
 ///
-/// In practice no artifact writes that by hand: `#[pill_project]` and
+/// In practice no artifact writes that by hand. `#[pill_project]` and
 /// `#[pill_module]` generate the entry point, including the `catch_unwind`
-/// guard that keeps a panic from unwinding across the C ABI boundary, and the
-/// entry point declares what the artifact's macros declare - its components,
-/// systems, resources and asset types - before the artifact's own `register`
-/// runs. An artifact's own code never names its systems, resources or assets;
+/// guard that keeps a panic from unwinding across the C ABI boundary. Before
+/// the artifact's own `register` runs, the entry point registers what the
+/// artifact's macros declare: its components, systems, resources and asset
+/// types. An artifact's own code never names its systems, resources or assets;
 /// they arrive by declaration.
 #[repr(C)]
 pub struct EngineApi {
@@ -95,11 +99,11 @@ mod tests {
     #[test]
     fn the_handle_casts_back_to_the_engine_it_was_built_from() {
         let mut engine = Engine::new();
-        let expected = &mut engine as *mut Engine;
+        let engine_address = &mut engine as *mut Engine;
         let engine_api = EngineApi::new(&mut engine);
 
         assert_eq!(
-            engine_api.engine_handle as *mut Engine, expected,
+            engine_api.engine_handle as *mut Engine, engine_address,
             "the handle must address the engine it was built from"
         );
 

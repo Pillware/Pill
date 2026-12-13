@@ -1,20 +1,19 @@
-//! Integration tests for `#[pill_hot_fn]` on a method with parameters.
+//! Integration tests for `#[pill_hot_fn]` on a method that takes parameters.
 //!
-//! `#[pill_hot_fn]` keeps the method's name for a small dispatcher. That
-//! dispatcher calls an installed replacement when the slot holds one, and the
-//! method's own body otherwise.
+//! `#[pill_hot_fn]` turns the method into a dispatcher that keeps its name. In
+//! a debug build the dispatcher calls the installed replacement when the slot
+//! holds one, and the method's own body otherwise.
 //!
 //! # Responsibilities
 //!
 //! - Pin that a method annotated `#[pill_hot_fn]` compiles when it declares
-//!   parameters of its own. The dispatcher forwards each one under the name
-//!   the body uses, so the body runs unchanged.
+//!   parameters of its own. The dispatcher passes each argument on under the
+//!   name the body uses, so the body runs unchanged.
 //! - Pin that such a method answers with its own body, follows an installed
-//!   replacement, and returns to its own body on a reset - the same lifecycle
-//!   a method without parameters has.
+//!   replacement, and returns to its own body after a reset.
 //! - Pin that a hand-written copy of the host's generated method patch records
-//!   the same signature text as the running method. Matching text is what lets
-//!   its replacement pass the signature check at install time.
+//!   the same signature text as the running method. The install check accepts
+//!   a replacement only when the two texts match.
 
 // External crates
 use pill_engine::hot_patch::{
@@ -60,11 +59,11 @@ fn scale_replacement(_scaler: &Scaler, _value: f32) -> f32 {
 
 /// A hand-written copy of the code the host generates for a method patch.
 ///
-/// The generated copy keeps the same declaration, is registered under a patch
-/// name, and names the concrete receiver type. Both copies must record the same
-/// signature text, because the install check refuses a replacement whose
-/// signature differs from the running method's. The last test below checks
-/// that.
+/// The copy the host generates keeps the same declaration, is registered under
+/// a patch name, and names the concrete receiver type. Both copies must record
+/// the same signature text, because the install check refuses a replacement
+/// whose signature differs from the running method's. The last test below
+/// checks that.
 mod method_patch {
     // External crates
     use pill_engine::pill_hot_fn;
@@ -74,7 +73,8 @@ mod method_patch {
 
     /// The patch copy of [`super::Scaler::nudge`]. With `self_type`, the
     /// attribute moves the body into a local trait implemented for the receiver
-    /// type, which is how a generated patch keeps `self` working.
+    /// type. A trait method takes the receiver as its first argument, so the
+    /// body still works with `self`.
     #[pill_hot_fn(name = "test_patch::nudge", self_type = Scaler)]
     fn nudge(&self, mut delta: f32) -> f32 {
         delta += self.factor * 0.5;

@@ -48,7 +48,7 @@ mod command;
 /// Receives each command a batch applied, for the editor API's callbacks.
 ///
 /// The drain implements this with its hook session; every other caller uses
-/// [`NoopObserver`], so their recording path is unchanged.
+/// [`NoopObserver`], so it records no follow-ups.
 pub(crate) trait CommandObserver {
     /// Called after one command applied successfully.
     fn after_command(
@@ -134,11 +134,11 @@ impl EntityListEntry {
 
 /// One field of a component's layout, as the editor's own snapshot keeps it.
 ///
-/// The registry's [`ComponentFieldDescriptor`] borrows its name and its
-/// decorators from the artifact that declared them. That artifact can be
-/// unloaded between two captures, for example a project module replaced by a
-/// reload. This type owns both, so nothing reachable from [`EditorSnapshot`]
-/// keeps a module image alive.
+/// The registry's [`ComponentFieldDescriptor`] borrows the field's name and its
+/// decorators from the module that declared them. A module can be unloaded
+/// between two captures, for example when a project module is reloaded. This
+/// type owns both, so nothing reachable from [`EditorSnapshot`] keeps an
+/// unloaded module's data alive.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComponentFieldView {
     /// The field's registered name.
@@ -169,7 +169,7 @@ pub struct ComponentView {
     pub persistable: bool,
     /// Whether the component has a non-empty field layout and is editable.
     pub editable: bool,
-    /// The field layout, owned by this view. The image that declared it may
+    /// The field layout, owned by this view. The module that declared it may
     /// be unloaded before the next capture.
     pub fields: Vec<ComponentFieldView>,
     /// One current value per field, parallel to `fields`.
@@ -225,12 +225,12 @@ pub enum AssetReferenceLabel {
 impl AssetReferenceLabel {
     /// Returns the label of an asset value, read through the world's import
     /// registry.
-    pub fn of(world: &pill_engine::World, value: &FieldValue) -> Option<Self> {
+    pub fn of(world: &pill_engine::World, field_value: &FieldValue) -> Option<Self> {
         let FieldValue::Asset {
             asset_type,
             index,
             generation,
-        } = value
+        } = field_value
         else {
             return None;
         };
@@ -276,8 +276,8 @@ pub enum EntityReferenceLabel {
 
 impl EntityReferenceLabel {
     /// Returns the label of an entity value, checked against the world.
-    pub fn of(world: &pill_engine::World, value: &FieldValue) -> Option<Self> {
-        let FieldValue::Entity { id, generation } = value else {
+    pub fn of(world: &pill_engine::World, field_value: &FieldValue) -> Option<Self> {
+        let FieldValue::Entity { id, generation } = field_value else {
             return None;
         };
         let entity = Entity::from_raw(*id, *generation);
@@ -358,9 +358,9 @@ pub struct SystemSummary {
     pub index: usize,
     /// Registration name.
     pub name: String,
-    /// Human label of the owning module: `"project"`, `"engine"`,
-    /// `"renderer"`, a module's name, or `"extension <n>"` when the host does
-    /// not name it.
+    /// Human label of the owning module: `"project"`, `"project editor"`,
+    /// `"engine"`, `"renderer"`, a module's name, or `"extension <n>"` when the
+    /// host does not name it.
     pub owner_label: String,
     /// Whether the system participates in frame execution.
     pub enabled: bool,
@@ -677,9 +677,9 @@ pub struct ElementRef {
 /// kind.
 ///
 /// The kind lives beside the elements rather than inside each one, so "one kind
-/// per selection" is a property of the value: a caller that tries to mix two
-/// kinds is refused by [`EditorSelection::set_elements`], which is the only way
-/// to fill the slot.
+/// per selection" is a property of the value. A set that names more than one
+/// entity is refused by [`ElementSelection::set`], which the editor's own
+/// writes to the slot go through.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementSelection {
     /// The kind every element in [`Self::elements`] belongs to. Empty when
@@ -799,13 +799,13 @@ impl EditorSelection {
     /// Returns the element set a click produces, given the tool's report
     /// order.
     ///
-    /// The rule is the entity click's rule with the kind restriction added: a
-    /// plain click replaces the selection whatever kind it held, while an
-    /// extend or a range click only works inside the selection's kind - that
-    /// refusal is how "control points and tangents never select together" is
-    /// enforced. A range needs the last selected element and the clicked one
-    /// in `reported`, and falls back to a plain click without them, exactly as
-    /// [`Self::clicked`] does for rows.
+    /// This follows the entity click's rule, with one extra condition: an
+    /// element selection holds a single kind. A plain click replaces the
+    /// selection whatever kind it held. An extend or a range click only works
+    /// inside the selection's kind, and that refusal is what stops control
+    /// points and tangents from being selected together. A range needs the last
+    /// selected element and the clicked one in `reported`, and falls back to a
+    /// plain click without them, exactly as [`Self::clicked`] does for rows.
     ///
     /// # Errors
     ///
@@ -1063,8 +1063,8 @@ pub struct EditorSnapshot {
     /// The editable world resources and their field values.
     pub resources: Vec<ResourceView>,
     /// The icons the loaded editor modules declared, in declaration order. It
-    /// is empty until one declares an icon, and every surface that draws a
-    /// type's icon asks this first.
+    /// is empty until one declares an icon, and every place that draws a type's
+    /// icon asks this first.
     pub icons: crate::editor_icons::IconRegistry,
 }
 
@@ -1098,7 +1098,7 @@ pub struct GizmoTypeView {
     /// The component's registered type name, the key a visibility write
     /// addresses.
     pub type_name: String,
-    /// The package that declared the component, which the row groups by.
+    /// The package that declared the component.
     pub owner: String,
     /// Whether the type's gizmo draws.
     pub visible: bool,
@@ -1130,8 +1130,10 @@ impl EditorSnapshot {
     /// This is a partial build, and the name says so. It fills the tiers the
     /// model crate can read for itself: `entities`, `systems`, `components`,
     /// the command registry, the console, the problems, the resources, the
-    /// scene's document state, and the paused, gizmo and grid settings. It
-    /// leaves the rest for the frame's caller to supply before publishing:
+    /// scene's document state, the paused, run-mode, gizmo and grid settings,
+    /// the active gizmo frame, the element menu, the component tool rows and
+    /// the gizmo type rows. It leaves the rest for the frame's caller to supply
+    /// before publishing:
     ///
     /// - `assets`, `engine_assets`, `standalone_types` and `asset_detail` (the
     ///   listing the executable walks),
@@ -1249,25 +1251,26 @@ impl EditorSnapshot {
     /// The name of the tool frame the gizmo is in, when the space row has
     /// reached one of the active tool's frames.
     ///
-    /// The frames belong to the element selection's own entity, so a frame
-    /// index is resolved against the tool's report for that selection instead
-    /// of being trusted: a tool whose frames changed under it (a reload, a new
-    /// selection) simply stops naming one, and the settings' own space applies.
+    /// The frames belong to the element selection's own entity, so this looks
+    /// the frame index up in the tool's report for that selection instead of
+    /// trusting it. A tool whose frames changed under it, through a reload or a
+    /// new selection, simply stops naming one, and the settings' own space
+    /// applies.
     fn capture_gizmo_frame(engine: &Engine) -> Option<String> {
         let world = engine.world();
-        let index = world
+        let tool_frame_index = world
             .get_resource::<crate::gizmo::GizmoState>()?
             .tool_frame? as usize;
         crate::tools::selection_frames(world)
             .into_iter()
-            .nth(index)
+            .nth(tool_frame_index)
             .map(|frame| frame.name)
     }
 
     /// The menu rows the active tool adds for the current element selection.
     ///
-    /// Empty when no tool is active or the tool adds none, which is what makes
-    /// an editor without a component tool's menu look exactly as it did.
+    /// Empty when no tool is active or the tool adds none, so an editor with no
+    /// component tool keeps its plain context menu.
     fn capture_element_menu(engine: &Engine) -> Vec<crate::tools::ElementMenuEntry> {
         let world = engine.world();
         let Some((entity, kind, selected)) = crate::tools::element_selection_subject(world) else {
@@ -1317,13 +1320,15 @@ impl EditorSnapshot {
     /// is how that is caught rather than suspected.
     ///
     /// This is also the change test itself, so an empty answer means the two
-    /// captures draw the same data. Four fields are deliberately not compared,
-    /// so a capture that only added log lines is not a reason to draw: the
-    /// frame index, `theme_fonts` (a font change always moves the theme
-    /// generation, which is compared) and the two tiers a frame feeds itself,
-    /// the console and the problems. The test lives here, beside the fields it
-    /// walks, so a new field is one line away from the decision that has to
-    /// include it.
+    /// captures draw the same data. Several fields are deliberately not
+    /// compared, so a capture that only added log lines is not a reason to
+    /// draw: the frame index, `theme_fonts` (a font change always moves the
+    /// theme generation, which is compared), `theme` (resolved from that
+    /// generation), the tiers only the executable fills (`focus_game_on_play`,
+    /// `project_settings`, `scene_view_cameras`, `icons`), and the two tiers a
+    /// frame feeds itself, the console and the problems. The test lives here,
+    /// beside the fields it walks, so a new field is one line away from the
+    /// decision that has to include it.
     #[must_use]
     pub fn changed_fields(&self, current: &Self) -> String {
         let previous = self;
@@ -1413,10 +1418,10 @@ impl EditorSnapshot {
 
     /// Reads the editable resources' values through their curated tables.
     ///
-    /// The engine keeps no resource reflection, so a resource that is not in
-    /// [`crate::resources::EDITABLE_RESOURCES`] is not captured at all, because
-    /// there is nothing to read it through. Every row of a table reads, because
-    /// the table is the same one the write path goes through.
+    /// The engine keeps no reflection for resources, so a resource that is not
+    /// in [`crate::resources::EDITABLE_RESOURCES`] is not captured at all: there
+    /// is nothing to read it through. The table is the same one the write path
+    /// uses, so a value that draws can always be written.
     fn capture_resources(engine: &Engine) -> Vec<ResourceView> {
         let world = engine.world();
         let Some(gizmo_settings) = world
@@ -1506,10 +1511,10 @@ impl EditorSnapshot {
                 let component_id = world.resolve_entity_component_id(entity, &type_name)?;
                 let persistable = world.component_is_persistable(component_id);
                 let (fields, editable) = match world.component_field_layout(component_id) {
-                    // The registry's descriptors borrow from the artifact that
-                    // declared them. The snapshot keeps its own copy, so a
-                    // module reloaded between two captures cannot dangle under
-                    // the shell.
+                    // The registry's descriptors borrow from the module that
+                    // declared them. The snapshot keeps its own copy, so
+                    // nothing the shell reads points into a module that a
+                    // reload unloaded.
                     Some(layout) if !layout.is_empty() => (
                         layout
                             .iter()
@@ -1530,11 +1535,11 @@ impl EditorSnapshot {
                 };
                 let asset_labels = field_values
                     .iter()
-                    .map(|value| AssetReferenceLabel::of(world, value))
+                    .map(|field_value| AssetReferenceLabel::of(world, field_value))
                     .collect();
                 let entity_labels = field_values
                     .iter()
-                    .map(|value| EntityReferenceLabel::of(world, value))
+                    .map(|field_value| EntityReferenceLabel::of(world, field_value))
                     .collect();
                 Some(ComponentView {
                     type_name,
@@ -1559,9 +1564,9 @@ impl EditorSnapshot {
 /// it is not loaded yet.
 ///
 /// The reference is a path relative to `res`, a guid the project's files
-/// carry, or a name the store already holds. The returned value carries the
-/// type the asset loaded as, so the field write that follows refuses an asset
-/// of a different type than the field references.
+/// carry, or a name the store already holds. The returned value names the type
+/// the asset loaded as, so the field write that follows can refuse an asset
+/// whose type does not match the field.
 fn resolve_asset_reference(
     engine: &mut Engine,
     asset_reference: &str,
@@ -1744,10 +1749,13 @@ fn document_guid(bytes: &[u8]) -> Option<pill_engine::AssetGuid> {
 /// reader never sees a half-written file. The parent directory is created when
 /// it is missing.
 fn write_asset_bytes(file_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    // Step 1: make the parent folder, which a file in a new folder needs.
     if let Some(parent) = file_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("cannot create `{}`: {error}", parent.display()))?;
     }
+    // Step 2: write a temporary file beside the target and rename it into
+    // place, so no reader sees half a file.
     let file_name = file_path
         .file_name()
         .ok_or_else(|| format!("`{}` has no file name", file_path.display()))?;
@@ -1823,6 +1831,118 @@ fn with_rollback_paths(message: String, left_behind_paths: &[String]) -> String 
 mod tests {
     use super::*;
 
+    /// A settings edit is one undo step: it keeps the text the file held, and
+    /// running that inverse puts every byte back without touching the scene's
+    /// unsaved marker.
+    #[test]
+    fn a_settings_edit_records_the_file_text_it_replaced() {
+        let root = std::env::temp_dir().join("pill-editor-settings-undo-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("project_settings.yaml");
+        let original = "name: \"Probe\"\n\nengine:\n  debug_draw: false\n";
+        std::fs::write(&file, original).unwrap();
+
+        let mut engine = Engine::new();
+        crate::scene_workflow::SceneSession::ensure(engine.world_mut());
+        let edit = EditorCommand::SetProjectSetting {
+            directory: root.display().to_string(),
+            write_path: "engine.debug_draw".to_string(),
+            value: "true".to_string(),
+            local: false,
+        };
+        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&edit));
+        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
+        assert!(recorded.fully_invertible, "a settings edit is a step");
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .contains("debug_draw: true"),
+            "the edit lands"
+        );
+        assert!(
+            !engine
+                .world()
+                .get_resource::<crate::scene_workflow::SceneSession>()
+                .unwrap()
+                .dirty,
+            "a settings edit is not the scene's to own"
+        );
+
+        let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
+        assert!(undone.failures.is_empty(), "{:?}", undone.failures);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            original,
+            "the undo restores every byte"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A reset that names no file clears both, and its one inverse puts both
+    /// back; a target that was added leaves no trace once undone.
+    #[test]
+    fn a_two_file_reset_and_a_target_add_undo_to_the_same_bytes() {
+        let root = std::env::temp_dir().join("pill-editor-settings-undo-both-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let project_settings_path = root.join("project_settings.yaml");
+        let local_settings_path = root.join("project_settings.local.yaml");
+        let project_text = "name: \"Probe\"\nengine:\n  debug_draw: true\n";
+        let local_text = "engine:\n  debug_draw: false\n";
+        std::fs::write(&project_settings_path, project_text).unwrap();
+        std::fs::write(&local_settings_path, local_text).unwrap();
+
+        let mut engine = Engine::new();
+        let reset = EditorCommand::ResetProjectSetting {
+            directory: root.display().to_string(),
+            write_path: "engine.debug_draw".to_string(),
+            local: None,
+        };
+        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&reset));
+        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
+        assert!(recorded.fully_invertible);
+        assert!(!std::fs::read_to_string(&project_settings_path)
+            .unwrap()
+            .contains("debug_draw"));
+        assert!(!std::fs::read_to_string(&local_settings_path)
+            .unwrap()
+            .contains("debug_draw"));
+
+        let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
+        assert!(undone.failures.is_empty(), "{:?}", undone.failures);
+        assert_eq!(
+            std::fs::read_to_string(&project_settings_path).unwrap(),
+            project_text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&local_settings_path).unwrap(),
+            local_text
+        );
+
+        let add = EditorCommand::AddBuildTarget {
+            directory: root.display().to_string(),
+            local: true,
+            frontend: "embedded_device".to_string(),
+            name: "esp32_c6".to_string(),
+        };
+        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&add));
+        assert!(recorded.failures.is_empty(), "{:?}", recorded.failures);
+        assert!(std::fs::read_to_string(&local_settings_path)
+            .unwrap()
+            .contains("esp32_c6"));
+        let undone = EditorCommand::apply_recorded(&mut engine, &recorded.inverses);
+        assert!(undone.failures.is_empty(), "{:?}", undone.failures);
+        assert_eq!(
+            std::fs::read_to_string(&local_settings_path).unwrap(),
+            local_text,
+            "the added target leaves no trace"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A click replaces the selection, Ctrl adds to it, and Shift covers the
     /// rows between the anchor and the clicked row.
     #[test]
@@ -1895,9 +2015,14 @@ mod tests {
     /// a range over the tool's report order.
     #[test]
     fn element_clicks_replace_extend_and_range_within_one_kind() {
-        let owner = Entity::from_raw(1, 0);
-        let other = Entity::from_raw(2, 0);
-        let reported: Vec<ElementRef> = (0..4).map(|id| ElementRef { entity: owner, id }).collect();
+        let element_owner = Entity::from_raw(1, 0);
+        let other_entity = Entity::from_raw(2, 0);
+        let reported: Vec<ElementRef> = (0..4)
+            .map(|id| ElementRef {
+                entity: element_owner,
+                id,
+            })
+            .collect();
         let target = reported[2];
 
         // A plain click replaces whatever kind the selection held.
@@ -1905,7 +2030,7 @@ mod tests {
         assert!(selection.set_elements(
             "tangent".to_string(),
             vec![ElementRef {
-                entity: owner,
+                entity: element_owner,
                 id: 9
             }]
         ));
@@ -1960,7 +2085,7 @@ mod tests {
         selection.set_elements(
             "point".to_string(),
             vec![ElementRef {
-                entity: owner,
+                entity: element_owner,
                 id: 77,
             }],
         );
@@ -1973,7 +2098,7 @@ mod tests {
         selection.set_elements(
             "point".to_string(),
             vec![ElementRef {
-                entity: other,
+                entity: other_entity,
                 id: 0,
             }],
         );
@@ -2131,8 +2256,8 @@ mod tests {
         let mut selection = EditorSelection::default();
         selection.select_only(plain);
         engine.world_mut().insert_resource(selection);
-        let none = EditorSnapshot::capture_engine_tiers(&engine, 3, &[], Vec::new());
-        assert!(none.component_tools.is_empty());
+        let nothing_offered = EditorSnapshot::capture_engine_tiers(&engine, 3, &[], Vec::new());
+        assert!(nothing_offered.component_tools.is_empty());
     }
 
     #[test]
@@ -2537,14 +2662,15 @@ mod tests {
 
         // An element outside the array is never applied, so it is never
         // recorded either.
-        let bad = EditorCommand::SetArrayElement {
+        let out_of_range_edit = EditorCommand::SetArrayElement {
             entity,
             component,
             field: "values".to_string(),
             index: 9,
             value: FieldValue::I16(1),
         };
-        let recorded = EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&bad));
+        let recorded =
+            EditorCommand::apply_recorded(&mut engine, std::slice::from_ref(&out_of_range_edit));
         assert_eq!(recorded.failures.len(), 1);
         assert!(!recorded.fully_invertible);
         assert!(recorded.inverses.is_empty());
@@ -3318,9 +3444,9 @@ mod tests {
         }
     }
 
-    /// Arming a row records the field a scene press names. The request the
-    /// runner takes is what the press turns into one recorded step, the same
-    /// `entity_edit` the row's own picker and drop queue.
+    /// Arming a row records the field a scene click will name. The runner takes
+    /// that request and turns the click into one recorded step, using the same
+    /// `entity_edit` the row's own picker and drop use.
     #[test]
     fn an_armed_row_answers_the_scene_press_with_one_recorded_step() {
         let (mut engine, holder, first, second) = holder_engine();
@@ -3555,7 +3681,7 @@ mod tests {
     }
 
     /// A world whose renderer named no shader writes the document its type
-    /// defaulted, so the create works exactly as it did without this value.
+    /// defaulted, so a create with no renderer still writes a usable file.
     #[test]
     fn a_created_file_without_a_renderer_answer_names_no_shader() {
         let _mount = crate::test_support::asset_mount_lock();
@@ -3672,11 +3798,11 @@ mod tests {
             use std::os::windows::fs::OpenOptionsExt;
 
             const FILE_SHARE_READ: u32 = 0x0000_0001;
-            let asset = root.join("kept.refused");
-            std::fs::write(&asset, "{\"asset_type\": \"refused\"}").unwrap();
-            let meta = root.join("kept.refused.meta");
+            let asset_path = root.join("kept.refused");
+            std::fs::write(&asset_path, "{\"asset_type\": \"refused\"}").unwrap();
+            let sidecar_path = root.join("kept.refused.meta");
             std::fs::write(
-                &meta,
+                &sidecar_path,
                 sidecar(
                     "pill_editor_core::tests::Refused",
                     "000000000000000000000000000000d1",
@@ -3686,10 +3812,10 @@ mod tests {
             let held_sidecar = std::fs::OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ)
-                .open(&meta)
+                .open(&sidecar_path)
                 .unwrap();
             assert!(
-                std::fs::remove_file(&meta).is_err(),
+                std::fs::remove_file(&sidecar_path).is_err(),
                 "the sidecar must be unremovable for this test"
             );
 
@@ -3705,7 +3831,7 @@ mod tests {
                 "the unremovable sidecar fails the delete"
             );
             assert!(
-                asset.exists(),
+                asset_path.exists(),
                 "a delete that could not finish must put the asset back: {}",
                 failures[0].1
             );

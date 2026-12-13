@@ -25,8 +25,8 @@
 //! Nothing else belongs here. A pass already carries the shader it draws with
 //! and the values it reads, so a pipeline that also listed shaders and textures
 //! would repeat them - and would be out of date as soon as a pass was edited.
-//! What the built-in pipelines' `install` functions put in the store is their
-//! own business; `AssetManager::handle_by_name` finds an asset by name.
+//! The built-in pipelines' `install` functions choose what they put in the
+//! store, and `AssetManager::handle_by_name` finds an asset by name.
 
 // External crates
 use pill_engine::{
@@ -44,7 +44,7 @@ use crate::RenderPass;
 
 /// One pass in a pipeline, with this chain's own on/off switch for it.
 ///
-/// The switch belongs to the entry, not to the pass asset: the same
+/// The switch belongs to the entry, not to the pass asset. The same
 /// `.render_pass` can appear in two chains, and a project may want bloom in one
 /// and not the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PillMirror)]
@@ -98,7 +98,7 @@ impl RenderingPipeline {
     }
 
     /// Appends one pass to the chain, switched on.
-    pub fn add(&mut self, pass: Handle<RenderPass>) {
+    pub fn add_pass(&mut self, pass: Handle<RenderPass>) {
         self.passes.push(PipelinePass::new(pass));
     }
 
@@ -156,8 +156,8 @@ pub struct RenderingPipelineDocument {
     pub passes: Vec<PipelinePassDocument>,
 }
 
-// The metadata type name defaults to the shared name above, so every binary's
-// copy of `RenderingPipeline` reads the same files.
+// The `asset_type` written to the file defaults to the shared name above, so
+// every binary's copy of `RenderingPipeline` reads the same files.
 impl StandaloneAsset for RenderingPipeline {
     type Document = RenderingPipelineDocument;
     const FILE_EXTENSION: &'static str = "pipeline";
@@ -174,9 +174,9 @@ impl StandaloneAsset for RenderingPipeline {
             passes: document
                 .passes
                 .iter()
-                .map(|entry| PipelinePass {
-                    pass: entry.pass.resolve(assets),
-                    enabled: entry.enabled,
+                .map(|pass_document| PipelinePass {
+                    pass: pass_document.pass.resolve(assets),
+                    enabled: pass_document.enabled,
                 })
                 .collect(),
         })
@@ -207,13 +207,13 @@ mod tests {
         let second = Handle::from_raw(1, 1);
         let mut pipeline = RenderingPipeline::new().with_pass(first);
 
-        pipeline.add(second);
+        pipeline.add_pass(second);
 
         assert_eq!(
             pipeline
                 .passes
                 .iter()
-                .map(|entry| entry.pass)
+                .map(|pipeline_pass| pipeline_pass.pass)
                 .collect::<Vec<_>>(),
             vec![first, second]
         );
@@ -243,13 +243,13 @@ mod tests {
         let omitted: PipelinePassDocument =
             serde_json::from_str(r#"{ "guid": "0f5e2c7a9b1d34c8a6e40b52d7c19f83" }"#)
                 .expect("an entry without the key parses");
-        let off: PipelinePassDocument = serde_json::from_str(
+        let switched_off_entry: PipelinePassDocument = serde_json::from_str(
             r#"{ "guid": "0f5e2c7a9b1d34c8a6e40b52d7c19f83", "enabled": false }"#,
         )
         .expect("an entry with the key parses");
 
         assert!(omitted.enabled);
-        assert!(!off.enabled);
+        assert!(!switched_off_entry.enabled);
     }
 
     /// A chain's file names its passes by guid. Loading the document turns them
@@ -294,7 +294,7 @@ mod tests {
             pipeline
                 .passes
                 .iter()
-                .map(|entry| entry.pass)
+                .map(|pipeline_pass| pipeline_pass.pass)
                 .collect::<Vec<_>>(),
             vec![second, first]
         );

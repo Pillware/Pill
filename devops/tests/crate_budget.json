@@ -59,7 +59,7 @@
       ]
     },
     "pill_player": {
-      "count": 79,
+      "count": 78,
       "crates": [
         "ahash v0.8.12",
         "allocator-api2 v0.2.21",
@@ -80,7 +80,6 @@
         "glam v0.33.7",
         "hashbrown v0.17.1",
         "indexmap v2.14.0",
-        "inventory v0.3.25",
         "itoa v1.0.18",
         "lazy_static v1.5.0",
         "libc v0.2.189",
@@ -143,7 +142,7 @@
       ]
     },
     "pill_development_host": {
-      "count": 140,
+      "count": 139,
       "crates": [
         "accesskit v0.24.1",
         "adler2 v2.0.1",
@@ -187,7 +186,6 @@
         "hashbrown v0.17.1",
         "heck v0.5.0",
         "indexmap v2.14.0",
-        "inventory v0.3.25",
         "itertools v0.15.0",
         "itoa v1.0.18",
         "kurbo v0.13.1",
@@ -288,7 +286,7 @@
       ]
     },
     "pill_editor": {
-      "count": 176,
+      "count": 190,
       "crates": [
         "accesskit v0.24.1",
         "adler2 v2.0.1",
@@ -299,6 +297,8 @@
         "ash v0.38.0+1.3.281",
         "autocfg v1.5.1",
         "bit-set v0.10.0",
+        "bit-set v0.11.1",
+        "bit-vec v0.10.2",
         "bit-vec v0.9.1",
         "bitflags v2.13.1",
         "bytemuck v1.25.2",
@@ -308,6 +308,7 @@
         "chrono v0.4.45",
         "codespan-reporting v0.13.1",
         "color v0.3.3",
+        "concurrent-queue v2.5.0",
         "crc32fast v1.5.0",
         "crossbeam-deque v0.8.8",
         "crossbeam-epoch v0.9.21",
@@ -343,7 +344,6 @@
         "hashbrown v0.17.1",
         "heck v0.5.0",
         "indexmap v2.14.0",
-        "inventory v0.3.25",
         "itertools v0.15.0",
         "itoa v1.0.18",
         "kurbo v0.13.1",
@@ -355,12 +355,16 @@
         "litrs v1.0.0",
         "lock_api v0.4.14",
         "log v0.4.34",
+        "macro_rules_attribute v0.2.3",
+        "macro_rules_attribute-proc_macro v0.2.3",
         "memchr v2.8.3",
         "miette v7.6.0",
         "miette-derive v7.6.0",
         "miniz_oxide v0.8.9",
         "naga v30.0.1",
+        "naga v31.0.1",
         "naga-types v30.0.1",
+        "naga-types v31.0.1",
         "nohash-hasher v0.2.0",
         "notify v8.2.2",
         "notify-types v2.3.1",
@@ -372,6 +376,7 @@
         "parking_lot v0.12.5",
         "parking_lot_core v0.9.12",
         "paste v1.0.15",
+        "pastey v0.2.3",
         "peniko v0.6.1",
         "pin-project-lite v0.2.17",
         "png v0.18.1",
@@ -437,11 +442,18 @@
         "walkdir v2.5.0",
         "web-time v1.1.0",
         "wgpu v30.0.1",
+        "wgpu v31.0.1",
         "wgpu-core v30.0.1",
+        "wgpu-core v31.0.1",
+        "wgpu-core-deps-windows v31.0.1",
         "wgpu-core-deps-windows-linux-android v30.0.1",
         "wgpu-hal v30.0.1",
+        "wgpu-hal v31.0.1",
         "wgpu-naga-bridge v30.0.1",
+        "wgpu-naga-bridge v31.0.1",
+        "wgpu-sync v31.0.1",
         "wgpu-types v30.0.1",
+        "wgpu-types v31.0.1",
         "winapi v0.3.9",
         "winapi-util v0.1.11",
         "windows v0.62.2",
@@ -470,10 +482,77 @@
     }
   },
   "allowed_duplicate_names": [
+    "bit-set",
+    "bit-vec",
     "hashbrown",
+    "naga",
+    "naga-types",
     "rustc-hash",
     "syn",
     "unicode-width",
+    "wgpu",
+    "wgpu-core",
+    "wgpu-hal",
+    "wgpu-naga-bridge",
+    "wgpu-types",
     "windows-sys"
-  ]
+  ],
+  "allowed_duplicate_versions": {
+    "bit-set": [
+      "v0.10.0",
+      "v0.11.1"
+    ],
+    "bit-vec": [
+      "v0.10.2",
+      "v0.9.1"
+    ],
+    "hashbrown": [
+      "v0.16.1",
+      "v0.17.1"
+    ],
+    "naga": [
+      "v30.0.1",
+      "v31.0.1"
+    ],
+    "naga-types": [
+      "v30.0.1",
+      "v31.0.1"
+    ],
+    "rustc-hash": [
+      "v1.1.0",
+      "v2.1.3"
+    ],
+    "syn": [
+      "v2.0.119",
+      "v3.0.5"
+    ],
+    "unicode-width": [
+      "v0.1.14",
+      "v0.2.2"
+    ],
+    "wgpu": [
+      "v30.0.1",
+      "v31.0.1"
+    ],
+    "wgpu-core": [
+      "v30.0.1",
+      "v31.0.1"
+    ],
+    "wgpu-hal": [
+      "v30.0.1",
+      "v31.0.1"
+    ],
+    "wgpu-naga-bridge": [
+      "v30.0.1",
+      "v31.0.1"
+    ],
+    "wgpu-types": [
+      "v30.0.1",
+      "v31.0.1"
+    ],
+    "windows-sys": [
+      "v0.52.0",
+      "v0.61.2"
+    ]
+  }
 }

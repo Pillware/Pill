@@ -5,13 +5,12 @@
 //!
 //! - Prove the derive's generated registration records each handle field's
 //!   asset type: `T`'s shared name, or its Rust type name when it has none.
-//!   A read of the field then reports that type, and a write refuses an asset
-//!   of another type.
+//!   A read of the field then reports that type.
 //!
 //! # Design
 //!
 //! The components are registered through the same loop a module's `init`
-//! uses, which registers every component the DLL declares. The derive's
+//! uses, which registers every component this artifact declares. The derive's
 //! generated registration therefore does the recording, not a hand-written
 //! call.
 
@@ -53,7 +52,8 @@ fn the_derive_records_the_asset_type_of_each_handle_field() {
     // Step 1: register the components, which runs the derive's registration.
     register_all_components(&mut world).expect("registration succeeds");
 
-    // Step 2: each field's recorded asset type, as the registration wrote it.
+    // Step 2: read back the asset type the registration recorded for each
+    // field.
     let component_id = ComponentId::of::<ReferenceCarrier>();
     assert_eq!(
         world.asset_field_type(component_id, "mesh"),

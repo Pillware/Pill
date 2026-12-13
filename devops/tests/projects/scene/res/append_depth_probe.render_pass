@@ -7,7 +7,6 @@ asset:
   inputs:
     depth: depth
   kind: Fullscreen
-  material: null
   order: 0
   parameters:
     tint:

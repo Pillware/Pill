@@ -5,26 +5,24 @@
 //! - Hold everything one pass needs: the shader it draws with, its uniform
 //!   parameters, its texture slots, where it reads from and writes to, and the
 //!   order it runs in.
-//! - Be the only pass type. Every pass in the renderer (geometry, skybox,
+//! - Be the only pass type. Every pass in the renderer (geometry, sky,
 //!   post-processing) is one of these values, so adding a pass means supplying
 //!   data in a game, not writing a new struct into the renderer.
 //! - Load a pass from a `.render_pass` file in `res` ([`StandaloneAsset`] with
-//!   [`RenderPassDocument`]). The file names the pass's shader, material and
+//!   [`RenderPassDocument`]). The file names the pass's shader, parameters and
 //!   textures by guid.
 //!
 //! # Design
 //!
 //! The fields mirror [`Material`](crate::Material) on purpose: a shader handle,
-//! a parameter map and a texture map, packed by the same rules. A pass therefore
-//! holds what a material holds for a mesh - the shader and the values that
-//! shader reads - and the renderer draws it through the same binder it uses for
-//! materials.
+//! a parameter map and a texture map, packed by the same rules. A pass
+//! therefore holds what a material holds for a mesh, and the renderer draws it
+//! through the same binder it uses for materials.
 //!
-//! A pass can also name a [`Material`](crate::Material) outright
-//! ([`RenderPass::material`]). The material supplies the shader, parameters and
-//! textures, and anything the pass sets itself wins. That is how a skybox pass
-//! draws a sky: the sky is a `.material` file an artist edits, and the pass only
-//! says when and where it is drawn.
+//! A [`PassKind::Sky`](pill_renderer_api::frame::PassKind::Sky) pass is the
+//! one that carries no values of its own: it names the shader of the kind of sky
+//! the chain accepts, the scene's `SkyComponent` names the material, and the
+//! frame hands that material to the renderer, which binds it beside the pass.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -39,7 +37,7 @@ use pill_renderer_api::frame::{CullMode, MaterialParameter, PassKind, PassSettin
 use serde::{Deserialize, Serialize};
 
 // Current crate
-use crate::{Material, Shader, Texture};
+use crate::{Shader, Texture};
 
 // =============================================================================
 // RenderPass
@@ -49,9 +47,9 @@ use crate::{Material, Shader, Texture};
 ///
 /// Its maps are `BTreeMap`s, never `HashMap`s. An empty `HashMap` does not
 /// allocate, but it points at a static inside the binary that created it.
-/// This value lives in the world and can outlive that binary: a project or
+/// This value lives in the world and can outlive that binary. A project or
 /// module that built it is reloaded, and its retired image is eventually
-/// unmapped. Reading such a map afterwards faults. A `BTreeMap` holds no such
+/// unmapped; reading such a map after that faults. A `BTreeMap` holds no such
 /// pointer.
 #[asset(standalone)]
 #[pill_mirror_object(
@@ -66,14 +64,8 @@ pub struct RenderPass {
     pub name: String,
     /// Shader the pass draws with. [`Handle::INVALID`] leaves a geometry pass
     /// drawing through each instance's own material pipeline; a fullscreen or
-    /// skybox pass without one is not drawn.
+    /// sky pass without one is not drawn.
     pub shader: Handle<Shader>,
-    /// Material the pass draws with. It supplies the shader, parameters and
-    /// textures, and anything this pass sets itself wins. [`Handle::INVALID`]
-    /// names no material.
-    ///
-    /// A [`PassKind::Skybox`] pass takes its sky from here.
-    pub material: Handle<Material>,
     /// Uniform parameters, packed the same way a material packs its own. Each
     /// value fills one 16-byte slot, and the values are written in the order
     /// the shader declares its slots.
@@ -88,7 +80,7 @@ pub struct RenderPass {
     pub textures: BTreeMap<String, Handle<Texture>>,
     /// The frame an earlier pass wrote, by the texture slot it binds to.
     ///
-    /// Separate from [`Self::textures`] because a target is not an asset: it
+    /// Separate from [`Self::textures`] because a target is not an asset. It
     /// lives for one frame, is named by the pass that writes it, and has no
     /// handle to hold. The name `depth` means the frame's depth buffer instead
     /// of a colour target. A target name that no earlier pass writes stops the
@@ -109,7 +101,6 @@ impl RenderPass {
         Self {
             name: name.into(),
             shader: Handle::INVALID,
-            material: Handle::INVALID,
             parameters: BTreeMap::new(),
             textures: BTreeMap::new(),
             inputs: BTreeMap::new(),
@@ -124,15 +115,9 @@ impl RenderPass {
         self
     }
 
-    /// Draw with a material's shader, parameters and textures.
-    pub fn with_material(mut self, material: Handle<Material>) -> Self {
-        self.material = material;
-        self
-    }
-
     /// Set one uniform parameter, by the slot name the shader declares.
-    pub fn with_parameter(mut self, slot: impl Into<String>, value: MaterialParameter) -> Self {
-        self.parameters.insert(slot.into(), value);
+    pub fn with_parameter(mut self, slot: impl Into<String>, parameter: MaterialParameter) -> Self {
+        self.parameters.insert(slot.into(), parameter);
         self
     }
 
@@ -143,8 +128,8 @@ impl RenderPass {
     }
 
     /// Sample one offscreen target in the named texture slot.
-    pub fn with_input(mut self, slot: impl Into<String>, target: impl Into<String>) -> Self {
-        self.inputs.insert(slot.into(), target.into());
+    pub fn with_input(mut self, slot: impl Into<String>, target_name: impl Into<String>) -> Self {
+        self.inputs.insert(slot.into(), target_name.into());
         self
     }
 
@@ -172,10 +157,10 @@ impl RenderPass {
         self
     }
 
-    /// Write this pass's targets at `1 / scale` of the surface size. A scale of
-    /// 0 is treated as 1.
-    pub fn with_target_scale(mut self, scale: u32) -> Self {
-        self.settings.target_scale = scale.max(1);
+    /// Write this pass's targets at `1 / target_scale` of the surface size. A
+    /// scale of 0 is treated as 1.
+    pub fn with_target_scale(mut self, target_scale: u32) -> Self {
+        self.settings.target_scale = target_scale.max(1);
         self
     }
 
@@ -211,20 +196,18 @@ impl RenderPass {
 /// A pass as written in its `.render_pass` file.
 ///
 /// The file holds this document under the standard asset header. Its shader,
-/// material and textures are guids ([`AssetReference`]), resolved when the file
-/// loads. Every other field means the same as the [`RenderPass`] field of the
-/// same name.
+/// parameters and textures are guids ([`AssetReference`]), resolved when the
+/// file loads. Every other field means the same as the [`RenderPass`] field of
+/// the same name.
 ///
-/// The default document is [`RenderPass::new`]'s pass: a geometry pass onto the
-/// surface with no shader of its own. The renderer draws that pass as it is, so
-/// a newly created file is valid before anyone edits it.
+/// The default document is the pass [`RenderPass::new`] builds: a geometry pass
+/// onto the surface with no shader of its own. The renderer draws that pass as
+/// it is, so a newly created file is valid before anyone edits it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderPassDocument {
     /// See [`RenderPass::shader`]; unset names no shader of its own.
     pub shader: AssetReference<Shader>,
-    /// See [`RenderPass::material`]; unset for none.
-    pub material: AssetReference<Material>,
     /// See [`RenderPass::parameters`].
     pub parameters: BTreeMap<String, MaterialParameter>,
     /// See [`RenderPass::textures`].
@@ -244,7 +227,6 @@ impl Default for RenderPassDocument {
     fn default() -> Self {
         Self {
             shader: AssetReference::unset(),
-            material: AssetReference::unset(),
             parameters: BTreeMap::new(),
             textures: BTreeMap::new(),
             inputs: BTreeMap::new(),
@@ -272,18 +254,17 @@ impl StandaloneAsset for RenderPass {
         let textures = document
             .textures
             .into_iter()
-            .map(|(slot, texture)| (slot, texture.resolve(assets)))
+            .map(|(slot, texture_reference)| (slot, texture_reference.resolve(assets)))
             .collect();
         // Step 2: Build the pass.
         Ok(Self {
             name: name.to_owned(),
             shader: document.shader.resolve(assets),
-            material: document.material.resolve(assets),
             parameters: document.parameters,
             textures,
             inputs: document.inputs,
-            // A hand-edited file can write a zero scale, which no target can
-            // be divided by.
+            // A hand-edited file can write a zero scale, and a target cannot
+            // be divided by zero.
             settings: PassSettings {
                 target_scale: document.settings.target_scale.max(1),
                 ..document.settings
@@ -312,10 +293,10 @@ mod tests {
             &assets,
         )
         .unwrap();
-        let reference = RenderPass::new("passes/a.render_pass");
-        assert_eq!(pass.name, reference.name);
+        let expected_pass = RenderPass::new("passes/a.render_pass");
+        assert_eq!(pass.name, expected_pass.name);
         assert_eq!(pass.shader, Handle::INVALID);
-        assert_eq!(pass.settings, reference.settings);
+        assert_eq!(pass.settings, expected_pass.settings);
         assert!(pass.enabled);
     }
 
@@ -364,7 +345,6 @@ mod tests {
             "extra_targets": [],
             "inputs": {},
             "kind": "Geometry",
-            "material": null,
             "order": 0,
             "parameters": {},
             "shader": { "guid": "73cff470b05f0370f5e4fba32f4d9b09" },
@@ -382,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_pass_writes_the_surface_with_the_builtin_shader() {
+    fn a_new_pass_is_a_geometry_pass_onto_the_surface() {
         let pass = RenderPass::new("opaque");
 
         assert_eq!(pass.name, "opaque");

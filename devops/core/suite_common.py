@@ -159,6 +159,9 @@ COUNTER_TICK_TOKEN = "counter tick"
 MIGRATION_START_TOKEN = "[persistence] Selective migration starting"
 MIGRATION_FINISHED_TOKEN = "[persistence] Selective migration finished"
 ROLLBACK_TOKEN = "rolling back"
+# The processor renderer drawing a shader it interpreted from the shader's own
+# text, which is what an edit to a shader looks like in a development host.
+INTERPRETED_SHADER_TOKEN = "material shader is interpreted from its own text"
 PANIC_TOKEN = "panicked at"
 ACCESS_VIOLATION_TOKEN = "STATUS_ACCESS_VIOLATION"
 
@@ -422,9 +425,18 @@ def atomic_write(path: Path, content: str) -> None:
     """
     if not content.endswith("\n"):
         content += "\n"
+    atomic_write_bytes(path, content.encode("utf-8"))
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    """Writes bytes atomically via temporary file + rename.
+
+    The target is replaced, never truncated in place, so a reader - the host's
+    watcher, or a plain `open` on the same path - sees the old bytes or the new
+    ones and nothing in between.
+    """
     temporary_path = path.with_suffix(path.suffix + ".tmp")
-    with temporary_path.open("w", encoding="utf-8", newline="") as temporary_file:
-        temporary_file.write(content)
+    temporary_path.write_bytes(content)
     os.replace(str(temporary_path), str(path))
 
 
@@ -1356,6 +1368,7 @@ __all__ = [
     "BACKUP",
     "read_source",
     "atomic_write",
+    "atomic_write_bytes",
     "apply_replacements",
     "edit_spline_sample_offset",
     "SplineSampleOffsetEdit",

@@ -1,4 +1,4 @@
-//! Resource storage: registration, claims, foreign values and re-homing.
+//! Stores resource values, and the records a reload needs to keep them.
 //!
 //! # Responsibilities
 //!
@@ -13,13 +13,12 @@
 //!
 //! # Design
 //!
-//! A resource is a singleton, so it has no archetype and no row. The store is a
-//! map from id to a box that holds the value together with plain data about its
-//! type: a drop function, size, alignment, an optional schema hash and a
-//! foreign flag. That data is not a trait object's vtable. Component columns
-//! work the same way and for the same reason: the table can be re-pointed at
-//! the newest generation, so the destructor that runs always belongs to code
-//! that is still mapped.
+//! A resource is a single value, so it has no archetype and no row. The store
+//! maps an id to a box holding the value and plain data about its type: a drop
+//! function, size, alignment, an optional schema hash and a foreign flag. That
+//! data is not a trait object's vtable. Component columns work the same way and
+//! for the same reason: the table can be pointed at the newest generation, so
+//! the destructor that runs always belongs to code that is still mapped.
 //!
 //! A foreign resource is the same store with no Rust type behind it: plain
 //! bytes plus a declared layout. That is what lets managed code own a resource
@@ -85,20 +84,20 @@ impl World {
     ///
     /// Returns whether a copy was held, which means a session was running. A
     /// `Restore` resource with no copy was not in the world at Play, so its live
-    /// value belongs to the session and is removed; a `Keep` or `Rebuild`
-    /// resource is not in the copy and keeps whatever the game did to it.
+    /// value belongs to the session and is removed. A `Keep` or `Rebuild`
+    /// resource is not in the copy, so it keeps whatever the game did to it.
     pub(crate) fn restore_held_resources(&mut self) -> bool {
         let Some(resource_copy) = self.held_resource_copy.take() else {
             return false;
         };
-        let mut copied_ids: Vec<crate::resource::ResourceId> =
+        let mut copied_resource_ids: Vec<crate::resource::ResourceId> =
             resource_copy.values.keys().copied().collect();
-        copied_ids.extend(resource_copy.persisted_values.keys().copied());
+        copied_resource_ids.extend(resource_copy.persisted_values.keys().copied());
         for (resource_id, value) in resource_copy.values {
             self.put_back_resource(resource_id, value);
         }
         // A copied resource whose type is not `Clone` comes back through its
-        // own deserializer, the same path a snapshot load takes.
+        // own deserializer, exactly as a snapshot load reads it.
         for (resource_id, payload) in resource_copy.persisted_values {
             let Some(type_name) = self.persist_resource_names.get(&resource_id).cloned() else {
                 continue;
@@ -114,18 +113,18 @@ impl World {
                 );
             }
         }
-        let play_inserted: Vec<crate::resource::ResourceId> = self
+        let play_inserted_resource_ids: Vec<crate::resource::ResourceId> = self
             .resource_ids_with_play_state(crate::resource::PlayState::Restore)
             .into_iter()
             .filter(|resource_id| {
-                !copied_ids.contains(resource_id)
+                !copied_resource_ids.contains(resource_id)
                     && !resource_copy
                         .dropped_by_reload
                         .iter()
                         .any(|(dropped_id, _)| dropped_id == resource_id)
             })
             .collect();
-        for resource_id in play_inserted {
+        for resource_id in play_inserted_resource_ids {
             self.remove_resource_value(resource_id);
         }
         // A reload that dropped a copy took the value it would have put back, so
@@ -140,9 +139,13 @@ impl World {
         true
     }
 
-    /// The storage half of every insert path, taking the per-type table the
+    /// The storage half of the Rust insert path, taking the per-type table the
     /// caller built.
-    fn insert_resource_with_table<T: Resource>(&mut self, resource: T, table: ErasedResourceOps) {
+    fn insert_resource_with_table<T: Resource>(
+        &mut self,
+        resource: T,
+        resource_ops: ErasedResourceOps,
+    ) {
         let _zone = crate::profile_scope_fine!(
             "insert resource",
             [(
@@ -169,7 +172,7 @@ impl World {
         self.resource_clone_functions.insert(id, T::clone_erased);
         // Step 3: Record the table too, so a later reload can re-home this
         // value even if the next generation never inserts it again.
-        self.resource_factories.insert(id, table);
+        self.resource_factories.insert(id, resource_ops);
     }
 
     /// Returns a shared reference to the resource, or `None` when nothing is
@@ -221,7 +224,7 @@ impl World {
             )]
         );
         let id = ResourceId::of::<T>();
-        let value: &mut T = self
+        let resource_value: &mut T = self
             .resources
             .get_mut(&id)
             .and_then(ErasedResource::get_mut::<T>)?;
@@ -236,7 +239,7 @@ impl World {
             )
         });
         let this_run = Tick::new(self.change_tick);
-        Some(Mut::new(value, ticks, this_run))
+        Some(Mut::new(resource_value, ticks, this_run))
     }
 
     /// Declares that this artifact owns the resource type `T`, without
@@ -250,9 +253,9 @@ impl World {
     ///
     /// An artifact does not call this. It derives `PillResource` on the type,
     /// and the artifact entry point declares every derived type before the
-    /// artifact's own `register` runs - on the first load, on every reload and
-    /// in a statically linked build alike. This method is what the entry point
-    /// calls, and what a host uses for a resource it owns itself.
+    /// artifact's own `register` runs. That holds on the first load, on every
+    /// reload and in a statically linked build alike. This method is what the
+    /// entry point calls, and what a host uses for a resource it owns itself.
     ///
     /// It is idempotent, so a generation that declares the type again is
     /// harmless. A refused claim records its error and leaves the stored table
@@ -263,20 +266,20 @@ impl World {
         self.register_resource_claiming::<T>();
     }
 
-    /// Declares that this artifact owns a manager resource type, without
-    /// inserting a value.
-    ///
-    /// Declares that this artifact owns a manager type whose tuning lives in a
-    /// settings asset, without inserting a value.
-    ///
     /// The declaration half of every register path, taking the per-type table
     /// the caller built.
-    fn register_resource_with_table<T: Resource>(&mut self, table: ErasedResourceOps) -> bool {
+    ///
+    /// Returns whether the claim on the type's shared name was accepted. A
+    /// refused claim stores nothing and leaves the recorded table alone.
+    fn register_resource_with_table<T: Resource>(
+        &mut self,
+        resource_ops: ErasedResourceOps,
+    ) -> bool {
         let id = ResourceId::of::<T>();
         if !self.claim_shared_resource_name::<T>() {
             return false;
         }
-        self.resource_factories.insert(id, table);
+        self.resource_factories.insert(id, resource_ops);
         self.note_resource_registration(id);
         true
     }
@@ -299,8 +302,8 @@ impl World {
     /// type this process has no Rust definition of. The id is a hash of the
     /// declared name. [`Resource::shared_identity`] hashes a Rust type's name
     /// the same way, so a managed declaration and a Rust type that write the
-    /// same string share one resource. The scheduler sees them as one too,
-    /// because it tracks resources by id.
+    /// same string share one resource. The scheduler tracks resources by id, so
+    /// it sees the two as one as well.
     ///
     /// The payload is blittable bytes (plain bytes that can be copied as they
     /// are), described by `size` and `align` and stored by
@@ -309,7 +312,7 @@ impl World {
     ///
     /// `declaring_type` is the declaring language's own name for the type (the
     /// managed full name, for the C# path). It is recorded so that a later Rust
-    /// declaration can be compared against it; two declarations from another
+    /// declaration can be compared against it. Two declarations from another
     /// language are never compared by name (see
     /// [`Self::claim_shared_resource`]).
     ///
@@ -438,7 +441,7 @@ impl World {
     /// The stored bytes of a shared resource, mutably, with its ticks.
     ///
     /// The `changed` tick is set when the bytes are handed out, not on the first
-    /// write: a caller that receives raw bytes has no wrapper that could notice
+    /// write. A caller that receives raw bytes has no wrapper that could notice
     /// a write, so the resource counts as changed from the moment of the borrow.
     ///
     /// A caller writing here is responsible for writing a value the stored type
@@ -456,9 +459,9 @@ impl World {
         if !self.resources.get(&id)?.is_foreign() {
             return None;
         }
-        let changed = Tick::new(self.change_tick);
+        let changed_tick = Tick::new(self.change_tick);
         let ticks = self.resource_ticks.get_mut(&id)?;
-        ticks.set_changed(changed);
+        ticks.set_changed(changed_tick);
         let bytes = self.resources.get_mut(&id)?.bytes_mut();
         Some((bytes, ticks))
     }
@@ -483,9 +486,9 @@ impl World {
             return None;
         }
         if is_write_access {
-            let changed = Tick::new(self.change_tick);
+            let changed_tick = Tick::new(self.change_tick);
             if let Some(ticks) = self.resource_ticks.get_mut(&id) {
-                ticks.set_changed(changed);
+                ticks.set_changed(changed_tick);
             }
         }
         Some(self.resources.get_mut(&id)?.bytes_mut().as_mut_ptr())
@@ -563,7 +566,7 @@ impl World {
         }
 
         // Step 2: Move the recorded claim to the new shape.
-        let next_resource_ops = ErasedResourceOps::foreign(size, align, schema_hash);
+        let relayout_resource_ops = ErasedResourceOps::foreign(size, align, schema_hash);
         // The claim records the shape a new declaration is checked against, so
         // it moves with the table on both paths. If it stayed behind, the
         // migrated shape could not be declared again, and a stale declaration
@@ -576,14 +579,14 @@ impl World {
         // Step 3: Reshape a stored payload, or record the new table alone when
         // no value is stored yet.
         let Some(stored_resource) = self.resources.get_mut(&id) else {
-            self.resource_factories.insert(id, next_resource_ops);
+            self.resource_factories.insert(id, relayout_resource_ops);
             self.resource_field_layouts.remove(&id);
             return Ok(0);
         };
         stored_resource
             .migrate_bytes(size, align, plan)
             .map_err(|_error| WorldError::ForeignResourcePlanOutOfBounds { id })?;
-        self.resource_factories.insert(id, next_resource_ops);
+        self.resource_factories.insert(id, relayout_resource_ops);
         // The stored field layout described the shape that just changed, so it
         // is removed instead of being read against the migrated bytes. The
         // declarer registers it again, exactly as it does for a component.
@@ -689,12 +692,13 @@ impl World {
     /// The per-type table of a registered shared resource, when that table
     /// belongs to foreign bytes.
     ///
-    /// The byte accessors go through this one. `shared_resource_ops` only says
-    /// whether the id is shared at all, which is all the foreign insert needs:
-    /// it tells an ordinary id apart from one whose table belongs to a Rust
-    /// type. A byte view needs more. It only makes sense for a payload with no
-    /// Rust type anywhere, so the table must say foreign here, and the callers
-    /// also check the stored box before they hand out any bytes.
+    /// The byte accessors go through this one. `shared_resource_ops` returns
+    /// the table of any shared id, and the foreign insert reads that table's
+    /// `foreign` flag itself to refuse an id whose table belongs to a Rust
+    /// type. A byte view needs more than that. It only makes sense for a
+    /// payload with no Rust type anywhere, so the table must say foreign here,
+    /// and the callers also check the stored box before they hand out any
+    /// bytes.
     fn foreign_resource_ops(&self, id: ResourceId) -> Option<ErasedResourceOps> {
         self.shared_resource_ops(id)
             .filter(|resource_ops| resource_ops.foreign)
@@ -718,7 +722,7 @@ impl World {
     /// Sequence marker to capture before an artifact's `init`, so the resource
     /// types that `init` registers can be enumerated afterwards.
     ///
-    /// Mirrors [`Self::component_registration_sequence`].
+    /// Mirrors [`crate::component::ComponentRegistry::component_registration_sequence`].
     pub fn resource_registration_sequence(&self) -> u64 {
         self.resource_registration_sequence
     }
@@ -732,7 +736,7 @@ impl World {
         let mut ids: Vec<ResourceId> = self
             .resource_registration_stamps
             .iter()
-            .filter(|(_, stamped)| **stamped >= sequence)
+            .filter(|(_, registration_stamp)| **registration_stamp >= sequence)
             .map(|(id, _)| *id)
             .collect();
         ids.sort_unstable();
@@ -744,8 +748,8 @@ impl World {
     ///
     /// Returns `None` when nothing is registered under the id, or when the type
     /// declared neither sources nor crates. `None` is not an empty declaration:
-    /// it is the state that keeps the behaviour which predates the declaration,
-    /// so a caller has no decision to make.
+    /// it is how a type that declares nothing behaves, so a caller has no
+    /// decision to make.
     ///
     /// The copy is the point. The declaration sits in the image of the artifact
     /// that registered it, and a reader such as the development host keeps its
@@ -766,14 +770,14 @@ impl World {
     /// report.
     #[must_use]
     pub fn shared_resource_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
+        let mut shared_names: Vec<String> = self
             .shared_resource_claims
             .values()
             .map(|claim| claim.shared_name.clone())
             .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
+        shared_names.sort_unstable();
+        shared_names.dedup();
+        shared_names
     }
 
     /// Checks and records which type owns a shared resource name.
@@ -823,8 +827,8 @@ impl World {
     /// The type-independent half of [`Self::claim_shared_resource_name`].
     ///
     /// A declaration from another language has no Rust type to ask, so it hands
-    /// over the same facts its manifest carries. `foreign` decides one thing:
-    /// whether the declaring names are compared. A foreign declaration has no
+    /// over the same facts its manifest carries. `foreign` says whether the
+    /// declaring names are compared. A foreign declaration has no
     /// Rust name to compare with the last segment of a type path, and writing
     /// the shared name down is itself a statement of which resource it means.
     /// For a foreign declaration, then, the layout is the check.
@@ -851,7 +855,7 @@ impl World {
         foreign: bool,
         schema_hash: Option<u64>,
     ) -> Option<WorldError> {
-        let incoming = SharedResourceClaim {
+        let incoming_claim = SharedResourceClaim {
             shared_name: shared_name.to_string(),
             declaring_type: declaring_type.to_string(),
             foreign,
@@ -859,74 +863,76 @@ impl World {
             align,
             schema_hash,
         };
-        if let Some(existing) = self.shared_resource_claims.get(&id) {
+        if let Some(existing_claim) = self.shared_resource_claims.get(&id) {
             // The id is a hash of the name, so two different names sharing it
             // are an identity collision: one slot would answer to both. The
             // recorded string is what tells the two apart.
-            if existing.shared_name != shared_name {
-                let error = WorldError::SharedResourceIdentityCollision {
+            if existing_claim.shared_name != shared_name {
+                let identity_collision_error = WorldError::SharedResourceIdentityCollision {
                     shared_name: shared_name.to_string(),
-                    existing_name: existing.shared_name.clone(),
+                    existing_name: existing_claim.shared_name.clone(),
                 };
                 error!(
                     target: telemetry_target::ECS,
                     shared_name = %shared_name,
-                    existing_name = %existing.shared_name,
-                    error = %error,
+                    existing_name = %existing_claim.shared_name,
+                    error = %identity_collision_error,
                     "two shared resource names hash to one identity"
                 );
-                return Some(error);
+                return Some(identity_collision_error);
             }
-            if !existing.foreign
-                && !incoming.foreign
-                && existing.declaring_type != incoming.declaring_type
+            if !existing_claim.foreign
+                && !incoming_claim.foreign
+                && existing_claim.declaring_type != incoming_claim.declaring_type
             {
                 // Logged as well as returned, exactly as `register_component`
                 // logs its own failures: the log line is what names the cause
                 // to whoever reads the host output.
-                let error = WorldError::SharedResourceNameConflict {
+                let name_conflict_error = WorldError::SharedResourceNameConflict {
                     shared_name: shared_name.to_string(),
-                    existing_type: existing.declaring_type.clone(),
-                    incoming_type: incoming.declaring_type.clone(),
+                    existing_type: existing_claim.declaring_type.clone(),
+                    incoming_type: incoming_claim.declaring_type.clone(),
                 };
                 error!(
                     target: telemetry_target::ECS,
                     shared_name = %shared_name,
-                    existing_type = %existing.declaring_type,
-                    incoming_type = %incoming.declaring_type,
-                    error = %error,
+                    existing_type = %existing_claim.declaring_type,
+                    incoming_type = %incoming_claim.declaring_type,
+                    error = %name_conflict_error,
                     "shared resource name claimed by two different types"
                 );
-                return Some(error);
+                return Some(name_conflict_error);
             }
-            if existing.size != incoming.size || existing.align != incoming.align {
-                let error = WorldError::SharedResourceLayoutMismatch {
+            if existing_claim.size != incoming_claim.size
+                || existing_claim.align != incoming_claim.align
+            {
+                let layout_mismatch_error = WorldError::SharedResourceLayoutMismatch {
                     shared_name: shared_name.to_string(),
-                    existing_size: existing.size,
-                    existing_align: existing.align,
-                    incoming_size: incoming.size,
-                    incoming_align: incoming.align,
+                    existing_size: existing_claim.size,
+                    existing_align: existing_claim.align,
+                    incoming_size: incoming_claim.size,
+                    incoming_align: incoming_claim.align,
                 };
                 error!(
                     target: telemetry_target::ECS,
                     shared_name = %shared_name,
-                    existing_size = existing.size,
-                    existing_align = existing.align,
-                    incoming_size = incoming.size,
-                    incoming_align = incoming.align,
-                    error = %error,
+                    existing_size = existing_claim.size,
+                    existing_align = existing_claim.align,
+                    incoming_size = incoming_claim.size,
+                    incoming_align = incoming_claim.align,
+                    error = %layout_mismatch_error,
                     "shared resource registered with two different layouts"
                 );
-                return Some(error);
+                return Some(layout_mismatch_error);
             }
             // Both sides carrying a hash means both declared a field shape, and
             // equal size/align is exactly the case a hash catches: {u32, u32}
             // and {f32, f32} agree on layout and not on fields.
             if let (Some(existing_hash), Some(incoming_hash)) =
-                (existing.schema_hash, incoming.schema_hash)
+                (existing_claim.schema_hash, incoming_claim.schema_hash)
             {
                 if existing_hash != incoming_hash {
-                    let error = WorldError::SharedResourceSchemaMismatch {
+                    let schema_mismatch_error = WorldError::SharedResourceSchemaMismatch {
                         shared_name: shared_name.to_string(),
                         existing_hash,
                         incoming_hash,
@@ -934,24 +940,24 @@ impl World {
                     error!(
                         target: telemetry_target::ECS,
                         shared_name = %shared_name,
-                        error = %error,
+                        error = %schema_mismatch_error,
                         "shared resource registered with two different field shapes"
                     );
-                    return Some(error);
+                    return Some(schema_mismatch_error);
                 }
             }
         }
         match self.shared_resource_claims.get(&id) {
             None => {
-                self.shared_resource_claims.insert(id, incoming);
+                self.shared_resource_claims.insert(id, incoming_claim);
             }
             // A foreign declaration does not overwrite the record: keeping a
             // Rust declarer's name is what lets a later Rust declaration still
             // be compared against it. A Rust declaration joining a foreign claim
             // does take the record, because from then on there is a Rust name
             // worth comparing.
-            Some(existing) if existing.foreign && !incoming.foreign => {
-                self.shared_resource_claims.insert(id, incoming);
+            Some(existing_claim) if existing_claim.foreign && !incoming_claim.foreign => {
+                self.shared_resource_claims.insert(id, incoming_claim);
             }
             Some(_) => {}
         }
@@ -975,8 +981,8 @@ impl World {
     /// sharing the name hand its destructor to bytes it does not own. And a
     /// table that claims foreign ownership over a Rust value - a state the
     /// registration paths refuse, though a stale table could still reach it - is
-    /// reported rather than installed, since the value would otherwise leak
-    /// without a word.
+    /// reported rather than installed, since the value would otherwise leak and
+    /// nothing would report it.
     #[cfg(feature = "development")]
     pub fn rehome_resources(&mut self) {
         for (id, resource) in &mut self.resources {
@@ -1055,7 +1061,7 @@ impl World {
     ///
     /// Registering a type again adds a newer registration that takes
     /// precedence, so a project that links the crate and a module that owns it
-    /// can both declare it; the older one resumes when the newer generation is
+    /// can both declare it. The older one resumes when the newer generation is
     /// retired.
     ///
     /// A type whose extension another live type already imports is refused
@@ -1069,9 +1075,9 @@ impl World {
         self.record_import_registration::<T>(|registry, alive| registry.register::<T>(alive));
     }
 
-    /// Declares an asset type stored as its own file in `res` - a standalone
-    /// asset such as a material - so it loads by its file extension through
-    /// the world's [`ImportRegistry`](crate::asset_import_registry::ImportRegistry).
+    /// Declares an asset type that is stored as its own file in `res`, such as
+    /// a material. It loads by its file extension through the world's
+    /// [`ImportRegistry`](crate::asset_import_registry::ImportRegistry).
     ///
     /// The standalone counterpart of [`Self::register_imported_asset`], with the
     /// same liveness marker and the same refusal of an extension another type
@@ -1158,9 +1164,9 @@ impl World {
     /// Drops the named resources, releasing their values.
     ///
     /// The resource counterpart of
-    /// [`drop_forgotten_components`](Self::drop_forgotten_components), with the
-    /// same timing requirement: **call it while the artifact that inserted the
-    /// value is still mapped.** A resource holds a drop function belonging to
+    /// [`crate::component::ComponentRegistry::drop_forgotten_components`], with
+    /// the same timing requirement: **call it while the artifact that inserted
+    /// the value is still mapped.** A resource holds a drop function belonging to
     /// that artifact, so dropping it after the image is evicted would call
     /// through a dangling pointer.
     ///
@@ -1194,23 +1200,23 @@ impl World {
             let type_name = self
                 .resource_factories
                 .get(id)
-                .and_then(|ops| ops.declaring_type_name)
+                .and_then(|resource_ops| resource_ops.declaring_type_name)
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("resource {id:?}"));
-            let held_dropped = self
-                .held_resource_copy
-                .as_mut()
-                .is_some_and(|resource_copy| {
-                    if resource_copy.values.remove(id).is_some() {
-                        resource_copy
-                            .dropped_by_reload
-                            .push((*id, type_name.clone()));
-                        true
-                    } else {
-                        false
-                    }
-                });
-            if held_dropped {
+            let held_copy_was_dropped =
+                self.held_resource_copy
+                    .as_mut()
+                    .is_some_and(|resource_copy| {
+                        if resource_copy.values.remove(id).is_some() {
+                            resource_copy
+                                .dropped_by_reload
+                                .push((*id, type_name.clone()));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+            if held_copy_was_dropped {
                 dropped_resource_count += 1;
             }
             // The id is unregistered now, so a later registration is a fresh

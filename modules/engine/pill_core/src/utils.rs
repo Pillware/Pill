@@ -1,4 +1,6 @@
-//! Small general-purpose helpers shared by Pill crates.
+//! Helpers for Pill crates: type and enum-variant names for diagnostics,
+//! error-chain formatting, fixed-width bitmasks, and the [`AssetPathError`]
+//! an asset loader reports for a refused path.
 //!
 //! # Responsibilities
 //!
@@ -26,15 +28,15 @@ use std::{
 // Types
 // =============================================================================
 
-/// The reason an asset loader refused a path: it names nothing usable, or its
-/// format is not one the loader accepts.
+/// The reason an asset loader refused a path. Either the path names nothing
+/// usable, or its format is not one that the loader accepts.
 ///
 /// Loaders that check a path before reading it report this type;
 /// `pill_audio`'s `Sound::load` is one.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssetPathError {
-    /// The path names nothing usable: it does not exist, or it carries no file
-    /// extension.
+    /// The path names nothing usable. It does not exist, or it carries no
+    /// file extension.
     #[error("asset path is not usable: {path}")]
     InvalidPath {
         /// The offending path, for diagnostics.
@@ -54,8 +56,8 @@ pub enum AssetPathError {
 // Type-name reflection
 // =============================================================================
 
-/// Returns the short name of `T`: the part of its full type name after the
-/// last `:`, so `std::vec::Vec<u8>` reads as `Vec<u8>`.
+/// Returns the short name of `T`, the part of its full type name after the
+/// last `:`. So `std::vec::Vec<u8>` reads as `Vec<u8>`.
 ///
 /// # Examples
 ///
@@ -74,10 +76,10 @@ pub fn get_type_name<T>() -> String {
         .to_string()
 }
 
-/// Returns the short name of the type of `value`: the part of its full type
-/// name after the last `:`.
+/// Returns the short name of the type of the value passed in, the part of its
+/// full type name after the last `:`.
 ///
-/// Only the type of `value` is used; the value itself is not read.
+/// Only the argument's type is used; the value itself is not read.
 ///
 /// # Examples
 ///
@@ -112,14 +114,14 @@ pub fn enum_variant_eq<T>(first: &T, second: &T) -> bool {
     std::mem::discriminant(first) == std::mem::discriminant(second)
 }
 
-/// Returns the name of the enum variant `value` holds, read from its `Debug`
-/// output.
+/// Returns the name of the enum variant `enum_value` holds, read from its
+/// `Debug` output.
 ///
 /// Everything from the first `(` onward is dropped, which removes a tuple
-/// variant's payload. When that output has no `(`, the whole output comes
-/// back: that is the case for a struct, or for a struct-shaped variant.
+/// variant's payload. When the `Debug` output has no `(`, the whole output
+/// comes back, as happens for a struct or for a struct-shaped variant.
 ///
-/// `value` must implement `Debug`.
+/// `enum_value` must implement `Debug`.
 ///
 /// # Examples
 ///
@@ -129,10 +131,10 @@ pub fn enum_variant_eq<T>(first: &T, second: &T) -> bool {
 /// assert_eq!(get_enum_variant_type_name(&Some(2.0)), "Some");
 /// assert_eq!(get_enum_variant_type_name(&None::<f32>), "None");
 /// ```
-pub fn get_enum_variant_type_name<T: core::fmt::Debug>(value: &T) -> String {
+pub fn get_enum_variant_type_name<T: core::fmt::Debug>(enum_value: &T) -> String {
     // The `Debug` output starts with the variant name and then, for a tuple
     // variant, a parenthesised payload that is dropped here.
-    let debug_representation = format!("{value:?}");
+    let debug_representation = format!("{enum_value:?}");
     let name_before_payload = debug_representation
         .split('(')
         .next()
@@ -146,9 +148,9 @@ pub fn get_enum_variant_type_name<T: core::fmt::Debug>(value: &T) -> String {
 
 /// Formats an error and its whole cause chain into one message.
 ///
-/// The first line holds the top-level error, prefixed with
-/// `Pill project error: `. Each cause follows on its own line, indented and
-/// numbered from 0 in chain order.
+/// Returns `None` when the result is `Ok`. Otherwise the first line holds the
+/// top-level error, prefixed with `Pill project error: `, and each cause
+/// follows on its own line, indented and numbered from 0 in chain order.
 ///
 /// # Examples
 ///
@@ -160,8 +162,10 @@ pub fn get_enum_variant_type_name<T: core::fmt::Debug>(value: &T) -> String {
 /// assert!(message.starts_with("Pill project error: missing preset"));
 /// assert!(get_project_error_message(Ok::<(), std::io::Error>(())).is_none());
 /// ```
-pub fn get_project_error_message<E: std::error::Error>(result: Result<(), E>) -> Option<String> {
-    result.err().map(|error| {
+pub fn get_project_error_message<E: std::error::Error>(
+    project_result: Result<(), E>,
+) -> Option<String> {
+    project_result.err().map(|error| {
         let mut message = format!("Pill project error: {error}\n");
         // Walk the error's `source` chain, indenting each cause in order so
         // the report reads top-down from the outermost to the innermost error.
@@ -213,8 +217,8 @@ pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 /// Builds a bitmask as wide as `T` with one contiguous run of set bits.
 ///
 /// Bits are numbered from the most significant bit (MSB, index 0) to the
-/// least significant. `mask_range` gives the run to set, and both ends count:
-/// `0..4` sets five bits, at indexes 0 to 4.
+/// least significant. `mask_range` gives the run to set. Both ends are
+/// included, so `0..4` sets five bits, at indexes 0 to 4.
 ///
 /// # Examples
 ///
@@ -268,10 +272,10 @@ where
     }
 }
 
-/// Builds a `u16` bitmask with one bit set, at `index`.
+/// Builds a `u16` bitmask with one bit set, at `bit_index`.
 ///
 /// Bits are numbered from the most significant bit (index 0) to the least
-/// significant (index 15). An index outside `0..=15` gives a zero mask.
+/// significant (index 15). A `bit_index` outside `0..=15` gives a zero mask.
 ///
 /// # Examples
 ///
@@ -281,17 +285,17 @@ where
 /// assert_eq!(create_bitmask_with_one(3), 0b0001_0000_0000_0000);
 /// assert_eq!(create_bitmask_with_one(16), 0b0000_0000_0000_0000);
 /// ```
-pub fn create_bitmask_with_one(index: u16) -> u16 {
+pub fn create_bitmask_with_one(bit_index: u16) -> u16 {
     /// Most significant bit of a `u16` mask (bit index 0).
     pub const FIRST_BIT: u16 = 0b1000_0000_0000_0000;
     let mut mask: u16 = 0b0000_0000_0000_0000;
     // Step 1: Ignore indexes outside the 16-bit mask width, leaving the
     // all-zero mask untouched.
-    if (0_u16..=15_u16).contains(&index) {
-        // Step 2: Set the MSB, then shift it right `index` times to reach
+    if (0_u16..=15_u16).contains(&bit_index) {
+        // Step 2: Set the MSB, then shift it right `bit_index` times to reach
         // the requested bit position.
         mask |= FIRST_BIT;
-        for _ in 0..index {
+        for _ in 0..bit_index {
             mask >>= 1;
         }
     }
@@ -344,7 +348,7 @@ mod tests {
         );
     }
 
-    /// A reversed range is a caller error, not a request for a mask: its
+    /// A reversed range is a caller error, not a request for a mask. Its
     /// length would underflow, so there is no run of bits to set.
     #[test]
     #[should_panic(expected = "Provided mask range is reversed")]

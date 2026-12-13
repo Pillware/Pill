@@ -2,17 +2,17 @@
 //!
 //! # Responsibilities
 //!
-//! - Define the `PILLPACK` magic and the format version exactly once, for
-//!   `pill_assets` (the writer, run from build scripts) and the engine's
-//!   asset store (the reader, `pill_engine_core::asset_store`).
+//! - Define the `PILLPACK` magic and the format version once, for both sides.
+//!   `pill_assets` writes packs and runs from build scripts. The engine's asset
+//!   store, `pill_engine_core::asset_store`, reads them.
 //!
 //! # Design
 //!
-//! Deliberately dependency-free: `pill_assets` compiles into build scripts,
-//! where every dependency is paid on each clean build, and the asset store
-//! must not gain runtime dependencies through this crate. The pack's layout
-//! is documented where it is read and written, so only the two values that
-//! must agree byte-for-byte live here.
+//! This crate stays dependency-free on purpose. `pill_assets` runs from build
+//! scripts, so each of its dependencies would slow down every clean build, and
+//! the asset store must not gain runtime dependencies through this crate. The
+//! pack layout is described in the reader and the writer, so only the two
+//! values that must match byte for byte live here.
 
 // =============================================================================
 // Constants

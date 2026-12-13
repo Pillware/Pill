@@ -7,16 +7,20 @@
 //! - Implements [`With`] / [`Without`] for archetype-level component scoping.
 //! - Implements [`Changed`] / [`Added`] for per-entity change-detection filtering.
 //! - Implements [`Or`] for logical-OR composition of multiple filters.
+//! - Implements the tuple filters that combine several filters with AND.
 //!
 //! # Design
 //!
-//! Filters produce `(include, exclude)` component-id pairs that the query
-//! turns into masks. An archetype matches a pair when it holds every include
-//! and none of the excludes. `With<T>` adds `T` to the include set, and
-//! `Without<T>` adds `T` to the exclude set. `Changed<T>` and `Added<T>`
-//! compare the ticks stored for each row against the baseline the calling
-//! system recorded on its last run. `Or` produces several pairs, and an
-//! archetype matches it when any one of them passes.
+//! A filter describes which archetypes can match as `(include, exclude)` pairs
+//! of component ids, and the query turns those pairs into bit masks. An
+//! archetype matches a pair when it holds every component in the include list
+//! and none in the exclude list. `With<T>` adds `T` to the include list, and
+//! `Without<T>` adds `T` to the exclude list. `Changed<T>` and `Added<T>`
+//! compare the ticks stored for each row with the tick the calling system
+//! recorded on its last run. `Or` returns the pairs of every branch, so an
+//! archetype matches it when any one branch passes. The tuple filters do the
+//! opposite: they combine the pairs of their members with AND, so a match has
+//! to satisfy all of them.
 
 // Current crate
 use crate::archetype::Archetype;
@@ -28,8 +32,8 @@ use super::ptr::SendPtr;
 // QueryFilter
 // =============================================================================
 
-/// Trait for predicates that decide which entities a query yields beyond
-/// the component-set match the [`QueryTarget`] already implies.
+/// Trait for predicates that narrow which entities a query yields, on top of
+/// the component set its [`QueryTarget`] already requires.
 ///
 /// A filter answers at two levels:
 ///
@@ -61,15 +65,16 @@ pub trait QueryFilter {
     /// stays `false` by default because most filters do real work.
     const ACCEPTS_ALL: bool = false;
 
-    /// Components whose storage this filter inspects.
+    /// Components this filter depends on, either because they have to be
+    /// present or because it reads their ticks.
     ///
     /// Two consumers read this list. The default `archetype_filter_pairs`
-    /// turns it into the must-contain half of one pair, and a query's access
-    /// report declares every listed component as read, so the scheduler never
-    /// runs a writer of that component beside this system ([`Or`] overrides
-    /// this method to return the union of its branches). The query's
-    /// archetype mask is built from `archetype_filter_pairs`, not from this
-    /// method.
+    /// turns it into the must-contain half of one pair, and the access report
+    /// a system builds from its parameters declares every listed component as
+    /// read, so the scheduler never runs a writer of that component beside
+    /// this system ([`Or`] overrides this method to return the union of its
+    /// branches). The query's archetype mask is built from
+    /// `archetype_filter_pairs`, not from this method.
     fn included_component_ids() -> Vec<ComponentId> {
         Vec::new()
     }
@@ -80,12 +85,12 @@ pub trait QueryFilter {
         Vec::new()
     }
 
-    /// Returns `(include_ids, exclude_ids)` pairs that scope which archetypes
-    /// this filter accepts.
+    /// Returns `(include, exclude)` pairs that scope which archetypes this
+    /// filter accepts.
     ///
-    /// One pair means: the archetype must contain all of `include_ids` and
-    /// none of `exclude_ids`. An archetype passes the filter when it passes
-    /// any one of the pairs, so the pairs combine with OR.
+    /// One pair means: the archetype must contain every id in the include
+    /// list and none in the exclude list. An archetype passes the filter when
+    /// it passes any one of the pairs, so the pairs combine with OR.
     ///
     /// The default implementation returns one pair built from
     /// [`included_component_ids`] and [`excluded_component_ids`]. It returns
@@ -98,7 +103,6 @@ pub trait QueryFilter {
     /// [`excluded_component_ids`]: QueryFilter::excluded_component_ids
     /// [`Or`]: Or
     fn archetype_filter_pairs() -> Vec<(Vec<ComponentId>, Vec<ComponentId>)> {
-        // Collect this filter's include and exclude component sets.
         let included_component_ids = Self::included_component_ids();
         let excluded_component_ids = Self::excluded_component_ids();
         // A filter with no restrictions lets every archetype through, so it
@@ -112,13 +116,14 @@ pub trait QueryFilter {
 
     /// Builds the state this filter needs to test the rows of one archetype.
     ///
-    /// The archetype arrives as a shared reference because that is all a
-    /// filter needs: it only reads a column's ticks. The shared borrow also
-    /// lets a tuple or [`Or`] build the state of every member in one
-    /// expression.
+    /// The archetype arrives as a shared reference because a filter never
+    /// changes it: the tick filters only read a column's ticks. The shared
+    /// borrow also lets a tuple or [`Or`] build the state of every member in
+    /// one expression.
     ///
     /// `last_run` and `this_run` bound the ticks a row must fall between to
-    /// count as changed or added.
+    /// count as changed or added. Filters that do not look at ticks ignore
+    /// both.
     fn init_state(archetype: &Archetype, last_run: Tick, this_run: Tick) -> Self::State;
 
     /// Returns `true` when the row at `index` passes this filter.
@@ -198,9 +203,11 @@ impl<T: Component> QueryFilter for Without<T> {
 // TickFilterState
 // =============================================================================
 
-/// Per-archetype state that `Changed<T>` and `Added<T>` use to test one row
-/// at a time: a thread-safe pointer to the filtered component's ticks plus
-/// the two ticks that bound the search.
+/// Per-archetype state for the tick filters, [`Changed`] and [`Added`].
+///
+/// It holds a thread-safe pointer to the filtered component's ticks and the
+/// two ticks that bound the search, so the filters can test one row at a
+/// time.
 ///
 /// The component can be missing from the archetype when one of those filters
 /// sits inside an [`Or`] whose other branch matched. The state then holds no
@@ -250,7 +257,8 @@ impl TickFilterState {
     /// # Safety
     ///
     /// The caller must have seen [`is_present`](Self::is_present) return
-    /// `true`.
+    /// `true`, and `index` must be the row index of an entity in the
+    /// archetype this state was built for.
     ///
     /// # Panics
     ///
@@ -259,21 +267,18 @@ impl TickFilterState {
     #[inline]
     unsafe fn ticks_at(&self, index: usize) -> &ComponentTicks {
         debug_assert!(self.is_present(), "ticks_at called on missing component");
-        // SAFETY: the caller's `# Safety` contract makes the `Option` `Some`
-        // before this runs. `new` built the pointer from a `&[ComponentTicks]`
-        // that belongs to a column of the archetype, and the query holds the
-        // world borrowed for as long as the state exists, so that tick slice
-        // is neither mutated nor freed. A column stores one tick per row of
-        // its archetype, so `index`, a row index there, is in bounds.
+        // SAFETY: the caller's `# Safety` contract says `is_present()` returned
+        // `true`, so the `Option` holds a value and `unwrap_unchecked` cannot
+        // read `None`.
         let ticks = unsafe { self.ticks_pointer.as_ref().unwrap_unchecked().as_ptr() };
         debug_assert!(
             index < self.tick_count,
             "row {index} is out of bounds for {} component ticks",
             self.tick_count
         );
-        // SAFETY: `index` is a row index in the archetype this state was
-        // built from, and the column holds exactly one tick per row, so the
-        // address is a live `ComponentTicks`.
+        // SAFETY: the pointer came from a tick column of this archetype, the
+        // world stays borrowed while the state exists, and one tick per row
+        // means the row `index` is a live `ComponentTicks` in that column.
         unsafe { &*ticks.add(index) }
     }
 }
@@ -312,9 +317,9 @@ impl<T: Component> QueryFilter for Changed<T> {
         if !state.is_present() {
             return false;
         }
-        // SAFETY: `is_present()` returned `true` in the check above, so
-        // `ticks_at`'s documented precondition is satisfied. The returned
-        // reference is valid for the duration of the call and is only read.
+        // SAFETY: `is_present()` returned `true` in the check above and
+        // `index` is a row of this archetype, so both preconditions of
+        // `ticks_at` hold; the borrowed ticks are read once and not kept.
         unsafe {
             state
                 .ticks_at(index)
@@ -352,9 +357,9 @@ impl<T: Component> QueryFilter for Added<T> {
         if !state.is_present() {
             return false;
         }
-        // SAFETY: `is_present()` returned `true` in the check above, so
-        // `ticks_at`'s documented precondition is satisfied. The returned
-        // reference is valid for the duration of the call and is only read.
+        // SAFETY: `is_present()` returned `true` in the check above and
+        // `index` is a row of this archetype, so both preconditions of
+        // `ticks_at` hold; the borrowed ticks are read once and not kept.
         unsafe {
             state
                 .ticks_at(index)
@@ -387,8 +392,8 @@ macro_rules! impl_query_filter_tuple {
             /// Combines the inner filters with AND: the result holds every
             /// combination of one pair taken from each inner filter.
             ///
-            /// For `(Or<(With<A>, With<B>)>, Without<C>)` this gives
-            /// `[({A},{C}), ({B},{C})]`, that is (has A and lacks C) or
+            /// For `(Or<(With<A>, With<B>)>, Without<C>)` the pairs are
+            /// `([A], [C])` and `([B], [C])`, that is (has A and lacks C) or
             /// (has B and lacks C).
             fn archetype_filter_pairs() -> Vec<(Vec<ComponentId>, Vec<ComponentId>)> {
                 let pairs_per_filter = [$($T::archetype_filter_pairs()),*];
@@ -422,9 +427,9 @@ impl_query_filter_tuple!(A, B, C, D);
 /// A logical OR over a tuple of filters: a row matches when at least one
 /// inner filter matches it.
 ///
-/// `Or` applies that OR at both levels. An archetype is kept when it matches
-/// the pairs of any branch (see [`archetype_filter_pairs`]), and a row is
-/// yielded when any branch accepts it (see [`matches`]).
+/// The same rule applies to archetypes and to rows. An archetype is kept when
+/// it matches the pairs of any branch (see [`archetype_filter_pairs`]), and a
+/// row is yielded when any branch accepts it (see [`matches`]).
 ///
 /// [`archetype_filter_pairs`]: QueryFilter::archetype_filter_pairs
 /// [`matches`]: QueryFilter::matches
@@ -435,11 +440,11 @@ macro_rules! impl_query_filter_or {
         impl<$($T: QueryFilter),*> QueryFilter for Or<($($T,)*)> {
             type State = ($($T::State,)*);
 
-            // This union feeds the query's access report: `matches` may read
-            // the storage of any branch, so the scheduler has to treat all of
-            // them as read. Archetype scoping ignores the list -
-            // `archetype_filter_pairs` keeps an archetype that matches any one
-            // branch.
+            // The union feeds the access report of a system that holds this
+            // query: `matches` may read the storage of any branch, so the
+            // scheduler has to treat all of them as read. Archetype scoping
+            // ignores the list; `archetype_filter_pairs` keeps an archetype
+            // that matches any one branch.
             fn included_component_ids() -> Vec<ComponentId> {
                 let mut component_ids = Vec::with_capacity(crate::config::QueryConfig::DEFAULT_TUPLE_COMPONENT_IDS_CAPACITY);
                 $(component_ids.extend($T::included_component_ids());)*
@@ -499,7 +504,8 @@ impl_query_filter_or!(A, B, C, D);
 ///
 /// Each inner slice holds the pairs of one filter. The result holds every
 /// combination of one pair per filter, with the include and exclude lists
-/// merged. For two filters that is the Cartesian product of their pairs.
+/// merged: for two filters, every pair of the first is paired with every pair
+/// of the second.
 ///
 /// A filter with no pairs restricts nothing, so it is skipped and adds no
 /// combination of its own.

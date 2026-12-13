@@ -13,19 +13,19 @@
 //!
 //! # Design
 //!
-//! One type serves uploaded assets, offscreen passes, and depth because every
+//! One type serves uploaded assets, offscreen passes, and depth, because every
 //! consumer needs the same three handles. The three constructors differ only
-//! in how they describe the texture and its sampler; uploading an asset's
-//! texels is the one extra step. The calls wgpu validates - creating the
-//! texture, the upload and creating the sampler - go through
-//! `capturing_validation`, so a refusal it can wait for comes back as an error
-//! the caller reports against this resource, instead of a log line from the
+//! in how they describe the texture and its sampler. Uploading an asset's
+//! texels is the one extra step. The calls wgpu validates are creating the
+//! texture, the upload and creating the sampler, and all three go through
+//! `try_run_gpu_work_capturing_errors`. So a refusal the device reports comes back as an
+//! error the caller can name this resource in, instead of a log line from the
 //! device's uncaptured-error handler.
 
 // Current crate
 use crate::{
     assets::TextureType,
-    error::{capturing_validation, Result},
+    error::{try_run_gpu_work_capturing_errors, Result},
 };
 
 // =============================================================================
@@ -52,8 +52,8 @@ pub struct RendererTexture {
     /// The shape the view was created with: a 2D image, or a cube.
     ///
     /// A texture slot declares the same shape. Binding a texture to a slot
-    /// that wants the other shape is refused with both names, instead of
-    /// failing later in wgpu's own validation message.
+    /// that wants the other shape is refused with the owner and the slot
+    /// named, instead of failing later in wgpu's own validation message.
     pub view_dimension: wgpu::TextureViewDimension,
 }
 
@@ -68,8 +68,8 @@ impl RendererTexture {
     /// Creates a texture, view, and sampler from decoded texels.
     ///
     /// `texel_bytes` holds the texels the way the texture asset stores them
-    /// for `texture_type`. `name` labels the texture and appears in every
-    /// error that mentions it.
+    /// for `texture_type`. `texture_name` labels the texture and appears in
+    /// every error that mentions it.
     ///
     /// # Errors
     ///
@@ -79,7 +79,7 @@ impl RendererTexture {
     pub fn new_texture(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        name: Option<&str>,
+        texture_name: Option<&str>,
         texel_bytes: &[u8],
         width: u32,
         height: u32,
@@ -97,7 +97,7 @@ impl RendererTexture {
             return Err(crate::error::RendererError::Other {
                 detail: format!(
                     "texture `{}` declares {width}x{height} {texture_type:?} but carries {} bytes (expected {expected_bytes})",
-                    name.unwrap_or("<unnamed>"),
+                    texture_name.unwrap_or("<unnamed>"),
                     texel_bytes.len()
                 ),
             });
@@ -122,9 +122,9 @@ impl RendererTexture {
         // Step 3: Create the texture and upload its texels. Both calls run
         // inside an error scope, so a refusal comes back as an error naming
         // this texture instead of a log line from the device's error handler.
-        let texture = capturing_validation(device, || {
+        let texture = try_run_gpu_work_capturing_errors(device, || {
             device.create_texture(&wgpu::TextureDescriptor {
-                label: name,
+                label: texture_name,
                 size,
                 mip_level_count: 1,
                 sample_count: 1,
@@ -132,11 +132,12 @@ impl RendererTexture {
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         })
-        .map_err(|detail| texture_failure(name, "creation", detail))?;
+        .map_err(|detail| texture_failure(texture_name, "creation", detail))?;
 
-        capturing_validation(device, || {
+        try_run_gpu_work_capturing_errors(device, || {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -153,7 +154,7 @@ impl RendererTexture {
                 size,
             )
         })
-        .map_err(|detail| texture_failure(name, "upload", detail))?;
+        .map_err(|detail| texture_failure(texture_name, "upload", detail))?;
 
         // Step 4: Create the view. A cubemap's six layers are one cube to a
         // shader.
@@ -169,8 +170,8 @@ impl RendererTexture {
         // Step 5: Create the sampler. Magnification and minification both
         // filter linearly, so a texel is blended in either direction. The
         // texture has no mip levels, so the mipmap filter never applies.
-        // Images tile in both directions; a panorama repeats around its seam
-        // and stops at its poles; a cube's faces stop at their own edges,
+        // Images tile in both directions. A panorama repeats around its seam
+        // and stops at its poles. A cube's faces stop at their own edges,
         // where the hardware crosses to the next face.
         let (address_u, address_v) = match texture_type {
             TextureType::Equirect => (wgpu::AddressMode::Repeat, wgpu::AddressMode::ClampToEdge),
@@ -180,7 +181,7 @@ impl RendererTexture {
             ),
             _ => (wgpu::AddressMode::Repeat, wgpu::AddressMode::Repeat),
         };
-        let sampler = capturing_validation(device, || {
+        let sampler = try_run_gpu_work_capturing_errors(device, || {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 address_mode_u: address_u,
                 address_mode_v: address_v,
@@ -188,14 +189,14 @@ impl RendererTexture {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                // Both clamps are required by wgpu's validation even when the
-                // texture has a single mip level.
+                // Both level-of-detail clamps sit far past the single mip
+                // level, so they never limit a lookup.
                 lod_min_clamp: 0.0,
                 lod_max_clamp: 100.0,
                 ..Default::default()
             })
         })
-        .map_err(|detail| texture_failure(name, "sampler", detail))?;
+        .map_err(|detail| texture_failure(texture_name, "sampler", detail))?;
 
         Ok(Self {
             texture,
@@ -207,10 +208,9 @@ impl RendererTexture {
 
     /// An offscreen colour target: written by one pass, read by the next.
     ///
-    /// The caller picks the format because a chain that ends in tonemapping
-    /// has to carry the range the scene produced until its last step. A
-    /// format that cannot hold that range clips the picture on the way
-    /// through.
+    /// The caller picks the format because the chain has to carry the range
+    /// the scene produced until its tonemapping step. A format that cannot
+    /// hold that range clips the picture on the way through.
     ///
     /// # Errors
     ///
@@ -218,7 +218,7 @@ impl RendererTexture {
     /// the driver refuses the texture or its sampler.
     pub fn new_render_target(
         device: &wgpu::Device,
-        label: &str,
+        target_label: &str,
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
@@ -232,9 +232,9 @@ impl RendererTexture {
         };
 
         // Step 2: Create the texture.
-        let texture = capturing_validation(device, || {
+        let texture = try_run_gpu_work_capturing_errors(device, || {
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
+                label: Some(target_label),
                 size,
                 mip_level_count: 1,
                 sample_count: 1,
@@ -243,10 +243,11 @@ impl RendererTexture {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         })
         .map_err(|detail| crate::error::RendererError::Other {
-            detail: format!("offscreen target `{label}` texture: {detail}"),
+            detail: format!("offscreen target `{target_label}` texture: {detail}"),
         })?;
 
         // Step 3: Create the view the passes bind.
@@ -255,9 +256,9 @@ impl RendererTexture {
         // Step 4: Create the sampler. A post pass samples the frame it is
         // handed at whatever uv its own shader asks for, and wrapping there
         // would fold the opposite edge of the picture back into it.
-        let sampler = capturing_validation(device, || {
+        let sampler = try_run_gpu_work_capturing_errors(device, || {
             device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some(label),
+                label: Some(target_label),
                 address_mode_u: wgpu::AddressMode::ClampToEdge,
                 address_mode_v: wgpu::AddressMode::ClampToEdge,
                 address_mode_w: wgpu::AddressMode::ClampToEdge,
@@ -268,7 +269,7 @@ impl RendererTexture {
             })
         })
         .map_err(|detail| crate::error::RendererError::Other {
-            detail: format!("offscreen target `{label}` sampler: {detail}"),
+            detail: format!("offscreen target `{target_label}` sampler: {detail}"),
         })?;
 
         Ok(Self {
@@ -292,7 +293,7 @@ impl RendererTexture {
     pub fn new_depth_texture(
         device: &wgpu::Device,
         surface_configuration: &wgpu::SurfaceConfiguration,
-        label: &str,
+        depth_texture_label: &str,
     ) -> Result<Self> {
         // Step 1: Match the surface's size, so the buffer follows the
         // swapchain through every resize.
@@ -303,9 +304,9 @@ impl RendererTexture {
         };
 
         // Step 2: Create the texture at the depth format.
-        let texture = capturing_validation(device, || {
+        let texture = try_run_gpu_work_capturing_errors(device, || {
             device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
+                label: Some(depth_texture_label),
                 size,
                 mip_level_count: 1,
                 sample_count: 1,
@@ -314,10 +315,11 @@ impl RendererTexture {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         })
         .map_err(|detail| crate::error::RendererError::Other {
-            detail: format!("depth texture `{label}`: {detail}"),
+            detail: format!("depth texture `{depth_texture_label}`: {detail}"),
         })?;
 
         // Step 3: Create the view a pass binds.
@@ -328,7 +330,7 @@ impl RendererTexture {
         // non-filtering sampler, so a comparison sampler could not bind. A
         // lookup reads the depth of the texel under the uv instead of blending
         // across a depth edge.
-        let sampler = capturing_validation(device, || {
+        let sampler = try_run_gpu_work_capturing_errors(device, || {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("depth_read_sampler"),
                 address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -343,7 +345,7 @@ impl RendererTexture {
             })
         })
         .map_err(|detail| crate::error::RendererError::Other {
-            detail: format!("depth texture `{label}` sampler: {detail}"),
+            detail: format!("depth texture `{depth_texture_label}` sampler: {detail}"),
         })?;
 
         Ok(Self {
@@ -361,11 +363,15 @@ impl RendererTexture {
 
 /// Turns a captured wgpu failure into an error naming the texture and the
 /// stage of its creation that failed.
-fn texture_failure(name: Option<&str>, stage: &str, detail: String) -> crate::error::RendererError {
+fn texture_failure(
+    texture_name: Option<&str>,
+    creation_stage: &str,
+    detail: String,
+) -> crate::error::RendererError {
     crate::error::RendererError::Other {
         detail: format!(
-            "texture `{}` failed at {stage}: {detail}",
-            name.unwrap_or("<unnamed>")
+            "texture `{}` failed at {creation_stage}: {detail}",
+            texture_name.unwrap_or("<unnamed>")
         ),
     }
 }

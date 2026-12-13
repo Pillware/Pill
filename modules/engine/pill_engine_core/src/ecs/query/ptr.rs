@@ -48,22 +48,21 @@ impl<T> SendPtr<T> {
     }
 }
 
-// SAFETY: `SendPtr<T>` owns only a raw `*const T`. Moving it to another
-// thread copies an address, so the move itself cannot cause a data race or
-// an aliasing violation.
+// SAFETY: `SendPtr<T>` holds only a raw `*const T`. Sending it to another
+// thread copies an address, which cannot cause a data race or an aliasing
+// violation on its own.
 //
-// The impl is bounded on `T: Send` instead of being left open to every `T`,
-// even though the wrapper never dereferences the pointer itself. The address
-// exists to be dereferenced on a worker thread, so an unbounded impl would
-// let `SendPtr<Rc<_>>` cross threads and leave nothing but an `unsafe` block
-// between that and a data race. The bound states the requirement where the
-// type system can check it.
+// The impl requires `T: Send` even though the wrapper never dereferences the
+// pointer itself. The address is meant to be dereferenced on a worker thread.
+// Without the bound, `SendPtr<Rc<_>>` could cross threads, and only an
+// `unsafe` block would stand between that and a data race. The bound states
+// the requirement where the compiler can check it.
 unsafe impl<T: Send> Send for SendPtr<T> {}
-// SAFETY: Sharing `&SendPtr<T>` only allows copying the stored address out;
-// the wrapper never dereferences the pointer, so nothing is aliased and no
-// data race can happen through the wrapper. The bound is `T: Sync` because
-// several threads read through the same address at once, which is exactly
-// what `Sync` promises is safe.
+// SAFETY: Sharing `&SendPtr<T>` lets another thread copy the stored address
+// out and nothing more. The wrapper never dereferences the pointer, so no
+// data race or aliasing violation can happen through the wrapper. The bound
+// is `T: Sync` because several threads may read through the same address at
+// the same time, and `Sync` is the promise that this is safe.
 unsafe impl<T: Sync> Sync for SendPtr<T> {}
 
 // =============================================================================
@@ -92,16 +91,18 @@ impl<T> SendPtrMut<T> {
     }
 }
 
-// SAFETY: `SendPtrMut<T>` owns only a raw `*mut T`, and moving it between
-// threads transfers an address; the wrapper itself never dereferences, so the
-// move introduces no data race. The `T: Send` bound has the same reason as on
-// `SendPtr`: the address exists to be dereferenced on another thread.
+// SAFETY: `SendPtrMut<T>` holds only a raw `*mut T`. Moving it between
+// threads transfers an address, and the wrapper itself never dereferences, so
+// the move introduces no data race. The `T: Send` bound has the same reason
+// as on `SendPtr`: the address is meant to be dereferenced on another thread.
 unsafe impl<T: Send> Send for SendPtrMut<T> {}
-// SAFETY: Sharing `&SendPtrMut<T>` only allows copying the stored `*mut T`
-// address. Dereferencing happens later inside `unsafe` blocks, which rely on
-// the disjoint-access guarantee that `SystemAccess::conflicts_with`
-// establishes, so no data race is reachable through the wrapper itself.
+// SAFETY: Sharing `&SendPtrMut<T>` lets another thread copy the stored
+// `*mut T` address and nothing more. Dereferencing happens later inside
+// `unsafe` blocks. Those rely on the disjoint access that
+// `SystemAccess::conflicts_with` checks when it builds a batch, so no data
+// race is reachable through the wrapper itself.
 //
-// The bound is `T: Send`, not `T: Sync`: the pointer grants exclusive access
-// to a row, which hands that row to another thread instead of sharing it.
+// The bound is `T: Send`, not `T: Sync`, because the pointer grants exclusive
+// access to a row. That hands the row to one other thread instead of letting
+// several threads share it.
 unsafe impl<T: Send> Sync for SendPtrMut<T> {}

@@ -1,4 +1,5 @@
-//! Integration tests for resources that keep one identity across artifacts.
+//! Integration tests for shared resources: one resource name, one value, seen
+//! from two separately compiled artifacts.
 //!
 //! # Responsibilities
 //!
@@ -8,22 +9,23 @@
 //!
 //! # Design
 //!
-//! One resource type compiled into two artifacts gets two `TypeId`s, and a
-//! single test binary cannot produce that. Two distinct Rust types that
-//! declare the same shared name stand in, because that is what the engine
-//! sees in the real case. As in the real case, they live in modules and keep
+//! One resource type compiled into two artifacts gets two `TypeId`s, and one
+//! test binary cannot produce that. So two distinct Rust types declare the
+//! same shared name and stand in for the two copies, which is what the engine
+//! sees in the real case. Like the real copies, they live in modules and keep
 //! the type's own name: `Settings` is `Settings` in whichever artifact
 //! compiled it, and only the module path differs.
 //!
 //! The cross-artifact behaviour itself is covered end to end by
 //! `devops/tests/test_shared_component_identity.py`. This file covers the
-//! scheduler at five levels: the pairwise answer (`conflicts_with`), the live
-//! sets that answer reads, the batching decision built on it
-//! (`SystemScheduler::ensure_execution_graph`), the rebuild a reload takes,
-//! and the running engine, where two systems batched together would trip the
-//! debug write lock.
+//! scheduler at five levels: the pairwise `conflicts_with` answer, the live
+//! sets that answer reads, the batches built from it
+//! (`SystemScheduler::ensure_execution_graph`), the graph a reload rebuilds,
+//! and the running engine, where two systems batched together would take the
+//! same debug write lock twice and fail.
 
-// Relayout and re-homing are development-only engine APIs.
+// Relayout and re-homing change a live resource, so they exist only in
+// development builds.
 #![cfg(feature = "development")]
 
 // External crates
@@ -49,8 +51,8 @@ pub mod artifact_a {
     }
 }
 
-/// The other artifact's copy: a different Rust type, hence a different
-/// `TypeId`, declaring the same shared name and the same layout.
+/// The other artifact's copy: a different Rust type, so a different
+/// `TypeId`, with the same shared name and the same layout.
 pub mod artifact_b {
     /// `demo::Settings` as the other artifact compiled it.
     #[derive(Debug)]
@@ -65,8 +67,8 @@ pub mod artifact_b {
 }
 
 /// A third artifact built against a *changed* definition: same name, same
-/// declared identity, wider fields. The name guard passes; the layout guard
-/// must not.
+/// declared identity, wider fields. The check on the type name accepts it;
+/// the check on the layout must refuse it.
 pub mod stale_artifact {
     /// `demo::Settings` as compiled by a binary rebuilt against a changed
     /// definition.
@@ -111,8 +113,8 @@ pub mod hashed_a {
     }
 }
 
-/// The other artifact's copy of `demo::Hashed`: the same name and the same
-/// `{u32}` shape, with a different declared schema hash.
+/// The other artifact's copy of `demo::Hashed`. It has the same name and the
+/// same `{u32}` shape, and declares a different schema hash.
 pub mod hashed_b {
     /// `demo::Hashed` as the other artifact compiled it.
     pub struct Hashed {
@@ -128,8 +130,8 @@ pub mod hashed_b {
     }
 }
 
-/// A Rust resource declaring the foreign slot's name at another shape, so its
-/// id collides with a value it cannot be read as.
+/// A Rust resource that declares the foreign slot's name but is wider, so it
+/// shares the id with a value it cannot be read as.
 pub mod identity_probe {
     /// `identity::Guarded`, declared wider than the foreign payload.
     #[derive(Debug)]
@@ -151,9 +153,9 @@ struct PlainCounter {
 }
 impl Resource for PlainCounter {}
 
-/// A relayout moves the resource's claim along with its factory, so the
-/// migrated layout can be declared again and the layout it came from is
-/// refused as stale.
+/// A relayout records the new shape as the resource's claim, so the migrated
+/// layout can be declared again and the layout it came from is refused as
+/// stale.
 #[test]
 fn a_relayout_moves_the_claim_to_the_migrated_layout() {
     let mut world = World::new();
@@ -178,8 +180,9 @@ fn a_relayout_moves_the_claim_to_the_migrated_layout() {
     ));
 }
 
-/// A refused removal is a no-op: the take is attempted before anything is
-/// torn down, and the box it hands back is put where it was.
+/// A refused removal changes nothing. The value is taken out of the store
+/// first and put straight back when the take fails, before any of its records
+/// are cleared.
 #[test]
 fn a_refused_removal_leaves_everything_in_place() {
     let mut world = World::new();
@@ -190,9 +193,9 @@ fn a_refused_removal_leaves_everything_in_place() {
         .insert_foreign_resource_bytes(id, &9_u32.to_ne_bytes())
         .expect("the payload matches the size");
 
-    // The probe declares `identity::Guarded` at eight bytes while the stored
-    // payload is four, so its take has to fail while the value and the claim
-    // stay untouched.
+    // The probe declares `identity::Guarded` at eight bytes, but the stored
+    // payload is four. Its take has to fail, and the value and the claim must
+    // stay as they were.
     let error = world
         .remove_resource::<identity_probe::Guarded>()
         .expect_err("a differently-shaped Rust type cannot take the value");
@@ -242,7 +245,8 @@ fn has_resource_reports_the_readable_shape_not_the_id() {
         "the holder accessor is what names the stored shape"
     );
 
-    // The readable copy still answers both questions the same way.
+    // The copy whose shape matches the stored value still answers both checks
+    // the same way.
     assert!(world.has_resource::<artifact_a::Settings>());
     assert!(world.get_resource::<artifact_a::Settings>().is_some());
 }
@@ -363,9 +367,8 @@ fn a_resource_can_be_removed_through_the_other_copy() {
 }
 
 /// A write through the other copy's tracked accessor reaches the one slot and
-/// is stamped with the world's change tick. The two copies share one tick
-/// column, so change detection has nothing to split along the artifact
-/// boundary.
+/// records the world's change tick on it. Both copies share one change record,
+/// so change detection has nothing to split between the two artifacts.
 #[test]
 fn a_tracked_write_through_one_copy_is_seen_by_the_other() {
     let mut world = World::new();
@@ -395,8 +398,8 @@ fn a_tracked_write_through_one_copy_is_seen_by_the_other() {
 // System parameters
 // =============================================================================
 
-/// `Res<T>` and `ResMut<T>` resolve a shared resource across copies, which is
-/// what a module's systems actually use.
+/// `Res<T>` and `ResMut<T>` find a shared resource through either copy, which
+/// is what a module's systems actually use.
 #[test]
 fn system_parameters_resolve_a_shared_resource_across_copies() {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -475,45 +478,46 @@ fn two_systems_writing_through_different_copies_conflict() {
 
     // Unrelated resources still do not conflict, so the check has not simply
     // become "everything conflicts".
-    let mut unrelated_access = SystemAccess::new();
-    unrelated_access.add_resource_write(ResourceId::of::<OtherCounter>());
-    assert!(!writer_a_access.conflicts_with(&unrelated_access));
+    let mut unrelated_writer_access = SystemAccess::new();
+    unrelated_writer_access.add_resource_write(ResourceId::of::<OtherCounter>());
+    assert!(!writer_a_access.conflicts_with(&unrelated_writer_access));
 }
 
 /// An access added after an earlier comparison is seen by the next one.
 ///
-/// `conflicts_with` reads the live access sets, so no cached snapshot can go
-/// stale behind them. A cached answer would put two writers of one resource in
-/// a parallel batch without any error: the sets would still be right, and only
-/// the cache would be wrong.
+/// `conflicts_with` reads the live access sets, so no stored answer can go out
+/// of date behind them. A stored answer would put two writers of one resource
+/// in a parallel batch without any error, because the sets would be right and
+/// only the stored answer would be wrong.
 #[test]
 fn a_resource_added_after_a_comparison_still_conflicts() {
-    let mut first_access = SystemAccess::new();
-    first_access.add_resource_write(ResourceId::of::<artifact_a::Settings>());
+    let mut writer_a_access = SystemAccess::new();
+    writer_a_access.add_resource_write(ResourceId::of::<artifact_a::Settings>());
 
-    let mut second_access = SystemAccess::new();
+    let mut writer_b_access = SystemAccess::new();
     assert!(
-        !first_access.conflicts_with(&second_access),
+        !writer_a_access.conflicts_with(&writer_b_access),
         "an empty access conflicts with nothing"
     );
 
-    // Mutated after the first comparison: the next one has to see it.
-    second_access.add_resource_write(ResourceId::of::<artifact_b::Settings>());
+    // The set is changed after the first comparison, and the next comparison
+    // has to see it.
+    writer_b_access.add_resource_write(ResourceId::of::<artifact_b::Settings>());
     assert!(
-        first_access.conflicts_with(&second_access),
+        writer_a_access.conflicts_with(&writer_b_access),
         "the sets are the source of truth, so the shared resource still conflicts"
     );
 }
 
 /// The batching decision itself, not just the pairwise answer it rests on:
 /// two systems that write one shared resource through different copies must
-/// land in different batches.
+/// end up in different batches.
 ///
-/// This is the path the engine takes - the access patterns go to
-/// `ensure_execution_graph`, which compares them pairwise - so the graph below
+/// This is the path the engine takes: the access patterns go to
+/// `ensure_execution_graph`, which compares them pairwise. So the graph below
 /// rests on the same comparison the pairwise test covers. The test also checks
-/// the third system's placement: one resource conflict must keep the two
-/// writers apart, not push every other system out of every batch.
+/// where the third system ends up: one resource conflict must keep the two
+/// writers apart, without pushing every other system out of every batch.
 #[test]
 fn two_systems_writing_one_shared_resource_are_never_batched_together() {
     let mut project_writer_access = SystemAccess::new();
@@ -534,14 +538,14 @@ fn two_systems_writing_one_shared_resource_are_never_batched_together() {
     scheduler.ensure_execution_graph(accesses.iter());
     let batches = scheduler.execution_graph();
 
-    let batch_of = |system_index: usize| {
+    let batch_index_of = |system_index: usize| {
         batches
             .iter()
             .position(|batch| batch.contains(&system_index))
     };
-    let project_batch_index = batch_of(0).expect("project writer scheduled");
-    let module_batch_index = batch_of(1).expect("module writer scheduled");
-    let unrelated_batch_index = batch_of(2).expect("unrelated writer scheduled");
+    let project_batch_index = batch_index_of(0).expect("project writer scheduled");
+    let module_batch_index = batch_index_of(1).expect("module writer scheduled");
+    let unrelated_batch_index = batch_index_of(2).expect("unrelated writer scheduled");
 
     assert_ne!(
         project_batch_index, module_batch_index,
@@ -554,10 +558,10 @@ fn two_systems_writing_one_shared_resource_are_never_batched_together() {
 }
 
 /// The path a reload takes: the graph is rebuilt from the systems that survive
-/// the swap rather than filtered in place.
+/// the swap, not filtered in place.
 ///
-/// A shared resource has to come out of that rebuild conflicting the way it
-/// went in. Otherwise the two writers would share a batch from the first frame
+/// A shared resource has to come out of that rebuild still in conflict with
+/// itself. Otherwise the two writers would share a batch from the first frame
 /// after the swap.
 #[test]
 fn a_shared_resource_still_conflicts_after_a_rebuild() {
@@ -567,8 +571,8 @@ fn a_shared_resource_still_conflicts_after_a_rebuild() {
     let mut module_writer_access = SystemAccess::new();
     module_writer_access.add_resource_write(ResourceId::of::<artifact_b::Settings>());
 
-    // Stands in for a generation the reload drops; the engine removes it from
-    // its system list and the survivors keep their order.
+    // Stands in for a generation the reload drops. The engine removes it from
+    // its system list, and the surviving systems keep their order.
     let doomed_access = SystemAccess::new();
     let accesses_with_doomed = vec![project_writer_access, module_writer_access, doomed_access];
     let mut scheduler = SystemScheduler::new();
@@ -581,49 +585,49 @@ fn a_shared_resource_still_conflicts_after_a_rebuild() {
         "the doomed system is scheduled before the reload"
     );
 
-    // What the engine does after `clear_systems_owned_by`: the list is shorter
-    // and the graph is derived again from the survivors.
+    // This is what the engine does after `clear_systems_owned_by`. The list is
+    // shorter, and the graph is built again from the survivors.
     let mut surviving_accesses = accesses_with_doomed;
     surviving_accesses.pop();
     scheduler.invalidate();
     scheduler.ensure_execution_graph(surviving_accesses.iter());
     let batches = scheduler.execution_graph();
 
-    let batch_of = |system_index: usize| {
+    let batch_index_of = |system_index: usize| {
         batches
             .iter()
             .position(|batch| batch.contains(&system_index))
     };
     assert!(
-        batch_of(2).is_none(),
+        batch_index_of(2).is_none(),
         "the dropped system is still scheduled: {batches:?}"
     );
-    let project_batch_index = batch_of(0).expect("the surviving writer is scheduled");
-    let module_batch_index = batch_of(1).expect("the surviving writer is scheduled");
+    let project_batch_index = batch_index_of(0).expect("the surviving writer is scheduled");
+    let module_batch_index = batch_index_of(1).expect("the surviving writer is scheduled");
     assert_ne!(
         project_batch_index, module_batch_index,
         "the shared conflict did not survive the rebuild: {batches:?}"
     );
 }
 
-/// The property through the path a system really takes: two systems whose
-/// parameters name one shared resource must never be running at the same time.
+/// The same property through the path a system really takes: two systems whose
+/// parameters name one shared resource must never run at the same time.
 ///
 /// Registration is what turns `ResMut<T>` into a resource id on the access
-/// pattern (`SystemParam::report_access`), so this covers the id the scheduler
-/// is really handed rather than one a test wrote down. The overlap counter
-/// makes a parallel batch visible on its own. `ResMut::new` also takes a debug
-/// write lock, but that exists only in debug builds, so in a release build the
-/// sleep in each system and the counter are what catch an overlap.
+/// pattern (`SystemParam::report_access`). So this covers the id the scheduler
+/// is really handed, not one the test wrote down. The overlap counter makes a
+/// parallel batch visible by itself. `ResMut::new` also takes a debug write
+/// lock, but only in debug builds, so in a release build the sleep in each
+/// system and the counter are what catch an overlap.
 #[test]
 fn two_systems_writing_one_shared_resource_never_overlap() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
-    // Both writers do the same work with their own copy of the type: they note
-    // that they are running, hold long enough that a parallel batch cannot
-    // hide, write through the one shared slot, and clear the note.
+    // Both writers do the same work with their own copy of the type. Each notes
+    // that it is running, waits long enough that a parallel batch cannot hide,
+    // writes through the one shared slot, and clears the note.
     macro_rules! writer {
         ($resource:ty, $inside_count:expr, $overlap_count:expr) => {{
             let inside_count = Arc::clone(&$inside_count);
@@ -722,8 +726,8 @@ fn two_types_claiming_one_shared_name_are_reported() {
 
 /// One shared name with two different layouts is reported rather than bound.
 ///
-/// The type name matches here - both are `Settings` - so the name guard lets
-/// it through and the layout guard is what has to catch it. That is the
+/// The type name matches here, because both are `Settings`, so the name check
+/// accepts it and the layout check is what has to catch it. This is the
 /// stale-artifact case: one binary rebuilt against a changed definition.
 #[test]
 fn a_disagreeing_layout_under_one_shared_name_is_reported() {
@@ -771,13 +775,13 @@ fn inserting_also_runs_the_name_guard() {
 
 /// A refused claim must not touch what is stored.
 ///
-/// The generation that made the claim is already failing, because the drain
-/// after `init` reports the recorded error as a failed init. The only open
-/// question is whether the live value survives it. `UnrelatedSettings` agrees
-/// with `artifact_a::Settings` on size and alignment, so a reader would take
-/// the wrong bytes without noticing, and the size check `holds` runs cannot
-/// tell the two apart. The name guard is the one that can, and it has just
-/// refused the claim.
+/// The generation that made the claim has already failed, because the recorded
+/// error is read once more after `init` and turns the whole entry into a failed
+/// init. The only open question is whether the live value survives it.
+/// `UnrelatedSettings` agrees with `artifact_a::Settings` on size and
+/// alignment, so a reader would take the wrong bytes without noticing, and the
+/// size check `holds` runs cannot tell the two apart. The name check is the one
+/// that can, and it has just refused the claim.
 #[test]
 fn a_refused_claim_leaves_the_stored_value_alone() {
     let mut world = World::new();
@@ -793,7 +797,7 @@ fn a_refused_claim_leaves_the_stored_value_alone() {
     assert_eq!(
         world
             .get_resource::<artifact_a::Settings>()
-            .map(|it| it.value),
+            .map(|settings| settings.value),
         Some(1),
         "the refused generation's bytes must not reach the stored value"
     );
@@ -802,12 +806,12 @@ fn a_refused_claim_leaves_the_stored_value_alone() {
 /// The same store, taken through the sequence a reload rolls back through.
 ///
 /// The failed generation inserts under a shared name whose layout it disagrees
-/// with, the rollback generation declares the resource again, and the
-/// transaction re-homes what survived. Nothing on that path puts the earlier
-/// value back - the rollback only declares the resource. So if a refused
-/// insert were stored, the box would hold the failed shape under the rollback
-/// type's table: claimed, registered, and unreadable, with a drop function
-/// that no longer matches the allocation it is about to run over.
+/// with, the rollback generation declares the resource again, and the reload
+/// points what survived at the newest image. Nothing on that path puts the
+/// earlier value back, because the rollback only declares the resource. So if a
+/// refused insert were stored, the slot would hold the failed shape under the
+/// rollback type's table: claimed, registered and unreadable, with a drop
+/// function that no longer matches the bytes it runs over.
 #[test]
 fn a_refused_insert_does_not_survive_a_rolled_back_reload() {
     let mut world = World::new();
@@ -825,8 +829,8 @@ fn a_refused_insert_does_not_survive_a_rolled_back_reload() {
         "the layout guard has to fire"
     );
 
-    // Step 3: what the transaction does next - the failed generation is
-    // discarded, the previous one initializes again, every surviving value is
+    // Step 3: what the reload does next. The failed generation is discarded,
+    // the previous one initializes again, and every surviving value is
     // re-homed.
     world.register_resource::<artifact_a::Settings>();
     world.rehome_resources();
@@ -834,7 +838,7 @@ fn a_refused_insert_does_not_survive_a_rolled_back_reload() {
     assert_eq!(
         world
             .get_resource::<artifact_a::Settings>()
-            .map(|it| it.value),
+            .map(|settings| settings.value),
         Some(7),
         "the value has to survive a rolled-back reload"
     );

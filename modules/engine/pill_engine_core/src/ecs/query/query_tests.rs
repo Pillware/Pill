@@ -22,9 +22,9 @@
 //!
 //! The filter tests work at two levels: the archetype level ([`With`],
 //! [`Without`], [`Or`]) and the row level ([`Added`], [`Changed`]). Some of
-//! them combine nested and mixed filters, and check that [`Or`] stops at the
-//! first branch that matches. The target-tuple tests cover the aliasing check,
-//! which refuses a target that reads and writes the same component.
+//! them combine nested and mixed filters. The target-tuple tests cover the
+//! aliasing check, which refuses a target that reads and writes the same
+//! component.
 
 // External crates
 use pill_core::rayon;
@@ -41,9 +41,8 @@ use crate::world::World;
 // =============================================================================
 
 /// A query whose target component was never registered matches nothing and
-/// does not panic. The unknown id stays in the query's component mask (the
-/// set of components it requires) instead of being dropped, because a dropped
-/// id would make "not registered" mean "matches everything".
+/// does not panic. The query records the unknown id instead of dropping it:
+/// with no requirement left, the target mask would match every archetype.
 #[test]
 fn query_before_registration_matches_nothing() {
     let mut world = World::new();
@@ -51,7 +50,7 @@ fn query_before_registration_matches_nothing() {
     let mut query = Query::<&Position>::new(&mut world);
     assert_eq!(query.iter_mut().count(), 0);
 
-    // The mutable query type (`&mut Position`) takes the same path.
+    // The mutable target (`&mut Position`) goes through the same path.
     let mut query = Query::<&mut Position>::new(&mut world);
     assert_eq!(query.iter_mut().count(), 0);
 }
@@ -76,7 +75,8 @@ fn an_unregistered_with_filter_matches_nothing() {
         "an unregistered With<T> cannot match"
     );
 
-    // Once the component is registered, the filter matches what the world holds.
+    // Once the component is registered, the filter matches the archetypes the
+    // world actually holds.
     world.register_component::<Health>();
     let mut query = Query::<(Entity,), With<Health>>::new(&mut world);
     assert_eq!(query.iter_mut().count(), 0, "the entity does not carry it");
@@ -375,12 +375,12 @@ fn an_explicit_batch_size_controls_the_slices() {
     let batch_stats = batch_stats.unwrap();
     assert_eq!(batch_stats.total_entities, entity_count);
 
-    // Every slice is exactly `batch_size` long, and the slices sit next to
-    // each other in one group per thread. So each group processed
+    // Every slice is exactly `batch_size` rows long, and the slices are handed
+    // to one group per pool thread. A group's rows are therefore
     // `batch_size × (its slice count)`: `base_slice_count` slices each, plus
-    // one more in the first `extra_group_count` groups. With the default
-    // span of 256..4096, a batch size that was ignored would break both
-    // equalities.
+    // one extra slice in the first `extra_group_count` groups. If the batch
+    // size were ignored, the slice size would come from the default 256..4096
+    // range and both equalities would fail.
     let slice_count = entity_count / batch_size;
     let base_slice_count = slice_count / thread_count;
     let extra_group_count = slice_count % thread_count;
@@ -1401,10 +1401,10 @@ fn an_and_of_two_ors_requires_both() {
     assert_eq!(matched_entities, expected);
 }
 
-/// Verifies that a single-element filter tuple works identically to the bare filter.
+/// Verifies that a single-element filter tuple still filters its rows.
 #[test]
 fn a_one_element_filter_tuple_still_filters() {
-    // (With<A>,): a one-element filter tuple should behave like With<A> alone.
+    // (With<A>,): a one-element filter tuple must still apply the With<A> rule.
     let mut world = setup_world();
     let position_entity = world
         .create_entity()
@@ -1541,11 +1541,11 @@ fn a_stale_shared_reader_is_refused() {
 
     let mut current_query = Query::<&CurrentPoint>::new(&mut world);
     assert_eq!(current_query.stale_shared_component(), None);
-    let row_values: Vec<(f32, f32)> = current_query
+    let point_coordinates: Vec<(f32, f32)> = current_query
         .iter_mut()
         .map(|point| (point.x, point.y))
         .collect();
-    assert_eq!(row_values, [(1.0, 2.0)]);
+    assert_eq!(point_coordinates, [(1.0, 2.0)]);
 }
 
 /// A reader declaring no layout uses the size-and-alignment check alone, so it

@@ -5,22 +5,35 @@
 //! - Define [`Instant`], the engine's monotonic timestamp, with the subset of
 //!   the `std::time::Instant` API the engine uses.
 //! - Provide [`unix_time`], the wall-clock time since the Unix epoch.
+//! - Provide [`wall_clock`], the wall-clock time carrying the offset a log
+//!   line shows.
 //!
-//! On native both come from `std::time`. The `std` versions panic on
-//! `wasm32-unknown-unknown`, so there both come from `web-time`, which reads
-//! `performance.now()` and `Date.now()`.
+//! # Design
+//!
+//! On native the clock values come from `std::time`. On
+//! `wasm32-unknown-unknown` those `std` versions panic, so that target uses
+//! `web-time` instead, which reads `performance.now()` and `Date.now()`.
+//!
+//! The embedded device target has no time-zone database, so [`wall_clock`] returns
+//! UTC there. On every other target it returns the machine's local time.
 //!
 //! [`Instant`] is a newtype, not a re-export. Clippy's `disallowed-types` lint
-//! matches the type behind a name, so a re-export would still be
-//! `std::time::Instant` and every use through it would be reported.
+//! looks through the name to the type behind it, so a re-export would still be
+//! `std::time::Instant` and every use through it would still be reported.
 
 // Standard library
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::time::Duration;
 
-// The engine's monotonic clock type: `std` on native, `web-time` on the web.
-// Code elsewhere uses `Instant` rather than naming `std::time::Instant`, which
-// the workspace lint bans.
+// =============================================================================
+// Types
+// =============================================================================
+
+// The engine's monotonic clock type. On native it is `std::time::Instant`, and
+// on the web it is `web_time::Instant`, because the `std` type panics on
+// `wasm32-unknown-unknown`.
+// Code elsewhere names the `Instant` newtype instead of `std::time::Instant`,
+// which the workspace lint bans.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::disallowed_types)]
 type PlatformInstant = std::time::Instant;
@@ -46,12 +59,12 @@ impl Instant {
         self.0.elapsed()
     }
 
-    /// The time from `earlier` to this instant, zero if `earlier` is later.
+    /// The time from `earlier` to this instant, or zero if `earlier` is later.
     ///
-    /// It saturates: a reversed pair gives zero instead of a panic, the same
-    /// as [`std::time::Instant::duration_since`]. This and
-    /// [`saturating_duration_since`] do the same thing; prefer this one in new
-    /// code.
+    /// It never panics. A reversed pair gives zero, the same as
+    /// [`std::time::Instant::duration_since`]. This method and
+    /// [`saturating_duration_since`] do the same thing, so prefer this one in
+    /// new code.
     ///
     /// [`saturating_duration_since`]: Instant::saturating_duration_since
     pub fn duration_since(&self, earlier: Instant) -> Duration {
@@ -118,10 +131,15 @@ impl Sub<Instant> for Instant {
     }
 }
 
-/// The wall-clock time since the Unix epoch, zero if the clock is set before it.
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// The wall-clock time since the Unix epoch, or zero if the clock is set
+/// before it.
 ///
-/// Use it for a time a person reads, such as a calendar date; use [`Instant`]
-/// to measure elapsed time.
+/// Use it for a time a person reads, such as a calendar date. To measure
+/// elapsed time, use [`Instant`] instead.
 pub fn unix_time() -> Duration {
     #[cfg(not(target_arch = "wasm32"))]
     let elapsed_since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -129,6 +147,23 @@ pub fn unix_time() -> Duration {
     let elapsed_since_epoch = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH);
     elapsed_since_epoch.unwrap_or_default()
 }
+
+/// The current wall-clock time, with its time-zone offset attached.
+///
+/// Use it for a timestamp a person reads, such as the start of a log line. The
+/// offset is part of the value, so a caller formats it the same way on every
+/// target.
+pub fn wall_clock() -> chrono::DateTime<chrono::FixedOffset> {
+    #[cfg(not(target_os = "espidf"))]
+    let now = chrono::Local::now().fixed_offset();
+    #[cfg(target_os = "espidf")]
+    let now = chrono::Utc::now().fixed_offset();
+    now
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
 
 #[cfg(test)]
 mod tests {

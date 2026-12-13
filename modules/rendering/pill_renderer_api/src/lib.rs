@@ -1,77 +1,94 @@
-//! The renderer contract: what the host hands any renderer and what every
-//! renderer hands back, with no graphics library behind it.
+//! The renderer contract: what a frontend passes to a renderer and what a
+//! renderer reports back, with no graphics library behind it.
 //!
 //! # Responsibilities
 //!
 //! - Define the backend contract a frontend drives ([`PillRenderer`]) and the
 //!   values it reports ([`FrameOutcome`], [`RenderCapabilities`],
-//!   [`RenderMetrics`]), plus the failures a renderer raises
-//!   ([`RendererError`]).
-//! - Define the frame a renderer draws ([`RenderFrame`]) and the vocabulary
-//!   it is written in: pass kinds and targets, cull modes, material
-//!   parameters.
+//!   [`RenderMetrics`]).
+//! - Define the failures a renderer raises ([`RendererError`]).
+//! - Define the frame a renderer draws ([`RenderFrame`]) and the settings a
+//!   pass carries: pass kinds and targets, cull modes, material parameters.
 //! - Define the camera component the frame embeds and the viewport rectangle
 //!   a frontend points a renderer at, and register the components through
 //!   [`register_contract_components`].
-//! - Carry a window ([`RawWindowData`]), a surface set ([`SurfaceId`],
-//!   [`SurfaceCameras`]) and the scene grid ([`editor::SceneGrid`], the frame's
-//!   cell size) as plain data.
+//! - Carry a window's handles ([`RawWindowData`]), surface identities and
+//!   camera bindings ([`SurfaceId`], [`SurfaceCameras`]), and the editor's
+//!   grid switch and spacing ([`editor::SceneGrid`]) as plain data.
 //! - Carry debug drawing between the world and any renderer ([`DebugDraw`]).
-//! - Carry the editor's own inputs - its viewports and grid, the selection it
-//!   outlines, picking and previews - between an editor and any renderer, inside
-//!   [`editor`].
+//! - Define where a processor renderer's frames go when no window shows them
+//!   ([`DisplayOutput`], held by the [`DisplayOutputSlot`] resource).
+//! - Carry the editor's own inputs between an editor and any renderer, inside
+//!   [`editor`]: its views and grid, the selection it outlines, picking,
+//!   snapshots and previews.
 //!
 //! # Design
 //!
 //! This crate never depends on wgpu or winit and holds nothing specific to one
-//! renderer. A renderer comes as a data crate (assets, its own components,
-//! pipelines, shaders) plus a GPU module, and both build on this contract. The
-//! host links this crate in every posture, so a change here needs a host
-//! restart. The types stay small and hold plain data.
+//! renderer. A renderer is a data crate (its assets, components and pipeline
+//! choice) plus a GPU module that holds the pipelines and shaders; both build
+//! on this contract. The host links this crate in every posture, so changing
+//! it means restarting the host. No type here names a GPU handle: a renderer's
+//! own crate owns those.
 
-/// The renderer contract a frontend drives, plus a headless stub.
+/// The trait a frontend drives ([`PillRenderer`]), the values it reports and
+/// the frame it gets back, plus a headless stub.
 pub mod api;
 
-/// The contract's camera component and viewport rectangle, and
+/// The contract's camera component, its viewport rectangle, and
 /// [`register_contract_components`].
 pub mod components;
 
-/// Debug drawing: lines, shapes, labels and gizmo handles a system asks a
+/// Debug drawing: lines, shapes, labels and the gizmo handles a system asks a
 /// renderer to draw.
 pub mod debug_draw;
 
-/// What exists because an editor asks for it: its own views and grid, the
-/// selection it outlines, picking and asset previews.
+/// Where a processor renderer's frames go when no window shows them.
+pub mod display_output;
+
+/// The editor's own inputs: its views and grid, the selection it outlines,
+/// picking, snapshots and asset previews.
 pub mod editor;
 
 /// Renderer failures, the [`error::Result`] alias and the
-/// [`error::ErrorContext`] helper.
+/// [`error::ErrorContext`] trait.
 pub mod error;
 
-/// The frame a renderer draws: instances, resolved passes, the surfaces'
-/// cameras and the clock.
+/// The frame a renderer draws: its instances, resolved passes, the camera of
+/// each surface and the clock.
 pub mod frame;
 
-/// Component gizmos: what a component declares about its own drawing, the
-/// registry an editor reads, and the pass that runs them.
+/// Component gizmos: what a component declares about how its own gizmo is
+/// drawn, the registry an editor reads, and the pass that runs them.
 pub mod gizmos;
 
-/// A window's platform handles as plain data, for attaching a renderer to it.
+/// The lights a frame is drawn with, in the layout every lit shader reads.
+pub mod lights;
+
+/// The roles a rendering provider can fill, what a provider declares, the
+/// gates it passes through and the report it leaves behind.
+pub mod providers;
+
+/// A window's platform handles as plain data, so a renderer can create a
+/// surface on a window another crate owns.
 pub mod raw_window;
 
-/// Several surfaces per renderer: identities, presentation, camera bindings.
-pub mod surface;
+/// Whether the game asks for the frame's reflections to be traced with
+/// hardware ray tracing.
+pub mod reflections;
 
-/// Whether the frame's shadows are traced with hardware ray tracing.
+/// Whether the game asks for the frame's shadows to be traced with hardware
+/// ray tracing.
 pub mod shadows;
 
-/// Whether the frame's reflections are traced with hardware ray tracing.
-pub mod reflections;
+/// The surfaces one renderer draws into, how each presents, and the camera
+/// each draws through.
+pub mod surface;
 
 // Current crate
 pub use api::{
-    AttachFuture, FrameOutcome, HeadlessRenderer, PanelFrame, PillRenderer, RenderCapabilities,
-    RenderMetrics,
+    AttachFuture, DisplayFrame, FrameOutcome, HeadlessRenderer, PillRenderer, PixelByteOrder,
+    RenderCapabilities, RenderMetrics, RENDER_SECTION_LIMIT,
 };
 pub use components::*;
 pub use debug_draw::{
@@ -79,15 +96,22 @@ pub use debug_draw::{
     DebugStyle, GizmoLine, GizmoPoint, GizmoPointShape, GizmoTriangle, HiddenLook, LabelAlign,
     LabelAnchor,
 };
+pub use display_output::{DisplayOutput, DisplayOutputSlot, FrameHandover, StripHandover};
 pub use error::RendererError;
 pub use frame::{
-    AppendPass, AssetKey, ChainSource, CullMode, MaterialParameter, PassKind, PassSettings,
-    PassSurfaces, PassTarget, RenderFrame, RenderInstance, ResolvedPass, DEPTH_INPUT,
+    AppendPass, AssetKey, ChainSource, CullMode, FogView, MaterialParameter, PassKind,
+    PassSettings, PassSurfaces, PassTarget, RenderFrame, RenderInstance, ResolvedPass, SkyView,
+    DEFAULT_BACKGROUND, DEPTH_INPUT,
 };
 pub use gizmos::{
     GizmoContext, GizmoDeclaration, GizmoDraw, GizmoDrawEntry, GizmoDrawing, GizmoEntry,
     GizmoFrame, GizmoOverrideDeclaration, GizmoOverrideEntry, GizmoOverrideMode, GizmoRegistry,
     GizmoSelection, GizmoVisibility, GizmoWhen,
+};
+pub use lights::{DirectionalLightBlock, LightBlock, DIRECTIONAL_LIGHT_CAPACITY};
+pub use providers::{
+    ProviderBackend, ProviderDecision, ProviderDeclaration, ProviderGate, ProviderGranularity,
+    ProviderReport, ProviderReportRow, ProviderToggles, Role, RoleStandIn,
 };
 pub use raw_window::{RawWindowData, RawWindowKind};
 pub use reflections::RayTracedReflections;
@@ -106,16 +130,15 @@ mod tests {
     use super::*;
     use pill_engine::Resource;
 
-    /// Every resource the contract defines pins its shared name exactly.
+    /// Pins the shared name of each resource asserted below.
     ///
-    /// The names are identities, not paths: the host and a renderer module
-    /// resolve the same resource by them across the artifact boundary, so a
-    /// "corrected" path would silently register a second resource and leave
-    /// the first stale. A resource that was published under another name
-    /// declares that name as a former one, which is how a stored document
-    /// written then still reads.
+    /// A shared name is an identity, not a path. The host and a renderer
+    /// module find the same resource by it across the artifact boundary, so a
+    /// "corrected" name would register a second resource and leave the first
+    /// one stale. A resource can also list the names it was stored under
+    /// before, so a snapshot saved under an older name still finds its value.
     #[test]
-    fn every_contract_resource_pins_its_shared_name() {
+    fn contract_resources_pin_their_shared_names() {
         assert_eq!(
             RenderFrame::shared_name(),
             Some("pill_rendering::RenderFrame")
@@ -153,6 +176,14 @@ mod tests {
             Some("pill_renderer_api::PreviewGeneration")
         );
         assert_eq!(
+            editor::SnapshotRequests::shared_name(),
+            Some("pill_renderer_api::SnapshotRequests")
+        );
+        assert_eq!(
+            editor::SnapshotResults::shared_name(),
+            Some("pill_renderer_api::SnapshotResults")
+        );
+        assert_eq!(
             editor::DefaultShader::shared_name(),
             Some("pill_renderer_api::DefaultShader")
         );
@@ -167,6 +198,10 @@ mod tests {
         assert_eq!(
             GizmoSelection::shared_name(),
             Some("pill_renderer_api::GizmoSelection")
+        );
+        assert_eq!(
+            DisplayOutputSlot::shared_name(),
+            Some("pill_renderer_api::DisplayOutputSlot")
         );
     }
 }

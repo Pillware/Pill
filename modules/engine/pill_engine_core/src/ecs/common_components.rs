@@ -21,10 +21,10 @@
 //! checks. A `TypeId` would not work for this, because it is computed per
 //! compilation unit; [`TransformComponent`] declares a shared name instead, so
 //! every binary that registers it resolves to the same column. The component is
-//! declared by hand rather than with `#[derive(PillComponent)]`, whose
-//! inventory entry would make every artifact that links the engine register the
-//! component - and add it to that artifact's persistable-schema fingerprint -
-//! whether the artifact used it or not.
+//! written out rather than derived with `#[derive(PillComponent)]`. That
+//! derive's inventory entry would make every artifact that links the engine
+//! register the component, whether the artifact used it or not, and add it to
+//! that artifact's persistable-schema fingerprint.
 
 // External crates
 // The derive macro for the field layout: the layout half of `PillComponent`,
@@ -42,12 +42,12 @@ use crate::world::World;
 
 /// The shared name [`TransformComponent`] registers under.
 ///
-/// Every renderer and every project reads the transform, so it is named after
-/// the engine rather than after the renderer family it used to live in. The
-/// name it was pinned to before (the renderer family's) is declared as a
-/// former name, so a scene written then still finds this component; changing
-/// the name again is the same trade: a new name registers a different
-/// component, and only a declared former name keeps old files readable.
+/// Every renderer and every project reads the transform, so the name belongs
+/// to the engine rather than to one renderer family. The renderer family's
+/// name is declared below as a former name, so a scene written under it still
+/// finds this component. A further rename makes the same trade, because a new
+/// name registers a different component and only a declared former name keeps
+/// older files readable.
 pub const TRANSFORM_SHARED_NAME: &str = "pill_engine::TransformComponent";
 
 /// The names [`TransformComponent`] was stored under before
@@ -85,8 +85,9 @@ impl Component for TransformComponent {
     fn shared_identity() -> Option<u128> {
         // A `const`, as the derive emits it, so the name is hashed at compile
         // time rather than on every `ComponentId::of` call.
-        const IDENTITY: u128 = crate::component::shared_component_identity(TRANSFORM_SHARED_NAME);
-        Some(IDENTITY)
+        const SHARED_IDENTITY: u128 =
+            crate::component::shared_component_identity(TRANSFORM_SHARED_NAME);
+        Some(SHARED_IDENTITY)
     }
 
     fn declared_schema_hash() -> Option<u64> {
@@ -122,11 +123,10 @@ pub const ROTATION_IDENTITY_EPSILON: f32 = 1.0e-8;
 /// states, so systems, projects and the renderer share it and its tolerance
 /// instead of each writing its own.
 pub fn rotation_or_identity(rotation: [f32; 4]) -> [f32; 4] {
-    let length_squared: f32 = rotation.iter().map(|value| value * value).sum();
-    if rotation.iter().all(|value| value.is_finite()) && length_squared > ROTATION_IDENTITY_EPSILON
-    {
+    let length_squared: f32 = rotation.iter().map(|part| part * part).sum();
+    if rotation.iter().all(|part| part.is_finite()) && length_squared > ROTATION_IDENTITY_EPSILON {
         let inverse_length = length_squared.sqrt().recip();
-        rotation.map(|value| value * inverse_length)
+        rotation.map(|part| part * inverse_length)
     } else {
         [0.0, 0.0, 0.0, 1.0]
     }
@@ -169,9 +169,11 @@ mod tests {
         let mut world = World::new();
         register_transform_component(&mut world);
 
-        let transform = crate::component::ComponentId::of::<TransformComponent>();
+        let transform_component_id = crate::component::ComponentId::of::<TransformComponent>();
         assert_eq!(
-            world.component_field_layout(transform).map(<[_]>::len),
+            world
+                .component_field_layout(transform_component_id)
+                .map(<[_]>::len),
             Some(3)
         );
     }
@@ -189,9 +191,10 @@ mod tests {
         );
     }
 
-    /// The transform's pinned string is its identity across binaries, so the
-    /// test holds the name in place - and holds the name it had before as a
-    /// declared former name, which is what keeps a scene written then readable.
+    /// The pinned string is the transform's identity across binaries, so the
+    /// test holds the name in place. It also pins the renderer family's name as
+    /// a declared former name, which is what keeps a scene written under it
+    /// readable.
     #[test]
     fn the_transform_keeps_its_pinned_shared_name() {
         assert_eq!(
@@ -217,9 +220,11 @@ mod tests {
         let mut world = World::new();
         register_transform_component(&mut world);
 
-        let transform = crate::component::ComponentId::of::<TransformComponent>();
+        let transform_component_id = crate::component::ComponentId::of::<TransformComponent>();
         assert_eq!(
-            world.component_field_layout(transform).map(<[_]>::len),
+            world
+                .component_field_layout(transform_component_id)
+                .map(<[_]>::len),
             Some(3)
         );
         assert!(
@@ -236,8 +241,8 @@ mod tests {
     #[test]
     fn the_transform_layout_matches_its_struct() {
         let fields = TransformComponent::FIELD_LAYOUT;
-        let names: Vec<&str> = fields.iter().map(|field| field.name).collect();
-        assert_eq!(names, ["translation", "rotation", "scale"]);
+        let field_names: Vec<&str> = fields.iter().map(|field| field.name).collect();
+        assert_eq!(field_names, ["translation", "rotation", "scale"]);
         assert_eq!(
             fields.iter().map(|field| field.size).sum::<usize>(),
             std::mem::size_of::<TransformComponent>()

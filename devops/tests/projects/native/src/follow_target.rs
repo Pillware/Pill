@@ -8,9 +8,9 @@
 //! - Draw the reference as a line, as the component's own gizmo, so the
 //!   editor's gizmo pass has a subject in this project.
 //!
-//! The component exists as the editor's test subject for entity references
-//! (W-0048 Stage 6): it is the only field in the example that holds an
-//! `Entity`, so a picture of the Inspector shows what a reference row draws.
+//! The component exists as the editor's test subject for entity references:
+//! it is the only field in the example that holds an `Entity`, so a picture of
+//! the Inspector shows what a reference row draws.
 
 use pill_engine::*;
 use pill_rendering::{GizmoContext, GizmoDraw, TransformComponent};

@@ -19,7 +19,7 @@
 //! artifact declares, and where a function's address is in this artifact.
 //! Each DLL's copy of this crate therefore reads only that DLL's own
 //! declarations. The core never reads a registry and never depends on this
-//! crate; code here passes the core what it needs from one.
+//! crate; code here passes the core what it needs from one registry.
 
 // Makes `::pill_engine::...` resolve inside this crate. The derive and
 // attribute macros expand to that path form.
@@ -28,7 +28,8 @@ extern crate self as pill_engine;
 /// Everything in the engine core, re-exported under this crate's paths.
 pub use pill_engine_core::*;
 
-/// Per-DLL component, value-type, method, accessor and export registries.
+/// The registries for components, value types, mirrored methods, field
+/// accessors and named exports, one copy per DLL.
 pub mod component_registry;
 
 /// The systems, resources and asset types an artifact declares, registered

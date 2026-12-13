@@ -9,17 +9,13 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 glam = "0.33"
 pill_engine = { path = "../../../../modules/engine/pill_engine" }
-# The master renderer's data only - components, assets, pipelines. The GPU
-# renderer is the host's; a project that linked it would carry wgpu in its own
-# DLL. `default-features = false`, as for every extension, keeps its module
-# exports out of this project's DLL.
+# Renderer data only (components, assets, pipelines); the GPU renderer is the host's.
+# `default-features = false` keeps its module exports out of this project's DLL.
 pill_rendering = { path = "../../../../modules/extensions/rendering/pill_rendering_core/modules/runtime/data", default-features = false }
-# The component gizmos this project declares draw through the renderer
-# contract.
+# The component gizmos this project declares draw through this crate.
 pill_renderer_api = { path = "../../../../modules/rendering/pill_renderer_api" }
-# The game's UI layer: the egui context, the theme resource and the frame slot
-# the renderer draws through. `install_with_theme` is what logs the theme the
-# UI suites match on.
+# In-game UI: the egui context, the theme resource and the frame slot the renderer draws
+# through. `install_with_theme` is what logs the theme the UI suites match on.
 pill_project_ui = { path = "../../../../modules/ui/pill_project_ui" }
 serde = { version = "1", features = ["derive"] }
 

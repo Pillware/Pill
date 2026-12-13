@@ -1,4 +1,5 @@
-//! Cooks a crate's shader directory by convention.
+//! Cooks the shaders under a root, deciding by a fixed convention which
+//! directories hold sources and which hold headers.
 //!
 //! # Responsibilities
 //!
@@ -22,8 +23,9 @@
 //! - A directory named `include` holds headers. Every one in the tree is on
 //!   every source's include path, in sorted path order.
 //! - Any other directory that directly holds `.hlsl` files is a source
-//!   directory. Its sources are cooked to `.wgsl` next to them, and the stage
-//!   comes from the file name (see [`HlslToWgsl`]).
+//!   directory. Its sources are cooked next to them (`.wgsl`, or `.spv` for
+//!   the ray tracing and compute stages), and the stage comes from the file
+//!   name (see [`HlslToWgsl`] and [`HlslToSpirv`]).
 //! - In any other directory, only subdirectories matter: nothing it holds is
 //!   cooked.
 
@@ -103,19 +105,20 @@ pub fn shader_tree_layout(root: &Path) -> Result<ShaderTreeLayout, CookError> {
     Ok(layout)
 }
 
-/// Cooks every stale stage source under `root`, a crate's `shaders/`
-/// directory.
+/// Cooks every stale stage source under `root`, the resource root a crate
+/// keeps its shaders in.
 ///
-/// A source is stale when its `.wgsl` output is missing, or older than the
-/// source, or older than any header. So a header edit re-cooks every source
-/// that could include it, and a tree nobody edited cooks nothing.
+/// A source is stale when its output (`.wgsl`, or `.spv` for the ray tracing
+/// and compute stages) is missing, or older than the source, or older than
+/// any header. So a header edit re-cooks every source that could include it,
+/// and a tree nobody edited cooks nothing.
 ///
 /// # Errors
 ///
-/// Returns the first [`CookError`]: a source `slangc` rejects, a missing
-/// `slangc`, or an I/O failure. Outputs cooked before the failure stay in
-/// place, so a caller that keeps the previous shaders on failure still finds
-/// them on disk.
+/// Returns the first [`CookError`]: a source name no rule claims, a source
+/// `slangc` rejects, a missing `slangc`, or an I/O failure. Outputs cooked
+/// before the failure stay in place, so a caller that keeps the previous
+/// shaders on failure still finds them on disk.
 pub fn cook_shader_tree(root: &Path) -> Result<ShaderTreeReport, CookError> {
     cook_shader_tree_with_include_directories(root, &[])
 }
@@ -123,19 +126,19 @@ pub fn cook_shader_tree(root: &Path) -> Result<ShaderTreeReport, CookError> {
 /// Cooks every stale stage source under `root`, searching
 /// `extra_include_directories` for the headers they include.
 ///
-/// This is how a project's tree reaches a header a module ships: the caller
+/// This is how a project's shader reaches a header a module ships. The caller
 /// passes the `include` directories of the loaded modules' shader trees, so a
-/// project shader can include a header a module ships by its name. The
-/// extra directories are searched after the tree's own, in the order given, so
-/// a project header shadows a module header of the same name. Their files
-/// count as inputs, so editing one makes the sources that include it stale.
+/// project shader can include such a header by its name. The extra directories
+/// are searched after the tree's own, in the order given, so a project header
+/// shadows a module header of the same name. Their files count as inputs, so
+/// editing one makes the sources that include it stale.
 ///
 /// # Errors
 ///
-/// Returns the first [`CookError`]: a source `slangc` rejects, a missing
-/// `slangc`, or an I/O failure. Outputs cooked before the failure stay in
-/// place, so a caller that keeps the previous shaders on failure still finds
-/// them on disk.
+/// Returns the first [`CookError`]: a source name no rule claims, a source
+/// `slangc` rejects, a missing `slangc`, or an I/O failure. Outputs cooked
+/// before the failure stay in place, so a caller that keeps the previous
+/// shaders on failure still finds them on disk.
 pub fn cook_shader_tree_with_include_directories(
     root: &Path,
     extra_include_directories: &[PathBuf],
@@ -152,7 +155,8 @@ pub fn cook_shader_tree_with_include_directories(
     }
 
     // Step 2: Cook each source directory, with the tree's own header
-    // directories first and the caller's after them, in sorted path order.
+    // directories first (in sorted order) and the caller's after them (in the
+    // order given).
     let mut include_directories = layout.include_directories.clone();
     for include_directory in extra_include_directories {
         if !include_directories.contains(include_directory) {
@@ -166,24 +170,28 @@ pub fn cook_shader_tree_with_include_directories(
             wgsl_rule = wgsl_rule.with_include_directory(include_directory);
             spirv_rule = spirv_rule.with_include_directory(include_directory);
         }
-        // Both rules over the same directory: each claims the file names it can
-        // compile, and the pipeline refuses a source neither claims.
+        // Both rules run over the same directory. Each claims the file names
+        // it can compile, and the pipeline refuses a source neither claims.
         let rules: Vec<Box<dyn Rule>> = vec![Box::new(wgsl_rule), Box::new(spirv_rule)];
-        let stats = Pipeline::with_rules(source_directory, rules).run()?;
-        report.discovered_sources.extend(stats.discovered_inputs);
-        report.rebuilt_outputs.extend(stats.rebuilt_outputs);
+        let pipeline_stats = Pipeline::with_rules(source_directory, rules).run()?;
+        report
+            .discovered_sources
+            .extend(pipeline_stats.discovered_inputs);
+        report
+            .rebuilt_outputs
+            .extend(pipeline_stats.rebuilt_outputs);
     }
     report.layout = layout;
     Ok(report)
 }
 
-/// Walks `directory` and every directory below it, recording the source
+/// Reads `directory` and every directory below it, recording the source
 /// directories and header directories it finds in `layout`.
 fn collect_layout(directory: &Path, layout: &mut ShaderTreeLayout) -> Result<(), CookError> {
     // Step 1: Read the directory's entries, remembering its subdirectories and
     // whether it directly holds `.hlsl` files. A missing directory is not an
     // error: there is nothing to record for it.
-    let entries = match fs::read_dir(directory) {
+    let directory_entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(source) => {
@@ -196,15 +204,15 @@ fn collect_layout(directory: &Path, layout: &mut ShaderTreeLayout) -> Result<(),
 
     let mut holds_sources = false;
     let mut subdirectories = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| CookError::Io {
+    for directory_entry in directory_entries {
+        let directory_entry = directory_entry.map_err(|source| CookError::Io {
             path: directory.to_owned(),
             source,
         })?;
-        let path = entry.path();
-        if path.is_dir() {
-            subdirectories.push(path);
-        } else if path
+        let entry_path = directory_entry.path();
+        if entry_path.is_dir() {
+            subdirectories.push(entry_path);
+        } else if entry_path
             .extension()
             .is_some_and(|extension| extension == SOURCE_EXTENSION)
         {
@@ -240,9 +248,9 @@ fn collect_layout(directory: &Path, layout: &mut ShaderTreeLayout) -> Result<(),
 mod tests {
     use super::*;
 
-    /// Creates a scratch tree shaped like a renderer's `shaders/` directory: a
-    /// group whose sources sit directly in it, a group with a `shaders/` level
-    /// below it, a shared `include/`, and an empty group.
+    /// Creates a scratch tree shaped like a renderer's `shaders/` directory. It
+    /// holds a group whose sources sit directly in it, a group with a
+    /// `shaders/` level below it, a shared `include/`, and an empty group.
     fn create_scratch_tree(scenario_name: &str) -> PathBuf {
         let root = std::env::temp_dir()
             .join("pill_assets_shader_tree")
@@ -292,7 +300,7 @@ mod tests {
         );
     }
 
-    /// Creates a project-shaped tree and a separate module-shaped header
+    /// Creates a project tree with a `shaders/` level, and a module's header
     /// directory outside it. Returns the project root and the module's
     /// `include/` directory.
     fn create_cook_tree(
@@ -301,12 +309,12 @@ mod tests {
         project_header: Option<&str>,
         module_header: &str,
     ) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir()
+        let scratch_root = std::env::temp_dir()
             .join("pill_assets_shader_cook")
             .join(format!("{}_{scenario_name}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let project_root = base.join("project");
-        let module_include = base.join("module/include");
+        let _ = fs::remove_dir_all(&scratch_root);
+        let project_root = scratch_root.join("project");
+        let module_include = scratch_root.join("module/include");
         fs::create_dir_all(project_root.join("shaders")).expect("scratch directory");
         fs::create_dir_all(&module_include).expect("scratch directory");
         fs::write(project_root.join("shaders/probe_fragment.hlsl"), source).expect("source");
@@ -340,12 +348,12 @@ mod tests {
         )
         .expect("the module header is on the include path");
 
-        let output = project_root.join("shaders/probe_fragment.wgsl");
+        let wgsl_output = project_root.join("shaders/probe_fragment.wgsl");
         assert!(
-            output.is_file(),
+            wgsl_output.is_file(),
             "the cook wrote the stage beside its source"
         );
-        assert!(report.rebuilt_outputs.contains(&output));
+        assert!(report.rebuilt_outputs.contains(&wgsl_output));
     }
 
     /// A ray tracing source cooks to SPIR-V and a raster source in the same
@@ -353,11 +361,11 @@ mod tests {
     /// file name.
     #[test]
     fn a_ray_tracing_source_cooks_to_spirv_beside_the_raster_ones() {
-        let base = std::env::temp_dir()
+        let scratch_root = std::env::temp_dir()
             .join("pill_assets_shader_cook")
             .join(format!("{}_stages", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let root = base.join("project");
+        let _ = fs::remove_dir_all(&scratch_root);
+        let root = scratch_root.join("project");
         fs::create_dir_all(root.join("shaders")).expect("scratch directory");
         fs::write(
             root.join("shaders/probe_vertex.hlsl"),
@@ -380,15 +388,15 @@ mod tests {
         assert!(report.rebuilt_outputs.contains(&spirv_output));
     }
 
-    /// A name neither shader rule claims is refused, and the message names
-    /// both lists so the author knows what to call the file.
+    /// A name neither shader rule claims is refused, and the message names the
+    /// stages of both rules so the author knows what to call the file.
     #[test]
     fn a_source_no_rule_claims_is_refused_naming_both_lists() {
-        let base = std::env::temp_dir()
+        let scratch_root = std::env::temp_dir()
             .join("pill_assets_shader_cook")
             .join(format!("{}_unclaimed", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let root = base.join("project");
+        let _ = fs::remove_dir_all(&scratch_root);
+        let root = scratch_root.join("project");
         fs::create_dir_all(root.join("shaders")).expect("scratch directory");
         fs::write(root.join("shaders/shadow.hlsl"), "void main()\n{\n}\n").expect("source");
 
@@ -411,13 +419,13 @@ mod tests {
             None,
             "float3 shared_tint() { return float3(0.25, 0.5, 0.75); }\n",
         );
-        let output = project_root.join("shaders/probe_fragment.wgsl");
+        let wgsl_output = project_root.join("shaders/probe_fragment.wgsl");
         cook_shader_tree_with_include_directories(
             &project_root,
             std::slice::from_ref(&module_include),
         )
         .expect("first cook");
-        assert!(output.is_file());
+        assert!(wgsl_output.is_file());
 
         // The output is written before this, so the header is the newer file.
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -434,7 +442,7 @@ mod tests {
         .expect("second cook");
 
         assert!(
-            report.rebuilt_outputs.contains(&output),
+            report.rebuilt_outputs.contains(&wgsl_output),
             "a header the caller supplied is an input of the source"
         );
     }
@@ -456,10 +464,10 @@ mod tests {
         )
         .expect("both headers compile");
 
-        let cooked = fs::read_to_string(project_root.join("shaders/probe_fragment.wgsl"))
+        let cooked_wgsl = fs::read_to_string(project_root.join("shaders/probe_fragment.wgsl"))
             .expect("the cook wrote the stage");
         assert!(
-            cooked.contains("0.25f") && !cooked.contains("0.75f"),
+            cooked_wgsl.contains("0.25f") && !cooked_wgsl.contains("0.75f"),
             "the project's own include directory is searched first"
         );
     }

@@ -18,8 +18,8 @@
 # A release-profile build links everything into one binary, needs no shared
 # library, and cannot combine `-C prefer-dynamic` with the release profile's
 # `lto = "fat"` - rustc refuses that pairing outright on Windows. Build it
-# through `devops/ci_cd/build_shipping.py` (or `.sh`), which clears the flag;
-# see below.
+# through `python devops/tools/pill.py build` (`devops/core/build.py`), which
+# clears the flag; see below.
 [build]
 rustflags = ["-C", "prefer-dynamic"]
 
@@ -31,8 +31,8 @@ rustflags = ["-C", "prefer-dynamic"]
 # `RUSTFLAGS` in the environment removes the flag, which a cargo alias cannot
 # set.
 #
-# Use `devops/ci_cd/build_shipping.sh` instead. It forwards its arguments, so it
-# is a drop-in replacement for `cargo build --release`.
+# Use `python devops/tools/pill.py build` instead. It forwards its arguments, so
+# it takes the cargo flags a plain release build would.
 
 # A Unix loader resolves an object's imports from that object's own run path:
 # the executable's is not consulted for the libraries its libraries need, so

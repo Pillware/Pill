@@ -4,7 +4,7 @@
 //!
 //! - Defines the [`Component`] marker trait required by all ECS component types.
 //! - Provides [`ComponentId`] for type-erased component identification.
-//! - Implements [`Tick`] and [`ComponentTicks`] for frame-based change detection.
+//! - Defines [`Tick`] and [`ComponentTicks`] for frame-based change detection.
 //! - Manages the [`ComponentRegistry`] that assigns bit indices for archetype masks.
 //! - Defines [`ComponentMask`] (u128) for O(1) archetype matching.
 //!
@@ -13,10 +13,12 @@
 //! A component type is registered at runtime and gets one bit in a 128-bit
 //! mask. Each archetype carries the mask of its component set, and a query
 //! builds a mask from the types it asks for. Matching an archetype is then one
-//! bitwise AND, whatever the number of types. Change detection uses one world
-//! tick that moves forward each frame. Each component row records the tick
-//! when it was added and when it last changed, and a filter compares those
-//! ticks with the tick at which the calling system last ran.
+//! bitwise AND, however many types are involved.
+//!
+//! Change detection uses one world tick that moves forward as each frame
+//! starts. Each component row records the tick when it was added and the tick
+//! when it last changed, and a filter compares those ticks with the tick at
+//! which the calling system last ran.
 
 // Standard library
 use std::any::TypeId;
@@ -37,10 +39,10 @@ use crate::error::WorldError;
 /// Half the tick range, which is where the wrapping comparison stops telling
 /// "ahead" from "behind".
 ///
-/// A distance larger than this half is read as a tick in the other direction,
-/// so two ticks more than `u32::MAX / 2` apart cannot be ordered. That is the
-/// limit the wrapping comparison accepts, and it is far longer than any single
-/// frame.
+/// The comparison reads a distance larger than this half as a tick in the
+/// other direction. Two ticks more than `u32::MAX / 2` apart therefore cannot
+/// be ordered. That is the limit the wrapping comparison accepts, and it is far
+/// longer than any single frame.
 const TICK_WRAP_HALF_RANGE: u32 = u32::MAX / 2;
 
 /// Salts that keep the two 128-bit identity variants apart when they hold the
@@ -57,14 +59,14 @@ const SHARED_HASH_SALT: u64 = 0xbf58_476d_1ce4_e5b9;
 
 /// Marker trait that every ECS component type implements.
 ///
-/// A component is `Send` and `'static`, nothing more. `Send` is enough for a
-/// mutable query because the scheduler never runs two systems that write the
-/// same component at the same time, and inside one system each thread works on
-/// its own rows. A read query is different: two readers of one component do not
-/// conflict, so they can run at the same time. That is why
-/// [`QueryTarget`](crate::query::QueryTarget) is implemented for `&T` only when
-/// `T: Sync`. The bound sits on the query rather than on this trait, because a
-/// component that is only ever written never needs to be `Sync`.
+/// A component only has to be `Send` and `'static`. `Send` is enough for a
+/// mutable query: the scheduler never runs two systems that write the same
+/// component at the same time, and inside one system each thread touches its
+/// own rows. Reads are different. Two systems can read one component at the
+/// same time, so [`QueryTarget`](crate::query::QueryTarget) is implemented for
+/// `&T` only when `T: Sync`. That bound sits on the query and not on this
+/// trait, because a component that is only ever written never has to be
+/// `Sync`.
 ///
 /// A component with interior mutability ([`Cell`](std::cell::Cell),
 /// [`RefCell`](std::cell::RefCell), ...) is not `Sync`, so it cannot be read
@@ -99,19 +101,19 @@ pub trait Component: Send + 'static {
     /// The stable name this component is known by across binaries, or `None`
     /// for the ordinary per-binary identity.
     ///
-    /// A component type linked into more than one binary in the same process -
-    /// the host, the project, a module DLL - gets a different [`TypeId`] in each
-    /// binary. `TypeId` is built from the crate name, its `-C metadata`
-    /// disambiguator and the type path, so every build produces its own value.
-    /// One type then becomes several components with several columns, and
-    /// neither binary sees the entities the other created. Declaring a name
-    /// replaces that identity with one derived from the name itself. Every
-    /// binary computes it the same way, so all of them end up with one
+    /// A component type that is linked into more than one binary in the same
+    /// process - the host, the project, a module DLL - gets a different
+    /// [`TypeId`] in each binary. `TypeId` is built from the crate name, its
+    /// `-C metadata` value and the type path, so every build produces a value
+    /// of its own. One type then becomes several components with several
+    /// columns, and neither binary sees the entities the other created.
+    /// Declaring a name replaces that identity with one derived from the name.
+    /// Every binary computes it the same way, so all of them end up with one
     /// [`ComponentId`], one mask bit and one column.
     ///
     /// The name must be unique across the process (`"pill_spline::Spline"`, not
-    /// `"Spline"`) and must never change. It is written down by hand rather than
-    /// taken from [`std::any::type_name`], because that output is not guaranteed
+    /// `"Spline"`) and must never change. It is written down by hand and not
+    /// taken from [`std::any::type_name`], because that output is not promised
     /// to stay the same across compiler versions.
     ///
     /// Set it with `#[pill(shared)]` on `#[derive(PillComponent)]` rather than
@@ -134,12 +136,12 @@ pub trait Component: Send + 'static {
     /// A file written before a rename still names the type by its old name: a
     /// scene's component key, a `.meta` file's `asset_type`. Declaring the old
     /// name here - with `former = "old::Name"` on `#[component]` - makes the
-    /// name-keyed lookups read those files instead of reporting an unknown
-    /// type. The next save writes the current name, so the list is a way in,
-    /// not a second identity: a former name never hashes to this type's
-    /// [`ComponentId`], and nothing registers under it.
+    /// lookups that match by name read those files instead of reporting an
+    /// unknown type. The next save writes the current name. The list is
+    /// therefore a way in, not a second identity: a former name never hashes
+    /// to this type's [`ComponentId`], and nothing registers under it.
     ///
-    /// Only the type itself declares its former names. The engine holds no
+    /// Only the type itself declares its former names. The engine keeps no
     /// table of them, because it cannot name a type that lives in an
     /// extension.
     fn former_shared_names() -> &'static [&'static str]
@@ -172,16 +174,18 @@ pub trait Component: Send + 'static {
     /// declares, or `None` when it declares none.
     ///
     /// A query that targets a shared component compares this hash with the one
-    /// the registry holds (see [`crate::Query::new`]). The column itself can only
-    /// check size and alignment, and those cannot tell `{x: f32, y: f32}` from
-    /// `{y: f32, x: f32}`. Without the hash, a binary still running code built
-    /// against an older layout - a module whose data crate was reloaded under
-    /// it - would read the new rows through the old field offsets.
+    /// the registry holds (see [`crate::Query::new`]). Size and alignment
+    /// cannot do that check on their own: they agree for `{x: f32, y: f32}`
+    /// and for `{y: f32, x: f32}`. Without the hash, a binary that still runs
+    /// code built against an older layout - a module whose data crate was
+    /// reloaded under it - would read the new rows through the old field
+    /// offsets.
     ///
-    /// `#[derive(PillComponent)]` overrides it using the type's field
-    /// descriptors, the same ones registration hashes. A hand-written impl calls
-    /// `component_schema_hash(Self::FIELD_LAYOUT)`. The default declares nothing,
-    /// which leaves the size-and-alignment check as the only check.
+    /// `#[derive(PillComponent)]` overrides it with a hash of the type's
+    /// field descriptors, the same ones registration hashes. A hand-written
+    /// impl calls `component_schema_hash(Self::FIELD_LAYOUT)`. The default
+    /// declares nothing, which leaves the size-and-alignment check as the only
+    /// check.
     fn declared_schema_hash() -> Option<u64>
     where
         Self: Sized,
@@ -196,11 +200,12 @@ pub trait Component: Send + 'static {
 
 /// A counter that says whether a component is new or changed.
 ///
-/// The world keeps one counter and increases it once per frame, and also when a
-/// write happens between frames. Each component row carries its own
-/// `ComponentTicks`, which record when the row was added and when it was last
-/// changed. A system later compares those ticks with its own `last_run` tick to
-/// find new or changed rows.
+/// The world keeps one counter. The engine increases it as each frame starts,
+/// and a write or a mutable query increases it again so that changes made at
+/// different points of a frame can be told apart. Each component row carries
+/// its own `ComponentTicks`, recording when the row was added and when it last
+/// changed. A system compares those ticks with the `last_run` tick of its own
+/// previous run to find new or changed rows.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Tick(pub u32);
@@ -357,13 +362,14 @@ pub const fn shared_component_identity(name: &str) -> u128 {
 
 /// Hashes a 128-bit identity as 64 bits.
 ///
-/// [`TypeId`] does the same: it holds 128 bits and hashes only half. Hashing
-/// part of a value stays correct because a hash map resolves a collision with
-/// `Eq`, which still compares every bit. Hashing the second 8-byte block buys
-/// no correctness and costs a compression round.
+/// [`TypeId`] works the same way: it holds 128 bits and hashes only half.
+/// Hashing part of a value is still correct, because a hash map settles a
+/// collision with `Eq`, which compares every bit. Hashing the second 8-byte
+/// block would not make that safer, and it would cost another compression
+/// round.
 ///
 /// The variant is mixed in as a salt instead of being hashed as a value of its
-/// own, which keeps the variants apart for free.
+/// own, which keeps the two identity variants apart without another hash step.
 impl std::hash::Hash for ComponentId {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -379,14 +385,14 @@ impl std::hash::Hash for ComponentId {
 impl ComponentId {
     /// Returns the [`ComponentId`] for the concrete Rust type `T`.
     ///
-    /// For an ordinary component this is its [`TypeId`], which differs between
-    /// binaries. For one that declares [`Component::shared_name`] it is the
-    /// stable identity derived from that name, which does not differ. Every
-    /// binary that links the type therefore produces the same id here, and the
-    /// engine gives them one bit and one column between them.
+    /// An ordinary component gets its [`TypeId`], which differs between
+    /// binaries. A component that declares [`Component::shared_name`] gets the
+    /// stable identity derived from that name instead, which does not differ.
+    /// Every binary that links the type therefore produces the same id here,
+    /// and the engine gives them one bit and one column between them.
     ///
-    /// The bound is [`Component`] rather than `'static` so that this
-    /// distinction cannot be bypassed: there is no second entry point that
+    /// The bound is [`Component`] rather than `'static` so the distinction
+    /// cannot be bypassed: there is no other entry point that takes a type and
     /// could forget to consult the declaration.
     ///
     /// Either path costs the same as `TypeId::of`. For a derived component,
@@ -416,9 +422,9 @@ impl ComponentId {
     /// Returns the wrapped [`TypeId`] when this component is identified by one.
     ///
     /// The answer is `None` for a descriptor component, which has no Rust type
-    /// at all. It is also `None` for a shared component: that one has a Rust
-    /// type in every binary that links it, but no single `TypeId` names it. A
-    /// caller asking "are these rows native storage?" wants
+    /// at all. It is also `None` for a shared component, which has a Rust type
+    /// in every binary that links it but no single `TypeId` that names it. A
+    /// caller that asks "are these rows native storage?" wants
     /// [`Self::is_native_storage`] instead.
     pub const fn native_type_id(self) -> Option<TypeId> {
         match self {
@@ -451,11 +457,11 @@ impl ComponentId {
 
 /// What one component registration declared about its layout.
 ///
-/// Stored per [`ComponentId`] so a later registration of the same component can
-/// be compared with the first. A shared component's record must match, because
-/// two binaries reach one column through it and nothing else proves that they
-/// agree about what a row contains. An ordinary component's record is simply
-/// refreshed; a redefined type is handled by the persistence migration.
+/// Stored per [`ComponentId`], so a later registration of the same component
+/// can be compared with the first. A shared component's record must match,
+/// because two binaries reach one column through it and nothing else proves
+/// that they agree about what a row contains. An ordinary component's record is
+/// simply refreshed; a redefined type is handled by the persistence migration.
 ///
 /// This is the layout the type declared, not the layout of the stored column.
 /// [`ColumnLayout`](crate::archetype::ColumnLayout) describes the column, and
@@ -489,13 +495,13 @@ impl ComponentRegistration {
     ///
     /// Size and alignment must always agree. The structural hash is compared
     /// only when both records have one: a layout-less registration carries no
-    /// evidence either way, and treating its absence as a mismatch would
-    /// reject a hand-registered component that is in fact identical.
+    /// evidence either way, and reading its absence as a mismatch would reject
+    /// a hand-registered component that is in fact identical.
     ///
-    /// Size and alignment alone do not prove that two layouts match: `{f32,
-    /// f32}` and `{u32, u32}` agree on both and would read each other's rows
-    /// wrongly, with no error. That is why the schema hash exists, and why a
-    /// shared component should always be registered with its field
+    /// Size and alignment alone do not prove that two layouts match. `{f32,
+    /// f32}` and `{u32, u32}` agree on both, and would then read each other's
+    /// rows wrongly with no error. The schema hash exists for that case, and it
+    /// is why a shared component should always be registered with its field
     /// descriptors.
     pub fn is_compatible_with(&self, other: &Self) -> bool {
         if self.size != other.size || self.align != other.align {
@@ -512,14 +518,14 @@ impl ComponentRegistration {
 
 /// Structural hash over a component's declared field layout.
 ///
-/// The hash is FNV-1a over the field descriptors rather than a `DefaultHasher`,
-/// because the value is compared between separately compiled binaries. The
+/// The hash is FNV-1a over the field descriptors, not a `DefaultHasher`,
+/// because separately compiled binaries compare the value with each other. The
 /// standard hasher's algorithm is explicitly unspecified and may change between
-/// Rust releases, while this is a fixed function of the bytes.
+/// Rust releases; this is a fixed function of the bytes.
 ///
-/// Every field's name, type tag, offset, size, alignment and element count is
-/// included, so a field that is reordered, retyped, padded differently or
-/// resized changes the result even when the struct's total size does not.
+/// The hash covers every field's name, type tag, offset, size, alignment and
+/// element count. A field that is reordered, retyped, padded differently or
+/// resized changes the result, even when the struct's total size does not.
 pub fn component_schema_hash(fields: &[ComponentFieldDescriptor]) -> u64 {
     // Start from the FNV-1a offset basis. `component_name_hash` continues from
     // this value, so a field's text and its numbers end up in one running hash.
@@ -527,8 +533,8 @@ pub fn component_schema_hash(fields: &[ComponentFieldDescriptor]) -> u64 {
     for field in fields {
         hash = component_name_hash(field.name, hash);
         hash = component_name_hash(field.type_tag, hash);
-        for field_number in [field.offset, field.size, field.align, field.element_count] {
-            for byte in (field_number as u64).to_le_bytes() {
+        for field_metric in [field.offset, field.size, field.align, field.element_count] {
+            for byte in (field_metric as u64).to_le_bytes() {
                 hash ^= byte as u64;
                 hash = hash.wrapping_mul(0x100000001b3);
             }
@@ -634,7 +640,7 @@ pub struct ComponentRegistry {
     /// so do the name-keyed lookups persistence and the C# bindings make.
     names_by_id: HashMap<ComponentId, String>,
     /// The names each type declared it was stored under before its current
-    /// one, by id. Owned for the same reason [`Self::shared_declaring_types`]
+    /// one, by id. Owned for the same reason [`Self::shared_declaring_type_by_id`]
     /// is: the strings point into the declaring artifact's data, which dangles
     /// once a module DLL is unloaded.
     former_names_by_id: HashMap<ComponentId, Vec<String>>,
@@ -647,11 +653,11 @@ pub struct ComponentRegistry {
     /// Owned rather than the `&'static str` that `type_name` returns: that
     /// pointer lives in the declaring artifact's read-only data and dangles once
     /// a module DLL is unloaded, while the registry outlives every module.
-    shared_declaring_types: HashMap<ComponentId, String>,
+    shared_declaring_type_by_id: HashMap<ComponentId, String>,
     /// Shared components already reported as registered without field
     /// descriptors, so the warning fires once per id rather than once per
     /// registration - a reload registers the same types again every time.
-    shared_without_layout_reported: std::collections::HashSet<ComponentId>,
+    shared_without_layout_reported_ids: std::collections::HashSet<ComponentId>,
     /// Next bit index to assign to a newly registered component.
     next_bit_index: u8,
     /// Bit indices reclaimed by [`Self::remove`], reused before `next_bit_index`
@@ -703,8 +709,8 @@ impl ComponentRegistry {
             names_by_id: HashMap::new(),
             former_names_by_id: HashMap::new(),
             layouts_by_id: HashMap::new(),
-            shared_declaring_types: HashMap::new(),
-            shared_without_layout_reported: std::collections::HashSet::new(),
+            shared_declaring_type_by_id: HashMap::new(),
+            shared_without_layout_reported_ids: std::collections::HashSet::new(),
             next_bit_index: 0,
             free_bits: Vec::new(),
         }
@@ -718,7 +724,7 @@ impl ComponentRegistry {
     /// [`Registration::AlreadyPresent`] with the existing one. It is idempotent
     /// by design: a reload re-runs `init`, which registers every type again, and
     /// the two cases stay distinguishable for a caller that cares.
-    /// [`Self::register_bit`] throws the distinction away for callers that do
+    /// [`Self::register_bit`] drops that distinction for callers that do
     /// not.
     ///
     /// # Errors
@@ -793,7 +799,9 @@ impl ComponentRegistry {
             // cross-binary case, while the type's name does not.
             if let Some(shared_name) = T::shared_name() {
                 let incoming_type_name = Self::declaring_type_name::<T>();
-                if let Some(existing_type_name) = self.shared_declaring_types.get(&component_id) {
+                if let Some(existing_type_name) =
+                    self.shared_declaring_type_by_id.get(&component_id)
+                {
                     if existing_type_name != incoming_type_name {
                         return Err(WorldError::SharedComponentNameConflict {
                             shared_name: shared_name.to_string(),
@@ -812,7 +820,7 @@ impl ComponentRegistry {
             // contents of one row. The warning is logged once per component id.
             if let Some(shared_name) = T::shared_name() {
                 if layout.schema_hash.is_none()
-                    && self.shared_without_layout_reported.insert(component_id)
+                    && self.shared_without_layout_reported_ids.insert(component_id)
                 {
                     warn!(
                         target: telemetry_target::ECS,
@@ -824,15 +832,17 @@ impl ComponentRegistry {
             }
             let recorded_layout = self.layouts_by_id.get(&component_id).copied();
             match (recorded_layout, T::shared_name()) {
-                // A shared component reaching this branch is the normal
+                // A shared component that reaches this branch is the normal
                 // cross-binary case: a second binary registers a type the first
-                // one already owns. Both will read and write the same rows
+                // one already owns. Both then read and write the same rows
                 // through their own `T`, so a layout disagreement would make
-                // them read rows at the wrong offsets; it stops the registration
-                // instead. A reload of a subject that registered this component
-                // before is the one case where the new layout wins. The host
-                // moves the rows after `init`, and binaries still built against
-                // the old layout are refused by the declared schema check.
+                // them read rows at the wrong offsets. It stops the
+                // registration instead.
+                //
+                // A reload of a subject that registered this component before
+                // is the one case where the new layout wins. The host moves the
+                // rows after `init`, and binaries still built against the old
+                // layout are refused by the declared schema check.
                 (Some(recorded), Some(shared_name))
                     if supersedes && !recorded.is_compatible_with(&layout) =>
                 {
@@ -893,15 +903,15 @@ impl ComponentRegistry {
         // Step 3: Record the type's metadata under the assigned bit.
         self.bit_indices_by_id.insert(component_id, bit);
         // A shared component is recorded under its declared name, not
-        // `std::any::type_name`: the declared name is what both binaries agree
-        // on, and it is what every name-keyed lookup - persistence, the C#
-        // bindings, the editor - has to find it by.
+        // `std::any::type_name`. Both binaries agree on the declared name, and
+        // the lookups that match by name - persistence, the C# bindings, the
+        // editor - can only find the component that way.
         self.names_by_id
             .insert(component_id, Self::registered_name::<T>());
         self.record_former_names::<T>(component_id);
         self.layouts_by_id.insert(component_id, layout);
         if T::shared_name().is_some() {
-            self.shared_declaring_types
+            self.shared_declaring_type_by_id
                 .insert(component_id, Self::declaring_type_name::<T>().to_string());
         }
         Ok(Registration::Created(bit))
@@ -935,10 +945,10 @@ impl ComponentRegistry {
 
     /// The Rust type's own name, without its module path.
     ///
-    /// `pill_spline::Spline` and `tests::module_copy::Spline` both give
-    /// `Spline`. The module path is dropped on purpose: it is what differs
-    /// between an in-process stand-in for the cross-binary case and the real
-    /// thing, while the type's name is what two copies of one type always
+    /// `pill_spline::Spline` and `shared_component_identity::module_copy::Spline`
+    /// both give `Spline`. The module path is dropped on purpose: it is what
+    /// differs between an in-process stand-in for the cross-binary case and the
+    /// real thing, while the type's name is what two copies of one type always
     /// share.
     pub fn declaring_type_name<T: ?Sized>() -> &'static str {
         let path = std::any::type_name::<T>();
@@ -966,7 +976,8 @@ impl ComponentRegistry {
         );
     }
 
-    /// The name a component type is registered under.    ///
+    /// The name a component type is registered under.
+    ///
     /// Its declared shared name when it has one, otherwise its
     /// [`stable_type_name`](crate::type_names::stable_type_name); the engine's
     /// own types read `pill_engine::...`. A shared component has to be findable
@@ -980,10 +991,10 @@ impl ComponentRegistry {
 
     /// Registers a component whose concrete type is defined outside Rust.
     ///
-    /// Records only what registration itself owns: the bit index and the name.
-    /// A descriptor component's storage shape belongs to the factory that
-    /// builds its columns, and that factory is what readers consult. A second
-    /// copy here could only go stale.
+    /// Records only what registration owns: the bit index and the name. A
+    /// descriptor component's storage shape belongs to the factory that builds
+    /// its columns, and readers ask that factory for it. A second copy here
+    /// could only go stale.
     ///
     /// # Errors
     ///
@@ -1052,7 +1063,7 @@ impl ComponentRegistry {
         self.names_by_id.remove(component_id);
         self.former_names_by_id.remove(component_id);
         self.layouts_by_id.remove(component_id);
-        self.shared_declaring_types.remove(component_id);
+        self.shared_declaring_type_by_id.remove(component_id);
     }
 
     /// Number of component types that can still be registered before the
@@ -1072,7 +1083,7 @@ impl ComponentRegistry {
 
     /// Returns the registered name of a component, or `None`.
     pub fn get_name(&self, component_id: &ComponentId) -> Option<&str> {
-        self.names_by_id.get(component_id).map(|s| s.as_str())
+        self.names_by_id.get(component_id).map(|name| name.as_str())
     }
 
     /// Whether `type_name` names the component registered under `component_id`:
@@ -1124,7 +1135,10 @@ impl ComponentRegistry {
             (
                 *id,
                 bit,
-                self.names_by_id.get(id).map(|s| s.as_str()).unwrap_or("?"),
+                self.names_by_id
+                    .get(id)
+                    .map(|name| name.as_str())
+                    .unwrap_or("?"),
             )
         })
     }
@@ -1333,7 +1347,7 @@ mod tests {
         // The two copies are identical in Rust; what differs is the field name
         // in the descriptors each binary passes, which is one of the inputs to
         // the schema hash.
-        static FIELDS_A: &[ComponentFieldDescriptor] = &[ComponentFieldDescriptor {
+        static FIELDS_NAMED_FIRST: &[ComponentFieldDescriptor] = &[ComponentFieldDescriptor {
             name: "first",
             type_tag: "u32",
             offset: 0,
@@ -1342,7 +1356,7 @@ mod tests {
             element_count: 0,
             decorators: std::borrow::Cow::Borrowed(&[]),
         }];
-        static FIELDS_B: &[ComponentFieldDescriptor] = &[ComponentFieldDescriptor {
+        static FIELDS_NAMED_SECOND: &[ComponentFieldDescriptor] = &[ComponentFieldDescriptor {
             name: "second",
             type_tag: "u32",
             offset: 0,
@@ -1354,7 +1368,7 @@ mod tests {
 
         let mut registry = ComponentRegistry::new();
         let _first_declaration = registry
-            .register_with_layout::<first_copy::SharedProbe>(FIELDS_A)
+            .register_with_layout::<first_copy::SharedProbe>(FIELDS_NAMED_FIRST)
             .expect("the first declaration is recorded");
 
         // This registration carries no fields. The recorded hash has to survive
@@ -1364,7 +1378,7 @@ mod tests {
             .expect("re-registration is idempotent");
 
         let error = registry
-            .register_with_layout::<second_copy::SharedProbe>(FIELDS_B)
+            .register_with_layout::<second_copy::SharedProbe>(FIELDS_NAMED_SECOND)
             .expect_err("the hash recorded by the first declaration must survive");
         assert!(matches!(
             error,
@@ -1375,18 +1389,18 @@ mod tests {
         // new layout. The new layout is recorded, so from then on the old one
         // is the mismatch.
         let relaid_registration = registry
-            .register_with_layout_superseding::<second_copy::SharedProbe>(FIELDS_B, true)
+            .register_with_layout_superseding::<second_copy::SharedProbe>(FIELDS_NAMED_SECOND, true)
             .expect("a superseding registration re-lays out the component");
         assert!(!relaid_registration.is_new(), "the component keeps its bit");
         assert_eq!(
             registry
                 .get_layout(&ComponentId::of::<first_copy::SharedProbe>())
                 .and_then(|layout| layout.schema_hash),
-            Some(component_schema_hash(FIELDS_B)),
+            Some(component_schema_hash(FIELDS_NAMED_SECOND)),
             "the new layout is the recorded one"
         );
         let stale_error = registry
-            .register_with_layout::<first_copy::SharedProbe>(FIELDS_A)
+            .register_with_layout::<first_copy::SharedProbe>(FIELDS_NAMED_FIRST)
             .expect_err("a binary built against the old layout is now the stale one");
         assert!(matches!(
             stale_error,

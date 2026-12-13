@@ -2,25 +2,26 @@
 //!
 //! # Responsibilities
 //!
-//! - Apply a colour, bold or dim to a piece of text with the same method names
-//!   the engine has always used (`.cyan()`, `.bold()`, `.dimmed()`, ...).
-//! - Decide once per process whether style is written at all: a redirected
-//!   stream, `NO_COLOR` and `CLICOLOR=0` all produce plain text.
+//! - Apply a colour, bold or dim to a piece of text with the method names
+//!   the engine's log lines already call (`.cyan()`, `.bold()`,
+//!   `.dimmed()`, ...).
+//! - Decide once per process whether style is written at all. A forced colour
+//!   wins; otherwise a redirected stream, `NO_COLOR` and `CLICOLOR=0` all
+//!   produce plain text.
 //! - Give the terminal formatter a way to style a line unconditionally, because
 //!   it already knows whether its writer accepts escapes.
 //!
 //! # Design
 //!
-//! The codes are written here rather than through a styling crate: the engine
-//! needs eight colours, true colour, bold and dim, which is a handful of
-//! `ESC [ ... m` sequences. Avoiding the crate also keeps the shared
-//! `pill_core` tree small, which is the point of the dependency work this
-//! module is part of.
+//! The codes are written here rather than through a styling crate. The engine
+//! needs only the basic colours, true colour, bold and dim, which is a handful
+//! of `ESC [ ... m` sequences, and avoiding the crate keeps the shared
+//! `pill_core` tree small.
 //!
-//! [`should_colour`] answers the process-wide question once and caches it, the
-//! way the styling crate it replaces did. A [`StyledText`] formats to the
-//! styled text when that answer is yes and to the plain text otherwise, so a
-//! caller writes the style and never asks about the terminal.
+//! [`should_colour`] answers the process-wide question once and caches the
+//! answer. A [`StyledText`] formats to the styled text when that answer is yes
+//! and to the plain text otherwise, so a caller writes the style and never
+//! asks about the terminal.
 
 // Standard library
 use std::fmt;
@@ -70,7 +71,7 @@ impl TextColor {
 
     /// The escape parameters that select this colour, without the `ESC [`
     /// introducer and the final `m`.
-    fn parameters(self) -> String {
+    fn escape_parameters(self) -> String {
         match self {
             Self::Basic(index) => index.to_string(),
             Self::Rgb { red, green, blue } => format!("38;2;{red};{green};{blue}"),
@@ -93,7 +94,7 @@ impl TextStyle {
         let mut prefix = String::new();
         if let Some(color) = self.color {
             prefix.push_str("\u{1b}[");
-            prefix.push_str(&color.parameters());
+            prefix.push_str(&color.escape_parameters());
             prefix.push('m');
         }
         if self.bold {
@@ -173,8 +174,9 @@ impl StyledText {
 
     /// The text with its escape codes, whatever the output stream is.
     ///
-    /// The terminal formatter uses this: it decides per layer whether escapes
-    /// belong there, so the decision can never come from the process-wide one.
+    /// The terminal formatter uses this because it decides per layer whether
+    /// escapes belong there. The process-wide answer would be wrong for some
+    /// layers.
     pub fn to_ansi_string(&self) -> String {
         let prefix = self.style.prefix();
         if prefix.is_empty() {
@@ -197,12 +199,12 @@ impl fmt::Display for StyledText {
     }
 }
 
-/// The styling methods every string offers.
+/// The styling methods a string slice offers.
 ///
-/// The names are the ones the engine's log lines already use, so a caller
-/// writes `.cyan()`, `.bold()` or `.dimmed()` on a `&str`. A `String` gets
-/// them through deref, which leaves the value in place - a caller logging a
-/// field of a borrowed struct never moves it.
+/// The method names are the ones the engine's log lines already use, so a
+/// caller writes `.cyan()`, `.bold()` or `.dimmed()` on a `&str`. A `String`
+/// gets the same methods through deref, so a borrowed value is never moved,
+/// which matters when a caller logs a field of a borrowed struct.
 pub trait Colorize {
     /// Starts a styled copy of this text with the given colour.
     fn color(self, color: TextColor) -> StyledText;
@@ -286,9 +288,9 @@ impl Colorize for &str {
 
 /// Whether this process writes styled text, decided once and cached.
 ///
-/// `FORCE_COLOR` and `CLICOLOR_FORCE` win over everything, `NO_COLOR` (with any
-/// value) and `CLICOLOR=0` turn style off, and otherwise the answer is whether
-/// standard output is a terminal.
+/// `FORCE_COLOR` and `CLICOLOR_FORCE` win over everything. Otherwise `NO_COLOR`
+/// (with any value) and `CLICOLOR=0` turn style off. If none of them is set,
+/// the answer is whether standard output is a terminal.
 pub fn should_colour() -> bool {
     static DECIDED: OnceLock<bool> = OnceLock::new();
     *DECIDED.get_or_init(decide_should_colour)
@@ -298,9 +300,9 @@ pub fn should_colour() -> bool {
 fn decide_should_colour() -> bool {
     // Step 1: An explicit force wins, because a caller asked for escapes in a
     // stream that is not a terminal.
-    for variable in ["FORCE_COLOR", "CLICOLOR_FORCE"] {
-        if let Ok(value) = std::env::var(variable) {
-            if !value.is_empty() && value != "0" {
+    for variable_name in ["FORCE_COLOR", "CLICOLOR_FORCE"] {
+        if let Ok(forced_value) = std::env::var(variable_name) {
+            if !forced_value.is_empty() && forced_value != "0" {
                 return true;
             }
         }
@@ -310,7 +312,7 @@ fn decide_should_colour() -> bool {
         return false;
     }
     if std::env::var("CLICOLOR")
-        .map(|value| value == "0")
+        .map(|clicolor_value| clicolor_value == "0")
         .unwrap_or(false)
     {
         return false;
@@ -326,6 +328,10 @@ fn decide_should_colour() -> bool {
         false
     }
 }
+
+// =============================================================================
+// Tests
+// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -375,7 +381,7 @@ mod tests {
         assert!(styled.starts_with("\u{1b}[38;2;180;25;100m"), "{styled:?}");
     }
 
-    /// The process-wide answer is cached and stable.
+    /// The process-wide answer is the same on every call.
     #[test]
     fn should_colour_is_stable_across_calls() {
         assert_eq!(should_colour(), should_colour());

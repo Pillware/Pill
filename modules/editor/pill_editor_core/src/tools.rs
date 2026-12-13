@@ -28,9 +28,9 @@
 //! that declared it: a reload replaces the record instead of dangling a
 //! pointer into the image that is about to be unmapped.
 //!
-//! The registry is a world resource so it survives a shell reload and rides
-//! the play session untouched, and it is named for `SetResourceField`-style
-//! reading by the scripted channel.
+//! The registry is a world resource, so it survives a shell reload and Play and
+//! Stop leave it alone. Its [`RESOURCE_NAME`] gives every artifact that compiles
+//! this crate one identity for it.
 
 // Standard library
 use std::collections::BTreeMap;
@@ -76,8 +76,8 @@ impl BuiltinTool {
         BuiltinTool::Scale,
     ];
 
-    /// The name a command and the scripted channel spell, which is also the
-    /// gizmo mode's own name.
+    /// The name a command and the scripted channel use for this tool. It is
+    /// also the word the scripted grammar uses for the matching gizmo mode.
     pub fn name(self) -> &'static str {
         match self {
             BuiltinTool::Translate => "translate",
@@ -113,12 +113,12 @@ impl BuiltinTool {
     }
 }
 
-/// What a tool is described by.
+/// What a tool tells the editor about itself.
 ///
-/// The built-ins implement it here; an extension's tool implements it in its
-/// own editor crate and the editor core copies the answer into a
-/// [`RegisteredTool`] record, so nothing holds a pointer into a reloadable
-/// image.
+/// The built-ins implement it here. An extension's tool implements it in its
+/// own editor crate, and the editor core copies the answers into a
+/// [`RegisteredTool`] record, so nothing keeps a pointer into an image that a
+/// reload can unload.
 pub trait EditorTool {
     /// The name a command and the scripted channel spell.
     fn name(&self) -> &'static str;
@@ -141,11 +141,11 @@ pub trait EditorTool {
 
     /// The component that makes the tool offered for an entity.
     ///
-    /// The name is matched against an entity's component names by full name or
-    /// by its `::` suffix, so a crate names its own component without spelling
-    /// the module path. `None`, the default, means no entity offers the tool:
-    /// that is a global tool, which needs no row of its own, and a tool that
-    /// declares nothing (a test fixture), which stays out of the toolbox.
+    /// The name is matched against an entity's component names in full or by
+    /// its `::` suffix, so a crate can name its own component without spelling
+    /// the module path. The default, `None`, means no entity offers the tool.
+    /// That covers a global tool and a tool that declares nothing, such as a
+    /// test fixture; neither gets a row in the toolbox.
     fn requires_component(&self) -> Option<&'static str> {
         None
     }
@@ -171,8 +171,9 @@ impl EditorTool for BuiltinTool {
 
 /// One registered tool, as the registry keeps it.
 ///
-/// Owned strings and flags only: a record must be readable after the image
-/// that registered it is gone, so a reload re-registers instead of dangling.
+/// The record holds owned strings and flags only. It must stay readable after
+/// the image that registered it is gone, so a reload replaces the record
+/// rather than leaving a pointer into the old image.
 #[derive(Clone, Debug)]
 pub struct RegisteredTool {
     /// The name a command spells.
@@ -255,7 +256,8 @@ pub struct ElementKind {
     pub size_pixels: f32,
     /// The colour its idle handles draw in.
     pub color: [f32; 4],
-    /// Whether a Ctrl/Shift click may extend a selection of this kind.
+    /// Whether a Ctrl/Shift click is allowed to extend a selection of this
+    /// kind. No code reads the field, so no click asks it.
     pub multi_select: bool,
     /// Whether a marquee over empty space selects the elements it covers.
     pub box_select: bool,
@@ -278,11 +280,11 @@ impl ElementKind {
 
 /// Where one element is in the world, or where a drag moved it to.
 ///
-/// The same three parts the engine's transform component holds, as plain
-/// arrays: a tool reads its component into this shape when it reports an
-/// element, and writes it back when the editor hands it a moved one. The
-/// editor never reads a component's layout itself - the tool owns the mapping
-/// between its data and these plain numbers.
+/// The struct holds the same three parts as the engine's transform component,
+/// as plain arrays. A tool reads its component into this shape when it reports
+/// an element, and writes it back when the editor hands it a moved one. The
+/// editor never reads a component's layout itself: the tool owns the mapping
+/// between its data and these numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ElementTransform {
     /// The element's place, in world space.
@@ -324,7 +326,7 @@ pub struct ToolElement {
 /// One element a drag moved, with the world transform it takes.
 ///
 /// The editor works out where the drag puts each element and hands the whole
-/// set to the tool in one call, so a tool never does the frame or the gizmo
+/// set to the tool in one call. A tool therefore never does the gizmo or frame
 /// maths itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementMove {
@@ -334,11 +336,11 @@ pub struct ElementMove {
     pub transform: ElementTransform,
 }
 
-/// One space the active tool offers the gizmo's space toggle, named after
-/// what it aligns with.
+/// One extra coordinate frame a tool offers the gizmo's space toggle, named
+/// after what it aligns with.
 ///
-/// A tool returns these for the current selection, so a frame may differ per
-/// point: a spline's frame is the curve's tangent and normal at the selected
+/// A tool returns these for the current selection, so one frame can differ from
+/// the next: a spline's frame follows the curve's tangent at the selected
 /// point, not a property of the entity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoordinateFrame {
@@ -356,9 +358,9 @@ pub type ToolElementReportFn = fn(entity: Entity, world: &World, out: &mut Vec<T
 
 /// Writes moved elements back into the tool's component.
 ///
-/// The editor calls this with the world transforms a drag produced; the tool
-/// maps them onto whatever it stores, so the frame maths, the snapping and the
-/// undo step all stay the editor's.
+/// The editor calls this with the world transforms a drag produced, and the
+/// tool maps them onto whatever it stores. The gizmo maths, the snapping and
+/// the undo step all stay the editor's.
 pub type ToolSetTransformsFn = fn(entity: Entity, moves: &[ElementMove], world: &mut World);
 
 /// Fills `out` with the frames the tool offers for the selection.
@@ -370,8 +372,8 @@ pub type ToolFrameReportFn =
 
 /// The optional element-reporting half of a tool.
 ///
-/// These are plain function pointers rather than trait methods: a record outlives
-/// the image that registered it, and a reload registers the arriving image's
+/// These are plain function pointers rather than trait methods. A record
+/// outlives the image that registered it, so a reload puts the arriving image's
 /// pointers in place of the old ones.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ToolElementHooks {
@@ -379,11 +381,11 @@ pub struct ToolElementHooks {
     pub kinds: Option<ToolKindReportFn>,
     /// The elements the entity has, `None` when the tool reports none.
     pub elements: Option<ToolElementReportFn>,
-    /// The write-back a gizmo drag reaches, `None` when the tool's elements
+    /// The write-back a gizmo drag calls, `None` when the tool's elements
     /// cannot be moved.
     pub set_transforms: Option<ToolSetTransformsFn>,
-    /// The extra spaces the gizmo's space toggle offers, `None` when the tool
-    /// brings none.
+    /// The extra coordinate frames the gizmo's space toggle offers, `None` when
+    /// the tool brings none.
     pub frames: Option<ToolFrameReportFn>,
     /// The rows the tool adds to the element context menu, `None` when it adds
     /// none.
@@ -473,8 +475,8 @@ pub type ToolMenuRunFn = fn(
 /// Inserts one element of the tool's component.
 ///
 /// `id` is the id the caller asks the element to take, which is what an undo
-/// restoring a removed element needs; `None` lets the tool choose one. The
-/// answer is the id the element has now, or `None` when the tool cannot insert
+/// that restores a removed element needs. `None` lets the tool choose one. The
+/// answer is the id the element now has, or `None` when the tool cannot insert
 /// it.
 pub type ToolInsertElementFn = fn(
     entity: Entity,
@@ -491,7 +493,8 @@ pub type ToolRemoveElementsFn =
 /// What a press on one element does.
 ///
 /// The editor asks before it applies its own rule, so a tool can select what
-/// it wants, run recorded commands, or swallow the press entirely.
+/// it wants, run recorded commands, or take the press and let nothing else see
+/// it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PressResponse {
     /// The editor's own select, extend and gizmo rule.
@@ -547,11 +550,12 @@ pub type ToolSelectionChangedFn =
 /// selection outline uses, so one selection reads as one selection.
 pub const SELECTED_ELEMENT_COLOR: [f32; 4] = [1.0, 0.55, 0.1, 1.0];
 
-/// How far past half an element's pixel size a press still picks it.
+/// How far beyond half an element's pixel size a press still picks it.
 ///
-/// The renderer grows the pick quad of a drawn point by the same slack, so the
-/// editor's own hit test and the pick buffer agree about which pixels belong to
-/// a handle.
+/// The renderer draws an element's mark in a way that lets a scene pick pass
+/// through it, so this margin belongs to the editor's own hit test.
+/// [`ElementHandle::covers_pixel`] is the only test that decides which pixels
+/// belong to a handle.
 pub const ELEMENT_PICK_SLACK_PIXELS: f32 = 1.0;
 
 /// One element of one frame, as the editor draws and picks it.
@@ -569,8 +573,7 @@ pub struct ElementHandle {
     pub element: u64,
     /// The kind's name, as the tool reported it.
     pub kind: String,
-    /// Where it sits and which way it is turned, in world space: the press
-    /// capture a drag restores reads it from here.
+    /// Where it sits and which way it is turned, in world space.
     pub transform: ElementTransform,
     /// The silhouette the handle draws as.
     pub shape: GizmoPointShape,
@@ -592,16 +595,16 @@ impl ElementHandle {
         }
     }
 
-    /// Whether a press at `x`/`y`, in the same pixels the handle was
-    /// projected to, hits it.
+    /// Whether a press at `x`/`y` hits the handle, in the same pixels the
+    /// handle was projected to.
     ///
-    /// The test is a square around the handle's centre, half its pixel size
-    /// plus [`ELEMENT_PICK_SLACK_PIXELS`] wide on each side: the shape of the
-    /// pick quad, not its silhouette. A circle's corners are therefore
-    /// pickable too, exactly as they are in the pick buffer.
+    /// `centre` is where the handle was projected. The test covers a square
+    /// around that centre: half the handle's pixel size (at least half a pixel)
+    /// plus [`ELEMENT_PICK_SLACK_PIXELS`] on each side. It is the square a drawn
+    /// mark covers, not its silhouette, so a circle's corners are pickable too.
     pub fn covers_pixel(&self, x: f32, y: f32, centre: (f32, f32)) -> bool {
-        let reach = self.size_pixels.max(1.0) * 0.5 + ELEMENT_PICK_SLACK_PIXELS;
-        (x - centre.0).abs() <= reach && (y - centre.1).abs() <= reach
+        let reach_pixels = self.size_pixels.max(1.0) * 0.5 + ELEMENT_PICK_SLACK_PIXELS;
+        (x - centre.0).abs() <= reach_pixels && (y - centre.1).abs() <= reach_pixels
     }
 }
 
@@ -619,7 +622,7 @@ pub fn element_handles(
     states: HandleStates,
 ) -> (Vec<ElementHandle>, ElementHandleMap) {
     let mut handles = Vec::with_capacity(reported.len());
-    let mut map = ElementHandleMap::new();
+    let mut handle_map = ElementHandleMap::new();
     for element in reported {
         let kind = kinds
             .iter()
@@ -632,44 +635,44 @@ pub fn element_handles(
         } else {
             kind.color
         };
-        let handle = map.push(ElementHandleTarget {
+        let handle_id = handle_map.push(ElementHandleTarget {
             entity,
             element: element.id,
             kind: kind.name.clone(),
         });
         handles.push(ElementHandle {
-            handle,
+            handle: handle_id,
             entity,
             element: element.id,
             kind: kind.name,
             transform: element.transform,
             shape: kind.shape,
             size_pixels: kind.size_pixels,
-            color: styled_color(base_color, handle, states),
+            color: styled_color(base_color, handle_id, states),
             selected: is_selected,
         });
     }
-    (handles, map)
+    (handles, handle_map)
 }
 
 // =============================================================================
 // Marquee
 // =============================================================================
 
-/// Where one reported element of one frame lands on a scene view's surface.
+/// Where one reported element of one frame sits on a scene view's surface.
 ///
 /// The editor projects the report itself, because only it knows the view's
-/// camera; the marquee rule then needs no camera at all and is a plain
-/// rectangle test.
+/// camera. The marquee rule then needs no camera and is a plain rectangle
+/// test.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectedElement {
-    /// The element.
+    /// The element the report names, as the selection stores it.
     pub element: ElementRef,
     /// The kind's name, as the tool reported it.
     pub kind: String,
-    /// Its place on the surface, in that surface's pixels.
+    /// Its place on the surface, in that surface's pixels, from the left edge.
     pub x: f32,
-    /// Its place on the surface, in that surface's pixels.
+    /// Its place on the surface, in that surface's pixels, from the top edge.
     pub y: f32,
 }
 
@@ -705,11 +708,12 @@ impl MarqueeRect {
 
 /// The selection a marquee produces from one frame's projected elements.
 ///
-/// A marquee selects one kind, like every element selection: it takes the
-/// first kind, in the tool's own report order, that has an element inside the
-/// rectangle, and every element of that kind the rectangle covers. A kind whose
-/// [`ElementKind::box_select`] is off is never taken, and no element at all
-/// gives an empty selection, which the caller records as a clear.
+/// A marquee selects elements of one kind only, like every element selection.
+/// It takes the first kind, in the order the tool reported its kinds, that has
+/// an element inside the rectangle, and every element of that kind the
+/// rectangle covers. A kind whose [`ElementKind::box_select`] is off is never
+/// taken. When no element is covered the selection is empty, which the caller
+/// records as a clear.
 pub fn marquee_selection(
     reported: &[ProjectedElement],
     rect: MarqueeRect,
@@ -717,15 +721,15 @@ pub fn marquee_selection(
 ) -> ElementSelection {
     let mut selection = ElementSelection::default();
     for kind in kinds.iter().filter(|kind| kind.box_select) {
-        let covered: Vec<ElementRef> = reported
+        let covered_elements: Vec<ElementRef> = reported
             .iter()
             .filter(|element| element.kind == kind.name && rect.contains(element.x, element.y))
             .map(|element| element.element)
             .collect();
-        if covered.is_empty() {
+        if covered_elements.is_empty() {
             continue;
         }
-        selection.set(kind.name.clone(), covered);
+        selection.set(kind.name.clone(), covered_elements);
         return selection;
     }
     selection
@@ -789,9 +793,9 @@ impl ToolExtensionHooks {
 /// into a [`RegisteredExtension`] and a reload registers the arriving image's
 /// hooks in place of the old ones.
 ///
-/// An extension only ever **adds**. It cannot remove or rename what the base
-/// tool declares, and nothing it declares is visible while its base tool is
-/// not the active one.
+/// An extension can only **add**. It cannot remove or rename what the base tool
+/// declares, and nothing it declares is visible while the base tool is not
+/// active.
 pub trait ToolExtension {
     /// The extension's own name: what `dump tools` and the logs show.
     fn name() -> &'static str;
@@ -802,8 +806,9 @@ pub trait ToolExtension {
     /// The kinds of the base tool its additions apply to.
     ///
     /// Empty, the default, means every kind the base tool reports. A non-empty
-    /// list keeps its menu rows, presses and keys out of the other kinds, so
-    /// an extension's rows never appear for an element they do not describe.
+    /// list keeps its menu rows, presses, keys, inserts and removes out of the
+    /// other kinds, so an extension's rows never appear for an element they do
+    /// not describe.
     fn for_kinds() -> &'static [&'static str] {
         &[]
     }
@@ -826,7 +831,8 @@ pub trait ToolExtension {
         0
     }
 
-    /// The chords it answers, as the keys module spells them (`x`, `delete`).
+    /// The chords it answers, as [`crate::scripted::key_code_name`] spells
+    /// them (`x`, `delete`).
     fn keys() -> &'static [&'static str] {
         &[]
     }
@@ -910,10 +916,10 @@ impl RegisteredExtension {
     ///
     /// An extension that requires none is always attached.
     pub fn requires_component_of(&self, entity: Entity, world: &World) -> bool {
-        let Some(required) = self.requires_component.as_deref() else {
+        let Some(required_component) = self.requires_component.as_deref() else {
             return true;
         };
-        has_component_named(world, entity, required)
+        has_component_named(world, entity, required_component)
     }
 }
 
@@ -921,30 +927,33 @@ impl RegisteredExtension {
 // Registry
 // =============================================================================
 
-/// The name [`ToolRegistry`] registers under.
+/// The shared name [`ToolRegistry`] registers under, so every artifact that
+/// compiles this crate finds one registry.
 pub const RESOURCE_NAME: &str = "pill_editor_core::ToolRegistry";
 
 /// Whether `entity` carries a component named `required`.
 ///
-/// The name is matched in full or by its `::` suffix, which is the one rule
-/// every declaration that names a component follows: a crate names its own
-/// component without spelling the module path, and a name that matches nothing
-/// is simply absent.
+/// The name is matched in full or by its `::` suffix. Every declaration that
+/// names a component follows that rule, so a crate can name its own component
+/// without spelling the module path. A name that matches nothing is simply
+/// absent.
 pub fn has_component_named(world: &World, entity: Entity, required: &str) -> bool {
-    let suffix = format!("::{required}");
-    world.entity_component_names(entity).is_some_and(|names| {
-        names
-            .iter()
-            .any(|name| name == required || name.ends_with(&suffix))
-    })
+    let component_suffix = format!("::{required}");
+    world
+        .entity_component_names(entity)
+        .is_some_and(|component_names| {
+            component_names
+                .iter()
+                .any(|name| name == required || name.ends_with(&component_suffix))
+        })
 }
 
 /// Every registered tool, and which one is active.
 ///
 /// One tool is active at a time; `None` is the neutral state (no tool), which
-/// is what `tool none` and the Esc key produce. The three built-ins are
-/// present from the registry's creation, so a fresh editor's `dump tools`
-/// lists them without anything having opened a toolbox.
+/// is what `tool none` produces. The three built-ins are present from the
+/// registry's creation, so a fresh editor's `dump tools` lists them without
+/// anything having opened a toolbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolRegistry {
     /// The registered tools, in registration order.
@@ -952,7 +961,7 @@ pub struct ToolRegistry {
     /// The registered extensions, sorted by `(order, name)`.
     extensions: Vec<RegisteredExtension>,
     /// The active tool's name, or `None` when no tool is active.
-    active: Option<String>,
+    active_tool: Option<String>,
 }
 
 impl Default for ToolRegistry {
@@ -960,7 +969,7 @@ impl Default for ToolRegistry {
         let mut registry = ToolRegistry {
             tools: Vec::new(),
             extensions: Vec::new(),
-            active: None,
+            active_tool: None,
         };
         for tool in BuiltinTool::ALL {
             registry.register(&tool);
@@ -999,10 +1008,10 @@ impl ToolRegistry {
 
     /// The active tool's record, or `None` when no tool is active.
     pub fn active_record(&self) -> Option<&RegisteredTool> {
-        let active = self.active.as_deref()?;
+        let active_tool_name = self.active_tool.as_deref()?;
         self.tools
             .iter()
-            .find(|tool| tool.name.eq_ignore_ascii_case(active))
+            .find(|tool| tool.name.eq_ignore_ascii_case(active_tool_name))
     }
 
     // -------------------------------------------------------------------------
@@ -1020,11 +1029,13 @@ impl ToolRegistry {
     /// registered: re-registering an extension a reload replaced does not log
     /// it again.
     pub fn register_extension<E: ToolExtension>(&mut self) {
+        // Step 1: copy the declaration into an owned record.
         let record = RegisteredExtension::of::<E>();
         let is_new = !self
             .extensions
             .iter()
             .any(|registered| registered.name == record.name);
+        // Step 2: take the slot the same name already holds, or add a record.
         match self
             .extensions
             .iter_mut()
@@ -1033,6 +1044,7 @@ impl ToolRegistry {
             Some(existing) => *existing = record.clone(),
             None => self.extensions.push(record.clone()),
         }
+        // Step 3: keep the chain in `(order, name)` order.
         self.extensions.sort_by(|left, right| {
             left.order
                 .cmp(&right.order)
@@ -1063,7 +1075,7 @@ impl ToolRegistry {
                     .cmp(&right.order)
                     .then_with(|| left.name.cmp(&right.name))
             });
-            let names = binding_extensions
+            let extension_names = binding_extensions
                 .iter()
                 .map(|extension| extension.name.as_str())
                 .collect::<Vec<&str>>()
@@ -1072,7 +1084,7 @@ impl ToolRegistry {
                 target: telemetry_target::EDITOR,
                 base = record.base_tool.as_str(),
                 chord = chord.as_str(),
-                extensions = names.as_str(),
+                extensions = extension_names.as_str(),
                 winner = binding_extensions[0].name.as_str(),
                 "tool extension key conflict"
             );
@@ -1086,9 +1098,9 @@ impl ToolRegistry {
 
     /// Drops every registered extension.
     ///
-    /// A host calls this when the images that declared them are gone - a module
-    /// unloaded for good, or a test that wants the plain tool back - so no
-    /// record is left pointing at code that is no longer mapped.
+    /// A test that wants the plain tool back calls this, and so would a host
+    /// whose images are gone for good: no record is left pointing at code that
+    /// is no longer mapped.
     pub fn clear_extensions(&mut self) {
         self.extensions.clear();
     }
@@ -1096,27 +1108,28 @@ impl ToolRegistry {
     /// The extensions attached to the active tool for `entity`.
     ///
     /// Attached means: a tool is active, its name is the extension's base, and
-    /// the entity carries the component the extension requires. Empty when the
-    /// registry holds no extension, which is the case for an editor nobody
-    /// extended.
+    /// the entity carries the component the extension requires. The list is
+    /// empty when no tool is active and when no extension is registered, which
+    /// is the case for an editor nobody extended.
     pub fn attached_extensions<'a>(
         &'a self,
         entity: Entity,
         world: &World,
     ) -> Vec<&'a RegisteredExtension> {
-        let Some(active) = self.active.as_deref() else {
+        let Some(active_tool_name) = self.active_tool.as_deref() else {
             return Vec::new();
         };
         self.extensions
             .iter()
             .filter(|extension| {
-                extension.base_tool.eq_ignore_ascii_case(active)
+                extension.base_tool.eq_ignore_ascii_case(active_tool_name)
                     && extension.requires_component_of(entity, world)
             })
             .collect()
     }
 
-    /// Its name in the log and in `dump tools`.
+    /// Whether the extension called `name` is attached for `entity`, which is
+    /// the `attached` value `dump tools` logs.
     pub fn is_extension_attached(&self, name: &str, entity: Entity, world: &World) -> bool {
         self.attached_extensions(entity, world)
             .iter()
@@ -1134,16 +1147,16 @@ impl ToolRegistry {
     /// Empty when no tool is active or nothing reports elements.
     pub fn active_kinds(&self, entity: Entity, world: &World) -> Vec<ElementKind> {
         let mut kinds = Vec::new();
-        if let Some(report) = self.active_record().and_then(|tool| tool.hooks.kinds) {
-            report(&mut kinds);
+        if let Some(report_kinds) = self.active_record().and_then(|tool| tool.hooks.kinds) {
+            report_kinds(&mut kinds);
         }
         for extension in self.attached_extensions(entity, world) {
-            let Some(report) = extension.hooks.kinds else {
+            let Some(report_kinds) = extension.hooks.kinds else {
                 continue;
             };
-            let mut added = Vec::new();
-            report(&mut added);
-            for kind in added {
+            let mut added_kinds = Vec::new();
+            report_kinds(&mut added_kinds);
+            for kind in added_kinds {
                 if kinds.iter().any(|known| known.name == kind.name) {
                     continue;
                 }
@@ -1159,8 +1172,8 @@ impl ToolRegistry {
     /// added asks [`Self::active_kinds`], which merges both halves.
     pub fn active_kind(&self, name: &str) -> Option<ElementKind> {
         let mut kinds = Vec::new();
-        if let Some(report) = self.active_record().and_then(|tool| tool.hooks.kinds) {
-            report(&mut kinds);
+        if let Some(report_kinds) = self.active_record().and_then(|tool| tool.hooks.kinds) {
+            report_kinds(&mut kinds);
         }
         kinds.into_iter().find(|kind| kind.name == name)
     }
@@ -1171,18 +1184,19 @@ impl ToolRegistry {
     /// Empty when no tool is active or nothing reports elements.
     pub fn active_elements(&self, entity: Entity, world: &World) -> Vec<ToolElement> {
         let mut elements = Vec::new();
-        if let Some(report) = self.active_record().and_then(|tool| tool.hooks.elements) {
-            report(entity, world, &mut elements);
+        if let Some(report_elements) = self.active_record().and_then(|tool| tool.hooks.elements) {
+            report_elements(entity, world, &mut elements);
         }
         for extension in self.attached_extensions(entity, world) {
-            if let Some(report) = extension.hooks.elements {
-                report(entity, world, &mut elements);
+            if let Some(report_elements) = extension.hooks.elements {
+                report_elements(entity, world, &mut elements);
             }
         }
         elements
     }
 
-    /// Whether anything drawn would come of the active tool for `entity`.
+    /// Whether the active tool, or an attached extension, reports something for
+    /// `entity` that the editor can draw.
     ///
     /// This is the gate the editor asks before it reports element handles at
     /// all: a tool that reports no elements, with no attached extension that
@@ -1241,27 +1255,27 @@ impl ToolRegistry {
         world: &mut World,
     ) -> bool {
         let mut wrote = false;
-        if let Some(write) = self
+        if let Some(write_back) = self
             .active_record()
             .and_then(|tool| tool.hooks.set_transforms)
         {
-            write(entity, moves, world);
+            write_back(entity, moves, world);
             wrote = true;
         }
-        let extensions: Vec<ToolSetTransformsFn> = self
+        let write_backs: Vec<ToolSetTransformsFn> = self
             .attached_extensions(entity, world)
             .iter()
             .filter_map(|extension| extension.hooks.set_transforms)
             .collect();
-        for write in extensions {
-            write(entity, moves, world);
+        for write_back in write_backs {
+            write_back(entity, moves, world);
             wrote = true;
         }
         wrote
     }
 
-    /// The extra spaces the active tool and its attached extensions offer for
-    /// `selected`, in their own order.
+    /// The extra coordinate frames the active tool and its attached extensions
+    /// offer for `selected`, in their own order.
     ///
     /// Empty when no tool is active, nothing brings frames, or they have
     /// nothing to say about this selection.
@@ -1272,12 +1286,12 @@ impl ToolRegistry {
         world: &World,
     ) -> Vec<CoordinateFrame> {
         let mut frames = Vec::new();
-        if let Some(report) = self.active_record().and_then(|tool| tool.hooks.frames) {
-            report(entity, selected, world, &mut frames);
+        if let Some(report_frames) = self.active_record().and_then(|tool| tool.hooks.frames) {
+            report_frames(entity, selected, world, &mut frames);
         }
         for extension in self.attached_extensions(entity, world) {
-            if let Some(report) = extension.hooks.frames {
-                report(entity, selected, world, &mut frames);
+            if let Some(report_frames) = extension.hooks.frames {
+                report_frames(entity, selected, world, &mut frames);
             }
         }
         frames
@@ -1300,27 +1314,27 @@ impl ToolRegistry {
         selected: &[u64],
         world: &World,
     ) -> Vec<ElementMenuEntry> {
-        let mut menu = Vec::new();
-        if let Some(report) = self.active_record().and_then(|tool| tool.hooks.menu) {
-            report(entity, kind, selected, world, &mut menu);
+        let mut menu_rows = Vec::new();
+        if let Some(report_menu) = self.active_record().and_then(|tool| tool.hooks.menu) {
+            report_menu(entity, kind, selected, world, &mut menu_rows);
         }
         for extension in self.attached_extensions(entity, world) {
             if !extension.applies_to_kind(kind) {
                 continue;
             }
-            let Some(report) = extension.hooks.menu else {
+            let Some(report_menu) = extension.hooks.menu else {
                 continue;
             };
-            let mut added = Vec::new();
-            report(entity, kind, selected, world, &mut added);
-            for entry in added {
-                if menu.iter().any(|known| known.id == entry.id) {
+            let mut added_rows = Vec::new();
+            report_menu(entity, kind, selected, world, &mut added_rows);
+            for entry in added_rows {
+                if menu_rows.iter().any(|known| known.id == entry.id) {
                     continue;
                 }
-                menu.push(entry);
+                menu_rows.push(entry);
             }
         }
-        menu
+        menu_rows
     }
 
     /// Runs one of the active tool's menu rows, answering the commands it asks
@@ -1342,6 +1356,7 @@ impl ToolRegistry {
         item: &str,
         world: &World,
     ) -> Result<Vec<EditorCommand>, String> {
+        // Step 1: the base tool answers, or refuses by naming what it adds.
         let Some(tool) = self.active_record() else {
             return Err(format!("no tool is active, so '{item}' has no menu row"));
         };
@@ -1352,6 +1367,8 @@ impl ToolRegistry {
         if base_outcome.is_ok() {
             return base_outcome;
         }
+        // Step 2: ask the attached extensions, and answer the first that takes
+        // the row.
         for extension in self.attached_extensions(entity, world) {
             if !extension.applies_to_kind(kind) {
                 continue;
@@ -1362,6 +1379,7 @@ impl ToolRegistry {
                 }
             }
         }
+        // Nobody took the row, so the base tool's refusal is the answer.
         base_outcome
     }
 
@@ -1385,13 +1403,13 @@ impl ToolRegistry {
                 return Some(assigned);
             }
         }
-        let extensions: Vec<ToolInsertElementFn> = self
+        let inserts: Vec<ToolInsertElementFn> = self
             .attached_extensions(entity, world)
             .iter()
             .filter(|extension| extension.applies_to_kind(kind))
             .filter_map(|extension| extension.hooks.insert)
             .collect();
-        for insert in extensions {
+        for insert in inserts {
             if let Some(assigned) = insert(entity, kind, id, transform, world) {
                 return Some(assigned);
             }
@@ -1414,15 +1432,15 @@ impl ToolRegistry {
         if let Some(remove) = self.active_record().and_then(|tool| tool.hooks.remove) {
             removed = Some(remove(entity, kind, elements, world));
         }
-        let extensions: Vec<ToolRemoveElementsFn> = self
+        let removes: Vec<ToolRemoveElementsFn> = self
             .attached_extensions(entity, world)
             .iter()
             .filter(|extension| extension.applies_to_kind(kind))
             .filter_map(|extension| extension.hooks.remove)
             .collect();
-        for remove in extensions {
-            let count = remove(entity, kind, elements, world);
-            removed = Some(removed.unwrap_or(0) + count);
+        for remove in removes {
+            let removed_count = remove(entity, kind, elements, world);
+            removed = Some(removed.unwrap_or(0) + removed_count);
         }
         removed
     }
@@ -1430,7 +1448,7 @@ impl ToolRegistry {
     /// What the active tool and its attached extensions make of a press on one
     /// of `kind`'s elements.
     ///
-    /// The chain the design states: the base tool is asked first, and an
+    /// The chain every hook follows: the base tool is asked first, and an
     /// extension is asked only while the answer so far is
     /// [`PressResponse::Default`]. The first answer that is not `Default` wins.
     pub fn active_press(
@@ -1443,9 +1461,9 @@ impl ToolRegistry {
         world: &World,
     ) -> PressResponse {
         if let Some(press) = self.active_record().and_then(|tool| tool.hooks.press) {
-            let response = press(entity, element, click, selected, world);
-            if response != PressResponse::Default {
-                return response;
+            let press_response = press(entity, element, click, selected, world);
+            if press_response != PressResponse::Default {
+                return press_response;
             }
         }
         for extension in self.attached_extensions(entity, world) {
@@ -1455,9 +1473,9 @@ impl ToolRegistry {
             let Some(press) = extension.hooks.press else {
                 continue;
             };
-            let response = press(entity, element, click, selected, world);
-            if response != PressResponse::Default {
-                return response;
+            let extension_press_response = press(entity, element, click, selected, world);
+            if extension_press_response != PressResponse::Default {
+                return extension_press_response;
             }
         }
         PressResponse::Default
@@ -1481,22 +1499,22 @@ impl ToolRegistry {
         selected: &[u64],
         world: &World,
     ) -> KeyResponse {
-        if let Some(handle) = self.active_record().and_then(|tool| tool.hooks.key) {
-            let response = handle(entity, key, selected, world);
-            if response != KeyResponse::Default {
-                return response;
+        if let Some(answer_key) = self.active_record().and_then(|tool| tool.hooks.key) {
+            let key_response = answer_key(entity, key, selected, world);
+            if key_response != KeyResponse::Default {
+                return key_response;
             }
         }
         for extension in self.attached_extensions(entity, world) {
             if !extension.binds_key(key) || !extension.applies_to_kind(kind) {
                 continue;
             }
-            let Some(handle) = extension.hooks.key else {
+            let Some(answer_key) = extension.hooks.key else {
                 continue;
             };
-            let response = handle(entity, key, selected, world);
-            if response != KeyResponse::Default {
-                return response;
+            let extension_key_response = answer_key(entity, key, selected, world);
+            if extension_key_response != KeyResponse::Default {
+                return extension_key_response;
             }
         }
         KeyResponse::Default
@@ -1542,7 +1560,7 @@ impl ToolRegistry {
 
     /// The active tool's name, or `None` when no tool is active.
     pub fn active(&self) -> Option<&str> {
-        self.active.as_deref()
+        self.active_tool.as_deref()
     }
 
     /// Returns whether `name` is a registered tool's name.
@@ -1562,7 +1580,7 @@ impl ToolRegistry {
     pub fn set_active(&mut self, name: Option<&str>) -> Result<(), String> {
         match name {
             None => {
-                self.active = None;
+                self.active_tool = None;
                 Ok(())
             }
             Some(name) => {
@@ -1571,14 +1589,14 @@ impl ToolRegistry {
                     .iter()
                     .find(|tool| tool.name.eq_ignore_ascii_case(name))
                 else {
-                    let known: Vec<&str> =
+                    let known_names: Vec<&str> =
                         self.tools.iter().map(|tool| tool.name.as_str()).collect();
                     return Err(format!(
                         "no tool is named '{name}'; the registered tools are {}",
-                        known.join(", ")
+                        known_names.join(", ")
                     ));
                 };
-                self.active = Some(tool.name.clone());
+                self.active_tool = Some(tool.name.clone());
                 Ok(())
             }
         }
@@ -1598,12 +1616,11 @@ impl pill_engine::Resource for ToolRegistry {
 }
 
 impl fmt::Display for ToolRegistry {
-    /// One line per tool, the active one marked, which is what `dump tools`
-    /// logs. An extension follows the tool it extends, indented and marked
-    /// with where it sits in the chain.
+    /// One line per tool, the active one marked. An extension follows the tool
+    /// it extends, indented and marked with where it sits in the chain.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for tool in &self.tools {
-            let active = self.active.as_deref() == Some(tool.name.as_str());
+            let active = self.active_tool.as_deref() == Some(tool.name.as_str());
             writeln!(
                 formatter,
                 "{}{} ({})",
@@ -1631,7 +1648,8 @@ impl fmt::Display for ToolRegistry {
 // The space each tool remembers
 // =============================================================================
 
-/// The name [`ToolSpaceChoices`] registers under.
+/// The shared name [`ToolSpaceChoices`] registers under, so every artifact
+/// that compiles this crate finds one set of choices.
 pub const SPACE_CHOICES_RESOURCE_NAME: &str = "pill_editor_core::ToolSpaceChoices";
 
 /// The gizmo space one tool was last on.
@@ -1643,7 +1661,8 @@ pub struct SpaceChoice {
     pub frame: Option<u8>,
 }
 
-/// The tool frame each tool was last switched to, for the session.
+/// The gizmo space and tool frame each tool was last switched to, for the
+/// session.
 ///
 /// The gizmo's space is a setting the preferences file keeps, so it can only
 /// name World or Local. A tool frame is session state: this resource remembers
@@ -1651,19 +1670,19 @@ pub struct SpaceChoice {
 /// to it, while a tool that was never on a frame comes back on the setting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolSpaceChoices {
-    by_tool: BTreeMap<String, SpaceChoice>,
+    choices_by_tool: BTreeMap<String, SpaceChoice>,
 }
 
 impl ToolSpaceChoices {
     /// What `tool` was last on, or `None` when it was never switched.
     pub fn choice(&self, tool: &str) -> Option<SpaceChoice> {
-        self.by_tool.get(tool).copied()
+        self.choices_by_tool.get(tool).copied()
     }
 
     /// Records that `tool` is now on `space`, in `frame` when that is one of
     /// the tool's frames.
     pub fn remember(&mut self, tool: &str, space: GizmoSpace, frame: Option<u8>) {
-        self.by_tool
+        self.choices_by_tool
             .insert(tool.to_string(), SpaceChoice { space, frame });
     }
 }
@@ -1687,7 +1706,7 @@ impl pill_engine::Resource for ToolSpaceChoices {
 /// Returns the world's tool registry, inserting the built-ins when the world
 /// has none.
 ///
-/// Every reader goes through this function so the three built-ins are present
+/// Every writer goes through this function so the three built-ins are present
 /// even in a world built by a test or by a headless run that never opened a
 /// toolbox.
 pub fn tool_registry_mut(world: &mut World) -> &mut ToolRegistry {
@@ -1708,8 +1727,8 @@ pub fn selection_frames(world: &World) -> Vec<CoordinateFrame> {
     let Some(registry) = world.get_resource::<ToolRegistry>() else {
         return Vec::new();
     };
-    let selector = world.get_resource::<EditorSelection>();
-    let (entity, selected) = match selector {
+    let selection = world.get_resource::<EditorSelection>();
+    let (entity, selected) = match selection {
         Some(selection) => (
             selection.elements().owner().or_else(|| selection.primary()),
             selection
@@ -1727,22 +1746,23 @@ pub fn selection_frames(world: &World) -> Vec<CoordinateFrame> {
     }
 }
 
-/// What a tool acts on: the entity the element selection belongs to (or the
-/// primary entity when nothing is selected yet), the kind the selection is on,
-/// and the selected ids in selection order.
+/// What a tool acts on: an entity, a kind name, and the selected element ids in
+/// selection order.
 ///
-/// One resolution serves the menu, the press hook, the key hook and the
-/// snapshot, so every hook is told about the same subject.
+/// The entity is the one the element selection belongs to, or the primary
+/// entity when nothing is selected yet. One resolution serves the menu, the
+/// press hook, the key hook and the snapshot, so every hook is told about the
+/// same subject.
 pub fn element_selection_subject(world: &World) -> Option<(Entity, String, Vec<u64>)> {
     let selection = world.get_resource::<EditorSelection>()?;
     let elements = selection.elements();
     let entity = elements.owner().or_else(|| selection.primary())?;
-    let ids = elements
+    let element_ids = elements
         .elements()
         .iter()
         .map(|element| element.id)
         .collect::<Vec<u64>>();
-    Some((entity, elements.kind().to_string(), ids))
+    Some((entity, elements.kind().to_string(), element_ids))
 }
 
 /// Makes `tool` the active one, and puts the gizmo back on the space that tool
@@ -1758,20 +1778,24 @@ pub fn element_selection_subject(world: &World) -> Option<(Entity, String, Vec<u
 /// Returns the registry's refusal when no tool has that name, and changes
 /// nothing then.
 pub fn activate_tool(world: &mut World, tool: Option<&str>) -> Result<(), String> {
+    // Step 1: make the tool active, or refuse a name nobody registered.
     tool_registry_mut(world).set_active(tool)?;
+    // Step 2: read the frames the new tool offers for the current selection.
     let frames = selection_frames(world);
+    // Step 3: make sure the gizmo state and the per-tool memory exist.
     if world.get_resource::<GizmoState>().is_none() {
         world.insert_resource(GizmoState::default());
     }
     if world.get_resource::<ToolSpaceChoices>().is_none() {
         world.insert_resource(ToolSpaceChoices::default());
     }
-    let choices = world
+    // Step 4: put the gizmo back on the space this tool was last on.
+    let space_choices = world
         .get_resource::<ToolSpaceChoices>()
         .cloned()
         .unwrap_or_default();
     if let Some(state) = world.get_resource_mut::<GizmoState>() {
-        crate::gizmo::follow_tool(state, &choices, tool, frames.len());
+        crate::gizmo::follow_tool(state, &space_choices, tool, frames.len());
     }
     Ok(())
 }
@@ -1792,8 +1816,8 @@ pub fn active_tool(engine: &Engine) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// A tool that is not a built-in, registered to prove the registry
-    /// replaces rather than appends.
+    /// A tool that is not a built-in, the first half of the pair that proves
+    /// the registry replaces rather than appends.
     struct ProbeTool;
 
     impl EditorTool for ProbeTool {
@@ -1831,12 +1855,12 @@ mod tests {
     #[test]
     fn a_fresh_registry_lists_the_three_builtins_and_no_active_tool() {
         let registry = ToolRegistry::default();
-        let names: Vec<&str> = registry
+        let tool_names: Vec<&str> = registry
             .tools()
             .iter()
             .map(|tool| tool.name.as_str())
             .collect();
-        assert_eq!(names, ["translate", "rotate", "scale"]);
+        assert_eq!(tool_names, ["translate", "rotate", "scale"]);
         assert_eq!(registry.active(), None);
         assert!(registry.tools().iter().all(|tool| tool.global));
     }
@@ -1890,9 +1914,9 @@ mod tests {
         registry.register(&ProbeTool);
 
         let offered = registry.offered_component_tools(carrier, &world);
-        let names: Vec<&str> = offered.iter().map(|tool| tool.name.as_str()).collect();
+        let offered_names: Vec<&str> = offered.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(
-            names,
+            offered_names,
             ["transform"],
             "the suffix spelling matches the carrier's component"
         );
@@ -1916,13 +1940,13 @@ mod tests {
             has_component_named(&world, carrier, full_name),
             "{full_name} is the carrier's own name"
         );
-        let suffix = full_name.rsplit("::").next().unwrap_or(full_name);
+        let name_suffix = full_name.rsplit("::").next().unwrap_or(full_name);
         assert!(
-            has_component_named(&world, carrier, suffix),
-            "{suffix} matches by suffix"
+            has_component_named(&world, carrier, name_suffix),
+            "{name_suffix} matches by suffix"
         );
         assert!(!has_component_named(&world, carrier, "Missing"));
-        assert!(!has_component_named(&world, plain, suffix));
+        assert!(!has_component_named(&world, plain, name_suffix));
     }
 
     /// A global tool and a tool that names no component are never offered:
@@ -1936,16 +1960,18 @@ mod tests {
             registry.offered_component_tools(carrier, &world).is_empty(),
             "the three built-ins are global"
         );
-        let mut registry = ToolRegistry::default();
-        registry.register(&ProbeTool);
+        let mut probe_registry = ToolRegistry::default();
+        probe_registry.register(&ProbeTool);
         assert!(
-            registry.offered_component_tools(carrier, &world).is_empty(),
+            probe_registry
+                .offered_component_tools(carrier, &world)
+                .is_empty(),
             "a non-global tool that names no component is offered nowhere"
         );
     }
 
-    /// The record keeps the declaration through a re-registration, so a
-    /// reloaded image's row keeps appearing for the same entity.
+    /// The record keeps the component declaration a tool names, which is what
+    /// the offer rule reads.
     #[test]
     fn a_registered_tool_keeps_its_component_declaration() {
         let record = RegisteredTool::of(&TransformTool);
@@ -1953,8 +1979,8 @@ mod tests {
             record.requires_component.as_deref(),
             Some("TransformComponent")
         );
-        let bare = RegisteredTool::of(&ProbeTool);
-        assert_eq!(bare.requires_component, None);
+        let bare_record = RegisteredTool::of(&ProbeTool);
+        assert_eq!(bare_record.requires_component, None);
     }
 
     #[test]
@@ -1962,14 +1988,14 @@ mod tests {
         let mut registry = ToolRegistry::default();
         registry.register(&ProbeTool);
         registry.register(&ReloadedProbeTool);
-        let probes: Vec<&RegisteredTool> = registry
+        let probe_tools: Vec<&RegisteredTool> = registry
             .tools()
             .iter()
             .filter(|tool| tool.name == "probe")
             .collect();
-        assert_eq!(probes.len(), 1, "a reload must not duplicate a row");
-        assert_eq!(probes[0].label, "Probe reloaded");
-        assert!(!probes[0].global, "a component tool is not global");
+        assert_eq!(probe_tools.len(), 1, "a reload must not duplicate a row");
+        assert_eq!(probe_tools[0].label, "Probe reloaded");
+        assert!(!probe_tools[0].global, "a component tool is not global");
     }
 
     #[test]
@@ -2077,26 +2103,26 @@ mod tests {
 
     /// The two kinds a frame's test elements belong to.
     fn frame_kinds() -> Vec<ElementKind> {
-        let mut point = ElementKind::new("point");
-        point.color = [0.2, 0.4, 0.8, 1.0];
-        let mut tangent = ElementKind::new("tangent");
-        tangent.color = [0.2, 0.8, 0.4, 1.0];
-        tangent.box_select = false;
-        vec![point, tangent]
+        let mut point_kind = ElementKind::new("point");
+        point_kind.color = [0.2, 0.4, 0.8, 1.0];
+        let mut tangent_kind = ElementKind::new("tangent");
+        tangent_kind.color = [0.2, 0.8, 0.4, 1.0];
+        tangent_kind.box_select = false;
+        vec![point_kind, tangent_kind]
     }
 
     /// Three points on a line and a tangent above them, plus an element of a
     /// kind no kind describes, as a tool reports them for one entity.
     fn frame_report() -> Vec<ToolElement> {
-        let point = |id: u64, x: f32| ToolElement {
+        let point_element = |id: u64, x: f32| ToolElement {
             id,
             kind: "point".to_string(),
             transform: ElementTransform::at([x, 0.0, 0.0]),
         };
         vec![
-            point(0, 0.0),
-            point(1, 1.0),
-            point(2, 2.0),
+            point_element(0, 0.0),
+            point_element(1, 1.0),
+            point_element(2, 2.0),
             ToolElement {
                 id: 10,
                 kind: "tangent".to_string(),
@@ -2117,51 +2143,59 @@ mod tests {
         let mut world = World::default();
         let entity = world.create_entity().build().expect("entity builds");
         let kinds = frame_kinds();
-        let report = frame_report();
+        let reported_elements = frame_report();
         let mut selected = ElementSelection::default();
         selected.set("point".to_string(), vec![ElementRef { entity, id: 1 }]);
 
         // A fresh build with nothing hovered: the second point is the only one
         // drawn as selected, and the rest keep their kind's colour.
-        let (idle, map) =
-            element_handles(&report, &kinds, entity, &selected, HandleStates::default());
-        assert_eq!(idle.len(), report.len());
-        assert_eq!(idle[1].color, SELECTED_ELEMENT_COLOR);
-        assert!(idle[1].selected);
-        assert!(!idle[0].selected);
-        assert_eq!(idle[0].color, kinds[0].color);
-        assert_eq!(idle[3].color, kinds[1].color);
+        let (idle_handles, handle_map) = element_handles(
+            &reported_elements,
+            &kinds,
+            entity,
+            &selected,
+            HandleStates::default(),
+        );
+        assert_eq!(idle_handles.len(), reported_elements.len());
+        assert_eq!(idle_handles[1].color, SELECTED_ELEMENT_COLOR);
+        assert!(idle_handles[1].selected);
+        assert!(!idle_handles[0].selected);
+        assert_eq!(idle_handles[0].color, kinds[0].color);
+        assert_eq!(idle_handles[3].color, kinds[1].color);
         // A kind the tool does not describe still draws, with the defaults.
-        assert_eq!(idle[4].color, ElementKind::new("unknown").color);
-        assert_eq!(idle[4].shape, GizmoPointShape::Circle);
+        assert_eq!(idle_handles[4].color, ElementKind::new("unknown").color);
+        assert_eq!(idle_handles[4].shape, GizmoPointShape::Circle);
 
-        // Every handle is in the element band, and the map answers what the
-        // handle picks.
-        for handle in &idle {
+        // Every handle is in the element band, and the handle map answers what
+        // the handle picks.
+        for element_handle in &idle_handles {
             assert!(
-                crate::gizmo::element_handle_slot(handle.handle).is_some(),
+                crate::gizmo::element_handle_slot(element_handle.handle).is_some(),
                 "an element handle never reads as a gizmo handle"
             );
         }
-        let target = map.target(idle[3].handle).expect("the tangent is mapped");
+        let target = handle_map
+            .target(idle_handles[3].handle)
+            .expect("the tangent is mapped");
         assert_eq!(target.entity, entity);
         assert_eq!(target.element, 10);
         assert_eq!(target.kind, "tangent");
 
         // Hovering the first point brightens it and leaves the selected point
         // alone.
-        let states = HandleStates {
-            hovered: Some(idle[0].handle),
+        let handle_states = HandleStates {
+            hovered: Some(idle_handles[0].handle),
             active: None,
         };
-        let (hovered, _) = element_handles(&report, &kinds, entity, &selected, states);
-        assert_ne!(hovered[0].color, idle[0].color);
-        assert!(hovered[0].color[0] > idle[0].color[0]);
-        assert_eq!(hovered[1].color, SELECTED_ELEMENT_COLOR);
+        let (hovered_handles, _) =
+            element_handles(&reported_elements, &kinds, entity, &selected, handle_states);
+        assert_ne!(hovered_handles[0].color, idle_handles[0].color);
+        assert!(hovered_handles[0].color[0] > idle_handles[0].color[0]);
+        assert_eq!(hovered_handles[1].color, SELECTED_ELEMENT_COLOR);
     }
 
-    /// The hit test is the pick quad's square: inside it a press hits, past it
-    /// the press misses, however far the pointer is along one axis.
+    /// The hit test covers the square a drawn mark fills: a press inside it
+    /// hits and a press past it misses, on either axis on its own.
     #[test]
     fn an_element_handle_covers_its_pick_square() {
         let mut world = World::default();
@@ -2173,12 +2207,12 @@ mod tests {
             &ElementSelection::default(),
             HandleStates::default(),
         );
-        let point = &handles[0];
-        let reach = point.size_pixels * 0.5 + ELEMENT_PICK_SLACK_PIXELS;
-        assert!(point.covers_pixel(100.0 + reach, 100.0, (100.0, 100.0)));
-        assert!(point.covers_pixel(100.0, 100.0 - reach, (100.0, 100.0)));
-        assert!(!point.covers_pixel(100.0 + reach + 0.5, 100.0, (100.0, 100.0)));
-        assert!(!point.covers_pixel(100.0, 100.0 + reach + 0.5, (100.0, 100.0)));
+        let point_handle = &handles[0];
+        let reach_pixels = point_handle.size_pixels * 0.5 + ELEMENT_PICK_SLACK_PIXELS;
+        assert!(point_handle.covers_pixel(100.0 + reach_pixels, 100.0, (100.0, 100.0)));
+        assert!(point_handle.covers_pixel(100.0, 100.0 - reach_pixels, (100.0, 100.0)));
+        assert!(!point_handle.covers_pixel(100.0 + reach_pixels + 0.5, 100.0, (100.0, 100.0)));
+        assert!(!point_handle.covers_pixel(100.0, 100.0 + reach_pixels + 0.5, (100.0, 100.0)));
     }
 
     /// A marquee takes the first kind it covers, in the tool's own order, and
@@ -2187,21 +2221,21 @@ mod tests {
     fn a_marquee_takes_one_kind_in_report_order() {
         let mut world = World::default();
         let entity = world.create_entity().build().expect("entity builds");
-        let element = |id: u64, kind: &str, x: f32, y: f32| ProjectedElement {
+        let projected_element = |id: u64, kind: &str, x: f32, y: f32| ProjectedElement {
             element: ElementRef { entity, id },
             kind: kind.to_string(),
             x,
             y,
         };
-        let projected = vec![
-            element(0, "point", 10.0, 10.0),
-            element(1, "point", 20.0, 12.0),
-            element(2, "point", 30.0, 14.0),
-            element(10, "tangent", 15.0, 11.0),
+        let projected_elements = vec![
+            projected_element(0, "point", 10.0, 10.0),
+            projected_element(1, "point", 20.0, 12.0),
+            projected_element(2, "point", 30.0, 14.0),
+            projected_element(10, "tangent", 15.0, 11.0),
         ];
         let kinds = frame_kinds();
         let over_the_points = marquee_selection(
-            &projected,
+            &projected_elements,
             MarqueeRect::from_corners((5.0, 5.0), (35.0, 20.0)),
             &kinds,
         );
@@ -2216,7 +2250,7 @@ mod tests {
         // A rectangle over the tangent only finds nothing: the tangent's kind
         // does not allow box select, so the marquee never takes it.
         let over_the_tangent = marquee_selection(
-            &projected,
+            &projected_elements,
             MarqueeRect::from_corners((14.0, 10.0), (16.0, 12.0)),
             &kinds,
         );
@@ -2228,7 +2262,7 @@ mod tests {
         // A rectangle over nothing is an empty selection, which the caller
         // records as a clear.
         let over_nothing = marquee_selection(
-            &projected,
+            &projected_elements,
             MarqueeRect::from_corners((90.0, 90.0), (99.0, 99.0)),
             &kinds,
         );
@@ -2275,8 +2309,8 @@ mod tests {
         if world.get_resource::<ProbeWrites>().is_none() {
             world.insert_resource(ProbeWrites::default());
         }
-        if let Some(writes) = world.get_resource_mut::<ProbeWrites>() {
-            writes.0.extend_from_slice(moves);
+        if let Some(probe_writes) = world.get_resource_mut::<ProbeWrites>() {
+            probe_writes.0.extend_from_slice(moves);
         }
     }
 
@@ -2321,11 +2355,11 @@ mod tests {
             .set_active(Some("writing_probe"))
             .expect("the probe is registered");
         assert!(registry.active_set_transforms(entity, &moves, &mut world));
-        let writes = world
+        let probe_writes = world
             .get_resource::<ProbeWrites>()
             .expect("the probe took the moves")
             .clone();
-        assert_eq!(writes.0, moves);
+        assert_eq!(probe_writes.0, moves);
         let frames = registry.active_frames(entity, &[3], &world);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].name, "probe frame");
@@ -2335,27 +2369,27 @@ mod tests {
     /// choice leaves it alone, and choosing again replaces it.
     #[test]
     fn space_choices_remember_each_tool() {
-        let mut choices = ToolSpaceChoices::default();
-        assert!(choices.choice("fixture").is_none());
-        choices.remember("fixture", GizmoSpace::Local, Some(1));
-        choices.remember("other", GizmoSpace::Local, None);
+        let mut space_choices = ToolSpaceChoices::default();
+        assert!(space_choices.choice("fixture").is_none());
+        space_choices.remember("fixture", GizmoSpace::Local, Some(1));
+        space_choices.remember("other", GizmoSpace::Local, None);
         assert_eq!(
-            choices.choice("fixture"),
+            space_choices.choice("fixture"),
             Some(SpaceChoice {
                 space: GizmoSpace::Local,
                 frame: Some(1),
             })
         );
         assert_eq!(
-            choices.choice("other"),
+            space_choices.choice("other"),
             Some(SpaceChoice {
                 space: GizmoSpace::Local,
                 frame: None,
             })
         );
-        choices.remember("fixture", GizmoSpace::World, None);
+        space_choices.remember("fixture", GizmoSpace::World, None);
         assert_eq!(
-            choices.choice("fixture"),
+            space_choices.choice("fixture"),
             Some(SpaceChoice {
                 space: GizmoSpace::World,
                 frame: None,
@@ -2363,15 +2397,12 @@ mod tests {
         );
     }
 
-    /// What a probe tool's overrides and edits did, so a test can read them
-    /// back out of the world.
+    /// A marker resource a test can insert. While it is in the world, the
+    /// probe's press hook answers with the editor's rule instead of its own.
     #[derive(Clone, Debug, Default, PartialEq)]
     struct ProbeTrace {
-        /// The presses the tool answered, as `(element, extended)`.
         presses: Vec<(u64, bool)>,
-        /// The keys it answered.
         keys: Vec<String>,
-        /// The selection changes it heard, as `(before, after)` counts.
         changes: Vec<(usize, usize)>,
     }
 
@@ -2414,11 +2445,11 @@ mod tests {
         _entity: Entity,
         kind: &str,
         _selected: &[u64],
-        item: &str,
+        item_id: &str,
         _world: &World,
     ) -> Result<Vec<EditorCommand>, String> {
-        if item == "refuse" {
-            return Err(format!("{kind} refuses {item}"));
+        if item_id == "refuse" {
+            return Err(format!("{kind} refuses {item_id}"));
         }
         Ok(Vec::new())
     }
@@ -2426,13 +2457,13 @@ mod tests {
     fn probe_insert(
         _entity: Entity,
         _kind: &str,
-        id: Option<u64>,
+        requested_element_id: Option<u64>,
         _transform: ElementTransform,
         _world: &mut World,
     ) -> Option<u64> {
         // An id the caller asks for is honoured, which is what a restored
         // element needs; otherwise the tool chooses.
-        Some(id.unwrap_or(99))
+        Some(requested_element_id.unwrap_or(99))
     }
 
     fn probe_remove(_entity: Entity, _kind: &str, elements: &[u64], _world: &mut World) -> usize {
@@ -2441,20 +2472,20 @@ mod tests {
 
     fn probe_press(
         _entity: Entity,
-        element: u64,
+        element_id: u64,
         click: SelectionClick,
         _selected: &[u64],
         world: &World,
     ) -> PressResponse {
-        // The probe answers from what it can read, so the test proves the
-        // world reached the hook.
+        // A world holding the marker resource asks for the editor's own rule,
+        // which is how a test proves the world reached the hook.
         if world.get_resource::<ProbeTrace>().is_some() {
             return PressResponse::Default;
         }
         if click == SelectionClick::Add {
             PressResponse::Consume
         } else {
-            PressResponse::Select(vec![element])
+            PressResponse::Select(vec![element_id])
         }
     }
 
@@ -2593,8 +2624,8 @@ mod tests {
             registry.active_remove(entity, "point", &[4, 5], &mut world),
             Some(2)
         );
-        // The trace default is untouched by the edits: they are the tool's own
-        // writes, not the press path.
+        // The edits leave `ProbeTrace` out of the world: they are the tool's
+        // own writes and never go through the press hook.
         assert!(world.get_resource::<ProbeTrace>().is_none());
     }
 
@@ -2610,11 +2641,11 @@ mod tests {
         let mut selection = EditorSelection::default();
         selection.set_entities(vec![entity]);
         world.insert_resource(selection);
-        let (owner, kind, ids) =
+        let (element_owner, kind_name, element_ids) =
             element_selection_subject(&world).expect("the primary entity is a subject");
-        assert_eq!(owner, entity);
-        assert_eq!(kind, "");
-        assert!(ids.is_empty());
+        assert_eq!(element_owner, entity);
+        assert_eq!(kind_name, "");
+        assert!(element_ids.is_empty());
 
         let mut selection = EditorSelection::default();
         selection.set_entities(vec![entity]);
@@ -2623,10 +2654,11 @@ mod tests {
             vec![ElementRef { entity, id: 2 }, ElementRef { entity, id: 5 },]
         ));
         world.insert_resource(selection);
-        let (owner, kind, ids) = element_selection_subject(&world).expect("the slot is a subject");
-        assert_eq!(owner, entity);
-        assert_eq!(kind, "point");
-        assert_eq!(ids, vec![2, 5], "ids keep the selection's own order");
+        let (slot_owner, slot_kind, slot_ids) =
+            element_selection_subject(&world).expect("the slot is a subject");
+        assert_eq!(slot_owner, entity);
+        assert_eq!(slot_kind, "point");
+        assert_eq!(slot_ids, vec![2, 5], "ids keep the selection's own order");
     }
 
     // -------------------------------------------------------------------------
@@ -2669,25 +2701,25 @@ mod tests {
         _entity: Entity,
         _kind: &str,
         _selected: &[u64],
-        item: &str,
+        item_id: &str,
         _world: &World,
     ) -> Result<Vec<EditorCommand>, String> {
-        if item == BASE_ROW {
+        if item_id == BASE_ROW {
             return Ok(Vec::new());
         }
-        Err(format!("the probe tool adds no '{item}' row"))
+        Err(format!("the probe tool adds no '{item_id}' row"))
     }
 
     /// The probe tool's press rule: a press on element 1 is taken, every other
     /// press is the editor's.
     fn extension_base_press(
         _entity: Entity,
-        element: u64,
+        element_id: u64,
         _click: SelectionClick,
         _selected: &[u64],
         _world: &World,
     ) -> PressResponse {
-        if element == 1 {
+        if element_id == 1 {
             return PressResponse::Consume;
         }
         PressResponse::Default
@@ -2840,9 +2872,9 @@ mod tests {
     /// The same kind name again, with a colour nothing else uses: a reader can
     /// tell which declaration survived by the colour.
     fn extension_duplicate_kinds(out: &mut Vec<ElementKind>) {
-        let mut duplicate = ElementKind::new(EXTENSION_ADDED_KIND);
-        duplicate.color = [0.0, 1.0, 0.0, 1.0];
-        out.push(duplicate);
+        let mut duplicate_kind = ElementKind::new(EXTENSION_ADDED_KIND);
+        duplicate_kind.color = [0.0, 1.0, 0.0, 1.0];
+        out.push(duplicate_kind);
     }
 
     /// The first extension's row.
@@ -2867,13 +2899,13 @@ mod tests {
         _entity: Entity,
         _kind: &str,
         _selected: &[u64],
-        item: &str,
+        item_id: &str,
         _world: &World,
     ) -> Result<Vec<EditorCommand>, String> {
-        if item == "first" {
+        if item_id == "first" {
             return Ok(Vec::new());
         }
-        Err(format!("the first extension adds no '{item}' row"))
+        Err(format!("the first extension adds no '{item_id}' row"))
     }
 
     /// The second extension's row, offered for every kind.
@@ -2895,13 +2927,13 @@ mod tests {
         _entity: Entity,
         _kind: &str,
         _selected: &[u64],
-        item: &str,
+        item_id: &str,
         _world: &World,
     ) -> Result<Vec<EditorCommand>, String> {
-        if item == "second" {
+        if item_id == "second" {
             return Ok(Vec::new());
         }
-        Err(format!("the second extension adds no '{item}' row"))
+        Err(format!("the second extension adds no '{item_id}' row"))
     }
 
     /// The late extension's rows: one of its own, and one under the base's id,
@@ -2928,24 +2960,24 @@ mod tests {
         _entity: Entity,
         _kind: &str,
         _selected: &[u64],
-        item: &str,
+        item_id: &str,
         _world: &World,
     ) -> Result<Vec<EditorCommand>, String> {
-        if item == "late" {
+        if item_id == "late" {
             return Ok(Vec::new());
         }
-        Err(format!("the late extension adds no '{item}' row"))
+        Err(format!("the late extension adds no '{item_id}' row"))
     }
 
     /// The first extension's press: it selects element 7.
     fn first_press(
         _entity: Entity,
-        element: u64,
+        element_id: u64,
         _click: SelectionClick,
         _selected: &[u64],
         _world: &World,
     ) -> PressResponse {
-        if element == 7 {
+        if element_id == 7 {
             return PressResponse::Select(vec![7]);
         }
         PressResponse::Default
@@ -3004,13 +3036,13 @@ mod tests {
     fn an_extension_is_attached_by_its_base_and_the_entitys_component() {
         let (mut world, carrier, plain) = extension_world();
         let registry = world.get_resource::<ToolRegistry>().expect("registered");
-        let attached: Vec<&str> = registry
+        let attached_extension_names: Vec<&str> = registry
             .attached_extensions(carrier, &world)
             .iter()
             .map(|extension| extension.name.as_str())
             .collect();
         assert_eq!(
-            attached,
+            attached_extension_names,
             ["first extension", "second extension", "late extension"],
             "every extension of the base, in order"
         );
@@ -3043,9 +3075,9 @@ mod tests {
         let (world, carrier, plain) = extension_world();
         let registry = world.get_resource::<ToolRegistry>().expect("registered");
         let kinds = registry.active_kinds(carrier, &world);
-        let names: Vec<&str> = kinds.iter().map(|kind| kind.name.as_str()).collect();
+        let kind_names: Vec<&str> = kinds.iter().map(|kind| kind.name.as_str()).collect();
         assert_eq!(
-            names,
+            kind_names,
             [EXTENSION_KIND, EXTENSION_ADDED_KIND],
             "the base kind, then the kind an extension added"
         );
@@ -3055,8 +3087,8 @@ mod tests {
             "the first declaration of a kind name is the one that survives"
         );
         // On the entity without the component the first extension is not
-        // attached, so the late one's declaration of the same kind is the first
-        // one in, and its colour is the one a reader sees.
+        // attached, so the late extension's declaration of the same kind is the
+        // first one in the list, and its colour is the one a reader sees.
         let plain_kinds = registry.active_kinds(plain, &world);
         assert_eq!(
             plain_kinds
@@ -3089,9 +3121,9 @@ mod tests {
         let (world, carrier, plain) = extension_world();
         let registry = world.get_resource::<ToolRegistry>().expect("registered");
         let rows = registry.active_menu(carrier, EXTENSION_KIND, &[], &world);
-        let ids: Vec<&str> = rows.iter().map(|entry| entry.id.as_str()).collect();
+        let row_ids: Vec<&str> = rows.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(
-            ids,
+            row_ids,
             [BASE_ROW, "first", "second", "late"],
             "the base's row first, then each extension's in order"
         );
@@ -3216,13 +3248,13 @@ mod tests {
         registry.register_extension::<FirstExtension>();
         registry.register_extension::<SecondExtension>();
         registry.register_extension::<FirstExtension>();
-        let names: Vec<&str> = registry
+        let extension_names: Vec<&str> = registry
             .extensions()
             .iter()
             .map(|extension| extension.name.as_str())
             .collect();
         assert_eq!(
-            names,
+            extension_names,
             ["first extension", "second extension", "late extension"]
         );
         registry.clear_extensions();

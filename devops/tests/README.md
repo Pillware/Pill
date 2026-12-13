@@ -14,17 +14,13 @@
 10. **One, or all.** Any suite runs alone (`python devops/tests/test_...py`); `run_all.py` runs the whole set.
 11. **Manual checks.** A few suites need a real screen or mouse, so they never run by default.
 12. **Found, not listed.** A new `test_*.py` with a header joins the pipeline automatically.
-13. **Results.** Runs record under `.construction_site/runs/`; `run_all.py --catalogue` shows each suite's last result.
-14. **Agents wrap their runs.** An agent starts suites and gates through `agent_run.py`, which records the status, full log and notes under `.construction_site/runs/`.
-15. **Tagged for history.** Run tags (`--item`, `--check`) feed `work ingest` and `work checks`, so the check's recorded time is a median of real runs.
-16. **Timeouts always.** Agent-started runs carry a `--timeout`, so a wait on the wrong log text ends instead of hanging.
-17. **Scoped first for agents.** Agents use `check_relevant.py` while iterating and the full gate only at milestones - and after a failure they re-run the scoped selection, not the gate.
-18. **Lint before done.** `check_changed.py` formats and lints the changed Rust files before an agent calls work finished.
-19. **Keep out while it runs.** Don't edit a file a running suite owns - its restore would overwrite it. That applies to agents too.
-20. **Docs come from the suites.** The catalogue below is generated from each suite's own header (`--write-catalogue`).
-21. **Numbers live elsewhere.** Performance measurement lives in the untracked `local/devops/`, not here.
-22. **The full gate.** `verify.py` runs this directory plus every other CI check - it is what CI calls.
-23. **Editor rule.** Build `pill_editor` right before its suite, with nothing in between.
+13. **Results.** Every suite prints its own PASS/FAIL verdict; `run_all.py` ends with one summary line per suite and its time.
+14. **Timeouts.** Long suites take a `--timeout`, so a wait on the wrong log text ends instead of hanging.
+15. **Keep out while it runs.** Don't edit a file a running suite owns - its restore would overwrite it.
+16. **Docs come from the suites.** The catalogue below is generated from each suite's own header (`--write-catalogue`).
+17. **Numbers live elsewhere.** Performance measurement lives in the untracked `local/devops/`, not here.
+18. **The full gate.** `verify.py` runs this directory plus every other CI check - it is what CI calls.
+19. **Editor rule.** Build `pill_editor` right before its suite, with nothing in between.
 
 The pass/fail checks for Pill. Every script here asserts and
 returns a non-zero exit code on failure, and every script runs standalone
@@ -46,17 +42,29 @@ manual ones set aside - and that is the order they run in.
 
 ## Contents
 
-- [Run only what your change needs](#run-only-what-your-change-needs)
-- [The suites themselves](#the-suites-themselves)
-- [Where they run in CI](#where-they-run-in-ci)
-- [How an end-to-end suite works](#how-an-end-to-end-suite-works)
-- [Files the suites edit](#files-the-suites-edit)
-- [Suite reference](#suite-reference)
-- [Writing a new end-to-end suite](#writing-a-new-end-to-end-suite)
-- [Gate matrix](#gate-matrix)
-- [Generated C# mirrors](#generated-c-mirrors)
-- [Known quirks](#known-quirks)
-- [Performance measurement](#performance-measurement)
+- [devops/tests](#devopstests)
+  - [Summary](#summary)
+  - [Contents](#contents)
+  - [Running](#running)
+    - [Run only what your change needs](#run-only-what-your-change-needs)
+    - [The suites themselves](#the-suites-themselves)
+    - [Where they run in CI](#where-they-run-in-ci)
+  - [How an end-to-end suite works](#how-an-end-to-end-suite-works)
+    - [The host's log is the contract](#the-hosts-log-is-the-contract)
+  - [Files the suites edit](#files-the-suites-edit)
+    - [Edits and restores](#edits-and-restores)
+    - [Rules while a suite is running](#rules-while-a-suite-is-running)
+  - [Suite reference](#suite-reference)
+    - [Catalogue](#catalogue)
+    - [Static checks (no host)](#static-checks-no-host)
+    - [End-to-end suites (start a host, edit files)](#end-to-end-suites-start-a-host-edit-files)
+    - [Build and smoke checks](#build-and-smoke-checks)
+    - [Manual scripts (not in `run_all.py`)](#manual-scripts-not-in-run_allpy)
+  - [Writing a new end-to-end suite](#writing-a-new-end-to-end-suite)
+  - [Gate matrix](#gate-matrix)
+  - [Generated C# mirrors](#generated-c-mirrors)
+  - [Known quirks](#known-quirks)
+  - [Performance measurement](#performance-measurement)
 
 ## Running
 
@@ -103,8 +111,7 @@ python devops/tests/test_hot_reload_suite.py
 python devops/tests/test_hot_reload_migration.py --cycles 3
 ```
 
-Roughly how long runs take on the development machine (the catalogue below
-carries each suite's last recorded result):
+Roughly how long runs take on the development machine:
 
 | Run                                                                    | Roughly                        |
 | ---------------------------------------------------------------------- | ------------------------------ |
@@ -149,9 +156,6 @@ Common flags on the end-to-end suites:
   The binary is never taken on trust: the suite checks it was built from the
   same posture (`HostPosture`) and from sources no newer than it, and refuses
   to run otherwise.
-
-When an agent runs a suite, it goes through `.agents/site/agent_run.py`
-(see `AGENTS.md`), which records the output under `.construction_site/runs/`.
 
 ### Where they run in CI
 
@@ -267,9 +271,11 @@ runs. Every suite puts its files back when it finishes, including when it fails.
   original, so the host's watcher never sees a half-written file. Suites that
   must preserve line endings exactly (`test_hot_patch_coverage`,
   `test_patch_bookkeeping`, `test_reload_edit_during_build`,
-  `test_hot_reload_assets`) write raw bytes instead: Python's text mode
-  turns LF into CRLF on Windows, and the host would then see the whole file
-  as changed.
+  `test_hot_reload_assets`) use `atomic_write_bytes`: the same rename, with the
+  bytes written as they are, because Python's text mode turns LF into CRLF on
+  Windows and the host would then see the whole file as changed. Both replace
+  the target rather than truncating it, so a file a host still holds open just
+  after it exits is written once it lets go.
 - **Backups.** `BackupRegistry.capture(path)` records a file's bytes and
   modification time the first time it is called for that path. Later calls do
   nothing, so the saved copy is always the state before the suite started.
@@ -296,9 +302,9 @@ runs. Every suite puts its files back when it finishes, including when it fails.
   typed in the meantime.
 - **Ctrl+C is safe.** It raises `KeyboardInterrupt`, the `finally` blocks still
   run, and the files are restored.
-- **A hard kill skips the restore.** Task Manager, closing the terminal, or an
-  agent run reaching its `--timeout` all leave the edits on disk. Recover
-  tracked files with `git status` and `git checkout -- <file>`. Untracked files
+- **A hard kill skips the restore.** Task Manager, closing the terminal, or a
+  run reaching its `--timeout` all leave the edits on disk. Recover tracked
+  files with `git status` and `git checkout -- <file>`. Untracked files
   (for example a `.meta` you haven't committed) can't be recovered that way, so
   commit or copy them before running `test_hot_reload_assets.py`.
 - **Run suites one at a time.** The host lock already queues them, but two
@@ -310,8 +316,7 @@ runs. Every suite puts its files back when it finishes, including when it fails.
 ### Catalogue
 
 Generated from the suites' own headers by `run_all.py --write-catalogue`;
-edit the suite, not this table. `run_all.py --catalogue` prints the same table
-with each suite's last recorded result from `.construction_site/runs/`.
+edit the suite, not this table. `run_all.py --catalogue` prints the same table.
 
 <!-- catalogue:start (generated by run_all.py --write-catalogue) -->
 | Suite | Tier | Sets | Protects |
@@ -319,6 +324,7 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_app_icons.py` | static |  | The editor's icon files are a fresh generation of the Pill mark - so they cannot drift from the mark the menu bar draws, or be hand-edited into something Windows, macOS or Linux refuses - and each file's structure and pixels are valid. |
 | `test_app_packaging.py` | static |  | A Linux install carries a desktop entry a compositor can find the editor's icon through, and a macOS bundle carries the Info.plist and .icns that give it a Dock icon - the entry names files the tree really holds, and the pictures are the generated ones. |
 | `test_asset_metadata.py` | static |  | Every .meta under each project's res directory has its asset, and no two assets share a guid. |
+| `test_build_targets.py` | static |  | A build asked for a target by name builds that target's triple, and the bundle it generates carries the profile that target draws with - so two embedded device configs that share one triple are still told apart. |
 | `test_coding_standards.py` | static |  | Every .rs file follows the Pill comment and layout rules. |
 | `test_engine_feature_drift.py` | static |  | Every build the host spawns resolves the same engine features as the host itself. |
 | `test_engine_layout.py` | static |  | The engine core never links the facade or reads a registry; shared dylibs stay UI-free. |
@@ -327,7 +333,7 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_keycode_mirror.py` | static |  | The C# KeyCode mirror names the same keys in the same order as the engine table. |
 | `test_log_contract.py` | static | hot-reload | Every host log token a suite waits for still exists in the Rust sources. |
 | `test_renderer_boundaries.py` | static |  | Only GPU modules link wgpu, the renderer API stays renderer-free, data crates GPU-free. |
-| `test_run_pill.py` | static |  | The one command line a project starts with, so a renderer project, a headless project and the editor posture are decided by the settings rather than by whoever typed the cargo line. |
+| `test_pill_cli.py` | static |  | The one command line a project starts with: `run`, `build` and `settings`, the artifact a build target names, and the five lines it refuses - so a renderer project, a headless project and the editor posture are decided by the settings rather than by whoever typed the command. |
 | `test_shipping_bundle_roots.py` | static |  | A shipped build reads a module's resources from its asset pack: the generated build script names every linked module's `res` (its shader tree included) and packs it with the multi-root writer. |
 | `test_suite_standards.py` | static |  | Suites keep their run_all header, stop re-forking the core helpers, say |
 | `test_ui_tooltips.py` | static |  | Every tooltip in the editor and the shared UI crates is asked for through `pill_ui_kit::tooltip`, which aims it above the widget; egui's own `Response::on_hover_text` and its siblings aim it below and cannot be reached from either tree any more. |
@@ -344,7 +350,6 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_multi_surface.py` | host |  | One renderer drives two windows; a renderer reload reattaches the second surface. |
 | `test_patch_bookkeeping.py` | host |  | A failed reload keeps the live patch records, so rolling the patch back still works. |
 | `test_pbr_native.py` | host (manual) |  | The windowed frontend presents frames and shuts down cleanly. |
-| `test_picking.py` | host |  | Picking returns the entity under the cursor, or nothing, and outlines the hit entity. |
 | `test_project_editor_crate.py` | host |  | `<project>/<package>_editor/` is built and loaded only by an editor |
 | `test_ray_tracing_validation.py` | host |  | With `WGPU_VALIDATION=1` the Demo 1 scene traces its shadows, and the log carries no GPU error, no lost device and no crash. |
 | `test_reload_edit_during_build.py` | host | hot-reload | A save made during a build wins: the newer edit is the one built and loaded. |
@@ -356,10 +361,13 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_editor_egui.py` | editor | editor | The egui editor: startup, shell patch and reload, dock and viewports, selection and gizmo, inspector and assets, systems and preferences, theme layers, game view, toolbox and grid, recovery and clean exit. |
 | `test_editor_reload_eviction.py` | editor | editor | The editor keeps drawing across repeated project reloads: every entity, component, gizmo declaration, system and resource a generation records still resolves after the next generation arrives, and no image is unloaded while the process runs. |
 | `test_editor_tools.py` | editor | editor | The editor's tools layer end to end - the spline tool editing a `Spline` (points and tangents as elements, the tool's own coordinate frame, a drag written back and undone as one step, insert from the context menu, delete through the tool, an extension's kind and row attaching by a component) and the collider tool editing a `ColliderComponent` (six face handles, a face drag that changes `dimensions`, and a ball's single radius handle). |
+| `test_commit_policy.py` | build |  | Only the documented example projects live under `examples/`, no binary file a branch added or changed is over the size limit, nothing in the shipping bundle's folder is tracked but the stub, and no commit credits an AI tool as a co-author. |
 | `test_csharp_analyzer.py` | build |  | The PILL Roslyn analyzer rules: the C# project builds clean and a rule-breaking probe fails. |
+| `test_embedded_device_build.py` | build |  | The shipping binary still compiles, links and fits its size budget |
 | `test_engine_exports.py` | build |  | Each engine dylib stays below the Windows limit of 65,535 exported symbols. |
 | `test_examples.py` | build |  | Every example project builds in the release profile. |
 | `test_extension_examples.py` | build |  | An extension's example still builds and runs, and a new example cannot be added without being run. |
+| `test_shader_conformance.py` | build |  | every entry of the software renderer's conformance corpus - a built-in shader rewritten to mean the same maths - draws the same picture through the generated stage and through the interpreter, within one RGB565 step per channel. |
 | `test_shipping_smoke.py` | build |  | The shipping binary has no reload machinery, runs the project and never starts cargo. |
 | `test_web_smoke.py` | build |  | A project built for the browser mounts its assets and draws frames with WebGPU. |
 | `test_wrapper_entry_points.py` | build |  | A wrapper DLL exports the full loadable-artifact entry-point set. |
@@ -384,7 +392,6 @@ with each suite's last recorded result from `.construction_site/runs/`.
 | `test_hot_reload_suite.py`          | The main suite, in two sessions. **A** (`devops/tests/projects/native` + `pill_spline`): project reload with data surviving, schema migration, types removed from the project, module reload keeping its data (`existing=1`), repeated reloads staying stable, a removed module type dropped and re-seeded (`existing=0` after the restore), rollback when init fails. **B** (`devops/tests/projects/native` + `pill_spline`): the module-to-project cascade on its own - editing `pill_spline` reloads the module, the host queues a project reload, and the project's probe reports the new value, derived from the midpoint the running host printed (the check the folded `test_module_project_auto_reload.py` made alone). Also checks a clean restart. |
 | `test_hot_reload_migration.py`      | Component schema changes on reload: unchanged shape (fast path), added, removed, renamed and reordered fields, persistable downgraded to plain, a widened `Vec` element type, a retyped one whose snapshot no longer parses (row reset), and an alignment change that must be refused and rolled back. Asserts migrated entity counts and values. `--cycles N` repeats it.                                                                                                                                                                                                                                                                                                                                                                                   |
 | `test_multi_surface.py`             | One renderer, two windows: the standalone dev host's test frontend (`PILL_SECOND_VIEW=1`) opens surface 1 with its own camera; both present, a renderer reload reattaches surface 1, and closing its window detaches only it. Backs up and restores `pill_renderer/src/pill_renderer.rs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `test_picking.py`                   | Picking and outlines: the standalone dev host's test frontend (`PILL_PICK_TEST=1`) picks the center and the corner of `scene`'s window in one frame; the center answers with the model's entity, the corner with nothing, and the hit entity is outlined while the host keeps drawing without a GPU error.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `test_shared_component_identity.py` | A component and a resource linked by both the project and a module DLL, so each binary has its own `TypeId`. With `#[pill(shared)]` they bind to one registration; without it startup must fail with a collision error. Also: a module reload with two registrants, a resource inserted by one DLL and read by the other, and releasing values after a failed reload or failed first load. Runs the windowed host, because the native test project links the renderer.                                                                                                                                                                                                                                                                                            |
 | `test_csharp_bridge.py`             | The C# side (needs .NET 10 SDK): the generated mirror's exact layout, a warning-free managed build, calls in both directions, assembly swaps keeping state, three swaps in one session (the old `AssemblyLoadContext` must unload), component layout migration, systems re-registered after a signature change, and a changed startup method refused while the old assembly keeps running. Also checks the committed mirror matches what the host generates.                                                                                                                                                                                                                                                                                                  |
 | `test_reload_edit_during_build.py`  | Two saves, the second during the build started by the first: the newer save must win and actually be built. `--second-edit-delay` tunes the gap.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |

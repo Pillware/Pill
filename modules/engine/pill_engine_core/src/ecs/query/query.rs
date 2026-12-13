@@ -4,8 +4,8 @@
 //! # Responsibilities
 //!
 //! - Builds a query from a `&mut World` and caches the archetypes it matches.
-//! - Builds a [`ComponentMask`] for the target and one mask pair per filter
-//!   branch, so an archetype that cannot match is skipped.
+//! - Builds a [`ComponentMask`] for the target and one mask pair per usable
+//!   filter branch, so an archetype that cannot match is skipped.
 //! - Delegates iteration to [`QueryIterMut`] (sequential) or [`ParQueryIter`]
 //!   (parallel).
 //!
@@ -14,7 +14,8 @@
 //! The query caches the ids of the archetypes it matches, together with the
 //! world's archetype generation at the time of the scan. A later call to
 //! [`iter_mut`](Query::iter_mut) reuses that list while the generation is
-//! unchanged, and scans again only after archetypes were added or removed.
+//! unchanged. It scans again only after the set of archetypes changed: one was
+//! added or removed, or another storage was swapped in.
 
 // Current crate
 use crate::archetype::{Archetype, ArchetypeId};
@@ -73,7 +74,9 @@ pub struct Query<'w, Q: QueryTarget, F: QueryFilter = ()> {
     /// One `(include, exclude)` mask pair per branch of the filter, built once
     /// at construction. A filter with no restrictions produces no pair, an
     /// ordinary filter produces one, and [`Or`](crate::query::Or) produces one
-    /// per branch.
+    /// per branch. A tuple of filters combines their pairs, so it can produce
+    /// several pairs too. A branch whose include side names a component that
+    /// was never registered is dropped, because no archetype can satisfy it.
     filter_pairs: Vec<(ComponentMask, ComponentMask)>,
     /// The first target id the component registry could not resolve, if any.
     ///
@@ -83,8 +86,9 @@ pub struct Query<'w, Q: QueryTarget, F: QueryFilter = ()> {
     /// match archetypes that cannot serve it, and iteration would then panic in
     /// the column lookup.
     unresolved_target: Option<ComponentId>,
-    /// A shared component whose layout this binary declares differently from
-    /// the one registered now (see `World::find_stale_shared_reader`).
+    /// A shared component whose field layout, as this binary declares it,
+    /// differs from the layout the world has registered (see
+    /// `World::find_stale_shared_reader`).
     ///
     /// Reading it would apply this binary's field offsets to rows stored with
     /// the other layout, so the query matches nothing, exactly like an
@@ -102,10 +106,10 @@ pub struct Query<'w, Q: QueryTarget, F: QueryFilter = ()> {
     total_components_size_bytes: usize,
     /// Ids of the archetypes this query matches. Valid while the world's
     /// archetype generation still equals `cached_generation`.
-    cached_matches: Vec<ArchetypeId>,
+    cached_matching_archetype_ids: Vec<ArchetypeId>,
     /// The world's archetype generation at the last refresh of
-    /// `cached_matches`, or `None` before the first refresh. The cache is stale
-    /// whenever this differs from the world's generation.
+    /// `cached_matching_archetype_ids`, or `None` before the first refresh. The
+    /// cache is stale whenever this differs from the world's generation.
     ///
     /// `None` rather than `0` as the "never filled" state, because `0` is also
     /// the generation a fresh world reports.
@@ -170,7 +174,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
 
         // Step 3: Refuse a target that reads and writes the same component.
         // The tuple targets already assert this themselves in
-        // `report_component_access`; the check here also covers any other
+        // `report_component_access`. The check here also covers any other
         // target that reports an aliasing set. Iterating such a query would
         // create two overlapping borrows of one row, which is undefined
         // behavior.
@@ -186,12 +190,12 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
 
         // Step 4: Build the target mask and the filter mask pairs from the
         // component registry. A target id the registry cannot resolve is
-        // recorded, not skipped: skipping would drop the requirement and let
-        // archetypes that cannot serve the target match, which panics once
-        // iteration reaches a column that is not there.
+        // recorded instead of skipped. Skipping it would drop the requirement,
+        // so archetypes that cannot serve the target would match, and iteration
+        // would panic when it looks up a column that is not there.
         let (target_mask, unresolved_target) = match Self::build_target_mask(world, &component_ids)
         {
-            Ok(mask) => (mask, None),
+            Ok(target_mask) => (target_mask, None),
             Err(component_id) => (ComponentMask::empty(), Some(component_id)),
         };
         let (filter_pairs, filters_unsatisfiable) =
@@ -219,7 +223,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
             .sum::<usize>()
             .max(8);
 
-        // Step 7: Build the query with empty caches; the first lookup of
+        // Step 7: Build the query with empty caches. The first lookup of
         // matching archetypes fills them.
         Self {
             world,
@@ -229,7 +233,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
             stale_shared_component,
             filters_unsatisfiable,
             total_components_size_bytes,
-            cached_matches: Vec::new(),
+            cached_matching_archetype_ids: Vec::new(),
             cached_generation: None,
             _phantom: std::marker::PhantomData,
         }
@@ -257,14 +261,14 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
         world: &World,
         component_ids: &[ComponentId],
     ) -> Result<ComponentMask, ComponentId> {
-        let mut mask = ComponentMask::empty();
+        let mut target_mask = ComponentMask::empty();
         for component_id in component_ids {
             match world.component_registry.get_bit(component_id) {
-                Some(bit) => mask.set(bit),
+                Some(bit) => target_mask.set(bit),
                 None => return Err(*component_id),
             }
         }
-        Ok(mask)
+        Ok(target_mask)
     }
 
     /// Builds the filter mask pairs from the world's component registry.
@@ -288,10 +292,12 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
             )]
         );
 
+        // Step 1: Turn every requested pair into masks, and drop a pair whose
+        // include side names a component that was never registered.
         let registry = &world.component_registry;
         let requested_pair_count = requested_filter_pairs.len();
         let mut unsatisfiable_pair_count = 0;
-        let pairs: Vec<(ComponentMask, ComponentMask)> = requested_filter_pairs
+        let filter_pairs: Vec<(ComponentMask, ComponentMask)> = requested_filter_pairs
             .into_iter()
             .filter_map(|(included_ids, excluded_ids)| {
                 let mut included_mask = ComponentMask::empty();
@@ -313,9 +319,13 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
                 Some((included_mask, excluded_mask))
             })
             .collect();
-        let nothing_matches =
+
+        // Step 2: The filter can never be satisfied only when at least one pair
+        // was requested and every one of them was dropped. A filter that
+        // requested no pair at all restricts nothing.
+        let filters_unsatisfiable =
             requested_pair_count != 0 && unsatisfiable_pair_count == requested_pair_count;
-        (pairs, nothing_matches)
+        (filter_pairs, filters_unsatisfiable)
     }
 
     /// Returns `true` when `archetype` satisfies this query's target mask and
@@ -324,8 +334,9 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
     /// The target mask must match entirely: the archetype has to hold every
     /// component the query fetches. A filter pair requires all of its include
     /// bits and none of its exclude bits, and the archetype passes when it
-    /// satisfies any one pair. Only [`Or`](crate::query::Or) produces more than
-    /// one pair, one per branch, so `Or<(With<A>, With<B>)>` becomes two pairs.
+    /// satisfies any one pair. More than one pair comes from
+    /// [`Or`](crate::query::Or), one per branch, or from a tuple of filters that
+    /// holds an `Or`, so `Or<(With<A>, With<B>)>` becomes two pairs.
     fn archetype_matches(
         archetype: &Archetype,
         target_mask: &ComponentMask,
@@ -349,8 +360,8 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
                             .is_empty())
             }
 
-            // More than one pair, which only `Or` produces: any matching pair
-            // is enough.
+            // More than one pair, which `Or` or a tuple holding one produces:
+            // any matching pair is enough.
             _ => filter_pairs.iter().any(|(included_mask, excluded_mask)| {
                 archetype.matches_mask(included_mask)
                     && (excluded_mask.is_empty()
@@ -363,8 +374,8 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
     /// Ids of the archetypes that match this query.
     ///
     /// The list is cached together with the world's archetype generation, so it
-    /// is scanned again only when archetypes were added or removed since the
-    /// last call.
+    /// is scanned again only when that generation moved since the last call: an
+    /// archetype was added or removed, or another storage was swapped in.
     #[inline]
     fn matching_archetype_ids(&mut self) -> &[ArchetypeId] {
         // Step 1: An unresolved target, a stale shared component or an
@@ -418,17 +429,19 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
             );
 
             // Step 4: Store the new list and the generation it was built from.
-            self.cached_matches = matching_archetype_ids;
+            self.cached_matching_archetype_ids = matching_archetype_ids;
             self.cached_generation = Some(self.world.storage.archetype_generation);
         }
-        &self.cached_matches
+        &self.cached_matching_archetype_ids
     }
 
     /// Returns a sequential iterator over the entities this query matches.
     ///
-    /// Each call increases the world's change tick by one and reads the current
+    /// Each call asks the world for the tick of this run and reads the current
     /// system last-run tick, so change-detection filters such as
-    /// [`Changed`](crate::query::Changed) compare against a fresh baseline.
+    /// [`Changed`](crate::query::Changed) compare against a fresh baseline. The
+    /// tick is one more than the world's counter, or the one the world reserved
+    /// for the calling system when it runs in a parallel batch.
     #[inline]
     pub fn iter_mut(&mut self) -> QueryIterMut<'_, Q, F> {
         // Step 1: Open a Tracy profiling zone around the iterator construction.
@@ -440,7 +453,7 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
             )]
         );
 
-        // Step 2: Increase the change tick by one and capture this run's
+        // Step 2: Take this run's change tick and the calling system's
         // baseline, so change-detection filters see the current frame.
         let this_run = self.world.increment_change_tick();
         let last_run = self.world.system_last_run();
@@ -500,28 +513,30 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
         // Fast path: the filter accepts every row, so take the first entity of
         // the first non-empty matching archetype. Reading the sorted list
         // instead of the archetype `HashMap` keeps the same order as
-        // `iter_mut().next()`; the map's order is randomized per instance.
+        // `iter_mut().next()`. The map visits its keys in a different order on
+        // every run.
         if F::ACCEPTS_ALL {
             let this_run = self.world.increment_change_tick();
             let archetype_id = self.first_non_empty_matching_archetype()?;
             let archetype = self.world.storage.archetypes.get_mut(&archetype_id)?;
-            let state = Q::init_state(archetype, this_run);
-            return Some(Q::fetch_with_state(&state, 0));
+            let target_state = Q::init_state(archetype, this_run);
+            return Some(Q::fetch_with_state(&target_state, 0));
         }
         self.iter_mut().next()
     }
 
     /// Returns `true` when no entity matches this query.
     ///
-    /// When the filter accepts every row, this is O(archetypes): it only reads
-    /// the row counts of the matching archetypes. With any other filter it asks
-    /// the iterator for the first row, so every row test runs.
+    /// When the filter accepts every row, this is O(archetypes): it checks
+    /// whether each matching archetype is empty and stops at the first one that
+    /// holds a row. With any other filter it asks the iterator for the first
+    /// row, so every row test runs.
     #[inline]
     pub fn is_empty(&mut self) -> bool {
         // Fast path: the filter accepts every row, so no row test can fail. An
-        // empty pair list alone does not prove that - a row-level filter such
-        // as `Changed` declares no archetype restriction either - only
-        // `F::ACCEPTS_ALL` says every row is accepted.
+        // empty pair list alone does not prove that: a custom filter can
+        // restrict rows without restricting archetypes. Only `F::ACCEPTS_ALL`
+        // says that every row is accepted.
         if F::ACCEPTS_ALL {
             return self.first_non_empty_matching_archetype().is_none();
         }
@@ -549,9 +564,9 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
     /// Returns a parallel iterator over all matching entities, spreading the
     /// work across the shared Rayon thread pool.
     ///
-    /// The target state, the filter state and every fetched item must be
-    /// [`Send`], so that one archetype can be processed on a worker thread.
-    /// Those bounds are on the method signature.
+    /// The target state and the filter state must be [`Send`] and [`Sync`], and
+    /// every fetched item must be [`Send`], so that one archetype can be
+    /// processed on a worker thread. Those bounds are on the method signature.
     ///
     /// # Examples
     ///
@@ -574,14 +589,14 @@ impl<'w, Q: QueryTarget, F: QueryFilter> Query<'w, Q, F> {
         F::State: Send + Sync,
         for<'a> Q::Item<'a>: Send,
     {
-        // Step 1: Increase the change tick by one and capture this run's
-        // baseline for change-detection filters.
+        // Step 1: Take this run's change tick and the calling system's baseline
+        // for change-detection filters.
         let this_run = self.world.increment_change_tick();
         let last_run = self.world.system_last_run();
 
-        // Step 2: Copy the cached matching archetype ids. Nothing is rescanned
-        // here, but the per-archetype states are built fresh, so they capture
-        // the current tick.
+        // Step 2: Copy the cached matching archetype ids. The set is rescanned
+        // only when the archetype generation moved. The per-archetype states are
+        // built fresh below, so they capture the current tick.
         let matching_archetype_ids = self.matching_archetype_ids().to_vec();
         let _zone = crate::profile_scope!(
             "create parallel query iterator",

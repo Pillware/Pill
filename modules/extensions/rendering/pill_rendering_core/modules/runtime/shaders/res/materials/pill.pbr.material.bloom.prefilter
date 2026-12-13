@@ -1,0 +1,14 @@
+format_version: 1
+asset_type: pill_rendering::Material
+guid: b1a4c7e2d9f01a2b3c4d5e6f70819203
+asset:
+  shader: 8cf45cb8fcc8501c07d8665419da6ff3
+  textures: {}
+  parameters:
+    # Brightness a pixel has to exceed before it blooms.
+    threshold:
+      Scalar: 1.0
+    # How softly the bloom ramps in above the threshold.
+    knee:
+      Scalar: 0.6
+  rendering_order: 255

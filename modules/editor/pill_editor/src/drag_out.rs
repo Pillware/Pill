@@ -12,7 +12,7 @@
 //! The shell cannot start the drag itself. `DoDragDrop`, OLE's drag-and-drop
 //! call, runs a modal loop on the thread that calls it, and only this
 //! executable depends on the `windows` crate. Instead, the shell reports the
-//! asset's path in the frame it hands back, and this module starts the drag
+//! asset's path in the frame it hands back, and the runner calls [`start`]
 //! from the frame boundary.
 //!
 //! The path becomes the shell's item list first (a PIDL, a pointer to an item
@@ -21,24 +21,26 @@
 //!
 //! The drop source always ends the drag instead of keeping it running. It drops
 //! the file as soon as the left button is not held, and cancels on Escape.
-//! Answering "continue" on a button it could not read would spin the modal loop
-//! while the editor's frame stays frozen.
+//! Answering "continue" for a button it could not read would keep OLE's loop
+//! running and leave the editor frozen.
 //!
 //! The same rule applies before the loop. `DoDragDrop` only asks its drop
 //! source whether to continue when input arrives, so a drag started with no
 //! button held would leave the editor frozen until more input arrived.
-//! [`start`] reads the button first and starts no drag. A drag no pointer
-//! started - a scripted one - never runs the loop at all, for the same reason.
+//! [`start`] reads the button before it runs the loop and starts no drag when
+//! the button is up. A drag no pointer started - a scripted one - never runs
+//! the loop at all, for the same reason.
 //!
 //! # Platforms
 //!
 //! An OLE drag source is what makes a file draggable out of the editor, and it
 //! exists on Windows alone. Everywhere else [`start`] answers
 //! [`DragOutOutcome::Unsupported`] without starting anything, and the runner
-//! logs that once per request; nothing else in the editor is affected. winit
-//! offers no drag source on Unix, so a real implementation would have to speak
-//! XDND or the Wayland data-device protocol itself, which is why the platform
-//! split is here and not in a dependency.
+//! logs that once per request; nothing else in the editor is affected. On Unix,
+//! winit offers no way to start a file drag, so a real implementation would
+//! have to speak XDND (the X11 drag-and-drop protocol) or the Wayland
+//! data-device protocol itself. That is why the platform split sits here and
+//! not in a dependency.
 
 // External crates
 #[cfg(windows)]
@@ -72,9 +74,9 @@ impl IDropSource_Impl for EditorDropSource_Impl {
     /// Reports whether the drag goes on, ends in a drop, or is cancelled.
     ///
     /// `fescapepressed` is OLE's own reading of the keyboard, so Escape is
-    /// handled from it. The left mouse button is not part of the key state OLE
+    /// answered from it. The left mouse button is not part of the key state OLE
     /// passes in, so this method reads it itself. A button that cannot be read
-    /// counts as released: the drag ends instead of spinning the loop.
+    /// counts as released, so the drag ends instead of the loop spinning.
     fn QueryContinueDrag(
         &self,
         fescapepressed: BOOL,
@@ -85,8 +87,8 @@ impl IDropSource_Impl for EditorDropSource_Impl {
         }
         // SAFETY: `GetAsyncKeyState` takes a virtual-key code and cannot fail.
         // The high bit of the result is set while the key is held.
-        let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
-        if held {
+        let is_button_held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+        if is_button_held {
             S_OK
         } else {
             DRAGDROP_S_DROP
@@ -105,9 +107,9 @@ impl IDropSource_Impl for EditorDropSource_Impl {
 
 /// How a drag out ended, for the caller's log line.
 ///
-/// Every outcome but `Unsupported` is produced by the Windows drag source, so
-/// they are unconstructed where that source does not exist. The runner still
-/// matches on all of them.
+/// Every outcome except `Unsupported` comes from the Windows drag source, so
+/// none of them is constructed where that source does not exist. The runner
+/// still matches on all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum DragOutOutcome {
@@ -115,12 +117,12 @@ pub enum DragOutOutcome {
     Dropped(DropEffect),
     /// The drag ended with no target taking the file.
     Cancelled,
-    /// The pointer button was not held, so no drag was started.
+    /// No drag ran: no pointer button was held, or no pointer started it.
     NoButtonHeld,
     /// The platform has no source for a file drag, so nothing was started.
     ///
-    /// Only the non-Windows [`start`] answers this, so it is unconstructed on
-    /// Windows while the runner still matches on it.
+    /// Only the non-Windows [`start`] returns this, so it is never constructed
+    /// on Windows. The runner still matches on it.
     #[cfg_attr(windows, allow(dead_code))]
     Unsupported,
     /// The drag could not be prepared, or the platform refused to run it.
@@ -157,11 +159,11 @@ impl DropEffect {
 
     /// The effect one raw platform code means.
     ///
-    /// The codes are the documented `DROPEFFECT` values, which are the same
-    /// numbers the log line has always carried.
+    /// The codes are the documented `DROPEFFECT` values, and they are the
+    /// numbers the runner logs.
     #[cfg(windows)]
-    fn from_code(code: u32) -> Self {
-        match code {
+    fn from_code(raw_code: u32) -> Self {
+        match raw_code {
             1 => Self::Copy,
             2 => Self::Move,
             4 => Self::Link,
@@ -174,7 +176,7 @@ impl DropEffect {
 // Free Functions
 // =============================================================================
 
-/// Whether the left button is held right now.
+/// Checks whether the left mouse button is held right now.
 #[cfg(windows)]
 fn left_button_held() -> bool {
     // SAFETY: `GetAsyncKeyState` takes a virtual-key code, reads no pointer and
@@ -182,34 +184,40 @@ fn left_button_held() -> bool {
     (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16) & 0x8000 != 0
 }
 
-/// Hands `absolute_path` to OLE as a file drag and blocks until the drag ends.
+/// Hands `absolute_path` to OLE as a file drag. A pointer drag blocks here
+/// until the drag ends.
 ///
 /// Logs `[editor] drag out prepared` once the data object exists, and a warning
-/// naming the reason when a step fails. The runner logs one line for each of
-/// the other outcomes, so every way a drag can end leaves a trace.
+/// naming the reason when a step fails. The runner logs a line for each outcome
+/// except `Failed`, which that warning already covers.
 ///
 /// `driven_by_pointer` says whether a person's pointer started the drag. Only a
-/// pointer drag runs OLE's loop; one asked for by anything else - the scripted
-/// channel, whose input never reaches the pointer - stops once the data object
-/// exists, because the loop would freeze the editor until more input arrived.
-/// A pointer drag started with no button held is refused for the same reason.
+/// pointer drag runs OLE's loop; a drag asked for by anything else - the
+/// scripted channel, whose input never reaches the pointer - stops once the
+/// data object exists, because the loop would freeze the editor until more
+/// input arrived. A pointer drag started with no button held is refused for the
+/// same reason.
+///
+/// Returns [`DragOutOutcome::Failed`] when OLE could not be initialised, the
+/// path could not be resolved, the data object could not be created, or OLE
+/// refused to run the drag.
 #[cfg(windows)]
 pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
     // Step 1: make sure this thread has OLE, which `DoDragDrop` needs.
     if !initialize_ole() {
         return DragOutOutcome::Failed;
     }
-    let wide_path: Vec<u16> = absolute_path
+    let utf16_path: Vec<u16> = absolute_path
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     let mut pidl = std::ptr::null_mut();
     // Step 2: turn the path into the shell's item list.
-    // SAFETY: `wide_path` is a NUL-terminated UTF-16 buffer that stays alive
+    // SAFETY: `utf16_path` is a NUL-terminated UTF-16 buffer that stays alive
     // for the whole call, and `pidl` is a valid out-pointer for the item list.
     if let Err(error) = unsafe {
         SHParseDisplayName(
-            windows::core::PCWSTR(wide_path.as_ptr()),
+            windows::core::PCWSTR(utf16_path.as_ptr()),
             None,
             &mut pidl,
             0,
@@ -231,7 +239,7 @@ pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
         // one-element array passed here stay alive for the whole call.
         unsafe { SHCreateDataObject(None, Some(&[pidl as *const _]), None) };
     // Step 4: run the drag while the button is held, then free the item list.
-    let outcome = match data_object {
+    let drag_outcome = match data_object {
         Ok(data_object) => {
             pill_core::info!(
                 target: telemetry_target::EDITOR,
@@ -260,13 +268,13 @@ pub fn start(absolute_path: &str, driven_by_pointer: bool) -> DragOutOutcome {
     // SAFETY: `pidl` came from `SHParseDisplayName`, which allocates it with
     // the COM task allocator. It is freed exactly once, here.
     unsafe { CoTaskMemFree(Some(pidl as *const core::ffi::c_void)) };
-    outcome
+    drag_outcome
 }
 
 /// Hands `absolute_path` to the platform as a file drag.
 ///
-/// No platform but Windows gives the editor a drag source it can drive (see
-/// the module docs), so this starts nothing and answers
+/// Only Windows gives the editor a drag source it can drive (see the module
+/// docs), so this starts nothing and returns
 /// [`DragOutOutcome::Unsupported`]. The runner logs one line for it and the
 /// asset stays where it is; every other shell feature is unaffected.
 #[cfg(not(windows))]
@@ -277,34 +285,34 @@ pub fn start(_absolute_path: &str, _driven_by_pointer: bool) -> DragOutOutcome {
 /// Runs the modal drag over one prepared data object.
 ///
 /// Blocks in OLE's loop until the drop source ends the drag. The effect OLE
-#[cfg(windows)]
 /// reports is the drop target's answer, and zero means no target took the file.
+#[cfg(windows)]
 fn run_modal_drag(data_object: windows::Win32::System::Com::IDataObject) -> DragOutOutcome {
     let drop_source: IDropSource = EditorDropSource.into();
-    let mut effect = DROPEFFECT(0);
+    let mut target_effect = DROPEFFECT(0);
     // SAFETY: `data_object` and `drop_source` are live for the whole call, and
-    // `effect` points at a valid out-parameter slot.
-    let drag_result = unsafe {
+    // `target_effect` points at a valid out-parameter slot.
+    let drag_call_status = unsafe {
         DoDragDrop(
             &data_object,
             &drop_source,
             DROPEFFECT_COPY,
-            &mut effect as *mut DROPEFFECT,
+            &mut target_effect as *mut DROPEFFECT,
         )
     };
-    if drag_result.is_err() {
+    if drag_call_status.is_err() {
         pill_core::warn!(
             target: telemetry_target::EDITOR,
-            reason = %windows::core::Error::from_hresult(drag_result),
+            reason = %windows::core::Error::from_hresult(drag_call_status),
             "drag out refused by OLE"
         );
         DragOutOutcome::Failed
-    } else if effect.0 == 0 {
-        // A zero effect means the drag was cancelled. The target refused the
+    } else if target_effect.0 == 0 {
+        // A zero effect means the drag was cancelled: the target refused the
         // file, or the pointer came up over nothing that takes files.
         DragOutOutcome::Cancelled
     } else {
-        DragOutOutcome::Dropped(DropEffect::from_code(effect.0))
+        DragOutOutcome::Dropped(DropEffect::from_code(target_effect.0))
     }
 }
 

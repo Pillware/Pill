@@ -2,7 +2,8 @@
 //!
 //! # Responsibilities
 //!
-//! - Define the extension ABI revision the host and every module read.
+//! - Define the revision the host and every module compare, so a module built
+//!   against another revision is refused at load time.
 
 /// Revision number of the extension C-ABI export contract.
 ///

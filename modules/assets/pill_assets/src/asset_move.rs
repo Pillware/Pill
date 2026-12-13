@@ -11,13 +11,13 @@
 //!
 //! A source moved without its `.meta` loses its guid. The next import writes a
 //! new guid into a new `.meta` file beside it, and every saved reference to the
-//! old guid stops resolving. This is the one supported way to rename an asset.
+//! old guid stops working. This is the one supported way to rename an asset.
 //! The editor's asset commands call it instead of moving files themselves.
 //!
 //! The source moves first and the metadata second. If the second rename fails,
-//! the first one is undone, so the two files are not left apart on purpose. A
-//! crash between the two renames can still separate them. The dev host's
-//! watcher and the `test_asset_metadata.py` check are what notice that.
+//! the first one is undone, so the two files are not left apart. A crash
+//! between the two renames can still separate them. The dev host's watcher and
+//! the `test_asset_metadata.py` check notice a pair that a crash left behind.
 
 // Standard library
 use std::fmt;
@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 // Constants
 // =============================================================================
 
-/// The suffix a metadata file adds to its source's full file name.
+/// The suffix added to a source file's full name to name its metadata file.
 const METADATA_SUFFIX: &str = ".meta";
 
 // =============================================================================
@@ -38,23 +38,25 @@ const METADATA_SUFFIX: &str = ".meta";
 /// Why [`move_asset`] did not move anything.
 #[derive(Debug)]
 pub enum MoveAssetError {
-    /// There is no source file at the origin.
+    /// There is no source file at the source path.
     SourceMissing {
-        /// The origin that was asked for.
+        /// The source path that was asked for.
         path: PathBuf,
     },
-    /// The origin is itself a metadata file; move its source instead.
+    /// The source path is itself a metadata file. Move the asset it belongs to
+    /// instead.
     IsMetadataFile {
-        /// The origin that was asked for.
+        /// The source path that was asked for.
         path: PathBuf,
     },
-    /// Something already exists where the source or its metadata would go.
+    /// Something already exists where the destination or its metadata would go.
     TargetExists {
-        /// The path that is already taken.
+        /// The path that is already taken. It is either the destination or its
+        /// metadata file.
         path: PathBuf,
     },
-    /// A filesystem operation failed; the move is undone when that is
-    /// possible.
+    /// A filesystem operation failed. If the source has already moved, it is
+    /// moved back.
     Io {
         /// The path the operation touched.
         path: PathBuf,
@@ -103,12 +105,12 @@ impl std::error::Error for MoveAssetError {
 // Free Functions
 // =============================================================================
 
-/// Returns the metadata file path of the source at `path`.
+/// Returns the metadata file path of the source at `source_path`.
 ///
 /// The name is the source's full file name with `.meta` appended, so
 /// `textures/stone.png` gives `textures/stone.png.meta`.
-pub fn metadata_path_of(path: &Path) -> PathBuf {
-    let mut metadata_file_name = path.as_os_str().to_owned();
+pub fn metadata_path_of(source_path: &Path) -> PathBuf {
+    let mut metadata_file_name = source_path.as_os_str().to_owned();
     metadata_file_name.push(METADATA_SUFFIX);
     PathBuf::from(metadata_file_name)
 }
@@ -130,7 +132,7 @@ pub fn metadata_path_of(path: &Path) -> PathBuf {
 ///   rename fails; a failed metadata rename attempts to move the source back
 ///   before it returns.
 pub fn move_asset(source_path: &Path, target_path: &Path) -> Result<(), MoveAssetError> {
-    // Step 1: Refuse a metadata file, and an origin that is not a file.
+    // Step 1: Refuse a source that is a metadata file or is not a file.
     if source_path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("meta"))
@@ -145,13 +147,13 @@ pub fn move_asset(source_path: &Path, target_path: &Path) -> Result<(), MoveAsse
         });
     }
     // Step 2: Refuse an occupied destination before anything moves, so a
-    // refusal leaves the origin exactly as it was.
-    let from_metadata = metadata_path_of(source_path);
-    let to_metadata = metadata_path_of(target_path);
-    for target_path in [target_path, to_metadata.as_path()] {
-        if target_path.exists() {
+    // refusal leaves the source exactly as it was.
+    let source_metadata_path = metadata_path_of(source_path);
+    let target_metadata_path = metadata_path_of(target_path);
+    for occupied_path in [target_path, target_metadata_path.as_path()] {
+        if occupied_path.exists() {
             return Err(MoveAssetError::TargetExists {
-                path: target_path.to_owned(),
+                path: occupied_path.to_owned(),
             });
         }
     }
@@ -171,12 +173,13 @@ pub fn move_asset(source_path: &Path, target_path: &Path) -> Result<(), MoveAsse
         path: source_path.to_owned(),
         source: error,
     })?;
-    if from_metadata.is_file() {
-        if let Err(error) = fs::rename(&from_metadata, &to_metadata) {
-            // Undo the source move rather than leave the guid behind.
+    if source_metadata_path.is_file() {
+        if let Err(error) = fs::rename(&source_metadata_path, &target_metadata_path) {
+            // Move the source back, so the asset and its metadata do not end up
+            // apart.
             let _ = fs::rename(target_path, source_path);
             return Err(MoveAssetError::Io {
-                path: from_metadata,
+                path: source_metadata_path,
                 source: error,
             });
         }
@@ -203,13 +206,13 @@ mod tests {
         ///
         /// Panics when the directory cannot be created.
         fn new(test_label: &str) -> Self {
-            let root = std::env::temp_dir().join(format!(
+            let scratch_directory_path = std::env::temp_dir().join(format!(
                 "pill-asset-move-{test_label}-{}",
                 std::process::id()
             ));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).unwrap();
-            Self(root)
+            let _ = fs::remove_dir_all(&scratch_directory_path);
+            fs::create_dir_all(&scratch_directory_path).unwrap();
+            Self(scratch_directory_path)
         }
 
         /// Writes `contents` to `relative_path` under the directory and returns
@@ -220,10 +223,10 @@ mod tests {
         /// Panics when the file's directory cannot be created or the file
         /// cannot be written.
         fn write(&self, relative_path: &str, contents: &str) -> PathBuf {
-            let path = self.0.join(relative_path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, contents).unwrap();
-            path
+            let file_path = self.0.join(relative_path);
+            fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+            fs::write(&file_path, contents).unwrap();
+            file_path
         }
     }
 
@@ -236,49 +239,49 @@ mod tests {
     #[test]
     fn the_source_and_its_metadata_move_together() {
         let scratch_directory = ScratchDirectory::new("together");
-        let from = scratch_directory.write("a.png", "pixels");
+        let source_path = scratch_directory.write("a.png", "pixels");
         scratch_directory.write("a.png.meta", "guid");
-        let to = scratch_directory.0.join("textures/b.png");
+        let target_path = scratch_directory.0.join("textures/b.png");
 
-        move_asset(&from, &to).unwrap();
+        move_asset(&source_path, &target_path).unwrap();
 
-        assert_eq!(fs::read_to_string(&to).unwrap(), "pixels");
+        assert_eq!(fs::read_to_string(&target_path).unwrap(), "pixels");
         assert_eq!(
             fs::read_to_string(scratch_directory.0.join("textures/b.png.meta")).unwrap(),
             "guid"
         );
-        assert!(!from.exists() && !scratch_directory.0.join("a.png.meta").exists());
+        assert!(!source_path.exists() && !scratch_directory.0.join("a.png.meta").exists());
     }
 
     #[test]
     fn a_source_without_metadata_moves_alone() {
         let scratch_directory = ScratchDirectory::new("alone");
-        let from = scratch_directory.write("a.png", "pixels");
-        let to = scratch_directory.0.join("b.png");
+        let source_path = scratch_directory.write("a.png", "pixels");
+        let target_path = scratch_directory.0.join("b.png");
 
-        move_asset(&from, &to).unwrap();
+        move_asset(&source_path, &target_path).unwrap();
 
-        assert!(to.is_file());
+        assert!(target_path.is_file());
         assert!(!scratch_directory.0.join("b.png.meta").exists());
     }
 
     #[test]
     fn an_existing_target_or_target_metadata_is_refused() {
         let scratch_directory = ScratchDirectory::new("refused");
-        let from = scratch_directory.write("a.png", "pixels");
+        let source_path = scratch_directory.write("a.png", "pixels");
         scratch_directory.write("a.png.meta", "guid");
         let occupied_target = scratch_directory.write("b.png", "other");
         scratch_directory.write("c.png.meta", "stray");
 
         for target_path in [occupied_target.clone(), scratch_directory.0.join("c.png")] {
-            let error = move_asset(&from, &target_path).unwrap_err();
+            let error = move_asset(&source_path, &target_path).unwrap_err();
             assert!(
                 matches!(error, MoveAssetError::TargetExists { .. }),
                 "{error}"
             );
         }
         // Nothing moved and nothing was overwritten.
-        assert_eq!(fs::read_to_string(&from).unwrap(), "pixels");
+        assert_eq!(fs::read_to_string(&source_path).unwrap(), "pixels");
         assert_eq!(fs::read_to_string(&occupied_target).unwrap(), "other");
         assert!(scratch_directory.0.join("a.png.meta").is_file());
     }

@@ -5,26 +5,28 @@
 //! - Define [`HostNotice`]: what happened, in editor-agnostic terms.
 //! - Queue notices from anywhere in `pill_development_host`, dropping the
 //!   oldest once the queue is full.
-//! - Hand the queue to the frontend's per-frame drain ([`take`]).
+//! - Hand the queue to the frontend, which takes everything once per frame
+//!   ([`take`]).
 //!
 //! # Design
 //!
 //! The host already reports reloads, patches, failures and rollbacks as log
 //! lines, but a log line is only text. An editor frontend needs the values
 //! behind it - which module, how long the build took, which generation now
-//! runs - to raise its own notices and fill its problems list, so the same
-//! events are queued here as plain data as well.
+//! runs - so it can raise its own notices and fill its problems list. The
+//! same events are therefore queued here as plain data as well.
 //!
-//! The queue is process-global, like the analytics collector: the events are
+//! The queue is process-global, like the analytics collector. The events are
 //! raised from `&mut DevHost` paths, from reload reports and from places that
 //! hold no host reference, and the editor wants them all in one list. A host
 //! with no editor attached never drains the queue, so [`NOTICE_CAPACITY`]
 //! keeps it bounded.
 //!
-//! A notice carries owned strings only. Queues and drains run on the host's
-//! main thread - the startup loads queue before the first frame - and the
-//! build runner's reader thread never writes here, so the mutex alone is
-//! enough.
+//! A notice holds only owned values and no references, so a queued notice can
+//! outlive whatever raised it. Every push and every drain runs on the main
+//! thread - the startup module loads push before the first frame - and the
+//! build runner's reader thread never pushes here, so the mutex is all the
+//! synchronisation the queue needs.
 
 // Standard library
 use std::collections::VecDeque;
@@ -37,10 +39,11 @@ use pill_core::telemetry::telemetry_target;
 // Constants
 // =============================================================================
 
-/// How many notices can wait for a drain; past this the oldest are dropped.
+/// The most notices that can wait for a drain. Past this, the oldest are
+/// dropped.
 ///
-/// Large enough that a burst (a reload plus its patches) arrives whole, small
-/// enough that a host nobody drains stays cheap.
+/// A burst (a reload plus its patches) fits, so it arrives complete, and a
+/// queue nobody drains stays small.
 const NOTICE_CAPACITY: usize = 256;
 
 /// The queue [`push`] fills and [`take`] empties.
@@ -53,23 +56,26 @@ static NOTICE_QUEUE: Mutex<VecDeque<HostNotice>> = Mutex::new(VecDeque::new());
 /// One event the host reports to an attached editor frontend.
 #[derive(Clone, Debug)]
 pub enum HostNotice {
-    /// A module failed to load or to swap in: its build failed, the new
-    /// library could not load, or the module ABI check refused it.
+    /// A module failed to load or to swap in. The build failed, the new
+    /// library could not load or register, or the module ABI check refused
+    /// it.
     ModuleFailed {
-        /// The module that failed: an extension crate's name, or the project's.
+        /// The module that failed, either an extension crate's name or the
+        /// project's.
         module: String,
-        /// The text that explains the failure: the captured compiler output
-        /// when a build ran, the error's own words otherwise.
+        /// What explains the failure: the captured compiler output when a
+        /// build ran, or the error's own words otherwise.
         output: String,
     },
     /// A module's new code is live in the running game.
     Reloaded {
-        /// The module that swapped: an extension crate's name, or the
+        /// The module that swapped in, either an extension crate's name or the
         /// project's.
         module: String,
-        /// The last cargo build's wall time, or the managed assembly's build
-        /// time. `0` when the swap was not timed: a shader-only reload, or an
-        /// assembly this host did not build.
+        /// How long the build took, in milliseconds: the last cargo build's
+        /// time, or the managed assembly's build time. `0` when the swap was
+        /// not timed, as with a shader-only reload or an assembly this host
+        /// did not build.
         build_ms: u64,
     },
     /// A function's body was replaced in the running game without a reload.
@@ -77,8 +83,8 @@ pub enum HostNotice {
         /// The patched functions' qualified names, comma-separated when one
         /// save changed several.
         function: String,
-        /// Wall time from noticing the change to the patch being installed, in
-        /// milliseconds.
+        /// How long the patch took, from starting the attempt to installing
+        /// the replacement, in milliseconds.
         milliseconds: f64,
     },
     /// A function's patch attempt failed; the previous implementation still
@@ -89,8 +95,8 @@ pub enum HostNotice {
         /// The failure's detail text, as the patch pipeline reported it.
         detail: String,
     },
-    /// A function was rolled back to an earlier generation, by request or
-    /// automatically after repeated faults.
+    /// A function was rolled back to an earlier generation, either on request
+    /// or automatically after repeated panics.
     RolledBack {
         /// The rolled-back function.
         function: String,
@@ -105,8 +111,8 @@ pub enum HostNotice {
 // Free Functions
 // =============================================================================
 
-/// Queues one notice for the frontend's next drain, dropping the oldest when
-/// the queue is full.
+/// Queues one notice for the frontend to take on its next frame, dropping the
+/// oldest when the queue is full.
 pub(crate) fn push(notice: HostNotice) {
     // Step 1: Log the notice. When no editor drains the queue, this line is
     // the only record of what the host did.
@@ -126,7 +132,7 @@ pub(crate) fn push(notice: HostNotice) {
     queue.push_back(notice);
 }
 
-/// The name a notice's kind is logged under.
+/// The value a notice's kind is logged as, in the log line's `kind` field.
 fn notice_kind_log_name(notice: &HostNotice) -> &'static str {
     match notice {
         HostNotice::ModuleFailed { .. } => "module_failed",
@@ -159,8 +165,8 @@ mod tests {
 
     /// Serializes the two tests that share the process-global queue.
     ///
-    /// `cargo test` runs them as parallel threads in one process, so without
-    /// this lock the capacity test's pushes can slip between the order test's
+    /// `cargo test` runs them as parallel threads in one process. Without this
+    /// lock, the capacity test's pushes can arrive between the order test's
     /// two pushes and its drain, and both tests fail. A runner that gives
     /// every test its own process, such as nextest, never hits the race.
     static QUEUE_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -168,7 +174,7 @@ mod tests {
     /// The queue hands notices back in order and empties on take.
     #[test]
     fn notices_drain_in_order() {
-        let _serialized = QUEUE_TEST_LOCK
+        let _serialization_guard = QUEUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Clear whatever an earlier test left in the shared queue, so this
@@ -198,7 +204,7 @@ mod tests {
     /// The queue drops the oldest notices past its cap, never the newest.
     #[test]
     fn the_cap_drops_oldest_first() {
-        let _serialized = QUEUE_TEST_LOCK
+        let _serialization_guard = QUEUE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Start from an empty queue, as the first test does.

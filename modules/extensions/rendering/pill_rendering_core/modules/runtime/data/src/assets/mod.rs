@@ -3,11 +3,13 @@
 //! # Responsibilities
 //!
 //! - Own the asset types a project draws from - [`Mesh`], [`Texture`],
-//!   [`Shader`], [`Material`], [`RenderPass`], [`RenderingPipeline`] - and
-//!   re-export them flat, so a game names them without their submodule.
+//!   [`Shader`], [`Material`], [`RenderPass`], [`RenderingPipeline`],
+//!   [`PostProcessProfile`] - and re-export them flat, so a game names them
+//!   without their submodule.
 //! - Carry each type's builder and binding declarations: [`MaterialBuilder`],
-//!   [`ShaderBuilder`], the parameter and texture slot types, and the helpers
-//!   that key slot lists by the names they carry.
+//!   [`ShaderBuilder`], the parameter and texture slot types, and
+//!   [`slots_by_name`], which keys a list of slots by the name each one
+//!   carries.
 //! - Register every asset type behind `dyn Asset`, the bound every
 //!   `AssetManager` method asks for, so the store holds as many of each as a
 //!   game wants.
@@ -18,14 +20,15 @@
 //!
 //! Each asset type is plain data plus a declaration. A game builds it, the
 //! `AssetManager` owns it, and the renderer reads it while building a frame.
-//! The GPU side - caches, pipelines and bind groups - lives in the GPU module
-//! (`pill_renderer`), which links this crate. [`asset_key`] puts a
-//! handle's generation above its index, so one `u64` tells a cache which asset
-//! is meant and which version of it a resource was built from.
+//! The GPU side - caches, pipelines and bind groups - lives in `pill_renderer`,
+//! the renderer crate that links this one. [`asset_key`] puts a handle's
+//! generation above its index, so one `u64` tells a cache which asset is meant
+//! and which version of it a resource was built from.
 
 mod image_decode;
 mod material;
 mod mesh;
+mod post_process_profile;
 mod render_pass;
 mod rendering_pipeline;
 mod shader;
@@ -34,31 +37,35 @@ mod texture;
 // External crates
 use pill_engine::{Asset, Handle};
 // The pass vocabulary belongs to the renderer contract
-// (`pill_renderer_api::frame`), which also carries it on the frame's resolved
-// pass. It is re-exported here so `assets::` reaches it beside the types that
-// use it.
+// (`pill_renderer_api::frame`), which also puts it on the resolved pass the
+// frame carries. It is re-exported here so `assets::` reaches it beside the
+// types that use it.
 pub use pill_renderer_api::frame::{CullMode, MaterialParameter, PassKind, PassTarget};
 
 // Current crate
 pub use image_decode::{decode_image, decode_rgba8, DecodedImage};
 pub use material::{
-    neutral_material_parameters, new_material_parameters, Material, MaterialBuilder,
+    identity_material_parameters, new_material_parameters, Material, MaterialBuilder,
     MaterialDocument, MaterialTexture, DEFAULT_MATERIAL_PATH,
 };
 pub use mesh::{Mesh, MeshImportSettings, MeshVertex};
+pub use post_process_profile::{
+    PostProcessProfile, PostProcessProfileDocument, ProfileMaterial, ProfileMaterialDocument,
+};
 pub use render_pass::RenderPass;
 pub use render_pass::RenderPassDocument;
 pub use rendering_pipeline::{
     PipelinePass, PipelinePassDocument, RenderingPipeline, RenderingPipelineDocument,
 };
-pub use shader::{slots_by_name, SlotName};
+pub use shader::{slots_by_name, NamedSlot};
 pub use shader::{
     Shader, ShaderBuilder, ShaderImportSettings, ShaderParameterSlot, ShaderParameterType,
     ShaderTextureKind, ShaderTextureSlot,
 };
 pub use texture::{
-    cube_face_direction, equirect_uv, load_shipped_texture, project_equirect_to_cubemap, Texture,
-    TextureImportSettings, TextureType, DEFAULT_COLOR_TEXTURE, DEFAULT_NORMAL_TEXTURE,
+    cube_face_direction, equirect_footprint, equirect_uv, load_shipped_texture,
+    project_equirect_to_cubemap, EquirectFootprint, Texture, TextureImportSettings,
+    TexturePlacement, TextureType, DEFAULT_COLOR_TEXTURE_PATH, DEFAULT_NORMAL_TEXTURE_PATH,
 };
 
 // =============================================================================
@@ -82,20 +89,21 @@ mod tests {
     use super::*;
 
     /// The shared names of the asset types are a fixed contract. They are what
-    /// lets this crate, the GPU module and a project reach the same column for
-    /// a type, so the exact strings are asserted here.
+    /// lets this crate, the renderer and a project share one piece of storage
+    /// for a type, so the exact strings are asserted here.
     #[test]
     fn the_asset_types_keep_their_pinned_shared_names() {
-        let shared_names = [
+        let shared_asset_type_names = [
             Mesh::shared_name(),
             Texture::shared_name(),
             Shader::shared_name(),
             Material::shared_name(),
             RenderPass::shared_name(),
             RenderingPipeline::shared_name(),
+            PostProcessProfile::shared_name(),
         ];
         assert_eq!(
-            shared_names,
+            shared_asset_type_names,
             [
                 Some("pill_rendering::Mesh"),
                 Some("pill_rendering::Texture"),
@@ -103,16 +111,17 @@ mod tests {
                 Some("pill_rendering::Material"),
                 Some("pill_rendering::RenderPass"),
                 Some("pill_rendering::RenderingPipeline"),
+                Some("pill_rendering::PostProcessProfile"),
             ]
         );
     }
 
-    /// Every rendering asset keeps the name it was published under before the
-    /// crate was renamed, so a `.meta` file or a standalone document written
-    /// then still loads as the same type.
+    /// Every rendering asset also declares the name it was stored under before
+    /// the crate was renamed, so a `.meta` file or a standalone document
+    /// written then still loads as the same type.
     #[test]
     fn the_asset_types_declare_the_names_they_were_stored_under() {
-        for (former_names, former_name) in [
+        for (declared_former_names, expected_former_name) in [
             (Mesh::former_shared_names(), "pill_master_renderer::Mesh"),
             (
                 Texture::former_shared_names(),
@@ -135,14 +144,19 @@ mod tests {
                 "pill_master_renderer::RenderingPipeline",
             ),
         ] {
-            assert_eq!(former_names, [former_name]);
+            assert_eq!(declared_former_names, [expected_former_name]);
         }
+        // A type introduced under its own name has none it was stored under.
+        assert!(
+            PostProcessProfile::former_shared_names().is_empty(),
+            "a new asset type declares no former name"
+        );
     }
 
     /// An asset type's identity is the hash of its pinned name, not the
-    /// `TypeId` that only means something inside one binary. That is what
-    /// makes each of the six columns one column in this crate, the GPU module
-    /// and a project.
+    /// `TypeId` that only means something inside one binary. That is what lets
+    /// this crate, the renderer and a project store the six types in shared
+    /// storage rather than in one private copy each.
     ///
     /// The attribute that declares the name also stores the hash in a `const`,
     /// so every call returns the same number and nothing is hashed at runtime.
@@ -158,12 +172,18 @@ mod tests {
                 RenderingPipeline::shared_identity(),
                 RenderingPipeline::shared_name(),
             ),
+            (
+                PostProcessProfile::shared_identity(),
+                PostProcessProfile::shared_name(),
+            ),
         ] {
-            let name = name.expect("every renderer asset pins a name");
+            let pinned_name = name.expect("every renderer asset pins a name");
             assert_eq!(
                 identity,
-                Some(pill_engine::component::shared_component_identity(name)),
-                "`{name}`"
+                Some(pill_engine::component::shared_component_identity(
+                    pinned_name
+                )),
+                "`{pinned_name}`"
             );
         }
     }

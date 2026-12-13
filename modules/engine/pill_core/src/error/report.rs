@@ -120,8 +120,8 @@ where
     }
 }
 
-/// Prints a report as plain text: the code, the styled message, the help line
-/// and the cause chain.
+/// Prints a report without miette's graphical layout: the code, the severity
+/// label, the message, the help line and the cause chain.
 ///
 /// The styled message is set up by [`engine_report`], which wraps the error in
 /// [`StyledDiagnosticProxy`] before miette turns it into a report.
@@ -141,8 +141,9 @@ impl miette::ReportHandler for EngineReportHandler {
         error: &dyn miette::Diagnostic,
         formatter: &mut fmt::Formatter<'_>,
     ) -> fmt::Result {
-        // Step 1: The code heads the report on its own line, so a terminal
-        // shows `Error: <code>` first and the message under it.
+        // Step 1: The code heads the report on a line of its own. Rust prints
+        // its `Error: ` prefix before it, so the terminal shows the code first
+        // and the message under it.
         if let Some(code) = error.code() {
             writeln!(formatter, "{code}")?;
             writeln!(formatter)?;
@@ -159,8 +160,8 @@ impl miette::ReportHandler for EngineReportHandler {
         if let Some(help) = error.help() {
             write!(formatter, "\n  help: {help}")?;
         }
-        // Step 4: Every cause, innermost boundary first, so the reader can
-        // follow an I/O or build failure down to its origin.
+        // Step 4: Every cause in turn, each one the source of the one before,
+        // so the reader can follow an I/O or build failure down to its origin.
         let mut cause = std::error::Error::source(error);
         while let Some(current_cause) = cause {
             write!(formatter, "\n  caused by: {current_cause}")?;
@@ -241,7 +242,7 @@ mod tests {
         );
     }
 
-    /// The report walks the cause chain, so an I/O failure names its origin.
+    /// The report prints the cause chain, so an I/O failure names its origin.
     #[test]
     fn report_keeps_the_cause_chain() {
         let error = ConfigError::ProjectManifestReadFailed {

@@ -27,7 +27,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-// The staging code shared by every executable's build script.
+// The staging code shared with `pill_standalone`'s build script.
 #[path = "../../frontends/build_support/stage_std_dylib.rs"]
 mod stage_std_dylib;
 
@@ -46,7 +46,7 @@ const ICON_ASSET: &str = "res/pill_editor_black.ico";
 
 fn main() {
     // Copy `std-*.dll` next to the built executable (no-op off Windows).
-    stage_std_dylib::stage_std_dylib();
+    stage_std_dylib::stage();
     embed_icon();
 }
 

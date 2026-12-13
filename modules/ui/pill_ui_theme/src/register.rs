@@ -114,7 +114,7 @@ pub fn load_overrides(
         .get_resource_mut::<AssetManager>()
         .ok_or_else(|| "the engine has no AssetManager".to_string())?;
     let import_outcome = assets
-        .import_standalone::<ThemeOverrides>(Path::new(&path))
+        .import_standalone_asset::<ThemeOverrides>(Path::new(&path))
         .map_err(|error| format!("`{path}` did not load: {error}"))?;
     Ok(import_outcome.handle)
 }

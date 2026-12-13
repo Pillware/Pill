@@ -31,8 +31,8 @@
 //! Packs are searched before the filesystem, newest mount first. A shipped
 //! game therefore reads the assets it was built with, not whatever file
 //! happens to sit at a development path on the machine. The store's state is
-//! a static in this crate, and `pill_engine_core` is a shared `dylib` (one
-//! copy per process), so the host, every module and every project all resolve
+//! a static in this crate. `pill_engine_core` is a shared `dylib`, one copy
+//! per process, so the host, every module and every project all resolve
 //! against one set of mounts.
 //!
 //! # Pack format (version 1)
@@ -40,9 +40,9 @@
 //! Every number is little-endian. The pack starts with `PILLPACK`, a `u32`
 //! format version and a `u32` entry count. Each entry then holds a `u32` path
 //! length, the path itself (UTF-8, `/`-separated and relative), a `u64` offset
-//! and a `u64` length. Both count from the start of the pack. The file bytes
-//! follow the index. `pill_assets::write_asset_pack_with_roots` writes this
-//! format, so the two change together.
+//! and a `u64` length. The offset counts from the start of the pack. The file
+//! bytes follow the index. `pill_assets::write_asset_pack_with_roots` writes
+//! this format, so the two change together.
 
 // Standard library
 use std::borrow::Cow;
@@ -70,7 +70,7 @@ pub struct AssetPack {
     /// The whole pack, borrowed when embedded in the binary, owned when fetched.
     bytes: Cow<'static, [u8]>,
     /// Each file's byte range within `bytes`, by `/`-separated relative path.
-    entries: HashMap<String, (usize, usize)>,
+    entry_ranges: HashMap<String, (usize, usize)>,
 }
 
 // =============================================================================
@@ -110,10 +110,10 @@ impl AssetPack {
     ///
     /// Returns an [`AssetPackError`] when the bytes are not a pack of this
     /// version, or its index does not fit in it.
-    pub fn parse(bytes: impl Into<Cow<'static, [u8]>>) -> Result<Self, AssetPackError> {
+    pub fn parse(pack_bytes: impl Into<Cow<'static, [u8]>>) -> Result<Self, AssetPackError> {
         // Step 1: Read the header: the magic, the format version and the
         // entry count.
-        let bytes = bytes.into();
+        let bytes = pack_bytes.into();
         let mut reader = PackReader {
             bytes: &bytes,
             position: 0,
@@ -125,20 +125,22 @@ impl AssetPack {
         if version != ASSET_PACK_VERSION {
             return Err(AssetPackError::UnsupportedVersion { found: version });
         }
-        let count = reader.u32()?;
+        let entry_count = reader.u32()?;
 
         // Step 2: Size the map from the bytes that are left, not from the
-        // count. The count comes from the header and is not to be trusted:
-        // sizing the map from it alone asks the allocator for hundreds of
-        // gigabytes before the first entry is read. An entry cannot be shorter
-        // than its path length, an empty path and the two `u64`s, so the bytes
-        // that are left bound how many there can really be. The loop below
-        // still refuses a count that overstates that bound.
-        let remaining = bytes.len() - reader.position;
-        let mut entries = HashMap::with_capacity((count as usize).min(remaining / MIN_ENTRY_LEN));
+        // entry count. That count comes from the header, so it cannot be
+        // trusted: sizing the map from it alone could ask the allocator for
+        // hundreds of gigabytes before the first entry is read. An entry takes
+        // at least its path length, an empty path and the two `u64`s, so the
+        // bytes left limit how many there can really be. The loop below still
+        // refuses a count that overstates that limit.
+        let remaining_byte_count = bytes.len() - reader.position;
+        let mut entry_ranges = HashMap::with_capacity(
+            (entry_count as usize).min(remaining_byte_count / MIN_ENTRY_LEN),
+        );
         // Step 3: Read each entry and check its byte range here, once, so a
         // lookup can slice without checking again.
-        for index in 0..count {
+        for index in 0..entry_count {
             let path_length = reader.u32()? as usize;
             let path = std::str::from_utf8(reader.take(path_length)?)
                 .map_err(|_| AssetPackError::InvalidPath { index })?
@@ -151,30 +153,33 @@ impl AssetPack {
             if end > bytes.len() {
                 return Err(AssetPackError::Truncated);
             }
-            entries.insert(path, (offset, length));
+            entry_ranges.insert(path, (offset, length));
         }
-        Ok(Self { bytes, entries })
+        Ok(Self {
+            bytes,
+            entry_ranges,
+        })
     }
 
     /// The bytes of the file at `path` (`/`-separated, relative), if packed.
     pub fn get(&self, path: &str) -> Option<&[u8]> {
-        let &(offset, length) = self.entries.get(path)?;
+        let &(offset, length) = self.entry_ranges.get(path)?;
         Some(&self.bytes[offset..offset + length])
     }
 
     /// The relative path of every file in the pack, in no particular order.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
-        self.entries.keys().map(String::as_str)
+        self.entry_ranges.keys().map(String::as_str)
     }
 
     /// Number of files in the pack.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entry_ranges.len()
     }
 
     /// Whether the pack holds no files.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entry_ranges.is_empty()
     }
 }
 
@@ -215,9 +220,9 @@ impl<'bytes> PackReader<'bytes> {
     ///
     /// [`AssetPackError::Truncated`] when fewer than four bytes are left.
     fn u32(&mut self) -> Result<u32, AssetPackError> {
-        let mut value = [0; 4];
-        value.copy_from_slice(self.take(4)?);
-        Ok(u32::from_le_bytes(value))
+        let mut buffer = [0; 4];
+        buffer.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(buffer))
     }
 
     /// The next little-endian `u64`.
@@ -226,9 +231,9 @@ impl<'bytes> PackReader<'bytes> {
     ///
     /// [`AssetPackError::Truncated`] when fewer than eight bytes are left.
     fn u64(&mut self) -> Result<u64, AssetPackError> {
-        let mut value = [0; 8];
-        value.copy_from_slice(self.take(8)?);
-        Ok(u64::from_le_bytes(value))
+        let mut buffer = [0; 8];
+        buffer.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(buffer))
     }
 }
 
@@ -287,11 +292,12 @@ pub fn mounted_directory() -> Option<PathBuf> {
 /// A read-only directory an extension module contributes to the store.
 ///
 /// The module declares the directory and the files under it that it cannot
-/// run without. The declaration panics when either is missing, so a build that
-/// loses a default resource stops with the module and the path in the message
-/// instead of loading a blank texture three systems later. Nothing writes into
-/// a root, because a module's resources ship with the module; the editor shows
-/// the root read-only.
+/// run without. The declaration panics when either one is missing, so a build
+/// that loses a default resource stops there, with the module and the path in
+/// the message. Without that check, the missing file would first show up as a
+/// blank texture three systems later. Nothing writes into a root, because a
+/// module's resources ship with the module, and the editor shows the root
+/// read-only.
 ///
 /// One module may contribute several roots: its `res`, the sources its
 /// configuration is read from, the images it ships. The editor shows all of
@@ -305,9 +311,9 @@ pub struct ModuleAssetRoot {
     /// The files below `directory` the module cannot run without.
     pub files: Vec<String>,
     /// File extensions, lowercase and without the dot, that the listing leaves
-    /// out. A module's cooked output sits beside the sources it was built from
-    /// and is a build product, not content, so the editor's tree hides it. The
-    /// store still answers those files by name.
+    /// out. A module's cooked output (built from its sources, such as a compiled
+    /// shader) sits beside them and is a build product, not content, so the
+    /// editor's tree hides it. The store still answers those files by name.
     pub hidden: Vec<String>,
 }
 
@@ -315,18 +321,19 @@ pub struct ModuleAssetRoot {
 ///
 /// Loading code names a module resource by a path relative to one of these
 /// roots, exactly as it names a project asset relative to `res`. A module
-/// registers once per generation, so a reload declares the same root again;
-/// that changes nothing. A second declaration may also add a required file or a
-/// hidden extension the first one did not name, which is how a host makes a
-/// renderer's tree visible before the renderer module loads and the module then
-/// completes the declaration itself.
+/// registers once per generation, so a reload declares the same root again,
+/// and that changes nothing. A second declaration may still add a required
+/// file or a hidden extension the first one did not name. That is how a host
+/// can show a renderer's tree before the renderer module loads; the module
+/// then completes the declaration itself.
 ///
 /// # Panics
 ///
-/// Panics when `directory` is not a directory, when one of `required_files`
-/// is not a file below it, or when the same directory is declared twice and the
-/// second declaration drops a file or a hidden extension the first one named:
-/// each is a packaging mistake, and each names the module and the path.
+/// Panics when `directory` is not a directory, or when one of
+/// `required_files` is not a file below it. It also panics when the same
+/// directory is declared twice and the second declaration drops a file or a
+/// hidden extension the first one named. Each case is a packaging mistake,
+/// and each message names the module and the path.
 pub fn declare_module_root(module: &str, directory: impl Into<PathBuf>, required_files: &[&str]) {
     declare_module_root_hiding(module, directory, required_files, &[]);
 }
@@ -413,9 +420,11 @@ pub fn verify_module_roots() {
 
 /// Panic when two roots of one module hold a file at the same relative path.
 fn assert_roots_do_not_overlap(roots: &[ModuleAssetRoot]) {
-    let mut claimed: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    let mut claimed_paths_by_module: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for root in roots {
-        let paths = claimed.entry(root.module.as_str()).or_default();
+        let paths = claimed_paths_by_module
+            .entry(root.module.as_str())
+            .or_default();
         for file in relative_files(&root.directory) {
             assert!(
                 paths.insert(file.clone()),
@@ -527,10 +536,10 @@ pub fn is_module_asset(path: &Path) -> bool {
 /// Read the bytes of the asset at `path` from the first place that has it.
 ///
 /// An absolute path is read from the filesystem as it is. A relative path is
-/// looked up in every pack, then below the project's asset directory, then in
-/// each module root, and last in the development fallbacks: the working
-/// directory itself, its `res`, `$PROJECT_PATH/res` and the executable's
-/// `res`.
+/// looked up in this order: every pack, the project's asset directory, each
+/// module root, and last the development fallbacks. The fallbacks are the
+/// working directory itself, its `res`, `$PROJECT_PATH/res` and the
+/// executable's `res`.
 ///
 /// Once [`restrict_to_packs`] has been called, only the packs, a mounted
 /// directory and the module roots are read. A shipped build calls it right
@@ -571,9 +580,9 @@ pub fn read(path: &Path) -> AssetLoadResult<Vec<u8>> {
 /// on Windows, so a path written on one machine names the same asset on
 /// another.
 pub(crate) fn pack_key(path: &Path) -> Option<String> {
-    let unified = path.to_str()?.replace('\\', "/");
+    let slash_separated_path = path.to_str()?.replace('\\', "/");
     let mut parts = Vec::new();
-    for component in Path::new(&unified).components() {
+    for component in Path::new(&slash_separated_path).components() {
         match component {
             Component::Normal(part) => parts.push(part.to_str()?),
             Component::CurDir => {}
@@ -634,9 +643,9 @@ static PACKS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// Read only what the mounted packs hold, never a development fallback.
 ///
-/// A shipped build calls this where it mounts the pack it was built with.
-/// From then on, a pack miss is a missing asset, not a file the machine it
-/// runs on happens to have at the same name.
+/// A shipped build calls this right after it mounts the pack it was built
+/// with. From then on, a pack miss is a missing asset, and not a file the
+/// machine it runs on happens to have at the same name.
 pub fn restrict_to_packs() {
     PACKS_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
@@ -644,13 +653,6 @@ pub fn restrict_to_packs() {
 /// Whether [`restrict_to_packs`] has been called.
 fn packs_only() -> bool {
     PACKS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Turn the pack-only posture back off, so one test does not decide it for the
-/// others.
-#[cfg(test)]
-fn set_packs_only(packs_only: bool) {
-    PACKS_ONLY.store(packs_only, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The filesystem path the asset at `path` resolves to, or `None` when the
@@ -683,19 +685,20 @@ type Link = fn(&Path, &Path) -> std::io::Result<()>;
 /// Write `bytes` to a file named like `target`, in the directory of the asset
 /// `source`, unless that file already exists.
 ///
-/// Returns the written file, or the one that was already there. Returns
-/// `None` when `source` is not on the filesystem: a packed asset (every asset
-/// of a shipping or web build) has no directory to write into, and that is
-/// not an error.
+/// Returns the written file, or the one that was already there. Returns `None`
+/// when `source` is not on the filesystem, which is what happens for a packed
+/// asset: every asset of a shipping or web build is packed, so there is no
+/// directory to write into, and that is not an error.
 ///
-/// The bytes go to a temporary sibling first and are linked into place only
+/// The bytes go to a temporary sibling first. They are linked into place only
 /// when they are complete, so a crash or a second writer never leaves a
 /// half-written file. An existing file is never replaced, even one that
 /// appears while this runs, because it may hold a person's edits.
 ///
 /// # Errors
 ///
-/// Returns [`AssetLoadError::Write`] when the file cannot be written.
+/// Returns [`AssetLoadError::Write`] when the file cannot be written, or when
+/// `target` does not name a file.
 pub fn write_beside(
     source: &Path,
     target: &Path,
@@ -726,8 +729,8 @@ pub fn write_beside(
 /// Write `bytes` as the new file `destination`, refusing when it exists.
 ///
 /// The bytes go to a temporary sibling first and are linked into place only
-/// when complete, so a crash never leaves a half-written file, and an existing
-/// file - even one that appears while this runs - is never replaced. Missing
+/// when complete, so a crash never leaves a half-written file. An existing
+/// file is never replaced, even one that appears while this runs. Missing
 /// parent directories are not created: the caller names a folder that exists.
 ///
 /// # Errors
@@ -764,8 +767,8 @@ pub fn write_new(destination: &Path, bytes: &[u8]) -> AssetLoadResult<()> {
 ///
 /// The overwrite counterpart of [`write_new`]. The bytes go to a temporary
 /// sibling first and are renamed over the destination only when they are
-/// complete, so a crash never leaves a half-written asset and a reader never
-/// sees one.
+/// complete. A crash therefore never leaves a half-written asset, and a
+/// reader never sees one.
 ///
 /// # Errors
 ///
@@ -819,7 +822,9 @@ fn write_then_place(
 /// A sibling name for `file_name` that no other writer in this or another
 /// process picks at the same time.
 fn temporary_name(file_name: &std::ffi::OsStr) -> std::ffi::OsString {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // A `u32` because 32-bit targets such as the device build have no 64-bit
+    // atomics. It only has to keep siblings apart within one process.
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = std::ffi::OsString::from(".");
     name.push(file_name);
@@ -870,7 +875,7 @@ fn place_file(
 }
 
 // =============================================================================
-// Test locks
+// Test support
 // =============================================================================
 
 /// Serializes tests that change the process-wide mounted directory.
@@ -899,6 +904,13 @@ pub(crate) fn clear_module_roots() {
     forget_all_module_roots();
 }
 
+/// Set whether the store reads only what its packs hold, so one test does not
+/// decide it for the others.
+#[cfg(test)]
+fn set_packs_only(packs_only: bool) {
+    PACKS_ONLY.store(packs_only, std::sync::atomic::Ordering::Relaxed);
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -919,7 +931,7 @@ mod tests {
     /// that path read-only.
     #[test]
     fn a_module_root_answers_a_relative_path() {
-        let _guard = module_roots_test_lock();
+        let _lock = module_roots_test_lock();
         clear_module_roots();
         let directory = scratch("module-root");
         std::fs::create_dir_all(directory.join("overlay")).unwrap();
@@ -943,14 +955,14 @@ mod tests {
     /// A declaration names the module and the file it cannot find.
     #[test]
     fn a_missing_resource_stops_the_declaration() {
-        let _guard = module_roots_test_lock();
+        let _lock = module_roots_test_lock();
         clear_module_roots();
         let directory = scratch("module-root-missing-file");
 
-        let panic = std::panic::catch_unwind(|| {
+        let panic_result = std::panic::catch_unwind(|| {
             declare_module_root("pill_test_module", &directory, &["overlay/grid.wgsl"]);
         });
-        let message = panic_message(panic);
+        let message = panic_message(panic_result);
         assert!(message.contains("pill_test_module"), "{message}");
         assert!(message.contains("overlay/grid.wgsl"), "{message}");
         assert!(
@@ -964,13 +976,13 @@ mod tests {
     /// A directory that is not there is named too.
     #[test]
     fn a_missing_directory_stops_the_declaration() {
-        let _guard = module_roots_test_lock();
+        let _lock = module_roots_test_lock();
         clear_module_roots();
         let directory = scratch("module-root-missing-directory").join("gone");
 
-        let panic =
+        let panic_result =
             std::panic::catch_unwind(|| declare_module_root("pill_test_module", &directory, &[]));
-        let message = panic_message(panic);
+        let message = panic_message(panic_result);
         assert!(message.contains("is not a directory"), "{message}");
         assert!(message.contains("pill_test_module"), "{message}");
     }
@@ -980,7 +992,7 @@ mod tests {
     /// one is a mistake.
     #[test]
     fn declaring_the_same_root_again_changes_nothing() {
-        let _guard = module_roots_test_lock();
+        let _lock = module_roots_test_lock();
         clear_module_roots();
         let directory = scratch("module-root-twice");
         std::fs::write(directory.join("grid.wgsl"), b"grid").unwrap();
@@ -1002,10 +1014,10 @@ mod tests {
             "the second declaration added its file"
         );
 
-        let panic = std::panic::catch_unwind(|| {
+        let panic_result = std::panic::catch_unwind(|| {
             declare_module_root("pill_test_module", &directory, &["grid.wgsl"]);
         });
-        let message = panic_message(panic);
+        let message = panic_message(panic_result);
         assert!(message.contains("drops"), "{message}");
         assert_eq!(module_roots().len(), 1);
         assert_eq!(
@@ -1022,7 +1034,7 @@ mod tests {
     /// module's own declaration then adds the files it cannot run without.
     #[test]
     fn a_bare_declaration_is_completed_by_the_modules_own() {
-        let _guard = module_roots_test_lock();
+        let _lock = module_roots_test_lock();
         clear_module_roots();
         let directory = scratch("module-root-host-first");
         std::fs::create_dir_all(directory.join("shaders")).unwrap();
@@ -1050,7 +1062,7 @@ mod tests {
     /// relative paths.
     #[test]
     fn a_module_may_declare_a_second_root() {
-        let _guard = module_roots_test_lock();
+        let _lock = module_roots_test_lock();
         clear_module_roots();
         let resources = scratch("module-root-res");
         let sources = scratch("module-root-sources");
@@ -1073,7 +1085,7 @@ mod tests {
     /// verification refuses them by name.
     #[test]
     fn two_roots_of_one_module_may_not_claim_one_path() {
-        let _guard = module_roots_test_lock();
+        let _lock = module_roots_test_lock();
         clear_module_roots();
         let first = scratch("module-root-overlap-first");
         let second = scratch("module-root-overlap-second");
@@ -1082,8 +1094,8 @@ mod tests {
         declare_module_root("pill_test_module", &first, &[]);
         declare_module_root("pill_test_module", &second, &[]);
 
-        let panic = std::panic::catch_unwind(verify_module_roots);
-        let message = panic_message(panic);
+        let panic_result = std::panic::catch_unwind(verify_module_roots);
+        let message = panic_message(panic_result);
         assert!(message.contains("shared.wgsl"), "{message}");
         assert!(message.contains("pill_test_module"), "{message}");
 
@@ -1095,15 +1107,15 @@ mod tests {
     /// A resource deleted after the declaration stops the host's verification.
     #[test]
     fn a_vanished_resource_fails_the_verification() {
-        let _guard = module_roots_test_lock();
+        let _lock = module_roots_test_lock();
         clear_module_roots();
         let directory = scratch("module-root-vanished");
         std::fs::write(directory.join("grid.wgsl"), b"grid").unwrap();
         declare_module_root("pill_test_module", &directory, &["grid.wgsl"]);
         std::fs::remove_file(directory.join("grid.wgsl")).unwrap();
 
-        let panic = std::panic::catch_unwind(verify_module_roots);
-        let message = panic_message(panic);
+        let panic_result = std::panic::catch_unwind(verify_module_roots);
+        let message = panic_message(panic_result);
         assert!(message.contains("grid.wgsl"), "{message}");
 
         clear_module_roots();
@@ -1129,18 +1141,18 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("pill-write-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let file = directory.join("a.render_pass");
+        let file_path = directory.join("a.render_pass");
 
-        write_new(&file, b"first").unwrap();
-        let error = write_new(&file, b"second").unwrap_err();
+        write_new(&file_path, b"first").unwrap();
+        let error = write_new(&file_path, b"second").unwrap_err();
 
         assert!(matches!(
             error,
             AssetLoadError::Write { ref source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists
         ));
-        assert_eq!(std::fs::read(&file).unwrap(), b"first");
-        let leftovers = std::fs::read_dir(&directory).unwrap().count();
-        assert_eq!(leftovers, 1, "no temporary file is left behind");
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"first");
+        let leftover_file_count = std::fs::read_dir(&directory).unwrap().count();
+        assert_eq!(leftover_file_count, 1, "no temporary file is left behind");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -1155,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_create_lands_on_a_filesystem_without_hard_links() {
+    fn a_create_succeeds_on_a_filesystem_without_hard_links() {
         let directory =
             std::env::temp_dir().join(format!("pill-no-hard-links-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
@@ -1217,22 +1229,22 @@ mod tests {
             AssetPack::parse(b"NOTAPACK".to_vec()),
             Err(AssetPackError::NotAPack)
         ));
-        let mut future = pack_of(&[]);
-        future[8] = 9;
+        let mut future_version_pack = pack_of(&[]);
+        future_version_pack[8] = 9;
         assert!(matches!(
-            AssetPack::parse(future),
+            AssetPack::parse(future_version_pack),
             Err(AssetPackError::UnsupportedVersion { found: 9 })
         ));
-        let mut cut = pack_of(&[("a", b"0123456789")]);
-        cut.truncate(cut.len() - 1);
+        let mut truncated_pack = pack_of(&[("a", b"0123456789")]);
+        truncated_pack.truncate(truncated_pack.len() - 1);
         assert!(matches!(
-            AssetPack::parse(cut),
+            AssetPack::parse(truncated_pack),
             Err(AssetPackError::Truncated)
         ));
         // A damaged header may declare far more entries than the pack can
-        // hold. Sizing the index map from that count alone asks the allocator
-        // for hundreds of gigabytes before the first entry is read, which
-        // aborts the process instead of reporting the truncation.
+        // hold. Sizing the index map from that count alone could ask the
+        // allocator for hundreds of gigabytes before the first entry is read,
+        // and the process would abort instead of reporting the truncation.
         let mut huge_count = pack_of(&[]);
         huge_count[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
@@ -1303,18 +1315,21 @@ mod tests {
         let source = scratch.0.join("a.jpg");
         std::fs::write(&source, b"image").unwrap();
 
-        let written = write_beside(&source, Path::new("textures/a.jpg.meta"), b"{}")
+        let written_file = write_beside(&source, Path::new("textures/a.jpg.meta"), b"{}")
             .unwrap()
             .expect("the source is on disk");
 
-        assert_eq!(written, scratch.0.join("a.jpg.meta"));
-        assert_eq!(std::fs::read(&written).unwrap(), b"{}");
-        let leftovers: Vec<_> = std::fs::read_dir(&scratch.0)
+        assert_eq!(written_file, scratch.0.join("a.jpg.meta"));
+        assert_eq!(std::fs::read(&written_file).unwrap(), b"{}");
+        let leftover_files: Vec<_> = std::fs::read_dir(&scratch.0)
             .unwrap()
             .filter_map(|entry| entry.ok())
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+        assert!(
+            leftover_files.is_empty(),
+            "temporary files left: {leftover_files:?}"
+        );
     }
 
     /// An existing file may hold a person's edits, so it is kept as it is.
@@ -1326,9 +1341,9 @@ mod tests {
         let existing = scratch.0.join("a.jpg.meta");
         std::fs::write(&existing, b"edited by hand").unwrap();
 
-        let written = write_beside(&source, Path::new("a.jpg.meta"), b"generated").unwrap();
+        let written_file = write_beside(&source, Path::new("a.jpg.meta"), b"generated").unwrap();
 
-        assert_eq!(written, Some(existing.clone()));
+        assert_eq!(written_file, Some(existing.clone()));
         assert_eq!(std::fs::read(&existing).unwrap(), b"edited by hand");
     }
 
@@ -1340,14 +1355,14 @@ mod tests {
         mount_pack(AssetPack::parse(pack_of(&[(key, b"image")])).unwrap());
         assert_eq!(read(Path::new(key)).unwrap(), b"image");
 
-        let written = write_beside(
+        let written_file = write_beside(
             Path::new(key),
             Path::new("packed-only-source.jpg.meta"),
             b"{}",
         )
         .unwrap();
 
-        assert_eq!(written, None);
+        assert_eq!(written_file, None);
     }
 
     #[test]

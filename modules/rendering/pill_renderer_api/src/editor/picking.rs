@@ -1,20 +1,25 @@
-//! Picking: which entity or gizmo handle is under a pixel.
+//! Picking: which entity is under a pixel.
 //!
 //! # Responsibilities
 //!
-//! - Ask what is under a pixel of a surface ([`PickRequests`]) and receive the
-//!   answer frames later ([`PickResults`]), as plain data.
+//! - Ask what is under a pixel of a surface ([`PickRequests`]) and read the
+//!   answer later ([`PickResults`]), as plain data.
 //!
 //! # Design
 //!
-//! A pick reads the pick buffer back from the GPU, and waiting for that answer
-//! never blocks a frame. A request made now is answered once the GPU has
-//! finished with it, a frame or more later. Each request carries an id, so its
-//! answer can be matched however late it arrives. The pick buffer also draws
-//! the gizmo handles over the scene, with the same lines and triangles that
-//! [`crate::debug_draw::DebugDraw::gizmo_line`] and
-//! [`crate::debug_draw::DebugDraw::gizmo_triangle`] draw, so a pick finds a handle
-//! that lies in front of an entity.
+//! A renderer answers a pick in two steps. It draws the scene's instances into
+//! a target that holds one instance id per texel, then reads that texel back.
+//!
+//! The read never blocks a frame. The renderer asks for the readback and
+//! collects it once the GPU has finished, so an answer usually takes a frame or
+//! more. Each request carries an id that its answer repeats, so a late answer
+//! still finds the request it belongs to.
+//!
+//! Everything that decides *what* can be picked lives outside this contract, in
+//! the editor side of the rendering extension. That code builds the instance
+//! list and the cropped camera the renderer draws. This contract carries only
+//! the question and the answer, so a renderer knows nothing about gizmos or the
+//! handles the editor draws.
 
 // External crates
 use pill_engine::{Entity, Resource};
@@ -23,28 +28,27 @@ use pill_engine::{Entity, Resource};
 use crate::SurfaceId;
 
 // =============================================================================
-// Constants
-// =============================================================================
-
-/// What one pixel of the pick buffer holds: `0` for nothing, `1 + index` for
-/// the instance at `index` of the frame's instance list, and a gizmo handle
-/// with the top bit set.
-pub const PICK_HANDLE_BIT: u32 = 0x8000_0000;
-
-// =============================================================================
 // PickRequest
 // =============================================================================
 
 /// One request to find what is under a pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PickRequest {
-    /// The id its answer carries.
+    /// The id that ties an answer to this request.
     pub id: u64,
-    /// The surface the pixel belongs to.
+    /// The id of the surface the pixel belongs to.
     pub surface: SurfaceId,
-    /// Physical pixels from the surface's left edge.
+    /// The surface's width in physical pixels.
+    ///
+    /// A pick crops the camera's projection to the pixel, so it needs the
+    /// surface's size. The width and height set the aspect ratio, and the pixel
+    /// becomes a point in clip space over them.
+    pub width: u32,
+    /// The surface's height in physical pixels.
+    pub height: u32,
+    /// The column of the pixel, in physical pixels from the surface's left edge.
     pub x: u32,
-    /// Physical pixels from the surface's top edge.
+    /// The row of the pixel, in physical pixels from the surface's top edge.
     pub y: u32,
 }
 
@@ -55,13 +59,12 @@ pub struct PickRequest {
 /// What a pick found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickHit {
-    /// Nothing is drawn there, the pixel is outside the surface, or the
-    /// renderer could not read the pick buffer back.
+    /// The pick found nothing. Nothing is drawn at the pixel, the pixel is
+    /// outside the surface, no camera looks through that surface, or the
+    /// renderer could not answer the request.
     Nothing,
     /// The entity whose mesh is nearest at that pixel.
     Entity(Entity),
-    /// The gizmo handle drawn there.
-    Handle(u32),
 }
 
 // =============================================================================
@@ -73,7 +76,7 @@ pub enum PickHit {
 pub struct PickResult {
     /// The request it answers.
     pub request: PickRequest,
-    /// What is drawn there.
+    /// What the pick found there.
     pub hit: PickHit,
 }
 
@@ -81,37 +84,47 @@ pub struct PickResult {
 // PickRequests
 // =============================================================================
 
-/// The picks asked for and not yet handed to a renderer.
+/// The picks asked for and not yet answered.
 ///
-/// It is a world resource. A frontend or an editor tool adds requests, the
-/// next frame carries them to the renderer, and the answers arrive in
-/// [`PickResults`].
+/// This is a world resource. A frontend or an editor tool adds requests, and
+/// the renderer draws them with the next frame it renders. An answer reaches
+/// [`PickResults`] once a renderer has it, which is a frame or more later for a
+/// pick that was drawn.
 #[derive(Debug, Clone, Default)]
 pub struct PickRequests {
-    /// Requests waiting for the next frame.
+    /// Requests queued for the renderer.
     pub pending: Vec<PickRequest>,
-    /// The id the next request gets.
-    next_id: u64,
+    /// The id the last request got. Each new request adds one before using it.
+    last_request_id: u64,
 }
 
 impl PickRequests {
-    /// Asks what is under pixel (`x`, `y`) of `surface`, and returns the id
-    /// the answer will carry.
-    pub fn request(&mut self, surface: SurfaceId, x: u32, y: u32) -> u64 {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.pending.push(PickRequest { id, surface, x, y });
+    /// Asks what is under pixel (`x`, `y`) of a surface `width` by `height`
+    /// pixels large, and returns the id that its answer will carry.
+    pub fn request(&mut self, surface: SurfaceId, width: u32, height: u32, x: u32, y: u32) -> u64 {
+        self.last_request_id += 1;
+        let id = self.last_request_id;
+        self.pending.push(PickRequest {
+            id,
+            surface,
+            width,
+            height,
+            x,
+            y,
+        });
         id
     }
 }
 
 impl Resource for PickRequests {
-    /// Infrastructure, not game state: Play leaves this value alone and
-    /// Stop does not restore it.
+    /// Not game state, only infrastructure. Play mode leaves this value alone
+    /// and Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
         pill_engine::resource::PlayState::Keep
     }
 
+    /// Gives every artifact one identity for this resource, so a reloaded
+    /// image still finds the queued picks.
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::PickRequests")
     }
@@ -121,50 +134,32 @@ impl Resource for PickRequests {
 // PickResults
 // =============================================================================
 
-/// The answers renderers delivered and nobody took yet.
+/// The answers delivered and not taken yet.
 #[derive(Debug, Clone, Default)]
 pub struct PickResults {
-    /// Answers in the order the renderers delivered them.
+    /// Answers in the order they were delivered.
     pub results: Vec<PickResult>,
 }
 
 impl PickResults {
-    /// Takes every answer delivered so far.
+    /// Takes every answer delivered so far and leaves the list empty, so a
+    /// caller sees each answer once.
     pub fn take(&mut self) -> Vec<PickResult> {
         std::mem::take(&mut self.results)
     }
 }
 
 impl Resource for PickResults {
-    /// Infrastructure, not game state: Play leaves this value alone and
-    /// Stop does not restore it.
+    /// Not game state, only infrastructure. Play mode leaves this value alone
+    /// and Stop does not restore it.
     fn play_state() -> pill_engine::resource::PlayState {
         pill_engine::resource::PlayState::Keep
     }
 
+    /// Gives every artifact one identity for this resource, so a reloaded
+    /// image still finds the delivered answers.
     fn shared_name() -> Option<&'static str> {
         Some("pill_renderer_api::PickResults")
-    }
-}
-
-// =============================================================================
-// Free Functions
-// =============================================================================
-
-/// Decodes one pick-buffer value against the instance entities of the frame
-/// that drew it.
-///
-/// `instance_entities[index]` is the entity of the instance the buffer numbers
-/// `index + 1`. A number past the end of the list answers [`PickHit::Nothing`].
-pub fn decode_pick_value(value: u32, instance_entities: &[Entity]) -> PickHit {
-    if value == 0 {
-        PickHit::Nothing
-    } else if value & PICK_HANDLE_BIT != 0 {
-        PickHit::Handle(value & !PICK_HANDLE_BIT)
-    } else {
-        instance_entities
-            .get(value as usize - 1)
-            .map_or(PickHit::Nothing, |entity| PickHit::Entity(*entity))
     }
 }
 
@@ -176,28 +171,25 @@ pub fn decode_pick_value(value: u32, instance_entities: &[Entity]) -> PickHit {
 mod tests {
     use super::*;
 
-    /// Request ids count up, so an answer can be matched to its request.
+    /// Each request gets an id of its own, so an answer names exactly one
+    /// request.
     #[test]
     fn request_ids_are_unique() {
         let mut requests = PickRequests::default();
-        let first = requests.request(SurfaceId::PRIMARY, 1, 2);
-        let second = requests.request(SurfaceId(1), 3, 4);
-        assert_ne!(first, second);
+        let first_request_id = requests.request(SurfaceId::PRIMARY, 800, 600, 1, 2);
+        let second_request_id = requests.request(SurfaceId(1), 800, 600, 3, 4);
+        assert_ne!(first_request_id, second_request_id);
         assert_eq!(requests.pending.len(), 2);
     }
 
-    /// Zero is nothing, the top bit marks a handle, and any other value is an
-    /// instance position.
+    /// A request carries the surface's size and the pixel, which is what a pick
+    /// crops the projection with.
     #[test]
-    fn pick_values_decode() {
-        let mut world = pill_engine::World::new();
-        let entity = world.reserve_entity();
-        assert_eq!(decode_pick_value(0, &[entity]), PickHit::Nothing);
-        assert_eq!(decode_pick_value(1, &[entity]), PickHit::Entity(entity));
-        assert_eq!(decode_pick_value(2, &[entity]), PickHit::Nothing);
-        assert_eq!(
-            decode_pick_value(PICK_HANDLE_BIT | 42, &[entity]),
-            PickHit::Handle(42)
-        );
+    fn a_request_carries_the_surface_size() {
+        let mut requests = PickRequests::default();
+        requests.request(SurfaceId::PRIMARY, 736, 533, 10, 20);
+        let request = requests.pending[0];
+        assert_eq!((request.width, request.height), (736, 533));
+        assert_eq!((request.x, request.y), (10, 20));
     }
 }

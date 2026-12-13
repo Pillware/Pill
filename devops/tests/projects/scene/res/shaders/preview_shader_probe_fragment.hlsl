@@ -23,9 +23,8 @@
 //   chain and a BRDF LUT. This port has no f32 or mipped texture upload, so
 //   ambient is a flat term in `pbr_surface.hlsl` instead - the one place the
 //   lighting model is visibly cheaper than the reference.
-// * The light rig is a constant in `pbr_surface.hlsl`, as it is in the port's
-//   default shader: `DirectionalLightComponent` is registered but never read
-//   by the renderer.
+// * The lights come from the frame's light block, which the renderer fills from
+//   the world's `DirectionalLightComponent` and `AmbientLightComponent` values.
 // * Material parameters are four `float4` slots, which is exactly how the Rust
 //   side packs them - 16 bytes per slot, in slot order.
 

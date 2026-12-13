@@ -3,36 +3,35 @@
 //!
 //! # Responsibilities
 //!
-//! - [`SavedAssetReference`]: the guid that authorizes a reference, a
-//!   non-authoritative path hint beside it, and the sub-asset key it may
-//!   carry.
-//! - [`saved_reference`]: one field value as the form a saved document holds -
-//!   an asset's guid or an entity's stable id.
-//! - [`restore_asset_reference`]: the guid back to a field value, loading the
-//!   asset on demand and falling back to the path hint when the guid is
-//!   unknown.
+//! - [`SavedAssetReference`]: one asset named by its guid, plus an optional
+//!   path hint and an optional sub-asset key.
+//! - [`saved_reference`]: turns one field value into the form a saved document
+//!   holds: an asset's guid, or an entity's stable id.
+//! - [`restore_asset_reference`]: turns a saved guid back into a field value.
+//!   It loads the asset on demand and falls back to the path hint when the
+//!   guid is unknown.
 //! - [`SavedEntityLinks`]: entity references collected while a document is
-//!   read, resolved once every entity of it exists.
+//!   read. They are resolved once every entity of the document exists.
 //!
 //! # Design
 //!
-//! A [`crate::asset::Handle`] is a slot index plus a generation. That pair is
-//! exact while one run lasts, and means nothing in the next run, where the
-//! same asset may sit in a different slot. Hot-reload persistence depends on
-//! that in-run form, so it saves a handle with the handle's own serde and
-//! never passes through this module. Data meant for a later run - a scene, a
-//! material, a render pass - stores the saved form instead, and turns it back
-//! into a handle when the data is read.
+//! A [`crate::asset::Handle`] holds a slot index and a generation. That pair
+//! only means something while one run lasts: in the next run, the same asset
+//! may sit in a different slot. Hot-reload persistence needs that in-run form,
+//! so it saves a handle with the handle's own serde and never uses this
+//! module. Data meant for a later run - a scene, a material, a render pass -
+//! stores the saved form instead, and turns it back into a handle when the
+//! data is read.
 //!
-//! Resolving a saved reference is a pair of functions over [`FieldValue`], not
-//! a serde context. A serialization context cannot do the job: it has no
+//! Both conversions go to and from [`FieldValue`] instead of through a serde
+//! context. A serialization context cannot do the job: it has no
 //! [`AssetManager`] to look a guid up in, and a `Handle` cannot hold a guid
 //! waiting to be resolved, because it is `#[repr(C)]` and `Copy`. So an asset
 //! reference is resolved on first use, and an entity reference once the whole
 //! document has been read.
 //!
-//! An unresolvable reference means a missing asset, not a broken program. It
-//! is reported once per guid and resolves to
+//! A reference that cannot be resolved means a missing asset, not a broken
+//! program. It is reported once per guid and becomes
 //! [`crate::asset::Handle::INVALID`], which the renderer's caches answer with
 //! their defaults.
 
@@ -60,10 +59,11 @@ use crate::world::World;
 
 /// A saved reference to one asset.
 ///
-/// The guid identifies the asset. `path` is a hint stored beside it for a
-/// reader whose asset database no longer knows the guid, so a file copied into
-/// another project keeps working. `sub_asset` names one part of a file rather
-/// than the whole of it, and is written only when it is set.
+/// The guid identifies the asset. `path` is a hint stored beside it, so a
+/// reference keeps working after its asset file is copied into another
+/// project that knows the asset under a different guid. `sub_asset` names one
+/// part of a file rather than the whole of it, and is written only when it is
+/// set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedAssetReference {
     /// The guid of the referenced asset.
@@ -154,10 +154,10 @@ impl<'de> Deserialize<'de> for SavedAssetReference {
 
 /// The saved value of one reference field.
 ///
-/// An asset reference is an object holding its guid, its path hint and its
-/// sub-asset key. An entity reference is the entity's stable id, written as 32
-/// hex digits. Reading cannot confuse the two, because only the asset form is
-/// an object.
+/// An asset reference is an object that holds the asset's guid. Its path hint
+/// and its sub-asset key appear in the object only when they are set. An
+/// entity reference is the entity's stable id, written as 32 hex digits.
+/// Reading cannot confuse the two, because only the asset form is an object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum SavedReference {
@@ -255,12 +255,12 @@ pub fn saved_reference(
 /// Returns the field value that an asset reference field holds for `saved`,
 /// loading the asset on demand.
 ///
-/// The guid is tried first, looked up in the project's asset database. A guid
-/// nothing knows falls back to the path hint, which keeps a reference working
-/// after its asset was copied into another project that gave it a different
-/// guid. That fallback is logged once per guid, and so is a reference that
-/// resolves to nothing: it comes back invalid, so one missing asset does not
-/// fail the document that names it.
+/// The guid is tried first, looked up in the project's asset database. If no
+/// asset here has that guid, the path hint is tried instead, so a reference
+/// keeps working after its asset was copied into another project that gave it
+/// a different guid. That path fallback is logged once per guid, and so is a
+/// reference that resolves to nothing. That case comes back invalid, so one
+/// missing asset does not fail the document that names it.
 ///
 /// The caller writes the value into the field. Loading needs a mutable asset
 /// manager, and the world that holds the field cannot be borrowed mutably at
@@ -271,9 +271,10 @@ pub fn restore_asset_reference(
     registry: &ImportRegistry,
     saved: &SavedAssetReference,
 ) -> FieldValue {
-    // Try the guid first, then the path hint. The steps stay flat rather than
-    // nested, so each failure is handled once: every miss is logged once per
-    // guid and leaves the field invalid instead of failing the document.
+    // Step 1: load the asset by the guid the document saved. The two steps
+    // stay flat rather than nested, so each failure is handled once: a miss is
+    // logged once per guid and leaves the field invalid instead of failing the
+    // whole document.
     let guid_error =
         match registry.load_by_guid(assets, database, saved.guid, MetadataPolicy::ReadIfPresent) {
             Ok(outcome) => return asset_field_value_from_outcome(&outcome),
@@ -290,6 +291,7 @@ pub fn restore_asset_reference(
         }
         return FieldValue::unset_asset();
     };
+    // Step 2: fall back to the path hint.
     match registry.load_by_path(assets, Path::new(path), MetadataPolicy::ReadIfPresent) {
         Ok(outcome) => {
             if first_report_of(saved.guid) {
@@ -317,7 +319,7 @@ pub fn restore_asset_reference(
     }
 }
 
-/// The asset field value that a loaded asset's outcome describes.
+/// Returns the field value that points at the asset an import outcome loaded.
 fn asset_field_value_from_outcome(
     outcome: &crate::asset_import_registry::ErasedImportOutcome,
 ) -> FieldValue {
@@ -329,14 +331,14 @@ fn asset_field_value_from_outcome(
 }
 
 /// Returns whether this is the first report of `guid` in this process, and
-/// records the guid so later reports of it are not.
+/// records the guid so a later report of it returns `false`.
 ///
 /// One set serves every place that reports an unresolvable reference, so a
 /// guid named by both a typed field and a scene entry produces one warning,
 /// not one per caller.
 pub(crate) fn first_report_of(guid: AssetGuid) -> bool {
-    static REPORTED: OnceLock<Mutex<HashSet<AssetGuid>>> = OnceLock::new();
-    REPORTED
+    static REPORTED_GUIDS: OnceLock<Mutex<HashSet<AssetGuid>>> = OnceLock::new();
+    REPORTED_GUIDS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -411,11 +413,16 @@ impl SavedEntityLinks {
                 unresolved_links.push(link);
                 continue;
             };
-            let value = FieldValue::Entity {
+            let field_value = FieldValue::Entity {
                 id: target.id(),
                 generation: target.generation(),
             };
-            match world.write_component_field(link.entity, &link.component, &link.field, value) {
+            match world.write_component_field(
+                link.entity,
+                &link.component,
+                &link.field,
+                field_value,
+            ) {
                 Ok(()) => resolved_count += 1,
                 Err(_) => unresolved_links.push(link),
             }
@@ -500,8 +507,9 @@ mod tests {
     /// The guid the note's sidecar carries.
     const NOTE_GUID: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
-    /// A scratch `res` directory, mounted while the test holds the lock, and a
-    /// world with the text type and the reference component registered.
+    /// A scratch directory that stands in for the project's `res` folder while
+    /// the test holds the process-wide lock, plus a world that knows the text
+    /// type and the reference component.
     struct Scratch {
         root_directory: PathBuf,
         world: World,
@@ -556,6 +564,7 @@ mod tests {
             );
         }
 
+        /// Returns a copy of the import registry the world holds.
         fn registry(&self) -> ImportRegistry {
             self.world.get_resource::<ImportRegistry>().unwrap().clone()
         }
@@ -657,8 +666,8 @@ mod tests {
         let world = &mut restoring_scratch.world;
         // The document carries the entity's stable id, so the loader builds the
         // entity under that id: that is what makes the link resolvable.
-        let new_target = world.create_entity().with_id(saved_entity).build().unwrap();
-        let new_holder = world
+        let recreated_target = world.create_entity().with_id(saved_entity).build().unwrap();
+        let recreated_holder = world
             .create_entity()
             .with(Refs {
                 asset: Handle::INVALID,
@@ -671,14 +680,19 @@ mod tests {
             restore_asset_reference(assets, &database, &registry, &saved_asset)
         };
         world
-            .write_component_field(new_holder, &refs_component_name(), "asset", restored)
+            .write_component_field(recreated_holder, &refs_component_name(), "asset", restored)
             .unwrap();
         let mut links = SavedEntityLinks::default();
-        links.push(new_holder, &refs_component_name(), "target", saved_entity);
+        links.push(
+            recreated_holder,
+            &refs_component_name(),
+            "target",
+            saved_entity,
+        );
         let (resolved_count, unresolved_links) = links.resolve(world);
         assert_eq!((resolved_count, unresolved_links.len()), (1, 0));
 
-        let refreshed: Refs = *world.get_component::<Refs>(new_holder).unwrap();
+        let refreshed: Refs = *world.get_component::<Refs>(recreated_holder).unwrap();
         let assets = world.get_resource::<AssetManager>().unwrap();
         assert_eq!(assets.guid_of(refreshed.asset), Some(saved_asset.guid));
         assert_eq!(
@@ -687,7 +701,7 @@ mod tests {
             "the reloaded handle addresses the note"
         );
         assert_eq!(world.entity_id(refreshed.target), Some(saved_entity));
-        assert_eq!(refreshed.target, new_target);
+        assert_eq!(refreshed.target, recreated_target);
     }
 
     /// A guid nothing knows falls back to the path hint, which loads the file
@@ -728,7 +742,7 @@ mod tests {
     }
 
     /// A reference with neither a known guid nor a resolving path restores as
-    /// the invalid handle instead of failing, and is reported once.
+    /// the invalid handle instead of failing.
     #[test]
     fn a_reference_to_nothing_restores_as_the_invalid_handle() {
         let mut scratch = Scratch::new("missing");
@@ -743,8 +757,8 @@ mod tests {
         assert_eq!(restored, FieldValue::unset_asset());
     }
 
-    /// Reads both stored spellings: the object with a path hint, the object
-    /// without one, and the bare hex string an older file holds.
+    /// Writes the object form with and without a path hint, and reads back the
+    /// object form and the bare hex string an older file holds.
     #[test]
     fn the_saved_asset_reference_reads_both_spellings() {
         let with_hint = SavedAssetReference::new(parse_guid(NOTE_GUID)).with_path("notes/a.txt");

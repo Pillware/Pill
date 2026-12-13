@@ -11,8 +11,6 @@ author: "Matt Szymonski"
 description: "One cuboid collider the editor's collider tool edits by dragging its faces."
 
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
   pill_physics:

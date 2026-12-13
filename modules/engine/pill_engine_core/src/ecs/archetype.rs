@@ -1,33 +1,33 @@
 //! Archetype-based component storage with SoA layout.
 //!
-//! An archetype is a unique combination of component types. All entities with
-//! the same set of components are stored together in one archetype, so
-//! iterating them stays cache-friendly.
+//! An archetype is a unique combination of component types. Every entity with
+//! the same set of components is stored in the same archetype, so iterating
+//! those entities stays cache-friendly.
 //!
 //! # Responsibilities
 //!
 //! - Group entities by their exact component set into [`Archetype`] instances.
-//! - Own the contiguous, type-erased component storage for each archetype,
-//!   for native and layout-described components alike: every column is a
+//! - Own the contiguous, type-erased component storage of each archetype, for
+//!   native and layout-described components alike. Every column is a
 //!   `ComponentColumn`, held in the archetype's `ComponentColumns`.
 //! - Track change-detection [`ComponentTicks`] for every component instance.
 //!
 //! # Design
 //!
-//! Components of one type are stored contiguously in memory: a structure of
-//! arrays rather than an array of structures. Iterating every entity with
-//! `Position + Velocity` therefore reads the entity array and one array per
-//! component, in sequence. Reading all components of one entity instead costs
-//! one lookup per component, and bulk iteration makes that rare.
+//! Components of one type are stored next to each other in memory: a structure
+//! of arrays rather than an array of structures. Iterating every entity with
+//! `Position + Velocity` reads the entity array and one array per component, in
+//! sequence. Reading every component of a single entity costs one lookup per
+//! component instead, which bulk iteration makes rare.
 //!
-//! Entity removal uses swap-remove to keep the arrays dense. The removed row is
-//! replaced by the last row of each component array, the arrays shrink by one
-//! row, and the moved entity's location is updated. Removal stays O(1) and
-//! leaves no gaps.
+//! Removing an entity uses swap-remove to keep the arrays dense. The removed
+//! row is replaced by the last row of each component array, the arrays shrink
+//! by one row, and the moved entity's location is updated. Removal stays O(1)
+//! and leaves no gaps.
 //!
 //! # Invariants
 //!
-//! The raw-byte storage rests on four rules, each enforced at the boundary
+//! The raw-byte storage rests on four rules. Each one is checked at the border
 //! that can check it:
 //!
 //! - **Element identity.** [`ColumnIdentity`] records how much the compiler
@@ -36,21 +36,21 @@
 //!   type at all (descriptor). The typed accessors enforce the first two, and
 //!   [`ComponentColumn::get`] panics on a mismatch. A descriptor column has no
 //!   typed reading, because no Rust type names its rows.
-//! - **Allocation alignment.** A column's buffer is allocated with the row's
-//!   alignment, so every row is aligned for the type the column was built for.
-//!   Registration refuses a shared component whose layout changed, unless the
-//!   registering generation replaces the old one. Otherwise rows spawned into
-//!   the old column would be read through the incoming type at the old stride.
+//! - **Allocation alignment.** A column's buffer uses the row's alignment, so
+//!   every row is aligned for the type the column was built for. A descriptor
+//!   column whose size, alignment or schema hash changed is refused at
+//!   registration, and a shared column compares its layout before a typed read,
+//!   so rows are never read at a stride they were not written with.
 //! - **Release through the ops table.** Everything that depends on what the
 //!   bytes mean goes through [`ColumnOps`], a plain-data table that a reload
-//!   refreshes before any row is touched. `drop_range` releases a row exactly
+//!   replaces before any row is touched. `drop_range` releases a row exactly
 //!   once - on `swap_remove_discard` and on `Drop` - and never runs for a
 //!   column whose `trivial_drop` is set. A [`Blittability`] value records the
 //!   proof that a component's rows are plain data, so that claim is checked
 //!   instead of assumed.
 //! - **Row lifecycle.** `len` counts initialized rows. Growth leaves the new
 //!   tail uninitialized until a write fills it, and `swap_remove` moves the
-//!   tail row over the hole before lowering the length, so no row is read or
+//!   tail row over the hole before it lowers the length, so no row is read or
 //!   dropped twice.
 
 // Standard library
@@ -96,13 +96,13 @@ pub enum StorageFactory {
 /// Proof that a descriptor component's rows are plain old data.
 ///
 /// The descriptor-component design rests on one premise: a row can be moved by
-/// copying its bytes, owns nothing, and can be freed without running
-/// destructors. `ComponentColumn` copies rows with `ptr::copy`, frees buffers
-/// without touching the elements, and is `Send + Sync` - and each of those is
-/// only sound while the premise holds.
+/// copying its bytes, owns nothing, and can be freed without running a
+/// destructor. `ComponentColumn` copies rows with `ptr::copy`, frees buffers
+/// without touching the elements, and is `Send + Sync`. Each of those is sound
+/// only while the premise holds.
 ///
-/// A value of this type is created by a check and stored next to the layout it
-/// protects, so a column cannot be built without one.
+/// A check creates a value of this type, and the layout it protects stores it,
+/// so no column can be built without one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blittability {
     /// Private unit field: the only ways in are the constructors below.
@@ -115,7 +115,7 @@ impl Blittability {
     /// `pill_csharp_bridge::components` asks for one only for an entry that
     /// `parse_and_validate_manifest` accepted. That check rejected every field
     /// type that is not a blittable value type, so the entry's fields are known
-    /// to be plain data. The name records where the check ran.
+    /// to be plain data. The name says which check produces it.
     pub fn from_manifest_fields() -> Self {
         Self { _private: () }
     }
@@ -135,7 +135,7 @@ impl Blittability {
     ///
     /// Every field of the component must be a blittable value type: no
     /// pointers, references or other owners. A caller that gets this wrong
-    /// hands `ComponentColumn` ownership it will never release.
+    /// gives `ComponentColumn` rows it will never release.
     pub unsafe fn assume() -> Self {
         Self { _private: () }
     }
@@ -194,14 +194,14 @@ pub enum ColumnIdentity {
     /// different `TypeId` for the same type, so the layout is the only check
     /// left.
     ///
-    /// The registry compares the declared field layout through a schema hash,
-    /// **when both sides declare one**. Without field descriptors there is no
-    /// such evidence, so the comparison falls back to size and alignment. That
-    /// fallback cannot tell `{f32, f32}` from `{u32, u32}`. It is deliberate,
-    /// because a hand-registered component could not be registered otherwise,
-    /// and it is warned about once per component id. It is a convention rather
-    /// than an invariant, so a shared component should always declare its
-    /// fields.
+    /// The registry compares the declared field layouts through a schema hash,
+    /// but only when both sides declare one. Without field descriptors there is
+    /// nothing to compare, so the check falls back to size and alignment. That
+    /// fallback cannot tell `{f32, f32}` from `{u32, u32}`. The gap is
+    /// deliberate: a hand-registered component could not be registered
+    /// otherwise. It is reported once per component id. Size and alignment are
+    /// a convention here, not an invariant, so a shared component should always
+    /// declare its fields.
     Shared,
     /// No Rust type names these rows. They are reached as bytes.
     ///
@@ -288,9 +288,9 @@ impl std::fmt::Debug for ColumnOps {
 /// It describes the memory footprint of one opaque column, so its rows can be
 /// copied in and out as raw bytes without knowing the concrete type.
 ///
-/// A schema hash is always present: a column only exists once something
-/// described its rows well enough to store them, so holding one of these means
-/// the hash is known, not optional.
+/// A schema hash is always present. A column only exists once something has
+/// described its rows well enough to store them, so a value of this type always
+/// carries a known hash.
 #[derive(Debug, Clone)]
 pub struct ColumnLayout {
     /// Size in bytes of a single component instance.
@@ -438,10 +438,9 @@ pub struct FieldPlan {
     fields: Vec<PlannedField>,
     /// Names of fields the plan reset because their type changed.
     ///
-    /// Kept so the caller can report them. A field that silently becomes a
-    /// different number is the failure this list exists to prevent, and
-    /// resetting one without saying so is a smaller version of the same
-    /// problem.
+    /// Kept so the caller can report them. The list exists to stop a field from
+    /// quietly becoming a different number; resetting one without saying so
+    /// would be the same failure on a smaller scale.
     retyped: Vec<String>,
 }
 
@@ -472,16 +471,16 @@ impl FieldPlan {
     /// Builds a plan from the top-level fields of the old and new layout.
     ///
     /// Fields are matched **by name**, so a reorder keeps every value with its
-    /// own name. A field only the new layout has becomes a zero fill, and a
-    /// field only the old layout had is left out, which is how a removed
-    /// field's bytes leave the rows. A name repeated in the old list matches
-    /// its first occurrence and the later ones are ignored, so a malformed
-    /// input still produces a deterministic plan instead of one that depends
-    /// on iteration order.
+    /// own name. A field that only the new layout has becomes a zero fill, and a
+    /// field that only the old layout had is left out, which is how a removed
+    /// field's bytes leave the rows. When the old list repeats a name, the plan
+    /// uses the first occurrence and ignores the rest, so a malformed input
+    /// still gives a fixed result instead of one that depends on iteration
+    /// order.
     ///
-    /// A matched pair whose sizes disagree copies the smaller size and leaves
-    /// the rest zeroed. A field that grew therefore keeps its bytes and gains a
-    /// defined tail, instead of reading past the old row.
+    /// When a matched pair disagrees about size, the plan copies the smaller
+    /// size and leaves the rest zeroed. A field that grew keeps its bytes and
+    /// gains a defined tail, instead of reading past the old row.
     #[must_use]
     pub fn between(old_fields: &[LayoutField<'_>], new_fields: &[LayoutField<'_>]) -> Self {
         let mut plan = Self::new();
@@ -498,13 +497,13 @@ impl FieldPlan {
                 ),
                 // A name match whose type changed is reset, not copied.
                 //
-                // Copying would reinterpret the bits: an `i32` of 5 read as an
-                // `f32` is 7e-45, which is a different number, not the same
-                // value migrated. Resetting does what the native path already
-                // does for the same edit: serde fails to read the old shape and
-                // falls back to the type's default. It also keeps an ordinary
-                // retype from costing a host restart. The field is recorded so
-                // the caller can report it.
+                // Copying would misread the bits: an `i32` of 5 read as an
+                // `f32` is 7e-45, a different number rather than the same value
+                // migrated. Resetting matches what the native path does for the
+                // same edit, where serde fails to read the old shape and falls
+                // back to the type's default. It also keeps an ordinary retype
+                // from costing a host restart. The field is recorded so the
+                // caller can report it.
                 Some(old_field) => {
                     plan.retyped.push(new_field.name.to_owned());
                     let _ = old_field;
@@ -594,9 +593,14 @@ impl FieldPlan {
     /// Checks every instruction against the two row sizes.
     ///
     /// Callers run this before touching a row, so a plan that does not fit is
-    /// refused while the storage is still unchanged. The error is
-    /// [`WorldError::DescriptorRowInvalid`], because a plan holds layout-level
-    /// data and has no component id to build a richer message from.
+    /// refused while the storage is still unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorldError::DescriptorRowInvalid`] when an instruction reads or
+    /// writes past the edge of the old or the new row. A plan holds
+    /// layout-level data and has no component id, so there is no richer message
+    /// to build.
     pub fn validate(&self, old_size: usize, new_size: usize) -> Result<(), WorldError> {
         for field in &self.fields {
             if out_of_bounds(field.offset, field.bytes, new_size) {
@@ -699,9 +703,9 @@ impl ComponentColumns {
     /// Panics when a column for that component already exists; an archetype
     /// builds each of its columns exactly once.
     pub fn insert(&mut self, component_id: ComponentId, column: ComponentColumn) {
-        let replaced = self.columns.insert(component_id, column);
+        let replaced_column = self.columns.insert(component_id, column);
         assert!(
-            replaced.is_none(),
+            replaced_column.is_none(),
             "component {component_id:?} already has a column in this archetype"
         );
     }
@@ -775,12 +779,12 @@ impl ComponentColumn {
     /// Returns [`WorldError::DescriptorSizeZero`],
     /// [`WorldError::DescriptorAlignmentInvalid`] or
     /// [`WorldError::DescriptorLayoutInvalid`].
-    pub fn new(layout: ColumnLayout) -> Result<Self, WorldError> {
-        validate_component_layout(layout.size, layout.align)?;
-        let ops = ColumnOps::blittable(layout.blittability);
-        let row_buffer = unallocated_pointer(layout.align);
+    pub fn new(element_layout: ColumnLayout) -> Result<Self, WorldError> {
+        validate_component_layout(element_layout.size, element_layout.align)?;
+        let ops = ColumnOps::blittable(element_layout.blittability);
+        let row_buffer = unallocated_pointer(element_layout.align);
         Ok(Self {
-            element_layout: layout,
+            element_layout,
             ops,
             identity: ColumnIdentity::Descriptor,
             row_buffer,
@@ -1037,10 +1041,9 @@ impl ComponentColumn {
             return Err(WorldError::DescriptorRowInvalid);
         }
         self.reserve_one_row()?;
-        // SAFETY: `reserve_one_row` guarantees one writable, correctly aligned
-        // slot here, the source row is initialized and within its allocation,
-        // and the two columns are distinct objects so the regions cannot
-        // overlap.
+        // SAFETY: `reserve_one_row` guarantees one writable, aligned slot; the
+        // source row is initialized and inside its own allocation; and the two
+        // columns are distinct objects, so the regions cannot overlap.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 source
@@ -1244,10 +1247,9 @@ impl ComponentColumn {
         self.reserve_one_row()
             .expect("a native column must be able to grow for one more row");
         self.ticks.push(ComponentTicks::default());
-        // SAFETY: `reserve_one_row` guaranteed capacity for one more row, and
-        // the element type was just checked, so the slot is correctly aligned
-        // and sized for `T`. `write` does not drop the uninitialized
-        // destination.
+        // SAFETY: `reserve_one_row` made room for one more row and the element
+        // type was just checked, so the slot is aligned and sized for `T`.
+        // `write` does not drop the uninitialized destination.
         unsafe {
             self.row_buffer
                 .as_ptr()
@@ -1357,22 +1359,22 @@ impl ComponentColumn {
         // moved out. The tail row is then moved over the hole and the length
         // drops, so no row is ever read twice or dropped twice.
         unsafe {
-            let base = self.row_buffer.as_ptr();
-            let taken = base
+            let row_buffer_ptr = self.row_buffer.as_ptr();
+            let removed_value = row_buffer_ptr
                 .add(index * self.element_layout.size)
                 .cast::<T>()
                 .read();
-            let last = self.len - 1;
-            if index != last {
+            let last_index = self.len - 1;
+            if index != last_index {
                 std::ptr::copy_nonoverlapping(
-                    base.add(last * self.element_layout.size),
-                    base.add(index * self.element_layout.size),
+                    row_buffer_ptr.add(last_index * self.element_layout.size),
+                    row_buffer_ptr.add(index * self.element_layout.size),
                     self.element_layout.size,
                 );
             }
-            self.len = last;
+            self.len = last_index;
             self.ticks.swap_remove(index);
-            taken
+            removed_value
         }
     }
 
@@ -1389,7 +1391,8 @@ impl ComponentColumn {
     /// # Panics
     ///
     /// Panics when the tick vector cannot reserve `additional` more entries,
-    /// because the capacity it would need overflows what a `Vec` can hold.
+    /// because the capacity it would need overflows what a `Vec` can hold, or
+    /// because the allocation fails.
     pub fn reserve_rows(&mut self, additional: usize) -> Result<(), WorldError> {
         let target = self
             .len
@@ -1402,10 +1405,9 @@ impl ComponentColumn {
 
     /// Returns a read pointer to one row's bytes.
     ///
-    /// The byte-level counterpart of the typed accessors, for a caller that
-    /// has established a row's layout by other means - the renderer reads a
-    /// shared component this way, because the component it wants was validated
-    /// by name and layout rather than by `TypeId`.
+    /// This is the byte-level counterpart of the typed accessors, for a caller
+    /// that has established a row's layout some other way than a `TypeId`
+    /// check, such as a component looked up by name and layout.
     ///
     /// Returns `None` when `index` is out of range.
     pub fn row_ptr(&self, index: usize) -> Option<*const u8> {
@@ -1473,16 +1475,16 @@ impl ComponentColumn {
 
     /// Rewrites every row into a new layout, following `plan`.
     ///
-    /// The column keeps its row count and row order, so indices callers hold -
-    /// including every `EntityLocation` that names a row - stay valid. Its
-    /// change ticks also stay as they are: a reshaped component was not added
-    /// or changed. Any byte the plan does not cover is zeroed, so a field added
-    /// to a foreign-language component starts at a defined value.
+    /// The column keeps its row count and row order, so indices that callers
+    /// hold - including every `EntityLocation` that names a row - stay valid.
+    /// The change ticks stay as they are too, because a reshaped component was
+    /// not added or changed. Every byte the plan does not cover is zeroed, so a
+    /// field added to a foreign-language component starts at a known value.
     ///
     /// Each row is transformed through a scratch copy, so a plan that moves
-    /// fields inside a row cannot read a byte it has already overwritten. The
-    /// buffer is rewritten in place when the element size and alignment are
-    /// unchanged, and reallocated at the same capacity otherwise.
+    /// fields around inside a row cannot read a byte it has already
+    /// overwritten. The buffer is rewritten in place when the element size and
+    /// alignment stay the same, and reallocated at the same capacity otherwise.
     ///
     /// # Errors
     ///
@@ -1525,11 +1527,10 @@ impl ComponentColumn {
             previous_size, self.element_layout.size,
             "a column's element size disagrees with the layout its plan was validated against"
         );
-        let rows = self.len;
-        let old_size = previous_size;
-        let old_align = self.element_layout.align;
+        let row_count = self.len;
+        let previous_align = self.element_layout.align;
         let previous_row_buffer = self.row_buffer;
-        let in_place = layout.size == old_size && layout.align == old_align;
+        let in_place = layout.size == previous_size && layout.align == previous_align;
 
         // Step 1: Prepare the destination buffer. An unchanged shape keeps the
         // buffer it has; anything else gets a fresh one at the same capacity,
@@ -1545,25 +1546,26 @@ impl ComponentColumn {
                     .size
                     .checked_mul(self.capacity)
                     .expect("component column too large");
-                let allocation = Layout::from_size_align(bytes, layout.align)
+                let allocation_layout = Layout::from_size_align(bytes, layout.align)
                     .expect("component layout validated by the caller");
                 // SAFETY: the allocation has non-zero size, checked above.
-                let pointer = unsafe { alloc(allocation) };
-                NonNull::new(pointer).unwrap_or_else(|| handle_alloc_error(allocation))
+                let allocated_row_pointer = unsafe { alloc(allocation_layout) };
+                NonNull::new(allocated_row_pointer)
+                    .unwrap_or_else(|| handle_alloc_error(allocation_layout))
             };
         }
 
         // Step 2: Transform one row at a time. The scratch copy is what makes
         // this correct in place as well as across buffers: every source byte is
         // read before the destination row is zeroed.
-        if rows != 0 {
-            let mut scratch = vec![0_u8; old_size];
-            for row in 0..rows {
-                // SAFETY: `row < rows` counts only initialized rows, and both
-                // buffers are allocated for at least `rows` rows.
+        if row_count != 0 {
+            let mut scratch = vec![0_u8; previous_size];
+            for row in 0..row_count {
+                // SAFETY: `row < row_count` counts only initialized rows, and
+                // both buffers are allocated for at least `row_count` rows.
                 unsafe {
-                    let source = previous_row_buffer.as_ptr().add(row * old_size);
-                    std::ptr::copy_nonoverlapping(source, scratch.as_mut_ptr(), old_size);
+                    let source = previous_row_buffer.as_ptr().add(row * previous_size);
+                    std::ptr::copy_nonoverlapping(source, scratch.as_mut_ptr(), previous_size);
                     let destination = new_row_buffer.as_ptr().add(row * layout.size);
                     std::ptr::write_bytes(destination, 0, layout.size);
                     plan.apply(
@@ -1581,19 +1583,22 @@ impl ComponentColumn {
         if !in_place {
             // As in `Drop`: a zero-sized predecessor allocated nothing, however
             // much capacity it reported.
-            if self.capacity != 0 && old_size != 0 {
+            if self.capacity != 0 && previous_size != 0 {
                 // SAFETY: this is the live allocation, created with this layout.
                 unsafe {
                     dealloc(
                         previous_row_buffer.as_ptr(),
-                        Layout::from_size_align_unchecked(old_size * self.capacity, old_align),
+                        Layout::from_size_align_unchecked(
+                            previous_size * self.capacity,
+                            previous_align,
+                        ),
                     );
                 }
             }
             self.row_buffer = new_row_buffer;
         }
         self.element_layout = layout;
-        rows
+        row_count
     }
 
     /// Removes the row at `index` without releasing what it owns.
@@ -1609,14 +1614,14 @@ impl ComponentColumn {
     /// Panics when `index` is out of bounds.
     fn swap_remove_forget(&mut self, index: usize) {
         assert!(index < self.len);
-        let last = self.len - 1;
-        if index != last {
+        let last_index = self.len - 1;
+        if index != last_index {
             // SAFETY: both rows are within this allocation; copy permits overlap.
             unsafe {
                 std::ptr::copy(
                     self.row_buffer
                         .as_ptr()
-                        .add(last * self.element_layout.size),
+                        .add(last_index * self.element_layout.size),
                     self.row_buffer
                         .as_ptr()
                         .add(index * self.element_layout.size),
@@ -1624,7 +1629,7 @@ impl ComponentColumn {
                 );
             }
         }
-        self.len = last;
+        self.len = last_index;
         self.ticks.swap_remove(index);
     }
 
@@ -1651,14 +1656,14 @@ impl ComponentColumn {
                 )
             };
         }
-        let last = self.len - 1;
-        if index != last {
+        let last_index = self.len - 1;
+        if index != last_index {
             // SAFETY: both rows are within this allocation; copy permits overlap.
             unsafe {
                 std::ptr::copy(
                     self.row_buffer
                         .as_ptr()
-                        .add(last * self.element_layout.size),
+                        .add(last_index * self.element_layout.size),
                     self.row_buffer
                         .as_ptr()
                         .add(index * self.element_layout.size),
@@ -1666,7 +1671,7 @@ impl ComponentColumn {
                 );
             }
         }
-        self.len = last;
+        self.len = last_index;
         self.ticks.swap_remove(index);
     }
 
@@ -1731,9 +1736,9 @@ impl ComponentColumn {
         .map_err(|_| WorldError::DescriptorLayoutInvalid)?;
         // SAFETY: allocation_layout has non-zero size because component size is
         // validated.
-        let new_row_buffer = unsafe { alloc(allocation_layout) };
-        let new_row_buffer =
-            NonNull::new(new_row_buffer).unwrap_or_else(|| handle_alloc_error(allocation_layout));
+        let allocated_row_pointer = unsafe { alloc(allocation_layout) };
+        let new_row_buffer = NonNull::new(allocated_row_pointer)
+            .unwrap_or_else(|| handle_alloc_error(allocation_layout));
         if self.len != 0 {
             // SAFETY: both allocations are valid and non-overlapping.
             unsafe {
@@ -1759,15 +1764,15 @@ impl ComponentColumn {
     }
 }
 
-// SAFETY: Two premises, each enforced by named code rather than asserted here.
+// SAFETY: Two premises, both enforced by code a reader can point at.
 //
 // 1. Every field of a descriptor component is a blittable value type. The
-//    engine holds the evidence: every `ColumnLayout` carries a `Blittability`
-//    proof, the host builds its own only after the managed blittable vocabulary
-//    vetted the manifest's fields, and no column can be built without a layout.
-//    That is what makes the raw `ptr::copy` in `swap_remove` and the
-//    destructor-free paths below correct: there is no ownership to duplicate or
-//    release.
+//    engine keeps that evidence: every `ColumnLayout` carries a `Blittability`
+//    proof, the host builds its own only after the managed blittable word list
+//    checked the manifest's fields, and no column can be built without a
+//    layout. That is what makes the raw `ptr::copy` in `swap_remove` and the
+//    destructor-free paths below correct: there is no ownership to copy twice
+//    or release twice.
 // 2. Access is serialised by the same scheduler rules as native columns. See
 //    `SystemAccess::conflicts_with`, which reports a conflict whenever either
 //    system writes a component the other one reads or writes.
@@ -2022,24 +2027,25 @@ impl Archetype {
     /// learn it.
     pub fn memory_estimate(&self) -> usize {
         // Step 1: Account for the entity ID array (16 bytes per entity).
-        let mut total = self.entities.capacity() * std::mem::size_of::<crate::entity::Entity>();
+        let mut total_estimated_bytes =
+            self.entities.capacity() * std::mem::size_of::<crate::entity::Entity>();
 
         // Step 2: Account for each component column (entity count as a lower bound).
         for &component_id in &self.component_types {
             if let Some(column) = self.component_storages.get(component_id) {
                 // A column's capacity is not exposed, so the entity count is a
                 // lower bound; the real allocation may be larger.
-                total += self.entities.len() * column.element_size();
+                total_estimated_bytes += self.entities.len() * column.element_size();
             }
         }
 
         // Step 3: Account for the change-detection tick vectors (8 bytes per tick).
-        total += self.component_types.len() * self.entities.capacity() * 8;
+        total_estimated_bytes += self.component_types.len() * self.entities.capacity() * 8;
 
         // Step 4: Approximate the `ComponentColumns` map's per-entry overhead.
-        total += self.component_types.len() * 64;
+        total_estimated_bytes += self.component_types.len() * 64;
 
-        total
+        total_estimated_bytes
     }
 }
 
@@ -2049,16 +2055,16 @@ impl Archetype {
 
 /// Checks that a size and alignment can describe a descriptor component layout.
 ///
-/// Registration and relayout both call this, so the two can never disagree
-/// about what a usable layout is.
+/// Registration and relayout both call this, so the two never disagree about
+/// what a usable layout is.
 ///
-/// A zero width is refused here, and [`validate_native_component_layout`]
-/// allows it. That difference is deliberate. A descriptor's width comes from a
+/// A zero width is refused here, while [`validate_native_component_layout`]
+/// allows it. The difference is deliberate. A descriptor's width comes from a
 /// manifest written by another language, where zero means the declaration is
-/// wrong. A Rust type's width was computed by the compiler, and zero is the
-/// normal way to write a marker component (`struct Enemy;`). The native path
-/// turns this refusal into an `.expect`, so refusing a zero width there would
-/// abort the process on every marker component.
+/// wrong. A Rust type's width comes from the compiler, and zero is the normal
+/// way to write a marker component (`struct Enemy;`). The native path turns
+/// this refusal into an `.expect`, so refusing a zero width there would abort
+/// the process on every marker component.
 pub(crate) fn validate_component_layout(size: usize, align: usize) -> Result<(), WorldError> {
     if size == 0 {
         return Err(WorldError::DescriptorSizeZero);
@@ -2098,14 +2104,14 @@ fn unallocated_pointer(align: usize) -> NonNull<u8> {
     unsafe { NonNull::new_unchecked(align as *mut u8) }
 }
 
-/// Whether `bytes` written at `offset` runs past the end of a row of `size`
-/// bytes.
+/// Whether `width_bytes` written at `offset` runs past the end of a row of
+/// `row_size` bytes.
 ///
 /// A helper rather than two `checked_add` expressions inline: the same question
 /// is asked of the source and the destination of every instruction.
-fn out_of_bounds(offset: usize, bytes: usize, size: usize) -> bool {
-    match offset.checked_add(bytes) {
-        Some(end) => end > size,
+fn out_of_bounds(offset: usize, width_bytes: usize, row_size: usize) -> bool {
+    match offset.checked_add(width_bytes) {
+        Some(end) => end > row_size,
         None => true,
     }
 }

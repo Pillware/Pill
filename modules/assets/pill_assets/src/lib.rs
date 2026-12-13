@@ -13,18 +13,20 @@
 //!
 //! # Design
 //!
-//! The crate has no dependencies beyond `pill_asset_format`'s constants, like
-//! `pill_hot_scan`, because it runs from build scripts, where a dependency is
-//! paid on every clean build. Globbing and timestamps come from `std::fs`.
+//! The crate's only dependency is `pill_asset_format`, which holds just the
+//! pack format's constants, for the same reason `pill_hot_scan` has none: it
+//! runs from build scripts, where every dependency is paid on every clean
+//! build. Globbing and timestamps come from `std::fs`.
 //!
 //! Shader cooking is not optional: [`default_rules`] always carries
-//! [`HlslToWgsl`], because a shader that was never cooked does not exist.
+//! [`HlslToWgsl`], because the renderer embeds the cooked file while it
+//! compiles, so a shader that was never cooked cannot be used.
 //! Cooking meshes and textures is opt-in through [`Pipeline::with_manifest`],
 //! so a project that decodes those at runtime pays neither the cook time nor
 //! the decoder's dependencies.
 
 // The workspace bans `std::time::Instant`, and this crate is allowed to use
-// it: cooking happens in build scripts and the development host, never in a
+// it. Cooking happens in build scripts and the development host, never in a
 // game, and this crate does not depend on `pill_core`, whose platform clock
 // the ban points to.
 #![allow(clippy::disallowed_types)]
@@ -39,14 +41,14 @@ use std::time::{Duration, Instant};
 // External crates
 use pill_asset_format::{ASSET_PACK_MAGIC, ASSET_PACK_VERSION};
 
-/// The rules this crate ships: the shader rule, and the [`default_rules`] set
+/// The cooking rules this crate ships, including the [`default_rules`] set
 /// that every pipeline runs.
 pub mod rules;
 
 pub use rules::{default_rules, HlslToSpirv, HlslToWgsl};
 
-/// Cooking a crate's whole shader tree: the routine a build script and the
-/// development shader watcher share.
+/// Cooking a crate's whole shader tree the way a build script and the
+/// development shader watcher do.
 pub mod shader_tree;
 
 /// Moving a source asset and its metadata file as one operation.
@@ -82,9 +84,10 @@ pub enum CookError {
     /// A rule could not turn its input into its output, or the pack writer
     /// could not name a file.
     Rule {
-        /// The rule that failed, or `asset_pack` when a path cannot be keyed.
+        /// The rule that failed, `asset_pack` when a path cannot be keyed, or
+        /// `unclaimed_source` when no rule claims an input.
         rule: &'static str,
-        /// Input it was working on.
+        /// The input the rule or the pack writer was working on.
         input: PathBuf,
         /// The failure text the rule or the pack writer reported.
         detail: String,
@@ -138,7 +141,10 @@ impl std::error::Error for CookError {
 /// The rule name a pipeline reports when it finds a source no rule claims.
 const UNCLAIMED_SOURCE_RULE: &str = "unclaimed_source";
 
-/// One transformation applied to every file its glob matches.
+/// One transformation from an input file to an output file.
+///
+/// Its glob selects the files to look at, and [`Rule::claims`] picks the ones
+/// it applies to.
 pub trait Rule {
     /// The name reported in errors and matched against a manifest entry.
     fn name(&self) -> &'static str;
@@ -156,12 +162,11 @@ pub trait Rule {
 
     /// Whether this rule compiles `input`.
     ///
-    /// Two shader rules share one tree - the raster stages cook to WGSL and the
-    /// ray tracing ones to SPIR-V - so the globs they match overlap and the
-    /// file name decides. A rule that returns `false` leaves the input to
-    /// another rule; an input no rule claims is refused by the pipeline rather
-    /// than skipped, because a shader nobody cooked is a name that does not
-    /// exist.
+    /// Two shader rules share one tree. The raster stages cook to WGSL, and the
+    /// ray tracing and compute stages cook to SPIR-V, so the globs they match
+    /// overlap and the file name decides. A rule that returns `false` leaves
+    /// the input to another rule. An input no rule claims is refused by the
+    /// pipeline rather than skipped, because nothing else would ever cook it.
     fn claims(&self, _input: &Path) -> bool {
         true
     }
@@ -173,11 +178,11 @@ pub trait Rule {
 
     /// The inputs besides `input` that the rule's build reads, if any.
     ///
-    /// These are used only for staleness: an output is stale when any of them
+    /// These are used only for staleness. An output is stale when any of them
     /// is newer than it. The shader rule needs this for the headers its
     /// sources `#include`. A build script can also report those headers to
-    /// cargo, but without this list the per-file check would see the output as
-    /// fresh and keep a stale cook.
+    /// cargo. Without this list, though, the check for one file would think
+    /// the output is fresh and leave an out-of-date cook in place.
     ///
     /// # Errors
     ///
@@ -209,7 +214,7 @@ pub struct PipelineStats {
     pub discovered_inputs: Vec<PathBuf>,
     /// The outputs written by this pass.
     pub rebuilt_outputs: Vec<PathBuf>,
-    /// The outputs that were already newer than their input and extra inputs.
+    /// The outputs that were no older than their input or any extra input.
     pub skipped_outputs: Vec<PathBuf>,
     /// One `(input, output, rule)` per output a rule can produce, whether it
     /// was planned, rebuilt or skipped.
@@ -259,7 +264,8 @@ impl Pipeline {
     /// comment and blank lines are skipped. This is how a project opts into
     /// cooking meshes and textures; without a manifest the optional rules stay
     /// off. `resolve_rule` is the caller's registry, so this crate does not
-    /// carry the decoders.
+    /// carry the decoders. A manifest that does not exist is not an error, and
+    /// the pipeline keeps the rules it already has.
     ///
     /// # Errors
     ///
@@ -271,8 +277,8 @@ impl Pipeline {
         manifest: &Path,
         resolve_rule: impl Fn(&str) -> Option<Box<dyn Rule>>,
     ) -> Result<Self, CookError> {
-        let text = match fs::read_to_string(manifest) {
-            Ok(text) => text,
+        let manifest_text = match fs::read_to_string(manifest) {
+            Ok(manifest_text) => manifest_text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(self),
             Err(source) => {
                 return Err(CookError::Io {
@@ -281,16 +287,16 @@ impl Pipeline {
                 })
             }
         };
-        for line in text.lines() {
-            let name = line.split('#').next().unwrap_or_default().trim();
-            if name.is_empty() {
+        for line in manifest_text.lines() {
+            let rule_name = line.split('#').next().unwrap_or_default().trim();
+            if rule_name.is_empty() {
                 continue;
             }
-            match resolve_rule(name) {
+            match resolve_rule(rule_name) {
                 Some(rule) => self.rules.push(rule),
                 None => {
                     return Err(CookError::UnknownRule {
-                        name: name.to_owned(),
+                        name: rule_name.to_owned(),
                     })
                 }
             }
@@ -318,7 +324,7 @@ impl Pipeline {
     /// # Ok::<(), pill_assets::CookError>(())
     /// ```
     pub fn run(&self) -> Result<PipelineStats, CookError> {
-        self.walk(true)
+        self.run_pass(true)
     }
 
     /// List what a run would discover, without cooking anything.
@@ -332,7 +338,7 @@ impl Pipeline {
     /// Returns [`CookError::BadGlob`] or [`CookError::Io`], the same failures
     /// as [`Pipeline::run`].
     pub fn plan(&self) -> Result<PipelineStats, CookError> {
-        self.walk(false)
+        self.run_pass(false)
     }
 
     /// Run one pass over every rule, cooking only when `should_cook` is set.
@@ -340,24 +346,24 @@ impl Pipeline {
     /// # Errors
     ///
     /// Returns the first failure, as [`Pipeline::run`] does.
-    fn walk(&self, should_cook: bool) -> Result<PipelineStats, CookError> {
+    fn run_pass(&self, should_cook: bool) -> Result<PipelineStats, CookError> {
         // Step 1: Read every rule's glob once, and refuse a source no rule
         // claims. Two shader rules share one tree, so the globs overlap and the
-        // file name decides; a name neither claims is a typo, and a shader
-        // nobody cooked is a name that does not exist.
+        // file name decides. A name neither claims is a typo, and a shader
+        // nobody cooked cannot be loaded.
         let mut inputs_per_rule: Vec<(&dyn Rule, Vec<PathBuf>)> = Vec::new();
         let mut claimed_inputs: BTreeSet<PathBuf> = BTreeSet::new();
         let mut matched_inputs: BTreeSet<PathBuf> = BTreeSet::new();
         for rule in &self.rules {
-            let mut claimed = Vec::new();
+            let mut rule_claimed_inputs = Vec::new();
             for input in expand(&self.root, rule.input_glob())? {
                 matched_inputs.insert(input.clone());
                 if rule.claims(&input) {
                     claimed_inputs.insert(input.clone());
-                    claimed.push(input);
+                    rule_claimed_inputs.push(input);
                 }
             }
-            inputs_per_rule.push((rule.as_ref(), claimed));
+            inputs_per_rule.push((rule.as_ref(), rule_claimed_inputs));
         }
         if let Some(unclaimed) = matched_inputs.difference(&claimed_inputs).next() {
             return Err(CookError::Rule {
@@ -426,8 +432,9 @@ impl Pipeline {
 
 /// Return every file below `directory`, recursively, sorted by path.
 ///
-/// A shader `#include`s headers that the rule's own glob does not match, so a
-/// build script reports them to cargo by hand through this function.
+/// The pack writer uses it to collect a directory's files, and the shader rules
+/// use it to find the headers in `include/` directories, which their own glob
+/// does not match.
 ///
 /// # Errors
 ///
@@ -479,22 +486,23 @@ pub fn write_asset_pack(source: &Path, pack_path: &Path) -> Result<Vec<PathBuf>,
 /// asset pack at `pack_path`, and return the packed files for a build script
 /// to report to cargo.
 ///
-/// The format belongs to `pill_engine::asset_store`, and the two change
+/// The pack format belongs to `pill_engine::asset_store`, and the two change
 /// together. A pack starts with `PILLPACK`, a `u32` version and a `u32` entry
-/// count. Then comes one entry per file: a `u32` path length, the
-/// `/`-separated path below its root, a `u64` offset and a `u64` length
-/// measured from the start of the pack. Every number is little-endian. The
-/// file bytes follow the index, sorted by path. A missing `source` or root
+/// count. Each file then gets one index entry: a `u32` path length, the
+/// `/`-separated path below its root, a `u64` offset measured from the start of
+/// the pack, and a `u64` length. Every number is little-endian. The file bytes
+/// follow the index, sorted by path. A `source` or root that does not exist
 /// contributes no files.
 ///
-/// A module's resources are named relative to its own root, so they pack
-/// under that same name. A shipped build then reads them where a development
-/// build finds them beside the module, and no directory has to be declared.
-/// Names resolve the way `pill_engine::asset_store::read` resolves them: the
-/// project's files first, then each root in order. The index is flat, so a
-/// duplicate would replace the earlier entry silently. `res/editor/` is the
-/// editor's own content and stays out of the project's part. A module root is
-/// read-only content and keeps everything it ships.
+/// A module's resources are named relative to its own root, so they pack under
+/// that same name. A shipped build reads them where a development build finds
+/// them beside the module, and no directory has to be declared. Names resolve
+/// the way `pill_engine::asset_store::read` resolves them: the project's files
+/// first, then each root in order. The index is flat, so each name appears
+/// once. A file whose name the project already claimed is skipped.
+/// `res/editor/` is the editor's own content and stays out of the project's
+/// part, while a module root is read-only content and keeps everything it
+/// ships.
 ///
 /// # Errors
 ///
@@ -512,23 +520,23 @@ pub fn write_asset_pack_with_roots(
         let Some(key) = pack_key(source, &file)? else {
             continue;
         };
-        // `res/editor/` holds the editor's own content: its theme layers and
-        // the fonts they name. A game never loads it, so it never ships.
+        // `res/editor/` holds the editor's own content, such as its theme
+        // override. A game never loads it, so it never ships.
         if key.split('/').next() == Some("editor") {
             continue;
         }
         files.push((key, file));
     }
     // Step 2: Add each module root's files. A project file with a module
-    // resource's name belongs to the project, as the store orders the two, so
-    // a key the project claimed is not offered to a root.
-    let mut claimed: BTreeSet<String> = files.iter().map(|(key, _)| key.clone()).collect();
+    // resource's name belongs to the project, because the store looks there
+    // first, so a key the project already claimed is not offered to a root.
+    let mut claimed_keys: BTreeSet<String> = files.iter().map(|(key, _)| key.clone()).collect();
     for root in module_roots {
         for file in walk_files(root)? {
             let Some(key) = pack_key(root, &file)? else {
                 continue;
             };
-            if claimed.insert(key.clone()) {
+            if claimed_keys.insert(key.clone()) {
                 files.push((key, file));
             }
         }
@@ -536,7 +544,7 @@ pub fn write_asset_pack_with_roots(
     files.sort();
 
     // Step 3: Build the index and the file bytes. The index comes first, so
-    // every offset is known before any bytes are written: the first file
+    // every offset is known before any bytes are written. The first file
     // starts after the header and the whole index.
     let index_length: usize = files.iter().map(|(key, _)| 4 + key.len() + 16).sum();
     let mut offset = (ASSET_PACK_MAGIC.len() + 4 + 4 + index_length) as u64;
@@ -590,28 +598,29 @@ pub fn write_asset_pack_with_roots(
 ///
 /// Returns [`CookError::Rule`] when the path is not UTF-8.
 fn pack_key(root: &Path, file: &Path) -> Result<Option<String>, CookError> {
-    let relative = file.strip_prefix(root).unwrap_or(file);
-    let parts: Option<Vec<&str>> = relative.iter().map(|part| part.to_str()).collect();
-    let key = parts.ok_or_else(|| CookError::Rule {
+    let relative_path = file.strip_prefix(root).unwrap_or(file);
+    let path_components: Option<Vec<&str>> =
+        relative_path.iter().map(|part| part.to_str()).collect();
+    let key_components = path_components.ok_or_else(|| CookError::Rule {
         rule: "asset_pack",
         input: file.to_owned(),
         detail: "the path is not UTF-8".to_owned(),
     })?;
-    if key.iter().any(|part| part.starts_with('.')) {
+    if key_components.iter().any(|part| part.starts_with('.')) {
         return Ok(None);
     }
-    Ok(Some(key.join("/")))
+    Ok(Some(key_components.join("/")))
 }
 
-/// Return the files that match one `directory/*.extension` pattern below
-/// `root`.
+/// Return the files that match one `directory/*.extension` or `*.extension`
+/// pattern below `root`.
 ///
 /// # Errors
 ///
 /// Returns [`CookError::BadGlob`] when the pattern has no `*`, and
 /// [`CookError::Io`] when a directory cannot be read.
 fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CookError> {
-    let unsupported = || CookError::BadGlob {
+    let unsupported_glob_error = || CookError::BadGlob {
         pattern: pattern.to_owned(),
     };
     let (directory, file_pattern) = match pattern.rsplit_once('/') {
@@ -620,7 +629,9 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CookError> {
         // how a tree that is itself the shaders directory is cooked.
         None => (root.to_owned(), pattern),
     };
-    let (prefix, suffix) = file_pattern.split_once('*').ok_or_else(unsupported)?;
+    let (prefix, suffix) = file_pattern
+        .split_once('*')
+        .ok_or_else(unsupported_glob_error)?;
 
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -635,7 +646,7 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CookError> {
         }
     };
 
-    let mut matched = Vec::new();
+    let mut matched_files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|source| CookError::Io {
             path: directory.clone(),
@@ -644,11 +655,11 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CookError> {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         if name.starts_with(prefix) && name.ends_with(suffix) && entry.path().is_file() {
-            matched.push(entry.path());
+            matched_files.push(entry.path());
         }
     }
-    matched.sort();
-    Ok(matched)
+    matched_files.sort();
+    Ok(matched_files)
 }
 
 /// Mark `output` as cooked against `inputs`, whether or not the rule rewrote
@@ -656,12 +667,13 @@ fn expand(root: &Path, pattern: &str) -> Result<Vec<PathBuf>, CookError> {
 /// missing.
 ///
 /// A tool may leave an output untouched when the bytes it would write are
-/// identical - `slangc` does - so without a stamp an edit that changes
-/// nothing in the output would leave it older than its input and re-cooked
-/// every run. The stamp is the newest input's own timestamp, and it only
-/// moves the output forward to it. A clock stamp would be wrong: file times
-/// are coarser than `SystemTime::now()`, so an input saved just after the
-/// cook can carry an earlier time and would never be cooked.
+/// identical, and `slangc` does. Without a stamp, an edit that changes nothing
+/// in the output would leave it older than its input, and it would be re-cooked
+/// on every run. The stamp is the newest input's own timestamp, and it only
+/// moves the output forward to it. A clock stamp would be wrong: file times are
+/// coarser than `SystemTime::now()`, so an input saved just after the cook can
+/// carry an earlier time than the output, and the stale check would then never
+/// rebuild it.
 ///
 /// # Errors
 ///
@@ -679,8 +691,8 @@ fn stamp_output<'a>(
                 source,
             })
     };
-    let output_modified = match fs::metadata(output).and_then(|meta| meta.modified()) {
-        Ok(time) => time,
+    let output_modified_at = match fs::metadata(output).and_then(|meta| meta.modified()) {
+        Ok(modified_at) => modified_at,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(source) => {
             return Err(CookError::Io {
@@ -689,19 +701,20 @@ fn stamp_output<'a>(
             })
         }
     };
-    let mut newest_time = None;
+    let mut newest_input_time = None;
     for input in inputs {
         let time = modified_time_of(input)?;
-        newest_time =
-            Some(newest_time.map_or(time, |newest: std::time::SystemTime| newest.max(time)));
+        newest_input_time =
+            Some(newest_input_time.map_or(time, |newest: std::time::SystemTime| newest.max(time)));
     }
-    let Some(newest_time) = newest_time.filter(|newest| *newest > output_modified) else {
+    let Some(newest_input_time) = newest_input_time.filter(|newest| *newest > output_modified_at)
+    else {
         return Ok(());
     };
     fs::File::options()
         .write(true)
         .open(output)
-        .and_then(|file| file.set_modified(newest_time))
+        .and_then(|file| file.set_modified(newest_input_time))
         .map_err(|source| CookError::Io {
             path: output.to_owned(),
             source,
@@ -717,16 +730,16 @@ fn stamp_output<'a>(
 ///
 /// Returns [`CookError::Io`] when the input's time cannot be read.
 fn is_stale(input: &Path, output: &Path) -> Result<bool, CookError> {
-    let Ok(output_modified) = fs::metadata(output).and_then(|meta| meta.modified()) else {
+    let Ok(output_modified_at) = fs::metadata(output).and_then(|meta| meta.modified()) else {
         return Ok(true);
     };
-    let input_modified = fs::metadata(input)
+    let input_modified_at = fs::metadata(input)
         .and_then(|meta| meta.modified())
         .map_err(|source| CookError::Io {
             path: input.to_owned(),
             source,
         })?;
-    Ok(input_modified > output_modified)
+    Ok(input_modified_at > output_modified_at)
 }
 
 // =============================================================================
@@ -853,8 +866,8 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
-    /// A project file with a module resource's name belongs to the project:
-    /// the store tries the project's directory before a module root, and the
+    /// A project file with a module resource's name belongs to the project.
+    /// The store tries the project's directory before a module root, and the
     /// flat index cannot hold both.
     #[test]
     fn a_project_file_shadows_a_module_resource_of_the_same_name() {
@@ -974,13 +987,13 @@ mod tests {
         fs::write(root.join("shaders/note.txt"), b"").expect("note");
         fs::write(root.join("elsewhere/c.hlsl"), b"").expect("c");
 
-        let matched = expand(&root, "shaders/*.hlsl").expect("expansion");
+        let matched_files = expand(&root, "shaders/*.hlsl").expect("expansion");
 
-        let names: Vec<_> = matched
+        let file_names: Vec<_> = matched_files
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["a.hlsl", "b.hlsl"]);
+        assert_eq!(file_names, ["a.hlsl", "b.hlsl"]);
     }
 
     #[test]
@@ -990,15 +1003,15 @@ mod tests {
         fs::write(root.join("a.hlsl"), b"").expect("a");
         fs::write(root.join("include/header.hlsl"), b"").expect("header");
 
-        let matched = expand(&root, "*.hlsl").expect("expansion");
+        let matched_files = expand(&root, "*.hlsl").expect("expansion");
 
-        let names: Vec<_> = matched
+        let file_names: Vec<_> = matched_files
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        // The nested header is not a match: the pattern is one level deep even
+        // The nested header is not a match. The pattern is one level deep even
         // when that level is the root.
-        assert_eq!(names, ["a.hlsl"]);
+        assert_eq!(file_names, ["a.hlsl"]);
     }
 
     #[test]
@@ -1094,8 +1107,8 @@ mod tests {
         assert_eq!(third.skipped_outputs.len(), 1);
     }
 
-    /// A rule can declare inputs its glob does not match - the shader rule's
-    /// `#include` headers - and a newer one has to make the output stale.
+    /// A rule can declare inputs its glob does not match, such as the shader
+    /// rule's `#include` headers, and a newer one has to make the output stale.
     #[test]
     fn a_newer_extra_input_rebuilds_the_output() {
         /// Cooks `shaders/*.in`, re-cooked when `include/` changes.
@@ -1147,10 +1160,10 @@ mod tests {
         assert_eq!(second.skipped_outputs.len(), 1);
 
         // The header the rule reads is newer than the output, so the next run
-        // cooks again even though the matched input never moved. The timestamp
-        // is set by hand: a file written a moment later can still carry the
-        // same modification time as the output (file times are quantized), and
-        // the staleness check is strict.
+        // cooks again even though the matched input never moved. The test sets
+        // the timestamp itself, because a file written a moment later can carry
+        // the same modification time as the output (file times only move in
+        // small steps) and the staleness check is strict.
         fs::write(&header, b"header v2").expect("header edit");
         let newer = std::time::SystemTime::now() + Duration::from_secs(60);
         fs::File::options()
@@ -1182,8 +1195,8 @@ mod tests {
             })
             .expect("manifest resolves");
 
-        let names: Vec<_> = pipeline.rules.iter().map(|rule| rule.name()).collect();
-        assert_eq!(names, ["hlsl_to_wgsl", "hlsl_to_spirv", "recording"]);
+        let rule_names: Vec<_> = pipeline.rules.iter().map(|rule| rule.name()).collect();
+        assert_eq!(rule_names, ["hlsl_to_wgsl", "hlsl_to_spirv", "recording"]);
 
         // An unknown name is a hard error rather than a silently skipped rule.
         fs::write(&manifest, "nonsense\n").expect("manifest");

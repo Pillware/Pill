@@ -8,8 +8,8 @@
 //! - Decide whether the loop draws at once or sleeps for the idle poll.
 //! - Count the frames it drew, how many of them were asked for, and how often
 //!   it waited.
-//! - Read `PILL_EDITOR_CONTINUOUS_REDRAW`, the switch a profile or a suite
-//!   sets so that every frame is drawn.
+//! - Draw every frame when the editor's `editor.continuous_redraw`
+//!   preference asks for it, the switch a profile or a suite sets.
 //!
 //! # Rules
 //!
@@ -31,9 +31,6 @@ use std::time::Duration;
 // =============================================================================
 // Constants
 // =============================================================================
-
-/// The environment variable that makes the loop draw every frame.
-pub const CONTINUOUS_REDRAW_ENV: &str = "PILL_EDITOR_CONTINUOUS_REDRAW";
 
 /// How long an idle editor sleeps between frames.
 ///
@@ -131,16 +128,6 @@ impl Cadence {
             demanded: 0,
             waits: 0,
         }
-    }
-
-    /// A cadence chosen from the environment: continuous when
-    /// [`CONTINUOUS_REDRAW_ENV`] is set to anything except an empty string or
-    /// `0`.
-    pub fn from_environment() -> Self {
-        let continuous = std::env::var(CONTINUOUS_REDRAW_ENV)
-            .map(|variable_value| !variable_value.is_empty() && variable_value != "0")
-            .unwrap_or(false);
-        Self::new(continuous)
     }
 
     /// Whether every frame is drawn regardless of demand.

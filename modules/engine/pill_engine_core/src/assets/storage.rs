@@ -11,8 +11,8 @@
 //! A [`Resource`](crate::resource::Resource) holds one value per type, and code
 //! fetches it by type through [`Res`](crate::query::Res). A mesh or a texture
 //! is one of many values of the same type, so the type alone cannot name one.
-//! Assets therefore get their own store instead of a second reading of
-//! [`Resource`]. [`AssetManager`] is itself an ordinary resource, so
+//! Assets therefore get their own store rather than a second kind of resource
+//! lookup. [`AssetManager`] is itself an ordinary resource, so
 //! `Res<AssetManager>` and `ResMut<AssetManager>` reach it, and the scheduler
 //! already keeps two systems from using it at once when their uses conflict.
 //!
@@ -20,11 +20,11 @@
 //! `TraitTypeMap` - without archetypes. Archetypes group entities by their set
 //! of components, and that grouping means nothing for an asset.
 //!
-//! Each column is an `ErasedVecStorage` from `trait_type_map`. The operations
-//! the column runs on its values are a table of function pointers that this
-//! store owns, so loading new code can replace the table (see
-//! [`AssetManager::rehome`]). Values and handle indices stay where they are
-//! across that swap.
+//! Each column is an `ErasedVecStorage` from `trait_type_map`. A column runs its
+//! values through a table of function pointers. This store records, per type,
+//! the function that rebuilds that table, so newly loaded code can replace it
+//! (see [`AssetManager::rehome`]). Values and handle indices stay where they are
+//! when the table is replaced.
 //!
 //! A [`Handle<T>`] is generational. Freeing a slot adds one to that slot's
 //! generation, so a handle kept across an unload returns `None` instead of
@@ -395,7 +395,7 @@ impl<T: Asset> std::fmt::Debug for Handle<T> {
 }
 
 // =============================================================================
-// AssetColumn
+// AssetColumnMetadata
 // =============================================================================
 
 /// One kind of key - names or guids - in an asset column, mapped both ways.
@@ -426,24 +426,24 @@ impl<K> KeyIndex<K>
 where
     K: std::hash::Hash + Eq + Clone,
 {
-    /// Points `key` at `slot`, removing whatever the two held before: the key's
-    /// old slot and the slot's old key.
+    /// Points `key` at the slot at `slot_index`, dropping whatever the two held
+    /// before: the key's old slot and the slot's old key.
     ///
     /// Every binding site calls this, so neither direction can keep a stale
     /// entry. Callers still refuse a key that another live asset holds where
     /// that is an error rather than a move.
-    fn bind(&mut self, key: K, slot: u32) {
-        if let Some(previous) = self.keys_by_slot.insert(slot, key.clone()) {
+    fn bind(&mut self, key: K, slot_index: u32) {
+        if let Some(previous) = self.keys_by_slot.insert(slot_index, key.clone()) {
             self.slots_by_key.remove(&previous);
         }
-        if let Some(previous) = self.slots_by_key.insert(key, slot) {
+        if let Some(previous) = self.slots_by_key.insert(key, slot_index) {
             self.keys_by_slot.remove(&previous);
         }
     }
 
-    /// Removes and returns the key that `slot` holds, if any.
-    fn release(&mut self, slot: u32) -> Option<K> {
-        let key = self.keys_by_slot.remove(&slot)?;
+    /// Removes and returns the key that the slot at `slot_index` holds, if any.
+    fn release(&mut self, slot_index: u32) -> Option<K> {
+        let key = self.keys_by_slot.remove(&slot_index)?;
         self.slots_by_key.remove(&key);
         Some(key)
     }
@@ -457,20 +457,21 @@ where
         self.slots_by_key.get(key).copied()
     }
 
-    /// Returns the key that `slot` holds, if any.
-    fn key_of(&self, slot: u32) -> Option<&K> {
-        self.keys_by_slot.get(&slot)
+    /// Returns the key that the slot at `slot_index` holds, if any.
+    fn key_of(&self, slot_index: u32) -> Option<&K> {
+        self.keys_by_slot.get(&slot_index)
     }
 }
 
-/// Bookkeeping for the slots of one asset column.
+/// Everything one asset column needs besides its values: slot bookkeeping,
+/// the name and guid lookups, and the import settings each slot was decoded
+/// with.
 ///
-/// The column in the [`TraitTypeMap`] holds the values. This holds everything
-/// else needed to hand out and check handles for those values. The two are
+/// The column in the [`TraitTypeMap`] holds the values themselves. The two are
 /// separate because the map stores columns with their type erased and cannot
-/// carry metadata of its own.
+/// carry this bookkeeping itself.
 #[derive(Default)]
-struct AssetColumn {
+struct AssetColumnMetadata {
     /// Size and alignment of the column's element type, as the first
     /// registration declared them. A later registration of the same shared type
     /// must match both.
@@ -514,11 +515,11 @@ struct AssetColumn {
     guid_index: KeyIndex<AssetGuid>,
     /// The import settings each slot was decoded with, stored as JSON.
     ///
-    /// Only an asset decoded without a metadata file has an entry. Without it,
-    /// a later `ensure_metadata` would write the type's default settings over
-    /// the ones the asset was actually decoded with. JSON is used because the
-    /// column is type-erased and `ImportSettings` only has to be
-    /// `Serialize + DeserializeOwned` (the trait also requires
+    /// Only an asset decoded without a metadata file has an entry. If the
+    /// entry were missing, a later `ensure_metadata` would write the type's
+    /// default settings over the ones the asset was actually decoded with. JSON
+    /// is used because the column is type-erased and `ImportSettings` only has
+    /// to be `Serialize + DeserializeOwned` (the trait also requires
     /// `Default + Clone`). Entries are keyed by slot, so freeing the slot drops
     /// its entry.
     import_settings: HashMap<u32, serde_json::Value>,
@@ -660,7 +661,7 @@ pub struct AssetManager {
     /// A storage key is a type's own `TypeId`, except for a shared asset type
     /// (see [`Asset::shared_name`]), whose key is the `TypeId` of the first
     /// binary that registered it; see [`Self::shared_keys`].
-    metadata: HashMap<TypeId, AssetColumn>,
+    metadata: HashMap<TypeId, AssetColumnMetadata>,
     /// The storage key of each shared asset type, by its shared identity.
     ///
     /// Written by the first registration and never replaced, so every binary's
@@ -676,7 +677,7 @@ pub struct AssetManager {
     /// The name is the type's shared name, or its Rust type name when it has
     /// none. A caller that knows only the path - the C# mirror, which carries
     /// `std::any::type_name` - uses this to find the name that asset references
-    /// use. The strings are owned copies.
+    /// are written with. The strings are owned copies.
     registered_names: HashMap<String, String>,
     /// The change counter that renderer upload caches compare against.
     revision: u64,
@@ -723,13 +724,13 @@ impl AssetManager {
 
     /// `T`'s column bookkeeping, or `None` when `T` has no column.
     #[inline]
-    fn metadata_of<T: Asset>(&self) -> Option<&AssetColumn> {
+    fn metadata_of<T: Asset>(&self) -> Option<&AssetColumnMetadata> {
         self.metadata.get(&self.key_of::<T>()?)
     }
 
     /// `T`'s column bookkeeping, mutably, or `None` when `T` has no column.
     #[inline]
-    fn metadata_of_mut<T: Asset>(&mut self) -> Option<&mut AssetColumn> {
+    fn metadata_of_mut<T: Asset>(&mut self) -> Option<&mut AssetColumnMetadata> {
         let key = self.key_of::<T>()?;
         self.metadata.get_mut(&key)
     }
@@ -1162,8 +1163,8 @@ impl AssetManager {
             .expect("a live handle implies an existing column");
         let asset = storage.swap_remove::<T>(row as usize);
         // Step 2: A packed column moves its last row into the hole. The slot
-        // that owned that row takes over the vacated slot index below, so
-        // handles follow the slot, not the row.
+        // that owned that row now owns the vacated row, so handles follow the
+        // slot, not the row.
         let row_moved = (row as usize) < storage.len();
 
         let metadata = self
@@ -1171,8 +1172,9 @@ impl AssetManager {
             .get_mut(&storage_key)
             .expect("a live handle implies existing metadata");
 
-        // The popped entry is the slot of the row that moved in, or the removed
-        // slot itself when the last row went out; neither case needs a fix-up.
+        // The popped entry is the slot that owned the last row: the slot whose
+        // row moved into the hole, or the removed slot when it was the last
+        // row. Neither case needs a fix-up.
         let last_row_slot = metadata.row_slots.pop().expect("a live slot owns a row");
         if row_moved {
             metadata.slot_rows[last_row_slot as usize] = row;
@@ -1181,7 +1183,7 @@ impl AssetManager {
 
         // Step 3: Increase the generation so this handle, and every copy of it,
         // stops resolving. It saturates instead of wrapping: at u32::MAX the
-        // slot is retired rather than allowed to validate old handles again.
+        // slot is retired, so it can never make an old handle resolve again.
         let generation = &mut metadata.generations[handle.index as usize];
         *generation = generation.saturating_add(1);
         if *generation < u32::MAX {
@@ -1259,11 +1261,11 @@ impl AssetManager {
                         // Rows are packed. The handle names the slot that the
                         // row lives in, because the slot index is what survives
                         // a swap.
-                        let slot = metadata.row_slots[row];
+                        let slot_index = metadata.row_slots[row];
                         (
                             Handle {
-                                index: slot,
-                                generation: metadata.generations[slot as usize],
+                                index: slot_index,
+                                generation: metadata.generations[slot_index as usize],
                                 _marker: PhantomData,
                             },
                             asset,
@@ -1284,17 +1286,17 @@ impl AssetManager {
             .is_some_and(|generation| *generation == handle.generation)
     }
 
-    /// Returns the row that the live slot at `index` occupies, or `None` when
-    /// nothing lives there.
+    /// Returns the row that the live slot at `slot_index` occupies, or `None`
+    /// when nothing lives there.
     ///
     /// The check through `row_slots` is what proves the slot is occupied. A
     /// freed slot's row entry belongs to another slot or to no row, so even a
     /// handle that guessed a freed slot's generation cannot reach another
     /// asset's row.
-    fn slot_row<T: Asset>(&self, index: u32) -> Option<u32> {
+    fn slot_row<T: Asset>(&self, slot_index: u32) -> Option<u32> {
         let metadata = self.metadata_of::<T>()?;
-        let row = *metadata.slot_rows.get(index as usize)?;
-        (metadata.row_slots.get(row as usize) == Some(&index)).then_some(row)
+        let row = *metadata.slot_rows.get(slot_index as usize)?;
+        (metadata.row_slots.get(row as usize) == Some(&slot_index)).then_some(row)
     }
 
     /// Declares `T` as an asset type and points its column at the code that is
@@ -1355,9 +1357,9 @@ impl AssetManager {
         }
         self.metadata.insert(
             key,
-            AssetColumn {
+            AssetColumnMetadata {
                 element_layout: (std::mem::size_of::<T>(), std::mem::align_of::<T>()),
-                ..AssetColumn::default()
+                ..AssetColumnMetadata::default()
             },
         );
     }
@@ -1898,9 +1900,9 @@ mod tests {
         assets.add(Mesh("c"));
         assets.remove(first);
 
-        let mut names: Vec<&str> = assets.iter::<Mesh>().map(|mesh| mesh.0).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["b", "c"]);
+        let mut mesh_names: Vec<&str> = assets.iter::<Mesh>().map(|mesh| mesh.0).collect();
+        mesh_names.sort_unstable();
+        assert_eq!(mesh_names, ["b", "c"]);
     }
 
     /// Handle iteration returns handles that actually resolve.
@@ -1912,9 +1914,10 @@ mod tests {
         assets.remove(first);
         assets.add(Mesh("c"));
 
-        let pairs: Vec<(Handle<Mesh>, &Mesh)> = assets.iter_handles::<Mesh>().collect();
-        assert_eq!(pairs.len(), 2);
-        for (handle, asset) in pairs {
+        let handle_asset_pairs: Vec<(Handle<Mesh>, &Mesh)> =
+            assets.iter_handles::<Mesh>().collect();
+        assert_eq!(handle_asset_pairs.len(), 2);
+        for (handle, asset) in handle_asset_pairs {
             assert_eq!(assets.get(handle), Some(asset));
         }
     }
@@ -1972,9 +1975,9 @@ mod tests {
         assert_eq!(assets.get(shared), Some(&Mesh("shared")));
         assert_eq!(assets.get(named), Some(&Mesh("tree")));
         assert_eq!(assets.handle_by_name::<Mesh>("tree"), Some(named));
-        let mut names: Vec<&str> = assets.iter::<Mesh>().map(|mesh| mesh.0).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["shared", "tree"]);
+        let mut mesh_names: Vec<&str> = assets.iter::<Mesh>().map(|mesh| mesh.0).collect();
+        mesh_names.sort_unstable();
+        assert_eq!(mesh_names, ["shared", "tree"]);
     }
 
     /// The column still drops its values through its function table after the

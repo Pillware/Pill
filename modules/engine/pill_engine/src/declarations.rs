@@ -17,23 +17,23 @@
 //!
 //! This is the shape [`component_registry`](crate::component_registry) gives
 //! components, applied to systems, resources and assets. A macro submits one
-//! descriptor per declaration into a process-wide collection, and the entry
-//! point walks that collection once per generation.
+//! descriptor per declaration into a collection that belongs to the artifact's
+//! own image, and the entry point walks that collection once per generation.
 //!
-//! The collection is shared by every image mapped in the process: it lives in
-//! the engine dylib the artifacts link, and a hot reload keeps the retired
-//! images mapped so their pointers stay valid. The entry point therefore keeps
-//! only the declarations an image added after the [`DeclarationBaseline`]
-//! taken before it was loaded, so a new generation registers its own
-//! declarations and never the retired generation's. A static build and a test
-//! binary register everything.
+//! A hot reload keeps the retired images mapped so pointers into them stay
+//! valid, and each generation's declarations stay with its own image. The
+//! entry point registers only the declarations its image submitted. The
+//! [`DeclarationBaseline`] taken before that image was loaded tells them from
+//! the rest. A new generation therefore registers its own declarations and
+//! never the retired generation's. A static build and a test binary have no
+//! baseline and register every declaration the process holds.
 //!
-//! Registration order decides the order conflicting systems run in, and
-//! `inventory` order is link order rather than source order. The system
-//! descriptor therefore carries an explicit order key, the phase and a name to
-//! break ties, so the schedule a project gets is the schedule its declarations
-//! describe. Resources and asset types have no execution order; they are
-//! declared sorted by type name so the claim order is the same in every build.
+//! `inventory` order is link order, not source order, so it cannot decide
+//! which order conflicting systems run in. The system descriptor therefore
+//! carries an explicit order key, the phase, and a name that breaks ties, so
+//! the schedule a project gets is the schedule its declarations describe.
+//! Resources and asset types have no execution order; they are declared sorted
+//! by type name, so every build makes their claims in the same order.
 //!
 //! # Refused declarations
 //!
@@ -134,26 +134,26 @@ impl DeclarationBaseline {
 }
 
 thread_local! {
-    /// The position the current registration walk starts at, when one is set.
+    /// The baseline the current registration walk starts at, when one is set.
     static DECLARATION_BASELINE: Cell<Option<DeclarationBaseline>> = const { Cell::new(None) };
 }
 
 /// Runs `register` with `baseline` as the number of declarations the process
 /// already held.
 ///
-/// The host wraps one artifact entry point in this call with the baseline it
-/// took before mapping that artifact's image, so the walk keeps only the
-/// declarations that image added. Everything else - a static build's entry
-/// point, a test, a module the host links - runs without one and registers
-/// every declaration the process holds.
+/// The host calls an artifact's entry point inside this function, passing the
+/// baseline it took before mapping that artifact's image, so the walk keeps
+/// only the declarations that image added. Everything else - a static build's
+/// entry point, a test, a module the host links - runs without one and
+/// registers every declaration the process holds.
 pub fn with_declaration_baseline<R>(
     baseline: DeclarationBaseline,
     register: impl FnOnce() -> R,
 ) -> R {
-    let previous = DECLARATION_BASELINE.with(|cell| cell.replace(Some(baseline)));
-    let result = register();
-    DECLARATION_BASELINE.with(|cell| cell.set(previous));
-    result
+    let previous_baseline = DECLARATION_BASELINE.with(|cell| cell.replace(Some(baseline)));
+    let registration_result = register();
+    DECLARATION_BASELINE.with(|cell| cell.set(previous_baseline));
+    registration_result
 }
 
 /// The baseline the current registration walk starts at, or zero.
@@ -163,10 +163,9 @@ pub fn declaration_baseline() -> DeclarationBaseline {
 
 /// Whether a registration walk is running under a declaration baseline.
 ///
-/// Without one, the declaration collections hold everything the process
-/// carries - several images' submissions - so a name can repeat because one
-/// crate was linked into more than one image rather than because two types
-/// share it.
+/// Only a scoped walk can tell a name that repeats because one declaration
+/// arrived twice from two types that share it. [`check_declared_names_unique`]
+/// uses this to decide which kinds it can check at all.
 pub fn has_declaration_baseline() -> bool {
     DECLARATION_BASELINE.with(Cell::get).is_some()
 }
@@ -181,8 +180,8 @@ pub struct PillSystemDescriptor {
     /// Systems tab and a hot patch all use to find it.
     pub name: &'static str,
     /// Sort key within the phase; a lower value registers first. Equal values
-    /// are ordered by [`Self::name`] here, and by registration across
-    /// artifacts.
+    /// are ordered by [`Self::name`] within one artifact and by registration
+    /// order across artifacts.
     pub order: i32,
     /// The phase of the frame the system runs in.
     ///
@@ -191,10 +190,10 @@ pub struct PillSystemDescriptor {
     pub phase: RunPhase,
     /// Registers the system with the engine.
     ///
-    /// A function pointer rather than the system itself: the attribute emits
-    /// the call, so the system's parameter tuple is inferred at its own
-    /// declaration site, exactly as a hand-written
-    /// `register_system_with_options` call would do.
+    /// A function pointer instead of the system itself. The attribute emits
+    /// the call, so the system's parameter tuple is worked out where the
+    /// system is declared, just as in a hand-written
+    /// `register_system_with_options` call.
     pub register: fn(&mut Engine),
 }
 
@@ -217,9 +216,8 @@ pub struct PillResourceDescriptor {
     pub type_name: &'static str,
     /// Declares the resource with a world.
     ///
-    /// A function pointer rather than the type itself: the derive emits the
-    /// call, so whether the type is a plain resource or a manager resource is
-    /// decided where the type is declared.
+    /// A function pointer rather than the type itself, so the derive emits the
+    /// call and the type is named where it is declared.
     pub register: fn(&mut World),
 }
 
@@ -231,9 +229,9 @@ pub struct PillAssetDescriptor {
     pub type_name: &'static str,
     /// Declares the asset type with a world.
     ///
-    /// A function pointer rather than the type itself: the derive emits the
-    /// call, so whether the type imports from a source file or is its own
-    /// document file is decided where the type is declared.
+    /// A function pointer rather than the type itself. The derive emits the
+    /// call, so it decides there whether the type imports from a source file
+    /// or is its own document file.
     pub register: fn(&mut World),
 }
 
@@ -251,10 +249,12 @@ pub struct DuplicateDeclaredName {
 
 /// What one declaration says about its type's shape.
 ///
-/// A name can repeat because the same type arrived twice - one crate linked
-/// into two images of one build - which is harmless, or because two different
-/// types share it, which is the collision. The shape is what tells them apart.
-/// Not `Eq`: a field decorator can carry a float.
+/// Two declarations can share a name without being a collision, because the
+/// same type can arrive twice. The shape is what tells that harmless repeat
+/// apart from two different types that share a name.
+///
+/// This is [`PartialEq`] and not [`Eq`] because a field decorator can carry a
+/// float.
 #[derive(Clone, Copy, PartialEq)]
 enum DeclaredShape {
     /// A component: its persistable flag and field layout.
@@ -276,119 +276,129 @@ enum DeclaredShape {
 
 /// Registers every system this artifact declares.
 ///
-/// Called by the artifact entry points before the artifact's own `register`
-/// runs, so the same declarations reach a first load, every reload and a
-/// statically linked build.
+/// The artifact's entry point calls this before the artifact's own `register`
+/// runs. A first load, every reload and a statically linked build then
+/// register the same systems.
 ///
-/// Systems are registered in `(phase, order, name)` order. The engine keeps
-/// its whole list sorted by `(phase, order)` and equal pairs in registration
-/// order, so this walk only has to make equal orders deterministic within one
-/// artifact; across artifacts the engine's insertion order decides.
+/// The walk registers in `(phase, order, name)` order. The engine stores its
+/// whole list sorted by `(phase, order)` and keeps equal pairs in registration
+/// order. This walk therefore only has to give equal values an order within
+/// one artifact. Across artifacts, the engine's insertion order decides.
 pub fn register_all_systems(engine: &mut Engine) {
-    // Step 1: Collect this image's declarations - the entries in front of the
-    // baseline, because the registry lists the newest submission first - and
-    // sort them into the order the schedule should run them in.
-    let baseline = declaration_baseline().systems;
-    let mut descriptors: Vec<&'static PillSystemDescriptor> =
+    // Step 1: Keep this image's declarations and sort them into the order the
+    // schedule runs them in. The registry lists the newest submission first,
+    // so the entries above the baseline count are this image's.
+    let baseline_system_count = declaration_baseline().systems;
+    let mut system_descriptors: Vec<&'static PillSystemDescriptor> =
         inventory::iter::<PillSystemDescriptor>
             .into_iter()
             .collect();
-    descriptors.truncate(descriptors.len().saturating_sub(baseline));
-    descriptors.sort_by(|left, right| {
+    system_descriptors.truncate(
+        system_descriptors
+            .len()
+            .saturating_sub(baseline_system_count),
+    );
+    system_descriptors.sort_by(|left, right| {
         left.phase
             .cmp(&right.phase)
             .then_with(|| left.order.cmp(&right.order))
             .then_with(|| left.name.cmp(right.name))
     });
     // Step 2: Register each one through the function the attribute emitted.
-    for descriptor in descriptors {
+    for descriptor in system_descriptors {
         (descriptor.register)(engine);
     }
 }
 
 /// Registers every script component this artifact declares.
 ///
-/// Called by the artifact entry points after [`register_all_systems`]. A
-/// script's registration also registers its component type, and records the
-/// lifecycle methods its `#[script]` declaration states, so a first load, every
-/// reload and a statically linked build all point the lifecycle method table at
-/// the image that is running.
+/// The artifact's entry point calls this after [`register_all_systems`].
+/// Registering a script also registers its component type and records the
+/// lifecycle methods its `#[script]` declaration names, so the lifecycle
+/// method table always points into the image that is running.
 ///
-/// The walk's order does not matter: the update pass reads each lifecycle
-/// method's own order from the registration, and equal orders are broken by
-/// type name rather than by registration order.
+/// The walk's order does not matter. The update pass reads each lifecycle
+/// method's own order from the registration, and equal orders run by type name
+/// rather than by registration order.
 pub fn register_all_scripts(world: &mut World) {
-    // Step 1: Collect this image's declarations.
-    let baseline = declaration_baseline().scripts;
-    let mut descriptors: Vec<&'static PillScriptDescriptor> =
+    // Step 1: Keep this image's declarations.
+    let baseline_script_count = declaration_baseline().scripts;
+    let mut script_descriptors: Vec<&'static PillScriptDescriptor> =
         inventory::iter::<PillScriptDescriptor>
             .into_iter()
             .collect();
-    descriptors.truncate(descriptors.len().saturating_sub(baseline));
+    script_descriptors.truncate(
+        script_descriptors
+            .len()
+            .saturating_sub(baseline_script_count),
+    );
     // Step 2: Register each one through the function the attribute emitted.
-    for descriptor in descriptors {
+    for descriptor in script_descriptors {
         (descriptor.register)(world);
     }
 }
 
 /// Declares every resource this artifact declares.
 ///
-/// Called by the artifact entry points after [`register_all_systems`], so a
+/// The artifact's entry point calls this after [`register_all_systems`]. A
 /// first load, every reload and a statically linked build all declare the same
-/// types before the artifact's own `register` runs. That ordering is what lets
-/// `insert_resource` in `register` find the declaration already in place: an
-/// inserted value replaces a stored one, it does not declare the type.
+/// types before the artifact's own `register` runs. `register_resource` records
+/// the declaration with no value behind it. An `insert_resource` in `register`
+/// then stores the value under that declaration.
 ///
-/// Declarations are sorted by type name. Unlike systems they have no execution
-/// order, and the sort keeps the claim order - and so the order any claim error
-/// is recorded in - the same in every build.
+/// Declarations are sorted by type name. Resources have no execution order,
+/// and the sort makes the order the claims are made in - and so the order a
+/// claim error is recorded in - the same in every build.
 pub fn register_all_resources(world: &mut World) {
-    // Step 1: Collect this image's declarations in a stable order.
-    let baseline = declaration_baseline().resources;
-    let mut descriptors: Vec<&'static PillResourceDescriptor> =
+    // Step 1: Keep this image's declarations in a stable order.
+    let baseline_resource_count = declaration_baseline().resources;
+    let mut resource_descriptors: Vec<&'static PillResourceDescriptor> =
         inventory::iter::<PillResourceDescriptor>
             .into_iter()
             .collect();
-    descriptors.truncate(descriptors.len().saturating_sub(baseline));
-    descriptors.sort_by_key(|descriptor| descriptor.type_name);
+    resource_descriptors.truncate(
+        resource_descriptors
+            .len()
+            .saturating_sub(baseline_resource_count),
+    );
+    resource_descriptors.sort_by_key(|descriptor| descriptor.type_name);
     // Step 2: Declare each one through the function the derive emitted.
-    for descriptor in descriptors {
+    for descriptor in resource_descriptors {
         (descriptor.register)(world);
     }
 }
 
 /// Declares every asset type this artifact declares.
 ///
-/// Called by the artifact entry points after [`register_all_resources`]. An
-/// imported asset's declaration also records the type's import entry points,
-/// which live in this image, so the declaration is what keeps the world's
-/// import registry pointing at code that is still mapped.
+/// The artifact's entry point calls this after [`register_all_resources`]. An
+/// imported asset's declaration also records the type's import entry points.
+/// Those entry points live in this image, so the declaration is what keeps the
+/// world's import registry pointing at code that is still mapped.
 pub fn register_all_assets(world: &mut World) {
-    // Step 1: Collect this image's declarations in a stable order.
-    let baseline = declaration_baseline().assets;
-    let mut descriptors: Vec<&'static PillAssetDescriptor> =
+    // Step 1: Keep this image's declarations in a stable order.
+    let baseline_asset_count = declaration_baseline().assets;
+    let mut asset_descriptors: Vec<&'static PillAssetDescriptor> =
         inventory::iter::<PillAssetDescriptor>.into_iter().collect();
-    descriptors.truncate(descriptors.len().saturating_sub(baseline));
-    descriptors.sort_by_key(|descriptor| descriptor.type_name);
+    asset_descriptors.truncate(asset_descriptors.len().saturating_sub(baseline_asset_count));
+    asset_descriptors.sort_by_key(|descriptor| descriptor.type_name);
     // Step 2: Declare each one through the function the derive emitted.
-    for descriptor in descriptors {
+    for descriptor in asset_descriptors {
         (descriptor.register)(world);
     }
 }
 
 /// Checks that this artifact declares every type name once per kind.
 ///
-/// A declared type is named `<crate>::<Type>`, without its module path, so two
-/// types of one name in different modules of a crate would claim one identity:
+/// A declared type is named `<crate>::<Type>`, with no module path. Two types of
+/// one name in different modules of a crate would therefore claim one identity:
 /// one column, one scene key, one C# struct. A macro sees only its own item and
-/// cannot catch that, so the artifact entry points check here, before anything
-/// registers. Kinds are checked separately, because one type may legitimately
-/// be, for example, both a mirrored value type and an asset.
+/// cannot catch that, so the artifact entry point checks here, before anything
+/// registers. Each kind is checked separately, because one type may
+/// legitimately be, for example, both a mirrored value type and an asset.
 ///
-/// The same type can legitimately arrive twice: one crate linked into two
-/// images of one build submits its descriptors in each, and a walk without a
-/// [`declaration_baseline`] sees both. Components and value types carry their
-/// layout, so a repeat whose shape agrees is read as that second copy. A
+/// The same type can legitimately arrive twice, and a walk without a
+/// [`declaration_baseline`] sees both copies. Components and value types carry
+/// their layout, so a repeat whose shape agrees is read as that second copy. A
 /// resource or an asset descriptor carries no layout, so a repeat of one of
 /// those can only be checked when the walk is scoped to one image.
 ///
@@ -408,28 +418,28 @@ pub fn check_declared_names_unique() -> Result<(), DuplicateDeclaredName> {
             .saturating_sub(baseline.components),
     );
     let mut component_shapes: HashMap<&'static str, DeclaredShape> = HashMap::new();
-    for descriptor in component_descriptors {
-        let shape = DeclaredShape::Component {
-            persistable: descriptor.persistable,
-            fields: descriptor.fields,
+    for component_descriptor in component_descriptors {
+        let component_shape = DeclaredShape::Component {
+            persistable: component_descriptor.persistable,
+            fields: component_descriptor.fields,
         };
-        match component_shapes.get(descriptor.type_name) {
-            Some(previous) if *previous == shape => {}
+        match component_shapes.get(component_descriptor.type_name) {
+            Some(recorded_shape) if *recorded_shape == component_shape => {}
             Some(_) => {
                 return Err(DuplicateDeclaredName {
                     kind: "component",
-                    type_name: descriptor.type_name,
+                    type_name: component_descriptor.type_name,
                 })
             }
             None => {
-                component_shapes.insert(descriptor.type_name, shape);
+                component_shapes.insert(component_descriptor.type_name, component_shape);
             }
         }
     }
 
-    // The inventory's own order, not `value_type_descriptors()`: that helper
-    // sorts for the host's ABI, and the baseline cut reads the newest
-    // submissions first.
+    // Read the inventory's own order here, not `value_type_descriptors()`:
+    // that helper sorts by type name for the host, and the baseline cut needs
+    // the newest submissions first.
     let mut value_type_descriptors: Vec<&crate::component_registry::PillValueTypeDescriptor> =
         inventory::iter::<crate::component_registry::PillValueTypeDescriptor>().collect();
     value_type_descriptors.truncate(
@@ -438,29 +448,29 @@ pub fn check_declared_names_unique() -> Result<(), DuplicateDeclaredName> {
             .saturating_sub(baseline.value_types),
     );
     let mut value_type_shapes: HashMap<&'static str, DeclaredShape> = HashMap::new();
-    for descriptor in value_type_descriptors {
-        let shape = DeclaredShape::ValueType {
-            size: descriptor.size,
-            align: descriptor.align,
-            fields: descriptor.fields,
+    for value_type_descriptor in value_type_descriptors {
+        let value_type_shape = DeclaredShape::ValueType {
+            size: value_type_descriptor.size,
+            align: value_type_descriptor.align,
+            fields: value_type_descriptor.fields,
         };
-        match value_type_shapes.get(descriptor.type_name) {
-            Some(previous) if *previous == shape => {}
+        match value_type_shapes.get(value_type_descriptor.type_name) {
+            Some(recorded_shape) if *recorded_shape == value_type_shape => {}
             Some(_) => {
                 return Err(DuplicateDeclaredName {
                     kind: "value type",
-                    type_name: descriptor.type_name,
+                    type_name: value_type_descriptor.type_name,
                 })
             }
             None => {
-                value_type_shapes.insert(descriptor.type_name, shape);
+                value_type_shapes.insert(value_type_descriptor.type_name, value_type_shape);
             }
         }
     }
 
-    // Without a baseline the lists hold every image's declarations, where one
-    // crate linked twice repeats names by design; only a scoped walk can tell
-    // a collision from a copy for the kinds that carry no layout.
+    // A walk without a baseline sees every declaration the binary holds, so a
+    // name can repeat by design. Only a scoped walk can tell a collision from a
+    // copy for the kinds that carry no layout.
     if has_declaration_baseline() {
         let mut resource_descriptors: Vec<&PillResourceDescriptor> =
             inventory::iter::<PillResourceDescriptor>
@@ -490,8 +500,8 @@ pub fn check_declared_names_unique() -> Result<(), DuplicateDeclaredName> {
                     .collect(),
             ),
         ];
-        for (kind, names) in opaque_kinds {
-            if let Some(duplicate) = first_repeated_name(kind, names) {
+        for (kind, type_names) in opaque_kinds {
+            if let Some(duplicate) = first_repeated_name(kind, type_names) {
                 return Err(duplicate);
             }
         }
@@ -499,15 +509,15 @@ pub fn check_declared_names_unique() -> Result<(), DuplicateDeclaredName> {
     Ok(())
 }
 
-/// Returns the first name in `names` that one kind of declaration carries
+/// Returns the first name in `type_names` that one kind of declaration carries
 /// twice.
 fn first_repeated_name(
     kind: &'static str,
-    names: impl IntoIterator<Item = &'static str>,
+    type_names: impl IntoIterator<Item = &'static str>,
 ) -> Option<DuplicateDeclaredName> {
-    let mut seen_names = HashSet::new();
-    for type_name in names {
-        if !seen_names.insert(type_name) {
+    let mut seen_type_names = HashSet::new();
+    for type_name in type_names {
+        if !seen_type_names.insert(type_name) {
             return Some(DuplicateDeclaredName { kind, type_name });
         }
     }

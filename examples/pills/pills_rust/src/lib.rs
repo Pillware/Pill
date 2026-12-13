@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 use pill_engine::{
     pill_project, AssetImport, AssetLoader, AssetManager, Engine, Handle, MetadataPolicy, World,
 };
-use pill_rendering::{Material, Mesh, Texture, TextureImportSettings, TextureType};
+use pill_rendering::{
+    Material, Mesh, Texture, TextureImportSettings, TexturePlacement, TextureType,
+};
 
 // The crate's own name, so a hot file can say `pills_rust::...` in its patch
 // crate too, where `crate::` means nothing.
@@ -123,10 +125,11 @@ fn load_assets(
         AssetImport::<Texture>::new("textures/grid.png", MetadataPolicy::CreateIfMissing)
             .with_initial_settings(TextureImportSettings {
                 texture_type: TextureType::Color,
+                placement: TexturePlacement::Auto,
             }),
     )?;
     let material = assets
-        .import_standalone::<Material>(Path::new("materials/pill.material"))?
+        .import_standalone_asset::<Material>(Path::new("materials/pill.material"))?
         .handle;
     Ok((mesh, material))
 }

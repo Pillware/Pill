@@ -37,19 +37,20 @@ pub const MAX_CONTROL_POINTS: usize = 16;
 
 /// Extra vertical offset added to every position sampled from a curve segment.
 ///
-/// Compiled only when `test-hooks` is on. The hot-reload integration suites
-/// change this one value in the source and watch the change reach a dependent
-/// project's probe after a cascade reload. Nothing else in the module is
-/// observable that way, because a module's component data survives a reload
-/// and only its code is replaced. A default build has no such constant and
-/// samples the plain curve.
+/// Only a `test-hooks` build has it. The hot-reload integration suites change
+/// this value in the source and wait for the new value to reach a dependent
+/// project's probe after a cascade reload. No other value in this module can be
+/// watched that way, because a module's component data survives a reload and
+/// only its code is replaced. A default build has no such constant and samples
+/// the plain curve.
 #[cfg(feature = "test-hooks")]
 const SAMPLE_VERTICAL_OFFSET: f32 = 0.0;
 
-/// The offset a `test-hooks` build applies, for the unit test that checks it.
+/// Returns the offset a `test-hooks` build applies, for the unit test that
+/// checks it.
 ///
 /// The constant itself stays a bare `const` line because the integration
-/// suites rewrite exactly that line to bump the offset.
+/// suites rewrite exactly that line to change the offset.
 #[cfg(feature = "test-hooks")]
 pub fn sample_vertical_offset() -> f32 {
     SAMPLE_VERTICAL_OFFSET
@@ -90,8 +91,8 @@ impl std::error::Error for TooManyControlPoints {}
 /// How a spline decides the tangents its segments leave and arrive with.
 ///
 /// [`TangentMode::Auto`] derives them from the neighbouring control points on
-/// every sample, which is the behaviour a spline had before it could store
-/// tangents at all: a mode of `Auto` samples exactly what it always did.
+/// every sample, so it samples the same curve whether or not tangents were
+/// ever stored.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum TangentMode {
@@ -101,14 +102,14 @@ pub enum TangentMode {
     Auto = 0,
     /// The stored tangents are the curve, and a point's two stay collinear.
     Aligned = 1,
-    /// The stored tangents are the curve, and a point's two may part: a corner
-    /// the curve does not round off.
+    /// The stored tangents are the curve, and a point's two may differ: the
+    /// curve makes a corner there instead of rounding it off.
     Broken = 2,
 }
 
 impl TangentMode {
-    /// The mode a stored value names, defaulting to [`TangentMode::Auto`] for
-    /// a value no mode was written as.
+    /// The mode a stored value names. A value that no mode was written as
+    /// reads as [`TangentMode::Auto`].
     pub fn from_stored(stored: u8) -> TangentMode {
         match stored {
             1 => TangentMode::Aligned,
@@ -129,11 +130,11 @@ impl TangentMode {
 /// this component's layout migrates its rows by serializing them, so the struct
 /// stays `#[repr(C)]` and every field stays serde compatible.
 ///
-/// `shared` because a project that depends on this crate and the
-/// module DLL the host loads hold two copies of the type, each with its own
-/// `TypeId`. The declared name (`pill_spline::Spline`, the string
-/// `std::any::type_name` reports) is what makes them one component with one
-/// column; without it the engine would allocate two and keep whichever
+/// `shared` because a project that depends on this crate and the module DLL
+/// the host loads each hold their own copy of the type, with its own `TypeId`.
+/// The declared name (`pill_spline::Spline`, the string
+/// `std::any::type_name` reports) makes the two copies one component with one
+/// column. Without it the engine would allocate two and keep whichever
 /// registered first.
 #[component(persistable, shared, gizmo = crate::gizmo::draw_spline_gizmo)]
 #[repr(C)]
@@ -143,7 +144,7 @@ pub struct Spline {
     pub control_points: [Vector3f; MAX_CONTROL_POINTS],
     /// How many leading entries of `control_points` are in use.
     pub control_point_count: u32,
-    /// A scalar that only [`Self::default`] sets: no method here reads it, and
+    /// A scalar that no method here reads. Only [`Self::default`] sets it, and
     /// the C# test project copies the value so a spline built in managed code
     /// matches the Rust default.
     pub elo: f32,
@@ -157,16 +158,16 @@ pub struct Spline {
     pub out_tangents: [Vector3f; MAX_CONTROL_POINTS],
     /// How the segments decide their tangents, as [`TangentMode`]'s value.
     ///
-    /// Stored as the mode's own number rather than as the enum so the
-    /// component stays a blittable row for every ABI that carries it; read it
-    /// with [`Self::tangent_mode`] and write it with
+    /// It is stored as the mode's own number rather than as the enum, so the
+    /// component stays a plain block of bytes for every ABI that carries it.
+    /// Read it with [`Self::tangent_mode`] and write it with
     /// [`Self::set_tangent_mode`].
     pub tangent_mode: u8,
 }
 
 impl std::default::Default for Spline {
-    /// An empty spline, which samples to the origin everywhere, with the
-    /// tangents the neighbours give it.
+    /// An empty spline, which samples to the origin everywhere. It stores no
+    /// tangents and starts in the auto mode.
     fn default() -> Self {
         Self {
             control_points: [Vector3f::ZERO; MAX_CONTROL_POINTS],
@@ -180,7 +181,7 @@ impl std::default::Default for Spline {
 }
 
 impl Spline {
-    /// Build a spline from control points, in order.
+    /// Builds a spline from control points, in order.
     ///
     /// Points beyond [`MAX_CONTROL_POINTS`] are ignored rather than treated as
     /// an error, so a caller assembling a path procedurally cannot fail here.
@@ -195,7 +196,7 @@ impl Spline {
         spline
     }
 
-    /// Build a spline from control points, refusing more than the capacity.
+    /// Builds a spline from control points, refusing more than the capacity.
     ///
     /// The checked counterpart of [`Self::from_points`], for callers who would
     /// rather hear about a too-long path than silently receive a truncated
@@ -227,7 +228,7 @@ impl Spline {
         self.control_points().len().saturating_sub(1)
     }
 
-    /// Append one control point, ignoring it when the spline is already full.
+    /// Appends one control point, ignoring it when the spline is already full.
     ///
     /// Returns whether the point was stored, so a caller that cares about the
     /// capacity limit can react to it.
@@ -244,10 +245,10 @@ impl Spline {
     /// Samples the position along the curve at `t`.
     ///
     /// `t` runs from 0.0 at the first control point to 1.0 at the last and is
-    /// clamped into that range. It spreads evenly over the segments, not by arc
-    /// length. Degenerate splines still answer sensibly: an empty spline samples
-    /// to the origin, a single point samples to itself, and two points
-    /// interpolate in a straight line.
+    /// clamped into that range. The parameter spreads evenly over the segments,
+    /// not by arc length. Degenerate splines still answer sensibly: an empty
+    /// spline samples to the origin, a single point samples to itself, and two
+    /// points interpolate in a straight line.
     #[pill_hot_fn]
     pub fn get_location_at(&self, t: f32) -> Vector3f {
         let points = self.control_points();
@@ -307,11 +308,12 @@ impl Spline {
 
     /// The tangents segment `segment_index` leaves and arrives with.
     ///
-    /// Segment `i` runs from point `i` to point `i + 1`, so its start tangent
-    /// is point `i`'s out-tangent and its end tangent is point `i + 1`'s
-    /// in-tangent. A segment past the last one answers zeroes rather than
-    /// panicking: a caller walking the segments reads [`Self::segment_count`]
-    /// first, and a zero tangent draws a straight line instead of failing.
+    /// Segment `i` runs from point `i` to point `i + 1`. Its start tangent is
+    /// point `i`'s out-tangent, and its end tangent is point `i + 1`'s
+    /// in-tangent. A segment past the last one returns two zero vectors instead
+    /// of panicking: a caller walking the segments reads
+    /// [`Self::segment_count`] first, and a zero tangent draws a straight line
+    /// instead of failing.
     pub fn segment_tangents(&self, segment_index: usize) -> (Vector3f, Vector3f) {
         let start_point = segment_index;
         let end_point = segment_index + 1;
@@ -324,13 +326,13 @@ impl Spline {
     /// Fills the stored tangents from the control points, as a Catmull-Rom
     /// curve would derive them.
     ///
-    /// Every point's tangent is the line through its two neighbours, halved,
-    /// which is the slope the auto mode gives the curve there. The end points
+    /// Every point's tangent is the line through its two neighbours, halved.
+    /// That is the slope the auto mode gives the curve there. The end points
     /// have only one neighbour, so their tangent points at it. An `Aligned`
     /// spline keeps the two halves equal, which is what it means for a point's
-    /// tangents to stay collinear; a `Broken` spline keeps whatever was stored
-    /// for the half a caller edited, so this function is what a spline calls
-    /// after its points moved and the mode is `Auto`.
+    /// tangents to stay collinear. A `Broken` spline keeps whatever was stored
+    /// for the half a caller edited, so a spline in auto mode calls this after
+    /// its points move.
     pub fn refit_tangents(&mut self) {
         let points: Vec<Vector3f> = self.control_points().to_vec();
         let point_count = points.len();
@@ -354,8 +356,8 @@ impl Spline {
     /// The mode this spline samples with.
     ///
     /// The stored byte is [`TangentMode`]'s own value; an unknown value reads
-    /// as [`TangentMode::Auto`], which is the curve a spline had before it could
-    /// store tangents.
+    /// as [`TangentMode::Auto`], which samples the curve the points alone
+    /// define.
     pub fn tangent_mode(&self) -> TangentMode {
         TangentMode::from_stored(self.tangent_mode)
     }
@@ -381,8 +383,8 @@ impl Spline {
     /// Inserts a control point at `index`, answering the index it took.
     ///
     /// `index` past the last live point appends, so a caller assembling a path
-    /// never has to clamp. `None` when the spline is full: the arrays are fixed
-    /// so the component stays plain data.
+    /// never has to clamp. It returns `None` when the spline is full, because
+    /// the arrays are fixed and the component stays plain data.
     pub fn insert_control_point(&mut self, index: usize, point: Vector3f) -> Option<usize> {
         let used = self.control_points().len();
         if used >= MAX_CONTROL_POINTS {
@@ -417,13 +419,15 @@ impl Spline {
 /// curve's byte layout.
 #[pill_mirror_impl]
 impl Spline {
-    /// `x` of [`Spline::get_location_at`], mirrored to C# as `GetLocationX`.
+    /// Returns `x` of [`Spline::get_location_at`], mirrored to C# as
+    /// `GetLocationX`.
     #[pill_mirror_method]
     pub fn get_location_x(&self, t: f32) -> f32 {
         self.get_location_at(t).x
     }
 
-    /// `y` of [`Spline::get_location_at`], mirrored to C# as `GetLocationY`.
+    /// Returns `y` of [`Spline::get_location_at`], mirrored to C# as
+    /// `GetLocationY`.
     #[pill_mirror_method]
     pub fn get_location_y(&self, t: f32) -> f32 {
         self.get_location_at(t).y
@@ -433,8 +437,8 @@ impl Spline {
     /// plane the demo scene lives in; mirrored to C# as
     /// `SetControlPointLocation`.
     ///
-    /// The write changes the component the managed call was made on, so the row
-    /// is edited in place. `index` addresses the raw array, so a slot past the
+    /// The write changes the component the managed call was made on, so it is
+    /// edited in place. `index` addresses the raw array, so a slot past the
     /// active points is storage the curve does not use yet. Returns `false` at
     /// or beyond [`MAX_CONTROL_POINTS`], so a caller sees the capacity limit
     /// instead of a silent no-op.
@@ -463,13 +467,13 @@ pub fn register_component(world: &mut World) {
 
 // Compile-time layout of the vector type the control points are stored in.
 //
-// `Vector3f` is `glam::Vec3`, a foreign type that cannot carry
+// `Vector3f` is `glam::Vec3`, a foreign type, so it cannot carry
 // `#[derive(PillMirror)]`. Without this declaration the managed mirror sees an
-// opaque byte blob and C# has to write points by offset. The declared name
-// must match the field's spelling, which tags it `array:struct:Vector3f`, so
-// managed code gets typed `X`/`Y`/`Z` members. The macro reads the offsets
-// from the compiler and fails the build if the declared fields no longer cover
-// the type.
+// opaque byte blob and C# has to write points by byte offset. The declared
+// name must match the field's spelling, because that is what tags the field
+// `array:struct:Vector3f` and gives managed code typed `X`/`Y`/`Z` members.
+// The macro reads the offsets from the compiler and fails the build if the
+// declared fields no longer cover the type.
 pill_engine::pill_value_type! {
     Vector3f {
         x: f32,
@@ -478,7 +482,7 @@ pill_engine::pill_value_type! {
     }
 }
 
-/// Two coordinates and a handful of mirrored methods: the value type the C#
+/// Two coordinates and a few mirrored methods. It is the value type the C#
 /// bridge suite calls through the mirror trampolines.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PillMirror)]
@@ -491,10 +495,10 @@ pub struct OmoMO {
 
 #[pill_mirror_impl]
 impl OmoMO {
-    /// Sum of both coordinates; mirrored to C# as `GetSum()`.
+    /// Returns the sum of both coordinates, mirrored to C# as `GetSum()`.
     ///
     /// The `test-hooks` feature adds one so a suite can watch the mirrored
-    /// value change; a default build returns the plain sum.
+    /// value change. A default build returns the plain sum.
     #[doc(hidden)]
     #[pill_mirror_method]
     pub fn get_sum(&self) -> u64 {
@@ -504,26 +508,27 @@ impl OmoMO {
         sum
     }
 
-    /// The `x` coordinate offset by 1200; mirrored to C# as `GetA()`.
+    /// Returns the `x` coordinate offset by 1200, mirrored to C# as `GetA()`.
     #[pill_mirror_method]
     pub fn get_a(&self) -> u64 {
         self.x + 1200
     }
 
-    /// The `y` coordinate offset by 1200; mirrored to C# as `GetB()`.
+    /// Returns the `y` coordinate offset by 1200, mirrored to C# as `GetB()`.
     #[pill_mirror_method]
     pub fn get_b(&self) -> u64 {
         self.y + 1200
     }
 
-    /// A constant; mirrored to C# as `GetC()` - a call that takes no state.
+    /// Returns a fixed value, mirrored to C# as `GetC()` - a call that takes
+    /// no state.
     #[pill_mirror_method]
     pub fn get_c(&self) -> u64 {
         666
     }
 
-    /// Sum of two arguments; mirrored to C# as `GetD(int, int)` and used as
-    /// the argument-conversion probe.
+    /// Returns the sum of two arguments. It is mirrored to C# as
+    /// `GetD(int, int)` and serves as the argument-conversion probe.
     #[pill_mirror_method]
     pub fn get_d(&self, alpha: i32, beta: i32) -> i32 {
         alpha + beta

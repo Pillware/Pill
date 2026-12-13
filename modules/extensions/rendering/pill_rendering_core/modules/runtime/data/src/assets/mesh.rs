@@ -138,8 +138,7 @@ impl Mesh {
     /// Decodes a Wavefront OBJ buffer into an indexed, tangent-space mesh.
     ///
     /// The C# bridge hands the host a model file's raw bytes and gets a mesh
-    /// back through this function, and the renderer's asset preview decodes a
-    /// file through it too.
+    /// back through this function.
     ///
     /// # Errors
     ///
@@ -171,11 +170,11 @@ impl Mesh {
         name: impl Into<String>,
         bytes: &[u8],
     ) -> Result<Self, AssetLoadError> {
-        let settings = MeshImportSettings {
+        let import_settings = MeshImportSettings {
             flip_v: false,
             ..MeshImportSettings::default()
         };
-        Self::decode_obj(name.into(), bytes, &settings)
+        Self::decode_obj(name.into(), bytes, &import_settings)
     }
 
     /// Rebuilds every vertex's tangent and bitangent from the triangles and
@@ -193,7 +192,7 @@ impl Mesh {
 
     /// The OBJ decode behind [`Self::from_obj_bytes`] and the metadata import.
     ///
-    /// `settings` says whether the decode flips V and whether it derives
+    /// `import_settings` says whether the decode flips V and whether it derives
     /// tangent space.
     ///
     /// # Errors
@@ -203,7 +202,7 @@ impl Mesh {
     fn decode_obj(
         name: String,
         bytes: &[u8],
-        settings: &MeshImportSettings,
+        import_settings: &MeshImportSettings,
     ) -> Result<Self, AssetLoadError> {
         // Step 1: parse the buffer, ignoring any material libraries it names.
         let mut byte_cursor = std::io::Cursor::new(bytes);
@@ -227,19 +226,19 @@ impl Mesh {
         for model in models {
             let model_mesh = model.mesh;
             let first_vertex_index = vertices.len() as u32;
-            for index in 0..model_mesh.positions.len() / 3 {
+            for vertex_index in 0..model_mesh.positions.len() / 3 {
                 let position = [
-                    model_mesh.positions[index * 3],
-                    model_mesh.positions[index * 3 + 1],
-                    model_mesh.positions[index * 3 + 2],
+                    model_mesh.positions[vertex_index * 3],
+                    model_mesh.positions[vertex_index * 3 + 1],
+                    model_mesh.positions[vertex_index * 3 + 2],
                 ];
-                let texture_coordinates = if model_mesh.texcoords.len() >= index * 2 + 2 {
+                let texture_coordinates = if model_mesh.texcoords.len() >= vertex_index * 2 + 2 {
                     // A file counts V upward from the bottom edge, but the
                     // renderer samples from the top.
-                    let v_coordinate = model_mesh.texcoords[index * 2 + 1];
+                    let v_coordinate = model_mesh.texcoords[vertex_index * 2 + 1];
                     [
-                        model_mesh.texcoords[index * 2],
-                        if settings.flip_v {
+                        model_mesh.texcoords[vertex_index * 2],
+                        if import_settings.flip_v {
                             1.0 - v_coordinate
                         } else {
                             v_coordinate
@@ -248,11 +247,11 @@ impl Mesh {
                 } else {
                     [0.0; 2]
                 };
-                let normal = if model_mesh.normals.len() >= index * 3 + 3 {
+                let normal = if model_mesh.normals.len() >= vertex_index * 3 + 3 {
                     [
-                        model_mesh.normals[index * 3],
-                        model_mesh.normals[index * 3 + 1],
-                        model_mesh.normals[index * 3 + 2],
+                        model_mesh.normals[vertex_index * 3],
+                        model_mesh.normals[vertex_index * 3 + 1],
+                        model_mesh.normals[vertex_index * 3 + 2],
                     ]
                 } else {
                     [0.0, 1.0, 0.0]
@@ -269,12 +268,12 @@ impl Mesh {
                 model_mesh
                     .indices
                     .into_iter()
-                    .map(|index| first_vertex_index + index),
+                    .map(|vertex_index| first_vertex_index + vertex_index),
             );
         }
 
         // Step 3: derive tangent space when the settings ask for it.
-        if settings.calculate_tangents {
+        if import_settings.calculate_tangents {
             calculate_tangent_space(&mut vertices, &indices);
         }
         // Step 4: refuse a decode that produced nothing to draw.
@@ -297,9 +296,9 @@ impl ImportedAsset for Mesh {
     fn import(
         name: &str,
         source_bytes: &[u8],
-        settings: &MeshImportSettings,
+        import_settings: &MeshImportSettings,
     ) -> AssetLoadResult<Self> {
-        Self::decode_obj(name.to_owned(), source_bytes, settings)
+        Self::decode_obj(name.to_owned(), source_bytes, import_settings)
     }
 }
 
@@ -344,32 +343,36 @@ impl Default for MeshImportSettings {
 fn calculate_tangent_space(vertices: &mut [MeshVertex], indices: &[u32]) {
     // Step 1: add each triangle's tangent and bitangent to its three corners.
     for triangle in indices.as_chunks::<3>().0 {
-        let [a, b, c] = [
+        let [first_corner_index, second_corner_index, third_corner_index] = [
             triangle[0] as usize,
             triangle[1] as usize,
             triangle[2] as usize,
         ];
-        let p0 = glam::Vec3::from(vertices[a].position);
-        let p1 = glam::Vec3::from(vertices[b].position);
-        let p2 = glam::Vec3::from(vertices[c].position);
-        let uv0 = glam::Vec2::from(vertices[a].texture_coordinates);
-        let uv1 = glam::Vec2::from(vertices[b].texture_coordinates);
-        let uv2 = glam::Vec2::from(vertices[c].texture_coordinates);
-        let edge1 = p1 - p0;
-        let edge2 = p2 - p0;
-        let delta1 = uv1 - uv0;
-        let delta2 = uv2 - uv0;
-        let determinant = delta1.x * delta2.y - delta1.y * delta2.x;
+        let first_position = glam::Vec3::from(vertices[first_corner_index].position);
+        let second_position = glam::Vec3::from(vertices[second_corner_index].position);
+        let third_position = glam::Vec3::from(vertices[third_corner_index].position);
+        let first_uv = glam::Vec2::from(vertices[first_corner_index].texture_coordinates);
+        let second_uv = glam::Vec2::from(vertices[second_corner_index].texture_coordinates);
+        let third_uv = glam::Vec2::from(vertices[third_corner_index].texture_coordinates);
+        let first_edge = second_position - first_position;
+        let second_edge = third_position - first_position;
+        let first_uv_delta = second_uv - first_uv;
+        let second_uv_delta = third_uv - first_uv;
+        let determinant =
+            first_uv_delta.x * second_uv_delta.y - first_uv_delta.y * second_uv_delta.x;
         if determinant.abs() < 1.0e-8 {
             continue;
         }
         let determinant_reciprocal = determinant.recip();
-        let tangent = (edge1 * delta2.y - edge2 * delta1.y) * determinant_reciprocal;
-        let bitangent = (edge2 * delta1.x - edge1 * delta2.x) * determinant_reciprocal;
-        for index in [a, b, c] {
-            vertices[index].tangent = (glam::Vec3::from(vertices[index].tangent) + tangent).into();
-            vertices[index].bitangent =
-                (glam::Vec3::from(vertices[index].bitangent) + bitangent).into();
+        let triangle_tangent = (first_edge * second_uv_delta.y - second_edge * first_uv_delta.y)
+            * determinant_reciprocal;
+        let triangle_bitangent = (second_edge * first_uv_delta.x - first_edge * second_uv_delta.x)
+            * determinant_reciprocal;
+        for vertex_index in [first_corner_index, second_corner_index, third_corner_index] {
+            vertices[vertex_index].tangent =
+                (glam::Vec3::from(vertices[vertex_index].tangent) + triangle_tangent).into();
+            vertices[vertex_index].bitangent =
+                (glam::Vec3::from(vertices[vertex_index].bitangent) + triangle_bitangent).into();
         }
     }
     // Step 2: normalize each vertex's pair, using an axis when a vertex got no
@@ -429,14 +432,18 @@ f 1/1 2/2 3/3\n";
         let top_down = Mesh::from_obj_bytes_top_down("t", TRIANGLE_OBJ.as_bytes()).unwrap();
         assert_eq!(flipped.indices, top_down.indices);
         assert_eq!(flipped.vertices.len(), top_down.vertices.len());
-        for (flipped, top_down) in flipped.vertices.iter().zip(&top_down.vertices) {
-            assert_eq!(flipped.position, top_down.position);
+        for (flipped_vertex, top_down_vertex) in flipped.vertices.iter().zip(&top_down.vertices) {
+            assert_eq!(flipped_vertex.position, top_down_vertex.position);
             assert_eq!(
-                flipped.texture_coordinates[0],
-                top_down.texture_coordinates[0]
+                flipped_vertex.texture_coordinates[0],
+                top_down_vertex.texture_coordinates[0]
             );
-            let mirrored = flipped.texture_coordinates[1] + top_down.texture_coordinates[1];
-            assert!((mirrored - 1.0).abs() < 1.0e-6, "{mirrored}");
+            let v_coordinate_sum =
+                flipped_vertex.texture_coordinates[1] + top_down_vertex.texture_coordinates[1];
+            assert!(
+                (v_coordinate_sum - 1.0).abs() < 1.0e-6,
+                "{v_coordinate_sum}"
+            );
         }
     }
 
@@ -463,20 +470,20 @@ f 1/1 2/2 3/3\n";
 
     #[test]
     fn settings_control_the_v_flip_and_the_tangents() {
-        let settings = MeshImportSettings {
+        let import_settings = MeshImportSettings {
             flip_v: false,
             calculate_tangents: false,
         };
-        let mesh = Mesh::import("t", TRIANGLE_OBJ.as_bytes(), &settings).unwrap();
+        let mesh = Mesh::import("t", TRIANGLE_OBJ.as_bytes(), &import_settings).unwrap();
         assert_eq!(mesh.vertices[2].texture_coordinates, [0.0, 1.0]);
         assert!(mesh
             .vertices
             .iter()
             .all(|vertex| vertex.tangent == [0.0; 3]));
 
-        let with_tangents =
+        let mesh_with_tangents =
             Mesh::import("t", TRIANGLE_OBJ.as_bytes(), &MeshImportSettings::default()).unwrap();
-        assert!(with_tangents
+        assert!(mesh_with_tangents
             .vertices
             .iter()
             .any(|vertex| vertex.tangent != [0.0; 3]));
@@ -489,9 +496,10 @@ f 1/1 2/2 3/3\n";
             serde_json::to_string(&MeshImportSettings::default()).unwrap(),
             r#"{"flip_v":true,"calculate_tangents":true}"#
         );
-        let partial: MeshImportSettings = serde_json::from_str(r#"{"flip_v": false}"#).unwrap();
+        let partial_settings: MeshImportSettings =
+            serde_json::from_str(r#"{"flip_v": false}"#).unwrap();
         assert_eq!(
-            partial,
+            partial_settings,
             MeshImportSettings {
                 flip_v: false,
                 calculate_tangents: true

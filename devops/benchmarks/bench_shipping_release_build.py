@@ -11,9 +11,8 @@ REQUIREMENTS
     shipping build cache is moved aside, not deleted
 
 DESCRIPTION
-    Runs `devops/ci_cd/build_shipping.py --project <dir> --timings` - the
-    command `run_pill.py --shipping` runs - and times what it does from its
-    own output lines:
+    Runs `devops/tools/pill.py build <dir> --timings` and times what it does
+    from its own output lines:
 
       bundle generation        resolving the request and writing the shipping
                                bundle crate from `project_settings.yaml`
@@ -99,10 +98,10 @@ from benchmark_framework.startup_timeline import Milestone, milestone_times, rec
 from core.projects import MINIMAL_SCENE_PROJECT_ROOT  # noqa: E402
 
 DEFAULT_PROJECT = repository_relative(MINIMAL_SCENE_PROJECT_ROOT)
-SHIPPING_SCRIPT = REPOSITORY_ROOT / "devops" / "ci_cd" / "build_shipping.py"
+PILL = REPOSITORY_ROOT / "devops" / "tools" / "pill.py"
 # The generated bundle crate the shipping build links (tracked as a stub).
 BUNDLE_CRATE = "pill_shipping_bundle"
-# The dated folder `build_shipping.py` copies a build's artifacts into.
+# The dated folder a shipping build copies its artifacts into.
 ARTIFACT_DIRECTORY_PATTERN = re.compile(r"^\d{2}-\d{2}-\d{4}_\d{2}-\d{2}$")
 STATES = ("cold", "warm")
 BUILD_TIMEOUT_SECONDS = 5400.0
@@ -113,7 +112,7 @@ PROCESS_EXIT = Milestone(
     "process_exit",
     "build report and exit",
     re.compile(r"(?!)"),
-    "The build analysis report `build_shipping.py` prints, and the process exit.",
+    "The build analysis report `pill.py build` prints, and the process exit.",
 )
 CARGO_FINISHED = Milestone(
     "cargo_finished",
@@ -228,7 +227,7 @@ def _record_artifacts(context: runner.BenchmarkContext, state: str, artifacts_ro
             unit="bytes",
             better="lower",
             group="Artifacts",
-            description="The shipping binary `build_shipping.py` copied into the dated folder.",
+            description="The shipping binary `pill.py build` copied into the dated folder.",
         )
     context.recorder.add_sample(
         f"{state}.artifacts_size",
@@ -318,11 +317,11 @@ def run(context: runner.BenchmarkContext) -> None:
     artifacts_root = project / "build"
     milestones = MANAGED_MILESTONES if managed else NATIVE_MILESTONES
 
-    command: List[str] = [sys.executable, "-u", str(SHIPPING_SCRIPT), "--project", str(project), "--timings"]
+    command: List[str] = [sys.executable, "-u", str(PILL), "build", str(project), "--timings"]
     if arguments.windowed:
         command += ["--features", "rendering"]
     if arguments.profile != "release":
-        command += ["--profile", arguments.profile]
+        command += ["--rust-profile", arguments.profile]
     if arguments.csharp_aot:
         command.append("--csharp-aot")
 
@@ -343,7 +342,7 @@ def run(context: runner.BenchmarkContext) -> None:
             f"{state}.total",
             f"{state} shipping build",
             group="Totals",
-            description=f"`build_shipping.py` from spawn to exit, {state}.",
+            description=f"`pill.py build` from spawn to exit, {state}.",
         )
 
     report_root = context.output_directory()
@@ -393,7 +392,7 @@ DEFINITION = runner.BenchmarkDefinition(
     name="shipping_release_build",
     title="Shipping release build",
     description=(
-        "A project's shipping build, cold and warm: every phase of build_shipping.py and every crate of its "
+        "A project's shipping build, cold and warm: every phase of the build and every crate of its "
         "release build."
     ),
     run=run,

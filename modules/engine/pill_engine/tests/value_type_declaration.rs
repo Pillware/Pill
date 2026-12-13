@@ -4,12 +4,13 @@
 //!
 //! - Run the macro on two paths that name different modules but share one
 //!   final type name, `probe::Vec3Probe` and `other::Vec3Probe`.
-//! - Check that the two declarations are registered as separate entries, so
-//!   the items the macro generates do not collide.
+//! - Check that the two declarations are registered as separate entries, one
+//!   per written path, even though the final type name is the same.
 //!
-//! The macro builds a temporary struct with the declared fields and takes
-//! every offset from the compiler, so a path written with module segments has
-//! to work as well as a single imported name.
+//! The macro builds a temporary struct from the declared fields and takes every
+//! offset from the compiler. Each declaration is stored under the first and last
+//! segment of the path it writes, `probe::Vec3Probe`, so two declarations that
+//! end in the same type name are still registered as two different value types.
 
 // =============================================================================
 // Stand-in Types
@@ -62,8 +63,7 @@ pill_engine::pill_value_type! {
 /// the size, alignment and field offsets the compiler gives its struct.
 #[test]
 fn declared_types_are_registered_under_their_written_paths() {
-    // Step 1: Construct each stand-in once so the compiler does not report the
-    // structs as dead code.
+    // Step 1: Build each stand-in once with the field values it declares.
     let _ = probe::Vec3Probe {
         x: 1.0,
         y: 2.0,

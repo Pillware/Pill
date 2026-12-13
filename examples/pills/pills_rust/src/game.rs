@@ -5,8 +5,8 @@
 //!
 //! - Define [`CurlNoiseComponent`], [`CameraMovementComponent`] and the
 //!   [`DemoState`] resource, and register them ([`register`]).
-//! - Build the scene once ([`create_scene`]): the camera and [`PILL_COUNT`]
-//!   pills scattered through the field.
+//! - Build the scene once ([`create_scene`]): the camera, the lights and
+//!   [`PILL_COUNT`] pills scattered through the field.
 //! - Tune the field from the keyboard ([`demo_control_system`]).
 //!
 //! # Design
@@ -30,7 +30,10 @@ use pill_engine::{
     World,
 };
 use pill_project_ui::GameUi;
-use pill_rendering::{CameraComponent, Material, Mesh, MeshRendererComponent, TransformComponent};
+use pill_rendering::{
+    AmbientLightComponent, CameraComponent, DirectionalLightComponent, Material, Mesh,
+    MeshRendererComponent, TransformComponent,
+};
 use serde::{Deserialize, Serialize};
 
 /// How many pills drift through the field.
@@ -44,6 +47,14 @@ const CAMERA_START_TRANSLATION: [f32; 3] = [0.0, 1.6, -10.0];
 /// Yaw that turns the camera around to face the origin. A camera looks down
 /// its local -Z axis.
 const CAMERA_START_YAW_DEGREES: f32 = 180.0;
+
+/// The direction the scene's light travels: down and toward the camera, which
+/// is the key light the shaders used to hard-code.
+const LIGHT_TRAVEL_DIRECTION: [f32; 3] = [-0.5, -0.6, -1.0];
+
+/// How strong the scene's fill light is: the flat ambient term the shaders used
+/// to add by themselves.
+const AMBIENT_INTENSITY: f32 = 0.05;
 
 /// How far each tuning key moves its value per frame.
 const CURL_SCALE_STEP: f32 = 0.0005;
@@ -150,6 +161,13 @@ pub(crate) fn create_scene(
     {
         spawn_camera(world)?;
     }
+    if Query::<&DirectionalLightComponent>::new(world)
+        .iter_mut()
+        .next()
+        .is_none()
+    {
+        spawn_light(world)?;
+    }
     if Query::<&CurlNoiseComponent>::new(world)
         .iter_mut()
         .next()
@@ -157,6 +175,42 @@ pub(crate) fn create_scene(
     {
         spawn_pills(world, mesh, material, PILL_COUNT)?;
     }
+    Ok(())
+}
+
+/// Spawns the field's light and the ambient fill that keeps the shadowed side
+/// of a pill visible.
+///
+/// A scene is lit only by what it declares, so without these the field draws
+/// black.
+///
+/// # Errors
+///
+/// Returns the engine's entity-creation error as text.
+fn spawn_light(world: &mut World) -> Result<(), String> {
+    let travel_direction = glam::Vec3::from_array(LIGHT_TRAVEL_DIRECTION).normalize();
+    let rotation = glam::Quat::from_rotation_arc(glam::Vec3::NEG_Z, travel_direction);
+    world
+        .create_entity()
+        .with(TransformComponent {
+            rotation: rotation.to_array(),
+            ..Default::default()
+        })
+        .with(DirectionalLightComponent {
+            color: [1.0, 0.97, 0.92],
+            intensity: 3.0,
+            casts_shadows: true,
+        })
+        .build()
+        .map_err(|error| error.to_string())?;
+    world
+        .create_entity()
+        .with(AmbientLightComponent {
+            color: [1.0; 3],
+            intensity: AMBIENT_INTENSITY,
+        })
+        .build()
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 

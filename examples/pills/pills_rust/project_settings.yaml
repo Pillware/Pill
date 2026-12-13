@@ -12,8 +12,6 @@ version: "0.1.0"
 description: "A curl noise field of one hundred thousand pills, in Rust."
 
 modules:
-  pill_rendering:
-    enabled: true
   pill_renderer:
     enabled: true
 

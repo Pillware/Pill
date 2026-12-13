@@ -12,8 +12,8 @@
 // renderer's data crate has installed the PBR chain it names by guid - that
 // happens when the host loads the module, before any project code runs.
 //
-// No light entity: the shipped passes carry their own rig baked into their
-// shaders, so a `DirectionalLightComponent` would only draw a renderer warning.
+// The light and the fill light are entities: a scene is lit only by what it
+// declares, and the light's rotation is what aims it.
 
 using System.Diagnostics;
 using System.Numerics;
@@ -73,6 +73,16 @@ public static class CubeStartup
         commands.CreateEntity()
             .With(TransformComponent.Identity)
             .With(MeshRendererComponent.From(mesh, material))
+            .Build();
+
+        // A light shines along its entity's forward axis, so the transform aims
+        // it: here, down and toward the camera, as the shaders' old key light did.
+        commands.CreateEntity()
+            .With(TransformComponent.Facing(new Vector3(-0.5f, -0.6f, -1.0f)))
+            .With(DirectionalLightComponent.From(new Vector3(1.0f, 0.97f, 0.92f), 3.0f))
+            .Build();
+        commands.CreateEntity()
+            .With(AmbientLightComponent.From(Vector3.One, 0.05f))
             .Build();
     }
 }

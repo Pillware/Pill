@@ -1,5 +1,5 @@
-//! Typed error system shared by every Pill workspace crate, generated from
-//! one semantic message definition per leaf variant.
+//! Typed error system the Pill host, modules and editor report through,
+//! generated from one semantic message definition per leaf variant.
 //!
 //! # Responsibilities
 //!
@@ -15,13 +15,13 @@
 //!
 //! Every leaf variant carries one `#[message(...)]` definition; [`HostError`]
 //! wraps whole subsystem errors and adds no text of its own. The
-//! `#[engine_error]` macro generates the plain `Display` text, a stable
-//! `namespace::variant` diagnostic code, and an [`EngineMessage`]
-//! implementation that renders the same definition with semantic roles.
-//! Subsystem errors compose into [`HostError`] through transparent
-//! `#[from]` wrappers, so `?` works across boundaries and the leaf error
-//! keeps its source chain. Error definitions never import a styling crate;
-//! only the renderer turns a role into styled text.
+//! `#[engine_error]` macro generates the plain `Display` text and a stable
+//! `namespace::variant` diagnostic code. It also generates an
+//! [`EngineMessage`] implementation that renders the same definition with
+//! semantic roles. Subsystem errors compose into [`HostError`] through
+//! transparent `#[from]` wrappers, so `?` works across boundaries and the
+//! leaf error keeps its source chain. Error definitions never import a
+//! styling crate; only the renderer turns a role into styled text.
 
 // Standard library
 use std::fmt;
@@ -61,11 +61,11 @@ mod tests {
 
     /// A boxed source still reports its cause through the chain.
     ///
-    /// The watcher and loader variants store their error boxed instead of
-    /// naming it, because this crate is the shared dylib every posture links
-    /// and may not depend on `notify` or `libloading`. The host builds its
-    /// one-line reports with `format_error_chain`, so the cause it walks to
-    /// has to survive.
+    /// The watcher and loader variants keep their error boxed instead of
+    /// naming its type. This crate is the shared dylib every posture links, so
+    /// it may not depend on `notify` or `libloading`. The host builds its
+    /// one-line reports with `format_error_chain`, so the cause it walks to has
+    /// to survive.
     #[test]
     fn a_boxed_source_still_reports_its_cause() {
         let error = WatcherError::CreationFailed {
@@ -80,9 +80,9 @@ mod tests {
 
     /// The engine-dylib mismatch names both dylibs and both ways out.
     ///
-    /// Windows reports the same failure as `os error 127`, which names neither
-    /// the dylib nor the feature that moved. That is why the parts a reader
-    /// has to act on are worth pinning.
+    /// Windows reports the same failure as `os error 127`, so the loader's own
+    /// text names neither the dylib nor the feature that moved. That is why
+    /// the test pins the parts a reader has to act on.
     #[test]
     fn engine_dylib_mismatch_names_both_dylibs_and_the_remedy() {
         let error = LibraryError::EngineDylibMismatch {
@@ -113,23 +113,24 @@ mod tests {
     enum RecordedPart {
         Text(String),
         Styled { role: SemanticRole, text: String },
-        Value(String),
+        PlainValue(String),
         DebugValue(String),
     }
 
     /// Renderer that records calls instead of writing anywhere.
     struct RecordingRenderer {
-        parts: Vec<RecordedPart>,
+        recorded_parts: Vec<RecordedPart>,
     }
 
     impl MessageRenderer for RecordingRenderer {
         fn text(&mut self, text: &str) -> fmt::Result {
-            self.parts.push(RecordedPart::Text(text.to_string()));
+            self.recorded_parts
+                .push(RecordedPart::Text(text.to_string()));
             Ok(())
         }
 
         fn styled(&mut self, role: SemanticRole, value: &dyn fmt::Display) -> fmt::Result {
-            self.parts.push(RecordedPart::Styled {
+            self.recorded_parts.push(RecordedPart::Styled {
                 role,
                 text: value.to_string(),
             });
@@ -137,12 +138,13 @@ mod tests {
         }
 
         fn value(&mut self, value: &dyn fmt::Display) -> fmt::Result {
-            self.parts.push(RecordedPart::Value(value.to_string()));
+            self.recorded_parts
+                .push(RecordedPart::PlainValue(value.to_string()));
             Ok(())
         }
 
         fn debug_value(&mut self, value: &dyn fmt::Debug) -> fmt::Result {
-            self.parts
+            self.recorded_parts
                 .push(RecordedPart::DebugValue(format!("{value:?}")));
             Ok(())
         }
@@ -169,17 +171,19 @@ mod tests {
             expected: 2,
             actual: 3,
         };
-        let mut renderer = RecordingRenderer { parts: Vec::new() };
+        let mut renderer = RecordingRenderer {
+            recorded_parts: Vec::new(),
+        };
         error.render_message(&mut renderer).unwrap();
         assert_eq!(
-            renderer.parts,
+            renderer.recorded_parts,
             vec![
                 RecordedPart::Text(
                     "csharp_runtime interop version mismatch: host expects ".to_string()
                 ),
-                RecordedPart::Value("2".to_string()),
+                RecordedPart::PlainValue("2".to_string()),
                 RecordedPart::Text(" but the runtime reports ".to_string()),
-                RecordedPart::Value("3".to_string()),
+                RecordedPart::PlainValue("3".to_string()),
             ]
         );
     }
@@ -190,10 +194,12 @@ mod tests {
         let error = BuildError::OutputMissing {
             path: "target/debug/project.dll".to_string(),
         };
-        let mut renderer = RecordingRenderer { parts: Vec::new() };
+        let mut renderer = RecordingRenderer {
+            recorded_parts: Vec::new(),
+        };
         error.render_message(&mut renderer).unwrap();
         assert_eq!(
-            renderer.parts,
+            renderer.recorded_parts,
             vec![
                 RecordedPart::Text("shared library not found at expected path: ".to_string()),
                 RecordedPart::Styled {
@@ -207,8 +213,8 @@ mod tests {
     /// Transparent composition preserves the plain message of the leaf error.
     #[test]
     fn transparent_composition_keeps_the_leaf_message() {
-        let build = BuildError::Cancelled;
-        let host_error: HostError = build.into();
+        let build_error = BuildError::Cancelled;
+        let host_error: HostError = build_error.into();
         assert_eq!(
             host_error.to_string(),
             "build cancelled: sources changed again during compilation"

@@ -3,27 +3,27 @@
 //! # Responsibilities
 //!
 //! - Build the managed compiler assembly and load it into the running runtime.
-//! - Replay the compiler command line the startup build captured.
-//! - Decide when the capture no longer matches the project and a full build is
-//!   needed.
+//! - Replay the compiler command line the last full build captured.
+//! - Detect a capture that does not match the project, so the caller runs a
+//!   full build instead.
 //!
 //! # Design
 //!
 //! A `dotnet build` of a one-file gameplay edit takes seconds, while the C#
 //! compilation inside it takes tens of milliseconds. The rest of the time goes
-//! to starting a process, evaluating MSBuild, running a restore pass and walking
-//! the project reference graph, all to recompute an answer that has not changed
-//! since the host started. This module skips all of it. The project's startup
-//! build reports the exact `csc` invocation it used, and a reload replays that
-//! invocation through Roslyn inside the host process. Replaying the capture is
-//! what keeps the fast path faithful: the references, defines, language version,
-//! analyzers and source list are the ones MSBuild chose.
+//! to starting a process, evaluating MSBuild, running a restore pass and
+//! reading the project reference graph, all to recompute an answer that has
+//! not changed since the host started. This module skips all of that work.
+//!
+//! The project's full build writes the exact `csc` invocation it used, and a
+//! reload replays that invocation through Roslyn inside the host process.
+//! Replaying the capture keeps the fast path correct: the references, defines,
+//! language version, analyzers and source list are the ones MSBuild chose.
 //!
 //! Before a capture is replayed, it is checked against the project's source
 //! files. A file added or removed under the watched source directory changes
-//! the list MSBuild computed, so that case goes through a full build instead.
-//! The full build also refreshes the capture, so the reload after it is fast
-//! again.
+//! the list MSBuild computed, so that case runs a full build instead. That
+//! build writes the capture again, so the reload after it is fast.
 
 // Standard library
 use std::ffi::CString;
@@ -51,7 +51,7 @@ use crate::CSharpModuleConfig;
 ///
 /// It is checked before any other export is used, as the managed runtime's
 /// interop version is. A compiler assembly left over from an older checkout
-/// would otherwise be called through signatures it no longer has.
+/// would otherwise be called through signatures it does not have.
 const COMPILER_ABI_VERSION: u32 = 1;
 
 /// Managed type holding the compiler's unmanaged exports.
@@ -120,11 +120,11 @@ pub(crate) enum FastCompileOutcome {
 /// The loaded managed compiler, bound to one project's captured command line.
 pub(crate) struct FastCompiler {
     /// `Compile` export.
-    compile: CompileFn,
+    compile_export: CompileFn,
     /// `DiagnosticsLength` export.
-    diagnostics_length: DiagnosticsLengthFn,
+    diagnostics_length_export: DiagnosticsLengthFn,
     /// `CopyDiagnostics` export.
-    copy_diagnostics: CopyDiagnosticsFn,
+    copy_diagnostics_export: CopyDiagnosticsFn,
     /// Absolute path of the file holding the captured compiler arguments.
     response_file_path: PathBuf,
     /// Absolute path the recompiled project assembly is written to.
@@ -134,24 +134,25 @@ pub(crate) struct FastCompiler {
 impl FastCompiler {
     /// Build the compiler assembly, load it, and start its warmup.
     ///
-    /// Returns `None` when the fast path cannot be set up: there is no captured
-    /// command line to replay (a project shape that never hot reloads), the
-    /// compiler build fails, or the assembly is missing an export or implements
-    /// another ABI version. Build and load failures are each logged with one
-    /// warning; either way the host stays on the ordinary `dotnet build` path,
-    /// so a broken fast path costs reload speed and nothing else.
+    /// Returns `None` when the fast path cannot be set up, in three cases:
+    /// there is no captured command line to replay (a project shape that never
+    /// hot reloads), the compiler build fails, or the assembly is missing an
+    /// export or implements another ABI version. The two failures are each
+    /// logged with one warning, and either way the host stays on the ordinary
+    /// `dotnet build` path, so a broken fast path costs reload speed and
+    /// nothing else.
     pub(crate) fn try_new(
         runtime: &DotnetRuntimeContext,
         workspace_root: &Path,
-        config: &CSharpModuleConfig,
+        module_config: &CSharpModuleConfig,
     ) -> Option<Self> {
         // Step 1: Find the capture file and the path the output assembly is
         // written to. A shipping layout has no project `obj` directory, so it
         // has no capture file; that layout never hot reloads.
-        let response_file_path = workspace_root.join(compiler_arguments_file(config)?);
+        let response_file_path = workspace_root.join(compiler_arguments_file_path(module_config)?);
         let output_assembly_path = workspace_root
-            .join(&config.project_output_subdirectory)
-            .join(format!("{}.dll", config.project_assembly_name));
+            .join(&module_config.project_output_subdirectory)
+            .join(format!("{}.dll", module_config.project_assembly_name));
 
         // No capture means the compiler has nothing to replay, so building it
         // would cost a second of startup for an assembly no reload can use.
@@ -164,11 +165,11 @@ impl FastCompiler {
             return None;
         }
 
-        // Step 2: Build the compiler (MSBuild rebuilds it only when its sources
-        // changed), then find the assembly it wrote. It is built here rather
-        // than by the project's own build because nothing references it:
-        // keeping Roslyn out of every managed project's reference graph is what
-        // keeps it out of the shipping bundle.
+        // Step 2: Build the compiler, then work out the path of the assembly
+        // it wrote. MSBuild rebuilds it only when its own sources changed. It
+        // is built here and not by the project's own build because nothing
+        // references it, and keeping Roslyn out of every managed project's
+        // reference graph is what keeps it out of a shipping bundle.
         if let Err(error) = crate::build_runner::build_csharp_compiler(workspace_root) {
             warn!(
                 target: telemetry_target::HOT_RELOAD,
@@ -184,13 +185,13 @@ impl FastCompiler {
         // Step 3: Bind the exports, checking the contract version first so an
         // assembly from another compiler version is refused before its other
         // exports are resolved or called.
-        let compiler = match Self::resolve(
+        let fast_compiler = match Self::resolve_exports(
             runtime,
             &compiler_assembly_path,
             response_file_path,
             output_assembly_path,
         ) {
-            Ok(compiler) => compiler,
+            Ok(fast_compiler) => fast_compiler,
             Err(error) => {
                 warn!(
                     target: telemetry_target::HOT_RELOAD,
@@ -202,59 +203,63 @@ impl FastCompiler {
         };
 
         // Step 4: Ask the compiler to warm up. `Warmup` queues the work and
-        // returns at once, so Roslyn's JIT, the reference set and the analyzers
-        // are prepared in the background while the host is still starting. That
-        // keeps the cost away from the developer's first edit.
-        compiler.start_warmup(runtime, &compiler_assembly_path);
+        // returns at once. Roslyn's JIT, the reference set and the analyzers
+        // are then prepared in the background while the host is still
+        // starting, which keeps that cost away from the developer's first
+        // edit.
+        fast_compiler.start_warmup(runtime, &compiler_assembly_path);
         info!(
             target: telemetry_target::HOT_RELOAD,
             "in-process C# compiler ready; reloads will skip MSBuild"
         );
-        Some(compiler)
+        Some(fast_compiler)
     }
 
-    /// Resolve every export and check the contract version.
+    /// Bind every compiler export and check the contract version.
     ///
     /// # Errors
     ///
-    /// Returns the export-resolution errors of
-    /// [`DotnetRuntimeContext::get_unmanaged_fn`] when the assembly lacks one of
-    /// the exports above, and [`CSharpError::InteropVersionMismatch`] when the
-    /// assembly implements a different contract than this host was built
-    /// against.
-    fn resolve(
+    /// Returns the errors of
+    /// [`DotnetRuntimeContext::resolve_unmanaged_function_pointer`] when the
+    /// assembly lacks one of the exports declared above, and
+    /// [`CSharpError::InteropVersionMismatch`] when the assembly implements a
+    /// different contract than this host was built against.
+    fn resolve_exports(
         runtime: &DotnetRuntimeContext,
         compiler_assembly_path: &Path,
         response_file_path: PathBuf,
         output_assembly_path: PathBuf,
     ) -> Result<Self, CSharpError> {
-        let abi_version = runtime.resolve_unmanaged_function_pointer::<CompilerAbiVersionFn>(
-            compiler_assembly_path,
-            COMPILER_INTEROP_TYPE,
-            "CompilerAbiVersion",
-        )?;
-        if abi_version() != COMPILER_ABI_VERSION {
+        let compiler_abi_version_export = runtime
+            .resolve_unmanaged_function_pointer::<CompilerAbiVersionFn>(
+                compiler_assembly_path,
+                COMPILER_INTEROP_TYPE,
+                "CompilerAbiVersion",
+            )?;
+        if compiler_abi_version_export() != COMPILER_ABI_VERSION {
             return Err(CSharpError::InteropVersionMismatch {
                 expected: COMPILER_ABI_VERSION,
-                actual: abi_version(),
+                actual: compiler_abi_version_export(),
             });
         }
         Ok(Self {
-            compile: runtime.resolve_unmanaged_function_pointer::<CompileFn>(
+            compile_export: runtime.resolve_unmanaged_function_pointer::<CompileFn>(
                 compiler_assembly_path,
                 COMPILER_INTEROP_TYPE,
                 "Compile",
             )?,
-            diagnostics_length: runtime.resolve_unmanaged_function_pointer::<DiagnosticsLengthFn>(
-                compiler_assembly_path,
-                COMPILER_INTEROP_TYPE,
-                "DiagnosticsLength",
-            )?,
-            copy_diagnostics: runtime.resolve_unmanaged_function_pointer::<CopyDiagnosticsFn>(
-                compiler_assembly_path,
-                COMPILER_INTEROP_TYPE,
-                "CopyDiagnostics",
-            )?,
+            diagnostics_length_export: runtime
+                .resolve_unmanaged_function_pointer::<DiagnosticsLengthFn>(
+                    compiler_assembly_path,
+                    COMPILER_INTEROP_TYPE,
+                    "DiagnosticsLength",
+                )?,
+            copy_diagnostics_export: runtime
+                .resolve_unmanaged_function_pointer::<CopyDiagnosticsFn>(
+                    compiler_assembly_path,
+                    COMPILER_INTEROP_TYPE,
+                    "CopyDiagnostics",
+                )?,
             response_file_path,
             output_assembly_path,
         })
@@ -265,7 +270,7 @@ impl FastCompiler {
     /// This is best effort: if the export is missing or the request cannot be
     /// made, the first reload simply pays the full Roslyn startup cost.
     fn start_warmup(&self, runtime: &DotnetRuntimeContext, compiler_assembly_path: &Path) {
-        let Ok(warmup) = runtime.resolve_unmanaged_function_pointer::<WarmupFn>(
+        let Ok(warmup_export) = runtime.resolve_unmanaged_function_pointer::<WarmupFn>(
             compiler_assembly_path,
             COMPILER_INTEROP_TYPE,
             "Warmup",
@@ -275,7 +280,7 @@ impl FastCompiler {
         let Some(encoded_response_file_path) = encode_path(&self.response_file_path) else {
             return;
         };
-        warmup(encoded_response_file_path.as_ptr().cast());
+        warmup_export(encoded_response_file_path.as_ptr().cast());
     }
 
     /// Recompile the project in-process, or say why that was not possible.
@@ -287,10 +292,10 @@ impl FastCompiler {
         workspace_root: &Path,
         watch_directory: &str,
     ) -> FastCompileOutcome {
-        // Step 1: Reject a capture that cannot be replayed as it is. A file
+        // Step 1: Reject a capture that cannot be replayed as it stands. A file
         // added or removed under the watched directory changes the source list
-        // MSBuild computed, so that case goes through MSBuild instead - which
-        // also refreshes the capture, so the reload after it is fast again.
+        // MSBuild computed, so that case runs a full build instead. That build
+        // writes the capture again, so the reload after it is fast.
         if !self.response_file_path.is_file() {
             return FastCompileOutcome::Unavailable {
                 reason: format!(
@@ -318,17 +323,17 @@ impl FastCompiler {
 
         // Step 3: Run the compile and time it for the reload log.
         let started_at = Instant::now();
-        let status = (self.compile)(
+        let compile_status = (self.compile_export)(
             encoded_response_file_path.as_ptr().cast(),
             encoded_output_assembly_path.as_ptr().cast(),
         );
         let milliseconds = started_at.elapsed().as_secs_f64() * 1000.0;
 
-        // Step 4: Turn the status into an outcome. The managed side uses two
-        // for "the fast path could not run", so any status other than
-        // `COMPILE_STATUS_COMPILED` or `COMPILE_STATUS_FAILED` is a fallback
-        // rather than a fault in the gameplay source.
-        match status {
+        // Step 4: Turn the status into an outcome. The managed side returns 2
+        // when the fast path could not run, so any status other than
+        // `COMPILE_STATUS_COMPILED` or `COMPILE_STATUS_FAILED` means the caller
+        // must run a full build. It is not a fault in the gameplay source.
+        match compile_status {
             COMPILE_STATUS_COMPILED => FastCompileOutcome::Compiled { milliseconds },
             COMPILE_STATUS_FAILED => FastCompileOutcome::Failed {
                 diagnostics: self.diagnostics(),
@@ -339,19 +344,19 @@ impl FastCompiler {
         }
     }
 
-    /// Read back the last compile's diagnostics as UTF-8.
+    /// Read the last compile's diagnostics and decode them as UTF-8.
     ///
-    /// A compile with nothing to report has no diagnostics, which is an empty
-    /// string rather than a failure. Any other problem reading them is returned
-    /// as text: the caller is already handling a failure and has nowhere better
-    /// to put an error.
+    /// A compile with nothing to report returns an empty string, not a
+    /// failure. Any other problem reading the diagnostics also comes back as
+    /// text, because the caller is already handling a failure and has nowhere
+    /// better to put an error.
     fn diagnostics(&self) -> String {
-        if (self.diagnostics_length)() == 0 {
+        if (self.diagnostics_length_export)() == 0 {
             return String::new();
         }
         match fetch_managed_buffer(
-            || (self.diagnostics_length)(),
-            |pointer, length| (self.copy_diagnostics)(pointer, length),
+            || (self.diagnostics_length_export)(),
+            |pointer, length| (self.copy_diagnostics_export)(pointer, length),
             MAX_DIAGNOSTICS_BYTES,
         ) {
             Ok(buffer) => String::from_utf8_lossy(&buffer).into_owned(),
@@ -364,7 +369,8 @@ impl FastCompiler {
 // Free Functions
 // =============================================================================
 
-/// Workspace-relative path of the captured compiler command line for `config`.
+/// Workspace-relative path of the captured compiler command line for
+/// `module_config`.
 ///
 /// The project's build writes the capture into the project's `obj` directory,
 /// so the path is worked out from the output directory instead of stored. The
@@ -375,9 +381,9 @@ impl FastCompiler {
 /// Returns `None` when the output directory has no such shape. That is the
 /// shipping layout, where the assembly sits beside the executable. It never
 /// hot reloads, so it never needs a capture.
-fn compiler_arguments_file(config: &CSharpModuleConfig) -> Option<PathBuf> {
-    let output_directory = Path::new(&config.project_output_subdirectory);
-    let project_root = output_directory.ancestors().nth(3)?;
+fn compiler_arguments_file_path(module_config: &CSharpModuleConfig) -> Option<PathBuf> {
+    let project_output_directory = Path::new(&module_config.project_output_subdirectory);
+    let project_root = project_output_directory.ancestors().nth(3)?;
     if project_root.as_os_str().is_empty() {
         return None;
     }
@@ -396,12 +402,12 @@ fn encode_path(path: &Path) -> Option<CString> {
     CString::new(path.to_string_lossy().into_owned()).ok()
 }
 
-/// Report whether the captured source list still matches the project.
+/// Check whether the captured source list still matches the project.
 ///
 /// Returns `None` when the two agree, or a sentence saying why they do not.
-/// Only files under the watched source directory are compared. The capture also
-/// lists generated files from other directories, such as the C# code generated
-/// for each module and the files the .NET SDK writes, and those change only as
+/// Only files under the watched source directory are compared. The capture
+/// also lists generated files from other directories: the C# code generated
+/// for each module, and the files the .NET SDK writes. Those change only as
 /// part of work that rebuilds the project anyway.
 fn sources_changed_since_capture(
     response_file_path: &Path,
@@ -419,21 +425,21 @@ fn sources_changed_since_capture(
     // relative source paths against the project root, which is its parent.
     let project_root = response_file_path.parent()?.parent()?;
 
-    let Ok(contents) = std::fs::read_to_string(response_file_path) else {
+    let Ok(capture_contents) = std::fs::read_to_string(response_file_path) else {
         return Some("the captured compiler arguments could not be read".to_string());
     };
     let mut captured_source_paths: Vec<PathBuf> = Vec::new();
-    for line in contents.lines() {
-        let line = line.trim().trim_matches('"');
+    for raw_line in capture_contents.lines() {
+        let line = raw_line.trim().trim_matches('"');
         // Everything that is not a switch is a source file path.
         if line.is_empty() || line.starts_with('/') || line.starts_with('-') {
             continue;
         }
-        let Ok(resolved) = std::fs::canonicalize(project_root.join(line)) else {
+        let Ok(resolved_source_path) = std::fs::canonicalize(project_root.join(line)) else {
             continue;
         };
-        if resolved.starts_with(&watch_root) {
-            captured_source_paths.push(resolved);
+        if resolved_source_path.starts_with(&watch_root) {
+            captured_source_paths.push(resolved_source_path);
         }
     }
 
@@ -453,16 +459,19 @@ fn sources_changed_since_capture(
 
 /// Collect every `.cs` file under one directory, recursively.
 fn collect_csharp_sources(directory: &Path, found_source_paths: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(directory_entries) = std::fs::read_dir(directory) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_csharp_sources(&path, found_source_paths);
-        } else if path.extension().is_some_and(|extension| extension == "cs") {
-            if let Ok(resolved) = std::fs::canonicalize(&path) {
-                found_source_paths.push(resolved);
+    for entry in directory_entries.flatten() {
+        let entry_path = entry.path();
+        if entry_path.is_dir() {
+            collect_csharp_sources(&entry_path, found_source_paths);
+        } else if entry_path
+            .extension()
+            .is_some_and(|extension| extension == "cs")
+        {
+            if let Ok(resolved_source_path) = std::fs::canonicalize(&entry_path) {
+                found_source_paths.push(resolved_source_path);
             }
         }
     }

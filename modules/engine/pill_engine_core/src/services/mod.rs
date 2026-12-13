@@ -11,16 +11,18 @@
 //!
 //! # Design
 //!
-//! Each module keeps its old crate-root path: the crate re-exports every one of
-//! them (`pub use services::{time, …}` in `lib.rs`), so moving a file into this
-//! group changes no caller - not the facade's glob re-export and not a
-//! `crate::input::Input` path inside the crate.
+//! Every module here is also reachable at its crate-root path. `lib.rs`
+//! re-exports all four (`pub use services::{diagnostics, input, profiling,
+//! time}`), and the facade re-exports this crate, so callers keep naming
+//! `crate::input`, `crate::time` and the rest.
 //!
-//! A service is a resource or a free function, never state the engine owns
-//! privately: a system reads the frame's time and input from the world. Drawing
-//! is not a service: debug drawing and component gizmos live in the renderer
-//! contract (`pill_renderer_api`), which is what a renderer draws and what the
-//! engine has no vocabulary for.
+//! A service is a resource, a report or a system the engine supplies, never
+//! private state inside the engine. A system reads the frame's time and input
+//! from the world.
+//!
+//! Drawing is not a service. Debug drawing and component gizmos live in the
+//! renderer contract (`pill_renderer_api`). The renderer draws them, and the
+//! engine keeps no types for them.
 
 /// A periodic report of ECS state, switched on with
 /// `Engine::set_ecs_diagnostics_interval` and printed at that interval.

@@ -174,7 +174,7 @@ pub fn register(engine: &mut Engine) -> u32 {
     // the engine's stable cross-artifact resource identity.
     pill_rendering::register(engine);
     // The entity-reference test subject: its layout is what gives the
-    // Inspector a reference row to draw (W-0048 Stage 6).
+    // Inspector a reference row to draw.
     follow_target::register(engine.world_mut());
     engine.world_mut().insert_resource(SimulationTime {
         last_frame: Instant::now(),
@@ -470,9 +470,9 @@ pub fn init(engine: &mut Engine) -> u32 {
     }
 
     // The camera follows the first ball, set from code so the Inspector's
-    // reference row has a target to name the moment the project starts
-    // (W-0048 Stage 6). Attaching only when absent preserves a target a startup
-    // scene - or the user - already set.
+    // reference row has a target to name the moment the project starts.
+    // Attaching only when absent preserves a target a startup scene - or the
+    // user - already set.
     let first_ball = Query::<(&PhysicsState, Entity)>::new(engine.world_mut())
         .iter_mut()
         .next()
@@ -505,7 +505,7 @@ pub fn init(engine: &mut Engine) -> u32 {
 
     // The probe reports the spline entity's stable id, which is what the reload
     // suites compare across a reload: the entity handle names a slot the world
-    // recycles, the id names the entity (W-0048 Stage 5). The spline is the
+    // recycles, the id names the entity. The spline is the
     // witness because it is `shared` and so is still there after a
     // project reload, while the project's own components are only carried over
     // when they are persistable.
@@ -608,10 +608,10 @@ fn import_probe_shader(world: &mut World) -> Result<(), String> {
 /// A message naming the file when the pass or the chain will not load.
 fn load_chain(assets: &mut AssetManager) -> Result<Handle<RenderingPipeline>, String> {
     assets
-        .import_standalone::<RenderPass>(Path::new(PASS_PATH))
+        .import_standalone_asset::<RenderPass>(Path::new(PASS_PATH))
         .map_err(|error| format!("`{PASS_PATH}` did not load: {error}"))?;
     assets
-        .import_standalone::<RenderingPipeline>(Path::new(CHAIN_PATH))
+        .import_standalone_asset::<RenderingPipeline>(Path::new(CHAIN_PATH))
         .map_err(|error| format!("`{CHAIN_PATH}` did not load: {error}"))
         .map(|loaded| loaded.handle)
 }
@@ -627,10 +627,10 @@ fn load_append_pipeline(world: &mut World) -> Result<Handle<RenderingPipeline>, 
         .get_resource_mut::<AssetManager>()
         .expect("Engine always owns an AssetManager");
     assets
-        .import_standalone::<RenderPass>(Path::new(APPEND_PASS_PATH))
+        .import_standalone_asset::<RenderPass>(Path::new(APPEND_PASS_PATH))
         .map_err(|error| format!("`{APPEND_PASS_PATH}` did not load: {error}"))?;
     assets
-        .import_standalone::<RenderingPipeline>(Path::new(APPEND_PIPELINE_PATH))
+        .import_standalone_asset::<RenderingPipeline>(Path::new(APPEND_PIPELINE_PATH))
         .map(|loaded| loaded.handle)
         .map_err(|error| format!("`{APPEND_PIPELINE_PATH}` did not load: {error}"))
 }

@@ -6,7 +6,7 @@
 //! - Defines [`EntityId`], the stable identity the world keeps for an
 //!   [`Entity`], for references that outlive the handle (a saved reference, a
 //!   network message).
-//! - Provides generation-counter logic to prevent dangling-handle bugs.
+//! - Keeps the generation counter that catches handles to destroyed entities.
 //! - Keeps the handle compact (16 bytes) for cheap copy and storage.
 //!
 //! # Design
@@ -15,15 +15,15 @@
 //! generation counter. When an entity is destroyed, its id goes back on a
 //! free list, and the next handle for that slot carries the next generation.
 //! A slot that has reached the maximum generation is retired instead of
-//! reused. Any old handle still holds the previous generation, so it fails
+//! reused. A stale handle still holds the previous generation, so it fails
 //! validation. That prevents use-after-free bugs without reference counting
 //! or garbage collection.
 //!
 //! A handle is therefore cheap but meaningless outside its run, because the
-//! slot it names is reused. [`EntityId`] is the opposite trade: it is random
-//! and not derived from a slot, so data written for a later run can name one
-//! entity without depending on the order the world happened to spawn them
-//! in.
+//! slot it names is reused. [`EntityId`] makes the opposite trade: it is
+//! random and not derived from a slot. Data written for a later run can name
+//! one entity with it, without depending on the order the world happened to
+//! spawn them in.
 
 // Standard library
 use std::fmt;
@@ -144,8 +144,8 @@ impl Default for Entity {
     /// The [null handle](Self::NULL): a reference to nothing.
     ///
     /// Slot 0 is a real slot the world hands out, so a defaulted field must not
-    /// mean "entity 0" - a component whose reference field was never set would
-    /// otherwise point at whoever owns that slot.
+    /// mean "entity 0". If it did, a reference field that was never set would
+    /// point at whoever owns that slot.
     fn default() -> Self {
         Self::NULL
     }
@@ -163,11 +163,11 @@ impl fmt::Display for Entity {
 
 /// Stable 128-bit identity of one entity, for references that outlive a run.
 ///
-/// An [`Entity`] names a slot and carries a generation: it is cheap, and it
-/// means nothing to a world that did not issue it, because the slot is reused.
-/// An `EntityId` is what data meant for a later run stores instead - a scene
-/// file, a spawn table, a saved selection - so a reference finds its entity
-/// again after the world is rebuilt and the slots are handed out in a
+/// An [`Entity`] names a slot and carries a generation, so it is cheap. It
+/// also means nothing to a world that did not issue it, because the slot is
+/// reused. An `EntityId` is what data meant for a later run stores instead (a
+/// scene file, a spawn table, a saved selection), so a reference finds its
+/// entity again after the world is rebuilt and the slots are handed out in a
 /// different order.
 ///
 /// The id is random, not derived from the slot. A slot-derived id would name
@@ -298,9 +298,9 @@ mod tests {
     /// the same id.
     #[test]
     fn random_ids_differ() {
-        let first = EntityId::random().expect("the platform has a random source");
-        let second = EntityId::random().expect("the platform has a random source");
-        assert_ne!(first, second);
+        let first_id = EntityId::random().expect("the platform has a random source");
+        let second_id = EntityId::random().expect("the platform has a random source");
+        assert_ne!(first_id, second_id);
     }
 
     /// Ids serialize as the hex string, not as a JSON number, so a 128-bit

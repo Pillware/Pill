@@ -26,6 +26,10 @@
 //!   components and systems before the first frame and returns zero on
 //!   success. Any other status fails the load transaction, and the previous
 //!   generation is initialized again.
+//! - `pill_module_register(*const EngineApi) -> u32` - optional: a
+//!   registration-only entry point, called instead of `pill_module_init` on
+//!   every generation after the first, so the artifact's one-time setup does
+//!   not run again.
 //! - `pill_module_abi_version() -> u32` - optional: read before any other
 //!   function is called, so an incompatible artifact is rejected instead of
 //!   invoked.
@@ -82,72 +86,6 @@ pub(crate) const ENGINE_DYLIB_STEMS: [&str; 6] = [
     "pill_ui_theme",
 ];
 
-/// File name the loader looks up for the engine dylib `stem`.
-///
-/// The convention is the platform's rather than this crate's: `pill_core.dll`
-/// on Windows, `libpill_core.so` on Linux, `libpill_core.dylib` on macOS.
-/// `std::env::consts` spells it, and every path built for an engine dylib goes
-/// through here - the build output, the host's copy, the staged copy and the
-/// two paths a mismatch report names - so all of them always agree.
-fn engine_dylib_file_name(stem: &str) -> String {
-    format!(
-        "{}{stem}{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    )
-}
-
-/// The engine dylib stem a library name belongs to, if any.
-///
-/// The evidence a failed load is explained from names a library the way its
-/// own format does: a PE import table says `pill_core.dll` whichever host
-/// reads it, and an ELF `DT_NEEDED` entry says `libpill_core.so`. Both
-/// spellings are accepted, so evidence from either format maps to the same
-/// stem.
-fn engine_dylib_stem(library_name: &str) -> Option<&'static str> {
-    ENGINE_DYLIB_STEMS.into_iter().find(|stem| {
-        library_name.eq_ignore_ascii_case(&engine_dylib_file_name(stem))
-            || library_name.eq_ignore_ascii_case(&format!("{stem}.dll"))
-    })
-}
-
-/// Whether staging engine dylibs beside a module can change what the loader
-/// maps.
-///
-/// Only a loader that searches the loaded library's own directory can be
-/// steered that way, and that is what
-/// [`LOAD_WITH_ALTERED_SEARCH_PATH`] asks Windows for. A Unix loader resolves
-/// a `DT_NEEDED` entry by name against the objects already mapped in the
-/// process *before* it searches any path, and this host maps the engine dylibs
-/// at startup, so a copy beside the module is never consulted. Staging there
-/// would copy hundreds of megabytes per load for nothing, and the mismatch is
-/// reported instead - see [`LoadFailureExplanation::EngineDylibMismatch`].
-fn engine_dylib_staging_steers_the_loader() -> bool {
-    cfg!(windows)
-}
-
-/// Engine dylibs this process took from the module world because the host
-/// binary does not link them, and the stems already tried.
-///
-/// They stay mapped for the life of the process: module code holds raw
-/// pointers and vtables into them, so unloading one would leave those
-/// dangling. This table owns the handles rather than leaking them.
-///
-/// The set cannot be decided once for the process. Which engine dylibs are
-/// missing depends on which ones the binary links, but which ones a *module*
-/// needs is a property of that module, so a second module can name one the
-/// first never mentioned. Each load therefore adds the stems its own module
-/// names, and `attempted` keeps a stem that could not be loaded from being
-/// retried on every reload.
-#[cfg(not(windows))]
-#[derive(Default)]
-struct PreloadedEngineDylibs {
-    /// Handles to the dylibs this process preloaded.
-    libraries: Vec<Library>,
-    /// Stems whose preload has been attempted, successful or not.
-    attempted: std::collections::HashSet<&'static str>,
-}
-
 /// The process-wide [`PreloadedEngineDylibs`] table.
 #[cfg(not(windows))]
 static PRELOADED_ENGINE_DYLIBS: std::sync::OnceLock<std::sync::Mutex<PreloadedEngineDylibs>> =
@@ -155,7 +93,7 @@ static PRELOADED_ENGINE_DYLIBS: std::sync::OnceLock<std::sync::Mutex<PreloadedEn
 
 /// Directory, under the workspace root, where temporary native-library copies
 /// are stored.
-const TEMPORARY_DIRECTORY: &str = "pill_standalone_temp";
+const STAGING_ROOT_DIRECTORY: &str = "pill_standalone_temp";
 
 /// How long another process's staging directory is left alone after its last
 /// write.
@@ -200,8 +138,8 @@ const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
 /// symbols, load the same way, reload through the same transaction and are
 /// retired the same way. The differences that are real - a project is
 /// singular where modules form an ordered list, and a module's components are
-/// mirrored to C# - are policy, and live in the config and the reload
-/// transaction rather than in the loader.
+/// mirrored to C# - are decided by the config and the reload transaction, not
+/// by the loader.
 const MODULE_INIT_SYMBOL: &[u8] = b"pill_module_init";
 /// Optional: an artifact's registration-only entry point, called instead of
 /// `pill_module_init` on every generation after the first.
@@ -241,33 +179,30 @@ const FIELD_ACCESSOR_COUNT_SYMBOL: &[u8] = b"pill_field_accessor_descriptor_coun
 /// buffer.
 const FIELD_ACCESSOR_COPY_SYMBOL: &[u8] = b"pill_copy_field_accessor_descriptors";
 
-/// Whether a module build produced engine dylibs that differ from the host's
-/// copies, which means the module must load against its own.
-///
-/// When every pair is byte-identical (a plain CLI host whose feature set
-/// matches the module build), the module keeps loading the host's single
-/// instances. Only a host whose dependency graph adds different features to
-/// the shared engine crates (a GUI frontend) needs the isolated copies. The
-/// whole set is staged together: a module's `pill_engine_core.dll` imports
-/// `pill_core.dll`, and the UI dylibs share type identity across the boundary.
-/// A module that resolved some engine dylibs from one build and the rest from
-/// another would get mismatched symbol hashes and two `Theme` types.
-fn engine_dylib_needs_isolation(workspace_root: &Path) -> bool {
-    first_engine_dylib_mismatch(workspace_root).is_some()
-}
+// =============================================================================
+// Types + Impls
+// =============================================================================
 
-/// The first engine dylib whose module-world copy differs from the host's, as
-/// `(host copy, module copy)`; `None` when every module-world copy matches the
-/// host's or no module build has produced one.
-fn first_engine_dylib_mismatch(workspace_root: &Path) -> Option<(PathBuf, PathBuf)> {
-    ENGINE_DYLIB_STEMS.iter().find_map(|stem| {
-        let module_engine = module_world_engine_dylib(workspace_root, stem)?;
-        let host_engine = workspace_root
-            .join(crate::config::host_target_directory())
-            .join(engine_dylib_file_name(stem));
-        let copies_match = host_engine.is_file() && files_equal(&module_engine, &host_engine);
-        (!copies_match).then_some((host_engine, module_engine))
-    })
+/// Engine dylibs this process loaded from the module build, because the host
+/// binary does not link them, and the stems already tried.
+///
+/// They stay mapped for the life of the process: module code holds raw
+/// pointers and vtables into them, so unloading one would leave those
+/// dangling. This table owns the handles rather than leaking them.
+///
+/// Which dylibs are missing cannot be worked out once for the process: it
+/// depends on what the host binary links, while the dylibs a module needs
+/// belong to that module. A second module can therefore need one the first
+/// never named. Each load adds the stems its own module names, and
+/// `attempted_stems` stops a stem that failed from being tried again on every
+/// reload.
+#[cfg(not(windows))]
+#[derive(Default)]
+struct PreloadedEngineDylibs {
+    /// Handles to the dylibs this process preloaded.
+    preloaded_libraries: Vec<Library>,
+    /// Stems whose preload has been attempted, successful or not.
+    attempted_stems: std::collections::HashSet<&'static str>,
 }
 
 /// A named import the module needs that a candidate copy of its library does
@@ -276,11 +211,11 @@ fn first_engine_dylib_mismatch(workspace_root: &Path) -> Option<(PathBuf, PathBu
 struct UnresolvedImport {
     /// The library as the image names it: a PE import table's `pill_core.dll`,
     /// or an ELF `DT_NEEDED`'s `libpill_core.so`.
-    dll: String,
+    library_name: String,
     /// The symbol the module needs from it.
     symbol: String,
     /// The copy the loader would resolve for that library, when any exists.
-    path: PathBuf,
+    candidate_copy_path: PathBuf,
 }
 
 /// What the gathered evidence says about a failed load.
@@ -293,518 +228,12 @@ enum LoadFailureExplanation {
     /// copy, and the unresolved import belongs to it (or nothing else
     /// explains the failure).
     EngineDylibMismatch {
-        host_engine: PathBuf,
-        module_engine: PathBuf,
+        host_engine_path: PathBuf,
+        module_engine_path: PathBuf,
     },
     /// Nothing read from the tables explains it; keep the loader's own words.
     Unknown,
 }
-
-/// The explanation the gathered evidence supports.
-///
-/// Usually the missing import wins, because it names both a symbol and a
-/// file. It gives way to the engine-dylib explanation only when the import
-/// belongs to an engine dylib whose module-world copy really differs; that
-/// mismatch is then what makes the symbol unresolvable, and the answer names
-/// both builds. The function is pure, so the decision can be unit-tested
-/// without files on disk.
-///
-/// `unresolved_mismatch` is the mismatch pair for the unresolved import's own
-/// engine dylib, when it is one and it differs. `fallback_mismatch` is the
-/// first differing engine pair, used when there is no unresolved import.
-fn choose_explanation(
-    unresolved: Option<UnresolvedImport>,
-    unresolved_mismatch: Option<(PathBuf, PathBuf)>,
-    fallback_mismatch: Option<(PathBuf, PathBuf)>,
-) -> LoadFailureExplanation {
-    match unresolved {
-        Some(unresolved) => match unresolved_mismatch {
-            Some((host_engine, module_engine)) => LoadFailureExplanation::EngineDylibMismatch {
-                host_engine,
-                module_engine,
-            },
-            None => LoadFailureExplanation::MissingImport(unresolved),
-        },
-        None => match fallback_mismatch {
-            Some((host_engine, module_engine)) => LoadFailureExplanation::EngineDylibMismatch {
-                host_engine,
-                module_engine,
-            },
-            None => LoadFailureExplanation::Unknown,
-        },
-    }
-}
-
-/// The error one explanation becomes, or `None` to keep the loader's own.
-fn explanation_error(
-    module_name: &str,
-    explanation: LoadFailureExplanation,
-) -> Option<LibraryError> {
-    match explanation {
-        LoadFailureExplanation::MissingImport(unresolved) => Some(LibraryError::MissingImport {
-            subject: module_name.to_string(),
-            dll: unresolved.dll,
-            symbol: unresolved.symbol,
-            path: unresolved.path.display().to_string(),
-        }),
-        LoadFailureExplanation::EngineDylibMismatch {
-            host_engine,
-            module_engine,
-        } => Some(LibraryError::EngineDylibMismatch {
-            subject: module_name.to_string(),
-            host_engine: host_engine.display().to_string(),
-            module_engine: module_engine.display().to_string(),
-        }),
-        LoadFailureExplanation::Unknown => None,
-    }
-}
-
-/// The first import of `artifact` that a candidate copy of its library does
-/// not export.
-///
-/// Two kinds of evidence answer, because the two image formats record
-/// different things.
-///
-/// A PE import table attributes every symbol to the DLL it comes from, so the
-/// first step reads those pairs straight out of it. An ELF image does not
-/// attribute: an undefined symbol is resolved by searching `DT_NEEDED` in
-/// order, so the table says which names are needed, never which library
-/// defines them. The second step turns the question around for the engine
-/// dylibs the artifact names - a symbol this build of the dylib exports, the
-/// host's copy does not, and the artifact needs, is one that cannot resolve
-/// against the copy the process mapped.
-///
-/// The candidates are the copies the loader would consider: the host's own
-/// directory (a library the process already mapped wins by name), the
-/// directory holding the loaded module, and the staged hot directory that the
-/// module builds write. A library whose copies are all missing from disk is
-/// skipped, because then only the loader's own message can explain the
-/// failure.
-fn first_unresolved_import(artifact: &Path, workspace_root: &Path) -> Option<UnresolvedImport> {
-    let inspection = crate::native_binary::inspect(artifact)?;
-
-    // Step 1: An import table that names the library each symbol comes from.
-    for import in &inspection.imports {
-        if import.symbols.is_empty() {
-            continue;
-        }
-        let candidates = import_candidate_copies(&import.library, artifact, workspace_root);
-        for candidate in candidates {
-            if !candidate.is_file() {
-                continue;
-            }
-            let Some(candidate_symbols) = exported_symbols(&candidate) else {
-                continue;
-            };
-            let missing_symbol = import
-                .symbols
-                .iter()
-                .find(|symbol| !candidate_symbols.contains(*symbol));
-            if let Some(symbol) = missing_symbol {
-                return Some(UnresolvedImport {
-                    dll: import.library.clone(),
-                    symbol: symbol.clone(),
-                    path: candidate,
-                });
-            }
-        }
-    }
-
-    // Step 2: No attribution in the image, so compare its two builds directly.
-    for stem in ENGINE_DYLIB_STEMS {
-        let library_name = engine_dylib_file_name(stem);
-        if !inspection
-            .libraries
-            .iter()
-            .any(|library| library.eq_ignore_ascii_case(&library_name))
-        {
-            continue;
-        }
-        let Some(module_engine) = module_world_engine_dylib(workspace_root, stem) else {
-            continue;
-        };
-        let Some(module_symbols) = exported_symbols(&module_engine) else {
-            continue;
-        };
-        for candidate in import_candidate_copies(&library_name, artifact, workspace_root) {
-            if !candidate.is_file() {
-                continue;
-            }
-            let Some(candidate_symbols) = exported_symbols(&candidate) else {
-                continue;
-            };
-            let missing_symbol = inspection.required_symbols.iter().find(|symbol| {
-                module_symbols.contains(*symbol) && !candidate_symbols.contains(*symbol)
-            });
-            if let Some(symbol) = missing_symbol {
-                return Some(UnresolvedImport {
-                    dll: library_name.clone(),
-                    symbol: symbol.clone(),
-                    path: candidate,
-                });
-            }
-        }
-    }
-
-    None
-}
-
-/// The symbol names `path` exports, or `None` when it cannot be read.
-fn exported_symbols(path: &Path) -> Option<HashSet<String>> {
-    let inspection = crate::native_binary::inspect(path)?;
-    Some(inspection.exported_symbols.into_iter().collect())
-}
-
-/// The copies of an imported library the loader would consider, in its own
-/// order: a copy the process already maps (the host's engines), one beside
-/// the loaded module, one in the staged hot directory.
-fn import_candidate_copies(dll: &str, artifact: &Path, workspace_root: &Path) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    candidates.push(
-        workspace_root
-            .join(crate::config::host_target_directory())
-            .join(dll),
-    );
-    if let Some(artifact_directory) = artifact.parent() {
-        candidates.push(artifact_directory.join(dll));
-    }
-    candidates.push(
-        workspace_root
-            .join(crate::build_runner::PROJECT_HOT_OUTPUT_SUBDIRECTORY)
-            .join(dll),
-    );
-    candidates
-}
-
-/// The mismatch pair for `unresolved`'s engine dylib, when the import names
-/// one and its module-world copy differs from the host's.
-fn unresolved_engine_mismatch(
-    unresolved: &UnresolvedImport,
-    workspace_root: &Path,
-) -> Option<(PathBuf, PathBuf)> {
-    let stem = engine_dylib_stem(&unresolved.dll)?;
-    let module_engine = module_world_engine_dylib(workspace_root, stem)?;
-    let host_engine = workspace_root
-        .join(crate::config::host_target_directory())
-        .join(engine_dylib_file_name(stem));
-    let copies_match = host_engine.is_file() && files_equal(&module_engine, &host_engine);
-    (!copies_match).then_some((host_engine, module_engine))
-}
-
-/// Explains a load failure with the best evidence available.
-///
-/// The module's own import and export tables are read first. A symbol that no
-/// candidate copy of its library exports is a concrete answer that names both
-/// the library and the symbol, where the loader only said "procedure could not
-/// be found" (Windows) or `undefined symbol: <name>` (Linux). The engine-dylib
-/// explanation is used only for the cases it truly covers: the unresolved
-/// import belongs to the mismatching dylib, or nothing else explains the
-/// failure.
-fn diagnose_load_failure(
-    error: LibraryError,
-    artifact: &Path,
-    workspace_root: &Path,
-    module_name: &str,
-) -> LibraryError {
-    // Only a load failure needs explaining. A missing export or a failed copy
-    // has already said something specific and true.
-    if !matches!(error, LibraryError::LoadFailed { .. }) {
-        return error;
-    }
-    let unresolved = first_unresolved_import(artifact, workspace_root);
-    let unresolved_mismatch = unresolved
-        .as_ref()
-        .and_then(|unresolved| unresolved_engine_mismatch(unresolved, workspace_root));
-    let fallback_mismatch = first_engine_dylib_mismatch(workspace_root);
-    let explanation = choose_explanation(unresolved, unresolved_mismatch, fallback_mismatch);
-    match &explanation {
-        LoadFailureExplanation::MissingImport(unresolved) => {
-            warn!(
-                target: telemetry_target::HOT_RELOAD,
-                module = module_name,
-                dll = unresolved.dll.as_str(),
-                symbol = unresolved.symbol.as_str(),
-                path = %unresolved.path.display(),
-                "load failed: the module imports a symbol the copy of its DLL does not export"
-            );
-        }
-        LoadFailureExplanation::EngineDylibMismatch { .. } => {
-            // Differing bytes are not proof. Two builds of one graph can still
-            // differ, and then only the loader's own message says why. That
-            // message is logged here because the returned error replaces it.
-            warn!(
-                target: telemetry_target::HOT_RELOAD,
-                module = module_name,
-                error = %error,
-                "load failed while the engine dylibs differ; the loader reported this"
-            );
-        }
-        LoadFailureExplanation::Unknown => {}
-    }
-    explanation_error(module_name, explanation).unwrap_or(error)
-}
-
-/// Copies the module-world engine dylibs into `generation_directory`, so a
-/// module loaded from there finds them next to itself instead of using the
-/// host's copies.
-///
-/// Only called where [`engine_dylib_staging_steers_the_loader`] says a copy
-/// beside the module can win; elsewhere the copies would never be consulted.
-fn stage_module_engine_dylib(workspace_root: &Path, generation_directory: &Path) {
-    if std::fs::create_dir_all(generation_directory).is_err() {
-        return;
-    }
-    for stem in ENGINE_DYLIB_STEMS {
-        let Some(engine_library_source) = module_world_engine_dylib(workspace_root, stem) else {
-            continue;
-        };
-        let _ = std::fs::copy(
-            &engine_library_source,
-            generation_directory.join(engine_dylib_file_name(stem)),
-        );
-
-        // The build stages the engine dylib in `target/hot`, but its PDB stays
-        // in the private module artifact directory beside the other
-        // host-spawned outputs. Keep the engine's symbols beside the dylib that
-        // was copied here too.
-        let direct_symbol_source = engine_library_source.with_extension("pdb");
-        let artifact_symbol_source = workspace_root
-            .join(crate::config::module_build_artifact_directory())
-            .join(format!("{stem}.pdb"));
-        let symbol_source = if direct_symbol_source.is_file() {
-            direct_symbol_source
-        } else {
-            artifact_symbol_source
-        };
-        if symbol_source.is_file() {
-            let symbol_target = generation_directory.join(format!("{stem}.pdb"));
-            let _ = std::fs::hard_link(&symbol_source, &symbol_target)
-                .or_else(|_| std::fs::copy(symbol_source, symbol_target).map(|_| ()));
-        }
-    }
-}
-
-/// Locates the engine dylib `stem` that the module build produced: the staged
-/// hot-load copy when a build has run, otherwise the one still in the private
-/// build directory.
-fn module_world_engine_dylib(workspace_root: &Path, stem: &str) -> Option<PathBuf> {
-    let file_name = engine_dylib_file_name(stem);
-    let staged_library_path = workspace_root
-        .join(crate::build_runner::PROJECT_HOT_OUTPUT_SUBDIRECTORY)
-        .join(&file_name);
-    if staged_library_path.is_file() {
-        return Some(staged_library_path);
-    }
-    let built_library_path = workspace_root
-        .join(crate::config::module_build_artifact_directory())
-        .join(&file_name);
-    built_library_path.is_file().then_some(built_library_path)
-}
-
-/// The engine dylibs this process already has mapped.
-///
-/// The executable names some in its own `DT_NEEDED`, and those name others, so
-/// the set is walked through the host's build tree rather than read off one
-/// table. Only engine dylibs are followed: nothing else can be preloaded here,
-/// and stopping at them keeps the walk to a handful of files.
-#[cfg(not(windows))]
-fn mapped_engine_dylibs(workspace_root: &Path) -> HashSet<&'static str> {
-    let host_directory = workspace_root.join(crate::config::host_target_directory());
-    let mut mapped = HashSet::new();
-    let mut pending: Vec<String> = std::env::current_exe()
-        .ok()
-        .and_then(|executable| crate::native_binary::needed_libraries(&executable))
-        .unwrap_or_default();
-    while let Some(library_name) = pending.pop() {
-        let Some(stem) = engine_dylib_stem(&library_name) else {
-            continue;
-        };
-        if !mapped.insert(stem) {
-            continue;
-        }
-        // An engine dylib names the ones below it, which were mapped with it.
-        if let Some(libraries) =
-            crate::native_binary::needed_libraries(&host_directory.join(&library_name))
-        {
-            pending.extend(libraries);
-        }
-    }
-    mapped
-}
-
-/// Loads the module-world engine dylibs the host binary does not link.
-///
-/// A module's `DT_NEEDED` reaches every engine dylib it was linked against,
-/// while the host binary links only the ones its own frontend needs: a project
-/// that draws its own egui names `pill_project_ui`, which the editor never
-/// links. That dylib is in no link map at all, so the loader would search the
-/// host's target directory for it, where cargo never wrote a copy - the module
-/// build is the only thing that produces one.
-///
-/// Loading the module build's copy here, by path and with `RTLD_GLOBAL`, puts it
-/// in the scope the module's entry is resolved against. A Rust cdylib carries a
-/// `DT_SONAME` equal to its file name, which is what makes the name match.
-///
-/// Only the stems `module` itself names are tried. A host that links none of
-/// them - the renderer host maps no UI dylib - would otherwise pull the whole
-/// module-world set into its process for a module that needs none of it, and a
-/// second copy of `pill_ui_frame` is exactly what the one-instance rule in
-/// [`ENGINE_DYLIB_STEMS`] forbids.
-///
-/// Best effort: a copy that cannot be loaded is logged and left to the
-/// diagnosis, which names the two builds it compared.
-#[cfg(not(windows))]
-fn preload_unmapped_engine_dylibs(workspace_root: &Path, module: &Path) {
-    // Step 1: The stems this module asks for. An image that cannot be read
-    // leaves the whole set to be tried, because a load that is about to fail
-    // for a missing engine dylib must not fail for a missing preload as well.
-    let needed = crate::native_binary::needed_libraries(module);
-    let named = |stem: &str| match &needed {
-        Some(libraries) => libraries
-            .iter()
-            .any(|library| engine_dylib_stem(library) == Some(stem)),
-        None => true,
-    };
-
-    // Step 2: The stems still worth trying. `attempted` is updated here, under
-    // the lock, so a stem is tried once per process however many modules name
-    // it, and a failure cannot turn into a warning on every reload. A poisoned
-    // lock means an earlier preload panicked; its table is still the best
-    // record there is, so it is taken back rather than abandoned.
-    let wanted = {
-        let mut table = match PRELOADED_ENGINE_DYLIBS.get_or_init(Default::default).lock() {
-            Ok(table) => table,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mapped = mapped_engine_dylibs(workspace_root);
-        let mut wanted = Vec::new();
-        for stem in ENGINE_DYLIB_STEMS {
-            if mapped.contains(stem) || !named(stem) {
-                continue;
-            }
-            if table.attempted.insert(stem) {
-                wanted.push(stem);
-            }
-        }
-        wanted
-    };
-
-    // Step 3: Load each one. The lock is released first: a mapping can run
-    // static initializers, and none of them may block on this table.
-    let mut preloaded = Vec::new();
-    for stem in wanted {
-        let Some(module_engine) = module_world_engine_dylib(workspace_root, stem) else {
-            continue;
-        };
-        // SAFETY: `module_engine` is a dylib this workspace's module build
-        // just wrote, opened by absolute path. `RTLD_NOW` resolves its own
-        // imports eagerly, and `RTLD_GLOBAL` puts it in the scope a later
-        // module's `DT_NEEDED` entry is resolved against. The handle is kept
-        // in [`PRELOADED_ENGINE_DYLIBS`], so it outlives every module that
-        // resolves against it.
-        let loaded = unsafe {
-            unix_loader::Library::open(
-                Some(module_engine.as_os_str()),
-                unix_loader::RTLD_GLOBAL | unix_loader::RTLD_NOW,
-            )
-        };
-        match loaded {
-            Ok(library) => {
-                debug!(
-                    target: telemetry_target::HOT_RELOAD,
-                    stem,
-                    path = %module_engine.display(),
-                    "preloaded an engine dylib this host does not link"
-                );
-                preloaded.push(Library::from(library));
-            }
-            Err(error) => warn!(
-                target: telemetry_target::HOT_RELOAD,
-                stem,
-                path = %module_engine.display(),
-                %error,
-                "an engine dylib this host does not link could not be preloaded"
-            ),
-        }
-    }
-
-    // Step 4: Own the handles for the life of the process.
-    if preloaded.is_empty() {
-        return;
-    }
-    let mut table = match PRELOADED_ENGINE_DYLIBS.get_or_init(Default::default).lock() {
-        Ok(table) => table,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    table.libraries.append(&mut preloaded);
-}
-
-/// Byte equality for two native library files.
-///
-/// The length is checked first, because both files are multi-megabyte engine
-/// dylibs compared on every failed `load_copy`, and a length mismatch already
-/// proves inequality. Everything else goes through
-/// [`files_equal_streaming`].
-///
-/// Timestamps cannot decide: a copied file keeps or renews its timestamp while
-/// staying byte-identical, and two files can share one while differing. The
-/// answer decides whether a module shares the host's engine instance or gets
-/// its own staged copy. A wrong "different" would map `pill_core` twice
-/// and break the one-instance contract the engine's raw pointers rely on, so
-/// only exact bytes may answer "equal".
-fn files_equal(left: &Path, right: &Path) -> bool {
-    if let (Ok(left_metadata), Ok(right_metadata)) =
-        (std::fs::metadata(left), std::fs::metadata(right))
-    {
-        if left_metadata.len() != right_metadata.len() {
-            return false;
-        }
-    }
-    // Metadata that cannot be read is not an answer, so fall through instead
-    // of reporting "different": the streaming compare still answers, even for
-    // a file that is locked against writing.
-    files_equal_streaming(left, right)
-}
-
-/// Exact byte compare of two files through two reused buffers.
-///
-/// The fallback for [`files_equal`] once metadata has not already answered;
-/// exits on the first differing chunk, so a differing pair costs one 64 KiB
-/// read per side instead of a whole-file read on each.
-fn files_equal_streaming(left: &Path, right: &Path) -> bool {
-    use std::io::Read;
-
-    let (Ok(mut left_file), Ok(mut right_file)) =
-        (std::fs::File::open(left), std::fs::File::open(right))
-    else {
-        return false;
-    };
-    let mut left_buffer = vec![0u8; 64 * 1024];
-    let mut right_buffer = vec![0u8; 64 * 1024];
-    loop {
-        let left_read = match left_file.read(&mut left_buffer) {
-            Ok(read) => read,
-            Err(_) => return false,
-        };
-        let right_read = match right_file.read(&mut right_buffer) {
-            Ok(read) => read,
-            Err(_) => return false,
-        };
-        if left_read != right_read {
-            return false;
-        }
-        if left_read == 0 {
-            return true;
-        }
-        if left_buffer[..left_read] != right_buffer[..right_read] {
-            return false;
-        }
-    }
-}
-
-// =============================================================================
-// Types + Impls
-// =============================================================================
 
 /// Signature of the required registration entry point.
 ///
@@ -870,10 +299,10 @@ type CopyFieldAccessorsFn = unsafe extern "C" fn(*mut PillFieldAccessorDescripto
 
 /// Owns one loaded native library, either the project or an extension.
 ///
-/// Export symbols are resolved once during loading and stored as raw function
-/// pointers. The pointers stay valid for as long as the `library` field keeps
-/// the module mapped, so frame-loop calls never perform a dynamic lookup or
-/// panic on a missing optional export.
+/// The exports every artifact may have are resolved once during loading and
+/// stored as raw function pointers. The pointers stay valid for as long as the
+/// `library` field keeps the module mapped, so frame-loop calls never perform a
+/// dynamic lookup or panic on a missing optional export.
 pub(crate) struct NativeLibrary {
     /// Loaded module handle; keeps the native library mapped in memory.
     library: Option<Library>,
@@ -888,8 +317,8 @@ pub(crate) struct NativeLibrary {
     module_init: ModuleInitFn,
     /// Optional registration-only entry point, resolved once at load time.
     ///
-    /// `None` means the artifact predates the split and must be called through
-    /// `pill_module_init` on every generation.
+    /// `None` means the artifact exports only `pill_module_init`, which must be
+    /// called on every generation.
     module_register: Option<ModuleInitFn>,
     /// ABI revision the module reports, when it exports one.
     abi_version: Option<u32>,
@@ -908,47 +337,6 @@ pub(crate) struct NativeLibrary {
     copy_field_accessors: Option<CopyFieldAccessorsFn>,
 }
 
-/// A copied artifact path that deletes itself if the load never takes it over.
-///
-/// `load_copy` writes the copy before the library exists, so without the guard
-/// a rejected load leaves the file behind for the life of the process: the
-/// `Drop` that removes it lives on `NativeLibrary`, which the failure path
-/// never constructs. The guard owns the path from the moment the copy succeeds
-/// and is disarmed only once the library owns the file.
-struct TemporaryCopy {
-    /// The copied file, or `None` once the library has taken it over.
-    path: Option<PathBuf>,
-}
-
-impl TemporaryCopy {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    /// The copied file, which the guard still owns.
-    ///
-    /// # Panics
-    ///
-    /// Panics once the guard has handed the file to the library.
-    fn path(&self) -> &Path {
-        self.path.as_deref().expect("the copy is disarmed")
-    }
-
-    /// Hand the file to the library that just mapped it.
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TemporaryCopy {
-    fn drop(&mut self) {
-        let Some(path) = self.path.take() else {
-            return;
-        };
-        remove_temporary_file(&path);
-    }
-}
-
 impl NativeLibrary {
     /// Copy and load the built shared library from a unique temporary path.
     ///
@@ -962,17 +350,17 @@ impl NativeLibrary {
     /// [`LibraryError::MissingImport`] or [`LibraryError::EngineDylibMismatch`]
     /// when the gathered evidence supports one of those answers.
     pub(crate) fn load_copy(
-        build_output: &Path,
+        build_output_path: &Path,
         workspace_root: &Path,
         module_name: &str,
     ) -> Result<Self, LibraryError> {
         // Step 1: Prepare this process's temporary directory and a unique
         // target path. Scoping the directory per process id keeps concurrent
         // host instances from touching each other's copies.
-        let temporary_directory = process_temporary_directory(workspace_root);
-        std::fs::create_dir_all(&temporary_directory).map_err(|source| {
+        let process_directory = process_temporary_directory(workspace_root);
+        std::fs::create_dir_all(&process_directory).map_err(|source| {
             LibraryError::TemporaryDirectory {
-                directory: temporary_directory.display().to_string(),
+                directory: process_directory.display().to_string(),
                 source,
             }
         })?;
@@ -996,7 +384,7 @@ impl NativeLibrary {
         // each reloading on its own schedule, never collide inside one process
         // directory.
         let generation_directory =
-            temporary_directory.join(format!("{module_name}_{timestamp_nanos}_{copy_counter}"));
+            process_directory.join(format!("{module_name}_{timestamp_nanos}_{copy_counter}"));
         std::fs::create_dir_all(&generation_directory).map_err(|source| {
             LibraryError::TemporaryDirectory {
                 directory: generation_directory.display().to_string(),
@@ -1005,13 +393,13 @@ impl NativeLibrary {
         })?;
         // Keeping the build output's own file name lets the PDB beside it keep
         // the name the image records, which is what makes the lookup work.
-        let temporary_name = build_output
+        let copy_file_name = build_output_path
             .file_name()
             .map(std::ffi::OsStr::to_os_string)
             .unwrap_or_else(|| {
                 std::ffi::OsString::from(format!("module{}", std::env::consts::DLL_SUFFIX))
             });
-        let temporary_path = generation_directory.join(temporary_name);
+        let copy_path = generation_directory.join(copy_file_name);
 
         // Step 2: Give this generation its own handle on the built library.
         // A hard link is preferred. Both paths are under the workspace root, so
@@ -1020,11 +408,11 @@ impl NativeLibrary {
         // generation's file intact. A fresh copy would pay the platform's
         // first-access scan again on every load. A cross-volume workspace
         // falls back to that copy.
-        let copy_staging_result = std::fs::hard_link(build_output, &temporary_path)
-            .or_else(|_| std::fs::copy(build_output, &temporary_path).map(|_| ()));
+        let copy_staging_result = std::fs::hard_link(build_output_path, &copy_path)
+            .or_else(|_| std::fs::copy(build_output_path, &copy_path).map(|_| ()));
         copy_staging_result.map_err(|source| LibraryError::CopyFailed {
-            source_path: build_output.display().to_string(),
-            target_path: temporary_path.display().to_string(),
+            source_path: build_output_path.display().to_string(),
+            target_path: copy_path.display().to_string(),
             source,
         })?;
         // Step 2a: Put the module's debug symbols beside the copy.
@@ -1043,7 +431,7 @@ impl NativeLibrary {
         // This is best effort by design. A build without debug info has no
         // PDB, and a link that cannot be made costs symbols but not the
         // module, so nothing here may fail the load.
-        let direct_symbol_source = build_output.with_extension("pdb");
+        let direct_symbol_source = build_output_path.with_extension("pdb");
         let artifact_symbol_source = workspace_root
             .join(crate::config::module_build_artifact_directory())
             .join(
@@ -1083,10 +471,10 @@ impl NativeLibrary {
 
         // From here the copy exists, and every path that does not hand it to a
         // `NativeLibrary` must delete it again; the guard owns that duty.
-        let mut temporary_copy = TemporaryCopy::new(temporary_path);
+        let mut copy_guard = TemporaryCopy::new(copy_path);
         debug!(
             target: telemetry_target::HOT_RELOAD,
-            path = %temporary_copy.path().display(),
+            path = %copy_guard.path().display(),
             "copied project DLL"
         );
 
@@ -1104,24 +492,24 @@ impl NativeLibrary {
         // Staging is best effort, not a guarantee. If it does not help, the
         // load fails in Step 3 and the diagnosis names the engine mismatch.
         // Only the Windows loader can be pointed at the directory a library
-        // was loaded from, and even there an already-mapped library of the
-        // same name wins, so the staging below is a long shot by design - see
-        // [`engine_dylib_staging_steers_the_loader`].
+        // was loaded from, and even there a library of the same name that the
+        // process already mapped is used instead, so the staging below often
+        // cannot help - see [`engine_dylib_staging_can_steer_the_loader`].
         //
         // The copies go beside the library, in this generation's own
         // directory, because the altered search path starts at the directory
-        // of the library being loaded. A copy anywhere else is never
-        // consulted, and a stem the host process has not mapped (the editor
-        // crates in a renderer host) has no other place to be found.
+        // of the library being loaded. A copy anywhere else is never read, and
+        // a stem the host process has not mapped (the editor crates in a
+        // renderer host) has no other place to be found.
         //
-        // On the other platforms the copies could not be consulted at all, so
-        // none are made: the load uses the host's instances, and a mismatch
-        // that keeps a symbol from resolving is reported with both builds
-        // named instead of failing silently inside the loader.
-        let isolated_engine = engine_dylib_staging_steers_the_loader()
+        // On the other platforms the copies could not be read at all, so none
+        // are made: the load uses the host's instances, and a mismatch that
+        // keeps a symbol from resolving is reported with both builds named
+        // instead of failing silently inside the loader.
+        let needs_isolated_engine = engine_dylib_staging_can_steer_the_loader()
             && engine_dylib_needs_isolation(workspace_root);
-        if isolated_engine {
-            stage_module_engine_dylib(workspace_root, &generation_directory);
+        if needs_isolated_engine {
+            stage_module_engine_dylibs(workspace_root, &generation_directory);
         }
 
         // Step 2c: an engine dylib the host binary does not link is in no link
@@ -1129,25 +517,25 @@ impl NativeLibrary {
         // directory, where cargo never put a copy. Load the module build's
         // copy first, which registers it under the SONAME the module names.
         #[cfg(not(windows))]
-        preload_unmapped_engine_dylibs(workspace_root, temporary_copy.path());
+        preload_unmapped_engine_dylibs(workspace_root, copy_guard.path());
 
         // Step 3: Load the copy and validate its required exports.
-        let load_started = Instant::now();
-        // SAFETY: `Self::load` requires `path` to name a valid native library
-        // whose `pill_module_init` export uses the expected C ABI. The path is
-        // this function's copy of the build output, staged in step 2, so it is
-        // the module the build produced. A file that is not a loadable library
-        // only makes `load` return `LoadFailed`, because the mapping and the
-        // required export are both checked there.
+        let load_started_at = Instant::now();
+        // SAFETY: `Self::load` requires `module_path` to name a valid native
+        // library whose `pill_module_init` export uses the expected C ABI. The
+        // path is this function's copy of the build output, staged in step 2,
+        // so it is the module the build produced. A file that is not a loadable
+        // library only makes `load` return `LoadFailed`, because the mapping
+        // and the required export are both checked there.
         let native_library =
-            unsafe { Self::load(temporary_copy.path(), module_name, isolated_engine) }
+            unsafe { Self::load(copy_guard.path(), module_name, needs_isolated_engine) }
                 .inspect_err(|_| {
                     // The staged engine dylibs go with the copy when this attempt asked
                     // for isolation. A dylib a live library maps cannot be deleted on
                     // Windows, so a removal failure is ignored: another module may
                     // already be using it, and the next attempt stages a fresh copy
                     // either way.
-                    if isolated_engine {
+                    if needs_isolated_engine {
                         for stem in ENGINE_DYLIB_STEMS {
                             let _ = std::fs::remove_file(
                                 generation_directory.join(engine_dylib_file_name(stem)),
@@ -1156,10 +544,13 @@ impl NativeLibrary {
                     }
                 })
                 .map_err(|error| {
-                    diagnose_load_failure(error, temporary_copy.path(), workspace_root, module_name)
+                    diagnose_load_failure(error, copy_guard.path(), workspace_root, module_name)
                 })?;
-        temporary_copy.disarm();
-        analytics::record_load(module_name, load_started.elapsed().as_secs_f64() * 1000.0);
+        copy_guard.disarm();
+        analytics::record_load(
+            module_name,
+            load_started_at.elapsed().as_secs_f64() * 1000.0,
+        );
         info!(
             target: telemetry_target::HOT_RELOAD,
             module = module_name,
@@ -1300,13 +691,10 @@ impl NativeLibrary {
     /// The list is empty when the artifact was built before these exports or
     /// declares no heap fields. An operation whose trampoline the artifact does
     /// not export is reported as `None`. A descriptor whose operations all
-    /// failed is skipped, so the host never publishes a row that cannot be
+    /// failed is skipped, so the host never hands out a row that cannot be
     /// called. Checking which operations a mirror really needs is left to the
     /// codegen, which knows the field's kind.
     pub(crate) fn field_accessors(&self) -> Vec<ResolvedFieldAccessor> {
-        let Some(library) = self.library.as_ref() else {
-            return Vec::new();
-        };
         let descriptors = self.fetch_descriptors(
             PillFieldAccessorDescriptor {
                 type_name: "",
@@ -1324,27 +712,23 @@ impl NativeLibrary {
             self.copy_field_accessors,
         );
 
-        let resolve_optional = |symbol: &str| -> Option<usize> {
+        let resolve_optional_address = |symbol: &str| -> Option<usize> {
             if symbol.is_empty() {
                 return None;
             }
-            // SAFETY: `library.get` looks the exported trampoline up by name,
-            // and the symbol is read as its address, never called through this
-            // handle. The module stays mapped because `library` is borrowed
-            // from this `NativeLibrary`.
-            unsafe { library.get::<usize>(symbol.as_bytes()) }
-                .ok()
-                .map(|symbol| *symbol)
+            // SAFETY: the symbol is a trampoline the codegen exports, read as
+            // its address and never called through this handle.
+            unsafe { self.resolve_export::<usize>(symbol.as_bytes()) }
         };
 
         let mut resolved_accessors: Vec<ResolvedFieldAccessor> = Vec::new();
         for descriptor in descriptors {
-            let view_address = resolve_optional(descriptor.view_symbol);
-            let resize_address = resolve_optional(descriptor.resize_symbol);
-            let set_address = resolve_optional(descriptor.set_symbol);
-            let item_address = resolve_optional(descriptor.item_symbol);
-            let set_item_address = resolve_optional(descriptor.set_item_symbol);
-            let push_address = resolve_optional(descriptor.push_symbol);
+            let view_address = resolve_optional_address(descriptor.view_symbol);
+            let resize_address = resolve_optional_address(descriptor.resize_symbol);
+            let set_address = resolve_optional_address(descriptor.set_symbol);
+            let item_address = resolve_optional_address(descriptor.item_symbol);
+            let set_item_address = resolve_optional_address(descriptor.set_item_symbol);
+            let push_address = resolve_optional_address(descriptor.push_symbol);
             // Every operation failed, so there is nothing to call: skip the
             // descriptor instead of handing out a row of empty addresses.
             let callable = view_address.is_some()
@@ -1372,21 +756,22 @@ impl NativeLibrary {
         resolved_accessors
     }
 
-    /// Loads the staged module at `path` and resolves its required exports.
+    /// Loads the staged module at `module_path` and resolves its required
+    /// exports.
     ///
     /// The copy stays on disk: the module image is never unmapped, so the file
     /// behind it cannot be deleted (see the `Drop` impl). `module_name` labels
-    /// the artifact in errors. `isolated_engine` records whether the module
-    /// loads against engine dylibs staged beside it.
+    /// the artifact in errors. `needs_isolated_engine` records whether the
+    /// module loads against engine dylibs staged beside it.
     ///
     /// # Safety
     ///
-    /// `path` must point to a valid native library whose `pill_module_init`
-    /// export uses the expected C ABI.
+    /// `module_path` must point to a valid native library whose
+    /// `pill_module_init` export uses the expected C ABI.
     unsafe fn load(
-        path: &Path,
+        module_path: &Path,
         module_name: &str,
-        isolated_engine: bool,
+        needs_isolated_engine: bool,
     ) -> Result<Self, LibraryError> {
         // Step 1: Open the native library and map it into this process.
         //
@@ -1394,19 +779,20 @@ impl NativeLibrary {
         // artifact's constructors, which append its declarations to the
         // process-wide collections, and the entry point must stop before them.
         let declaration_baseline = pill_engine::declarations::DeclarationBaseline::current();
-        // SAFETY: The `# Safety` contract of `load` guarantees `path` names a
-        // valid native library. Mapping runs the module's constructors, and the
-        // handle that comes back keeps the module mapped; it is stored in the
-        // returned `NativeLibrary`, so it lives as long as the module does.
-        let library = if isolated_engine {
+        // SAFETY: The `# Safety` contract of `load` guarantees `module_path`
+        // names a valid native library. Mapping runs the module's constructors,
+        // and the handle that comes back keeps the module mapped; it is stored
+        // in the returned `NativeLibrary`, so it lives as long as the module
+        // does.
+        let library = if needs_isolated_engine {
             // The module was compiled against an engine dylib that differs from
             // the host's; load with the module's own directory first in the
             // dependency search order so it resolves the copy staged beside it.
             #[cfg(windows)]
             {
-                // SAFETY: `path` is this process's own staged copy, written
-                // just before this load, and the matching engine dylibs are
-                // staged into the same directory whenever the host isolated
+                // SAFETY: `module_path` is this process's own staged copy,
+                // written just before this load, and the matching engine dylibs
+                // are staged into the same directory whenever the host isolated
                 // this module. The altered search path therefore starts in a
                 // directory this process controls.
                 unsafe {
@@ -1415,11 +801,11 @@ impl NativeLibrary {
                     // safe wrapper around it, and `From` performs that wrap.
                     Library::from(
                         windows_loader::Library::load_with_flags(
-                            path,
+                            module_path,
                             LOAD_WITH_ALTERED_SEARCH_PATH,
                         )
                         .map_err(|source| LibraryError::LoadFailed {
-                            path: path.display().to_string(),
+                            path: module_path.display().to_string(),
                             source: Box::new(source),
                         })?,
                     )
@@ -1431,24 +817,25 @@ impl NativeLibrary {
             // platform's own search rules.
             #[cfg(not(windows))]
             {
-                // SAFETY: the `# Safety` contract of `load` requires `path` to
-                // name a valid native module on disk, and the default load maps
-                // it without changing how its dependencies are found.
+                // SAFETY: the `# Safety` contract of `load` requires
+                // `module_path` to name a valid native module on disk, and the
+                // default load maps it without changing how its dependencies
+                // are found.
                 unsafe {
-                    Library::new(path).map_err(|source| LibraryError::LoadFailed {
-                        path: path.display().to_string(),
+                    Library::new(module_path).map_err(|source| LibraryError::LoadFailed {
+                        path: module_path.display().to_string(),
                         source: Box::new(source),
                     })?
                 }
             }
         } else {
-            // SAFETY: the `# Safety` contract of `load` requires `path` to name
-            // a valid native module on disk, and this module was built against
-            // the engine dylibs the host already has mapped, so the default
-            // search finds those single shared instances.
+            // SAFETY: the `# Safety` contract of `load` requires `module_path`
+            // to name a valid native module on disk, and this module was built
+            // against the engine dylibs the host already has mapped, so the
+            // default search finds those single shared instances.
             unsafe {
-                Library::new(path).map_err(|source| LibraryError::LoadFailed {
-                    path: path.display().to_string(),
+                Library::new(module_path).map_err(|source| LibraryError::LoadFailed {
+                    path: module_path.display().to_string(),
                     source: Box::new(source),
                 })?
             }
@@ -1475,8 +862,8 @@ impl NativeLibrary {
 
         // Step 2b: Resolve the optional `pill_module_register` export. Its
         // presence is what lets a later generation re-register without running
-        // the artifact's one-time `init`; an artifact without it keeps the one
-        // entry point it always had.
+        // the artifact's one-time `init`; an artifact without it is registered
+        // through `pill_module_init` alone.
         // SAFETY: the same contract as `pill_module_init` - the signature is
         // the module ABI's, and the handle keeps the image mapped.
         let module_register = unsafe {
@@ -1575,16 +962,16 @@ impl NativeLibrary {
     /// Returns `None` when it does not: the caller then has to use
     /// [`Self::call_init`] and accept that the artifact's one-time work runs
     /// again.
-    pub(crate) fn call_register(&self, api: &EngineApi) -> Option<u32> {
+    pub(crate) fn call_register(&self, engine_api: &EngineApi) -> Option<u32> {
         let module_register = self.module_register?;
         // SAFETY: the export was found at load time and is held with this C ABI
         // signature, which is the signature the module ABI contract defines for
         // it. The `library` field keeps the module mapped for as long as this
-        // `NativeLibrary` lives, and `api` is only borrowed for the duration of
-        // the call.
+        // `NativeLibrary` lives, and `engine_api` is only borrowed for the
+        // duration of the call.
         Some(pill_engine::declarations::with_declaration_baseline(
             self.declaration_baseline,
-            || unsafe { module_register(api as *const EngineApi) },
+            || unsafe { module_register(engine_api as *const EngineApi) },
         ))
     }
 
@@ -1593,14 +980,14 @@ impl NativeLibrary {
     /// Returns the module's status code. Zero means registration succeeded.
     /// Any other value means the module failed to initialize, so the caller
     /// must keep the previous generation active.
-    pub(crate) fn call_init(&self, api: &EngineApi) -> u32 {
+    pub(crate) fn call_init(&self, engine_api: &EngineApi) -> u32 {
         // SAFETY: The init export was found at load time and is held with this
         // C ABI signature, which is the signature the module ABI contract
         // defines for it. The `library` field keeps the module mapped for as
-        // long as this `NativeLibrary` lives, and `api` is only borrowed for the
-        // duration of the call.
+        // long as this `NativeLibrary` lives, and `engine_api` is only borrowed
+        // for the duration of the call.
         pill_engine::declarations::with_declaration_baseline(self.declaration_baseline, || unsafe {
-            (self.module_init)(api as *const EngineApi)
+            (self.module_init)(engine_api as *const EngineApi)
         })
     }
 
@@ -1645,14 +1032,15 @@ impl NativeLibrary {
     ///
     /// `T` must be the export's exact function-pointer type. The pointer is
     /// valid only while this library stays mapped.
-    #[cfg_attr(not(feature = "rendering"), allow(dead_code))]
-    pub(crate) unsafe fn resolve_export<T: Copy>(&self, name: &[u8]) -> Option<T> {
+    pub(crate) unsafe fn resolve_export<T: Copy>(&self, export_name: &[u8]) -> Option<T> {
         let library = self.library.as_ref()?;
         // SAFETY: the caller states that `T` is the export's type. The copy of
         // the pointer that comes back stays valid while `library` keeps the
         // image mapped, which is the limit the caller's contract puts on its
         // use.
-        unsafe { library.get::<T>(name) }.ok().map(|symbol| *symbol)
+        unsafe { library.get::<T>(export_name) }
+            .ok()
+            .map(|symbol| *symbol)
     }
 
     /// Offers a replacement implementation to this artifact's copy of one
@@ -1670,36 +1058,37 @@ impl NativeLibrary {
     pub(crate) fn install_plain_function(
         &self,
         qualified_name: &str,
-        address: usize,
+        replacement_address: usize,
         signature: &str,
     ) -> Result<bool, String> {
-        let Some(library) = self.library.as_ref() else {
-            return Ok(false);
-        };
         // Looks the export up when it is needed instead of at load time. Only
         // an artifact whose crate opted into hot patching exports it, and a
         // patch is rare enough that the extra lookup costs nothing.
         //
-        // SAFETY: the symbol is looked up by the name the `#[pill_module]` and
-        // `#[pill_project]` macros generate, with the signature those macros
-        // define. The returned pointer stays valid because `library` keeps the
-        // module mapped for this `NativeLibrary`'s lifetime.
-        let install: Symbol<PlainFunctionInstallFn> =
-            match unsafe { library.get(PLAIN_FUNCTION_INSTALL_SYMBOL) } {
-                Ok(symbol) => symbol,
-                Err(_) => return Ok(false),
-            };
+        // SAFETY: the symbol is the one the `#[pill_module]` and
+        // `#[pill_project]` macros export, with the signature they define.
+        let Some(install_export) = (unsafe {
+            self.resolve_export::<PlainFunctionInstallFn>(PLAIN_FUNCTION_INSTALL_SYMBOL)
+        }) else {
+            return Ok(false);
+        };
 
-        let name = std::ffi::CString::new(qualified_name)
+        let function_name_c_string = std::ffi::CString::new(qualified_name)
             .map_err(|_| "the function path contains an interior NUL".to_string())?;
-        let signature_text = std::ffi::CString::new(signature)
+        let signature_c_string = std::ffi::CString::new(signature)
             .map_err(|_| "the signature contains an interior NUL".to_string())?;
 
         // SAFETY: both strings are NUL-terminated and live until the call
-        // returns, and `address` points into a patch image that the host never
-        // unloads.
-        let status = unsafe { install(name.as_ptr(), address, signature_text.as_ptr()) };
-        match status {
+        // returns, and `replacement_address` points into a patch image that the
+        // host never unloads.
+        let install_status = unsafe {
+            install_export(
+                function_name_c_string.as_ptr(),
+                replacement_address,
+                signature_c_string.as_ptr(),
+            )
+        };
+        match install_status {
             0 => Ok(true),
             1 => Ok(false),
             _ => Err(format!(
@@ -1712,49 +1101,55 @@ impl NativeLibrary {
     /// exception directory records, and how many it has in total, as
     /// `(known, total)`.
     ///
-    /// Only a function with a known length can be patched at its prologue, so
-    /// this turns a refusal into a diagnosis: it shows whether the one function
-    /// happens to be a leaf, or whether nothing in the artifact is reachable by
-    /// that route. Returns `None` when the artifact exports no such report.
+    /// A function can only be patched by overwriting its first instructions
+    /// when its length is known, so this explains a refusal: it shows whether
+    /// that one function happens to be a leaf, or whether no function in the
+    /// artifact can be patched that way. Returns `None` when the artifact
+    /// exports no such report.
     pub(crate) fn extent_coverage(&self) -> Option<(usize, usize)> {
-        let library = self.library.as_ref()?;
-        // SAFETY: the symbol is looked up by the name the ABI macros generate,
-        // with the signature they define, in a module this handle keeps mapped.
-        let coverage: Symbol<ExtentCoverageFn> =
-            unsafe { library.get(EXTENT_COVERAGE_SYMBOL) }.ok()?;
+        // SAFETY: the symbol is the one the ABI macros export, with the
+        // signature they define.
+        let coverage_export =
+            unsafe { self.resolve_export::<ExtentCoverageFn>(EXTENT_COVERAGE_SYMBOL) }?;
         // SAFETY: the export takes no arguments and only reads static tables.
-        let packed = unsafe { coverage() };
-        Some(((packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize))
+        let packed_counts = unsafe { coverage_export() };
+        Some((
+            (packed_counts >> 32) as usize,
+            (packed_counts & 0xFFFF_FFFF) as usize,
+        ))
     }
 
     /// Returns the address of any function in this artifact, with the
     /// declaration it was built with. Both come from the inventory the build
     /// script writes, not from an attribute.
     ///
-    /// The declaration is the compatibility check for the prologue route, and
-    /// the only chance to refuse a reshaped function: overwriting a function's
-    /// first bytes cannot check what it jumps to. An artifact whose inventory
-    /// holds no declaration reports `None`, and the check refuses that case
-    /// rather than treating it as nothing to verify.
+    /// The declaration is the compatibility check when a function is patched by
+    /// overwriting its first bytes, and the only chance to refuse a reshaped
+    /// function: that patch cannot check what the new code jumps to. An
+    /// artifact whose inventory holds no declaration reports `None`, and the
+    /// check refuses that case rather than treating it as nothing to verify.
     ///
     /// Returns `None` when the artifact exports no address resolver or has no
     /// entry for the name.
     pub(crate) fn function_address(&self, qualified_name: &str) -> Option<(usize, Option<String>)> {
-        let library = self.library.as_ref()?;
-        // SAFETY: the symbol is looked up by the name the ABI macros generate,
-        // with the signature they define. The pointer stays valid because
-        // `library` keeps the module mapped for this `NativeLibrary`'s lifetime.
-        let resolve: Symbol<FunctionAddressFn> =
-            unsafe { library.get(FUNCTION_ADDRESS_SYMBOL) }.ok()?;
-        let name = std::ffi::CString::new(qualified_name).ok()?;
+        // SAFETY: the symbol is the one the ABI macros export, with the
+        // signature they define.
+        let address_export =
+            unsafe { self.resolve_export::<FunctionAddressFn>(FUNCTION_ADDRESS_SYMBOL) }?;
+        let function_name_c_string = std::ffi::CString::new(qualified_name).ok()?;
         let mut signature_pointer: *const u8 = std::ptr::null();
         let mut signature_length: usize = 0;
         // SAFETY: the string is NUL-terminated and lives until the call returns,
         // and both out-parameters are writable locals. On success the artifact
         // writes a pointer into its own static storage, which stays valid while
         // it is loaded.
-        let address =
-            unsafe { resolve(name.as_ptr(), &mut signature_pointer, &mut signature_length) };
+        let address = unsafe {
+            address_export(
+                function_name_c_string.as_ptr(),
+                &mut signature_pointer,
+                &mut signature_length,
+            )
+        };
         if address == 0 {
             return None;
         }
@@ -1778,42 +1173,35 @@ impl NativeLibrary {
     /// Returns `Ok(true)` when this artifact emptied the slot. Returns
     /// `Ok(false)` when it declares no such function or exports no resolver.
     pub(crate) fn reset_plain_function(&self, qualified_name: &str) -> Result<bool, String> {
-        let Some(library) = self.library.as_ref() else {
+        // SAFETY: the symbol is the one the `#[pill_module]` and
+        // `#[pill_project]` macros export, with the signature they define.
+        let Some(reset_export) =
+            (unsafe { self.resolve_export::<PlainFunctionResetFn>(PLAIN_FUNCTION_RESET_SYMBOL) })
+        else {
             return Ok(false);
         };
-        // SAFETY: the symbol is looked up by the name the `#[pill_module]` and
-        // `#[pill_project]` macros generate, with the signature those macros
-        // define. The returned pointer stays valid because `library` keeps the
-        // module mapped for this `NativeLibrary`'s lifetime.
-        let reset: Symbol<PlainFunctionResetFn> =
-            match unsafe { library.get(PLAIN_FUNCTION_RESET_SYMBOL) } {
-                Ok(symbol) => symbol,
-                Err(_) => return Ok(false),
-            };
 
-        let name = std::ffi::CString::new(qualified_name)
+        let function_name_c_string = std::ffi::CString::new(qualified_name)
             .map_err(|_| "the function path contains an interior NUL".to_string())?;
         // SAFETY: the string is NUL-terminated and lives until the call returns.
-        let status = unsafe { reset(name.as_ptr()) };
-        Ok(status == 0)
+        let reset_status = unsafe { reset_export(function_name_c_string.as_ptr()) };
+        Ok(reset_status == 0)
     }
 }
 
 impl Drop for NativeLibrary {
     /// Leaves the image mapped for the rest of the process.
     ///
-    /// Every other path in the host already keeps a module image rather than
-    /// risk freeing one something still points into: retired generations
-    /// stay mapped for the life of the process, a failed generation is retired
-    /// instead of unloaded, and a refused first load stays mapped too. The drop
-    /// at shutdown was the one exception, and it is not a safe one. The engine
-    /// holds addresses taken from the image - exported entry points, component
-    /// tables, the renderer's own vtables - and code outside this host also
-    /// holds some: a graphics API releases its objects while the process exits,
-    /// through vtables that live in the module that created them. Freeing the
-    /// image there turns any of those into a crash at exit, and the editor did
-    /// crash that way in `pill_renderer.dll` after every module had been
-    /// reported released (`0xC0000005`, one fixed offset, on the menu's quit).
+    /// The host keeps every module image rather than risk freeing one
+    /// something still points into: retired generations stay mapped for the
+    /// life of the process, a failed generation is retired instead of
+    /// unloaded, and a refused first load stays mapped too. Shutdown is no
+    /// different. The engine holds addresses taken from the image - exported
+    /// entry points, component tables, the renderer's own vtables - and code
+    /// outside this host holds some too: a graphics API releases its objects
+    /// while the process exits, through vtables that live in the module that
+    /// created them. Freeing the image turns any of those into a crash at
+    /// exit.
     ///
     /// Keeping it costs nothing the process can use: the host is going away, so
     /// the memory is reclaimed with it, and the staged copy - which cannot be
@@ -1826,9 +1214,650 @@ impl Drop for NativeLibrary {
     }
 }
 
+/// A copied artifact path that deletes itself if the load never takes it over.
+///
+/// `load_copy` writes the copy before the library exists. Without this guard a
+/// rejected load would leave the file behind, because nothing else deletes a
+/// copy: once a load succeeds, the loaded image owns the file. The guard owns
+/// the path from the moment the copy succeeds, and `disarm` gives it up once
+/// the library owns the file.
+struct TemporaryCopy {
+    /// The copied file, or `None` once the library has taken it over.
+    copy_path: Option<PathBuf>,
+}
+
+impl TemporaryCopy {
+    fn new(copy_path: PathBuf) -> Self {
+        Self {
+            copy_path: Some(copy_path),
+        }
+    }
+
+    /// The copied file, which the guard still owns.
+    ///
+    /// # Panics
+    ///
+    /// Panics once the guard has handed the file to the library.
+    fn path(&self) -> &Path {
+        self.copy_path.as_deref().expect("the copy is disarmed")
+    }
+
+    /// Hand the file to the library that just mapped it.
+    fn disarm(&mut self) {
+        self.copy_path = None;
+    }
+}
+
+impl Drop for TemporaryCopy {
+    fn drop(&mut self) {
+        let Some(copy_path) = self.copy_path.take() else {
+            return;
+        };
+        remove_temporary_file(&copy_path);
+    }
+}
+
 // =============================================================================
 // Free Functions
 // =============================================================================
+
+/// File name the loader looks up for the engine dylib `engine_dylib_stem`.
+///
+/// The convention is the platform's rather than this crate's: `pill_core.dll`
+/// on Windows, `libpill_core.so` on Linux, `libpill_core.dylib` on macOS.
+/// `std::env::consts` spells it, and every path built for an engine dylib goes
+/// through here - the build output, the host's copy, the staged copy and the
+/// two paths a mismatch report names - so all of them always agree.
+fn engine_dylib_file_name(engine_dylib_stem: &str) -> String {
+    format!(
+        "{}{engine_dylib_stem}{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )
+}
+
+/// The engine dylib stem a library name belongs to, if any.
+///
+/// Each image format writes the name its own way: a PE import table says
+/// `pill_core.dll` whichever host reads it, and an ELF `DT_NEEDED` entry says
+/// `libpill_core.so`. Both spellings are accepted, so evidence from either
+/// format maps to the same stem.
+fn engine_dylib_stem(library_name: &str) -> Option<&'static str> {
+    ENGINE_DYLIB_STEMS.into_iter().find(|stem| {
+        library_name.eq_ignore_ascii_case(&engine_dylib_file_name(stem))
+            || library_name.eq_ignore_ascii_case(&format!("{stem}.dll"))
+    })
+}
+
+/// Whether staging engine dylibs beside a module can change what the loader
+/// maps.
+///
+/// Only a loader that searches the folder the loaded library was taken from
+/// will find a copy placed there, and that is what
+/// [`LOAD_WITH_ALTERED_SEARCH_PATH`] asks Windows for. A Unix loader resolves
+/// a `DT_NEEDED` entry by name against the objects already mapped in the
+/// process *before* it searches any path, and this host maps the engine dylibs
+/// at startup, so a copy beside the module is never read. Staging there
+/// would copy hundreds of megabytes per load for nothing, and the mismatch is
+/// reported instead - see [`LoadFailureExplanation::EngineDylibMismatch`].
+fn engine_dylib_staging_can_steer_the_loader() -> bool {
+    cfg!(windows)
+}
+
+/// Whether a module build produced engine dylibs that differ from the host's
+/// copies, which means the module must load against its own.
+///
+/// When every pair is byte-identical (a plain CLI host whose feature set
+/// matches the module build), the module keeps loading the host's single
+/// instances. Only a host whose dependency graph adds different features to
+/// the shared engine crates (a GUI frontend) needs the isolated copies. The
+/// whole set is staged together: a module's `pill_engine_core.dll` imports
+/// `pill_core.dll`, and the UI dylibs share type identity across the boundary.
+/// A module that resolved some engine dylibs from one build and the rest from
+/// another would get mismatched symbol hashes and two `Theme` types.
+fn engine_dylib_needs_isolation(workspace_root: &Path) -> bool {
+    first_engine_dylib_mismatch(workspace_root).is_some()
+}
+
+/// The first engine dylib whose copy from the module build differs from the
+/// host's, as `(host copy, module copy)`; `None` when every copy from the
+/// module build matches the host's, or no module build has produced one.
+fn first_engine_dylib_mismatch(workspace_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    ENGINE_DYLIB_STEMS.iter().find_map(|stem| {
+        let module_engine_path = module_world_engine_dylib(workspace_root, stem)?;
+        let host_engine_path = workspace_root
+            .join(crate::config::host_target_directory())
+            .join(engine_dylib_file_name(stem));
+        let copies_match =
+            host_engine_path.is_file() && files_equal(&module_engine_path, &host_engine_path);
+        (!copies_match).then_some((host_engine_path, module_engine_path))
+    })
+}
+
+/// The explanation the gathered evidence supports.
+///
+/// Usually the answer is the missing import, because it names both a symbol
+/// and a file. The engine-dylib explanation replaces it only when the import
+/// belongs to an engine dylib whose copy from the module build really differs:
+/// that mismatch is then what makes the symbol unresolvable, and the answer
+/// names both builds. The function is pure, so the decision can be unit-tested
+/// without files on disk.
+///
+/// `unresolved_mismatch` is the mismatch pair for the unresolved import's own
+/// engine dylib, when it is one and it differs. `fallback_mismatch` is the
+/// first differing engine pair, used when there is no unresolved import.
+fn choose_load_failure_explanation(
+    unresolved_import: Option<UnresolvedImport>,
+    unresolved_mismatch: Option<(PathBuf, PathBuf)>,
+    fallback_mismatch: Option<(PathBuf, PathBuf)>,
+) -> LoadFailureExplanation {
+    match unresolved_import {
+        Some(unresolved_import) => match unresolved_mismatch {
+            Some((host_engine_path, module_engine_path)) => {
+                LoadFailureExplanation::EngineDylibMismatch {
+                    host_engine_path,
+                    module_engine_path,
+                }
+            }
+            None => LoadFailureExplanation::MissingImport(unresolved_import),
+        },
+        None => match fallback_mismatch {
+            Some((host_engine_path, module_engine_path)) => {
+                LoadFailureExplanation::EngineDylibMismatch {
+                    host_engine_path,
+                    module_engine_path,
+                }
+            }
+            None => LoadFailureExplanation::Unknown,
+        },
+    }
+}
+
+/// The error one explanation becomes, or `None` to keep the loader's own.
+fn library_error_for_explanation(
+    module_name: &str,
+    load_failure_explanation: LoadFailureExplanation,
+) -> Option<LibraryError> {
+    match load_failure_explanation {
+        LoadFailureExplanation::MissingImport(unresolved_import) => {
+            Some(LibraryError::MissingImport {
+                subject: module_name.to_string(),
+                dll: unresolved_import.library_name,
+                symbol: unresolved_import.symbol,
+                path: unresolved_import.candidate_copy_path.display().to_string(),
+            })
+        }
+        LoadFailureExplanation::EngineDylibMismatch {
+            host_engine_path,
+            module_engine_path,
+        } => Some(LibraryError::EngineDylibMismatch {
+            subject: module_name.to_string(),
+            host_engine: host_engine_path.display().to_string(),
+            module_engine: module_engine_path.display().to_string(),
+        }),
+        LoadFailureExplanation::Unknown => None,
+    }
+}
+
+/// The first import of `artifact_path` that a candidate copy of its library
+/// does not export.
+///
+/// Two kinds of evidence answer, because the two image formats record
+/// different things.
+///
+/// A PE import table gives the owning DLL for every symbol, so the first step
+/// reads those pairs straight out of it. An ELF image gives no owner: an
+/// undefined symbol is looked for by searching `DT_NEEDED` in order, so the
+/// table says which libraries are needed, never which one defines a symbol.
+/// For the engine dylibs the artifact names, the second step therefore asks
+/// the other way round: find a symbol that the module build's copy of the
+/// dylib exports, the host's copy does not, and the artifact needs. Such a
+/// symbol cannot resolve against the copy the process mapped.
+///
+/// The candidates are the copies the loader would consider: the host's own
+/// directory (a library the process already mapped is used by name), the
+/// directory holding the loaded module, and the staged hot directory that the
+/// module builds write. A library whose copies are all missing from disk is
+/// skipped, because then only the loader's own message can explain the
+/// failure.
+fn first_unresolved_import(
+    artifact_path: &Path,
+    workspace_root: &Path,
+) -> Option<UnresolvedImport> {
+    let inspection = crate::native_binary::inspect(artifact_path)?;
+
+    // Step 1: An import table that names the library each symbol comes from.
+    for import in &inspection.imports {
+        if import.symbols.is_empty() {
+            continue;
+        }
+        let candidate_copies =
+            import_candidate_copies(&import.library, artifact_path, workspace_root);
+        for candidate_copy in candidate_copies {
+            if !candidate_copy.is_file() {
+                continue;
+            }
+            let Some(candidate_symbols) = exported_symbols(&candidate_copy) else {
+                continue;
+            };
+            let missing_symbol = import
+                .symbols
+                .iter()
+                .find(|symbol| !candidate_symbols.contains(*symbol));
+            if let Some(symbol) = missing_symbol {
+                return Some(UnresolvedImport {
+                    library_name: import.library.clone(),
+                    symbol: symbol.clone(),
+                    candidate_copy_path: candidate_copy,
+                });
+            }
+        }
+    }
+
+    // Step 2: The image names no owner, so compare the two builds of each
+    // engine dylib directly.
+    for stem in ENGINE_DYLIB_STEMS {
+        let library_name = engine_dylib_file_name(stem);
+        if !inspection
+            .libraries
+            .iter()
+            .any(|library| library.eq_ignore_ascii_case(&library_name))
+        {
+            continue;
+        }
+        let Some(module_engine_path) = module_world_engine_dylib(workspace_root, stem) else {
+            continue;
+        };
+        let Some(module_symbols) = exported_symbols(&module_engine_path) else {
+            continue;
+        };
+        for engine_candidate_copy in
+            import_candidate_copies(&library_name, artifact_path, workspace_root)
+        {
+            if !engine_candidate_copy.is_file() {
+                continue;
+            }
+            let Some(engine_candidate_symbols) = exported_symbols(&engine_candidate_copy) else {
+                continue;
+            };
+            let missing_engine_symbol = inspection.required_symbols.iter().find(|symbol| {
+                module_symbols.contains(*symbol) && !engine_candidate_symbols.contains(*symbol)
+            });
+            if let Some(symbol) = missing_engine_symbol {
+                return Some(UnresolvedImport {
+                    library_name: library_name.clone(),
+                    symbol: symbol.clone(),
+                    candidate_copy_path: engine_candidate_copy,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// The symbol names `library_path` exports, or `None` when it cannot be read.
+fn exported_symbols(library_path: &Path) -> Option<HashSet<String>> {
+    let inspection = crate::native_binary::inspect(library_path)?;
+    Some(inspection.exported_symbols.into_iter().collect())
+}
+
+/// The copies of an imported library the loader would consider, in its own
+/// order: a copy the process already maps (the host's engines), one beside
+/// the loaded module, one in the staged hot directory.
+fn import_candidate_copies(
+    library_name: &str,
+    artifact_path: &Path,
+    workspace_root: &Path,
+) -> Vec<PathBuf> {
+    let mut candidate_copies = Vec::new();
+    candidate_copies.push(
+        workspace_root
+            .join(crate::config::host_target_directory())
+            .join(library_name),
+    );
+    if let Some(artifact_directory) = artifact_path.parent() {
+        candidate_copies.push(artifact_directory.join(library_name));
+    }
+    candidate_copies.push(
+        workspace_root
+            .join(crate::build_runner::PROJECT_HOT_OUTPUT_SUBDIRECTORY)
+            .join(library_name),
+    );
+    candidate_copies
+}
+
+/// The mismatch pair for `unresolved_import`'s engine dylib, when the import
+/// names one and its copy from the module build differs from the host's.
+fn unresolved_engine_mismatch(
+    unresolved_import: &UnresolvedImport,
+    workspace_root: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    let stem = engine_dylib_stem(&unresolved_import.library_name)?;
+    let module_engine_path = module_world_engine_dylib(workspace_root, stem)?;
+    let host_engine_path = workspace_root
+        .join(crate::config::host_target_directory())
+        .join(engine_dylib_file_name(stem));
+    let copies_match =
+        host_engine_path.is_file() && files_equal(&module_engine_path, &host_engine_path);
+    (!copies_match).then_some((host_engine_path, module_engine_path))
+}
+
+/// Explains a load failure with the best evidence available.
+///
+/// The module's own import and export tables are read first. If no candidate
+/// copy of a library exports a symbol the module needs, the error names both
+/// the library and the symbol, where the loader only said "procedure could not
+/// be found" (Windows) or `undefined symbol: <name>` (Linux). The engine-dylib
+/// explanation is used only in the cases it truly covers: the unresolved
+/// import belongs to the dylib whose builds differ, or nothing else explains
+/// the failure.
+fn diagnose_load_failure(
+    error: LibraryError,
+    artifact_path: &Path,
+    workspace_root: &Path,
+    module_name: &str,
+) -> LibraryError {
+    // Only a load failure needs explaining. A missing export or a failed copy
+    // has already said something specific and true.
+    if !matches!(error, LibraryError::LoadFailed { .. }) {
+        return error;
+    }
+    let unresolved_import = first_unresolved_import(artifact_path, workspace_root);
+    let unresolved_mismatch = unresolved_import.as_ref().and_then(|unresolved_import| {
+        unresolved_engine_mismatch(unresolved_import, workspace_root)
+    });
+    let fallback_mismatch = first_engine_dylib_mismatch(workspace_root);
+    let load_failure_explanation =
+        choose_load_failure_explanation(unresolved_import, unresolved_mismatch, fallback_mismatch);
+    match &load_failure_explanation {
+        LoadFailureExplanation::MissingImport(unresolved_import) => {
+            warn!(
+                target: telemetry_target::HOT_RELOAD,
+                module = module_name,
+                dll = unresolved_import.library_name.as_str(),
+                symbol = unresolved_import.symbol.as_str(),
+                path = %unresolved_import.candidate_copy_path.display(),
+                "load failed: the module imports a symbol the copy of its DLL does not export"
+            );
+        }
+        LoadFailureExplanation::EngineDylibMismatch { .. } => {
+            // Differing bytes are not proof. Two builds of one graph can still
+            // differ, and then only the loader's own message says why. That
+            // message is logged here because the returned error replaces it.
+            warn!(
+                target: telemetry_target::HOT_RELOAD,
+                module = module_name,
+                error = %error,
+                "load failed while the engine dylibs differ; the loader reported this"
+            );
+        }
+        LoadFailureExplanation::Unknown => {}
+    }
+    library_error_for_explanation(module_name, load_failure_explanation).unwrap_or(error)
+}
+
+/// Copies the engine dylibs from the module build into `generation_directory`,
+/// so a module loaded from there finds them next to itself instead of using
+/// the host's copies.
+///
+/// Only called where [`engine_dylib_staging_can_steer_the_loader`] says a copy
+/// beside the module is found; elsewhere the copies would never be read.
+fn stage_module_engine_dylibs(workspace_root: &Path, generation_directory: &Path) {
+    if std::fs::create_dir_all(generation_directory).is_err() {
+        return;
+    }
+    for stem in ENGINE_DYLIB_STEMS {
+        let Some(engine_library_source) = module_world_engine_dylib(workspace_root, stem) else {
+            continue;
+        };
+        let _ = std::fs::copy(
+            &engine_library_source,
+            generation_directory.join(engine_dylib_file_name(stem)),
+        );
+
+        // The build stages the engine dylib in `target/hot`, but its PDB stays
+        // in the private module artifact directory beside the other
+        // host-spawned outputs. Keep the engine's symbols beside the dylib that
+        // was copied here too.
+        let direct_symbol_source = engine_library_source.with_extension("pdb");
+        let artifact_symbol_source = workspace_root
+            .join(crate::config::module_build_artifact_directory())
+            .join(format!("{stem}.pdb"));
+        let symbol_source = if direct_symbol_source.is_file() {
+            direct_symbol_source
+        } else {
+            artifact_symbol_source
+        };
+        if symbol_source.is_file() {
+            let symbol_target = generation_directory.join(format!("{stem}.pdb"));
+            let _ = std::fs::hard_link(&symbol_source, &symbol_target)
+                .or_else(|_| std::fs::copy(symbol_source, symbol_target).map(|_| ()));
+        }
+    }
+}
+
+/// Locates the engine dylib with stem `engine_dylib_stem` that the module
+/// build produced: the staged hot-load copy when a build has run, otherwise the
+/// one still in the private build directory.
+fn module_world_engine_dylib(workspace_root: &Path, engine_dylib_stem: &str) -> Option<PathBuf> {
+    let library_file_name = engine_dylib_file_name(engine_dylib_stem);
+    let staged_library_path = workspace_root
+        .join(crate::build_runner::PROJECT_HOT_OUTPUT_SUBDIRECTORY)
+        .join(&library_file_name);
+    if staged_library_path.is_file() {
+        return Some(staged_library_path);
+    }
+    let built_library_path = workspace_root
+        .join(crate::config::module_build_artifact_directory())
+        .join(&library_file_name);
+    built_library_path.is_file().then_some(built_library_path)
+}
+
+/// The engine dylibs this process already has mapped.
+///
+/// The executable names some in its own `DT_NEEDED`, and those name others, so
+/// the set is walked through the host's build tree rather than read off one
+/// table. Only engine dylibs are followed: nothing else can be preloaded here,
+/// and stopping at them keeps the walk to a handful of files.
+#[cfg(not(windows))]
+fn mapped_engine_dylibs(workspace_root: &Path) -> HashSet<&'static str> {
+    let host_directory = workspace_root.join(crate::config::host_target_directory());
+    let mut mapped_stems = HashSet::new();
+    let mut pending_library_names: Vec<String> = std::env::current_exe()
+        .ok()
+        .and_then(|executable| crate::native_binary::needed_libraries(&executable))
+        .unwrap_or_default();
+    while let Some(library_name) = pending_library_names.pop() {
+        let Some(stem) = engine_dylib_stem(&library_name) else {
+            continue;
+        };
+        if !mapped_stems.insert(stem) {
+            continue;
+        }
+        // An engine dylib names the ones below it, which were mapped with it.
+        if let Some(libraries) =
+            crate::native_binary::needed_libraries(&host_directory.join(&library_name))
+        {
+            pending_library_names.extend(libraries);
+        }
+    }
+    mapped_stems
+}
+
+/// Loads the engine dylibs from the module build that the host binary does
+/// not link.
+///
+/// A module's `DT_NEEDED` reaches every engine dylib it was linked against,
+/// while the host binary links only the ones its own frontend needs: a project
+/// that draws its own egui names `pill_project_ui`, which the editor never
+/// links. No other library in the process names that dylib, so the loader
+/// would search the host's target directory for it, where cargo never wrote a
+/// copy - the module build is the only thing that produces one.
+///
+/// Loading the module build's copy here, by path and with `RTLD_GLOBAL`, puts it
+/// in the scope the module's entry is resolved against. A Rust cdylib carries a
+/// `DT_SONAME` equal to its file name, which is what makes the name match.
+///
+/// Only the stems the module itself names are tried. A host that links none of
+/// them - the renderer host maps no UI dylib - would otherwise load every
+/// module-build engine dylib into its process for a module that needs none of
+/// them, and a second copy of `pill_ui_frame` is exactly what the one-instance
+/// rule in [`ENGINE_DYLIB_STEMS`] forbids.
+///
+/// Best effort: a copy that cannot be loaded is logged and left to the
+/// diagnosis, which names the two builds it compared.
+#[cfg(not(windows))]
+fn preload_unmapped_engine_dylibs(workspace_root: &Path, module_path: &Path) {
+    // Step 1: The stems this module asks for. An image that cannot be read
+    // leaves the whole set to be tried, because a load that is about to fail
+    // for a missing engine dylib must not fail for a missing preload as well.
+    let needed_libraries = crate::native_binary::needed_libraries(module_path);
+    let module_names_stem = |stem: &str| match &needed_libraries {
+        Some(libraries) => libraries
+            .iter()
+            .any(|library| engine_dylib_stem(library) == Some(stem)),
+        None => true,
+    };
+
+    // Step 2: The stems still worth trying. `attempted_stems` is updated here,
+    // under the lock, so a stem is tried once per process however many modules
+    // name it, and a failure cannot turn into a warning on every reload. A
+    // poisoned lock means an earlier preload panicked; its table is still the
+    // best record there is, so it is taken back rather than abandoned.
+    let wanted_stems = {
+        let mut preload_table = match PRELOADED_ENGINE_DYLIBS.get_or_init(Default::default).lock() {
+            Ok(preload_table) => preload_table,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mapped_stems = mapped_engine_dylibs(workspace_root);
+        let mut stems_to_try = Vec::new();
+        for stem in ENGINE_DYLIB_STEMS {
+            if mapped_stems.contains(stem) || !module_names_stem(stem) {
+                continue;
+            }
+            if preload_table.attempted_stems.insert(stem) {
+                stems_to_try.push(stem);
+            }
+        }
+        stems_to_try
+    };
+
+    // Step 3: Load each one. The lock is released first: a mapping can run
+    // static initializers, and none of them may block on this table.
+    let mut preloaded_libraries = Vec::new();
+    for stem in wanted_stems {
+        let Some(module_engine_path) = module_world_engine_dylib(workspace_root, stem) else {
+            continue;
+        };
+        // SAFETY: `module_engine_path` is a dylib this workspace's module build
+        // just wrote, opened by absolute path. `RTLD_NOW` resolves its own
+        // imports eagerly, and `RTLD_GLOBAL` puts it in the scope a later
+        // module's `DT_NEEDED` entry is resolved against. The handle is kept
+        // in [`PRELOADED_ENGINE_DYLIBS`], so it outlives every module that
+        // resolves against it.
+        let loaded_library = unsafe {
+            unix_loader::Library::open(
+                Some(module_engine_path.as_os_str()),
+                unix_loader::RTLD_GLOBAL | unix_loader::RTLD_NOW,
+            )
+        };
+        match loaded_library {
+            Ok(library) => {
+                debug!(
+                    target: telemetry_target::HOT_RELOAD,
+                    stem,
+                    path = %module_engine_path.display(),
+                    "preloaded an engine dylib this host does not link"
+                );
+                preloaded_libraries.push(Library::from(library));
+            }
+            Err(error) => warn!(
+                target: telemetry_target::HOT_RELOAD,
+                stem,
+                path = %module_engine_path.display(),
+                %error,
+                "an engine dylib this host does not link could not be preloaded"
+            ),
+        }
+    }
+
+    // Step 4: Own the handles for the life of the process.
+    if preloaded_libraries.is_empty() {
+        return;
+    }
+    let mut preload_table = match PRELOADED_ENGINE_DYLIBS.get_or_init(Default::default).lock() {
+        Ok(preload_table) => preload_table,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    preload_table
+        .preloaded_libraries
+        .append(&mut preloaded_libraries);
+}
+
+/// Byte equality for two native library files.
+///
+/// The length is checked first, because both files are multi-megabyte engine
+/// dylibs compared whenever a load fails, and a length mismatch already
+/// proves inequality. Everything else goes through
+/// [`files_equal_streaming`].
+///
+/// Timestamps cannot decide: a copied file keeps or renews its timestamp while
+/// staying byte-identical, and two files can share one while differing. The
+/// answer decides whether a module shares the host's engine instance or gets
+/// its own staged copy. A wrong "different" would map `pill_core` twice
+/// and break the one-instance contract the engine's raw pointers rely on, so
+/// only exact bytes may answer "equal".
+fn files_equal(left_path: &Path, right_path: &Path) -> bool {
+    if let (Ok(left_metadata), Ok(right_metadata)) =
+        (std::fs::metadata(left_path), std::fs::metadata(right_path))
+    {
+        if left_metadata.len() != right_metadata.len() {
+            return false;
+        }
+    }
+    // Metadata that cannot be read is not an answer, so fall through instead
+    // of reporting "different": the streaming compare still answers, even for
+    // a file that is locked against writing.
+    files_equal_streaming(left_path, right_path)
+}
+
+/// Exact byte compare of two files through two reused buffers.
+///
+/// The fallback for [`files_equal`] once metadata has not already answered;
+/// exits on the first differing chunk, so a differing pair costs one 64 KiB
+/// read per side instead of a whole-file read on each.
+fn files_equal_streaming(left_path: &Path, right_path: &Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(mut left_file), Ok(mut right_file)) = (
+        std::fs::File::open(left_path),
+        std::fs::File::open(right_path),
+    ) else {
+        return false;
+    };
+    let mut left_buffer = vec![0u8; 64 * 1024];
+    let mut right_buffer = vec![0u8; 64 * 1024];
+    loop {
+        let left_read = match left_file.read(&mut left_buffer) {
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        let right_read = match right_file.read(&mut right_buffer) {
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        if left_read != right_read {
+            return false;
+        }
+        if left_read == 0 {
+            return true;
+        }
+        if left_buffer[..left_read] != right_buffer[..right_read] {
+            return false;
+        }
+    }
+}
 
 /// Deletes one temporary copy and the generation directory it was staged in.
 ///
@@ -1836,15 +1865,15 @@ impl Drop for NativeLibrary {
 /// load never happened. A copy a live library maps is left on disk - the file
 /// cannot be deleted while mapped, and the startup sweep removes it once the
 /// process that staged it is gone.
-fn remove_temporary_file(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
+fn remove_temporary_file(copy_path: &Path) {
+    if let Err(error) = std::fs::remove_file(copy_path) {
         warn!(
             target: telemetry_target::HOT_RELOAD,
             "Failed to remove temporary DLL {}: {error}",
-            path.display()
+            copy_path.display()
         );
     }
-    if let Some(directory) = path.parent() {
+    if let Some(directory) = copy_path.parent() {
         remove_generation_directory(directory);
     }
 }
@@ -1855,15 +1884,15 @@ fn remove_temporary_file(path: &Path) {
 /// The directory holds the copy, the module's PDB and, when the engine was
 /// isolated, copies of the engine dylibs. That is one directory per load, and
 /// tens of megabytes if nothing takes it away. A mapped image cannot be deleted
-/// on a platform that locks its files, so whatever refuses to go is named at
-/// debug level instead of warned about, and a later start removes the directory
-/// once the grace period has passed.
+/// on a platform that locks its files, so the count that refuses to go is
+/// logged at debug level instead of warned about, and a later start removes the
+/// directory once the grace period has passed.
 ///
 /// Only a `<staging>/<pid>/<module>_<stamp>_<n>` directory is removed, never the
 /// process directory itself, which holds the generated hot-patch sources and
 /// images that stay for the life of the process.
-fn remove_generation_directory(directory: &Path) {
-    let owned_by_a_process_directory = directory
+fn remove_generation_directory(generation_directory: &Path) {
+    let owned_by_a_process_directory = generation_directory
         .parent()
         .and_then(|parent| parent.file_name())
         .and_then(|name| name.to_str())
@@ -1871,21 +1900,21 @@ fn remove_generation_directory(directory: &Path) {
     if !owned_by_a_process_directory {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(directory) else {
+    let Ok(directory_entries) = std::fs::read_dir(generation_directory) else {
         return;
     };
-    let mut kept = 0_usize;
-    for entry in entries.filter_map(Result::ok) {
+    let mut kept_file_count = 0_usize;
+    for entry in directory_entries.filter_map(Result::ok) {
         if std::fs::remove_file(entry.path()).is_err() {
-            kept += 1;
+            kept_file_count += 1;
         }
     }
-    let _ = std::fs::remove_dir(directory);
-    if kept > 0 {
+    let _ = std::fs::remove_dir(generation_directory);
+    if kept_file_count > 0 {
         debug!(
             target: telemetry_target::HOT_RELOAD,
-            path = %directory.display(),
-            kept,
+            path = %generation_directory.display(),
+            kept = kept_file_count,
             "generation directory kept the files this process still maps"
         );
     }
@@ -1898,7 +1927,7 @@ fn remove_generation_directory(directory: &Path) {
 /// same workspace.
 pub(crate) fn process_temporary_directory(workspace_root: &Path) -> PathBuf {
     workspace_root
-        .join(TEMPORARY_DIRECTORY)
+        .join(STAGING_ROOT_DIRECTORY)
         .join(std::process::id().to_string())
 }
 
@@ -1911,7 +1940,7 @@ pub(crate) fn process_temporary_directory(workspace_root: &Path) -> PathBuf {
 /// That is safe because this is not the only check. A negative answer does not
 /// allow a removal; it gives the decision to [`STAGING_GRACE_PERIOD`], which
 /// looks at when the directory was last written to instead of at who owns it.
-/// A live host stages on every load, so the clock recognises it on every
+/// A live host stages on every load, so its timestamp is recent on every
 /// platform. This function only lets Linux skip the wait.
 fn process_is_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
@@ -1940,13 +1969,13 @@ fn process_is_alive(pid: u32) -> bool {
 /// Removal failures are reported rather than ignored: on Windows a live host
 /// keeps its mapped modules locked, so a refusal means the directory is in use.
 pub(crate) fn cleanup_temporary_files(workspace_root: &Path) {
-    let temporary_root = workspace_root.join(TEMPORARY_DIRECTORY);
-    let Ok(entries) = std::fs::read_dir(&temporary_root) else {
+    let staging_root = workspace_root.join(STAGING_ROOT_DIRECTORY);
+    let Ok(entries) = std::fs::read_dir(&staging_root) else {
         return;
     };
 
     let own_pid = std::process::id();
-    let mut candidates: Vec<(u32, SystemTime, PathBuf)> = Vec::new();
+    let mut staging_candidates: Vec<(u32, SystemTime, PathBuf)> = Vec::new();
 
     for entry in entries.filter_map(Result::ok) {
         let Some(pid) = entry
@@ -1964,21 +1993,22 @@ pub(crate) fn cleanup_temporary_files(workspace_root: &Path) {
         }
 
         // The Linux probe gives an exact answer and is asked first. Everywhere
-        // else it reports "not alive" by design, and the clock decides instead.
+        // else it reports "not alive" by design, and the timestamp decides.
         if process_is_alive(pid) {
             continue;
         }
 
-        candidates.push((pid, staging_last_write(&path), path));
+        staging_candidates.push((pid, staging_last_write(&path), path));
     }
 
-    let candidate_times: Vec<(u32, SystemTime)> = candidates
+    let staging_candidate_times: Vec<(u32, SystemTime)> = staging_candidates
         .iter()
         .map(|(pid, modified, _)| (*pid, *modified))
         .collect();
-    for (index, reason) in staging_directories_to_evict(&candidate_times, SystemTime::now()) {
-        let (pid, _, path) = &candidates[index];
-        remove_staging_directory(path, *pid, reason);
+    for (index, reason) in staging_directories_to_evict(&staging_candidate_times, SystemTime::now())
+    {
+        let (candidate_pid, _, candidate_directory_path) = &staging_candidates[index];
+        remove_staging_directory(candidate_directory_path, *candidate_pid, reason);
     }
 }
 
@@ -1990,21 +2020,21 @@ pub(crate) fn cleanup_temporary_files(workspace_root: &Path) {
 /// least recently written go first: they are the least likely to belong to a
 /// running host, and the ones whose disk is most worth reclaiming.
 ///
-/// Returns each directory's index in `candidates` with the reason to log. The
-/// function is pure and kept apart from the removal so it can be tested without
-/// a filesystem or a second host process.
+/// Returns each directory's index in `staging_candidates` with the reason to
+/// log. The function is pure and kept apart from the removal so it can be
+/// tested without a filesystem or a second host process.
 fn staging_directories_to_evict(
-    candidates: &[(u32, SystemTime)],
+    staging_candidates: &[(u32, SystemTime)],
     now: SystemTime,
 ) -> Vec<(usize, &'static str)> {
     let mut evictions: Vec<(usize, &'static str)> = Vec::new();
     let mut retained_candidates: Vec<(SystemTime, usize)> = Vec::new();
 
-    for (index, (_, modified)) in candidates.iter().enumerate() {
-        let quiet_for = now
+    for (index, (_, modified)) in staging_candidates.iter().enumerate() {
+        let quiet_duration = now
             .duration_since(*modified)
             .unwrap_or_else(|_| Duration::from_secs(0));
-        if quiet_for >= STAGING_GRACE_PERIOD {
+        if quiet_duration >= STAGING_GRACE_PERIOD {
             evictions.push((index, "stale"));
         } else {
             retained_candidates.push((*modified, index));
@@ -2028,8 +2058,8 @@ fn staging_directories_to_evict(
 /// an unreadable directory look as old as possible. That is deliberate: leaving
 /// such a directory forever is worse than trying to remove it, and the attempt
 /// only fails if the files are still in use.
-fn staging_last_write(path: &Path) -> SystemTime {
-    std::fs::metadata(path)
+fn staging_last_write(staging_directory: &Path) -> SystemTime {
+    std::fs::metadata(staging_directory)
         .and_then(|metadata| metadata.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
@@ -2039,8 +2069,8 @@ fn staging_last_write(path: &Path) -> SystemTime {
 /// A failure on another process's directory is expected rather than
 /// exceptional, because a live host keeps its mapped modules locked. It is
 /// logged as a note, not as an error.
-fn remove_staging_directory(path: &Path, pid: u32, reason: &str) {
-    match std::fs::remove_dir_all(path) {
+fn remove_staging_directory(staging_directory: &Path, pid: u32, reason: &str) {
+    match std::fs::remove_dir_all(staging_directory) {
         Ok(()) => {
             if pid != std::process::id() {
                 info!(
@@ -2054,7 +2084,7 @@ fn remove_staging_directory(path: &Path, pid: u32, reason: &str) {
                 warn!(
                     target: telemetry_target::HOT_RELOAD,
                     "Could not remove temporary directory {}: {error}",
-                    path.display()
+                    staging_directory.display()
                 );
             } else {
                 // The removal can fail simply because another live host still
@@ -2062,7 +2092,7 @@ fn remove_staging_directory(path: &Path, pid: u32, reason: &str) {
                 info!(
                     target: telemetry_target::HOT_RELOAD,
                     "Temporary directory {} left in place (possibly still in use): {error}",
-                    path.display()
+                    staging_directory.display()
                 );
             }
         }
@@ -2076,9 +2106,9 @@ fn remove_staging_directory(path: &Path, pid: u32, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_explanation, engine_dylib_file_name, engine_dylib_stem, explanation_error,
-        files_equal, staging_directories_to_evict, LoadFailureExplanation, TemporaryCopy,
-        UnresolvedImport, MAX_RETAINED_STAGING_DIRECTORIES, STAGING_GRACE_PERIOD,
+        choose_load_failure_explanation, engine_dylib_file_name, engine_dylib_stem, files_equal,
+        library_error_for_explanation, staging_directories_to_evict, LoadFailureExplanation,
+        TemporaryCopy, UnresolvedImport, MAX_RETAINED_STAGING_DIRECTORIES, STAGING_GRACE_PERIOD,
     };
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
@@ -2089,25 +2119,25 @@ mod tests {
     /// image format maps back to the stem.
     ///
     /// The name is what connects the build output, the host's copy, the staged
-    /// copy and the two paths a mismatch report names. A host that kept looking
-    /// for `pill_core.dll` on Linux found no module-world copy at all, so a
-    /// mismatch could not be detected and the loader's bare `undefined symbol`
-    /// was all the reader got.
+    /// copy and the two paths a mismatch report names. A name spelled the
+    /// Windows way would find no copy from the module build on Linux, so a
+    /// mismatch could not be detected and only the loader's bare `undefined
+    /// symbol` would reach the reader.
     #[test]
     fn an_engine_dylib_name_follows_the_platform_convention() {
-        let name = engine_dylib_file_name("pill_core");
+        let dylib_file_name = engine_dylib_file_name("pill_core");
 
         assert_eq!(
-            name,
+            dylib_file_name,
             format!(
                 "{}pill_core{}",
                 std::env::consts::DLL_PREFIX,
                 std::env::consts::DLL_SUFFIX
             )
         );
-        assert_eq!(engine_dylib_stem(&name), Some("pill_core"));
+        assert_eq!(engine_dylib_stem(&dylib_file_name), Some("pill_core"));
         assert_eq!(
-            engine_dylib_stem(&name.to_ascii_uppercase()),
+            engine_dylib_stem(&dylib_file_name.to_ascii_uppercase()),
             Some("pill_core"),
             "a loader lookup on a case-insensitive filesystem still matches"
         );
@@ -2122,26 +2152,31 @@ mod tests {
     /// A failing load where the artifact imports a symbol that `pill_ui_frame`
     /// does not export, while `pill_core`'s copies differ. The message must
     /// name `pill_ui_frame` and the symbol, so the engine-dylib answer does not
-    /// win and hide the real one.
+    /// replace it and hide the real one.
     #[test]
     fn a_missing_pill_ui_frame_import_wins_over_a_pill_core_mismatch() {
-        let unresolved = UnresolvedImport {
-            dll: "pill_ui_frame.dll".to_string(),
+        let unresolved_import = UnresolvedImport {
+            library_name: "pill_ui_frame.dll".to_string(),
             symbol: "pill_ui_frame_frame_take".to_string(),
-            path: PathBuf::from("target/hot/pill_ui_frame.dll"),
+            candidate_copy_path: PathBuf::from("target/hot/pill_ui_frame.dll"),
         };
-        let mismatch = Some((
+        let mismatch_pair = Some((
             PathBuf::from("target/debug/pill_core.dll"),
             PathBuf::from("target/hot/pill_core.dll"),
         ));
-        let explanation = choose_explanation(Some(unresolved), None, mismatch);
-        let error = explanation_error("editor_shell", explanation).expect("an explanation");
-        let text = error.to_string();
-        assert!(text.contains("pill_ui_frame.dll"), "{text}");
-        assert!(text.contains("pill_ui_frame_frame_take"), "{text}");
+        let load_failure_explanation =
+            choose_load_failure_explanation(Some(unresolved_import), None, mismatch_pair);
+        let error = library_error_for_explanation("editor_shell", load_failure_explanation)
+            .expect("an explanation");
+        let error_text = error.to_string();
+        assert!(error_text.contains("pill_ui_frame.dll"), "{error_text}");
         assert!(
-            !text.contains("pill_core"),
-            "the mismatch story must not win: {text}"
+            error_text.contains("pill_ui_frame_frame_take"),
+            "{error_text}"
+        );
+        assert!(
+            !error_text.contains("pill_core"),
+            "the mismatch story must not win: {error_text}"
         );
     }
 
@@ -2149,41 +2184,55 @@ mod tests {
     /// mismatching dylib keeps the engine-dylib answer, with both paths.
     #[test]
     fn an_engine_import_keeps_the_mismatch_story_with_both_paths() {
-        let unresolved = UnresolvedImport {
-            dll: "pill_core.dll".to_string(),
+        let unresolved_import = UnresolvedImport {
+            library_name: "pill_core.dll".to_string(),
             symbol: "pill_core_register".to_string(),
-            path: PathBuf::from("target/hot/pill_core.dll"),
+            candidate_copy_path: PathBuf::from("target/hot/pill_core.dll"),
         };
-        let pair = (
+        let mismatch_pair = (
             PathBuf::from("target/debug/pill_core.dll"),
             PathBuf::from("target/hot/pill_core.dll"),
         );
-        let explanation = choose_explanation(Some(unresolved), Some(pair.clone()), Some(pair));
+        let load_failure_explanation = choose_load_failure_explanation(
+            Some(unresolved_import),
+            Some(mismatch_pair.clone()),
+            Some(mismatch_pair),
+        );
         assert!(matches!(
-            explanation,
+            load_failure_explanation,
             LoadFailureExplanation::EngineDylibMismatch { .. }
         ));
-        let error = explanation_error("renderer", explanation).expect("an explanation");
-        let text = error.to_string();
-        assert!(text.contains("target/debug/pill_core.dll"), "{text}");
-        assert!(text.contains("target/hot/pill_core.dll"), "{text}");
-        assert!(text.contains("different engine dylib"), "{text}");
+        let error = library_error_for_explanation("renderer", load_failure_explanation)
+            .expect("an explanation");
+        let error_text = error.to_string();
+        assert!(
+            error_text.contains("target/debug/pill_core.dll"),
+            "{error_text}"
+        );
+        assert!(
+            error_text.contains("target/hot/pill_core.dll"),
+            "{error_text}"
+        );
+        assert!(
+            error_text.contains("different engine dylib"),
+            "{error_text}"
+        );
     }
 
     /// Without an unresolved import, the first differing pair still explains
     /// the failure. Without either, the loader's own words stand.
     #[test]
     fn the_fallback_is_the_mismatch_then_the_loader_message() {
-        let pair = (
+        let mismatch_pair = (
             PathBuf::from("target/debug/pill_core.dll"),
             PathBuf::from("target/hot/pill_core.dll"),
         );
         assert!(matches!(
-            choose_explanation(None, None, Some(pair)),
+            choose_load_failure_explanation(None, None, Some(mismatch_pair)),
             LoadFailureExplanation::EngineDylibMismatch { .. }
         ));
         assert_eq!(
-            choose_explanation(None, None, None),
+            choose_load_failure_explanation(None, None, None),
             LoadFailureExplanation::Unknown
         );
     }
@@ -2198,10 +2247,11 @@ mod tests {
     #[test]
     fn a_quiet_staging_directory_is_stale_and_a_recent_one_is_not() {
         let now = SystemTime::now();
-        let quiet = now - STAGING_GRACE_PERIOD - Duration::from_secs(1);
-        let recent = now - Duration::from_secs(1);
+        let stale_write_time = now - STAGING_GRACE_PERIOD - Duration::from_secs(1);
+        let recent_write_time = now - Duration::from_secs(1);
 
-        let evictions = staging_directories_to_evict(&[(101, quiet), (202, recent)], now);
+        let evictions =
+            staging_directories_to_evict(&[(101, stale_write_time), (202, recent_write_time)], now);
 
         assert_eq!(evictions, vec![(0, "stale")]);
     }
@@ -2219,14 +2269,14 @@ mod tests {
         // Two more than the bound allows, all well inside the grace period,
         // each a second older than the next.
         let candidate_count = MAX_RETAINED_STAGING_DIRECTORIES + 2;
-        let candidates: Vec<(u32, SystemTime)> = (0..candidate_count)
+        let staging_candidates: Vec<(u32, SystemTime)> = (0..candidate_count)
             .map(|index| {
                 let age = Duration::from_secs((candidate_count - index) as u64);
                 (index as u32, now - age)
             })
             .collect();
 
-        let evictions = staging_directories_to_evict(&candidates, now);
+        let evictions = staging_directories_to_evict(&staging_candidates, now);
 
         assert_eq!(
             evictions,
@@ -2242,23 +2292,24 @@ mod tests {
     #[test]
     fn staging_directories_within_both_rules_are_kept() {
         let now = SystemTime::now();
-        let candidates: Vec<(u32, SystemTime)> = (0..MAX_RETAINED_STAGING_DIRECTORIES)
+        let staging_candidates: Vec<(u32, SystemTime)> = (0..MAX_RETAINED_STAGING_DIRECTORIES)
             .map(|index| (index as u32, now - Duration::from_secs(index as u64)))
             .collect();
 
-        assert!(staging_directories_to_evict(&candidates, now).is_empty());
+        assert!(staging_directories_to_evict(&staging_candidates, now).is_empty());
     }
 
     /// Sets a fixed modification time on a file.
     ///
     /// Tests use it to control the timestamps exactly, so a comparison between
     /// two files is decided by their bytes and never by when they were written.
-    fn set_modified(path: &std::path::Path, stamp: SystemTime) {
+    fn set_modified(file_path: &std::path::Path, modification_time: SystemTime) {
         let file = std::fs::File::options()
             .write(true)
-            .open(path)
+            .open(file_path)
             .expect("open to set the timestamp");
-        file.set_modified(stamp).expect("set modification time");
+        file.set_modified(modification_time)
+            .expect("set modification time");
     }
 
     /// The length check and the streaming compare answer one question: equal
@@ -2267,51 +2318,51 @@ mod tests {
     /// below deliberately carries different modification times.
     #[test]
     fn files_equal_gates_length_and_compares_bytes() {
-        let directory = ScratchDirectory::new("files_equal");
+        let scratch_directory = ScratchDirectory::new("files_equal");
 
-        let first = directory.join("first.dll");
-        let second = directory.join("second.dll");
-        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let first_path = scratch_directory.join("first.dll");
+        let second_path = scratch_directory.join("second.dll");
+        let modification_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
-        std::fs::write(&first, b"engine bytes").expect("write first");
-        std::fs::write(&second, b"engine bytes").expect("write second");
-        set_modified(&first, stamp);
+        std::fs::write(&first_path, b"engine bytes").expect("write first");
+        std::fs::write(&second_path, b"engine bytes").expect("write second");
+        set_modified(&first_path, modification_time);
         // A copied dylib keeps its bytes but not its timestamp. Treating the
         // two as different would stage an isolated engine and map
         // `pill_core.dll` twice.
-        set_modified(&second, stamp + Duration::from_secs(1));
+        set_modified(&second_path, modification_time + Duration::from_secs(1));
         assert!(
-            files_equal(&first, &second),
+            files_equal(&first_path, &second_path),
             "identical bytes compare equal regardless of timestamps"
         );
 
         // Same length, one differing byte: the streaming compare has to catch
         // what the length check cannot.
-        std::fs::write(&second, b"engine ByteS").expect("write one differing byte");
-        set_modified(&second, stamp);
+        std::fs::write(&second_path, b"engine ByteS").expect("write one differing byte");
+        set_modified(&second_path, modification_time);
         assert!(
-            !files_equal(&first, &second),
+            !files_equal(&first_path, &second_path),
             "same length but different bytes compare unequal"
         );
 
         // Shorter file: the length check answers.
-        std::fs::write(&second, b"engine").expect("truncate second");
-        set_modified(&second, stamp);
+        std::fs::write(&second_path, b"engine").expect("truncate second");
+        set_modified(&second_path, modification_time);
         assert!(
-            !files_equal(&first, &second),
+            !files_equal(&first_path, &second_path),
             "a length mismatch compares unequal"
         );
 
-        let _ = std::fs::remove_dir_all(&directory);
+        let _ = std::fs::remove_dir_all(&scratch_directory);
     }
 
     /// A load that never happens still removes the copy the guard owns, and a
     /// disarmed guard leaves the file for the library's own `Drop`.
     #[test]
     fn an_abandoned_copy_is_removed() {
-        let directory = ScratchDirectory::new("temporary_copy");
+        let scratch_directory = ScratchDirectory::new("temporary_copy");
 
-        let abandoned_copy_path = directory.join("abandoned.dll");
+        let abandoned_copy_path = scratch_directory.join("abandoned.dll");
         std::fs::write(&abandoned_copy_path, b"copy").expect("write abandoned copy");
         {
             let _guard = TemporaryCopy::new(abandoned_copy_path.clone());
@@ -2321,19 +2372,19 @@ mod tests {
             "the guard removes the copy when the load never took it over"
         );
 
-        let kept_copy_path = directory.join("kept.dll");
+        let kept_copy_path = scratch_directory.join("kept.dll");
         std::fs::write(&kept_copy_path, b"copy").expect("write kept copy");
         {
-            let mut guard = TemporaryCopy::new(kept_copy_path.clone());
-            let _ = guard.path();
-            guard.disarm();
+            let mut copy_guard = TemporaryCopy::new(kept_copy_path.clone());
+            let _ = copy_guard.path();
+            copy_guard.disarm();
         }
         assert!(
             kept_copy_path.exists(),
             "a disarmed guard leaves the file to the library that mapped it"
         );
 
-        let _ = std::fs::remove_dir_all(&directory);
+        let _ = std::fs::remove_dir_all(&scratch_directory);
     }
 
     /// A rejected load must take its whole generation directory with it.
@@ -2344,21 +2395,24 @@ mod tests {
     /// per reload, for the life of the workspace.
     #[test]
     fn a_rejected_load_leaves_no_generation_directory() {
-        let workspace = ScratchDirectory::new("generation_directory");
-        let build_output = workspace.join("garbage.dll");
-        std::fs::write(&build_output, b"not a native library").expect("write the artifact");
+        let workspace_directory = ScratchDirectory::new("generation_directory");
+        let build_output_path = workspace_directory.join("garbage.dll");
+        std::fs::write(&build_output_path, b"not a native library").expect("write the artifact");
 
-        let load_attempt =
-            super::NativeLibrary::load_copy(&build_output, &workspace, "garbage_module");
+        let load_attempt = super::NativeLibrary::load_copy(
+            &build_output_path,
+            &workspace_directory,
+            "garbage_module",
+        );
         assert!(
             load_attempt.is_err(),
             "a file that is not a library cannot load"
         );
 
-        let process_directory = super::process_temporary_directory(&workspace);
+        let process_directory = super::process_temporary_directory(&workspace_directory);
         let leftover_names: Vec<String> = std::fs::read_dir(&process_directory)
-            .map(|entries| {
-                entries
+            .map(|directory_entries| {
+                directory_entries
                     .filter_map(Result::ok)
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
                     .collect()

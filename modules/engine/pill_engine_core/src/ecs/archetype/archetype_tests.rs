@@ -3,21 +3,22 @@
 //!
 //! # Responsibilities
 //!
-//! - Exercises column layout validation, byte-row moves and tick
-//!   migration across the archetype's unsafe storage paths.
+//! - Covers the column layout checks, the byte-row moves and the change-tick
+//!   migration that the archetype's unsafe storage paths depend on.
 //!
 //! # Design
 //!
-//! Kept beside the code they exercise, because the storage paths are where
-//! coverage matters most. A sibling file also lets `archetype.rs` read as
-//! implementation, while these tests still reach private items through
-//! `super::*`.
+//! These tests sit beside the code they cover, because the storage paths are
+//! where coverage matters most. Keeping them in a sibling file lets
+//! `archetype.rs` read as implementation, and the tests still reach private
+//! items through `super::*`.
 
 // Current crate
 use super::*;
 use crate::component::Tick;
 
-/// The layout of a row of two `u32` fields: `a` at byte 0, `b` at byte 4.
+/// Builds the layout of a row with two `u32` fields, `a` at byte 0 and `b` at
+/// byte 4.
 fn two_field_layout() -> ColumnLayout {
     ColumnLayout {
         size: 8,
@@ -40,8 +41,8 @@ fn column_with_rows(rows: &[[u8; 8]]) -> ComponentColumn {
 // Column layouts and field plans
 // =============================================================================
 
-/// A layout keeps the `Blittability` value it was given, and a column frees
-/// each live row exactly once through its ops table - both in `Drop` and in
+/// A layout keeps the `Blittability` proof it was given, and a column frees
+/// each live row exactly once through its ops table, in `Drop` and in
 /// `swap_remove_discard`.
 #[test]
 fn a_layout_keeps_its_witness_and_a_column_releases_through_its_ops() {
@@ -55,11 +56,11 @@ fn a_layout_keeps_its_witness_and_a_column_releases_through_its_ops() {
         "the constructor stores the witness it was handed"
     );
 
-    // Freeing a row is the ops table's job, not a hook on the layout, and the
-    // same table serves both call sites: `Drop` and `swap_remove_discard`. A
-    // plain-data table reports `trivial_drop` and is never called; a Rust
-    // type's table runs the element type's destructor. Counting the calls
-    // shows that each site frees its row exactly once.
+    // Releasing a row goes through the ops table, not a hook on the layout, and
+    // the same table is used in both places: `Drop` and `swap_remove_discard`.
+    // A plain-data table reports `trivial_drop` and is never called; a Rust
+    // type's table runs the element type's destructor. Counting the calls shows
+    // that each place frees its row exactly once.
     static RELEASE_COUNT: AtomicUsize = AtomicUsize::new(0);
     unsafe fn count_releases(_row_pointer: *mut u8, row_count: usize) {
         RELEASE_COUNT.fetch_add(row_count, Ordering::SeqCst);
@@ -71,7 +72,7 @@ fn a_layout_keeps_its_witness_and_a_column_releases_through_its_ops() {
     // Rows go in while the column still reports plain data, because the byte
     // mutators refuse a column whose rows own resources. The counting table is
     // installed afterwards. A native column gets its table when it is built,
-    // from `T`'s own drop code, and is filled with `push`, which is why this
+    // from `T`'s own drop code, and is filled with `push`. That is why this
     // test re-points a descriptor column instead.
     column
         .push_zeroed()
@@ -219,19 +220,22 @@ fn plan_between_copies_the_smaller_of_two_sizes() {
         "the tail of a grown field has to come from the zero fill, not the old row"
     );
 
-    let old = [LayoutField {
+    let shrank_old = [LayoutField {
         name: "shrank",
         type_tag: "u32",
         offset: 0,
         size: 8,
     }];
-    let new = [LayoutField {
+    let shrank_new = [LayoutField {
         name: "shrank",
         type_tag: "u32",
         offset: 0,
         size: 4,
     }];
-    assert_eq!(FieldPlan::between(&old, &new).fields()[0].bytes, 4);
+    assert_eq!(
+        FieldPlan::between(&shrank_old, &shrank_new).fields()[0].bytes,
+        4
+    );
 }
 
 /// A field that keeps its name but changes type is reset, not reinterpreted.
@@ -252,8 +256,8 @@ fn plan_between_resets_a_field_whose_type_changed() {
 
     let plan = FieldPlan::between(&old, &new);
 
-    // Copying would carry the bits across: `5i32` read as `f32` is 7e-45, so
-    // the same name would hold a different number.
+    // Copying the bytes would carry the old value across. The integer `5i32`
+    // read as `f32` is 7e-45, so the same name would hold a different number.
     assert_eq!(
         plan.fields(),
         &[PlannedField {
@@ -606,8 +610,8 @@ fn a_descriptor_column_refuses_typed_access() {
 fn a_shared_column_accepts_a_layout_compatible_type() {
     let mut column = ComponentColumn::new_native::<u64>(7, true).expect("layout");
     column.push::<u64>(5);
-    // A different type of the same shape is what the second binary's `T`
-    // looks like from here.
+    // From this binary, the type in the other binary is a different type with
+    // the same shape.
     assert_eq!(*column.get::<i64>(0), 5);
 }
 
@@ -663,12 +667,12 @@ fn generated_ops_drop_each_row_once() {
     std::mem::forget(column);
 }
 
-/// A column's tick list stays in step with its rows through every operation
-/// that adds or removes a row.
+/// The tick list of a column keeps the same length as its rows through every
+/// operation that adds or removes a row.
 ///
-/// The ticks live in the same struct as the rows, so there is one length to
-/// keep, and the mismatch a separately kept tick map could suffer cannot
-/// happen here. This test checks each mutator that changes the row set.
+/// The ticks are a field of the column itself, so the method that adds or
+/// removes a row also adds or removes its tick. This test checks every mutator
+/// that changes the row set.
 #[test]
 fn a_columns_ticks_track_its_rows_through_every_mutator() {
     let mut column = ComponentColumn::new_native::<u32>(7, false).expect("column");
@@ -706,7 +710,7 @@ fn a_columns_ticks_track_its_rows_through_every_mutator() {
         "a moved row keeps the ticks it was carrying"
     );
 
-    // The byte mutators keep the two in step as well.
+    // The byte mutators add and remove the ticks together with the rows too.
     let mut descriptor_column = ComponentColumn::new(two_field_layout()).expect("column");
     descriptor_column.push_zeroed().expect("push");
     descriptor_column.push_bytes(&[0; 8]).expect("push");
@@ -718,10 +722,10 @@ fn a_columns_ticks_track_its_rows_through_every_mutator() {
 
 /// A relayout reshapes the rows without disturbing their change ticks.
 ///
-/// This relayout reallocates the column's buffer, and the ticks have to come
-/// across with it. A reshaped component has not been added or changed, so a
-/// system that filters on `Changed<T>` must not see the whole world light up
-/// after a hot reload that only moved a field.
+/// This relayout allocates a new buffer for the column, and the ticks have to
+/// move across with the rows. A reshaped component has not been added or
+/// changed, so a system that filters on `Changed<T>` must not see every
+/// component as changed after a hot reload that only moved a field.
 #[cfg(feature = "development")]
 #[test]
 fn a_relayout_carries_the_column_ticks_across_the_reallocation() {
@@ -755,15 +759,16 @@ fn reserving_rows_preserves_contents() {
     assert_eq!(column.as_slice::<u32>(), &[9, 10]);
 }
 
-/// A descriptor column that gains alignment moves its rows into a new buffer
-/// instead of reinterpreting the old one.
+/// A descriptor column that needs a larger alignment moves its rows into a new
+/// buffer instead of reading them at the old alignment.
 ///
-/// The relayout allocates a buffer aligned for the new shape and writes every
-/// row into it at the new stride, and the test checks that the buffer really is
-/// 8-aligned. A native column refuses a registration whose alignment grows,
-/// because its reload reads old rows with the incoming type. A descriptor
-/// column has no typed read at all: its rows are only reached as bytes at the
-/// layout's stride, so the buffer's alignment is what makes those reads valid.
+/// The relayout allocates a buffer that meets the new alignment and writes
+/// every row into it at the new stride (the distance between rows). The test
+/// checks that the buffer really is 8-aligned. A native column cannot make this
+/// change: a registration whose alignment grows is refused, because a reload
+/// reads the old rows with the incoming type. A descriptor column has no typed
+/// read at all. Its rows are reached only as bytes at the layout's stride, so
+/// the buffer's alignment is what makes those reads valid.
 #[cfg(feature = "development")]
 #[test]
 fn a_descriptor_relayout_that_widens_alignment_reallocates() {

@@ -34,9 +34,9 @@ use std::borrow::Cow;
 ///
 /// The vocabulary is Unity's. A decorator changes only what the Inspector
 /// draws and how it draws it. It never reaches storage, persistence, the
-/// schema fingerprint or the C# mirror. Text payloads are [`Cow`] so a
-/// deriving artifact can borrow its literals, while the C# manifest lane owns
-/// the text it parsed.
+/// schema fingerprint or the C# mirror. The text it carries is a [`Cow`], so
+/// a macro can borrow its own literals instead of copying them, and the C#
+/// side keeps a copy of the text it read from its manifest.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldDecorator {
     /// Unity's `[HideInInspector]`: the field is not drawn. It is still stored,
@@ -179,10 +179,11 @@ pub type ValueTypeLayoutResolver = fn(&str) -> Option<&'static [ComponentFieldDe
 /// knowing which.
 ///
 /// The generated code calls `(&DefaultValueProbe::<T>::new()).record_default_value(world)`
-/// with both traits in scope. Method lookup tries the probe itself before a
-/// reference to it, so [`RecordDefaultValue`] - implemented for the probe when
-/// `T: Default` - wins whenever it applies, and [`SkipDefaultValue`] -
-/// implemented for a reference to any probe - answers otherwise.
+/// with both traits in scope. Method lookup tries the receiver's own type
+/// before one more reference to it, so [`RecordDefaultValue`] - implemented for
+/// `&DefaultValueProbe<T>` when `T: Default` - wins whenever it applies, and
+/// [`SkipDefaultValue`] - implemented for `&&DefaultValueProbe<T>` - answers
+/// otherwise.
 pub struct DefaultValueProbe<T>(std::marker::PhantomData<T>);
 
 impl<T> DefaultValueProbe<T> {
@@ -201,10 +202,11 @@ impl<T> std::default::Default for DefaultValueProbe<T> {
 
 /// Records `T::default()` for a component that implements `Default`.
 ///
-/// The impl takes `self` by value, and the fallback below takes one more
-/// reference. Method lookup then matches this one on the call's own reference
-/// and only reaches the fallback through an automatic borrow, which is the
-/// order that lets a type without `Default` compile.
+/// The call in the generated code passes a reference to the probe. This impl
+/// takes that reference by value, so method lookup finds it first; the fallback
+/// below needs one more reference, which lookup can only reach by borrowing
+/// again. A type without `Default` therefore still compiles: it reaches the
+/// fallback.
 pub trait RecordDefaultValue {
     /// Records the component's default value in `world`.
     fn record_default_value(self, world: &mut crate::World);
@@ -240,8 +242,9 @@ impl<T> SkipDefaultValue for &&DefaultValueProbe<T> {
 ///
 /// It works exactly like [`DefaultValueProbe`]: the generated code calls
 /// `(&CloneValueProbe::<T>::new()).record_clone_value(world)` with both traits
-/// in scope, and method lookup prefers [`RecordCloneValue`] on the probe over
-/// [`SkipCloneValue`] on a reference to it.
+/// in scope. Method lookup then prefers [`RecordCloneValue`], implemented for
+/// `&CloneValueProbe<T>`, over [`SkipCloneValue`], implemented for
+/// `&&CloneValueProbe<T>`.
 ///
 /// A recorded clone function is what lets the engine copy a storage row by row
 /// for a type that owns heap data. A type without one can still be copied, but
@@ -281,8 +284,8 @@ where
     }
 }
 
-/// The fallback for a component without `Clone`: records nothing, so the type
-/// is copied row by row only when its rows are plain bytes.
+/// The fallback for a component without `Clone`: records nothing, so copying
+/// the storage only works while the type's rows are plain bytes.
 pub trait SkipCloneValue {
     /// Does nothing.
     fn record_clone_value(self, _world: &mut crate::World);
@@ -299,9 +302,9 @@ impl<T> SkipCloneValue for &&CloneValueProbe<T> {
 /// The shape of a fieldless enum with an integer representation, as a
 /// `#[derive(PillMirror)]` declares it.
 ///
-/// The strings borrow the declaring DLL's static data, so a value is only read
-/// while that DLL registers its components: the world copies what it needs into
-/// the field's own tag before the registration ends.
+/// The strings borrow the declaring DLL's static data, so a value may only be
+/// read while that DLL is registering its components. The world copies what it
+/// needs into the field's own tag before the registration ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumLayout {
     /// The integer type the enum is stored as (`u8`, `i32`, ...).

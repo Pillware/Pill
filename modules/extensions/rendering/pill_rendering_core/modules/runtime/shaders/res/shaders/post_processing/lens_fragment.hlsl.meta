@@ -1,0 +1,41 @@
+format_version: 1
+asset_type: pill_rendering::Shader
+guid: b8bbefccee6c141e5d42ee2a9cb79377
+settings:
+  vertex: shaders/post_processing/fullscreen_vertex.wgsl
+  parameters:
+  - name: barrel_k1
+    type: Scalar
+  - name: vignette_strength
+    type: Scalar
+  - name: chromatic_aberration
+    type: Scalar
+  - name: gamma_red
+    type: Scalar
+  - name: gamma_green
+    type: Scalar
+  - name: gamma_blue
+    type: Scalar
+  - name: grade_edge0
+    type: Scalar
+  - name: grade_edge1
+    type: Scalar
+  - name: grade_mix
+    type: Scalar
+  - name: grain_amplitude
+    type: Scalar
+  - name: grain_pixels_per_texel
+    type: Scalar
+  - name: grain_tile_size
+    type: Scalar
+  textures:
+  - name: source
+    type: Color
+    texture_binding: 0
+    sampler_binding: 1
+  - name: grain
+    type: Color
+    texture_binding: 2
+    sampler_binding: 3
+  engine_parameters: true
+  camera_parameters: true

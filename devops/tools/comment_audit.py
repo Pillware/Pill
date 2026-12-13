@@ -104,7 +104,7 @@ PROCESS_REFERENCE_PATTERNS = (
     ("work item", re.compile(r"\bW-\d{4}\b")),
     ("stage", re.compile(r"\bstage \d+\b", re.IGNORECASE)),
     ("plan decision", re.compile(r"\bdecision [A-Z]\d+\b")),
-    ("site path", re.compile(r"\.construction_site\b|\.agents/")),
+    ("site path", re.compile(r"\.construction_site\b|\.agents/|AGENTS\.md")),
     ("audit finding", re.compile(r"\bSA-\d{4}\b")),
     ("audit opportunity", re.compile(r"\baudit opportunity \d+\b", re.IGNORECASE)),
     ("plan section", re.compile(r"\b[a-z][a-z0-9_-]* plan, section [A-Z]\b", re.IGNORECASE)),
@@ -717,7 +717,7 @@ def write_json(path: Path, root: Path, audits: Sequence[FileAudit], generated_at
 
 
 SELF_TEST_SOURCE = "\n".join(
-    ["//! Header (W-0001): stage 3 of the plan."]
+    ["//! Header (decision A1): see .construction_site/plans for the plan."]
     + [f"//! Module line {index}" for index in range(29)]
     + [""]
     + [f"/// Doc line {index}" for index in range(19)]

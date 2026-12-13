@@ -1,0 +1,13 @@
+format_version: 1
+asset_type: pill_rendering::Material
+guid: 9d4c5f6a7e8149dabfa03b4253647788
+asset:
+  shader: 6a1f2c3d4b5e46a79c8d0e1f20314567
+  textures: {}
+  parameters:
+    tint:
+      Color:
+      - 1.0
+      - 1.0
+      - 1.0
+  rendering_order: 255

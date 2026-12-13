@@ -1,5 +1,5 @@
-//! Typed errors for the ECS engine: one enum per subsystem, each variant's
-//! message written down once, and the composed [`EngineError`].
+//! Typed errors for the ECS engine. Each subsystem has its own error enum, and
+//! every variant states its message once, where it is declared.
 //!
 //! # Responsibilities
 //!
@@ -10,24 +10,23 @@
 //! - Compose [`WorldError`], [`CommandError`] and [`PersistenceError`] into
 //!   [`EngineError`], together with the shared host errors from `pill_core`.
 //!   [`AddComponentError`], [`RemoveComponentError`] and [`BuildError`] are
-//!   returned directly by the call that raises them, and [`SystemError`]
-//!   travels inside [`SystemFailure`] because a failing system never aborts the
-//!   frame.
+//!   returned straight from the call that raises them. [`SystemError`] travels
+//!   inside [`SystemFailure`], because one failing system never stops the frame.
 //!
 //! # Design
 //!
-//! A variant that carries its own message states the wording once, in a
+//! A variant that carries its own message writes the wording once, in a
 //! `#[message(...)]` attribute. The `#[engine_error]` macro turns that
-//! definition into plain text, a diagnostic code and styled output through the
-//! `pill_core` diagnostics runtime. These enums never import a styling crate
-//! and never turn a source error into text; the enums that compose do it with
-//! `?` through transparent `#[from]` wrappers.
+//! definition into plain text, a diagnostic code and styled output, using the
+//! `pill_core` diagnostics runtime. These enums never import a styling crate,
+//! and they never turn a source error into text. The enums that compose other
+//! errors do that with `?`, through transparent `#[from]` wrappers.
 //!
-//! The frame loop does not hand a frontend an [`EngineError`]:
+//! The frame loop does not hand a frontend an [`EngineError`].
 //! [`Engine::process_frame`](crate::Engine::process_frame) reports
 //! `Result<(), Vec<CommandError>>`, and
 //! [`Engine::drain_system_failures`](crate::Engine::drain_system_failures)
-//! returns the collected [`SystemFailure`]s. [`EngineError`] is there for host
+//! returns the collected [`SystemFailure`]s. [`EngineError`] exists for host
 //! code that wants one error type.
 
 // Standard library
@@ -41,16 +40,39 @@ use pill_core_macros::engine_error;
 use crate::{archetype::ArchetypeId, ComponentId, Entity, ResourceId};
 
 // =============================================================================
+// Refusal Messages
+// =============================================================================
+
+/// The refusal logged when two live registrations claim one component type
+/// name.
+///
+/// The sentence is written here and nowhere else. The log line that reports a
+/// [`WorldError::ComponentNameCollision`] uses this constant, so a second guard
+/// site cannot invent its own wording. It must not contain a double space or a
+/// line break, because host logs show the message verbatim.
+pub(crate) const COMPONENT_NAME_COLLISION_REFUSAL: &str =
+    "two live registrations claim one component type name; refusing to evict the peer's persist entries";
+
+/// The refusal logged when a reloading generation re-registers a persistable
+/// component with a layout the previous generation's column cannot host.
+///
+/// Written the same way as [`COMPONENT_NAME_COLLISION_REFUSAL`]: the log line
+/// that reports a [`WorldError::ComponentLayoutChanged`] uses this constant,
+/// and the reload migration suite matches its text.
+pub(crate) const COMPONENT_LAYOUT_CHANGED_REFUSAL: &str =
+    "was re-registered with a different size or alignment; keeping the running generation";
+
+// =============================================================================
 // World Errors
 // =============================================================================
 
 /// Failures the archetype world reports about its own state.
 ///
-/// The world raises these when a call would break one of its rules: entity
-/// storage and migration, the component and resource registries, and the
-/// checks that keep two binaries sharing one identity in agreement. A call
-/// fails this way for an unregistered ID, a byte layout that does not match, a
-/// full component table, or a name that another type already claimed.
+/// The world raises these when a call would break one of its rules. The rules
+/// cover entity storage and migration, the component and resource registries,
+/// and the checks that keep two binaries sharing one identity in agreement. A
+/// call fails this way for an unregistered ID, a byte layout that does not
+/// match, a full component table, or a name that another type already claimed.
 #[engine_error(namespace = engine::world, runtime = ::pill_core::error)]
 #[derive(PartialEq)]
 pub enum WorldError {
@@ -142,10 +164,10 @@ pub enum WorldError {
 
     /// A raw-byte write was attempted on a column whose rows own resources.
     ///
-    /// The byte mutators copy and overwrite rows without running the element's
-    /// destructor, which is safe only for plain data. On a column whose type
-    /// has a real destructor, the same calls would leak the value they
-    /// overwrite, or leave two columns owning one allocation.
+    /// The byte writers copy over a row without running the destructor of the
+    /// value that was there. That is safe only for plain data. On a column
+    /// whose type has a real destructor, the overwritten value would leak, or
+    /// two columns would end up owning one allocation.
     #[message("raw-byte writes are not valid on a column whose rows own resources")]
     ColumnRowsAreNotPlainData,
 
@@ -286,10 +308,10 @@ pub enum WorldError {
     /// A shared id holds a value of another shape, so removing it as `T` is
     /// refused instead of destroying what is there.
     ///
-    /// A shared id is derived from a written-down name, which lets a Rust type
-    /// that never registered reach another language's slot. The stored box
+    /// A shared id is derived from a written-down name, so a Rust type that
+    /// never registered can reach another language's slot. The stored box
     /// refuses to hand out a value of a different type. The value, its ticks,
-    /// its factory and its claim stay in place, so the caller learns why
+    /// its factory and its registration stay in place, so the caller learns why
     /// instead of losing the resource on the way to `None`.
     #[message(
         "shared resource ",
@@ -307,11 +329,11 @@ pub enum WorldError {
 
     /// Two different shared resource names hash to one identity.
     ///
-    /// The id of a shared resource is a 128-bit hash of its name, and a hash
-    /// collision would make one slot answer to two names - each declaration
-    /// silently joining the other's resource. The id cannot carry the evidence,
-    /// so each claim also stores its name and compares it with the recorded
-    /// one.
+    /// The id of a shared resource is a 128-bit hash of its name, so two names
+    /// can produce the same id. If that happens, one slot answers to two names
+    /// and each declaration silently joins the other's resource. The id alone
+    /// cannot show the clash, so each registration also stores its name and
+    /// compares it with the recorded one.
     #[message(
         "shared resource names ",
         name_style(shared_name),
@@ -328,9 +350,10 @@ pub enum WorldError {
 
     /// One shared resource name, two different field shapes.
     ///
-    /// Size and alignment cannot tell `{u32, u32}` from `{f32, f32}`; when both
-    /// declarations carry a schema hash, the shapes can be compared and a
-    /// reinterpretation becomes a refusal instead of a silent misread.
+    /// Size and alignment cannot tell `{u32, u32}` from `{f32, f32}`. When both
+    /// declarations carry a schema hash, the shapes can be compared, and a
+    /// reinterpretation is refused instead of being read silently through the
+    /// wrong type.
     #[message(
         "shared resource ",
         name_style(shared_name),
@@ -352,11 +375,12 @@ pub enum WorldError {
     /// Two live registrations claim the same component type name under
     /// different [`ComponentId`]s.
     ///
-    /// The persistable-registration path replaces a same-name entry in its
-    /// persist maps when the host has announced that generation as superseded.
-    /// Without that announcement, an older column that still holds entities is
-    /// a concurrent peer - a second binary that linked the type and got its own
-    /// `TypeId` - and replacing it would drop its rows at the next reload.
+    /// When the host has announced that the older generation is superseded,
+    /// the persistable registration replaces its entry under that name. Without
+    /// that announcement, an older column that still holds entities belongs to
+    /// a second binary that linked the type and got its own `TypeId`. Replacing
+    /// it would drop its rows at the next reload, so the registration is
+    /// refused.
     ///
     /// Give the type a shared identity with `#[pill(shared)]` so both binaries
     /// resolve to one column instead of two.
@@ -382,18 +406,17 @@ pub enum WorldError {
         live_rows: usize,
     },
 
-    /// A persistable component was re-registered by a superseding generation
-    /// with a layout the previous generation's column cannot host.
+    /// A persistable component was registered again by a superseding generation
+    /// with a layout that the previous generation's column cannot hold.
     ///
-    /// The migration reads the rows the incoming generation spawned into the
-    /// old column through the incoming type. Those rows sit in slots spaced for
-    /// the old layout, so a wider alignment - or an old row size that is not a
-    /// multiple of the new alignment - makes the reads misaligned. That is
-    /// undefined behaviour, so the registration is refused and the host rolls
-    /// the reload back.
+    /// The migration reads the rows in the old column through the incoming
+    /// type. Those rows are spaced for the old layout, so a wider alignment, or
+    /// an old row size that is not a multiple of the new alignment, would make
+    /// every read misaligned. That is undefined behaviour, so the registration
+    /// is refused and the host rolls the reload back.
     ///
-    /// A size change that keeps the alignment is accepted, because the
-    /// add-a-field reloads need that shape to migrate.
+    /// A size change that keeps the alignment is accepted, because reloads that
+    /// add a field need that shape to migrate.
     #[message(
         "component ",
         name_style(type_name),
@@ -422,14 +445,15 @@ pub enum WorldError {
 
     /// Two different Rust types claim the same shared resource name.
     ///
-    /// A shared name is a process-wide identity, so two types holding it are
-    /// one resource: one slot, with whichever artifact inserts last replacing
-    /// the other's value. When their layouts also agree, reads through either
-    /// type succeed and quietly return the other resource's data.
+    /// A shared name is a process-wide identity, so two types that hold it are
+    /// one resource. There is one slot, and whichever artifact inserts last
+    /// replaces the other's value. When their layouts also agree, a read
+    /// through either type succeeds and quietly returns the other resource's
+    /// data.
     ///
-    /// The case this must not reject is one type compiled into two artifacts,
-    /// which is what a shared name is for. Those copies agree on the type's own
-    /// name; two different types do not.
+    /// One type compiled into two artifacts must not be rejected, because that
+    /// is what a shared name is for. Those copies agree on the type's own name,
+    /// and two different types do not.
     #[message(
         "shared resource name ",
         name_style(shared_name),
@@ -488,11 +512,11 @@ pub enum WorldError {
     /// succeed and silently return another component's data.
     ///
     /// One type compiled into two binaries must not be rejected, because that
-    /// is what shared identity is for. A name tells the two cases apart: the
-    /// same type compiled twice reports the same short name even when its
-    /// module paths differ. Only `#[pill(shared = "...")]` can produce the
-    /// refused case, because a plain `#[pill(shared)]` derives the name from
-    /// the module path and the type name.
+    /// is what shared identity is for. The name tells the two cases apart: the
+    /// same type compiled twice reports the same short name, even when its
+    /// module paths differ. Only a pinned `#[pill(shared = "...")]` can produce
+    /// the refused case, because a plain `#[pill(shared)]` derives the name
+    /// from the module path and the type name.
     #[message(
         "shared component name ",
         name_style(shared_name),
@@ -511,18 +535,18 @@ pub enum WorldError {
         incoming_type: String,
     },
 
-    /// Two binaries registered the same shared component with different
-    /// memory layouts.
+    /// Two binaries registered the same shared component with different memory
+    /// layouts.
     ///
     /// Every binary that links the component reaches it through one column, and
-    /// this check is the only thing that proves they agree about what a row
-    /// contains. Accepting the second registration would leave the two binaries
-    /// reading and writing one column at different field offsets, so it is
-    /// refused instead.
+    /// this check is the only proof that they agree about what a row contains.
+    /// Accepting the second registration would leave the two binaries reading
+    /// and writing one column at different field offsets, so it is refused.
     ///
-    /// Identity is resolved when the DLL loads, not by the compiler, so a field
-    /// reorder or type change compiles cleanly in both binaries and shows up
-    /// here. Rebuild both against the same definition.
+    /// Nothing in the compiler catches this. The two binaries are matched when
+    /// the DLL loads, so a field reorder or a type change compiles cleanly in
+    /// both, and only this check reports it. Rebuild both against the same
+    /// definition.
     #[message(
         "shared component ",
         name_style(shared_name),
@@ -553,13 +577,12 @@ pub enum WorldError {
         incoming_align: usize,
     },
 
-    /// A component type name resolved to more than one registered
-    /// [`ComponentId`].
+    /// A component type name matched more than one registered [`ComponentId`].
     ///
     /// A name is only useful when it identifies one column. More than one
-    /// surviving candidate means [`WorldError::ComponentNameCollision`] was not
-    /// enforced somewhere upstream, so this is reported instead of resolved by
-    /// an arbitrary tiebreak that could pick the wrong column.
+    /// surviving match means [`WorldError::ComponentNameCollision`] was not
+    /// enforced somewhere earlier in the call path. The lookup reports this
+    /// error instead of picking one match, which could be the wrong column.
     #[message(
         "component name ",
         name_style(type_name),
@@ -619,35 +642,12 @@ pub enum WorldError {
 }
 
 // =============================================================================
-// Refusal Messages
-// =============================================================================
-
-/// The refusal logged when two live registrations claim one component type
-/// name.
-///
-/// This is the one place the sentence lives. The log line that reports a
-/// [`WorldError::ComponentNameCollision`] uses this constant, so a second guard
-/// site cannot invent its own wording. It must not contain a double space or a
-/// line break, because the message is read verbatim in host logs.
-pub(crate) const COMPONENT_NAME_COLLISION_REFUSAL: &str =
-    "two live registrations claim one component type name; refusing to evict the peer's persist entries";
-
-/// The refusal logged when a reloading generation re-registers a persistable
-/// component with a layout the previous generation's column cannot host.
-///
-/// Written the same way as [`COMPONENT_NAME_COLLISION_REFUSAL`]: the log line
-/// that reports a [`WorldError::ComponentLayoutChanged`] uses this constant,
-/// and the reload migration suite matches its text.
-pub(crate) const COMPONENT_LAYOUT_CHANGED_REFUSAL: &str =
-    "was re-registered with a different size or alignment; keeping the running generation";
-
-// =============================================================================
 // Command Errors
 // =============================================================================
 
 /// Error returned when a deferred command cannot be executed.
 ///
-/// Command errors are non-fatal by default: the engine logs them and keeps
+/// Command errors are non-fatal by default. The engine logs them and keeps
 /// going. Call `Engine::set_should_exit_on_error(true)` and
 /// `Engine::process_frame` returns every failure to its caller instead.
 #[engine_error(namespace = engine::commands, runtime = ::pill_core::error)]
@@ -1096,8 +1096,8 @@ mod tests {
         let error = BuildError::ComponentNotRegistered {
             id: ComponentId::descriptor(9),
         };
-        let copied = error;
-        assert_eq!(error, copied);
+        let copied_error = error;
+        assert_eq!(error, copied_error);
     }
 
     /// System failures render the failing system's name with its error.

@@ -9,11 +9,11 @@
 //!
 //! # Design
 //!
-//! The vocabulary is the suites' API. `test_editor_egui.py` writes these
-//! lines, so a verb name or an argument order cannot change without the suite
-//! noticing. Both editors parse with this module and run only what their
-//! posture can. A verb a posture cannot run is refused with the same
-//! `[editor] scripted command rejected` line the Python side raises on. The
+//! The words these lines use are the test suites' API. `test_editor_egui.py`
+//! writes the lines, so renaming a verb or swapping two arguments breaks a
+//! suite. Both editors parse with this module and run only the commands their
+//! build supports. A command a build cannot run is refused with the same
+//! `[editor] scripted command rejected` line the Python side raises on. This
 //! module names model types only, so the browser build can link it.
 //!
 //! Arguments are whitespace-separated words. A trailing free-text value
@@ -21,8 +21,9 @@
 //! spaces. One surrounding pair of double quotes is removed, and a backslash
 //! escapes the character after it. A path that is not the last argument
 //! (`edit asset move <from> <to>`, `edit asset create <type> <folder> <name>`)
-//! keeps its spaces only when it is quoted, because the cursor's `path`
-//! reader stops a bare path at the first space.
+//! keeps its spaces only when it is quoted. A bare path in that position
+//! stops at the first space, because the cursor's `path` reader takes one
+//! word.
 //!
 //! `key <chord>` joins `ctrl`, `shift`, `alt` or `super` (`control`, `win`
 //! and `cmd` work too) with `+`, then names a letter, a digit, `f1`..`f24` or
@@ -41,7 +42,7 @@ use crate::layout::EditorTab;
 // =============================================================================
 
 /// What a scripted `command` line names as the subject of the invocation,
-/// before the executable resolves it.
+/// before the executable looks it up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptedTarget {
     /// No subject: the line ran a command the way a menu row does.
@@ -167,7 +168,8 @@ pub enum ScriptedCommand {
     Dump(Dump),
     /// `browser <folder>` - open one folder in the Assets grid.
     Browser(String),
-    /// `camera orbit|pan|dolly <delta>` - navigate the active view.
+    /// `camera orbit|pan <dx> <dy>`, `camera dolly <dy>` - navigate the active
+    /// view.
     Camera {
         /// The gesture to apply.
         navigation: CameraNavigation,
@@ -206,7 +208,8 @@ pub enum ScriptedCommand {
     /// range from the primary, as a Shift-click does.
     ///
     /// Reserved: the native runner answers it, the browser editor refuses it
-    /// by name, and no suite drives it - the grammar table is its only pin.
+    /// by name, and no suite drives it, so the parser's test table is the only
+    /// code that runs it.
     SelectRange(String),
     /// `select resource <name>` - move the shared selection onto an editable
     /// world resource.
@@ -215,9 +218,9 @@ pub enum ScriptedCommand {
     /// elements of the primary entity, replacing the element selection or
     /// extending it.
     ///
-    /// The ids are the tool's own. Until the tool layer reports a kind (the
-    /// tools stage), the editor records them under the `element` kind, so the
-    /// "one kind per selection" rule has something to hold.
+    /// The ids are the tool's own. When the active tool reports no elements,
+    /// the editor records them under the `element` kind, so the "one kind per
+    /// selection" rule has something to hold.
     SelectElement {
         /// The element ids to select, in selection order.
         ids: Vec<u64>,
@@ -236,7 +239,8 @@ pub enum ScriptedCommand {
         /// The new value, as the field's kind parses it.
         value: String,
     },
-    /// `edit resource <field> <value>` - one recorded resource field edit.
+    /// `edit resource <name> <field> <value>` - one recorded resource field
+    /// edit.
     EditResource {
         /// The resource's stable name.
         resource: String,
@@ -266,7 +270,8 @@ pub enum ScriptedCommand {
     /// `pick entity <entity> <component> <field>` - arm an entity reference
     /// row, so the next scene press names its reference.
     ///
-    /// Reserved: no suite drives it, so the grammar table is its only pin.
+    /// Reserved: no suite drives it, so the parser's test table is the only
+    /// code that runs it.
     PickEntity {
         /// The entity the field belongs to.
         entity: String,
@@ -425,8 +430,7 @@ pub enum ScriptedCommand {
 /// What a `palette` line asks of the command palette.
 ///
 /// The command changes the palette's state, not its pixels. The popup's own
-/// keys (arrows, Enter, Escape) make the same changes that a person's presses
-/// make.
+/// keys (arrows, Enter, Escape) make the same changes as a person's presses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteRequest {
     /// Open the palette with this query in the field.
@@ -452,8 +456,8 @@ pub enum Dump {
     /// `dump gizmos` - every component gizmo the world registered, whether an
     /// editor hid its type, and how many entities it drew last frame.
     Gizmos,
-    /// `dump icons` - the icons the loaded editor modules declared, and with a
-    /// type name, the icon that type resolves to.
+    /// `dump icons` - the icons the loaded editor modules declared, and, when
+    /// the line also names a type, the icon that type resolves to.
     Icons {
         /// The stored type name to resolve, when the line named one.
         probe: Option<String>,
@@ -486,8 +490,8 @@ pub enum Dump {
     /// and where that value comes from.
     ProjectSettings,
     /// `dump theme` - the theme the editor paints with, the layers it was
-    /// merged from, and the generation number that moves when they resolve
-    /// again.
+    /// merged from, and the generation number that increases each time those
+    /// layers are resolved again.
     Theme,
     /// `dump console` - the Console tab's filters and the rows they leave.
     Console,
@@ -644,6 +648,117 @@ impl ParseError {
 }
 
 // =============================================================================
+// Cursor
+// =============================================================================
+
+/// A position in one line, holding the text left after the words taken so
+/// far.
+struct Cursor<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Cursor<'a> {
+    /// A cursor over `line`, with its outer whitespace trimmed.
+    fn new(line: &'a str) -> Self {
+        Self { rest: line.trim() }
+    }
+
+    /// The next whitespace-delimited word, or `None` when nothing is left.
+    fn word(&mut self) -> Option<&'a str> {
+        let trimmed_rest = self.rest.trim_start();
+        if trimmed_rest.is_empty() {
+            self.rest = trimmed_rest;
+            return None;
+        }
+        match trimmed_rest.find(char::is_whitespace) {
+            Some(end) => {
+                self.rest = &trimmed_rest[end..];
+                Some(&trimmed_rest[..end])
+            }
+            None => {
+                self.rest = "";
+                Some(trimmed_rest)
+            }
+        }
+    }
+
+    /// Everything left, trimmed, with one surrounding `"..."` pair removed
+    /// and its backslash escapes applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns `reason` when the line has nothing left on it.
+    fn text(&mut self, reason: &str) -> Result<String, ParseError> {
+        let rest = self.rest.trim();
+        if rest.is_empty() {
+            return Err(ParseError::new(reason));
+        }
+        self.rest = "";
+        Ok(unquote(rest))
+    }
+
+    /// One path argument: a quoted path, which may hold spaces, or one word.
+    ///
+    /// A path is not always the last argument, so it cannot take the rest of
+    /// the line the way [`Cursor::text`] does. The quoted form is how one in
+    /// the middle keeps a space, and the bare form stops at the first one.
+    ///
+    /// # Errors
+    ///
+    /// Returns `reason` when no path is left, and its own sentence when a
+    /// quoted path is never closed.
+    fn path(&mut self, reason: &str) -> Result<String, ParseError> {
+        let rest = self.rest.trim();
+        if let Some(body) = rest.strip_prefix('"') {
+            let mut is_escaped = false;
+            for (index, character) in body.char_indices() {
+                match character {
+                    '\\' if !is_escaped => is_escaped = true,
+                    '"' if !is_escaped => {
+                        let quoted_length = index + 2;
+                        self.take(quoted_length);
+                        return Ok(unquote(&rest[..quoted_length]));
+                    }
+                    _ => is_escaped = false,
+                }
+            }
+            return Err(ParseError::new("path opens a quote it never closes"));
+        }
+        self.word()
+            .map(str::to_string)
+            .ok_or_else(|| ParseError::new(reason))
+    }
+
+    /// Consumes the first `length` bytes of what is left, after its leading
+    /// whitespace.
+    fn take(&mut self, length: usize) {
+        let rest = self.rest.trim_start();
+        self.rest = &rest[length.min(rest.len())..];
+    }
+
+    /// What is left of the line, trimmed, without consuming it.
+    fn rest(&self) -> &'a str {
+        self.rest.trim()
+    }
+
+    /// Refuses whatever is left after a verb took its arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming `verb` and the leftover text when the line has
+    /// words the verb did not take.
+    fn finish(&self, verb: &str) -> Result<(), ParseError> {
+        let rest = self.rest.trim();
+        if rest.is_empty() {
+            return Ok(());
+        }
+        Err(ParseError::new(format!(
+            "{verb} takes no more arguments, got '{rest}'"
+        )))
+    }
+}
+
+// =============================================================================
 // Parsing
 // =============================================================================
 
@@ -669,19 +784,19 @@ impl ScriptedCommand {
                 Ok(ScriptedCommand::Quit)
             }
             "undock" => {
-                let tab = tab(&mut cursor, "undock needs a tab")?;
+                let editor_tab = tab(&mut cursor, "undock needs a tab")?;
                 cursor.finish(verb)?;
-                Ok(ScriptedCommand::Undock(tab))
+                Ok(ScriptedCommand::Undock(editor_tab))
             }
             "tab" => {
-                let tab = tab(&mut cursor, "tab needs a tab name")?;
+                let editor_tab = tab(&mut cursor, "tab needs a tab name")?;
                 cursor.finish(verb)?;
-                Ok(ScriptedCommand::ActivateTab(tab))
+                Ok(ScriptedCommand::ActivateTab(editor_tab))
             }
             // `popout <tab>` moves a tab into its own OS window, and
             // `popout <tab> redock` moves it back into the dock.
             "popout" => {
-                let tab = tab(&mut cursor, "popout needs a tab name")?;
+                let editor_tab = tab(&mut cursor, "popout needs a tab name")?;
                 let redock = match cursor.word() {
                     Some("redock") => true,
                     Some(other) => {
@@ -692,7 +807,10 @@ impl ScriptedCommand {
                     None => false,
                 };
                 cursor.finish(verb)?;
-                Ok(ScriptedCommand::Popout { tab, redock })
+                Ok(ScriptedCommand::Popout {
+                    tab: editor_tab,
+                    redock,
+                })
             }
             "click" => {
                 let x = number(&mut cursor, "click needs an x and a y")?;
@@ -772,7 +890,7 @@ impl ScriptedCommand {
                 )),
             },
             // `problem open <index>` opens a Problems row the way a click
-            // does, which makes the executable spawn the configured editor.
+            // does, so the executable spawns the configured editor.
             // `safe_mode retry` presses the safe-mode panel's Retry button,
             // which the executable draws only while no shell is loaded.
             "safe_mode" => match cursor.word() {
@@ -823,8 +941,8 @@ impl ScriptedCommand {
                         id: id.to_string(),
                     })
                 }
-                // The write one of a panel's own rows queues, driven from the
-                // test channel instead of from the pointer.
+                // The field write that one of a panel's own rows queues, sent
+                // from the test channel instead of from the pointer.
                 Some("field") => {
                     let reason = "panel field needs a component, a field and a value";
                     let component = cursor.word().ok_or_else(|| ParseError::new(reason))?;
@@ -843,20 +961,20 @@ impl ScriptedCommand {
             // `palette <query>` opens the palette with the query typed in,
             // and `palette run` and `palette close` drive the open palette.
             "palette" => {
-                let first = cursor.word();
-                let tail = cursor.rest();
-                match (first, tail) {
+                let first_word = cursor.word();
+                let remaining_text = cursor.rest();
+                match (first_word, remaining_text) {
                     (Some("run"), "") => Ok(ScriptedCommand::Palette(PaletteRequest::Run)),
                     (Some("close"), "") => Ok(ScriptedCommand::Palette(PaletteRequest::Close)),
                     (None, _) => Ok(ScriptedCommand::Palette(PaletteRequest::Query(
                         String::new(),
                     ))),
-                    (Some(first), "") => Ok(ScriptedCommand::Palette(PaletteRequest::Query(
-                        first.to_string(),
-                    ))),
-                    (Some(first), tail) => Ok(ScriptedCommand::Palette(PaletteRequest::Query(
-                        format!("{first} {tail}"),
-                    ))),
+                    (Some(query_word), "") => Ok(ScriptedCommand::Palette(
+                        PaletteRequest::Query(query_word.to_string()),
+                    )),
+                    (Some(query_word), query_tail) => Ok(ScriptedCommand::Palette(
+                        PaletteRequest::Query(format!("{query_word} {query_tail}")),
+                    )),
                 }
             }
             "key" => {
@@ -917,25 +1035,25 @@ impl ScriptedCommand {
                     Ok(ScriptedCommand::SelectAsset(path))
                 }
                 Some("entity") => {
-                    let handle = cursor
+                    let entity_handle = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("select entity needs a handle"))?;
                     cursor.finish(verb)?;
-                    Ok(ScriptedCommand::SelectEntity(handle.to_string()))
+                    Ok(ScriptedCommand::SelectEntity(entity_handle.to_string()))
                 }
                 Some("add") => {
-                    let handle = cursor
+                    let entity_handle = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("select add needs a handle"))?;
                     cursor.finish(verb)?;
-                    Ok(ScriptedCommand::SelectAdd(handle.to_string()))
+                    Ok(ScriptedCommand::SelectAdd(entity_handle.to_string()))
                 }
                 Some("range") => {
-                    let handle = cursor
+                    let entity_handle = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("select range needs a handle"))?;
                     cursor.finish(verb)?;
-                    Ok(ScriptedCommand::SelectRange(handle.to_string()))
+                    Ok(ScriptedCommand::SelectRange(entity_handle.to_string()))
                 }
                 Some("resource") => {
                     let name = cursor
@@ -948,7 +1066,7 @@ impl ScriptedCommand {
                     let next = cursor
                         .word()
                         .ok_or_else(|| ParseError::new("select element needs ids"))?;
-                    let (add, list) = if next == "add" {
+                    let (add, id_list_text) = if next == "add" {
                         (
                             true,
                             cursor.word().ok_or_else(|| {
@@ -959,7 +1077,7 @@ impl ScriptedCommand {
                         (false, next)
                     };
                     cursor.finish(verb)?;
-                    let ids = list
+                    let ids = id_list_text
                         .split(',')
                         .map(|id| {
                             id.trim().parse::<u64>().map_err(|_| {
@@ -1041,7 +1159,7 @@ fn reset(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 /// Returns an error when the action is missing or unknown, and when `open`
 /// names no path.
 fn scene_action(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
-    let command = match cursor.word() {
+    let parsed_command = match cursor.word() {
         Some("new") => ScriptedCommand::SceneNew,
         Some("open") => {
             // Take the rest of the line, so a path with spaces in it parses.
@@ -1067,7 +1185,7 @@ fn scene_action(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> 
         None => return Err(ParseError::new("scene needs an action (new, open, save)")),
     };
     cursor.finish("scene")?;
-    Ok(command)
+    Ok(parsed_command)
 }
 
 /// `gizmo drag|press|release|<tool>`.
@@ -1123,15 +1241,15 @@ fn gizmo(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 /// Returns an error when the gesture is missing or unknown, and when the
 /// numbers it reads are missing or not numbers.
 fn camera(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
-    let action = cursor
+    let gesture_name = cursor
         .word()
         .ok_or_else(|| ParseError::new("camera needs orbit, pan, dolly or zoom"))?;
-    match action {
+    match gesture_name {
         "orbit" | "pan" => {
             let delta = point(cursor, "camera orbit and pan need two pixel deltas")?;
             cursor.finish("camera")?;
             Ok(ScriptedCommand::Camera {
-                navigation: if action == "orbit" {
+                navigation: if gesture_name == "orbit" {
                     CameraNavigation::Orbit
                 } else {
                     CameraNavigation::Pan
@@ -1166,20 +1284,20 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
     let target = cursor
         .word()
         .ok_or_else(|| ParseError::new("unknown dump target"))?;
-    let dump = match target {
+    let requested_dump = match target {
         "tabs" => Dump::Tabs,
         "scenes" => Dump::Scenes,
         "viewport" => Dump::Viewport,
         "grid" => Dump::Grid,
         "gizmos" => Dump::Gizmos,
         "icons" => {
-            // A bare `dump icons` lists the declarations; a line that names a
-            // type also resolves that type, which is how a suite proves a
-            // declared icon is the one a surface would draw.
+            // A bare `dump icons` lists the declarations. A line that also
+            // names a type resolves that type, which lets a suite prove a
+            // declared icon is the one a surface draws.
             let probe = cursor.word().map(str::to_string);
-            let dump = Dump::Icons { probe };
+            let requested_dump = Dump::Icons { probe };
             cursor.finish("dump icons")?;
-            return Ok(dump);
+            return Ok(requested_dump);
         }
         "cameras" => Dump::Cameras,
         "play" => Dump::Play,
@@ -1207,26 +1325,26 @@ fn dump(cursor: &mut Cursor<'_>) -> Result<Dump, ParseError> {
             let entity = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let component = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let field = cursor.word().ok_or_else(|| ParseError::new(reason))?;
-            let dump = Dump::Field {
+            let requested_dump = Dump::Field {
                 entity: entity.to_string(),
                 component: component.to_string(),
                 field: field.to_string(),
             };
             cursor.finish("dump field")?;
-            return Ok(dump);
+            return Ok(requested_dump);
         }
         _ => return Err(ParseError::new("unknown dump target")),
     };
     cursor.finish("dump")?;
-    Ok(dump)
+    Ok(requested_dump)
 }
 
-/// `dialog set name <text>` and `dialog submit`.
+/// `dialog set name <text>`, `dialog set type <type_name>` and `dialog submit`.
 ///
 /// # Errors
 ///
-/// Returns an error when the action is neither `set name` nor `submit`, and
-/// when the name text is missing.
+/// Returns an error when the action is neither `set` nor `submit`, when `set`
+/// names neither `name` nor `type`, and when the text after it is missing.
 fn dialog(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     match cursor.word() {
         Some("set") => match cursor.word() {
@@ -1295,8 +1413,8 @@ fn pick(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     match cursor.word() {
         Some("asset") => {
-            let edit = asset_edit(cursor)?;
-            Ok(ScriptedCommand::EditAsset(edit))
+            let parsed_asset_edit = asset_edit(cursor)?;
+            Ok(ScriptedCommand::EditAsset(parsed_asset_edit))
         }
         Some("set") => {
             let reason = "edit set needs an entity, a component, a field and a value";
@@ -1430,11 +1548,11 @@ fn edit(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
 /// closed.
 fn asset_edit(cursor: &mut Cursor<'_>) -> Result<AssetEdit, ParseError> {
     let reason = "edit asset needs create, delete, move or meta with its arguments";
-    let action = cursor
+    let asset_action = cursor
         .word()
         .ok_or_else(|| ParseError::new(reason))?
         .to_string();
-    match action.as_str() {
+    match asset_action.as_str() {
         "create" => {
             let type_name = cursor.word().ok_or_else(|| ParseError::new(reason))?;
             let folder = cursor.path("edit asset create needs a folder")?;
@@ -1469,14 +1587,14 @@ fn asset_edit(cursor: &mut Cursor<'_>) -> Result<AssetEdit, ParseError> {
 ///
 /// Returns an error when the id is missing, when a built-in id carries any
 /// argument, or when the target is neither `entity <name>` nor `asset <path>`.
-/// An id this build does not know is not an error here: the executable rejects
-/// it when nothing has registered it, so a module's command reads the same
-/// whether this parser predates it or not.
+/// An id this build does not know is not an error here. The executable rejects
+/// it when nothing has registered it, so a module's command works the same
+/// whether this parser knows the id or not.
 fn command(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
     let id = cursor
         .word()
         .ok_or_else(|| ParseError::new("command needs an id"))?;
-    let command = match id {
+    let parsed_command = match id {
         "editor.undo" => ScriptedCommand::Undo,
         "editor.redo" => ScriptedCommand::Redo,
         "editor.pause_toggle" => ScriptedCommand::PauseToggle,
@@ -1502,7 +1620,7 @@ fn command(cursor: &mut Cursor<'_>) -> Result<ScriptedCommand, ParseError> {
         },
     };
     cursor.finish("command")?;
-    Ok(command)
+    Ok(parsed_command)
 }
 
 /// The optional subject a scripted `command` line names.
@@ -1603,16 +1721,16 @@ fn chord(cursor: &mut Cursor<'_>) -> Result<KeyChord, ParseError> {
 
 /// One key name: a single letter or digit, `f1`..`f24`, or a named key.
 fn key_code(name: &str) -> Option<KeyCode> {
-    let lowered = name.to_ascii_lowercase();
-    if lowered.len() == 1 {
-        let character = lowered.chars().next()?;
+    let lowercase_key_name = name.to_ascii_lowercase();
+    if lowercase_key_name.len() == 1 {
+        let character = lowercase_key_name.chars().next()?;
         return match character {
             'a'..='z' => letter_key(character),
             '0'..='9' => digit_key(character),
             _ => None,
         };
     }
-    match lowered.as_str() {
+    match lowercase_key_name.as_str() {
         "escape" | "esc" => Some(KeyCode::Escape),
         "enter" | "return" => Some(KeyCode::Enter),
         "tab" => Some(KeyCode::Tab),
@@ -1658,8 +1776,8 @@ fn key_code(name: &str) -> Option<KeyCode> {
 
 /// The name a key prints as, for [`KeyChord::label`].
 ///
-/// The same names are what a tool's `on_key` hook is told, so a tool that
-/// names a key and a scripted line that spells one agree.
+/// The same names are what a tool's key handler (`tools::ToolKeyFn`) is told,
+/// so a tool that names a key and a scripted line that spells one agree.
 pub fn key_code_name(key: KeyCode) -> &'static str {
     match key {
         KeyCode::KeyA => "a",
@@ -1793,117 +1911,6 @@ fn digit_key(character: char) -> Option<KeyCode> {
     Some(key)
 }
 
-// =============================================================================
-// Cursor
-// =============================================================================
-
-/// A position in one line, holding the text left after the words taken so
-/// far.
-struct Cursor<'a> {
-    rest: &'a str,
-}
-
-impl<'a> Cursor<'a> {
-    /// A cursor over `line`, with its outer whitespace trimmed.
-    fn new(line: &'a str) -> Self {
-        Self { rest: line.trim() }
-    }
-
-    /// The next whitespace-delimited word, or `None` when the line is spent.
-    fn word(&mut self) -> Option<&'a str> {
-        let trimmed = self.rest.trim_start();
-        if trimmed.is_empty() {
-            self.rest = trimmed;
-            return None;
-        }
-        match trimmed.find(char::is_whitespace) {
-            Some(end) => {
-                self.rest = &trimmed[end..];
-                Some(&trimmed[..end])
-            }
-            None => {
-                self.rest = "";
-                Some(trimmed)
-            }
-        }
-    }
-
-    /// Everything left, trimmed, with one surrounding `"..."` pair removed
-    /// and its escapes resolved.
-    ///
-    /// # Errors
-    ///
-    /// Returns `reason` when the line has nothing left on it.
-    fn text(&mut self, reason: &str) -> Result<String, ParseError> {
-        let rest = self.rest.trim();
-        if rest.is_empty() {
-            return Err(ParseError::new(reason));
-        }
-        self.rest = "";
-        Ok(unquote(rest))
-    }
-
-    /// One path argument: a quoted path, which may hold spaces, or one word.
-    ///
-    /// A path is not always the last argument, so it cannot take the rest of
-    /// the line the way [`Cursor::text`] does. The quoted form is how one in
-    /// the middle keeps a space, and the bare form stops at the first one.
-    ///
-    /// # Errors
-    ///
-    /// Returns `reason` when no path is left, and its own sentence when a
-    /// quoted path is never closed.
-    fn path(&mut self, reason: &str) -> Result<String, ParseError> {
-        let rest = self.rest.trim();
-        if let Some(body) = rest.strip_prefix('"') {
-            let mut escaped = false;
-            for (index, character) in body.char_indices() {
-                match character {
-                    '\\' if !escaped => escaped = true,
-                    '"' if !escaped => {
-                        let quoted_length = index + 2;
-                        self.take(quoted_length);
-                        return Ok(unquote(&rest[..quoted_length]));
-                    }
-                    _ => escaped = false,
-                }
-            }
-            return Err(ParseError::new("path opens a quote it never closes"));
-        }
-        self.word()
-            .map(str::to_string)
-            .ok_or_else(|| ParseError::new(reason))
-    }
-
-    /// Consumes the first `length` bytes of what is left, after its leading
-    /// whitespace.
-    fn take(&mut self, length: usize) {
-        let rest = self.rest.trim_start();
-        self.rest = &rest[length.min(rest.len())..];
-    }
-
-    /// What is left of the line, trimmed, without consuming it.
-    fn rest(&self) -> &'a str {
-        self.rest.trim()
-    }
-
-    /// Refuses whatever is left after a verb took its arguments.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error naming `verb` and the leftover text when the line has
-    /// words the verb did not take.
-    fn finish(&self, verb: &str) -> Result<(), ParseError> {
-        let rest = self.rest.trim();
-        if rest.is_empty() {
-            return Ok(());
-        }
-        Err(ParseError::new(format!(
-            "{verb} takes no more arguments, got '{rest}'"
-        )))
-    }
-}
-
 /// One surrounding pair of double quotes removed, with a backslash escaping
 /// the character after it.
 fn unquote(text: &str) -> String {
@@ -2009,9 +2016,9 @@ mod tests {
     }
 
     /// A chord for the key it is given, with no modifiers held.
-    fn unmodified_chord(key_code: KeyCode) -> KeyChord {
+    fn unmodified_chord(key: KeyCode) -> KeyChord {
         KeyChord {
-            key: key_code,
+            key,
             control: false,
             shift: false,
             alt: false,
@@ -2359,7 +2366,7 @@ mod tests {
             Accept {
                 // Reserved for the shell's reference rows: the line arms the
                 // row, and the next scene press names it. No suite drives it,
-                // so this table is the only place the arm runs.
+                // so this test table is the only code that runs it.
                 line: "pick entity 3v1 ShowcaseComponent note",
                 command: ScriptedCommand::PickEntity {
                     entity: "3v1".to_string(),
@@ -2400,7 +2407,8 @@ mod tests {
             Accept {
                 // Reserved for the shell's Entities list. The native runner
                 // answers it, the browser editor refuses it by name, and no
-                // suite drives it, so this table is the only place it runs.
+                // suite drives it, so this test table is the only code that
+                // runs it.
                 line: "select range 3v4",
                 command: ScriptedCommand::SelectRange("3v4".to_string()),
             },
@@ -2663,9 +2671,8 @@ mod tests {
 
     #[test]
     fn quoted_and_padded_values_keep_their_text() {
-        // One surrounding pair of quotes is removed, escapes are resolved,
-        // and the value's own spaces survive. That is why the text form
-        // exists.
+        // One surrounding pair of quotes is removed, escapes are applied and
+        // the value's own spaces survive. That is why `Cursor::text` exists.
         assert_eq!(
             ScriptedCommand::parse("edit set 3v1 C f \"  padded  \""),
             Ok(ScriptedCommand::EditSet {

@@ -1,0 +1,26 @@
+[package]
+name = "pill_settings"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+# The settings index and resolution, as a host-side tool.
+[lib]
+# Not `lib.rs`: a panic's file-name fallback then has one candidate.
+path = "src/pill_settings.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+# The settings model; project files are parsed through it.
+pill_engine_core = { path = "../../engine/pill_engine_core" }
+# Settings documents are YAML.
+serde_norway = "0.9"
+# `resolve --json` is what the Python tools read.
+serde_json = "1"
+
+[[bin]]
+# `pill_settings list` and `resolve`, run by the Python tooling.
+name = "pill_settings"
+path = "src/main.rs"

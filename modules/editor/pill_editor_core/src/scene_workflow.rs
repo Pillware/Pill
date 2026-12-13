@@ -298,7 +298,7 @@ pub fn write_scene(engine: &mut Engine, path: Option<&str>) -> Result<OpenScene,
 fn existing_guid(engine: &mut Engine, path: &str) -> Option<AssetGuid> {
     let assets = engine.world_mut().get_resource_mut::<AssetManager>()?;
     assets
-        .import_standalone::<Scene>(Path::new(path))
+        .import_standalone_asset::<Scene>(Path::new(path))
         .ok()
         .and_then(|imported| imported.guid)
 }

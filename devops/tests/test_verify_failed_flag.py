@@ -84,6 +84,8 @@ def check_round_trip(verify, folder: Path, failures: List[str]) -> None:
         recorded = json.loads(path.read_text(encoding="utf-8"))
         check(failures, [step["state"] for step in recorded["steps"]] == ["failed", "passed", "skipped"],
               f"the record's states are {recorded['steps']}")
+        check(failures, [step.get("seconds") for step in recorded["steps"]] == [1.0, 2.0, 0.0],
+              f"the record's durations are {recorded['steps']}")
         path.unlink()
         check(failures, verify.last_failed_steps() is None, "a missing record must read as None")
         path.write_text("not json", encoding="utf-8")

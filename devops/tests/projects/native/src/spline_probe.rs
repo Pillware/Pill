@@ -31,8 +31,7 @@ const SPLINE_COMPONENT_NAME: &str = "pill_spline::Spline";
 /// Looked up by component name rather than held as a handle. A handle names a
 /// slot the world recycles and a stored one would have to be trusted across a
 /// reload; the probe exists to show what a *reload* does to identity, so it
-/// re-finds the entity every generation and compares ids instead (W-0048
-/// Stage 5).
+/// re-finds the entity every generation and compares ids instead.
 pub(crate) fn spline_entity(world: &World) -> Option<Entity> {
     world
         .entity_rows()
@@ -118,7 +117,7 @@ pub(crate) fn spline_probe_system(
     let midpoint = reference.get_location_at(0.5);
     // The stable id is part of the report because it is what a reload must not
     // change: the entity handle names a slot the world recycles, while the id
-    // names the entity itself (W-0048 Stage 5). `init` re-reads it from the
+    // names the entity itself. `init` re-reads it from the
     // world on every generation, so a generation that lost the entity prints
     // `entityid none` rather than a stale value.
     let entity_id = state.probe_entity_id.as_deref().unwrap_or("none");

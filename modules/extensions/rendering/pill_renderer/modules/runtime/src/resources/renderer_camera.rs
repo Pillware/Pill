@@ -2,25 +2,34 @@
 //!
 //! # Responsibilities
 //!
-//! - Own the uniform buffer and the bind group that every shader reading the
-//!   camera binds ([`RendererCamera`]).
-//! - Refill that buffer from the camera and transform components once per
+//! - Own the buffers and the bind group every shader reading the camera binds
+//!   ([`RendererCamera`]): the camera values, the shadow block, the shadow
+//!   mask, the reflection block and the reflected colours.
+//! - Refill the camera values from the camera and transform components once per
 //!   frame, and report an unusable projection input once per change.
+//! - Point the shadow and reflection bindings at the buffers a pass wrote, or
+//!   at a stand-in when the pass did not run.
 //!
 //! # Design
 //!
-//! The value and the GPU objects are separate: [`CameraParameters`] is the
-//! `#[repr(C)]` layout the shaders read, built by `pill_rendering_core` so
-//! every renderer fills the same one, and [`RendererCamera`] is the buffer and
-//! the bind group that hold it. The buffer is updated in place, so moving the
-//! camera costs one buffer write and no bind group rebuild.
+//! The values and the GPU objects are separate. [`CameraParameters`] is the
+//! `#[repr(C)]` layout the shaders read, and `pill_rendering_core` defines it
+//! so every renderer fills the same one. [`RendererCamera`] holds the buffers
+//! and the bind group. The buffers are updated in place, so moving the camera
+//! costs one buffer write and no bind group rebuild.
 //!
-//! A replacement of an unusable projection input is reported once per change
-//! rather than once per frame, so a value the game never fixes does not fill
-//! the log.
+//! When an unusable projection input is replaced, that is reported once per
+//! change instead of once per frame, so a value the game never fixes does not
+//! fill the log.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
+// The traced-shadow and reflection blocks, and their off values, are shared:
+// both renderers read the same bytes, so the layout and the code that fills it
+// live next to the HLSL header that declares them.
+use pill_rendering_shaders::layouts::{
+    ReflectionBlock as ReflectionParametersData, ShadowBlock as ShadowParametersData, SkyBlock,
+};
 use wgpu::util::DeviceExt;
 
 // Current crate
@@ -29,6 +38,10 @@ use crate::components::{CameraComponent, TransformComponent};
 // The camera values themselves, and the maths that fills them, are shared by
 // every renderer; only the GPU objects below belong to this one.
 pub use pill_rendering_core::camera::CameraParameters;
+// Where each role sits in this bind group, which is the one place a layer's
+// value reaches the lit shaders.
+use pill_renderer_api::Role;
+use pill_rendering_core::roles;
 
 // =============================================================================
 // RendererCameraHandle
@@ -37,79 +50,16 @@ pub use pill_rendering_core::camera::CameraParameters;
 pill_core::define_slot_key!(RendererCameraHandle);
 
 // =============================================================================
-// ShadowParametersData
-// =============================================================================
-
-/// The shadow values the lit shaders read, laid out as
-/// `pbr_surface.hlsl`'s `ShadowParams` declares them: four 32-bit words, which
-/// is also a uniform buffer's minimum size.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-struct ShadowParametersData {
-    /// Whether the ray tracing pass ran for this surface.
-    enabled: u32,
-    /// How many pixels wide the mask is.
-    mask_width: u32,
-    /// How many pixels tall the mask is.
-    mask_height: u32,
-    /// Unused, so the structure fills a whole uniform slot.
-    reserved: u32,
-}
-
-impl ShadowParametersData {
-    /// The values of a surface whose shadows are not traced.
-    fn off() -> Self {
-        Self {
-            enabled: 0,
-            mask_width: 1,
-            mask_height: 1,
-            reserved: 0,
-        }
-    }
-}
-
-// =============================================================================
-// ReflectionParametersData
-// =============================================================================
-
-/// The reflection values the lit shaders read, laid out as
-/// `pbr_surface.hlsl`'s `ReflectionParams` declares them: four 32-bit words.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-struct ReflectionParametersData {
-    /// Whether the reflection pass ran for this surface.
-    enabled: u32,
-    /// How many pixels wide the reflection buffer is.
-    width: u32,
-    /// How many pixels tall the reflection buffer is.
-    height: u32,
-    /// Unused, so the structure fills a whole uniform slot.
-    reserved: u32,
-}
-
-impl ReflectionParametersData {
-    /// The values of a surface whose reflections are not traced.
-    fn off() -> Self {
-        Self {
-            enabled: 0,
-            width: 1,
-            height: 1,
-            reserved: 0,
-        }
-    }
-}
-
-// =============================================================================
 // RendererCamera
 // =============================================================================
 
-/// The GPU-side resources of one camera: its uniform values, the buffer those
-/// values are written to, and the bind group that exposes the buffer to
-/// shaders.
+/// The GPU-side resources of one camera: the camera values and their buffer,
+/// the shadow and reflection blocks the lit shaders read, and the bind group
+/// that binds all of them.
 ///
 /// It is built once and then only updated in place. [`RendererCamera::update`]
-/// rewrites the buffer's contents on every frame, so moving the camera costs
-/// one buffer write and no bind group rebuild.
+/// rewrites the camera values on every frame, so moving the camera costs one
+/// buffer write and no bind group rebuild.
 #[derive(Debug)]
 pub struct RendererCamera {
     /// The values for the current frame. [`RendererCamera::update`] rebuilds
@@ -122,34 +72,47 @@ pub struct RendererCamera {
     /// The bind group every shader that reads the camera binds: at group 1 in
     /// the chain's pipelines and the mesh drawer, at group 0 in the overlay's.
     pub bind_group: wgpu::BindGroup,
-    /// Whether the ray tracing shadow pass ran for this surface, and the mask's
-    /// size, as the shaders read them.
+    /// The shadow block the shaders read: whether the ray tracing shadow pass
+    /// ran for this surface, and the mask's size.
     shadow_parameters_uniform_buffer: wgpu::Buffer,
-    /// The target the mask binding points at: the mask size while the pass
+    /// The target the mask binding points at: the mask's size while the pass
     /// runs, and `None` while it does not.
-    shadow_binding: Option<(u32, u32)>,
+    shadow_binding_size: Option<(u32, u32)>,
     /// The mask the bind group currently points at, kept so the group can be
     /// rebuilt when the other binding changes.
     shadow_mask_buffer: Option<wgpu::Buffer>,
     /// One readable value, bound in the mask's place while the pass does not
     /// run, so a shader never reads a buffer that does not exist.
-    shadow_stand_in: wgpu::Buffer,
-    /// Whether the reflection pass ran for this surface, and the buffer's size,
-    /// as the shaders read them.
+    shadow_mask_stand_in: wgpu::Buffer,
+    /// The reflection block the shaders read: whether the reflection pass ran
+    /// for this surface, and the buffer's size.
     reflection_parameters_uniform_buffer: wgpu::Buffer,
-    /// The target the reflection binding points at: the buffer size while the
+    /// The target the reflection binding points at: the buffer's size while the
     /// pass runs, and `None` while it does not.
-    reflection_binding: Option<(u32, u32)>,
+    reflection_binding_size: Option<(u32, u32)>,
     /// The colours the bind group currently points at, kept for the same
     /// reason as `shadow_mask_buffer`.
     reflection_colour_buffer: Option<wgpu::Buffer>,
     /// One zero value, bound in the reflection buffer's place while the pass
     /// does not run.
-    reflection_stand_in: wgpu::Buffer,
+    reflection_colour_stand_in: wgpu::Buffer,
+    /// The sky block the lit shaders read: whether the scene stands in a sky,
+    /// how its pass draws the panorama, and the average radiance the ambient
+    /// term already carries.
+    sky_parameters_uniform_buffer: wgpu::Buffer,
+    /// The panorama's asset key the bind group currently points at, or zero for
+    /// the stand-in, so the group is rebuilt only when the scene's sky changes.
+    sky_panorama_key: u64,
+    /// The panorama the bind group currently points at, kept so the group can be
+    /// rebuilt when another binding changes.
+    sky_texels_buffer: Option<wgpu::Buffer>,
+    /// One zeroed texel, bound in the panorama's place while the scene stands in
+    /// no sky.
+    sky_texels_stand_in: wgpu::Buffer,
     /// Whether the last update already found unusable projection values and
-    /// warned about them. The flag keeps that warning to once per change
-    /// instead of once per frame, and clears when the values become usable.
-    projection_reported: bool,
+    /// warned about them. It keeps that warning to once per change instead of
+    /// once per frame, and clears when the values become usable.
+    unusable_projection_reported: bool,
 }
 
 impl RendererCamera {
@@ -171,7 +134,7 @@ impl RendererCamera {
             });
 
         // The shadow parameters start with the pass off, so the lit shaders
-        // shade exactly what they shaded before the path existed.
+        // shade as if no shadow mask were bound.
         let shadow_parameters = ShadowParametersData::off();
         let shadow_parameters_uniform_buffer =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -180,7 +143,7 @@ impl RendererCamera {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         // A stand-in the shader can always read: one value, fully lit.
-        let shadow_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let shadow_mask_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shadow_mask_stand_in"),
             contents: bytemuck::cast_slice(&[1.0_f32]),
             usage: wgpu::BufferUsages::STORAGE,
@@ -195,9 +158,24 @@ impl RendererCamera {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
         // One black pixel, so a shader that reads it blends in nothing.
-        let reflection_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("reflection_colour_stand_in"),
-            contents: bytemuck::cast_slice(&[[0.0_f32; 4]]),
+        let reflection_colour_stand_in =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("reflection_colour_stand_in"),
+                contents: bytemuck::cast_slice(&[[0.0_f32; 4]]),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+
+        // The sky starts off: a block with no panorama and no average light, and
+        // one zeroed texel for the binding to point at.
+        let sky_parameters_uniform_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sky_parameters_buffer"),
+                contents: bytemuck::bytes_of(&SkyBlock::off()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let sky_texels_stand_in = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sky_texels_stand_in"),
+            contents: bytemuck::cast_slice(&[[0u32; 2]]),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
@@ -205,10 +183,20 @@ impl RendererCamera {
             device,
             &camera_bind_group_layout,
             &parameters_uniform_buffer,
-            &shadow_parameters_uniform_buffer,
-            &shadow_stand_in,
-            &reflection_parameters_uniform_buffer,
-            &reflection_stand_in,
+            [
+                (
+                    Role::ShadowVisibility,
+                    &shadow_parameters_uniform_buffer,
+                    &shadow_mask_stand_in,
+                ),
+                (
+                    Role::ReflectionColour,
+                    &reflection_parameters_uniform_buffer,
+                    &reflection_colour_stand_in,
+                ),
+            ],
+            &sky_parameters_uniform_buffer,
+            &sky_texels_stand_in,
         );
 
         Self {
@@ -217,86 +205,146 @@ impl RendererCamera {
             bind_group_layout: camera_bind_group_layout,
             bind_group,
             shadow_parameters_uniform_buffer,
-            shadow_binding: None,
+            shadow_binding_size: None,
             shadow_mask_buffer: None,
-            shadow_stand_in,
+            shadow_mask_stand_in,
             reflection_parameters_uniform_buffer,
-            reflection_binding: None,
+            reflection_binding_size: None,
             reflection_colour_buffer: None,
-            reflection_stand_in,
-            projection_reported: false,
+            reflection_colour_stand_in,
+            sky_parameters_uniform_buffer,
+            sky_panorama_key: 0,
+            sky_texels_buffer: None,
+            sky_texels_stand_in,
+            unusable_projection_reported: false,
         }
     }
 
-    /// Points the shaders at `mask` for `size`, or back at the stand-in.
+    /// Points the lit shaders at the scene's sky, or at the stand-in when the
+    /// scene stands in none.
+    ///
+    /// `sky` carries the panorama's asset key, its texels and the block saying
+    /// how the sky pass draws them. The block is written every frame - a game
+    /// may animate the exposure or the rotation - and the bind group is rebuilt
+    /// only when the panorama itself changes, because that is when the binding
+    /// would point somewhere else.
+    pub fn bind_sky(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sky: Option<(u64, &wgpu::Buffer, SkyBlock)>,
+    ) {
+        let (panorama_key, texels, sky_block) = match sky {
+            Some((panorama_key, texels, sky_block)) => (panorama_key, Some(texels), sky_block),
+            None => (0, None, SkyBlock::off()),
+        };
+        queue.write_buffer(
+            &self.sky_parameters_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&sky_block),
+        );
+        if panorama_key == self.sky_panorama_key
+            && texels.is_some() == self.sky_texels_buffer.is_some()
+        {
+            return;
+        }
+        self.sky_panorama_key = panorama_key;
+        self.sky_texels_buffer = texels.cloned();
+        self.rebuild_bind_group(device);
+    }
+
+    /// Points the shaders at `mask` for `mask_size`, or back at the stand-in.
     ///
     /// `None` turns the pass off: the shaders read the stand-in and the
     /// `enabled` flag says not to. The bind group is rebuilt only when what it
     /// should point at changed, so a frame that draws the same surface again
-    /// costs nothing.
-    pub fn bind_shadow_mask(
+    /// costs nothing. Reached through [`Self::bind_role`], which is the seam
+    /// every layer uses.
+    fn bind_shadow_mask(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mask: Option<&wgpu::Buffer>,
-        size: (u32, u32),
+        mask_size: (u32, u32),
     ) {
-        let wanted = mask.map(|_| size);
-        if wanted == self.shadow_binding {
+        let wanted_binding_size = mask.map(|_| mask_size);
+        if wanted_binding_size == self.shadow_binding_size {
             return;
         }
-        let parameters = match mask {
-            Some(_) => ShadowParametersData {
-                enabled: 1,
-                mask_width: size.0.max(1),
-                mask_height: size.1.max(1),
-                reserved: 0,
-            },
-            None => ShadowParametersData::off(),
+        let role_fill = roles::RoleFill::from_size(wanted_binding_size);
+        let shadow_parameters = if role_fill.is_filled() {
+            ShadowParametersData::with_traced_mask(role_fill.size().0, role_fill.size().1)
+        } else {
+            ShadowParametersData::off()
         };
         queue.write_buffer(
             &self.shadow_parameters_uniform_buffer,
             0,
-            bytemuck::bytes_of(&parameters),
+            bytemuck::bytes_of(&shadow_parameters),
         );
         self.shadow_mask_buffer = mask.cloned();
-        self.shadow_binding = wanted;
+        self.shadow_binding_size = wanted_binding_size;
         self.rebuild_bind_group(device);
     }
 
-    /// Points the shaders at `colour` for `size`, or back at the stand-in.
+    /// Points the shaders at `colour` for `reflection_size`, or back at the
+    /// stand-in.
     ///
     /// `None` turns the pass off, the same way [`Self::bind_shadow_mask`] does
     /// for the mask. The bind group is rebuilt only when what it points at
-    /// changed.
-    pub fn bind_reflection_colour(
+    /// changed. Reached through [`Self::bind_role`].
+    fn bind_reflection_colour(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         colour: Option<&wgpu::Buffer>,
-        size: (u32, u32),
+        reflection_size: (u32, u32),
     ) {
-        let wanted = colour.map(|_| size);
-        if wanted == self.reflection_binding {
+        let wanted_binding_size = colour.map(|_| reflection_size);
+        if wanted_binding_size == self.reflection_binding_size {
             return;
         }
-        let parameters = match colour {
-            Some(_) => ReflectionParametersData {
-                enabled: 1,
-                width: size.0.max(1),
-                height: size.1.max(1),
-                reserved: 0,
-            },
-            None => ReflectionParametersData::off(),
+        let role_fill = roles::RoleFill::from_size(wanted_binding_size);
+        let reflection_parameters = if role_fill.is_filled() {
+            ReflectionParametersData::with_traced_buffer(role_fill.size().0, role_fill.size().1)
+        } else {
+            ReflectionParametersData::off()
         };
         queue.write_buffer(
             &self.reflection_parameters_uniform_buffer,
             0,
-            bytemuck::bytes_of(&parameters),
+            bytemuck::bytes_of(&reflection_parameters),
         );
         self.reflection_colour_buffer = colour.cloned();
-        self.reflection_binding = wanted;
+        self.reflection_binding_size = wanted_binding_size;
         self.rebuild_bind_group(device);
+    }
+
+    /// Points a role at `value` for `size`, or back at its stand-in.
+    ///
+    /// This is the seam every layer goes through: a provider hands the role its
+    /// buffer, and the binding the shaders read is the one
+    /// [`pill_rendering_core::roles`] states for it. `None` turns the role off,
+    /// which writes the layer's parameters as off and binds the stand-in, so the
+    /// shaders read a value that changes no pixel.
+    pub fn bind_role(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        role: Role,
+        value: Option<&wgpu::Buffer>,
+        size: (u32, u32),
+    ) {
+        match role {
+            Role::ShadowVisibility => self.bind_shadow_mask(device, queue, value, size),
+            Role::ReflectionColour => self.bind_reflection_colour(device, queue, value, size),
+            // A role this renderer does not carry has no binding to point at;
+            // the contract's table is what decides that, not this match.
+            _ => debug_assert!(
+                roles::slot(role).is_none(),
+                "a bound role has no binding in this camera"
+            ),
+        }
     }
 
     /// Rebuilds the bind group from whatever the two ray tracing bindings
@@ -305,57 +353,75 @@ impl RendererCamera {
         let shadow_mask = self
             .shadow_mask_buffer
             .as_ref()
-            .unwrap_or(&self.shadow_stand_in);
-        let reflection = self
+            .unwrap_or(&self.shadow_mask_stand_in);
+        let reflection_colour = self
             .reflection_colour_buffer
             .as_ref()
-            .unwrap_or(&self.reflection_stand_in);
+            .unwrap_or(&self.reflection_colour_stand_in);
+        let sky_texels = self
+            .sky_texels_buffer
+            .as_ref()
+            .unwrap_or(&self.sky_texels_stand_in);
         self.bind_group = Self::create_bind_group(
             device,
             &self.bind_group_layout,
             &self.parameters_uniform_buffer,
-            &self.shadow_parameters_uniform_buffer,
-            shadow_mask,
-            &self.reflection_parameters_uniform_buffer,
-            reflection,
+            [
+                (
+                    Role::ShadowVisibility,
+                    &self.shadow_parameters_uniform_buffer,
+                    shadow_mask,
+                ),
+                (
+                    Role::ReflectionColour,
+                    &self.reflection_parameters_uniform_buffer,
+                    reflection_colour,
+                ),
+            ],
+            &self.sky_parameters_uniform_buffer,
+            sky_texels,
         );
     }
 
-    /// Builds the bind group the lit shaders bind for their camera, their
-    /// shadow state, their mask and their reflected colours.
+    /// Builds the bind group the lit shaders bind, entry by entry from the
+    /// contract's role table: the camera's own values first, then each role's
+    /// parameters and its value, then the sky's block and its texels.
     fn create_bind_group(
         device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        parameters: &wgpu::Buffer,
-        shadow_parameters: &wgpu::Buffer,
-        shadow_mask: &wgpu::Buffer,
-        reflection_parameters: &wgpu::Buffer,
-        reflection_colour: &wgpu::Buffer,
+        bind_group_layout: &wgpu::BindGroupLayout,
+        parameters_uniform_buffer: &wgpu::Buffer,
+        role_bindings: [(Role, &wgpu::Buffer, &wgpu::Buffer); 2],
+        sky_parameters: &wgpu::Buffer,
+        sky_texels: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
+        let mut bind_group_entries = vec![wgpu::BindGroupEntry {
+            binding: roles::CAMERA_VALUES_BINDING,
+            resource: parameters_uniform_buffer.as_entire_binding(),
+        }];
+        for (role, role_parameters, role_value_buffer) in role_bindings {
+            let role_slot = roles::slot(role)
+                .unwrap_or_else(|| panic!("{} has no binding in the camera", role.name()));
+            bind_group_entries.push(wgpu::BindGroupEntry {
+                binding: role_slot.parameters_binding,
+                resource: role_parameters.as_entire_binding(),
+            });
+            bind_group_entries.push(wgpu::BindGroupEntry {
+                binding: role_slot.value_binding,
+                resource: role_value_buffer.as_entire_binding(),
+            });
+        }
+        bind_group_entries.push(wgpu::BindGroupEntry {
+            binding: roles::SKY_PARAMETERS_BINDING,
+            resource: sky_parameters.as_entire_binding(),
+        });
+        bind_group_entries.push(wgpu::BindGroupEntry {
+            binding: roles::SKY_TEXELS_BINDING,
+            resource: sky_texels.as_entire_binding(),
+        });
+        bind_group_entries.sort_by_key(|entry| entry.binding);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0, // (set = 1, binding = 0)
-                    resource: parameters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1, // (set = 1, binding = 1)
-                    resource: shadow_parameters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2, // (set = 1, binding = 2)
-                    resource: shadow_mask.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3, // (set = 1, binding = 3)
-                    resource: reflection_parameters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4, // (set = 1, binding = 4)
-                    resource: reflection_colour.as_entire_binding(),
-                },
-            ],
+            layout: bind_group_layout,
+            entries: &bind_group_entries,
             label: Some("camera_parameters_bind_group"),
         })
     }
@@ -374,23 +440,47 @@ impl RendererCamera {
         aspect: f32,
     ) {
         // Step 1: Rebuild the values for this frame.
-        let substitution_report =
-            self.parameters_data
-                .update(camera_component, transform_component, aspect);
+        let projection_substitution_report = self.parameters_data.update_from_components(
+            camera_component,
+            transform_component,
+            aspect,
+        );
         // Step 2: Warn once for each change, not once per frame.
-        match substitution_report {
-            Some(reason) if !self.projection_reported => {
+        match projection_substitution_report {
+            Some(reason) if !self.unusable_projection_reported => {
                 pill_core::warn!(
                     target: telemetry_target::RENDERING,
                     "camera projection has unusable values ({reason}); the renderer substitutes defaults"
                 );
-                self.projection_reported = true;
+                self.unusable_projection_reported = true;
             }
-            None => self.projection_reported = false,
+            None => self.unusable_projection_reported = false,
             Some(_) => {}
         }
         // Step 3: Upload the values. This write is ordered before every
         // command buffer submitted after it, so this frame's passes read them.
+        queue.write_buffer(
+            &self.parameters_uniform_buffer,
+            0,
+            bytemuck::cast_slice(&[self.parameters_data]),
+        );
+    }
+
+    /// Uploads camera values given as a position and a combined
+    /// view-projection matrix.
+    ///
+    /// A renderer that draws an off-screen snapshot is handed its camera this
+    /// way, because a pick crops the projection to the neighbourhood of one
+    /// pixel and no camera component can express that.
+    pub fn update_from_matrices(
+        &mut self,
+        queue: &wgpu::Queue,
+        position: [f32; 3],
+        view_projection: pill_core::math::Matrix4f,
+    ) {
+        self.parameters_data
+            .update_from_matrices(position, view_projection);
+        self.unusable_projection_reported = false;
         queue.write_buffer(
             &self.parameters_uniform_buffer,
             0,

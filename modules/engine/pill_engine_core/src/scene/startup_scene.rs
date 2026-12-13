@@ -19,11 +19,12 @@
 //! after its modules.
 //!
 //! A managed (C#) project registers its components inside `start`, so it gets
-//! the scene once `start` has returned - the earliest point at which its
-//! component types exist.
+//! the scene once `start` has returned. That is the earliest point at which
+//! its component types exist.
 //!
-//! A load that fails is logged and not passed back: a missing or unreadable
-//! scene must not stop a project from starting with its own scene.
+//! A load that fails is reported back to the caller, which logs it and starts
+//! the project anyway. A missing or unreadable scene must not stop a project
+//! from running with its own scene.
 
 // External crates
 use pill_core::telemetry::telemetry_target;
@@ -68,20 +69,21 @@ pub fn queue_startup_scene(world: &mut World, path: impl Into<String>) {
     world.insert_resource(StartupScene { path: path.into() });
 }
 
-/// Load the queued startup scene, if one was queued.
+/// Loads the queued startup scene, if one was queued.
 ///
-/// `None` when nothing was queued, or when the request could not be taken out
-/// of the world (that failure is logged). Otherwise the `SceneLoad` says what
-/// the load created and what it had to skip.
+/// Returns `None` when nothing was queued, or when the request could not be
+/// taken out of the world (that failure is logged). Otherwise the `SceneLoad`
+/// says what the load created and what it had to skip.
 ///
 /// # Errors
 ///
-/// The inner `Err` carries the reason the scene could not be read.
+/// The inner `Err` carries the reason the load failed.
 /// [`crate::asset_loading::import_scene_document`] returns it when no asset
-/// types are registered, when `path` is not a scene file, or when the file
-/// cannot be loaded or kept loaded. A scene that reads but loses parts still
-/// returns `Ok`: unknown components and unresolved references are counted in
-/// the [`SceneLoad`] instead.
+/// types are registered, when the engine has no asset manager, when `path` is
+/// not a scene file, and when the file cannot be loaded or kept loaded. A
+/// scene that reads but loses parts still returns `Ok`. Its unknown
+/// components and unresolved references are counted in the [`SceneLoad`]
+/// instead.
 pub fn apply_startup_scene(engine: &mut Engine) -> Option<Result<SceneLoad, String>> {
     // Step 1: Take the queued request. If it cannot be removed, log that and
     // return `None`, as if nothing had been queued.
@@ -100,8 +102,9 @@ pub fn apply_startup_scene(engine: &mut Engine) -> Option<Result<SceneLoad, Stri
     Some(load_startup_scene(engine, &startup_scene.path))
 }
 
-/// Load the scene at `path` into `engine`, through the one scene loader every
-/// entry point shares.
+/// Loads the scene at `path` into `engine`, through
+/// [`load_scene_asset`](crate::asset_loading::load_scene_asset), the loader
+/// the engine's scene API also uses.
 ///
 /// When the host built an asset database - a shipped pack's index, or an index
 /// of the project's files - the scene's references resolve through it. That is
@@ -111,8 +114,9 @@ pub fn apply_startup_scene(engine: &mut Engine) -> Option<Result<SceneLoad, Stri
 ///
 /// # Errors
 ///
-/// Returns the reason when no asset types are registered, when `path` is not a
-/// scene file, or when the file cannot be loaded or kept loaded.
+/// Returns the reason when no asset types are registered, when the engine has
+/// no asset manager, when `path` is not a scene file, and when the file cannot
+/// be loaded or kept loaded.
 fn load_startup_scene(engine: &mut Engine, path: &str) -> Result<SceneLoad, String> {
     let scene_load = crate::asset_loading::load_scene_asset(engine, path)?;
     pill_core::info!(

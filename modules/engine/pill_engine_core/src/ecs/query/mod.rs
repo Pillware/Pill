@@ -2,10 +2,11 @@
 //!
 //! # Responsibilities
 //!
-//! - Defines the [`Query`] type as the primary entry point for component iteration.
-//! - Provides [`QueryTarget`] for data shapes (`&T`, `&mut T`, `Entity`, tuples).
-//! - Provides [`QueryFilter`] for predicates (`With`, `Without`, `Changed`, `Added`, `Or`).
-//! - Implements sequential ([`QueryIterMut`]) and parallel ([`ParQueryIter`]) iterators.
+//! - Re-exports [`Query`], the primary entry point for component iteration.
+//! - Re-exports [`QueryTarget`] for data shapes (`&T`, `&mut T`, `Entity`, tuples).
+//! - Re-exports [`QueryFilter`] and the filter predicates (`With`, `Without`,
+//!   `Changed`, `Added`, `Or`).
+//! - Re-exports the sequential ([`QueryIterMut`]) and parallel ([`ParQueryIter`]) iterators.
 //! - Re-exports [`Res`] / [`ResMut`] for resource access in systems.
 //!
 //! # Design
@@ -13,9 +14,10 @@
 //! A query has a target (the data it fetches for each row) and a filter (the
 //! rows it leaves out). The target turns its component ids into one
 //! [`ComponentMask`](crate::component::ComponentMask). The filter adds
-//! `(include, exclude)` pairs of masks. An archetype passes the filter when it
-//! holds every component in one pair's include mask and none in that pair's
-//! exclude mask. The query yields an archetype only when it passes the target
+//! `(include, exclude)` pairs of masks. A pair matches an archetype when the
+//! archetype holds every component in the pair's include mask and none in its
+//! exclude mask, and the archetype passes the filter when any one pair
+//! matches it. The query yields an archetype only when it passes the target
 //! mask and the filter. A filter with no restrictions adds no pairs, and then
 //! the target mask alone decides.
 //!
@@ -93,7 +95,8 @@ pub use target::{QueryTarget, ReadOnlyQueryTarget};
 /// once per `par_iter_mut` call. It keeps the target and filter state resolved
 /// for that archetype, and the number of rows they were resolved against.
 pub(crate) struct FilteredArchetypeRange<TargetState, FilterState> {
-    /// Cached storage pointers this target resolved for the archetype.
+    /// What the target resolved for this archetype, such as its cached
+    /// storage pointers.
     pub(crate) target_state: TargetState,
     /// Cached state the row filter needs for this archetype.
     pub(crate) filter_state: FilterState,

@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-# `cdylib` for a hot-reloading build, where the host loads this as a DLL, and
-# `rlib` so a shipping or web build can link the project into the binary.
+# `cdylib` for hot reload, where the host loads this as a DLL, and `rlib` for
+# shipping or web builds that link the project into the binary.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
@@ -13,6 +13,6 @@ pill_core = { path = "../../../../engine/pill_core" }
 pill_engine = { path = "../../../../engine/pill_engine" }
 pill_spline = { path = "../../modules/runtime", default-features = false }
 
-# A project is not a Cargo workspace member: the host generates a
-# `host_project_uber_spline` crate and builds it against this manifest.
+# Not a workspace member: the host builds a generated `host_project_uber_spline`
+# crate against this manifest.
 [workspace]

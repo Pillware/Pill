@@ -8,12 +8,12 @@ REQUIREMENTS
   - Python 3.8+ (standard library only; Pillow, when installed, adds the
     picture check)
   - Rust toolchain with the `wasm32-unknown-unknown` target and `wasm-pack` on
-    PATH (see `devops/tools/build_web.py`)
+    PATH (see `devops/core/web.py`)
   - Chrome or Edge with WebGPU (Chrome/Edge 113+); `PILL_WEB_BROWSER` may name
     the executable
 
 DESCRIPTION
-    `devops/tools/build_web.py --dev` builds `devops/tests/projects/scene`, a
+    `pill.py run --web` builds `devops/tests/projects/scene`, a
     project with a `res` directory, so the asset pack is exercised too. The
     build is served on a free local port and opened in a headless browser with
     WebGPU enabled, driven through the Chrome DevTools Protocol. Before the
@@ -40,7 +40,7 @@ DESCRIPTION
     because the logged reactions are the default project's. `--save-capture`
     keeps the last canvas capture as a PNG, for a look at what was drawn.
 
-    `--editor` builds the editor posture instead (`build_web.py --dev --editor`)
+    `--editor` builds the editor posture instead (`pill.py run --web --editor`)
     and drives its scripted channel: `dump play`, `command editor.play`,
     `dump play`, `command editor.stop`, `dump play`, one line per
     `EDITOR_STEP_SECONDS` once `window.pillEditor` exists. It asserts that the
@@ -98,11 +98,12 @@ from core.suite_common import (  # noqa: E402
 # The project built for the browser by default; its web build lands in the
 # project's `build/web`.
 PROJECT = repository_relative(SCENE_PROJECT_ROOT)
-BUILD_SCRIPT = REPOSITORY_ROOT / "devops" / "tools" / "build_web.py"
+PILL = REPOSITORY_ROOT / "devops" / "tools" / "pill.py"
 
 # Tokens the page's console must show.
 PACK_TOKEN = "mounted the fetched asset pack"
 FIRST_FRAME_TOKEN = "First frame: Presented; camera=true"
+# The player's frame-statistics line, `Heartbeat | fps=… entity_count=…`.
 FRAME_TOKEN = "Heartbeat"
 # The pack the page fetches, and the window of a `res` file the module must not
 # contain: a browser build keeps its assets out of the wasm.
@@ -470,10 +471,9 @@ def run_smoke_test(
         return 1
 
     # Step 1: build, restoring the shipping bundle the build regenerates.
-    build_command = [sys.executable, str(BUILD_SCRIPT), "--dev"]
+    build_command = [sys.executable, str(PILL), "run", project, "--web"]
     if editor:
         build_command.append("--editor")
-    build_command.append(project)
     print(f"\n  [BUILD] {' '.join(build_command[3:])}")
     snapshot = snapshot_paths(SHIPPING_BUNDLE_PATHS)
     try:

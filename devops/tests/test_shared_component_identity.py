@@ -274,7 +274,7 @@ TIME_PROBE = """\
 # starts.
 REPORT_OPT_IN = """\
     // Injected by the shared-identity suite: the engine's periodic ECS report
-    // is opt-in (W-0094), and this scenario reads the column count from it.
+    // is opt-in, and this scenario reads the column count from it.
     engine.set_ecs_diagnostics_interval(Some(
         pill_engine::diagnostics::DEFAULT_REPORT_INTERVAL,
     ));

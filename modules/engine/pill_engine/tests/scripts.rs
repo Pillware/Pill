@@ -13,8 +13,8 @@
 //! The declarations are collected by the `pill_engine` copy linked into this
 //! test binary, which is the same shape a project or a module has, so calling
 //! `run_artifact_registration` here exercises the real path. The scripts append
-//! to a process-wide log instead of a component, because the order they run in
-//! is the whole observation: a component would need a second entity and a
+//! to a process-wide log instead of writing to a component. The order they run
+//! in is the whole observation, and a component would need a second entity and a
 //! handle to reach it, which says nothing more about ordering.
 
 // Standard library
@@ -25,15 +25,15 @@ use pill_engine::component_registry;
 use pill_engine::script;
 use pill_engine::{Component, Engine, ScriptComponent, ScriptContext, ScriptDeclaration};
 
-/// The order the declared scripts ran in, in the sequence they ran.
+/// The names of the scripts that ran, in the order they ran.
 static RUN_ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// Appends one script's name to [`RUN_ORDER`].
-fn record_run(name: &'static str) {
+fn record_run(script_name: &'static str) {
     RUN_ORDER
         .lock()
         .expect("the run log is not poisoned")
-        .push(name);
+        .push(script_name);
 }
 
 /// Declares a script whose update order puts it after [`EarlyDeclaredScript`].
@@ -69,7 +69,7 @@ impl ScriptComponent for EarlyDeclaredScript {
 #[derive(Debug, Default)]
 struct EditModeDeclaredScript {
     /// How many times the engine ran it.
-    runs: u32,
+    run_count: u32,
 }
 
 impl Component for EditModeDeclaredScript {}
@@ -77,7 +77,7 @@ impl Component for EditModeDeclaredScript {}
 #[script(edit_mode)]
 impl ScriptComponent for EditModeDeclaredScript {
     fn on_update(&mut self, _script_context: &mut ScriptContext) {
-        self.runs += 1;
+        self.run_count += 1;
     }
 }
 
@@ -115,18 +115,18 @@ fn a_declaration_records_what_the_block_states() {
     );
 }
 
-/// The artifact entry point registers every declared script, including one
-/// whose block defines no lifecycle method, and reports success.
+/// The artifact entry point accepts every declared script, including one whose
+/// block defines no lifecycle method, and reports success.
 #[test]
 fn declared_scripts_are_registered_by_the_entry_point() {
     let mut engine = Engine::new();
 
-    let status = component_registry::run_artifact_registration(
+    let registration_status = component_registry::run_artifact_registration(
         &mut engine,
         component_registry::no_registration,
     );
 
-    assert_eq!(status, 0, "registration reported a failure");
+    assert_eq!(registration_status, 0, "registration reported a failure");
 }
 
 /// The update pass runs the declared types in their declared order, not in the
@@ -151,18 +151,18 @@ fn declared_scripts_run_in_their_declared_order() {
 
     engine.process_frame().expect("the frame reports no errors");
 
-    let order = RUN_ORDER
+    let ran_script_names = RUN_ORDER
         .lock()
         .expect("the run log is not poisoned")
         .clone();
     assert_eq!(
-        order,
+        ran_script_names,
         ["early", "late"],
         "the lower declared order runs first"
     );
 }
 
-/// The edit-mode flag reaches the update pass: the script runs while the editor
+/// The edit-mode flag reaches the update pass. The script runs while the editor
 /// edits, before any play session has started.
 #[test]
 fn an_edit_mode_declaration_runs_while_the_editor_edits() {
@@ -178,10 +178,13 @@ fn an_edit_mode_declaration_runs_while_the_editor_edits() {
     engine.set_run_mode(pill_engine::RunMode::Editing);
     engine.process_frame().expect("the frame reports no errors");
 
-    let runs = engine
+    let run_count = engine
         .world()
         .get_component::<EditModeDeclaredScript>(entity)
         .expect("the entity carries the script")
-        .runs;
-    assert_eq!(runs, 1, "an edit-mode script runs while the editor edits");
+        .run_count;
+    assert_eq!(
+        run_count, 1,
+        "an edit-mode script runs while the editor edits"
+    );
 }

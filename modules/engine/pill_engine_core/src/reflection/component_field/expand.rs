@@ -28,6 +28,10 @@ use crate::component::ComponentId;
 use crate::component_registry::{ComponentFieldDescriptor, FieldDecorator};
 use crate::world::World;
 
+// =============================================================================
+// Constants
+// =============================================================================
+
 /// How many elements of an `array:struct:` field become leaf rows.
 ///
 /// A control-point array of a few dozen entries becomes a few dozen rows,
@@ -36,16 +40,20 @@ use crate::world::World;
 /// declared layout still describes the whole array.
 pub const MAX_EXPANDED_ELEMENTS: usize = 64;
 
+// =============================================================================
+// World - Field Layout Expansion
+// =============================================================================
+
 impl World {
     /// Records a component's field layout, expanding nested struct fields into
     /// dotted leaf rows for the editor.
     ///
-    /// A `struct:<path>` field whose type has a known layout - another
-    /// component registered with one, or a `#[derive(PillMirror)]` value type -
-    /// becomes one row per leaf, named `<field>.<leaf>`, and the row's offset
-    /// is composed from the struct's own offset. Only layouts registered
-    /// before this call are visible, so a nested component type must be
-    /// registered first.
+    /// A `struct:<path>` field whose type has a known layout becomes one row
+    /// per leaf, named `<field>.<leaf>`, and the row's offset is composed from
+    /// the struct's own offset. The type counts as known when it is another
+    /// component registered with a layout, or a `#[derive(PillMirror)]` value
+    /// type. Only layouts registered before this call are visible, so a nested
+    /// component type must be registered first.
     ///
     /// The declared slice is kept beside the flattened view, because a
     /// generated mirror describes declarations, not leaf rows. When nothing
@@ -66,7 +74,7 @@ impl World {
     }
 
     /// Expands `struct:` fields into dotted leaf rows where the type's layout
-    /// is known. Returns `None` when no field needed expanding.
+    /// is known. Returns `None` when no field needed expanding or retagging.
     fn expanded_field_layout(
         &self,
         fields: &[ComponentFieldDescriptor],
@@ -80,13 +88,13 @@ impl World {
     /// Flattens `fields` into `expanded_fields`, recursing into every
     /// `struct:` field whose type has a known layout.
     ///
-    /// `prefix` is the dotted path of the struct being flattened (empty at the
-    /// top level), `base_offset` is where that struct starts in the component
-    /// row, and `inherited_decorators` holds the grouping decorators (`Color`,
-    /// `Vector`) declared by the struct fields above. The editor's row model
+    /// `prefix` is the dotted path of the struct being flattened, empty at the
+    /// top level. `base_offset` is where that struct starts in the component
+    /// row. `inherited_decorators` holds the grouping decorators (`Color`,
+    /// `Vector`) that the struct fields above declare. The editor's row model
     /// groups leaves by those decorators, so they must reach the rows the
     /// leaves produce. The recursion ends because a struct cannot contain
-    /// itself without a heap indirection, and heap fields are not tagged
+    /// itself except behind a heap indirection, and a heap field is not tagged
     /// `struct:`.
     fn expand_fields_into(
         &self,
@@ -99,13 +107,13 @@ impl World {
     ) {
         for field in fields {
             // An array of structs (`array:struct:<path>`) becomes one dotted
-            // row per leaf per element, named like `points[0].x`, so the
-            // editor's field API reaches one control point the same way it
-            // reaches a plain float. The array's own element count decides how
-            // many rows appear; `MAX_EXPANDED_ELEMENTS` caps a huge array so it
+            // row per leaf per element, named like `points[0].x`. The editor's
+            // field API then reaches one control point the same way it reaches
+            // a plain float. The array's own element count decides how many
+            // rows appear. `MAX_EXPANDED_ELEMENTS` caps a huge array so it
             // cannot flood the layout.
             if let Some(path) = field.type_tag.strip_prefix("array:struct:") {
-                if let Some(nested) = self.resolve_nested_layout(path) {
+                if let Some(nested_fields) = self.resolve_nested_layout(path) {
                     let expanded_element_count = field.element_count.min(MAX_EXPANDED_ELEMENTS);
                     // A zero-length array has no element stride to compute.
                     // Any other element count divides the field's total size
@@ -121,7 +129,7 @@ impl World {
                                 format!("{}.{}[{}]", prefix, field.name, index)
                             };
                             self.expand_fields_into(
-                                &nested,
+                                &nested_fields,
                                 &element_prefix,
                                 base_offset + field.offset + index * element_stride_bytes,
                                 &grouping_decorators(&field.decorators),
@@ -133,23 +141,23 @@ impl World {
                     }
                 }
             }
-            let nested = field
+            let nested_fields = field
                 .type_tag
                 .strip_prefix("struct:")
                 .and_then(|path| self.resolve_nested_layout(path));
-            if let Some(nested) = nested {
+            if let Some(nested_fields) = nested_fields {
                 *changed = true;
                 let name = if prefix.is_empty() {
                     field.name.to_string()
                 } else {
                     format!("{prefix}.{}", field.name)
                 };
-                let group = grouping_decorators(&field.decorators);
+                let field_grouping_decorators = grouping_decorators(&field.decorators);
                 self.expand_fields_into(
-                    &nested,
+                    &nested_fields,
                     &name,
                     base_offset + field.offset,
-                    &group,
+                    &field_grouping_decorators,
                     expanded_fields,
                     changed,
                 );
@@ -189,13 +197,15 @@ impl World {
     /// The field layout a `struct:<path>` tag names, when one is known.
     ///
     /// The tag is the path as written on the field, usually an imported short
-    /// name (`Color`). A name matching the tag exactly wins; otherwise a name
-    /// ending in `::<path>` is taken if it is the only one. The candidates are
-    /// the world's registered component layouts and the registering DLL's
-    /// `#[derive(PillMirror)]` value types, the latter through the installed
+    /// name (`Color`). A name that matches the tag exactly wins. Otherwise a
+    /// name that ends in `::<path>` is taken, but only when it is the only one.
+    /// The candidates are the world's registered component layouts and the
+    /// registering DLL's `#[derive(PillMirror)]` value types; the latter arrive
+    /// through the installed
     /// [`ValueTypeLayoutResolver`](crate::component_registry::ValueTypeLayoutResolver).
-    /// An ambiguous suffix resolves to `None`, which leaves the field opaque
-    /// and readable; a wrong match would show the wrong rows.
+    ///
+    /// An ambiguous suffix resolves to `None`, which leaves the field opaque and
+    /// readable. A wrong match would show the wrong rows.
     fn resolve_nested_layout(&self, path: &str) -> Option<Vec<ComponentFieldDescriptor>> {
         // Registered component layouts, matched by the name rule the value
         // types use too.
@@ -213,24 +223,24 @@ impl World {
 
         // The registering DLL's value types, through the resolver it installed.
         // That resolver applies the same name rule.
-        let resolver = self.value_type_layout_resolver?;
-        resolver(path).map(<[ComponentFieldDescriptor]>::to_vec)
+        let value_type_layout_resolver = self.value_type_layout_resolver?;
+        value_type_layout_resolver(path).map(<[ComponentFieldDescriptor]>::to_vec)
     }
 
     /// The `enum:` tag a `struct:<path>` field gets when its type is an enum
     /// the registering DLL declares, or `None` to leave the field as it is.
     ///
-    /// The declaration is checked against the field itself: a representation
-    /// whose size is not the field's size, or a discriminant that does not fit
-    /// the representation, leaves the field opaque, because reading it as an
-    /// enum would read the wrong bytes. Handles are never enums.
+    /// The declaration is checked against the field itself. A representation
+    /// whose size differs from the field's size leaves the field opaque, and so
+    /// does a discriminant that does not fit the representation. Reading the
+    /// field as an enum would read the wrong bytes. Handles are never enums.
     fn resolve_enum_tag(&self, field: &ComponentFieldDescriptor) -> Option<&'static str> {
         let path = field.type_tag.strip_prefix("struct:")?;
         if super::is_handle_tag(field.type_tag) {
             return None;
         }
-        let resolver = self.enum_layout_resolver?;
-        let layout = resolver(path)?;
+        let enum_layout_resolver = self.enum_layout_resolver?;
+        let layout = enum_layout_resolver(path)?;
         if super::codec::scalar_size(layout.representation) != Some(field.size) {
             return None;
         }
@@ -275,6 +285,10 @@ impl World {
     }
 }
 
+// =============================================================================
+// Free Functions
+// =============================================================================
+
 /// The decorators of a struct field that its flattened leaves inherit.
 ///
 /// `Color` and `Vector` describe the group of leaves a struct expands into, so
@@ -295,13 +309,13 @@ fn leaf_decorators(
     inherited_decorators: &[FieldDecorator],
     own_decorators: &[FieldDecorator],
 ) -> std::borrow::Cow<'static, [FieldDecorator]> {
-    let mut merged = inherited_decorators.to_vec();
+    let mut merged_decorators = inherited_decorators.to_vec();
     for decorator in own_decorators {
-        if !merged.contains(decorator) {
-            merged.push(decorator.clone());
+        if !merged_decorators.contains(decorator) {
+            merged_decorators.push(decorator.clone());
         }
     }
-    std::borrow::Cow::Owned(merged)
+    std::borrow::Cow::Owned(merged_decorators)
 }
 
 /// Returns one shared `&'static str` for a synthesized nested field name such
@@ -314,14 +328,14 @@ fn leaf_decorators(
 /// registers, so a hot reload of the same components adds nothing to it.
 fn intern_nested_field_name(name: String) -> &'static str {
     static NESTED_FIELD_NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-    let names = NESTED_FIELD_NAMES.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut names = names
+    let interned_names = NESTED_FIELD_NAMES.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut interned_names_guard = interned_names
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&existing) = names.get(name.as_str()) {
+    if let Some(&existing) = interned_names_guard.get(name.as_str()) {
         return existing;
     }
-    let leaked: &'static str = Box::leak(name.into_boxed_str());
-    names.insert(leaked);
-    leaked
+    let interned_name: &'static str = Box::leak(name.into_boxed_str());
+    interned_names_guard.insert(interned_name);
+    interned_name
 }

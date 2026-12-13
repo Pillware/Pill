@@ -5,8 +5,8 @@
 //! - Build the two bind groups a material's draws bind, following the slots
 //!   its shader declares ([`RendererMaterial`]). Parameters go to group 2 and
 //!   textures to group 3.
-//! - Pack the material's parameter values, one 16-byte slot each, in
-//!   declaration order. A pass packs through the same two functions, so a
+//! - Fill the shader's parameter slots through the shared builder a pass also
+//!   uses: one 16-byte slot per declared parameter, in declaration order, so a
 //!   material and a pass cannot hand a shader different layouts.
 //! - Fall back to the renderer's default texture for a slot's type, and
 //!   refuse a depth slot: depth belongs to a pass, the only thing that can
@@ -16,34 +16,39 @@
 //! # Design
 //!
 //! A material is built during asset sync, when its own content version moves,
-//! and never per frame: a frame only binds what is already built. When the
-//! shader or a texture a material names is rebuilt, the material is rebuilt
-//! too, because the sync drops the version record of every material whose
-//! shader or texture changed. The struct keeps the bind groups and never the
-//! uniform buffer: a bind group holds what it references, so the buffer lives
-//! exactly as long as the group that reads it.
+//! and never per frame: a frame only binds what is already built. The sync
+//! rebuilds a material when the shader or a texture it names is rebuilt too,
+//! because it drops the version record of every material whose shader or
+//! texture changed. The struct keeps the bind groups and never the uniform
+//! buffer: a bind group holds what it references, so the buffer lives exactly
+//! as long as the group that reads it.
 
 // Standard library
 use std::collections::BTreeMap;
 
 // External crates
+use indexmap::IndexMap;
 use pill_core::debug;
 use pill_core::telemetry::telemetry_target;
 
 // Current crate
 use crate::{
-    assets::MaterialParameter,
+    assets::{MaterialParameter, ShaderParameterSlot},
     error::{RendererError, Result},
     resources::{
         shader_bindings, RendererResourceStorage, RendererShaderHandle, RendererTextureHandle,
     },
 };
 
-// --- Handle ---
+// =============================================================================
+// Handle
+// =============================================================================
 
 pill_core::define_slot_key!(RendererMaterialHandle);
 
-// --- Material ---
+// =============================================================================
+// Material
+// =============================================================================
 
 /// One material's GPU resources: the bind groups its draws bind.
 ///
@@ -56,10 +61,9 @@ pub struct RendererMaterial {
     pub name: String,
     /// Shader the bind groups were built against.
     ///
-    /// Kept because the frame's queue packs it into the sort key, so draws
-    /// that share a shader within one rendering order end up adjacent, and
-    /// the drawer rebinds pipeline state once per run instead of once per
-    /// draw.
+    /// The frame's queue packs it into the sort key, so draws that share a
+    /// shader within one rendering order end up next to each other. The drawer
+    /// then binds the pipeline once per run of draws instead of once per draw.
     pub shader_handle: RendererShaderHandle,
     /// Values the shader reads, bound at group 2.
     ///
@@ -74,14 +78,27 @@ pub struct RendererMaterial {
     pub textures_bind_group: Option<wgpu::BindGroup>,
     /// The material's base colour, as its `pbr_base` slot declares it.
     ///
-    /// The ray tracing reflection pass shades a hit from a dispatch, where no
-    /// bind group of the material exists: it reads these three values from the
-    /// frame's instance table instead.
+    /// The ray tracing reflection pass shades a hit from a dispatch, where the
+    /// material's bind groups are not bound, so it reads these three values
+    /// from the frame's instance table instead.
     pub base_color: [f32; 4],
     /// The material's metallic value, from `pbr_metallic`.
     pub metallic: f32,
     /// The material's roughness, from `pbr_roughness`.
     pub roughness: f32,
+    /// The uniform buffer behind [`Self::parameters_bind_group`], when the
+    /// shader declares parameter slots.
+    ///
+    /// The bind group keeps the buffer alive but gives no way to write it, so
+    /// it is kept here too: a change to the values alone rewrites these bytes
+    /// instead of building a new buffer and a new group.
+    parameters_buffer: Option<wgpu::Buffer>,
+    /// The textures the groups were built from, by slot name.
+    ///
+    /// Kept so the sync can tell a change of values from a change of bindings:
+    /// both handles and textures equal means the material only needs its
+    /// buffer rewritten.
+    bound_textures: Vec<(String, RendererTextureHandle)>,
 }
 
 impl RendererMaterial {
@@ -120,7 +137,11 @@ impl RendererMaterial {
 
         // A material has no texture source beyond the store, so the resolver
         // passed to the shared builder always answers `None`.
-        let (parameters_bind_group, textures_bind_group) = shader_bindings::shader_bind_groups(
+        let shader_bindings::ShaderBindGroups {
+            parameters: parameters_bind_group,
+            textures: textures_bind_group,
+            parameters_buffer,
+        } = shader_bindings::shader_bind_groups(
             device,
             queue,
             rendering_resource_storage,
@@ -139,17 +160,19 @@ impl RendererMaterial {
             base_color: pbr_color(parameters, "pbr_base", [1.0, 1.0, 1.0, 1.0]),
             metallic: pbr_scalar(parameters, "pbr_metallic", 0.0),
             roughness: pbr_scalar(parameters, "pbr_roughness", 1.0),
+            parameters_buffer,
+            bound_textures: textures.to_vec(),
         };
 
         // One line per material built, visible only when the `engine::rendering`
         // target logs at debug.
-        let defaulted_texture_names = shader
+        let defaulted_texture_slot_names = shader
             .texture_slots
             .keys()
             .filter(|slot_name| {
                 !textures
                     .iter()
-                    .any(|(bound_name, _)| bound_name == *slot_name)
+                    .any(|(bound_slot_name, _)| bound_slot_name == *slot_name)
             })
             .map(String::as_str)
             .collect::<Vec<_>>()
@@ -158,11 +181,43 @@ impl RendererMaterial {
             target: telemetry_target::RENDERING,
             material = name,
             shader = shader.name.as_str(),
-            defaulted_textures = %defaulted_texture_names,
+            defaulted_textures = %defaulted_texture_slot_names,
             "material created"
         );
 
         Ok(renderer_material)
+    }
+
+    /// Rewrites the values the shader reads, without touching the bind groups.
+    ///
+    /// Use this when only the asset's parameter values changed: the shader and
+    /// the textures are the ones the groups were built for, so the same buffer
+    /// carries the new numbers and every draw that binds the material sees them
+    /// from the next submission. The three values the ray tracing path reads
+    /// without the bind groups are refreshed here too, so appearance and
+    /// tracing cannot disagree.
+    pub fn update_parameters(
+        &mut self,
+        queue: &wgpu::Queue,
+        parameter_slots: &IndexMap<String, ShaderParameterSlot>,
+        parameters: &BTreeMap<String, MaterialParameter>,
+    ) {
+        if let Some(parameters_buffer) = self.parameters_buffer.as_ref() {
+            shader_bindings::write_parameters(
+                queue,
+                parameters_buffer,
+                parameter_slots,
+                parameters,
+            );
+        }
+        self.base_color = pbr_color(parameters, "pbr_base", [1.0, 1.0, 1.0, 1.0]);
+        self.metallic = pbr_scalar(parameters, "pbr_metallic", 0.0);
+        self.roughness = pbr_scalar(parameters, "pbr_roughness", 1.0);
+    }
+
+    /// The textures the bind groups were built from, by slot name.
+    pub fn bound_textures(&self) -> &[(String, RendererTextureHandle)] {
+        &self.bound_textures
     }
 }
 
@@ -170,27 +225,31 @@ impl RendererMaterial {
 // Free functions
 // =============================================================================
 
-/// The colour a material declares under `slot`, or `fallback` when it declares
-/// none there.
+/// The colour a material declares for `slot_name`, or `fallback` when it
+/// declares none there.
 ///
-/// The reflection pass shades a hit far from the material's bind group, so the
-/// three values it needs are kept on the resource. A slot bound to another kind
-/// of parameter reads as the fallback rather than as a colour nothing wrote.
+/// The reflection pass shades hits in its own dispatch, so the three values it
+/// needs are kept on the resource. A slot bound to another kind of parameter
+/// reads as the fallback rather than as a colour nothing wrote.
 fn pbr_color(
     parameters: &BTreeMap<String, MaterialParameter>,
-    slot: &str,
+    slot_name: &str,
     fallback: [f32; 4],
 ) -> [f32; 4] {
-    match parameters.get(slot) {
+    match parameters.get(slot_name) {
         Some(MaterialParameter::Color([red, green, blue])) => [*red, *green, *blue, 1.0],
         _ => fallback,
     }
 }
 
-/// The scalar a material declares under `slot`, or `fallback` when it declares
-/// none there.
-fn pbr_scalar(parameters: &BTreeMap<String, MaterialParameter>, slot: &str, fallback: f32) -> f32 {
-    match parameters.get(slot) {
+/// The scalar a material declares for `slot_name`, or `fallback` when it
+/// declares none there.
+fn pbr_scalar(
+    parameters: &BTreeMap<String, MaterialParameter>,
+    slot_name: &str,
+    fallback: f32,
+) -> f32 {
+    match parameters.get(slot_name) {
         Some(MaterialParameter::Scalar(value)) => *value,
         _ => fallback,
     }

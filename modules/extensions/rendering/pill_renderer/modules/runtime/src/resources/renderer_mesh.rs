@@ -12,12 +12,14 @@
 //!
 //! # Design
 //!
-//! The layout descriptor is built from the fields of the interleaved
-//! [`MeshVertex`](crate::assets::MeshVertex), not configured per mesh, so the
-//! descriptor and the uploaded bytes cannot drift apart. A mesh pipeline pairs
-//! it with the per-instance layout ([`Instance`](crate::Instance)). The two
-//! layouts share one set of shader locations: the mesh attributes take 0 and 4
-//! through 7, the instance attributes take 1 through 3.
+//! The layout is one descriptor for the interleaved
+//! [`MeshVertex`](crate::assets::MeshVertex) type, not one per mesh. Its stride
+//! is the size of that type, and its attribute offsets are listed one by one in
+//! the same order as the type's fields, so a change to `MeshVertex` has to be
+//! made in both places. A mesh pipeline pairs the descriptor with the
+//! per-instance layout ([`Instance`](crate::Instance)). The two layouts fill
+//! one set of shader locations: the mesh attributes take 0 and 4 through 7, the
+//! instance attributes take 1 through 3.
 
 // Standard library
 use std::mem;
@@ -54,7 +56,7 @@ pub trait Vertex {
     /// The descriptor gives the stride between vertices and where each
     /// attribute sits inside it. It has to match the bytes uploaded into the
     /// buffer and the shader locations the vertex shader declares.
-    fn data_layout_descriptor<'a>() -> wgpu::VertexBufferLayout<'a>;
+    fn vertex_buffer_layout<'a>() -> wgpu::VertexBufferLayout<'a>;
 }
 
 // =============================================================================
@@ -74,7 +76,7 @@ pub struct RendererMesh {
     pub vertex_buffer: wgpu::Buffer,
     /// The indices into the vertex data, stored as `Uint32`.
     pub index_buffer: wgpu::Buffer,
-    /// How many indices a draw of this mesh passes, taken from the asset.
+    /// How many indices a draw of this mesh uses, taken from the asset.
     pub index_count: u32,
     /// How many vertices the vertex buffer holds, so a same-sized update can
     /// be written into it instead of replacing it.
@@ -112,44 +114,50 @@ impl RendererMesh {
         }
 
         // Step 2: Upload the vertices and the indices into their own buffers.
-        // A mesh the ray tracing path builds a structure from also has to be
-        // readable by an acceleration-structure build, which is the one usage
-        // wgpu will not add on its own.
-        let mut vertex_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
-        let mut index_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
+        // A mesh that the ray tracing path builds an acceleration structure
+        // from needs `BLAS_INPUT` as well, which is the one usage wgpu does not
+        // add on its own.
+        let mut vertex_buffer_usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let mut index_buffer_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
         if traces_rays {
-            vertex_usage |= wgpu::BufferUsages::BLAS_INPUT;
-            index_usage |= wgpu::BufferUsages::BLAS_INPUT;
+            vertex_buffer_usage |= wgpu::BufferUsages::BLAS_INPUT;
+            index_buffer_usage |= wgpu::BufferUsages::BLAS_INPUT;
         }
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{:?}_vertex_buffer", name)),
             contents: bytemuck::cast_slice(&mesh.vertices),
             // `COPY_DST` lets a same-sized update be written in place.
-            usage: vertex_usage,
+            usage: vertex_buffer_usage,
         });
 
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("{:?}_index_buffer", name)),
             contents: bytemuck::cast_slice(&mesh.indices),
-            usage: index_usage,
+            usage: index_buffer_usage,
         });
 
         // Step 3: Keep the buffers, the name and the index count for the draw.
         // A ray tracing build also keeps the positions and normals, packed for
-        // the reflection pass's pool: its closest-hit shades a hit triangle and
-        // cannot read a per-mesh vertex buffer from inside a dispatch.
+        // the reflection pass's pool. Its closest-hit shader shades a hit
+        // triangle, and it cannot read a per-mesh vertex buffer inside a
+        // dispatch.
         let (reflection_vertices, reflection_indices) = if traces_rays {
-            let mut packed = Vec::with_capacity(mesh.vertices.len() * 2);
+            let mut packed_positions_and_normals = Vec::with_capacity(mesh.vertices.len() * 2);
             for vertex in &mesh.vertices {
-                packed.push([
+                packed_positions_and_normals.push([
                     vertex.position[0],
                     vertex.position[1],
                     vertex.position[2],
                     1.0,
                 ]);
-                packed.push([vertex.normal[0], vertex.normal[1], vertex.normal[2], 0.0]);
+                packed_positions_and_normals.push([
+                    vertex.normal[0],
+                    vertex.normal[1],
+                    vertex.normal[2],
+                    0.0,
+                ]);
             }
-            (packed, mesh.indices.clone())
+            (packed_positions_and_normals, mesh.indices.clone())
         } else {
             (Vec::new(), Vec::new())
         };
@@ -167,16 +175,15 @@ impl RendererMesh {
     }
 
     /// Writes a changed mesh into the existing buffers when it has exactly as
-    /// many vertices and indices as they hold. Returns whether it did; a mesh
-    /// of another size needs [`Self::new`].
+    /// many vertices and indices as they hold, and returns `true` when it did.
+    /// A mesh of another size needs [`Self::new`].
     ///
     /// A mesh edited live - a vertex dragged in a modelling tool - keeps its
     /// size on every update, so this spares the allocation of two buffers per
     /// frame. The queue orders the writes before the next submitted draw.
     ///
-    /// A ray tracing build also repacks the reflection pool's copy. It returns
-    /// whether it did, and the caller marks the pools stale so the next frame
-    /// uploads them again.
+    /// A ray tracing build also repacks the reflection pool's copy. The caller
+    /// marks the mesh changed, so the next frame uploads the pools again.
     pub fn update_in_place(&mut self, queue: &wgpu::Queue, mesh: &Mesh) -> bool {
         if mesh.vertices.len() as u32 != self.vertex_count
             || mesh.indices.len() as u32 != self.index_count
@@ -210,7 +217,7 @@ impl RendererMesh {
 }
 
 impl Vertex for RendererMesh {
-    fn data_layout_descriptor<'a>() -> wgpu::VertexBufferLayout<'a> {
+    fn vertex_buffer_layout<'a>() -> wgpu::VertexBufferLayout<'a> {
         wgpu::VertexBufferLayout {
             array_stride: mem::size_of::<MeshVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,

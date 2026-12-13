@@ -4,7 +4,7 @@
 //!
 //! - Track the shader, material, and mesh that the bound GPU resources belong
 //!   to, and draw the accumulated instances when any of them changes
-//!   ([`DrawingContext`]).
+//!   ([`DrawBatch`]).
 //! - Own the instance buffer, keep it large enough for a frame's instances,
 //!   and upload them once per frame ([`MeshDrawer::upload_instances`]).
 //! - Open a render pass and record the draws of the ranges it is given
@@ -35,8 +35,8 @@ use crate::{
         CAMERA_PARAMETERS_BIND_GROUP_LAYOUT_INDEX, ENGINE_PARAMETERS_BIND_GROUP_LAYOUT_INDEX,
         MATERIAL_PARAMETERS_BIND_GROUP_LAYOUT_INDEX, MATERIAL_TEXTURES_BIND_GROUP_LAYOUT_INDEX,
     },
-    profiler::Profiler,
-    render_queue::RenderQueueItem,
+    profiler::GpuProfiler,
+    render_queue::QueuedDraw,
     resources::{
         RendererCamera, RendererMaterialHandle, RendererMeshHandle, RendererResourceStorage,
         RendererShader, RendererShaderHandle,
@@ -55,7 +55,7 @@ use crate::{
 /// `Default` leaves it empty, so the first item always counts as a change and
 /// its resources are bound before anything is drawn.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct DrawingContext {
+pub(crate) struct DrawBatch {
     shader_handle: Option<RendererShaderHandle>,
     shader_name: String,
     material_handle: Option<RendererMaterialHandle>,
@@ -69,13 +69,13 @@ pub(crate) struct DrawingContext {
     accumulated_instance_count: u32,
 }
 
-impl DrawingContext {
+impl DrawBatch {
     /// Writes the telemetry line that describes the draw just recorded.
     ///
     /// The line carries the instance range and the shader, material, and mesh
     /// names, so a frame that batches the wrong draws can be traced from the
     /// log alone.
-    pub fn log(&self) {
+    pub fn log_recorded_draw(&self) {
         debug!(
             target: telemetry_target::RENDERING,
             instances = self.accumulated_instance_count,
@@ -94,14 +94,14 @@ impl DrawingContext {
     /// Call it wherever the accumulated instances stop sharing the bound
     /// state: before a shader, material, or mesh switch, when the pass's
     /// pipeline changes between ranges, and at the end of the last range.
-    pub fn record_draw_accumulated_instances(&mut self, render_pass: &mut wgpu::RenderPass) {
+    pub fn record_accumulated_instance_draw(&mut self, render_pass: &mut wgpu::RenderPass) {
         if self.accumulated_instance_count > 0 {
             render_pass.draw_indexed(
                 0..self.mesh_index_count,
                 0,
                 self.accumulated_instance_range.clone(),
             );
-            self.log();
+            self.log_recorded_draw();
             self.accumulated_instance_range =
                 self.accumulated_instance_range.end..self.accumulated_instance_range.end;
             self.accumulated_instance_count = 0;
@@ -123,8 +123,8 @@ impl DrawingContext {
     ///
     /// A range can begin anywhere in the instance buffer, so its first instance
     /// does not have to follow the one the previous range ended with.
-    pub fn start_run(&mut self, render_pass: &mut wgpu::RenderPass, queue_position: u32) {
-        self.record_draw_accumulated_instances(render_pass);
+    pub fn start_instance_run(&mut self, render_pass: &mut wgpu::RenderPass, queue_position: u32) {
+        self.record_accumulated_instance_draw(render_pass);
         self.accumulated_instance_range = queue_position..queue_position;
     }
 
@@ -143,6 +143,10 @@ impl DrawingContext {
     /// The shader's own pipeline is used unless the pass supplies an override,
     /// and the engine and camera bind groups are set only when the shader
     /// declares that it reads them.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `shader_handle` is not one of the storage's shaders.
     pub fn change_shader(
         &mut self,
         renderer_resource_storage: &RendererResourceStorage,
@@ -193,6 +197,10 @@ impl DrawingContext {
     /// parameters, or no textures, stores no group for it. A missing group
     /// leaves whatever was bound before it in place, so a material does not
     /// clear bindings it does not use.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `material_handle` is not one of the storage's materials.
     pub fn change_material(
         &mut self,
         renderer_resource_storage: &RendererResourceStorage,
@@ -233,6 +241,10 @@ impl DrawingContext {
     ///
     /// The mesh's index count is stored alongside the binding, because the
     /// draw calls read it from the context, not from the mesh.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `mesh_handle` is not one of the storage's meshes.
     pub fn change_mesh(
         &mut self,
         renderer_resource_storage: &RendererResourceStorage,
@@ -261,7 +273,7 @@ impl DrawingContext {
 /// frame and grows only when a frame brings more instances than it holds.
 pub(crate) struct MeshDrawer {
     /// How many instances the buffer grows by at a time.
-    instance_capacity_step: usize,
+    instance_growth_step: usize,
     instance_buffer: wgpu::Buffer,
     /// How many instances the buffer has room for.
     instance_capacity: usize,
@@ -269,12 +281,12 @@ pub(crate) struct MeshDrawer {
 
 impl MeshDrawer {
     /// Creates a drawer whose instance buffer has room for
-    /// `instance_capacity_step` instances, and grows in steps of that many.
-    pub fn new(device: &wgpu::Device, instance_capacity_step: usize) -> Self {
+    /// `instance_growth_step` instances, and grows in steps of that many.
+    pub fn new(device: &wgpu::Device, instance_growth_step: usize) -> Self {
         MeshDrawer {
-            instance_capacity_step,
-            instance_buffer: Self::allocate(device, instance_capacity_step),
-            instance_capacity: instance_capacity_step,
+            instance_growth_step,
+            instance_buffer: Self::allocate_instance_buffer(device, instance_growth_step),
+            instance_capacity: instance_growth_step,
         }
     }
 
@@ -284,7 +296,7 @@ impl MeshDrawer {
     }
 
     /// Creates the instance buffer with room for `instance_capacity` instances.
-    fn allocate(device: &wgpu::Device, instance_capacity: usize) -> wgpu::Buffer {
+    fn allocate_instance_buffer(device: &wgpu::Device, instance_capacity: usize) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instance_buffer"),
             size: (size_of::<Instance>() * instance_capacity) as u64,
@@ -295,12 +307,12 @@ impl MeshDrawer {
 
     /// Uploads the frame's instances, in queue order, in one write.
     ///
-    /// Call this once per frame, before any pass records: every geometry pass
-    /// draws from this one upload, addressing instances by queue position. The
-    /// data is copied to the GPU before the command buffers that draw from it
-    /// are submitted, so one write here serves every pass. A buffer written
-    /// between passes would instead hold only the last write when the draws
-    /// run, and every pass would read that.
+    /// Call this once per frame, before any pass records. Every geometry pass
+    /// draws from this one upload and finds its instances by queue position.
+    /// wgpu carries the write out when the queue is submitted, before the
+    /// command buffers that draw from the buffer, so one write here serves every
+    /// pass. Writing the buffer again while the passes are recorded would leave
+    /// only the last write in it, and every pass would read that.
     pub fn upload_instances(
         &mut self,
         device: &wgpu::Device,
@@ -311,8 +323,8 @@ impl MeshDrawer {
             // Grown in whole steps, so a frame one instance over the limit
             // reallocates once rather than on every frame after it.
             let instance_capacity =
-                instances.len().div_ceil(self.instance_capacity_step) * self.instance_capacity_step;
-            self.instance_buffer = Self::allocate(device, instance_capacity);
+                instances.len().div_ceil(self.instance_growth_step) * self.instance_growth_step;
+            self.instance_buffer = Self::allocate_instance_buffer(device, instance_capacity);
             self.instance_capacity = instance_capacity;
         }
         if !instances.is_empty() {
@@ -321,7 +333,7 @@ impl MeshDrawer {
     }
 
     /// Opens a render pass on `encoder`, records the draws for the queue
-    /// positions in `ranges`, and ends the pass before returning.
+    /// positions in `draw_ranges`, and ends the pass before returning.
     ///
     /// The instances were uploaded by [`MeshDrawer::upload_instances`] in queue
     /// order, so a queue position is also the instance's index in the bound
@@ -331,32 +343,38 @@ impl MeshDrawer {
     /// `pass_pipeline` is the pass's own pipeline. A run the pass owns draws
     /// through it; a run it does not own draws through the pipeline of the
     /// shader its material names.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a range is not inside `render_queue`, or when a queue item
+    /// names a shader, material, or mesh that `renderer_resource_storage` does
+    /// not hold.
     #[allow(clippy::too_many_arguments)]
     pub fn record_draw_commands(
         &mut self,
         // Resources
         encoder: &mut wgpu::CommandEncoder,
         renderer_resource_storage: &RendererResourceStorage,
-        label: &str,
+        render_pass_label: &str,
         pass_pipeline: Option<&wgpu::RenderPipeline>,
         color_attachments: &[Option<wgpu::RenderPassColorAttachment>],
         depth_stencil_attachment: wgpu::RenderPassDepthStencilAttachment,
         // Rendering data
         camera: &RendererCamera,
-        render_queue: &[RenderQueueItem],
-        ranges: &[crate::chain::DrawRange],
+        render_queue: &[QueuedDraw],
+        draw_ranges: &[crate::chain::DrawRange],
         viewport: RenderViewport,
         // Counts the pass's shader invocations and the samples it made visible,
         // when GPU profiling is on.
-        profiler: Option<&Profiler>,
+        profiler: Option<&GpuProfiler>,
     ) {
         // Step 1: Open the pass and set the state every draw in it shares.
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
+            label: Some(render_pass_label),
             color_attachments,
             depth_stencil_attachment: Some(depth_stencil_attachment),
             timestamp_writes: None,
-            occlusion_query_set: profiler.and_then(|profiler| profiler.get_occlusion_query_set()),
+            occlusion_query_set: profiler.and_then(|profiler| profiler.occlusion_query_set()),
             multiview_mask: None,
         });
 
@@ -378,50 +396,50 @@ impl MeshDrawer {
             .is_some();
 
         // Step 2: Record the draws of every range.
-        let mut current_drawing_context = DrawingContext::default();
-        // Key of the last item whose state was checked. It keeps its value
-        // across ranges, because the bindings it describes stay bound too.
-        let mut previous_key: Option<u64> = None;
+        let mut draw_batch = DrawBatch::default();
+        // Key of the previous queue item. It keeps its value across ranges,
+        // because the bindings it describes stay bound across them too.
+        let mut previous_queue_item_key: Option<u64> = None;
         // Whether the last range drew through the pass's own pipeline. A change
         // here draws what accumulated and forgets the bound shader, so the next
         // item binds the pipeline again.
-        let mut own_pipeline: Option<bool> = None;
+        let mut last_range_used_own_pipeline: Option<bool> = None;
 
-        for draw_range in ranges {
+        for draw_range in draw_ranges {
             // A range starts a new run of instance indices, so the instances the
             // previous range accumulated are drawn first.
-            current_drawing_context.start_run(&mut render_pass, draw_range.range.start);
+            draw_batch.start_instance_run(&mut render_pass, draw_range.queue_range.start);
             // The pass's own pipeline only draws instances its own shader
             // shades. When a range switches pipeline, record what was
             // collected and make the next item bind its pipeline again.
-            if own_pipeline != Some(draw_range.own_pipeline) {
-                own_pipeline = Some(draw_range.own_pipeline);
-                current_drawing_context.record_draw_accumulated_instances(&mut render_pass);
-                current_drawing_context.forget_bound_shader();
+            if last_range_used_own_pipeline != Some(draw_range.uses_own_pipeline) {
+                last_range_used_own_pipeline = Some(draw_range.uses_own_pipeline);
+                draw_batch.record_accumulated_instance_draw(&mut render_pass);
+                draw_batch.forget_bound_shader();
             }
-            let pipeline_override = if draw_range.own_pipeline {
+            let pipeline_override = if draw_range.uses_own_pipeline {
                 pass_pipeline
             } else {
                 None
             };
-            let render_queue_items =
-                &render_queue[draw_range.range.start as usize..draw_range.range.end as usize];
+            let render_queue_items = &render_queue
+                [draw_range.queue_range.start as usize..draw_range.queue_range.end as usize];
 
             for render_queue_item in render_queue_items {
                 // The key only says which draws belong together; the handles the
                 // draw binds travel beside it. So an item with the same key as
                 // the previous one joins the batch being accumulated.
-                if previous_key == Some(render_queue_item.key) {
-                    current_drawing_context.accumulate_instance();
+                if previous_queue_item_key == Some(render_queue_item.sort_key) {
+                    draw_batch.accumulate_instance();
                     continue;
                 }
-                previous_key = Some(render_queue_item.key);
+                previous_queue_item_key = Some(render_queue_item.sort_key);
 
                 // A different shader means a different pipeline and layout, so
                 // draw what has accumulated before binding it.
-                if current_drawing_context.shader_handle != Some(render_queue_item.shader) {
-                    current_drawing_context.record_draw_accumulated_instances(&mut render_pass);
-                    current_drawing_context.change_shader(
+                if draw_batch.shader_handle != Some(render_queue_item.shader) {
+                    draw_batch.record_accumulated_instance_draw(&mut render_pass);
+                    draw_batch.change_shader(
                         renderer_resource_storage,
                         render_queue_item.shader,
                         pipeline_override,
@@ -432,9 +450,9 @@ impl MeshDrawer {
 
                 // A different material replaces the parameter and texture bind
                 // groups, so draw what has accumulated before binding them.
-                if current_drawing_context.material_handle != Some(render_queue_item.material) {
-                    current_drawing_context.record_draw_accumulated_instances(&mut render_pass);
-                    current_drawing_context.change_material(
+                if draw_batch.material_handle != Some(render_queue_item.material) {
+                    draw_batch.record_accumulated_instance_draw(&mut render_pass);
+                    draw_batch.change_material(
                         renderer_resource_storage,
                         render_queue_item.material,
                         &mut render_pass,
@@ -443,20 +461,20 @@ impl MeshDrawer {
 
                 // A different mesh replaces the vertex and index buffers, so
                 // draw what has accumulated before binding them.
-                if current_drawing_context.mesh_handle != Some(render_queue_item.mesh) {
-                    current_drawing_context.record_draw_accumulated_instances(&mut render_pass);
-                    current_drawing_context.change_mesh(
+                if draw_batch.mesh_handle != Some(render_queue_item.mesh) {
+                    draw_batch.record_accumulated_instance_draw(&mut render_pass);
+                    draw_batch.change_mesh(
                         renderer_resource_storage,
                         render_queue_item.mesh,
                         &mut render_pass,
                     );
                 }
 
-                current_drawing_context.accumulate_instance();
+                draw_batch.accumulate_instance();
             }
         }
         // Draw whatever the last range accumulated.
-        current_drawing_context.record_draw_accumulated_instances(&mut render_pass);
+        draw_batch.record_accumulated_instance_draw(&mut render_pass);
 
         // Step 3: End the profiling queries and close the pass.
         if let (true, Some(profiler)) = (statistics_query_begun, profiler) {

@@ -16,17 +16,16 @@
 //! Each system declares which components and resources it reads and writes.
 //! The scheduler compares every pair of systems, so the cost grows with the
 //! square of the system count (O(n²)). Two systems conflict when one writes
-//! something the other reads or writes. Systems that do not conflict share a
-//! parallel batch. A system that uses [`Commands`](crate::Commands) needs
+//! something the other reads or writes. Systems that do not conflict can share
+//! a parallel batch. A system that uses [`Commands`](crate::Commands) needs
 //! exclusive access to the world, so it conflicts with every other system and
 //! always runs alone.
 //!
-//! The scheduler keeps no list of systems of its own. The engine owns the
-//! registration records and marks the scheduler stale whenever that list
-//! changes; [`SystemScheduler::ensure_execution_graph`] then rebuilds the
-//! matrix and the batches once from the access patterns it is given, and does
-//! nothing until the next invalidation. So the engine is the only owner of the
-//! system list, and one flag says whether the graph is current.
+//! The engine owns the list of registered systems; the scheduler keeps none of
+//! its own. The engine marks the scheduler stale whenever that list changes,
+//! and [`SystemScheduler::ensure_execution_graphs`] rebuilds the matrix and the
+//! batches once on the next frame. One flag says whether the graphs are
+//! current.
 
 // Standard library
 use std::any::TypeId;
@@ -71,9 +70,9 @@ impl TypeKey {
 /// compares the sets directly.
 ///
 /// The sets are the only record of what a system touches, so no cached answer
-/// can disagree with them. The engine keeps the copy it was given when the
-/// system was registered, so an access added afterwards never reaches the
-/// batches.
+/// can fall out of date behind them. The engine keeps the copy it was given
+/// when the system was registered, so an access added afterwards never reaches
+/// the batches.
 #[derive(Debug, Clone, Default)]
 pub struct SystemAccess {
     /// Components read immutably (`&T`).
@@ -179,9 +178,10 @@ impl SystemAccess {
     ///
     /// Two systems conflict when either one uses [`Commands`](crate::Commands),
     /// or when one writes a component or resource the other reads or writes.
-    /// The sets answer directly, so the result always matches what the systems
-    /// really touch. A cached answer could miss an access it never saw, and two
-    /// writers of one component would then run on different threads.
+    /// The sets are read directly, so the answer always matches what the
+    /// systems really touch. A cached answer could miss an access, and two
+    /// writers of one component would then run in one batch, on different
+    /// threads.
     ///
     /// The sets hold only a handful of ids per system, so the comparisons are
     /// cheap. The scheduler stores the answer in its conflict matrix when it
@@ -206,7 +206,7 @@ impl SystemAccess {
             return true;
         }
 
-        // Step 3: Resource conflicts follow the same rule: a write shared with
+        // Step 3: Resource conflicts follow the same rule. A write shared with
         // the other side's reads or writes is a conflict.
         if !self.resource_writes.is_disjoint(&other.resource_writes) {
             return true;
@@ -228,19 +228,20 @@ impl SystemAccess {
 
 /// The phase of the frame a system runs in.
 ///
-/// A frame runs the phases in this order: [`PreProject`](RunPhase::PreProject),
-/// then the first deferred-command flush, then
-/// [`Project`](RunPhase::Project) - the game's own frame work - then the second
-/// flush, then [`PostProject`](RunPhase::PostProject). The first two phases
-/// dispatch parallel batches; `PostProject` runs on the calling thread, because
-/// it is where presentation systems draw the frame they have just finished
-/// computing.
+/// A frame runs the phases in this order:
+/// [`PreProject`](RunPhase::PreProject), then the first deferred-command
+/// flush, then [`Project`](RunPhase::Project), the game's own frame work, then
+/// the second flush, then [`PostProject`](RunPhase::PostProject). `PreProject`
+/// and `Project` dispatch parallel batches. `PostProject` runs on the calling
+/// thread, because it is where presentation systems draw the frame they have
+/// just finished computing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RunPhase {
     /// Runs before the first command flush, so the commands it queues are
     /// applied before the project phase reads the world.
     PreProject,
-    /// The game's own frame work. What a declaration that names no phase gets.
+    /// The game's own frame work. A declaration that names no phase gets this
+    /// one.
     #[default]
     Project,
     /// Runs after the second command flush, sequentially.
@@ -270,19 +271,20 @@ impl RunPhase {
 }
 
 // =============================================================================
-// SystemScheduler
+// PhaseGraph
 // =============================================================================
 
 /// The conflict matrix and the parallel batches of one batched phase.
 ///
 /// The matrix depends only on the phase's access patterns, and the batches
 /// depend only on the matrix. Both are rebuilt together, from scratch, by
-/// [`SystemScheduler::ensure_execution_graph`].
+/// [`SystemScheduler::ensure_execution_graphs`].
 #[derive(Default)]
 struct PhaseGraph {
     /// `conflict_matrix[i][j]` is true when the phase's system `i` conflicts
-    /// with its system `j`, both being positions in the phase's own list.
-    /// Never edited in place.
+    /// with its system `j`. Both are positions in the phase's own list of
+    /// systems. Each rebuild replaces the matrix as a whole instead of
+    /// updating it as systems come and go.
     conflict_matrix: Vec<Vec<bool>>,
     /// Batches of indices into the engine's whole system list. No two systems
     /// in one batch conflict, so a batch can run in parallel.
@@ -292,9 +294,9 @@ struct PhaseGraph {
 impl PhaseGraph {
     /// Rebuilds the matrix and the batches from the phase's access patterns.
     ///
-    /// `accesses` are the phase's systems in registration order and `indices`
-    /// are their positions in the engine's whole system list, so a batch holds
-    /// indices the engine can dispatch with directly.
+    /// `accesses` are the phase's systems in the order the engine keeps them
+    /// and `indices` are their positions in the engine's whole system list, so
+    /// a batch holds indices the engine can dispatch with directly.
     fn rebuild(&mut self, accesses: &[&SystemAccess], indices: &[usize]) {
         // Step 1: Build the conflict matrix from the access list. Each unordered
         // pair is compared once and the answer is written to both cells, so the
@@ -332,17 +334,22 @@ impl PhaseGraph {
     }
 }
 
+// =============================================================================
+// SystemScheduler
+// =============================================================================
+
 /// The conflict matrices and the parallel batches, one graph per batched phase.
 ///
 /// The graphs depend only on the access patterns they were built from, and the
-/// batches depend only on the matrices. Both are rebuilt together by
-/// [`ensure_execution_graph`](SystemScheduler::ensure_execution_graph) after
-/// [`invalidate`](SystemScheduler::invalidate), so a single flag says whether
-/// the graphs are current and no caller has to work that out.
+/// batches depend only on the matrices.
+/// [`invalidate`](SystemScheduler::invalidate) marks them stale, and
+/// [`ensure_execution_graphs`](SystemScheduler::ensure_execution_graphs)
+/// rebuilds them. A single flag says whether they are current, so no caller
+/// has to work that out.
 ///
-/// Each phase gets its own graph rather than one graph over every system: a
-/// phase's systems never run beside another phase's, so a conflict across
-/// phases must not cost a batch inside either of them.
+/// Each phase gets its own graph instead of one graph over every system. The
+/// phases run one after another, so a conflict between two phases must not
+/// cost a batch inside either of them.
 pub struct SystemScheduler {
     /// The graph of systems that run before the first command flush.
     pre_project: PhaseGraph,
@@ -370,7 +377,7 @@ impl SystemScheduler {
     /// Registrations and removals call this. Removing every system calls
     /// [`clear`](SystemScheduler::clear) instead, which marks the graphs stale
     /// the same way. The rebuild itself happens once, in
-    /// [`ensure_execution_graph`](SystemScheduler::ensure_execution_graph),
+    /// [`ensure_execution_graphs`](SystemScheduler::ensure_execution_graphs),
     /// so a module that registers many systems in its `init` pays for one
     /// rebuild, not one per registration.
     ///
@@ -383,22 +390,24 @@ impl SystemScheduler {
     /// Rebuilds the conflict matrices and the execution graphs when they are
     /// stale.
     ///
-    /// `accesses` must yield every registered system's access pattern with its
-    /// phase, in registration order, and its length must be the number of
-    /// registered systems, because the graph's indices are positions in that
-    /// list. The call does nothing when nothing was invalidated since the last
-    /// build.
+    /// `accesses` yields every registered system's access pattern together with
+    /// its phase, in the order the engine keeps them. Its length must equal
+    /// the number of registered systems, because the graph's indices are
+    /// positions in that list. When nothing was invalidated since the last
+    /// build, the call does nothing.
     ///
-    /// Within a phase, a system's batch is one past the latest batch of the
-    /// systems registered before it that it conflicts with, and zero when there
-    /// is none. Because a conflicting predecessor always sits in a strictly
-    /// earlier batch, no batch can hold two systems that conflict, and a later
-    /// system can never run before an earlier one it conflicts with -
-    /// registration order is the only ordering signal the engine offers (there
-    /// is no `before`/`after`), and this keeps it. Filling batches first-fit
-    /// instead would let a later system join an earlier batch than a
-    /// conflicting predecessor whenever a third system happened to separate
-    /// them.
+    /// Inside a phase, a system goes into the batch one past the latest batch
+    /// of the systems ahead of it in the list that it conflicts with, or into
+    /// batch zero when it conflicts with none of them. A conflicting
+    /// predecessor therefore always sits in a strictly earlier batch. That
+    /// keeps two promises: no batch holds two systems that conflict, and a
+    /// later system never runs before an earlier one it conflicts with. The
+    /// list order the engine passes is the only ordering signal here (there is
+    /// no `before`/`after`), so this keeps that order.
+    ///
+    /// A first-fit split would break the second promise: a later system could
+    /// join a batch earlier than a conflicting predecessor whenever a third
+    /// system happened to separate the two.
     pub fn ensure_execution_graphs<'a>(
         &mut self,
         accesses: impl Iterator<Item = (&'a SystemAccess, RunPhase)>,
@@ -406,14 +415,19 @@ impl SystemScheduler {
         if !self.needs_rebuild {
             return;
         }
+
+        // Step 1: Read the systems and their phases once, so every phase sees
+        // the same list.
         let accesses: Vec<(&SystemAccess, RunPhase)> = accesses.collect();
         let _zone = crate::profile_scope!(
             "build execution graph",
             [("Number of systems to schedule: {}", accesses.len())]
         );
 
+        // Step 2: Rebuild one graph per batched phase, from that phase's own
+        // systems.
         for phase in RunPhase::BATCHED {
-            // The phase's systems in registration order, with their positions
+            // The phase's systems in the engine's order, with their positions
             // in the engine's whole list so a batch can dispatch them directly.
             let indices: Vec<usize> = accesses
                 .iter()
@@ -429,6 +443,7 @@ impl SystemScheduler {
             };
             graph.rebuild(&phase_accesses, &indices);
         }
+        // Step 3: The graphs match the system list until the next invalidation.
         self.needs_rebuild = false;
     }
 
@@ -473,7 +488,7 @@ impl SystemScheduler {
     /// Clears the conflict matrices and the graphs.
     ///
     /// The engine calls this when it removes every system at once. The next
-    /// [`ensure_execution_graph`](SystemScheduler::ensure_execution_graph)
+    /// [`ensure_execution_graphs`](SystemScheduler::ensure_execution_graphs)
     /// rebuilds from whatever is registered then.
     pub fn clear(&mut self) {
         self.pre_project = PhaseGraph::default();
@@ -515,8 +530,8 @@ mod conflict_detection_tests {
     struct ResourceZ;
     impl crate::resource::Resource for ResourceZ {}
 
-    /// An access added after an earlier comparison is seen by the next one:
-    /// the sets are read live, so no cached answer can go stale behind them.
+    /// An access added after an earlier comparison is seen by the next one.
+    /// The sets are read live, so no cached answer can be out of date.
     #[test]
     fn an_access_added_after_a_comparison_still_conflicts() {
         let mut writes_a = SystemAccess::new();
@@ -538,8 +553,8 @@ mod conflict_detection_tests {
         );
     }
 
-    /// Equal-length resource sets are compared by content, not by size: two
-    /// systems whose resource sets differ while sharing one id still conflict.
+    /// Resource sets of equal length are compared by content, not by size. Two
+    /// systems whose sets differ but share one id still conflict.
     #[test]
     fn a_same_length_resource_edit_still_conflicts() {
         use crate::resource::ResourceId;
@@ -582,8 +597,8 @@ mod conflict_detection_tests {
         assert!(writer.conflicts_with(&reader));
     }
 
-    /// The check must not over-report: genuinely disjoint systems stay
-    /// parallel, and two readers of one component never conflict.
+    /// The check must not report conflicts that are not there. Disjoint
+    /// systems stay parallel, and two readers of one component never conflict.
     #[test]
     fn disjoint_systems_do_not_conflict() {
         let mut writes_a = SystemAccess::new();
@@ -710,23 +725,23 @@ mod tests {
         scheduler: &SystemScheduler,
         accesses: &[SystemAccess],
     ) {
-        let mut batch_of = vec![usize::MAX; accesses.len()];
+        let mut batch_index_of_system = vec![usize::MAX; accesses.len()];
         for (batch_index, batch) in scheduler.execution_graph().iter().enumerate() {
             for &system_index in batch {
-                batch_of[system_index] = batch_index;
+                batch_index_of_system[system_index] = batch_index;
             }
         }
         for later in 0..accesses.len() {
             for earlier in 0..later {
                 if accesses[later].conflicts_with(&accesses[earlier]) {
                     assert!(
-                        batch_of[later] > batch_of[earlier],
+                        batch_index_of_system[later] > batch_index_of_system[earlier],
                         "System {} (batch {}) conflicts with earlier system {} (batch {}) \
                          but does not run after it",
                         later,
-                        batch_of[later],
+                        batch_index_of_system[later],
                         earlier,
-                        batch_of[earlier]
+                        batch_index_of_system[earlier]
                     );
                 }
             }
@@ -753,7 +768,7 @@ mod tests {
         assert_eq!(scheduler.execution_graph()[0].len(), 2);
     }
 
-    /// Two systems writing the same component land in separate batches.
+    /// Two systems writing the same component get separate batches.
     #[test]
     fn two_writers_of_one_component_get_separate_batches() {
         // Both systems write A.
@@ -772,7 +787,7 @@ mod tests {
         assert_eq!(scheduler.execution_graph().len(), 2);
     }
 
-    /// A reader and a writer of the same component land in separate batches.
+    /// A reader and a writer of the same component get separate batches.
     #[test]
     fn a_reader_and_a_writer_of_one_component_get_separate_batches() {
         // The first system reads A, the second writes it.
@@ -803,7 +818,8 @@ mod tests {
         producer.add_write(ComponentId::of::<TestComponentA>());
         let mut accesses = vec![producer];
 
-        // Systems 1 and 2 read A: they conflict with the writer, not each other.
+        // Systems 1 and 2 read A. They conflict with the writer but not with
+        // each other.
         for _ in 0..2 {
             let mut consumer = SystemAccess::new();
             consumer.add_read(ComponentId::of::<TestComponentA>());
@@ -826,11 +842,11 @@ mod tests {
     #[test]
     fn a_commands_system_shares_no_batch() {
         // The first system uses Commands, the second only reads A.
-        let mut uses_commands = SystemAccess::new();
-        uses_commands.set_uses_commands(true);
+        let mut commands_access = SystemAccess::new();
+        commands_access.set_uses_commands(true);
         let mut reads_a = SystemAccess::new();
         reads_a.add_read(ComponentId::of::<TestComponentA>());
-        let accesses = vec![uses_commands, reads_a];
+        let accesses = vec![commands_access, reads_a];
 
         let scheduler = scheduler_for(&accesses);
 
@@ -887,8 +903,8 @@ mod tests {
         assert!(scheduler.execution_graph().len() >= 2);
     }
 
-    /// A read-then-write chain (A→B→C) serializes the systems that disagree and
-    /// batches the ones that do not.
+    /// A read-then-write chain (A→B→C) keeps the systems that conflict in
+    /// separate batches and lets the others share one.
     #[test]
     fn a_read_write_chain_serializes_only_the_systems_that_disagree() {
         // The first system reads A and writes B.
@@ -970,15 +986,15 @@ mod tests {
     fn commands_and_readers_interleave_without_sharing_a_batch() {
         // The systems read A, use Commands, read B and use Commands, in that
         // order.
-        let mut read_a = SystemAccess::new();
-        read_a.add_read(ComponentId::of::<TestComponentA>());
+        let mut reads_a = SystemAccess::new();
+        reads_a.add_read(ComponentId::of::<TestComponentA>());
         let mut commands_first = SystemAccess::new();
         commands_first.set_uses_commands(true);
-        let mut read_b = SystemAccess::new();
-        read_b.add_read(ComponentId::of::<TestComponentB>());
+        let mut reads_b = SystemAccess::new();
+        reads_b.add_read(ComponentId::of::<TestComponentB>());
         let mut commands_second = SystemAccess::new();
         commands_second.set_uses_commands(true);
-        let accesses = vec![read_a, commands_first, read_b, commands_second];
+        let accesses = vec![reads_a, commands_first, reads_b, commands_second];
 
         let scheduler = scheduler_for(&accesses);
 
@@ -1051,13 +1067,14 @@ mod tests {
         let mut writes_x = SystemAccess::new();
         writes_x.add_write(ComponentId::of::<TestComponentA>());
 
-        // System 1 reads X and writes Y: it conflicts with 0 through X.
+        // System 1 reads X and writes Y. It conflicts with system 0 through X.
         let mut reads_x_writes_y = SystemAccess::new();
         reads_x_writes_y.add_read(ComponentId::of::<TestComponentA>());
         reads_x_writes_y.add_write(ComponentId::of::<TestComponentB>());
 
-        // System 2 reads Y: it conflicts with 1 through Y, and with 0 through
-        // nothing, which is exactly the pair first-fit used to reorder.
+        // System 2 reads Y. It conflicts with system 1 through Y and with
+        // system 0 not at all, which is the pair a first-fit split would put in
+        // the wrong order.
         let mut reads_y = SystemAccess::new();
         reads_y.add_read(ComponentId::of::<TestComponentB>());
 
@@ -1075,23 +1092,24 @@ mod tests {
         );
     }
 
-    /// Each batched phase gets its own graph: a conflict across phases costs no
-    /// batch inside either of them, because the two never run beside each other.
+    /// Each batched phase gets its own graph, so a conflict across phases
+    /// costs no batch inside either of them. The two phases never run beside
+    /// each other.
     #[test]
     fn a_conflict_across_phases_costs_no_batch() {
-        // The pre-project system writes A; the project system reads it. They
+        // The pre-project system writes A. The project system reads it. They
         // conflict, but the phases run one after the other.
         let mut writes_a = SystemAccess::new();
         writes_a.add_write(ComponentId::of::<TestComponentA>());
         let mut reads_a = SystemAccess::new();
         reads_a.add_read(ComponentId::of::<TestComponentA>());
 
-        let entries = [
+        let accesses_with_phases = [
             (&writes_a, RunPhase::PreProject),
             (&reads_a, RunPhase::Project),
         ];
         let mut scheduler = SystemScheduler::new();
-        scheduler.ensure_execution_graphs(entries.into_iter());
+        scheduler.ensure_execution_graphs(accesses_with_phases.into_iter());
 
         assert_eq!(
             scheduler.execution_graph_of(RunPhase::PreProject).to_vec(),
@@ -1112,11 +1130,11 @@ mod tests {
     }
 
     /// A condition's reads, merged into its system's access, conflict exactly
-    /// like the system's own: a writer of what the condition reads must not
+    /// like the system's own. A writer of what the condition reads must not
     /// share a batch with it.
     #[test]
     fn a_merged_condition_access_conflicts_like_the_system_own() {
-        // The system writes B and reads nothing; its condition reads A.
+        // The system writes B and reads nothing. Its condition reads A.
         let mut system_access = SystemAccess::new();
         system_access.add_write(ComponentId::of::<TestComponentB>());
         let mut condition_access = SystemAccess::new();
@@ -1131,7 +1149,8 @@ mod tests {
             "the condition's read has to count for batching"
         );
 
-        // A reader of A is not, and the system's own write still conflicts.
+        // A reader of A does not conflict, and the system's own write still
+        // does.
         let mut reads_a = SystemAccess::new();
         reads_a.add_read(ComponentId::of::<TestComponentA>());
         assert!(!system_access.conflicts_with(&reads_a));
@@ -1220,11 +1239,11 @@ mod tests {
     #[test]
     fn a_resource_reader_and_writer_get_separate_batches() {
         // The first system reads the resource, the second writes it.
-        let mut reads = SystemAccess::new();
-        reads.add_resource_read(ResourceId::of::<TestResourceA>());
-        let mut writes = SystemAccess::new();
-        writes.add_resource_write(ResourceId::of::<TestResourceA>());
-        let accesses = vec![reads, writes];
+        let mut reads_resource = SystemAccess::new();
+        reads_resource.add_resource_read(ResourceId::of::<TestResourceA>());
+        let mut writes_resource = SystemAccess::new();
+        writes_resource.add_resource_write(ResourceId::of::<TestResourceA>());
+        let accesses = vec![reads_resource, writes_resource];
 
         let scheduler = scheduler_for(&accesses);
 
@@ -1405,8 +1424,8 @@ mod tests {
     ///
     /// Exhaustive enumeration grows exponentially (10^20 cases at 20 systems),
     /// so this test samples instead: 500 seeds, each with a random system count
-    /// from 1 to 20. Every graph is checked for the same two properties as the
-    /// exhaustive test.
+    /// from 1 to 20. Every graph is checked for the same three properties as
+    /// the exhaustive test.
     ///
     /// The generator is a simple LCG (linear congruential generator) whose
     /// starting value is the seed hashed by a freshly seeded `RandomState`.
@@ -1430,8 +1449,8 @@ mod tests {
         for seed in 0..500u64 {
             // Hash the seed to get a starting value, then run an LCG
             let hasher = std::hash::RandomState::new();
-            let hash = hasher.hash_one(seed);
-            let mut generator_state = hash.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let seed_hash = hasher.hash_one(seed);
+            let mut generator_state = seed_hash.wrapping_mul(6364136223846793005).wrapping_add(1);
 
             // Pick a random system count between 1 and 20
             let system_count = 1 + (generator_state % 20) as usize;

@@ -1,12 +1,12 @@
-//! A module's settings are declared once, and the entry point registers them
-//! with the engine.
+//! A module's settings are declared once, and the engine applies them from a
+//! project document.
 //!
 //! # Responsibilities
 //!
 //! - Prove that `#[derive(PillSettings)]` writes the schema the engine reads:
 //!   `enabled` first, then the decorated fields with their kinds and ranges.
-//! - Prove that registering a surface twice keeps one entry, which is what a
-//!   reload needs.
+//! - Prove that registering the same settings declaration twice keeps one
+//!   schema entry, which is what a reload needs.
 //! - Prove that resolved values reach a live manager, and that a value nobody
 //!   sets keeps the declared default.
 //!
@@ -14,8 +14,8 @@
 //!
 //! The test declares a small settings struct and a manager over it, registers
 //! both by hand, and resolves a project document. Nothing here loads a DLL: the
-//! declaration and the resolution are the same calls a module's registration
-//! half makes.
+//! declaration and the registration are the calls a module's registration half
+//! makes, and the resolution is the one the host runs.
 
 // External crates
 use pill_engine::{
@@ -71,7 +71,7 @@ impl ModuleSettings for FixtureManager {
 }
 
 /// A project document that sets the gain to a number in range.
-fn document() -> SettingsDocument {
+fn project_settings_document() -> SettingsDocument {
     SettingsDocument::from_yaml_text(
         "modules:\n  pill_fixture:\n    enabled: true\n    experiment:\n      gain: 6\n",
     )
@@ -82,34 +82,48 @@ fn document() -> SettingsDocument {
 // Tests
 // =============================================================================
 
+/// The schema lists `enabled` first, then the decorated fields with their
+/// kinds, their range and their timing.
 #[test]
-fn a_declared_surface_carries_enabled_first_and_its_field_kinds() {
-    let schema = FixtureSettings::schema();
+fn a_declared_settings_schema_carries_enabled_first_and_its_field_kinds() {
+    let settings_schema = FixtureSettings::schema();
 
-    assert_eq!(schema.module, "pill_fixture");
-    assert_eq!(schema.settings.len(), 4);
-    assert_eq!(schema.settings[0].key, "enabled");
-    assert_eq!(schema.settings[0].default, SettingDefault::Bool(false));
+    assert_eq!(settings_schema.module, "pill_fixture");
+    assert_eq!(settings_schema.settings.len(), 4);
+    assert_eq!(settings_schema.settings[0].key, "enabled");
     assert_eq!(
-        schema.spec("experiment.gain").map(|spec| spec.kind()),
+        settings_schema.settings[0].default,
+        SettingDefault::Bool(false)
+    );
+    assert_eq!(
+        settings_schema
+            .spec("experiment.gain")
+            .map(|spec| spec.kind()),
         Some(SettingKind::Integer)
     );
     assert_eq!(
-        schema.spec("experiment.gain").and_then(|spec| spec.minimum),
+        settings_schema
+            .spec("experiment.gain")
+            .and_then(|spec| spec.minimum),
         Some(1.0)
     );
     assert_eq!(
-        schema.spec("experiment.label").map(|spec| spec.kind()),
+        settings_schema
+            .spec("experiment.label")
+            .map(|spec| spec.kind()),
         Some(SettingKind::Text)
     );
     assert_eq!(
-        schema.spec("experiment.active").map(|spec| spec.timing),
+        settings_schema
+            .spec("experiment.active")
+            .map(|spec| spec.timing),
         Some(pill_engine::ApplyTiming::Live)
     );
 }
 
+/// Registering the same manager twice leaves one schema and one module entry.
 #[test]
-fn registering_a_surface_twice_keeps_one_entry() {
+fn registering_the_same_settings_twice_keeps_one_entry() {
     let mut engine = Engine::new();
     register_settings::<FixtureManager>(&mut engine);
     register_settings::<FixtureManager>(&mut engine);
@@ -118,16 +132,18 @@ fn registering_a_surface_twice_keeps_one_entry() {
     assert!(engine.has_module_settings("pill_fixture"));
 }
 
+/// Resolves a project document, applies the result to the live manager, and
+/// checks the set gain along with the default label and flag.
 #[test]
-fn the_resolved_values_reach_the_live_manager() {
+fn the_resolved_settings_reach_the_live_manager() {
     let schemas = [FixtureSettings::schema()];
-    let project = document();
+    let project_document = project_settings_document();
     let resolved: ResolvedSettings = resolve(SettingsResolutionInput {
         schemas: &schemas,
         loaded_entries: &["pill_fixture"],
         disabled_entries: &[],
         deferred_entries: &[],
-        project: Some(&project),
+        project: Some(&project_document),
         local: None,
         environment: &SettingsEnvironment::empty(),
         strict: true,
@@ -143,11 +159,11 @@ fn the_resolved_values_reach_the_live_manager() {
     let outcomes = engine.apply_resolved_settings(&resolved);
     assert_eq!(outcomes, vec![("pill_fixture", SettingsOutcome::Applied)]);
 
-    let manager = engine
+    let fixture_manager = engine
         .world_mut()
         .get_resource_mut::<FixtureManager>()
         .expect("the manager is live");
-    assert_eq!(manager.gain, 6);
-    assert_eq!(manager.label, "probe");
-    assert!(manager.active);
+    assert_eq!(fixture_manager.gain, 6);
+    assert_eq!(fixture_manager.label, "probe");
+    assert!(fixture_manager.active);
 }

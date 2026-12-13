@@ -90,6 +90,7 @@ impl EditorCommand {
                     // the scene, so it leaves the marker alone too.
                     if working_commands[index].recordable()
                         && working_commands[index].family() != CommandFamily::Extension
+                        && !working_commands[index].edits_settings()
                     {
                         crate::scene_workflow::mark_dirty(engine.world_mut());
                     }

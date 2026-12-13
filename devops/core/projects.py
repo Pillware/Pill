@@ -87,6 +87,7 @@ BENCHMARK_PROJECTS = {
 OFFICIAL_EXAMPLES_ROOT = REPOSITORY_ROOT / "examples"
 OFFICIAL_EXAMPLE_PROJECTS = {
     "cube_rust": OFFICIAL_EXAMPLES_ROOT / "cube" / "cube_rust",
+    "cube_rt_rust": OFFICIAL_EXAMPLES_ROOT / "cube" / "cube_rt_rust",
     "cube_csharp": OFFICIAL_EXAMPLES_ROOT / "cube" / "cube_csharp",
     "cube_no_editor_rust": OFFICIAL_EXAMPLES_ROOT / "cube_no_editor" / "cube_no_editor_rust",
     "cube_no_editor_csharp": OFFICIAL_EXAMPLES_ROOT / "cube_no_editor" / "cube_no_editor_csharp",

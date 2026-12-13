@@ -1,44 +1,51 @@
-//! The executable's half of the Assets pipeline.
+//! The asset-browser work the editor executable does for the shell.
 //!
 //! # Responsibilities
 //!
-//! - Walk the asset tree into the listing the shell draws, and refresh it on
-//!   its cadence or at once after a file command.
-//! - Capture the selected asset's detail - its import settings and the
-//!   reference fields its type declares - for the Inspector.
+//! - Walk the asset tree into the listing the shell draws, and refresh it
+//!   every `ASSET_REFRESH_FRAMES` frames or at once after a file command.
+//! - Capture the selected asset's detail for the Inspector: its import
+//!   settings and the reference fields its type declares.
 //! - Ask the renderer for the previews of the tiles that are on screen.
 //! - Show what a drag from the OS would do, and import the files it drops
 //!   into the open folder.
 //!
 //! # Design
 //!
-//! The shell never touches the filesystem: it queues file commands and draws
+//! The shell never touches the filesystem. It queues file commands and draws
 //! what the snapshot carries. This module is the executable's side of that
 //! split: it walks the tree into the listing and reads an asset's settings
 //! through the import registry, so the shell only draws data it was handed.
 
+// Standard library
+use std::path::Path;
+
 // External crates
 use pill_engine_core::World;
-use std::path::Path;
+use pill_renderer_api::editor::PreviewAsset;
 
 // Current crate
 use super::*;
+
+// =============================================================================
+// EditorWindow
+// =============================================================================
 
 impl EditorWindow {
     /// Moves the previews the renderer finished into the shell's textures, then
     /// asks the renderer for one more.
     ///
-    /// Only one request runs at a time: the renderer draws one preview per
-    /// frame and reads it back between frames, so a grid of tiles fills in over
-    /// frames instead of stalling one. A tile is asked for only once - its
-    /// texture stays in the session until the listing changes or a new
-    /// renderer generation takes over - and the tiles to ask for come from the
-    /// grid's own list of what it drew this pass, so scrolling only costs work
-    /// for what is on screen.
+    /// Only one request is in flight at a time: the renderer draws one request
+    /// per frame and reads the pixels back over the next frames. A grid of
+    /// tiles therefore fills in over several frames instead of doing all the
+    /// work in one. A tile keeps its texture until the listing changes or a new
+    /// renderer generation takes over, and it asks again when its asset is
+    /// edited. The tiles to ask for come from the grid's own list of what it
+    /// drew this pass, so scrolling only pays for what is on screen.
     pub(super) fn apply_asset_previews(&mut self) {
-        // Step 0: Follow the renderer that draws the previews. A reloaded one
-        // is a new generation, and every picture it drew before the swap was
-        // drawn by code that is no longer running, so those tiles ask again.
+        // Step 0: Track which renderer generation draws the previews. A
+        // reloaded renderer is a new generation, and the pictures the old one
+        // drew came from code that no longer runs, so those tiles ask again.
         {
             let world = self.host.host_mut().engine_mut().world_mut();
             let generation = world
@@ -46,8 +53,8 @@ impl EditorWindow {
                 .copied()
                 .unwrap_or_default()
                 .0;
-            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
-                state.previews.follow_renderer(generation);
+            if let Some(shell_state) = world.get_resource_mut::<EditorShellState>() {
+                shell_state.previews.follow_renderer(generation);
             }
         }
         // Step 1: Move the previews the renderer finished into the shell's
@@ -62,7 +69,7 @@ impl EditorWindow {
         if !images.is_empty() {
             let versions = self.preview_versions();
             let world = self.host.host_mut().engine_mut().world_mut();
-            let Some(state) = world.get_resource_mut::<EditorShellState>() else {
+            let Some(shell_state) = world.get_resource_mut::<EditorShellState>() else {
                 return;
             };
             for image in images {
@@ -73,7 +80,7 @@ impl EditorWindow {
                 // icon, and the grid asks for the next tile instead of waiting
                 // for this file forever.
                 if image.is_empty() {
-                    state.previews.mark_refused(&path);
+                    shell_state.previews.mark_refused(&path);
                     info!(
                         target: telemetry_target::EDITOR,
                         path = path.as_str(),
@@ -83,14 +90,16 @@ impl EditorWindow {
                     continue;
                 }
                 let image_size = [image.width as usize, image.height as usize];
-                let texture = state.context.load_texture(
+                let texture = shell_state.context.load_texture(
                     format!("preview:{path}"),
                     egui::ColorImage::from_rgba_unmultiplied(image_size, &image.rgba),
                     egui::TextureOptions::LINEAR,
                 );
-                state
-                    .previews
-                    .mark_ready(&path, texture, versions.get(&path).copied().flatten());
+                shell_state.previews.mark_ready(
+                    &path,
+                    texture,
+                    versions.get(&path).copied().flatten(),
+                );
                 info!(
                     target: telemetry_target::EDITOR,
                     path = path.as_str(),
@@ -103,22 +112,23 @@ impl EditorWindow {
         if !self.render_previews || !self.preview_in_flight.is_empty() {
             return;
         }
-        // Step 2: Name the next tile that still wants an image, from the tiles
+        // Step 2: Pick the next tile that still wants an image, from the tiles
         // the grid drew this pass, in draw order. A tile whose asset was edited
         // since its picture was drawn wants one again.
         let versions = self.preview_versions();
         let waiting_keys: Vec<String> = {
             let world = self.host.host_mut().engine_mut().world_mut();
-            let Some(state) = world.get_resource::<EditorShellState>() else {
+            let Some(shell_state) = world.get_resource::<EditorShellState>() else {
                 return;
             };
-            state
+            shell_state
                 .previews
                 .visible()
                 .iter()
                 .filter(|key| {
-                    let version = versions.get(*key).copied().flatten();
-                    state.previews.wants(key) || state.previews.stale(key, version)
+                    let content_version = versions.get(*key).copied().flatten();
+                    shell_state.previews.wants(key)
+                        || shell_state.previews.stale(key, content_version)
                 })
                 .cloned()
                 .collect()
@@ -126,8 +136,9 @@ impl EditorWindow {
         if waiting_keys.is_empty() {
             return;
         }
-        // A texture or a mesh preview names the file to draw, so the request
-        // needs the asset root the listing's paths are relative to.
+        // The listing's paths are relative to the asset root. A texture's
+        // preview needs the root to build the absolute file name, and a mesh's
+        // preview is loaded by its path below the root.
         let asset_root = self
             .host
             .host_mut()
@@ -152,9 +163,9 @@ impl EditorWindow {
         }
         if !skipped_keys.is_empty() {
             let world = self.host.host_mut().engine_mut().world_mut();
-            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
+            if let Some(shell_state) = world.get_resource_mut::<EditorShellState>() {
                 for key in &skipped_keys {
-                    state.previews.mark_refused(key);
+                    shell_state.previews.mark_refused(key);
                 }
             }
             for key in &skipped_keys {
@@ -170,20 +181,21 @@ impl EditorWindow {
         };
         // Step 3: Ask the renderer to draw it. The id it answers with names the
         // tile while the request is in flight.
-        // A material and a mesh are drawn from the store, so an asset nothing
-        // opened yet is loaded here first: the tree lists files, and for most of
-        // them a tile is the first thing to open the asset.
+        // A material and a mesh are drawn from the asset store, so an asset
+        // that nothing has opened yet is loaded here first. The tree lists
+        // files, and for most of them a tile is the first thing to open the
+        // asset.
         let preview_file = previews::preview_file(self.asset_entries.iter(), &path, &asset_root);
         let id = {
             let world = self.host.host_mut().engine_mut().world_mut();
             load_preview_asset(world, &asset, preview_file.as_deref());
             pill_renderer_api::editor::ensure_preview_resources(world);
-            let Some(requests) =
+            let Some(preview_requests) =
                 world.get_resource_mut::<pill_renderer_api::editor::PreviewRequests>()
             else {
                 return;
             };
-            requests.request(asset)
+            preview_requests.request(asset)
         };
         self.preview_in_flight.insert(id, path.clone());
         info!(
@@ -194,13 +206,13 @@ impl EditorWindow {
         );
     }
 
-    /// The content version of every listed asset that has a guid, by listing
-    /// key.
+    /// Returns the content version of every listed asset that has a guid,
+    /// keyed by the listing key.
     ///
-    /// A tile keeps the version it was drawn from, so the browser knows which
-    /// pictures went out of date when an asset is edited. The lookup is the
-    /// import registry's erased one: the editor names no asset type, so it asks
-    /// by guid and gets whatever version the type that holds it reports.
+    /// A tile records the version its picture was drawn from, so the browser
+    /// can tell which pictures went out of date when an asset is edited. The
+    /// registry's lookup takes no asset type: the editor asks by guid and gets
+    /// the version from whichever type holds that asset.
     fn preview_versions(&self) -> std::collections::BTreeMap<String, Option<u64>> {
         // Step 1: the guids the listing carries, by the key the tile is named
         // by.
@@ -218,7 +230,8 @@ impl EditorWindow {
         if guids.is_empty() {
             return std::collections::BTreeMap::new();
         }
-        // Step 2: one lookup per row, against the store the renderer draws from.
+        // Step 2: one lookup per row, in the asset store the renderer draws
+        // from.
         let world = self.host.host().engine().world();
         let (Some(registry), Some(assets)) = (
             world.get_resource::<pill_engine_core::ImportRegistry>(),
@@ -232,57 +245,60 @@ impl EditorWindow {
             .collect()
     }
 
-    /// Refreshes the asset browser's rows when the cadence is due or a file
-    /// command marked them dirty, and picks up the live standalone types the
-    /// create dialog offers.    ///
+    /// Refreshes the asset browser's rows when the refresh cadence is due or a
+    /// file command marked them dirty, and picks up the live standalone types
+    /// the create dialog offers.
+    ///
     /// Returns whether the listing changed, so the captured asset detail is
     /// read again only when it may be stale.
     pub(super) fn refresh_asset_listing(&mut self) -> bool {
         if !(self.frame_index.is_multiple_of(ASSET_REFRESH_FRAMES) || self.asset_listing_dirty) {
             return false;
         }
-        // A file command asked for this pass, not the cadence, so the tiles'
-        // images and the Inspector's capture both have to follow it.
+        // Records whether a file command asked for this pass. The tiles'
+        // images and the Inspector's capture must follow a command even when
+        // the tree itself did not change.
         let requested_by_edit = self.asset_listing_dirty;
         self.asset_listing_dirty = false;
-        // Step 1: Walk the tree into one row per file and folder.
+        // Step 1: Walk the tree into one row per file and folder, keeping at
+        // most `ASSET_ROWS_MAX` rows.
         let listing_rows: Vec<AssetListing> = self
             .host
             .host_mut()
             .asset_entries()
             .into_iter()
             .take(ASSET_ROWS_MAX)
-            .map(|entry| AssetListing {
-                root: entry.root,
-                path: entry.path,
-                read_only: entry.read_only,
-                kind: if entry.is_directory {
+            .map(|asset_entry| AssetListing {
+                root: asset_entry.root,
+                path: asset_entry.path,
+                read_only: asset_entry.read_only,
+                kind: if asset_entry.is_directory {
                     AssetKind::Folder
                 } else {
-                    AssetKind::parse(&entry.type_name.unwrap_or_else(|| "file".to_string()))
+                    AssetKind::parse(&asset_entry.type_name.unwrap_or_else(|| "file".to_string()))
                 },
-                standalone: entry.standalone,
-                has_meta: entry.guid.is_some(),
-                guid: entry.guid.map(|guid| guid.to_string()),
+                standalone: asset_entry.standalone,
+                has_meta: asset_entry.guid.is_some(),
+                guid: asset_entry.guid.map(|guid| guid.to_string()),
             })
             .collect();
-        // Step 2: Keep the previews whose row did not change. The walk runs on
-        // a cadence, so most passes find the tree exactly as it was; only a
-        // moved tree or an edit makes a tile's image stale. Clearing every
-        // preview on each pass would make the tiles blink back to their icons
-        // for a moment.
+        // Step 2: Keep the previews of the rows that did not change. The walk
+        // runs on a cadence, so most passes find the tree exactly as it was,
+        // and only a change to the tree or an edit can make a tile out of
+        // date. Clearing every preview on each pass would make the tiles blink
+        // back to their icons.
         let tree_moved = listing_rows != self.asset_walk;
-        // A tree that moved keeps the images of the rows that did not change:
-        // a create or a delete touches one asset, and re-rendering every tile
-        // for it would flicker the whole grid. An edit that left the tree alone
-        // names no asset, so every image may be stale.
+        // When the tree moved, keep the images of the rows that did not change.
+        // A create or a delete touches one asset, and re-rendering every tile
+        // for it would make the whole grid flicker. An edit that left the tree
+        // alone names no asset, so every image may be stale.
         let unchanged_keys: std::collections::BTreeSet<String> = if tree_moved {
             listing_rows
                 .iter()
                 .filter(|row| {
-                    self.asset_walk
-                        .iter()
-                        .any(|old| old.key() == row.key() && *old == **row)
+                    self.asset_walk.iter().any(|previous_row| {
+                        previous_row.key() == row.key() && *previous_row == **row
+                    })
                 })
                 .map(AssetListing::key)
                 .collect()
@@ -293,18 +309,18 @@ impl EditorWindow {
         self.asset_entries = listing_rows;
         if tree_moved || requested_by_edit {
             let world = self.host.host_mut().engine_mut().world_mut();
-            if let Some(state) = world.get_resource_mut::<EditorShellState>() {
+            if let Some(shell_state) = world.get_resource_mut::<EditorShellState>() {
                 if tree_moved {
-                    state.previews.retain_keys(&unchanged_keys);
+                    shell_state.previews.retain_keys(&unchanged_keys);
                 } else {
                     self.preview_in_flight.clear();
-                    state.previews.clear();
+                    shell_state.previews.clear();
                 }
             }
         }
         // Step 3: Give every module root its own row under the extensions root.
         // The walk lists what is inside a root, and the tree can only open a
-        // folder it has a row for; the extensions root itself is not a row,
+        // folder it has a row for. The extensions root itself needs no row,
         // because the panel draws that one from its own root list.
         let root_names: std::collections::BTreeSet<String> = self
             .asset_entries
@@ -350,10 +366,12 @@ impl EditorWindow {
     }
 
     /// Captures the selected asset's detail for the Inspector's asset section,
-    /// when the selection or the listing changed. Reading the settings document
-    /// is a disk read, so the capture follows the listing's cadence instead of
-    /// running every frame. A settings write forgets the captured path, so the
-    /// widgets see the document the command wrote.
+    /// when the selection or the listing changed.
+    ///
+    /// Reading the settings document touches the disk, so the capture follows
+    /// the listing's cadence instead of running every frame. A settings write
+    /// forgets the captured path, so the Inspector re-reads the document the
+    /// command wrote.
     pub(super) fn refresh_asset_detail(&mut self, listing_changed: bool) {
         let selected_asset = {
             let world = self.host.host_mut().engine_mut().world_mut();
@@ -383,9 +401,9 @@ impl EditorWindow {
                     has_meta: false,
                     guid: None,
                 });
-            // The settings document is read by the path inside the root: the
-            // store searches every mounted root, so a module's resource reads
-            // like a project asset.
+            // The settings document is read by its path inside the asset root.
+            // The store searches every mounted root, so a module's resource
+            // reads like a project asset.
             let settings_document = if row.kind.is_folder() {
                 None
             } else {
@@ -402,13 +420,13 @@ impl EditorWindow {
         });
     }
 
-    /// Returns how the asset type's document fields draw, as the registry the
-    /// registering crate declared them.
+    /// Returns how the asset type's document fields draw, as the type that
+    /// registered the asset declared them.
     ///
-    /// A settings asset states that a value is a range or carries an
-    /// explanation where the document is defined, so the Inspector draws the
-    /// row the type asked for without knowing the type. A type that declares
-    /// none gets the rows an undecorated document gets.
+    /// A settings asset can say that a value is a range or carries an
+    /// explanation. Because the type declares that where the document is
+    /// defined, the Inspector can draw the row the type asked for without
+    /// knowing the type. A type that declares nothing gets plain rows.
     pub(super) fn asset_field_decorators(
         &mut self,
         asset_type_name: &str,
@@ -433,11 +451,11 @@ impl EditorWindow {
     /// its document: one entry per picker the Inspector draws, carrying the
     /// guid the document holds now.
     ///
-    /// The registry names the fields and the type each one points at, such as
-    /// `shader`, `textures.*` and `passes.*`. A name ending in `.*` stands for a
-    /// group whose size only the document knows, so those are expanded here: a
-    /// material's texture slots are read from the shader it uses, and a chain's
-    /// entries from its own list.
+    /// The registry names each field and the type it points at, such as
+    /// `shader`. A name ending in `.*` stands for a group whose size only the
+    /// document knows, and this function expands the two groups the renderer
+    /// declares: `textures.*` comes from the shader the material uses, and
+    /// `passes.*` from the chain's own pass list.
     ///
     /// Returns an empty list when the asset has no settings document, or when
     /// no import registry holds a registered type.
@@ -476,7 +494,7 @@ impl EditorWindow {
                     for slot in self.shader_texture_slots(&Some(settings_document.clone())) {
                         let slot_value = settings_document
                             .get("textures")
-                            .and_then(|map| map.get(&slot));
+                            .and_then(|texture_map| texture_map.get(&slot));
                         let guid = reference_guid(slot_value);
                         fields.push(AssetReferenceField {
                             key: format!("textures.{slot}"),
@@ -490,11 +508,11 @@ impl EditorWindow {
                 "passes" => {
                     let pass_entries = settings_document
                         .get(reference_family)
-                        .and_then(|list| list.as_array())
+                        .and_then(|pass_list| pass_list.as_array())
                         .cloned()
                         .unwrap_or_default();
-                    for (index, entry) in pass_entries.iter().enumerate() {
-                        let guid = reference_guid(Some(entry));
+                    for (index, pass_entry) in pass_entries.iter().enumerate() {
+                        let guid = reference_guid(Some(pass_entry));
                         fields.push(AssetReferenceField {
                             key: format!("passes[{index}]"),
                             target: target.clone(),
@@ -512,9 +530,10 @@ impl EditorWindow {
 
     /// Returns what a reference row shows for the asset `guid` names: the
     /// listing's path when the listing holds the file, otherwise the name the
-    /// store loaded it under, or `None` when neither knows the guid. A chain's
-    /// built-in passes are built in code, so their guid is the only thing a
-    /// file walk can know about them.
+    /// store loaded it under, or `None` when neither knows the guid.
+    ///
+    /// A chain's built-in passes are built in code, so no file walk sees them;
+    /// their guid is the only thing a reference row can match.
     pub(super) fn asset_label(&mut self, guid: &Option<String>) -> Option<String> {
         let guid = guid.as_deref()?;
         if let Some(path) = self
@@ -539,12 +558,14 @@ impl EditorWindow {
     /// Returns the texture slots declared by the shader a material document
     /// names.
     ///
-    /// A material's rows are the shader's slots: `RendererMaterial` builds its
-    /// textures bind group from the slots the shader declares, so the Inspector
-    /// asks the same source. The document names the shader by guid, the listing
-    /// turns that guid into a path, and the shader's metadata file at that path
-    /// declares the slots. An empty list means the document names no shader, or
-    /// the shader is not in the listing or cannot be read.
+    /// A material's rows are the shader's texture slots. `RendererMaterial`
+    /// builds the texture bind group from the slots the shader declares, so the
+    /// Inspector reads the same source. The document names the shader by guid,
+    /// the listing turns that guid into a path, and the shader's metadata file
+    /// there declares the slots.
+    ///
+    /// Returns an empty list when the document names no shader, when the shader
+    /// is not in the listing, or when its metadata cannot be read.
     pub(super) fn shader_texture_slots(
         &mut self,
         settings_document: &Option<serde_json::Value>,
@@ -587,18 +608,20 @@ impl EditorWindow {
 
     /// Returns the settings document an asset's editable rows build on, read
     /// through the import registry - the same reader the `SetAssetSettings`
-    /// command uses. `None` when no registered type imports the path or its
-    /// document cannot be read.
+    /// command uses.
+    ///
+    /// Returns `None` when the path is not inside the asset root, when no
+    /// registered type imports it, or when its document cannot be read.
     pub(super) fn read_asset_settings(&mut self, path: &str) -> Option<serde_json::Value> {
         let world = self.host.host_mut().engine_mut().world_mut();
         let registry = world
             .get_resource::<pill_engine_core::ImportRegistry>()?
             .clone();
-        let relative = pill_engine_core::asset_metadata::checked_relative(path).ok()?;
-        registry.settings_json(&relative).ok()
+        let relative_path = pill_engine_core::asset_metadata::checked_relative(path).ok()?;
+        registry.settings_json(&relative_path).ok()
     }
 
-    /// Shows what a drag from the OS is carrying: a toast naming the file and
+    /// Shows what a drag from the OS is carrying. A toast names the file and
     /// the folder it would land in, so the person sees where a drop goes before
     /// letting go. The toast is not repeated while the same path stays the
     /// dragged one.
@@ -631,13 +654,13 @@ impl EditorWindow {
         }
     }
 
-    /// Returns the Assets folder a drop lands in, as a store path: the
-    /// session's open folder under `res`, or `res` itself for the root.
+    /// Returns the Assets folder a drop goes into, as a store path: the
+    /// session's open folder below `res`, or `res` itself for the root.
     pub(super) fn drop_folder(&mut self) -> String {
         let world = self.host.host_mut().engine_mut().world_mut();
         let folder = world
             .get_resource::<pill_editor_core::session::EditorShellState>()
-            .map(|state| state.browser.folder.clone())
+            .map(|shell_state| shell_state.browser.folder.clone())
             .unwrap_or_default();
         if folder.is_empty() {
             "res".to_string()
@@ -648,10 +671,11 @@ impl EditorWindow {
 
     /// Imports the paths a drop delivered into the open folder.
     ///
-    /// A folder is refused by name, because the import copies files and a
-    /// directory would need a recursive walk with its own refusals. The refusal
-    /// is a toast as well as a log line. Files become one recorded
-    /// `ImportFiles` step, so undo takes them off the disk again.
+    /// A dropped folder is refused, and the toast names it: importing copies
+    /// files, and a directory would need a recursive walk with its own
+    /// refusals. The refusal is a toast as well as a log line. The kept files
+    /// become one recorded `ImportFiles` step, so undo takes them off the disk
+    /// again.
     pub(super) fn drop_files(&mut self, paths: Vec<std::path::PathBuf>) {
         self.drop_preview = None;
         // Step 1: Work out where the files go, refusing the drop when the host
@@ -746,25 +770,23 @@ impl EditorWindow {
 // Free Functions
 // =============================================================================
 
-/// Loads the asset a preview draws, when the session has not loaded it yet.
+/// Loads the asset a preview draws, when the asset store does not hold it yet.
 ///
 /// A texture preview reads its file directly, so nothing has to be loaded for
-/// it. A material and a mesh are drawn from the store through the renderer's own
-/// chain, so the asset has to be there: the tree lists files, and for most of
-/// them a tile is the first thing to open the asset. The path is the one the
-/// store names the asset under, not the absolute file: the importer derives an
-/// asset's name from its path, and an absolute one leaves it nameless. A failure
-/// is logged rather than reported, because the tile's own refusal already says
-/// the preview could not be drawn.
+/// it. A material and a mesh are drawn from the store through the renderer's
+/// own chain, so the asset has to be there first. The tree lists files, and for
+/// most of them a tile is the first thing to open the asset.
+///
+/// `asset_file` is the path the store names the asset under, not the absolute
+/// file: the importer derives an asset's name from its path, and an absolute
+/// path leaves it nameless. A failure is logged rather than reported, because
+/// the tile's own refusal already says the preview could not be drawn.
 fn load_preview_asset(
     world: &mut World,
     asset: &pill_renderer_api::editor::PreviewAsset,
-    file: Option<&str>,
+    asset_file: Option<&str>,
 ) {
-    // External crates
-    use pill_renderer_api::editor::PreviewAsset;
-
-    let (Some(registry), Some(database)) = (
+    let (Some(registry), Some(asset_database)) = (
         world
             .get_resource::<pill_engine_core::ImportRegistry>()
             .cloned(),
@@ -774,47 +796,49 @@ fn load_preview_asset(
     ) else {
         return;
     };
-    let policy = pill_engine_core::MetadataPolicy::ReadIfPresent;
-    let outcome = match asset {
+    let metadata_policy = pill_engine_core::MetadataPolicy::ReadIfPresent;
+    let load_result = match asset {
         PreviewAsset::Texture { .. } => Ok(()),
-        // A material is loaded from its file when the listing knows one: the
+        // A material is loaded from its file when the listing has one: the
         // file is what the tree shows, and a document the database has not
         // indexed yet still imports by path. The guid is the fallback for a
-        // material that only exists as a document in the store.
+        // material that exists only as a document in the store.
         PreviewAsset::Material { guid } => {
-            let by_file = match file {
-                Some(file) => match world.get_resource_mut::<pill_engine_core::AssetManager>() {
-                    Some(assets) => registry
-                        .load_by_path(assets, Path::new(file), policy)
-                        .map(|_| ())
-                        .map_err(|error| error.to_string()),
-                    None => Err("the world has no asset store".to_owned()),
-                },
+            let file_load = match asset_file {
+                Some(asset_file) => {
+                    match world.get_resource_mut::<pill_engine_core::AssetManager>() {
+                        Some(assets) => registry
+                            .load_by_path(assets, Path::new(asset_file), metadata_policy)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                        None => Err("the world has no asset store".to_owned()),
+                    }
+                }
                 None => Ok(()),
             };
-            by_file.and_then(|()| {
+            file_load.and_then(|()| {
                 let Some(guid) = pill_engine_core::AssetGuid::parse(guid) else {
                     return Ok(());
                 };
-                let loaded = world
+                let is_loaded = world
                     .get_resource::<pill_engine_core::AssetManager>()
                     .is_some_and(|assets| registry.loaded_by_guid(assets, guid).is_some());
-                if loaded {
+                if is_loaded {
                     return Ok(());
                 }
                 let assets = world
                     .get_resource_mut::<pill_engine_core::AssetManager>()
                     .ok_or_else(|| "the world has no asset store".to_owned())?;
                 registry
-                    .load_by_guid(assets, &database, guid, policy)
+                    .load_by_guid(assets, &asset_database, guid, metadata_policy)
                     .map(|_| ())
                     .map_err(|error| error.to_string())
             })
         }
-        PreviewAsset::Mesh { .. } => match file {
-            Some(file) => match world.get_resource_mut::<pill_engine_core::AssetManager>() {
+        PreviewAsset::Mesh { .. } => match asset_file {
+            Some(asset_file) => match world.get_resource_mut::<pill_engine_core::AssetManager>() {
                 Some(assets) => registry
-                    .load_by_path(assets, Path::new(file), policy)
+                    .load_by_path(assets, Path::new(asset_file), metadata_policy)
                     .map(|_| ())
                     .map_err(|error| error.to_string()),
                 None => Err("the world has no asset store".to_owned()),
@@ -822,7 +846,7 @@ fn load_preview_asset(
             None => Ok(()),
         },
     };
-    if let Err(error) = outcome {
+    if let Err(error) = load_result {
         info!(
             target: telemetry_target::EDITOR,
             error = error.as_str(),

@@ -1,21 +1,21 @@
-//! An asset type declared with `#[asset]` is declared by the
-//! artifact entry point, with no call from the artifact that owns it.
+//! An asset type declared with `#[asset]` is declared by the artifact entry
+//! point, with no call from the artifact that owns it.
 //!
 //! # Responsibilities
 //!
-//! - Prove that a derived imported asset reaches the world's import registry,
-//!   so a source file with its extension imports as that type.
-//! - Prove that a derived standalone asset reaches it too, so its own document
-//!   files load by extension.
+//! - Prove that an asset declared with `#[asset(imported)]` reaches the world's
+//!   import registry, so a source file with its extension imports as that type.
+//! - Prove that an asset declared with `#[asset(standalone)]` reaches it too, so
+//!   its own document files load by extension.
 //!
 //! # Design
 //!
 //! The two declarations are read back from the import registry, which is the
 //! engine's own answer to "what does this extension import as". Asking it
 //! proves the registration ran; asserting on the entry point's return value
-//! would only prove it did not fail. Both directions of the trait - imported
-//! and standalone - are covered because a type is one or the other and the
-//! derive has to pick the right registration call for each.
+//! would only prove it did not fail. Both kinds of asset are covered, imported
+//! and standalone, because a type is one or the other and the declaration has
+//! to pick the right registration call for each.
 
 // External crates
 use pill_engine::component_registry::{no_registration, run_artifact_registration};
@@ -57,7 +57,8 @@ impl ImportedAsset for Note {
     }
 }
 
-/// Everything a note's source bytes do not say for themselves.
+/// What an importer would store beside a note's source bytes in its `.meta`
+/// file. A note's file says everything, so there is nothing to store.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct NoteSettings {}
 
@@ -65,8 +66,8 @@ struct NoteSettings {}
 #[asset(standalone)]
 #[derive(Debug, Default)]
 struct Palette {
-    /// The colour names the document lists.
-    entries: Vec<String>,
+    /// The colour names the palette holds.
+    colour_names: Vec<String>,
 }
 
 impl Asset for Palette {
@@ -85,7 +86,7 @@ impl StandaloneAsset for Palette {
         _assets: &AssetManager,
     ) -> AssetLoadResult<Self> {
         Ok(Self {
-            entries: document.entries,
+            colour_names: document.colour_names,
         })
     }
 }
@@ -93,41 +94,42 @@ impl StandaloneAsset for Palette {
 /// A palette's on-disk shape.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct PaletteDocument {
-    /// The colour names the document lists.
-    entries: Vec<String>,
+    /// The colour names written in the palette file.
+    colour_names: Vec<String>,
 }
 
 // =============================================================================
 // Tests
 // =============================================================================
 
-/// Both declared asset types reach the import registry through the entry
+/// The two declared asset types reach the import registry through the entry
 /// point, which is what lets their files load by extension.
 #[test]
-fn derived_asset_types_are_declared_by_the_entry_point() {
+fn both_asset_types_are_declared_by_the_entry_point() {
     let mut engine = Engine::new();
 
-    let status = run_artifact_registration(&mut engine, no_registration);
+    let registration_status = run_artifact_registration(&mut engine, no_registration);
 
-    assert_eq!(status, 0);
-    let registry = engine
+    assert_eq!(registration_status, 0);
+    let import_registry = engine
         .world()
         .get_resource::<ImportRegistry>()
         .expect("declaring an imported asset stores the import registry");
     assert_eq!(
-        registry.type_for_extension("auto_note"),
+        import_registry.type_for_extension("auto_note"),
         Some(<Note as ImportedAsset>::metadata_type_name()),
         "the imported asset must claim its source extension"
     );
     assert!(
-        registry.is_standalone_extension("auto_palette"),
+        import_registry.is_standalone_extension("auto_palette"),
         "the standalone asset must claim its document extension"
     );
 }
 
 /// The two traits still do what the types were written to do: the imported
-/// type decodes a name, the standalone one builds from its document. This is
-/// what the declarations above point the registry at.
+/// type takes a name from its import call, the standalone one builds itself
+/// from its document. These are the two implementations the declarations above
+/// register.
 #[test]
 fn the_declared_types_still_import_and_build() {
     let note = <Note as ImportedAsset>::import("res/note.auto_note", b"", &NoteSettings::default())
@@ -138,10 +140,10 @@ fn the_declared_types_still_import_and_build() {
     let palette = <Palette as StandaloneAsset>::from_document(
         "res/palette.auto_palette",
         PaletteDocument {
-            entries: vec!["red".to_owned()],
+            colour_names: vec!["red".to_owned()],
         },
         &assets,
     )
     .expect("a palette builds from its own document");
-    assert_eq!(palette.entries, ["red"]);
+    assert_eq!(palette.colour_names, ["red"]);
 }

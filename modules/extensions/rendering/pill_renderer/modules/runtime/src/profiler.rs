@@ -8,10 +8,10 @@
 //! # Design
 //!
 //! Each query set is created once with a per-frame cap. A frame records its
-//! queries into one slot of an eight-slot ring (`FRAMES_IN_FLIGHT`), and a
-//! later frame reads that slot back once the GPU has finished with it, so no
-//! frame waits for a readback. A slot that is still waiting makes its frame
-//! record no queries, rather than overwrite results nobody has read yet.
+//! queries into one slot of an eight-slot ring (`FRAMES_IN_FLIGHT`). A later
+//! frame reads that slot back once the GPU has finished with it, so no frame
+//! waits for a readback. A slot that is still waiting makes its frame record
+//! no queries, rather than overwrite results nobody has read yet.
 //!
 //! Every capability is optional. A device without the timestamp or pipeline
 //! statistics features gets `None` where a query set would be, and occlusion
@@ -31,25 +31,21 @@ use wgpu::{
 };
 
 // Current crate
-#[cfg(test)]
-use crate::readback::MapOutcome;
-use crate::readback::{MapState, Readback};
+use crate::readback::{MapState, ReadbackOutcome};
 
-/*
-The three query kinds, and what each number answers:
-
-- Timestamps time a section of GPU work - a shadow pass, the main pass, a
-  post-processing step. The ticks convert to milliseconds with
-  `timestamp_ticks_to_ms`; a section that takes too long is a GPU-side
-  bottleneck.
-- Occlusion queries count the samples that passed the depth and stencil tests
-  while one query is open, so the count over a pass is its visible coverage,
-  not its drawn area: fragments that fail the depth test are never counted. A
-  pass with a steady 0 is fully occluded by what was drawn before it.
-- Pipeline statistics count what the stages did: vertex shader invocations
-  (already reduced by the vertex cache), primitives out of the clipper, and
-  fragments that ran the fragment shader (per sample with MSAA).
-*/
+// The three query kinds, and what each number answers:
+//
+// - Timestamps time a section of GPU work, such as a shadow pass or the main
+//   pass. The ticks convert to milliseconds with `timestamp_ticks_to_ms`. A
+//   section that takes too long is a GPU-side bottleneck.
+// - Occlusion queries count the samples that passed the depth and stencil
+//   tests while one query is open. The count over a pass is therefore its
+//   visible coverage, not its drawn area, because fragments that fail the
+//   depth test are never counted. A pass whose count is a steady 0 is fully
+//   hidden by what was drawn before it.
+// - Pipeline statistics count what the stages did: vertex shader invocations
+//   (already reduced by the vertex cache), primitives out of the clipper, and
+//   fragments that ran the fragment shader (per sample with MSAA).
 
 // =============================================================================
 // Constants
@@ -57,23 +53,20 @@ The three query kinds, and what each number answers:
 
 /// The device features GPU profiling needs: timestamps written between
 /// passes, and pipeline statistics queried inside a pass.
-pub(crate) const GPU_PROFILE_FEATURES: Features = Features::TIMESTAMP_QUERY
+pub(crate) const GPU_PROFILING_FEATURES: Features = Features::TIMESTAMP_QUERY
     .union(Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     .union(Features::PIPELINE_STATISTICS_QUERY);
-
-/// Environment variable that turns GPU profiling on (`PILL_GPU_PROFILE=1`).
-const GPU_PROFILE_ENVIRONMENT_VARIABLE: &str = "PILL_GPU_PROFILE";
 
 /// How many frames can be waiting for their results at once.
 ///
 /// The ring must be deeper than the GPU can fall behind the CPU. A frame whose
-/// slot is still waiting records no queries, so too shallow a ring loses that
-/// frame's measurements whenever the GPU is a few frames late. A slot holds
-/// only resolved values, so the ring stays small.
+/// slot is still waiting records no queries, so a ring that is too shallow
+/// loses those measurements whenever the GPU runs a few frames late. One slot
+/// holds only resolved values, so the ring stays small.
 const FRAMES_IN_FLIGHT: usize = 8;
 
 // =============================================================================
-// Profiler
+// GpuProfiler
 // =============================================================================
 
 /// GPU profiling through wgpu query sets.
@@ -81,7 +74,7 @@ const FRAMES_IN_FLIGHT: usize = 8;
 /// Holds one query set per category (timestamps, occlusion and pipeline
 /// statistics), plus a ring of resolve buffers per category. That lets a
 /// readback map one slot while a later frame still records into another.
-pub struct Profiler {
+pub struct GpuProfiler {
     timestamp_query_set: Option<QuerySet>,
     // One name per timestamp recorded this frame, in query index order.
     timestamp_query_names: Vec<String>,
@@ -89,61 +82,64 @@ pub struct Profiler {
     pipeline_statistics_types: PipelineStatisticsTypes,
     occlusion_query_set: Option<QuerySet>,
 
-    // Per-frame caps, as passed to `Profiler::new`.
+    // The per-frame caps from `Profiler::new`; the statistics and occlusion
+    // caps are raised to at least 1.
     max_timestamp_queries: u32,
     max_pipeline_statistics_queries: u32,
     max_occlusion_queries: u32,
 
-    // Query counters, reset at the start of each frame.
-    current_timestamp_query: Cell<u32>,
-    current_pipeline_statistics_query: Cell<u32>,
-    current_occlusion_query: Cell<u32>,
+    // How many queries of each kind this frame recorded, reset at the start
+    // of every frame.
+    timestamp_query_count: Cell<u32>,
+    pipeline_statistics_query_count: Cell<u32>,
+    occlusion_query_count: Cell<u32>,
 
     // One resolve slot per in-flight frame, used for readback.
-    timestamp_buffers: Vec<Option<ResolveSlot>>,
-    pipeline_statistics_buffers: Vec<Option<ResolveSlot>>,
-    occlusion_buffers: Vec<Option<ResolveSlot>>,
+    timestamp_resolve_slots: Vec<Option<ResolveSlot>>,
+    pipeline_statistics_resolve_slots: Vec<Option<ResolveSlot>>,
+    occlusion_resolve_slots: Vec<Option<ResolveSlot>>,
 
-    // Bytes per query result entry
+    // Bytes per query result entry.
     timestamp_query_result_bytes: u64,
     pipeline_statistics_query_result_bytes: u64,
 
-    // Frame index for the ring
-    frame_index: usize,
+    // Index of the ring slot the frame being recorded uses.
+    frame_slot_index: usize,
 
-    // Conversion period (nanoseconds per timestamp tick)
+    // Nanoseconds per timestamp tick, used to turn ticks into milliseconds.
     timestamp_period_nanoseconds: f32,
 
     // Tracy's GPU timeline, which exists while a profiler is connected (see
-    // `attach_timeline`), and the API label it was created with.
-    timeline: Option<GpuTimeline>,
-    timeline_api: Option<GpuApi>,
-    // Counts the timelines created, one per profiler connection, so a
-    // frame's zones are only ever uploaded to the timeline they began on.
-    timeline_generation: u64,
+    // `sync_gpu_timeline_with_profiler_connection`), and the API label it was
+    // created with.
+    gpu_timeline: Option<GpuTimeline>,
+    gpu_timeline_api: Option<GpuApi>,
+    // Counts the timelines created, one per profiler connection. A frame's
+    // zones are only uploaded to the timeline they began on.
+    gpu_timeline_generation: u64,
     // What each ring slot's frame recorded, until it is read back.
-    frames: Vec<FrameRecord>,
+    frame_records: Vec<FrameRecord>,
     // Whether this frame records no queries, because its ring slot still
     // waits for an earlier frame's results.
     skipping_frame: bool,
     // The most recent results read back, for `log_latest`.
-    latest_timings: Vec<(String, f32)>,
+    latest_section_timings: Vec<(String, f32)>,
     latest_statistics: Vec<GpuStatistics>,
     // One sample count per occlusion query read back, in pass order.
-    latest_occlusion: Vec<u64>,
+    latest_occlusion_samples: Vec<u64>,
 }
 
-impl Profiler {
+impl GpuProfiler {
     /// Creates a profiler for `device` and `queue`.
     ///
     /// Each `max_*` argument is a per-frame cap. Recording past a cap is
     /// refused with a warning in the log instead of overwriting an earlier
     /// query of the same kind.
     ///
-    /// A query set for a feature-gated category is created only when the
-    /// device was created with that feature. An adapter that offers a feature
-    /// is not enough, because the device has to request it (see
-    /// [`GPU_PROFILE_FEATURES`]). On a device without the timestamp or
+    /// A query set for a category that needs a device feature exists only
+    /// when the device was created with that feature. An adapter that offers
+    /// the feature is not enough, because the device has to request it (see
+    /// [`GPU_PROFILING_FEATURES`]). On a device without the timestamp or
     /// pipeline statistics features, the matching readers always answer
     /// `None`. Occlusion queries need no feature in wgpu, so only the cap
     /// decides whether that set exists.
@@ -159,12 +155,13 @@ impl Profiler {
         // `write_timestamp` on an encoder is what this profiler calls, so the
         // inside-encoders bit is required, not just the query feature.
         let features = device.features();
-        let has_timestamps = features
+        let has_timestamp_queries = features
             .contains(Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let has_pipeline_statistics = features.contains(Features::PIPELINE_STATISTICS_QUERY);
+        let has_pipeline_statistics_queries =
+            features.contains(Features::PIPELINE_STATISTICS_QUERY);
 
         // Step 2: Create one query set per category the device supports.
-        let timestamp_query_set = if has_timestamps && max_timestamp_queries > 0 {
+        let timestamp_query_set = if has_timestamp_queries && max_timestamp_queries > 0 {
             Some(device.create_query_set(&QuerySetDescriptor {
                 label: Some("gpu_profiler.timestamp_query_set"),
                 ty: QueryType::Timestamp,
@@ -175,7 +172,7 @@ impl Profiler {
         };
 
         let pipeline_statistics_query_set =
-            if has_pipeline_statistics && !pipeline_statistics_types.is_empty() {
+            if has_pipeline_statistics_queries && !pipeline_statistics_types.is_empty() {
                 Some(device.create_query_set(&QuerySetDescriptor {
                     label: Some("gpu_profiler.pipeline_statistics_query_set"),
                     ty: QueryType::PipelineStatistics(pipeline_statistics_types),
@@ -200,19 +197,19 @@ impl Profiler {
 
         // Step 3: Size one result entry for each category.
         let timestamp_query_result_bytes = std::mem::size_of::<u64>() as u64;
-        let pipeline_statistics_fields = pipeline_statistics_types.bits().count_ones() as u64;
-        let pipeline_statistics_query_result_bytes = if pipeline_statistics_fields == 0 {
+        let pipeline_statistics_field_count = pipeline_statistics_types.bits().count_ones() as u64;
+        let pipeline_statistics_query_result_bytes = if pipeline_statistics_field_count == 0 {
             0
         } else {
-            pipeline_statistics_fields * std::mem::size_of::<u64>() as u64
+            pipeline_statistics_field_count * std::mem::size_of::<u64>() as u64
         };
 
         // Step 4: Start every ring slot empty and read the timestamp period.
-        let timestamp_buffers = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
-        let pipeline_statistics_buffers = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
-        let occlusion_buffers = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
+        let timestamp_resolve_slots = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
+        let pipeline_statistics_resolve_slots = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
+        let occlusion_resolve_slots = (0..FRAMES_IN_FLIGHT).map(|_| None).collect();
 
-        let timestamp_period_nanoseconds = if has_timestamps {
+        let timestamp_period_nanoseconds = if has_timestamp_queries {
             queue.get_timestamp_period()
         } else {
             0.0
@@ -229,30 +226,30 @@ impl Profiler {
             max_pipeline_statistics_queries: max_pipeline_statistics_queries.max(1),
             max_occlusion_queries: max_occlusion_queries.max(1),
 
-            current_timestamp_query: Cell::new(0),
-            current_pipeline_statistics_query: Cell::new(0),
-            current_occlusion_query: Cell::new(0),
+            timestamp_query_count: Cell::new(0),
+            pipeline_statistics_query_count: Cell::new(0),
+            occlusion_query_count: Cell::new(0),
 
-            timestamp_buffers,
-            pipeline_statistics_buffers,
-            occlusion_buffers,
+            timestamp_resolve_slots,
+            pipeline_statistics_resolve_slots,
+            occlusion_resolve_slots,
 
             timestamp_query_result_bytes,
             pipeline_statistics_query_result_bytes,
 
-            frame_index: 0,
+            frame_slot_index: 0,
             timestamp_period_nanoseconds,
 
-            timeline: None,
-            timeline_api: None,
-            timeline_generation: 0,
-            frames: (0..FRAMES_IN_FLIGHT)
+            gpu_timeline: None,
+            gpu_timeline_api: None,
+            gpu_timeline_generation: 0,
+            frame_records: (0..FRAMES_IN_FLIGHT)
                 .map(|_| FrameRecord::default())
                 .collect(),
             skipping_frame: false,
-            latest_timings: Vec::new(),
+            latest_section_timings: Vec::new(),
             latest_statistics: Vec::new(),
-            latest_occlusion: Vec::new(),
+            latest_occlusion_samples: Vec::new(),
         }
     }
 
@@ -260,13 +257,14 @@ impl Profiler {
     ///
     /// The timeline is created later, when a profiler connects. Tracy drops
     /// every event until one connects, so a timeline created earlier would
-    /// never be announced, and Tracy would receive zones for a timeline it
-    /// does not know. [`Self::follow_profiler_connection`] creates it.
+    /// never be announced. Tracy would then receive zones for a timeline it
+    /// does not know. [`Self::sync_gpu_timeline_with_profiler_connection`]
+    /// creates it.
     ///
     /// Does nothing when the device has no timestamp queries.
-    pub fn attach_timeline(&mut self, api: GpuApi) {
+    pub fn set_gpu_timeline_api(&mut self, gpu_api: GpuApi) {
         if self.timestamp_query_set.is_some() {
-            self.timeline_api = Some(api);
+            self.gpu_timeline_api = Some(gpu_api);
         }
     }
 
@@ -276,43 +274,43 @@ impl Profiler {
     /// Tracy aligns GPU time with CPU time using one timestamp taken when the
     /// timeline is created. Creating it therefore records one timestamp,
     /// submits it and waits for it, which stalls once per connection.
-    fn follow_profiler_connection(&mut self, device: &Device, queue: &Queue) {
+    fn sync_gpu_timeline_with_profiler_connection(&mut self, device: &Device, queue: &Queue) {
         // Step 1: Drop the timeline once no profiler is connected any more.
-        let connected = pill_core::profiling::profiler_connected();
-        if !connected && self.timeline.is_some() {
+        let is_profiler_connected = pill_core::profiling::profiler_connected();
+        if !is_profiler_connected && self.gpu_timeline.is_some() {
             self.forget_pending_spans();
-            self.timeline = None;
+            self.gpu_timeline = None;
         }
         // Step 2: Create a timeline when a profiler connects and none exists.
-        let (true, None, Some(api), Some(query_set)) = (
-            connected,
-            &self.timeline,
-            self.timeline_api,
+        let (true, None, Some(gpu_api), Some(timestamp_query_set)) = (
+            is_profiler_connected,
+            &self.gpu_timeline,
+            self.gpu_timeline_api,
             &self.timestamp_query_set,
         ) else {
             return;
         };
-        let Some(now_ticks) = read_current_timestamp(device, queue, query_set) else {
+        let Some(now_ticks) = read_current_timestamp(device, queue, timestamp_query_set) else {
             warn!(target: telemetry_target::RENDERING, "GPU profiler: could not read a starting timestamp, so Tracy shows no GPU timeline");
-            self.timeline_api = None;
+            self.gpu_timeline_api = None;
             return;
         };
         // Zones still waiting belong to the previous connection.
         self.forget_pending_spans();
-        self.timeline = GpuTimeline::new(
+        self.gpu_timeline = GpuTimeline::new(
             "GPU",
-            api,
+            gpu_api,
             now_ticks as i64,
             self.timestamp_period_nanoseconds,
         );
-        self.timeline_generation += 1;
+        self.gpu_timeline_generation += 1;
     }
 
-    /// Releases every zone that is still waiting for its timestamps, without
+    /// Drops every zone that is still waiting for its timestamps, without
     /// telling Tracy. These zones belong to a timeline the profiler no longer
-    /// knows, so sending their end there would point at nothing.
+    /// knows, so their end cannot be sent anywhere.
     fn forget_pending_spans(&mut self) {
-        for record in &mut self.frames {
+        for record in &mut self.frame_records {
             for span in record.spans.drain(..).flatten() {
                 span.discard();
             }
@@ -331,13 +329,13 @@ impl Profiler {
         let _ = device.poll(PollType::Poll);
         self.collect_finished_frames();
         // Step 2: Create or drop the Tracy timeline to match the connection.
-        self.follow_profiler_connection(device, queue);
+        self.sync_gpu_timeline_with_profiler_connection(device, queue);
         // Step 3: Reset this frame's counters, and skip the frame when its ring
         // slot is still waiting.
-        self.skipping_frame = self.frames[self.frame_index].is_waiting();
-        self.current_timestamp_query.set(0);
-        self.current_pipeline_statistics_query.set(0);
-        self.current_occlusion_query.set(0);
+        self.skipping_frame = self.frame_records[self.frame_slot_index].is_waiting_for_readback();
+        self.timestamp_query_count.set(0);
+        self.pipeline_statistics_query_count.set(0);
+        self.occlusion_query_count.set(0);
         self.timestamp_query_names.clear();
     }
 
@@ -350,20 +348,20 @@ impl Profiler {
     pub fn end_frame(&mut self) {
         // Step 1: Start a readback for each category the frame recorded.
         if !self.skipping_frame {
-            let slot_index = self.frame_index;
-            let timestamp_count = self.current_timestamp_query.get();
-            let statistics_count = self.current_pipeline_statistics_query.get();
-            let occlusion_count = self.current_occlusion_query.get();
-            let timestamp_buffer = self.timestamp_buffers[slot_index]
+            let frame_slot_index = self.frame_slot_index;
+            let timestamp_count = self.timestamp_query_count.get();
+            let statistics_count = self.pipeline_statistics_query_count.get();
+            let occlusion_count = self.occlusion_query_count.get();
+            let timestamp_buffer = self.timestamp_resolve_slots[frame_slot_index]
                 .as_ref()
                 .map(|resolve_slot| &resolve_slot.readback);
-            let statistics_buffer = self.pipeline_statistics_buffers[slot_index]
+            let statistics_buffer = self.pipeline_statistics_resolve_slots[frame_slot_index]
                 .as_ref()
                 .map(|resolve_slot| &resolve_slot.readback);
-            let occlusion_buffer = self.occlusion_buffers[slot_index]
+            let occlusion_buffer = self.occlusion_resolve_slots[frame_slot_index]
                 .as_ref()
                 .map(|resolve_slot| &resolve_slot.readback);
-            let record = &mut self.frames[slot_index];
+            let record = &mut self.frame_records[frame_slot_index];
             record.timestamp_names = self.timestamp_query_names.clone();
             record.timestamp_count = timestamp_count;
             record.statistics_count = statistics_count;
@@ -379,37 +377,44 @@ impl Profiler {
                 .map(MapState::start);
         }
         // Step 2: Move the ring on, so the next frame uses another slot.
-        self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+        self.frame_slot_index = (self.frame_slot_index + 1) % FRAMES_IN_FLIGHT;
     }
 
     /// Collects every ring slot whose readbacks are done. It uploads the
     /// slot's timestamps to their Tracy zones, plots its statistics, and keeps
-    /// the timings, statistics and occlusion counts for [`Self::log_latest`].
+    /// the timings, statistics and occlusion counts for [`Self::log_latest_measurements`].
     fn collect_finished_frames(&mut self) {
-        for slot_index in 0..FRAMES_IN_FLIGHT {
-            if !self.frames[slot_index].is_ready() {
+        for frame_slot_index in 0..FRAMES_IN_FLIGHT {
+            if !self.frame_records[frame_slot_index].has_finished_readbacks() {
                 continue;
             }
-            let mut record = std::mem::take(&mut self.frames[slot_index]);
-            if record.timeline_generation != self.timeline_generation || self.timeline.is_none() {
+            // Step 1: Take the finished record, and drop the zones that belong
+            // to an older timeline.
+            let mut record = std::mem::take(&mut self.frame_records[frame_slot_index]);
+            if record.gpu_timeline_generation != self.gpu_timeline_generation
+                || self.gpu_timeline.is_none()
+            {
                 for span in record.spans.drain(..).flatten() {
                     span.discard();
                 }
             }
 
-            if let (Some(map_state), Some(resolve_slot)) =
-                (&record.timestamp_map, &self.timestamp_buffers[slot_index])
-            {
+            // Step 2: Give the timestamps to their zones and keep the section
+            // times.
+            if let (Some(map_state), Some(resolve_slot)) = (
+                &record.timestamp_map,
+                &self.timestamp_resolve_slots[frame_slot_index],
+            ) {
                 let ticks = match map_state.poll(&resolve_slot.readback, |bytes| {
                     first_u64_values(bytes, record.timestamp_count as usize)
                 }) {
-                    Readback::Done(ticks) => ticks,
-                    Readback::Pending | Readback::Failed => Vec::new(),
+                    ReadbackOutcome::Done(ticks) => ticks,
+                    ReadbackOutcome::Pending | ReadbackOutcome::Failed => Vec::new(),
                 };
                 if ticks.is_empty() && record.timestamp_count > 0 {
-                    warn_readback("timestamps");
+                    warn_unreadable_readback("timestamps");
                 }
-                let mut timings = Vec::new();
+                let mut section_timings = Vec::new();
                 for (pair_index, pair) in ticks.as_chunks::<2>().0.iter().enumerate() {
                     if let Some(Some(span)) = record.spans.get(pair_index) {
                         span.upload(pair[0] as i64, pair[1] as i64);
@@ -419,33 +424,40 @@ impl Profiler {
                         .get(pair_index * 2)
                         .cloned()
                         .unwrap_or_else(|| format!("Section {pair_index}"));
-                    timings.push((
+                    section_timings.push((
                         name,
-                        self.timestamp_ticks_to_ms(pair[1].saturating_sub(pair[0])),
+                        self.timestamp_ticks_to_milliseconds(pair[1].saturating_sub(pair[0])),
                     ));
                 }
-                if !timings.is_empty() {
-                    self.latest_timings = timings;
+                if !section_timings.is_empty() {
+                    self.latest_section_timings = section_timings;
                 }
             }
 
+            // Step 3: Read the pipeline statistics, plot the frame's total and
+            // keep the numbers of each query.
             if let (Some(map_state), Some(resolve_slot)) = (
                 &record.statistics_map,
-                &self.pipeline_statistics_buffers[slot_index],
+                &self.pipeline_statistics_resolve_slots[frame_slot_index],
             ) {
                 let stride = self.pipeline_statistics_types.bits().count_ones() as usize;
                 let statistic_values = match map_state.poll(&resolve_slot.readback, |bytes| {
                     first_u64_values(bytes, record.statistics_count as usize * stride)
                 }) {
-                    Readback::Done(statistic_values) => statistic_values,
-                    Readback::Pending | Readback::Failed => Vec::new(),
+                    ReadbackOutcome::Done(statistic_values) => statistic_values,
+                    ReadbackOutcome::Pending | ReadbackOutcome::Failed => Vec::new(),
                 };
                 if statistic_values.is_empty() && record.statistics_count > 0 {
-                    warn_readback("pipeline statistics");
+                    warn_unreadable_readback("pipeline statistics");
                 }
                 let statistics: Vec<GpuStatistics> = statistic_values
                     .chunks_exact(stride.max(1))
-                    .map(|query_values| statistics_of(self.pipeline_statistics_types, query_values))
+                    .map(|query_values| {
+                        pipeline_statistics_from_query_values(
+                            self.pipeline_statistics_types,
+                            query_values,
+                        )
+                    })
                     .collect();
                 if !statistics.is_empty() {
                     // Plot the whole frame as one sample: every geometry pass
@@ -463,24 +475,26 @@ impl Profiler {
                 }
             }
 
-            if let (Some(map_state), Some(resolve_slot)) =
-                (&record.occlusion_map, &self.occlusion_buffers[slot_index])
-            {
+            // Step 4: Keep the occlusion sample counts.
+            if let (Some(map_state), Some(resolve_slot)) = (
+                &record.occlusion_map,
+                &self.occlusion_resolve_slots[frame_slot_index],
+            ) {
                 let samples = match map_state.poll(&resolve_slot.readback, |bytes| {
                     first_u64_values(bytes, record.occlusion_count as usize)
                 }) {
-                    Readback::Done(samples) => samples,
-                    Readback::Pending | Readback::Failed => Vec::new(),
+                    ReadbackOutcome::Done(samples) => samples,
+                    ReadbackOutcome::Pending | ReadbackOutcome::Failed => Vec::new(),
                 };
                 if samples.is_empty() && record.occlusion_count > 0 {
-                    warn_readback("occlusion samples");
+                    warn_unreadable_readback("occlusion samples");
                 }
                 if !samples.is_empty() {
-                    self.latest_occlusion = samples;
+                    self.latest_occlusion_samples = samples;
                 }
             }
-            // The record is dropped at the end of this step. Dropping a span
-            // hands its zone to Tracy.
+            // The record drops at the end of this loop body, which hands the
+            // spans it still holds to Tracy.
         }
     }
 
@@ -490,37 +504,44 @@ impl Profiler {
     /// `viewport_pixels` is the drawable area of the frame in pixels. The
     /// occlusion block reports its total visible samples as a share of it.
     /// Pass `0` to report raw counts without a percentage.
-    pub fn log_latest(&self, viewport_pixels: u64) {
-        if !self.latest_timings.is_empty() {
-            let lines = self
-                .latest_timings
+    pub fn log_latest_measurements(&self, viewport_pixels: u64) {
+        // Step 1: Log how long each timed section took.
+        if !self.latest_section_timings.is_empty() {
+            let timestamp_lines = self
+                .latest_section_timings
                 .iter()
                 .map(|(label, milliseconds)| format!("{label:<24}: {milliseconds:6.3} ms"));
-            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU timestamps", lines));
+            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU timestamps", timestamp_lines));
         }
-        if !self.latest_occlusion.is_empty() {
-            let total: u64 = self.latest_occlusion.iter().sum();
-            let coverage = if viewport_pixels > 0 {
+        // Step 2: Log the occlusion samples of each pass, and their total as a
+        // share of the viewport.
+        if !self.latest_occlusion_samples.is_empty() {
+            let total_visible_samples: u64 = self.latest_occlusion_samples.iter().sum();
+            let coverage_text = if viewport_pixels > 0 {
                 format!(
                     "{:.1}% of {viewport_pixels} px",
-                    total as f64 * 100.0 / viewport_pixels as f64
+                    total_visible_samples as f64 * 100.0 / viewport_pixels as f64
                 )
             } else {
                 "viewport unknown".to_string()
             };
-            let mut lines: Vec<String> = self
-                .latest_occlusion
+            let mut occlusion_lines: Vec<String> = self
+                .latest_occlusion_samples
                 .iter()
                 .enumerate()
                 .map(|(pass_index, samples)| {
                     format!("{:<24}: {samples} samples", format!("pass {pass_index}"))
                 })
                 .collect();
-            lines.push(format!("{:<24}: {total} samples ({coverage})", "visible"));
-            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU occlusion", lines));
+            occlusion_lines.push(format!(
+                "{:<24}: {total_visible_samples} samples ({coverage_text})",
+                "visible"
+            ));
+            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU occlusion", occlusion_lines));
         }
+        // Step 3: Log what the pipeline stages did in each query.
         if !self.latest_statistics.is_empty() {
-            let lines = self.latest_statistics.iter().enumerate().flat_map(
+            let statistics_lines = self.latest_statistics.iter().enumerate().flat_map(
                 |(query_index, query_statistics)| {
                     [
                         format!("query {query_index}:"),
@@ -543,7 +564,7 @@ impl Profiler {
                     ]
                 },
             );
-            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU pipeline statistics", lines));
+            info!(target: telemetry_target::RENDERING, "{}", log_block("GPU pipeline statistics", statistics_lines));
         }
     }
 
@@ -555,7 +576,7 @@ impl Profiler {
     /// For a caller that writes timestamps itself. Prefer
     /// [`Self::write_timestamp`], which also keeps the query indices and names
     /// that the summaries use.
-    pub fn get_timestamp_query_set(&self) -> Option<&QuerySet> {
+    pub fn timestamp_query_set(&self) -> Option<&QuerySet> {
         self.timestamp_query_set.as_ref()
     }
 
@@ -565,39 +586,44 @@ impl Profiler {
     /// Call it twice around the region to time. The pair's ticks are the
     /// region's GPU time, and the pair is reported under the name given to the
     /// first call.
-    pub fn write_timestamp(&mut self, encoder: &mut CommandEncoder, name: &str) -> Option<u32> {
+    pub fn write_timestamp(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        region_name: &str,
+    ) -> Option<u32> {
         if self.skipping_frame {
             return None;
         }
         if let Some(query_set) = &self.timestamp_query_set {
             // Refuse the timestamp once this frame's cap is reached.
-            if self.current_timestamp_query.get() >= self.max_timestamp_queries {
+            if self.timestamp_query_count.get() >= self.max_timestamp_queries {
                 warn!(target: telemetry_target::RENDERING, "GPU profiler: timestamp queries are full for this frame");
                 return None;
             }
 
-            let index = self.current_timestamp_query.get();
-            self.current_timestamp_query.set(index + 1);
-            encoder.write_timestamp(query_set, index);
+            let query_index = self.timestamp_query_count.get();
+            self.timestamp_query_count.set(query_index + 1);
+            encoder.write_timestamp(query_set, query_index);
 
             // Keep the name at the same index as the timestamp.
-            self.timestamp_query_names.push(name.to_string());
+            self.timestamp_query_names.push(region_name.to_string());
 
-            // Timestamps come in pairs around a region. The first opens the
-            // pair's Tracy zone now, on this thread; the second closes it.
-            let record = &mut self.frames[self.frame_index];
-            record.timeline_generation = self.timeline_generation;
-            if index.is_multiple_of(2) {
+            // Timestamps come in pairs around a region. The first call opens
+            // the pair's Tracy zone here on this thread, and the second closes
+            // it.
+            let record = &mut self.frame_records[self.frame_slot_index];
+            record.gpu_timeline_generation = self.gpu_timeline_generation;
+            if query_index.is_multiple_of(2) {
                 let span = self
-                    .timeline
+                    .gpu_timeline
                     .as_ref()
-                    .and_then(|timeline| timeline.begin_span(name, file!(), line!()));
+                    .and_then(|timeline| timeline.begin_span(region_name, file!(), line!()));
                 record.spans.push(span);
             } else if let Some(Some(span)) = record.spans.last_mut() {
                 span.end();
             }
 
-            Some(index)
+            Some(query_index)
         } else {
             None
         }
@@ -610,32 +636,38 @@ impl Profiler {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         if let Some(query_set) = &self.timestamp_query_set {
-            let count = self.current_timestamp_query.get();
-            if count == 0 {
+            let recorded_query_count = self.timestamp_query_count.get();
+            if recorded_query_count == 0 {
                 return;
             }
-            let byte_len = self.timestamp_query_result_bytes * count as u64;
+            let byte_len = self.timestamp_query_result_bytes * recorded_query_count as u64;
 
-            let slot_index = self.frame_index;
-            let slot = &mut self.timestamp_buffers[slot_index];
-            let buffers = ensure_buffer_slot(
+            let frame_slot_index = self.frame_slot_index;
+            let slot = &mut self.timestamp_resolve_slots[frame_slot_index];
+            let resolve_slot = ensure_buffer_slot(
                 device,
                 slot,
                 byte_len,
                 "gpu_profiler.timestamp_queries.resolve",
             );
 
-            encoder.resolve_query_set(query_set, 0..count, &buffers.resolve, 0);
+            encoder.resolve_query_set(query_set, 0..recorded_query_count, &resolve_slot.resolve, 0);
 
             // Resolved results cannot be mapped, so they are copied into the
             // readback buffer.
 
-            encoder.copy_buffer_to_buffer(&buffers.resolve, 0, &buffers.readback, 0, byte_len);
+            encoder.copy_buffer_to_buffer(
+                &resolve_slot.resolve,
+                0,
+                &resolve_slot.readback,
+                0,
+                byte_len,
+            );
         }
     }
 
     /// Converts a delta of timestamp ticks to milliseconds.
-    pub fn timestamp_ticks_to_ms(&self, delta_ticks: u64) -> f32 {
+    pub fn timestamp_ticks_to_milliseconds(&self, delta_ticks: u64) -> f32 {
         (delta_ticks as f32 * self.timestamp_period_nanoseconds) / 1_000_000.0
     }
 
@@ -661,16 +693,15 @@ impl Profiler {
         }
         if let Some(query_set) = &self.pipeline_statistics_query_set {
             // Refuse the query once this frame's cap is reached.
-            if self.current_pipeline_statistics_query.get() >= self.max_pipeline_statistics_queries
-            {
+            if self.pipeline_statistics_query_count.get() >= self.max_pipeline_statistics_queries {
                 warn!(target: telemetry_target::RENDERING, "GPU profiler: pipeline statistics queries are full for this frame");
                 return None;
             }
 
-            let index = self.current_pipeline_statistics_query.get();
-            self.current_pipeline_statistics_query.set(index + 1);
-            render_pass.begin_pipeline_statistics_query(query_set, index);
-            Some(index)
+            let query_index = self.pipeline_statistics_query_count.get();
+            self.pipeline_statistics_query_count.set(query_index + 1);
+            render_pass.begin_pipeline_statistics_query(query_set, query_index);
+            Some(query_index)
         } else {
             None
         }
@@ -697,27 +728,34 @@ impl Profiler {
         encoder: &mut CommandEncoder,
     ) {
         if let Some(query_set) = &self.pipeline_statistics_query_set {
-            let count = self.current_pipeline_statistics_query.get();
-            if count == 0 {
+            let recorded_query_count = self.pipeline_statistics_query_count.get();
+            if recorded_query_count == 0 {
                 return;
             }
-            let byte_len = self.pipeline_statistics_query_result_bytes * count as u64;
+            let byte_len =
+                self.pipeline_statistics_query_result_bytes * recorded_query_count as u64;
 
-            let slot_index = self.frame_index;
-            let slot = &mut self.pipeline_statistics_buffers[slot_index];
-            let buffers = ensure_buffer_slot(
+            let frame_slot_index = self.frame_slot_index;
+            let slot = &mut self.pipeline_statistics_resolve_slots[frame_slot_index];
+            let resolve_slot = ensure_buffer_slot(
                 device,
                 slot,
                 byte_len,
                 "gpu_profiler.pipeline_statistics_queries.resolve",
             );
 
-            encoder.resolve_query_set(query_set, 0..count, &buffers.resolve, 0);
+            encoder.resolve_query_set(query_set, 0..recorded_query_count, &resolve_slot.resolve, 0);
 
             // Resolved results cannot be mapped, so they are copied into the
             // readback buffer.
 
-            encoder.copy_buffer_to_buffer(&buffers.resolve, 0, &buffers.readback, 0, byte_len);
+            encoder.copy_buffer_to_buffer(
+                &resolve_slot.resolve,
+                0,
+                &resolve_slot.readback,
+                0,
+                byte_len,
+            );
         }
     }
 
@@ -729,7 +767,7 @@ impl Profiler {
     /// `None` when the cap was zero. A pass begins its queries through
     /// [`Self::begin_occlusion_query`], which also refuses during a skipped
     /// frame.
-    pub fn get_occlusion_query_set(&self) -> Option<&QuerySet> {
+    pub fn occlusion_query_set(&self) -> Option<&QuerySet> {
         self.occlusion_query_set.as_ref()
     }
 
@@ -742,14 +780,14 @@ impl Profiler {
         if self.skipping_frame || self.occlusion_query_set.is_none() {
             return None;
         }
-        if self.current_occlusion_query.get() >= self.max_occlusion_queries {
+        if self.occlusion_query_count.get() >= self.max_occlusion_queries {
             warn!(target: telemetry_target::RENDERING, "GPU profiler: occlusion queries are full for this frame");
             return None;
         }
-        let index = self.current_occlusion_query.get();
-        self.current_occlusion_query.set(index + 1);
-        render_pass.begin_occlusion_query(index);
-        Some(index)
+        let query_index = self.occlusion_query_count.get();
+        self.occlusion_query_count.set(query_index + 1);
+        render_pass.begin_occlusion_query(query_index);
+        Some(query_index)
     }
 
     /// Ends the occlusion query most recently begun in `render_pass`.
@@ -766,28 +804,34 @@ impl Profiler {
     /// like [`Self::resolve_pipeline_statistics_queries`].
     pub fn resolve_occlusion_queries(&mut self, device: &Device, encoder: &mut CommandEncoder) {
         if let Some(query_set) = &self.occlusion_query_set {
-            let count = self.current_occlusion_query.get();
-            if count == 0 {
+            let recorded_query_count = self.occlusion_query_count.get();
+            if recorded_query_count == 0 {
                 return;
             }
             // One u64 per occlusion query.
-            let byte_len = std::mem::size_of::<u64>() as u64 * count as u64;
+            let byte_len = std::mem::size_of::<u64>() as u64 * recorded_query_count as u64;
 
-            let slot_index = self.frame_index;
-            let slot = &mut self.occlusion_buffers[slot_index];
-            let buffers = ensure_buffer_slot(
+            let frame_slot_index = self.frame_slot_index;
+            let slot = &mut self.occlusion_resolve_slots[frame_slot_index];
+            let resolve_slot = ensure_buffer_slot(
                 device,
                 slot,
                 byte_len,
                 "gpu_profiler.occlusion_queries.resolve",
             );
 
-            encoder.resolve_query_set(query_set, 0..count, &buffers.resolve, 0);
+            encoder.resolve_query_set(query_set, 0..recorded_query_count, &resolve_slot.resolve, 0);
 
             // Resolved results cannot be mapped, so they are copied into the
             // readback buffer.
 
-            encoder.copy_buffer_to_buffer(&buffers.resolve, 0, &buffers.readback, 0, byte_len);
+            encoder.copy_buffer_to_buffer(
+                &resolve_slot.resolve,
+                0,
+                &resolve_slot.readback,
+                0,
+                byte_len,
+            );
         }
     }
 }
@@ -797,14 +841,14 @@ impl Profiler {
 // =============================================================================
 
 /// What one ring slot's frame recorded. It is kept until its results are
-/// collected without blocking the frame.
+/// collected, which never blocks the frame.
 #[derive(Default)]
 struct FrameRecord {
-    /// The Tracy zone for each timestamp pair, or `None` when no timeline was
-    /// attached when the pair began.
+    /// The Tracy zone for each timestamp pair, or `None` when there was no
+    /// timeline, or Tracy had no room for the zone, when the pair began.
     spans: Vec<Option<GpuTimelineSpan>>,
     /// The timeline generation the zones began on.
-    timeline_generation: u64,
+    gpu_timeline_generation: u64,
     timestamp_names: Vec<String>,
     timestamp_count: u32,
     statistics_count: u32,
@@ -817,17 +861,17 @@ struct FrameRecord {
 
 impl FrameRecord {
     /// Whether at least one readback was asked for, and all of them finished.
-    fn is_ready(&self) -> bool {
+    fn has_finished_readbacks(&self) -> bool {
         let is_finished =
             |map_state: &Option<MapState>| map_state.as_ref().is_none_or(MapState::finished);
-        self.is_waiting()
+        self.is_waiting_for_readback()
             && is_finished(&self.timestamp_map)
             && is_finished(&self.statistics_map)
             && is_finished(&self.occlusion_map)
     }
 
     /// Whether this slot still waits for a readback.
-    fn is_waiting(&self) -> bool {
+    fn is_waiting_for_readback(&self) -> bool {
         self.timestamp_map.is_some()
             || self.statistics_map.is_some()
             || self.occlusion_map.is_some()
@@ -850,30 +894,29 @@ struct ResolveSlot {
 // Free Functions
 // =============================================================================
 
-/// Whether `PILL_GPU_PROFILE` asks for GPU profiling. Off by default: the
-/// queries cost GPU time on every frame that records them.
+/// Whether the project's `engine.gpu_profiling` asks for GPU profiling. Off
+/// by default: the queries cost GPU time on every frame that records them.
 pub(crate) fn gpu_profiling_requested() -> bool {
-    std::env::var(GPU_PROFILE_ENVIRONMENT_VARIABLE)
-        .is_ok_and(|value| value != "0" && !value.is_empty())
+    pill_core::profiling::gpu_profiling_requested()
 }
 
-/// The first `count` 64-bit values of a mapped readback's bytes.
-fn first_u64_values(bytes: &[u8], count: usize) -> Vec<u64> {
-    let values: &[u64] = bytemuck::cast_slice(bytes);
-    values[..count.min(values.len())].to_vec()
+/// The first `value_count` 64-bit values of a mapped readback's bytes.
+fn first_u64_values(bytes: &[u8], value_count: usize) -> Vec<u64> {
+    let mapped_u64_values: &[u64] = bytemuck::cast_slice(bytes);
+    mapped_u64_values[..value_count.min(mapped_u64_values.len())].to_vec()
 }
 
-/// Reports that one kind of measurement never arrived, so a profiling run
-/// explains why it has no numbers instead of staying silent.
-fn warn_readback(measurement: &str) {
+/// Reports that one kind of measurement could not be read, so a profiling run
+/// says why it has no numbers instead of printing nothing.
+fn warn_unreadable_readback(measurement: &str) {
     warn!(
         target: telemetry_target::RENDERING,
-        "PILL_GPU_PROFILE: the {measurement} readback could not be read, so this frame reports none"
+        "GPU profiling: the {measurement} readback could not be read, so this frame reports none"
     );
 }
 
-/// Returns the slot's buffers, creating them when they cannot hold `size`
-/// bytes.
+/// Returns the slot's buffers, creating them when they cannot hold
+/// `size_bytes` bytes.
 ///
 /// A slot only grows. Once a frame with many queries has asked for a large
 /// buffer, later smaller frames reuse that allocation instead of shrinking it.
@@ -881,18 +924,18 @@ fn warn_readback(measurement: &str) {
 fn ensure_buffer_slot<'a>(
     device: &wgpu::Device,
     slot: &'a mut Option<ResolveSlot>,
-    size: u64,
+    size_bytes: u64,
     label: &str,
 ) -> &'a ResolveSlot {
     let needs_new_buffer = slot
         .as_ref()
-        .map(|resolve_slot| resolve_slot.resolve.size() < size)
+        .map(|resolve_slot| resolve_slot.resolve.size() < size_bytes)
         .unwrap_or(true);
     if needs_new_buffer {
         let create_buffer = |usage: BufferUsages| {
             device.create_buffer(&BufferDescriptor {
                 label: Some(label),
-                size,
+                size: size_bytes,
                 usage,
                 mapped_at_creation: false,
             })
@@ -906,20 +949,23 @@ fn ensure_buffer_slot<'a>(
 }
 
 /// Reads one query's pipeline statistics in the order wgpu writes them: one
-/// value per statistic in `types`, lowest flag first.
-fn statistics_of(types: PipelineStatisticsTypes, query_values: &[u64]) -> GpuStatistics {
+/// value per statistic in `statistic_types`, lowest flag first.
+fn pipeline_statistics_from_query_values(
+    statistic_types: PipelineStatisticsTypes,
+    query_values: &[u64],
+) -> GpuStatistics {
     let mut statistics = GpuStatistics::default();
     let mut remaining_values = query_values.iter().copied();
-    for flag in types.iter() {
-        let value = remaining_values.next().unwrap_or(0);
-        if flag == PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS {
-            statistics.vertex_invocations = value;
-        } else if flag == PipelineStatisticsTypes::CLIPPER_INVOCATIONS {
-            statistics.clipper_invocations = value;
-        } else if flag == PipelineStatisticsTypes::CLIPPER_PRIMITIVES_OUT {
-            statistics.clipper_primitives_out = value;
-        } else if flag == PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS {
-            statistics.fragment_invocations = value;
+    for statistic_type in statistic_types.iter() {
+        let statistic_value = remaining_values.next().unwrap_or(0);
+        if statistic_type == PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS {
+            statistics.vertex_invocations = statistic_value;
+        } else if statistic_type == PipelineStatisticsTypes::CLIPPER_INVOCATIONS {
+            statistics.clipper_invocations = statistic_value;
+        } else if statistic_type == PipelineStatisticsTypes::CLIPPER_PRIMITIVES_OUT {
+            statistics.clipper_primitives_out = statistic_value;
+        } else if statistic_type == PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS {
+            statistics.fragment_invocations = statistic_value;
         }
     }
     statistics
@@ -929,12 +975,16 @@ fn statistics_of(types: PipelineStatisticsTypes, query_values: &[u64]) -> GpuSta
 ///
 /// This writes one timestamp, submits it and waits for its readback, so the
 /// caller stalls. Returns `None` when the device poll or the readback fails.
-fn read_current_timestamp(device: &Device, queue: &Queue, query_set: &QuerySet) -> Option<u64> {
-    let size = std::mem::size_of::<u64>() as u64;
+fn read_current_timestamp(
+    device: &Device,
+    queue: &Queue,
+    timestamp_query_set: &QuerySet,
+) -> Option<u64> {
+    let readback_bytes = std::mem::size_of::<u64>() as u64;
     let create_buffer = |usage: BufferUsages| {
         device.create_buffer(&BufferDescriptor {
             label: Some("gpu_profiler.calibration"),
-            size,
+            size: readback_bytes,
             usage,
             mapped_at_creation: false,
         })
@@ -945,9 +995,9 @@ fn read_current_timestamp(device: &Device, queue: &Queue, query_set: &QuerySet) 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("gpu_profiler.calibration"),
     });
-    encoder.write_timestamp(query_set, 0);
-    encoder.resolve_query_set(query_set, 0..1, &resolve, 0);
-    encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, size);
+    encoder.write_timestamp(timestamp_query_set, 0);
+    encoder.resolve_query_set(timestamp_query_set, 0..1, &resolve, 0);
+    encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, readback_bytes);
     queue.submit(std::iter::once(encoder.finish()));
 
     let map_state = MapState::start(&readback);
@@ -958,8 +1008,8 @@ fn read_current_timestamp(device: &Device, queue: &Queue, query_set: &QuerySet) 
         })
         .ok()?;
     match map_state.poll(&readback, |bytes| first_u64_values(bytes, 1)) {
-        Readback::Done(values) => values.first().copied(),
-        Readback::Pending | Readback::Failed => None,
+        ReadbackOutcome::Done(readback_values) => readback_values.first().copied(),
+        ReadbackOutcome::Pending | ReadbackOutcome::Failed => None,
     }
 }
 
@@ -970,14 +1020,15 @@ fn read_current_timestamp(device: &Device, queue: &Queue, query_set: &QuerySet) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::readback::MapOutcome;
 
     #[test]
     fn statistics_are_read_in_flag_order() {
-        let types = PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS
+        let statistic_types = PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS
             | PipelineStatisticsTypes::CLIPPER_PRIMITIVES_OUT
             | PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS;
 
-        let statistics = statistics_of(types, &[10, 20, 30]);
+        let statistics = pipeline_statistics_from_query_values(statistic_types, &[10, 20, 30]);
 
         assert_eq!(statistics.vertex_invocations, 10);
         assert_eq!(statistics.clipper_invocations, 0);
@@ -988,17 +1039,20 @@ mod tests {
     #[test]
     fn a_slot_is_ready_only_once_every_readback_it_asked_for_finished() {
         let mut record = FrameRecord {
-            timestamp_map: Some(MapState::at_outcome(MapOutcome::Pending)),
-            statistics_map: Some(MapState::at_outcome(MapOutcome::Mapped)),
+            timestamp_map: Some(MapState::from_outcome(MapOutcome::Pending)),
+            statistics_map: Some(MapState::from_outcome(MapOutcome::Mapped)),
             ..FrameRecord::default()
         };
-        assert!(record.is_waiting() && !record.is_ready());
+        assert!(record.is_waiting_for_readback() && !record.has_finished_readbacks());
 
-        record.timestamp_map = Some(MapState::at_outcome(MapOutcome::Failed));
-        assert!(record.is_ready(), "a failed map still finishes the slot");
+        record.timestamp_map = Some(MapState::from_outcome(MapOutcome::Failed));
+        assert!(
+            record.has_finished_readbacks(),
+            "a failed map still finishes the slot"
+        );
 
         record.timestamp_map = None;
         record.statistics_map = None;
-        assert!(!record.is_waiting() && !record.is_ready());
+        assert!(!record.is_waiting_for_readback() && !record.has_finished_readbacks());
     }
 }

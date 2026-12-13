@@ -9,6 +9,7 @@
 //! - Check that decorators declared on a nested value type's fields survive
 //!   when the world turns that component field into dotted rows.
 
+// External crates
 use pill_engine::component_registry::{
     register_all_components, ComponentFieldDescriptor, FieldDecorator,
 };
@@ -18,9 +19,9 @@ use pill_engine::{component, ComponentId, PillMirror, World};
 // Fixture Types
 // =============================================================================
 
-/// A component with one field for each decorator the tests below check, plus
-/// one undecorated field, so every declared decorator can be read back from
-/// its descriptor. The `color` and `vector` grouping decorators are covered by
+/// A component with a field for every decorator the tests check, plus one
+/// undecorated field, so each declared decorator can be read back from its
+/// descriptor. The `color` and `vector` grouping decorators are covered by
 /// the editor's inspector row tests instead.
 #[component]
 #[repr(C)]
@@ -43,7 +44,9 @@ struct DecoratedProbe {
     /// three rows.
     #[pill(text_area)]
     notes: String,
-    /// A text area that grows from 3 to 10 rows.
+    /// A text area declared with two line counts. The Inspector sizes the box
+    /// from `min_lines` alone, so it opens at three rows and the declared
+    /// maximum of ten is not used.
     #[pill(text_area(3, 10))]
     description: String,
     /// A fixed-height text box of five rows, declared with `multiline` instead

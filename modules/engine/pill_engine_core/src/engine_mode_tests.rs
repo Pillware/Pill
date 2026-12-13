@@ -92,7 +92,7 @@ fn count(counter: &Arc<AtomicUsize>) -> usize {
 #[derive(Debug, Default)]
 struct CountingScript {
     /// How many times the engine ran it.
-    dispatches: u32,
+    dispatch_count: u32,
 }
 
 impl Component for CountingScript {}
@@ -103,7 +103,7 @@ impl ScriptDeclaration for CountingScript {
 
 impl ScriptComponent for CountingScript {
     fn on_update(&mut self, _script_context: &mut ScriptContext) {
-        self.dispatches += 1;
+        self.dispatch_count += 1;
     }
 }
 
@@ -112,7 +112,7 @@ impl ScriptComponent for CountingScript {
 #[derive(Debug, Default)]
 struct EditModeScript {
     /// How many times the engine ran it.
-    dispatches: u32,
+    dispatch_count: u32,
 }
 
 impl Component for EditModeScript {}
@@ -125,14 +125,14 @@ impl ScriptDeclaration for EditModeScript {
 
 impl ScriptComponent for EditModeScript {
     fn on_update(&mut self, _script_context: &mut ScriptContext) {
-        self.dispatches += 1;
+        self.dispatch_count += 1;
     }
 }
 
 /// A component that owns heap data and is not `Clone`, so a play session cannot
 /// copy it.#[derive(Debug)]
 struct UncopyableProbe {
-    /// The reason it cannot be copied: its own buffer.
+    /// Heap data of its own. This type has no `Clone`, so Play refuses it.
     #[allow(dead_code)]
     buffer: Vec<u32>,
 }
@@ -152,21 +152,21 @@ fn engine_with_a_script() -> (Engine, crate::entity::Entity) {
 }
 
 /// Returns the dispatch count of the script on `entity`.
-fn script_dispatches(engine: &Engine, entity: crate::entity::Entity) -> u32 {
+fn script_dispatch_count(engine: &Engine, entity: crate::entity::Entity) -> u32 {
     engine
         .world()
         .get_component::<CountingScript>(entity)
         .expect("the entity carries the script")
-        .dispatches
+        .dispatch_count
 }
 
 /// Returns the dispatch count of the edit-mode script on `entity`.
-fn edit_mode_dispatches(engine: &Engine, entity: crate::entity::Entity) -> u32 {
+fn edit_mode_dispatch_count(engine: &Engine, entity: crate::entity::Entity) -> u32 {
     engine
         .world()
         .get_component::<EditModeScript>(entity)
         .expect("the entity carries the script")
-        .dispatches
+        .dispatch_count
 }
 
 // =============================================================================
@@ -189,7 +189,7 @@ fn editing_runs_only_the_systems_that_opted_in() {
     assert_eq!(count(&counters.post_update_play_only), 0);
 }
 
-/// While the game plays every system runs, opted in or not.
+/// While the game plays, every system runs, whether or not it opted in.
 #[test]
 fn playing_runs_every_system() {
     let mut engine = Engine::new();
@@ -237,34 +237,34 @@ fn a_step_runs_every_system_exactly_once() {
     assert_eq!(count(&counters.update_edit_mode), 1);
     assert_eq!(count(&counters.post_update_edit_mode), 1);
 
-    // The step is used up: the next frame is a paused one, so only the
-    // opted-in systems run again.
+    // The step is used up by that frame. The next frame is a paused one, so
+    // only the opted-in systems run again.
     engine.process_frame().expect("the frame runs");
     assert_eq!(count(&counters.update_play_only), 1);
     assert_eq!(count(&counters.update_edit_mode), 2);
 }
 
-/// A script runs only while the game does unless its declaration opted in to
-/// edit mode: editing and pausing both leave it alone, and a step runs it once.
+/// A script runs only while the game runs, unless its declaration opted in to
+/// edit mode. Editing and pausing both leave it alone, and a step runs it once.
 #[test]
 fn a_script_runs_only_while_the_game_runs() {
     let (mut engine, entity) = engine_with_a_script();
 
     engine.set_run_mode(RunMode::Editing);
     engine.process_frame().expect("the frame runs");
-    assert_eq!(script_dispatches(&engine, entity), 0);
+    assert_eq!(script_dispatch_count(&engine, entity), 0);
 
     engine.set_run_mode(RunMode::Playing);
     engine.process_frame().expect("the frame runs");
-    assert_eq!(script_dispatches(&engine, entity), 1);
+    assert_eq!(script_dispatch_count(&engine, entity), 1);
 
     engine.set_systems_paused(true);
     engine.process_frame().expect("the frame runs");
-    assert_eq!(script_dispatches(&engine, entity), 1);
+    assert_eq!(script_dispatch_count(&engine, entity), 1);
 
     engine.request_single_step();
     engine.process_frame().expect("the frame runs");
-    assert_eq!(script_dispatches(&engine, entity), 2);
+    assert_eq!(script_dispatch_count(&engine, entity), 2);
 }
 
 /// A script whose declaration opted in to edit mode runs while the editor
@@ -287,12 +287,12 @@ fn an_edit_mode_script_runs_while_the_editor_edits() {
     engine.process_frame().expect("the frame runs");
 
     assert_eq!(
-        edit_mode_dispatches(&engine, entity),
+        edit_mode_dispatch_count(&engine, entity),
         1,
         "the opted-in script runs while the editor edits"
     );
     assert_eq!(
-        script_dispatches(&engine, entity),
+        script_dispatch_count(&engine, entity),
         0,
         "a script that did not opt in stays out of edit mode"
     );

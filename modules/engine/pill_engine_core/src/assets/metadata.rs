@@ -9,10 +9,10 @@
 //! - Own the import pipeline on [`AssetManager`]: [`AssetManager::import`],
 //!   [`AssetManager::reimport`], [`AssetManager::ensure_metadata`] and
 //!   [`AssetManager::follow_move`].
-//! - Hold the file-name rule every editor's create dialog shares
+//! - Hold the rule for naming a new standalone asset file
 //!   ([`standalone_file_name`]): which base names and characters Windows
-//!   refuses. It lives here so every editor builds the same name, and a
-//!   standalone asset file is the usual user.
+//!   refuses. Every editor's create dialog uses it, so they all build the
+//!   same name.
 //! - Hold the path check every tool-side asset path goes through
 //!   ([`checked_relative`]): relative, inside the asset directory, and not
 //!   empty.
@@ -20,14 +20,14 @@
 //! # Design
 //!
 //! A source file in a project's `res` directory (`textures/helmet.jpg`) can
-//! carry a metadata file beside it. It holds what the source does not say for
-//! itself: the asset's stable guid and its import settings. It never holds
-//! the decoded payload. The metadata name keeps the source's extension
-//! instead of replacing it, so `helmet.png` and `helmet.obj` get different
-//! metadata files, and a `.meta` file is never an asset itself.
+//! have a metadata file beside it. That file holds the things the source does
+//! not say about itself: the asset's stable guid and its import settings. It
+//! never holds the decoded asset. The metadata name keeps the source's
+//! extension instead of replacing it, so `helmet.png` and `helmet.obj` get
+//! different metadata files. A `.meta` file is never an asset itself.
 //!
-//! The file is YAML with a small header the engine owns and the settings the
-//! asset type owns:
+//! The file is YAML. A small header belongs to the engine, and the settings
+//! below it belong to the asset type:
 //!
 //! ```yaml
 //! format_version: 1
@@ -38,14 +38,16 @@
 //! ```
 //!
 //! An asset loaded this way is named by its normalized path relative to `res`
-//! and keyed by the guid in its metadata. One path is one asset, which is what
-//! a project reload needs when it runs its loading code again. A guid claimed
-//! by a second path (a source copied together with its `.meta`) is refused
-//! rather than silently moved, because the store would otherwise rebind it.
+//! and keyed by the guid in its metadata. One path is one asset, and that is
+//! what a project reload relies on when it runs its loading code again. When a
+//! second path claims a guid that is already taken (a source copied together
+//! with its `.meta`), the import is refused instead of moving the asset to the
+//! new path, because the store would otherwise bind the guid to the second
+//! asset.
 //!
-//! Nothing here stores a function pointer: [`AssetManager::import`] is generic,
-//! so each call is compiled into the binary that makes it and a reload has
-//! nothing to re-point. Code that does not know an asset's type goes through
+//! Nothing here stores a function pointer. [`AssetManager::import`] is generic,
+//! so each call is compiled into the binary that makes it, and a reload has no
+//! pointer to update. Code that does not know an asset's type goes through
 //! [`ImportRegistry`](crate::asset_import_registry::ImportRegistry), which does
 //! store function pointers and handles the reload hazard that comes with them.
 
@@ -76,19 +78,19 @@ pub const METADATA_FORMAT_VERSION: u32 = 1;
 /// The metadata file for the source asset at `source_path`, relative to the
 /// project's asset directory, or `None` when `source_path` cannot have one.
 ///
-/// The path is normalized the way an asset name is (`/`-separated, `.`
-/// removed, by the same rules as the asset store's pack key), and `.meta` is
-/// appended to the full file name: `textures\helmet.jpg` gives
+/// The path is normalized the same way an asset name is (`/`-separated, with
+/// `.` removed, using the rules of the asset store's pack key). `.meta` is
+/// then added to the full file name, so `textures\helmet.jpg` gives
 /// `textures/helmet.jpg.meta`.
 ///
 /// Returns `None` for a path that does not normalize (an absolute path, or one
 /// that climbs out with `..`), and for one that is already a metadata file.
 pub fn metadata_path_for(source_path: &Path) -> Option<PathBuf> {
-    let name = pack_key(source_path)?;
-    if is_metadata_file(&name) {
+    let asset_name = pack_key(source_path)?;
+    if is_metadata_file(&asset_name) {
         return None;
     }
-    Some(PathBuf::from(format!("{name}.{METADATA_EXTENSION}")))
+    Some(PathBuf::from(format!("{asset_name}.{METADATA_EXTENSION}")))
 }
 
 /// Whether `name` is itself a metadata file.
@@ -111,84 +113,82 @@ const RESERVED_NAMES: [&str; 22] = [
 /// Characters Windows refuses in a file name.
 const INVALID_CHARACTERS: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
-/// The file name a new asset called `name` gets with `extension`: the name
-/// with `.extension` appended, unless it already ends with that extension in
-/// some letter case.
+/// Returns the file name a new asset called `name` gets with `extension`.
 ///
-/// It is the naming rule a "create asset" dialog checks, kept here so every
-/// editor builds the same name, and it only states the rule: nothing here
-/// creates or checks a file.
+/// The name with `.extension` added, unless it already ends with that
+/// extension in some letter case. Every editor's "create asset" dialog uses
+/// this rule, so they all build the same name. Nothing here creates or checks
+/// a file.
 ///
 /// # Errors
 ///
-/// A message when `name`:
+/// Returns a message when `name` is empty, or when it:
 ///
-/// - is empty;
-/// - contains a path separator or a character Windows refuses, including
-///   control characters;
+/// - contains a path separator or a character Windows refuses, control
+///   characters included;
 /// - contains `..`;
 /// - ends with a dot or a space;
 /// - is a reserved Windows name (`CON`, `NUL`, `COM1`, ...).
 pub fn standalone_file_name(name: &str, extension: &str) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
+    let trimmed_name = name.trim();
+    if trimmed_name.is_empty() {
         return Err("the name is empty".to_owned());
     }
-    if let Some(character) = name
+    if let Some(character) = trimmed_name
         .chars()
         .find(|character| INVALID_CHARACTERS.contains(character) || character.is_control())
     {
         return Err(format!("the name cannot contain `{character}`"));
     }
-    if name == "." || name == ".." || name.contains("..") {
+    if trimmed_name == "." || trimmed_name == ".." || trimmed_name.contains("..") {
         return Err("the name cannot contain `..`".to_owned());
     }
-    if name.ends_with('.') || name.ends_with(' ') {
+    if trimmed_name.ends_with('.') || trimmed_name.ends_with(' ') {
         return Err("the name cannot end with a dot or a space".to_owned());
     }
     let suffix = format!(".{extension}");
-    let file_name = if name
+    let file_name = if trimmed_name
         .to_ascii_lowercase()
         .ends_with(&suffix.to_ascii_lowercase())
     {
-        name.to_owned()
+        trimmed_name.to_owned()
     } else {
-        format!("{name}{suffix}")
+        format!("{trimmed_name}{suffix}")
     };
-    let base = file_name.split('.').next().unwrap_or_default();
+    let base_name = file_name.split('.').next().unwrap_or_default();
     if RESERVED_NAMES
         .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(base))
+        .any(|reserved| reserved.eq_ignore_ascii_case(base_name))
     {
-        return Err(format!("`{base}` is a name Windows reserves"));
+        return Err(format!("`{base_name}` is a name Windows reserves"));
     }
     Ok(file_name)
 }
 
-/// Checks that `path` stays inside the asset directory and returns it as a
-/// `PathBuf`: relative, without `..`, and not empty.
+/// Checks that `path` stays inside the asset directory, and returns it as a
+/// `PathBuf` that is relative, has no `..`, and is not empty.
 ///
-/// This is the one check every tool-side asset path goes through, so a path
-/// that would escape the directory is refused before it reaches the file
-/// system.
+/// Every tool-side asset path goes through this check, so a path that would
+/// escape the directory is refused before it reaches the file system.
 ///
 /// # Errors
 ///
-/// A message when the path is absolute, climbs out with `..`, or is empty.
+/// Returns a message when the path is absolute, climbs out with `..`, or is
+/// empty.
 pub fn checked_relative(path: &str) -> Result<PathBuf, String> {
-    let candidate = PathBuf::from(path.replace('\\', "/"));
-    let mut normal = PathBuf::new();
-    for component in candidate.components() {
-        match component {
-            std::path::Component::Normal(part) => normal.push(part),
+    let candidate_path = PathBuf::from(path.replace('\\', "/"));
+    let mut normalized_path = PathBuf::new();
+    for path_component in candidate_path.components() {
+        match path_component {
+            std::path::Component::Normal(segment) => normalized_path.push(segment),
             std::path::Component::CurDir => {}
             _ => return Err(format!("`{path}` is not a path inside the asset directory")),
         }
     }
-    if normal.as_os_str().is_empty() {
+    if normalized_path.as_os_str().is_empty() {
         return Err("the path is empty".to_owned());
     }
-    Ok(normal)
+    Ok(normalized_path)
 }
 
 // =============================================================================
@@ -202,13 +202,13 @@ pub fn checked_relative(path: &str) -> Result<PathBuf, String> {
 /// constructors. [`AssetManager::import`] and [`AssetManager::reimport`] are
 /// the only callers.
 pub trait ImportedAsset: Asset + TraitAccessible<dyn Asset> + Sized {
-    /// Everything the source bytes do not say for themselves.
+    /// The import settings the source bytes do not carry themselves.
     ///
-    /// Every field becomes an on-disk contract, so keep the list short. Mark
-    /// the struct `#[serde(default)]` so a file written before a field existed
-    /// still reads, and use `BTreeMap` rather than `HashMap` for any map: a
-    /// value stored in the world outlives the binary that built it, and an
-    /// empty `HashMap` points into that binary.
+    /// Every field here ends up in the `.meta` file, so keep the list short.
+    /// Mark the struct `#[serde(default)]` so a file written before a field
+    /// existed still reads. Use `BTreeMap` rather than `HashMap` for any map:
+    /// a settings value kept in the world outlives the binary that built it,
+    /// and an empty `HashMap` points into that binary.
     type ImportSettings: Serialize + DeserializeOwned + Default + Clone;
 
     /// The source file extensions this type is imported from, lowercase and
@@ -220,18 +220,19 @@ pub trait ImportedAsset: Asset + TraitAccessible<dyn Asset> + Sized {
     /// types may not claim one extension.
     const SOURCE_EXTENSIONS: &'static [&'static str];
 
-    /// The stable name written to a metadata file's `asset_type`, which a
-    /// file must match to be read as this type.
+    /// The stable name this type writes to a metadata file's `asset_type`.
+    /// A file is read as this type when its header names this one or a former
+    /// name the type declares.
     ///
-    /// Defaults to [`Asset::shared_name`]. A type without a shared name falls
-    /// back to its stored type name, `<crate>::<Type>`
-    /// ([`stable_type_name`](crate::type_names::stable_type_name)), which does
-    /// not change when the type moves to another module.
+    /// Defaults to [`Asset::shared_name`]. A type without a shared name uses
+    /// its stored type name, `<crate>::<Type>`
+    /// ([`stable_type_name`](crate::type_names::stable_type_name)); that name
+    /// does not change when the type moves to another module.
     fn metadata_type_name() -> &'static str {
         Self::shared_name().unwrap_or_else(crate::type_names::stable_type_name::<Self>)
     }
 
-    /// Decode `source_bytes` into an asset with the given settings.
+    /// Decodes `source_bytes` into an asset with the given settings.
     ///
     /// `name` is the asset's normalized path, for the asset's own label and
     /// for error messages.
@@ -309,11 +310,11 @@ pub struct ImportOutcome<T: Asset> {
     pub handle: Handle<T>,
     /// The asset's guid, or `None` when it has none.
     ///
-    /// The only import without a guid is a path that is already loaded and
-    /// was registered under its name alone ([`AssetManager::add_named`]
-    /// rather than [`AssetManager::add_named_with_guid`]) when there is also
-    /// no metadata file to take one from. Every other import reads a guid or
-    /// draws one.
+    /// One import has no guid: a path that is already loaded, was registered
+    /// under its name alone ([`AssetManager::add_named`] rather than
+    /// [`AssetManager::add_named_with_guid`]), and has no metadata file to
+    /// take one from. Every other import reads a guid from the metadata file
+    /// or draws a new one.
     pub guid: Option<AssetGuid>,
     /// Where the guid and settings came from.
     pub metadata: MetadataSource,
@@ -427,32 +428,36 @@ struct StoredMetadata<S> {
     settings: S,
 }
 
-/// Parse a metadata file for `T`.
+/// Parses a metadata file for `T`.
 ///
 /// The header is checked before the settings are read, so the error says what
 /// is actually wrong: a newer format, another asset type, or settings that do
-/// not fit this type. A missing `settings` object means "all defaults".
+/// not fit this type. A file with no `settings` object gets the type's
+/// default settings.
 fn parse_metadata<T: ImportedAsset>(
     path: &Path,
     bytes: &[u8],
 ) -> AssetLoadResult<StoredMetadata<T::ImportSettings>> {
-    let (guid, settings) = parse_header(
+    let (guid, settings_value) = parse_header(
         path,
         bytes,
         T::metadata_type_name(),
         T::former_shared_names(),
         "settings",
     )?;
-    let settings = match settings {
+    let import_settings = match settings_value {
         None => T::ImportSettings::default(),
-        Some(settings) => {
-            serde_json::from_value(settings).map_err(|error| AssetLoadError::Metadata {
+        Some(settings_value) => {
+            serde_json::from_value(settings_value).map_err(|error| AssetLoadError::Metadata {
                 path: path.to_owned(),
                 detail: format!("`settings` do not fit this asset type: {error}"),
             })?
         }
     };
-    Ok(StoredMetadata { guid, settings })
+    Ok(StoredMetadata {
+        guid,
+        settings: import_settings,
+    })
 }
 
 /// What a header says, before any caller checks the type it expected.
@@ -466,13 +471,13 @@ pub(crate) struct RawHeader {
 /// Reads the header that a `.meta` sidecar and a standalone asset share, and
 /// refuses one this engine cannot read.
 ///
-/// This is the one statement of the on-disk contract: the format version range
-/// and the 32-digit guid rule. The type the caller expected is checked by
+/// The rules for the file format live here: the accepted format versions and
+/// the 32-digit guid. Which type the caller expects is checked later, by
 /// [`parse_header`], because the asset index reads the same header without
 /// expecting one particular type.
 ///
-/// The error carries only the detail sentence. [`parse_header`] adds the path
-/// it knows.
+/// The error carries only the sentence that says what is wrong.
+/// [`parse_header`] adds the path.
 pub(crate) fn read_header(
     bytes: &[u8],
 ) -> Result<(RawHeader, serde_json::Map<String, serde_json::Value>), String> {
@@ -481,13 +486,13 @@ pub(crate) fn read_header(
         return Err("not a YAML mapping".to_owned());
     };
 
-    let version = header
+    let format_version = header
         .get("format_version")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| "`format_version` is missing".to_owned())?;
-    if version == 0 || version > u64::from(METADATA_FORMAT_VERSION) {
+    if format_version == 0 || format_version > u64::from(METADATA_FORMAT_VERSION) {
         return Err(format!(
-            "format version {version} is not supported; this engine reads up to {METADATA_FORMAT_VERSION}"
+            "format version {format_version} is not supported; this engine reads up to {METADATA_FORMAT_VERSION}"
         ));
     }
 
@@ -505,12 +510,12 @@ pub(crate) fn read_header(
     Ok((RawHeader { asset_type, guid }, header))
 }
 
-/// Check the header every asset file shares and return its guid and the value
-/// under `body_field` (`None` when absent or `null`).
+/// Checks the header every asset file shares and returns its guid and the
+/// value under `body_field` (`None` when the field is absent or `null`).
 ///
-/// `expected_type` is the type's current name and `former_types` the names it
-/// declares as the ones it was stored under before: a file naming either is
-/// this type's file.
+/// `expected_type` is the type's current name. `former_types` are the names
+/// the type declares as ones it was stored under before; a file naming either
+/// one belongs to this type.
 ///
 /// The header is checked before the body is looked at, so the error says what
 /// is actually wrong: a newer format, another asset type, or a bad guid.
@@ -521,16 +526,16 @@ pub(crate) fn parse_header(
     former_types: &[&str],
     body_field: &str,
 ) -> AssetLoadResult<(AssetGuid, Option<serde_json::Value>)> {
-    let fail = |detail: String| AssetLoadError::Metadata {
+    let metadata_error = |detail: String| AssetLoadError::Metadata {
         path: path.to_owned(),
         detail,
     };
-    let (raw, header) = read_header(bytes).map_err(fail)?;
+    let (raw, header) = read_header(bytes).map_err(metadata_error)?;
     // A file written while type names kept their module path, or before the
-    // type was renamed, still names the same type (`pill_rendering::Mesh` and
-    // its declared former names for `...::Mesh`).
+    // type was renamed, still names this type: the check accepts both the
+    // short form and the former names the type declares.
     if !crate::type_names::names_same_type_or_former(&raw.asset_type, expected_type, former_types) {
-        return Err(fail(format!(
+        return Err(metadata_error(format!(
             "it describes a `{}`, not a `{expected_type}`",
             raw.asset_type
         )));
@@ -577,7 +582,7 @@ fn render_metadata<T: ImportedAsset>(
 // =============================================================================
 
 impl AssetManager {
-    /// Load the source asset at `request.path` through its metadata file.
+    /// Loads the source asset at `request.path` through its metadata file.
     ///
     /// The asset is named by its normalized path and keyed by the guid in its
     /// metadata. An existing metadata file's guid and settings win; otherwise
@@ -630,17 +635,19 @@ impl AssetManager {
         // with, so the loaded asset's own guid stands. When it has none
         // either, there is nothing to report but the handle.
         if let Some(handle) = self.handle_by_name::<T>(&asset_name) {
-            let loaded = self.guid_of(handle);
-            return match (&stored, loaded) {
-                (Some(stored), Some(loaded)) if stored.guid == loaded => Ok(ImportOutcome {
+            let existing_guid = self.guid_of(handle);
+            return match (&stored, existing_guid) {
+                (Some(stored), Some(existing_guid)) if stored.guid == existing_guid => {
+                    Ok(ImportOutcome {
+                        handle,
+                        guid: Some(existing_guid),
+                        metadata: MetadataSource::ReadFromFile,
+                        already_loaded: true,
+                    })
+                }
+                (None, Some(existing_guid)) => Ok(ImportOutcome {
                     handle,
-                    guid: Some(loaded),
-                    metadata: MetadataSource::ReadFromFile,
-                    already_loaded: true,
-                }),
-                (None, Some(loaded)) => Ok(ImportOutcome {
-                    handle,
-                    guid: Some(loaded),
+                    guid: Some(existing_guid),
                     metadata: MetadataSource::InMemoryOnly,
                     already_loaded: true,
                 }),
@@ -650,9 +657,9 @@ impl AssetManager {
                     metadata: MetadataSource::InMemoryOnly,
                     already_loaded: true,
                 }),
-                (Some(stored), loaded) => Err(AssetImportError::PathBoundToOtherGuid {
+                (Some(stored), existing_guid) => Err(AssetImportError::PathBoundToOtherGuid {
                     path: asset_name,
-                    loaded,
+                    loaded: existing_guid,
                     metadata: stored.guid,
                 }),
             };
@@ -691,23 +698,25 @@ impl AssetManager {
         // the source allows it. A failed write only costs the persistence of
         // this run's guid, so it is reported but does not refuse an asset that
         // decoded.
-        let mut metadata = if has_metadata_file {
+        let mut metadata_source = if has_metadata_file {
             MetadataSource::ReadFromFile
         } else {
             MetadataSource::InMemoryOnly
         };
         if !has_metadata_file && policy == MetadataPolicy::CreateIfMissing {
-            let document = render_metadata::<T>(&metadata_path, guid, &settings)?;
-            match asset_store::write_beside(Path::new(&asset_name), &metadata_path, &document) {
+            let metadata_bytes = render_metadata::<T>(&metadata_path, guid, &settings)?;
+            match asset_store::write_beside(Path::new(&asset_name), &metadata_path, &metadata_bytes)
+            {
                 Ok(Some(_)) => {
-                    // Another writer - a second host, a parallel test - may
-                    // have created the file between step 2 and now, and
-                    // `write_beside` keeps theirs. The file is the truth, so
-                    // read it back and adopt it if it is not ours.
+                    // Another writer (a second host, a parallel test) may have
+                    // created the file between step 2 and now, and
+                    // `write_beside` leaves that file in place. The file on
+                    // disk decides, so read it back and use it when its guid
+                    // is not this import's.
                     let written_bytes = asset_store::read(&metadata_path)?;
                     let on_disk = parse_metadata::<T>(&metadata_path, &written_bytes)?;
                     if on_disk.guid == guid {
-                        metadata = MetadataSource::CreatedOnDisk;
+                        metadata_source = MetadataSource::CreatedOnDisk;
                     } else {
                         if let Some(other) = self.handle_by_guid::<T>(on_disk.guid) {
                             return Err(AssetImportError::DuplicateGuid {
@@ -720,7 +729,7 @@ impl AssetManager {
                             asset = T::import(&asset_name, &source_bytes, &on_disk.settings)?;
                         }
                         guid = on_disk.guid;
-                        metadata = MetadataSource::ReadFromFile;
+                        metadata_source = MetadataSource::ReadFromFile;
                     }
                 }
                 Ok(None) => pill_core::debug!(
@@ -745,13 +754,13 @@ impl AssetManager {
         // Step 8: the settings are this run's own rather than a file's, so
         // remember them. A later `ensure_metadata` then writes what actually
         // decoded the asset instead of the type's defaults.
-        if metadata == MetadataSource::InMemoryOnly {
+        if metadata_source == MetadataSource::InMemoryOnly {
             self.set_import_settings(handle, settings_to_json::<T>(&metadata_path, &settings)?);
         }
         Ok(ImportOutcome {
             handle,
             guid: Some(guid),
-            metadata,
+            metadata: metadata_source,
             already_loaded: false,
         })
     }
@@ -762,7 +771,7 @@ impl AssetManager {
 // =============================================================================
 
 impl AssetManager {
-    /// Decode the asset at `path` again and replace the loaded value in its
+    /// Decodes the asset at `path` again and replaces the loaded value in its
     /// slot, after its source or its metadata file changed.
     ///
     /// The handle, name and guid stay what they were, and the slot's content
@@ -806,14 +815,14 @@ impl AssetManager {
                 path: path.to_owned(),
                 detail: "a .meta file describes an asset; it is not one".to_owned(),
             })?;
-        let loaded = self.guid_of(handle);
-        let (settings, metadata) = match asset_store::read(&metadata_path) {
+        let existing_guid = self.guid_of(handle);
+        let (settings, metadata_source) = match asset_store::read(&metadata_path) {
             Ok(bytes) => {
                 let stored = parse_metadata::<T>(&metadata_path, &bytes)?;
-                if Some(stored.guid) != loaded {
+                if Some(stored.guid) != existing_guid {
                     return Err(AssetImportError::PathBoundToOtherGuid {
                         path: asset_name,
-                        loaded,
+                        loaded: existing_guid,
                         metadata: stored.guid,
                     });
                 }
@@ -835,13 +844,13 @@ impl AssetManager {
         // Step 4: without a metadata file the type's defaults decoded this
         // asset, so that is what a sidecar created now has to say. An earlier
         // record would name settings the loaded value no longer has.
-        if metadata == MetadataSource::InMemoryOnly {
+        if metadata_source == MetadataSource::InMemoryOnly {
             self.set_import_settings(handle, settings_to_json::<T>(&metadata_path, &settings)?);
         }
         Ok(ReimportOutcome {
             handle,
-            guid: loaded,
-            metadata,
+            guid: existing_guid,
+            metadata: metadata_source,
             replaced: true,
         })
     }
@@ -852,8 +861,8 @@ impl AssetManager {
 // =============================================================================
 
 impl AssetManager {
-    /// Write the metadata file of the source at `path` when it has none, and
-    /// return the guid written.
+    /// Writes the metadata file of the source at `path` when it has none, and
+    /// returns the guid written.
     ///
     /// Returns `None` when the file already exists, when the source is not on
     /// a writable filesystem (a packed asset), or when another writer's file
@@ -915,10 +924,10 @@ impl AssetManager {
         };
         // Step 4: write the file, then read it back to learn which guid it
         // ended up with.
-        let document = render_metadata::<T>(&metadata_path, guid, &settings)?;
-        match asset_store::write_beside(Path::new(&asset_name), &metadata_path, &document)? {
-            // Another writer may have created the file in the meantime. Its guid
-            // is the file's truth, and it was not written here.
+        let metadata_bytes = render_metadata::<T>(&metadata_path, guid, &settings)?;
+        match asset_store::write_beside(Path::new(&asset_name), &metadata_path, &metadata_bytes)? {
+            // The file on disk may be this write's, or another writer's that
+            // got there first. Read it back to learn which guid it holds.
             Some(written_path) => {
                 pill_core::debug!(
                     target: telemetry_target::RESOURCES,
@@ -929,12 +938,12 @@ impl AssetManager {
                     },
                     "asset metadata written"
                 );
-                let bytes =
+                let written_bytes =
                     std::fs::read(&written_path).map_err(|source| AssetLoadError::Read {
                         path: written_path.clone(),
                         source,
                     })?;
-                let on_disk = parse_metadata::<T>(&metadata_path, &bytes)?;
+                let on_disk = parse_metadata::<T>(&metadata_path, &written_bytes)?;
                 Ok((on_disk.guid == guid).then_some(guid))
             }
             None => Ok(None),
@@ -990,13 +999,13 @@ impl AssetManager {
         self.follow_move_of::<T>(asset_name, stored.guid, &metadata_path)
     }
 
-    /// Follow a move once the path's identity is known.
+    /// Follows a move once the path's identity is known.
     ///
-    /// A sourced asset reads its guid from a `.meta` sidecar and a standalone
-    /// asset reads it from its own header; both agree on everything after
-    /// that. The asset must already be loaded under another name, the old
-    /// source must be gone, and the loaded asset takes the new name. Keeping
-    /// the decision here means a new precondition is added in one place.
+    /// A sourced asset reads its guid from a `.meta` sidecar, and a standalone
+    /// asset reads it from its own header. Everything after that is the same
+    /// for both. The asset must already be loaded under another name, its old
+    /// source must be gone, and it then takes the new name. The decision lives
+    /// here so a new precondition is added in one place.
     ///
     /// `identity_path` is what the error names when the rename fails: the
     /// sidecar for a sourced asset, the source itself for a standalone one.
@@ -1073,7 +1082,8 @@ pub fn normalize_settings_json<T: ImportedAsset>(
     settings_to_json::<T>(type_name_path, &settings)
 }
 
-/// Returns `settings` as a JSON value, with `path` naming the failure.
+/// Returns `settings` as a JSON value, and uses `path` in the error when that
+/// fails.
 ///
 /// The one serializer behind every entry point that reports a type's settings:
 /// [`settings_json_for`] reads them from the metadata file or the defaults,
@@ -1120,18 +1130,18 @@ mod tests {
 
     #[test]
     fn nested_and_unnormalized_paths_name_one_file() {
-        let expected = Some(PathBuf::from("textures/stone/a.jpg.meta"));
+        let expected_metadata_path = Some(PathBuf::from("textures/stone/a.jpg.meta"));
         assert_eq!(
             metadata_path_for(Path::new("textures/stone/a.jpg")),
-            expected
+            expected_metadata_path
         );
         assert_eq!(
             metadata_path_for(Path::new("textures\\stone\\a.jpg")),
-            expected
+            expected_metadata_path
         );
         assert_eq!(
             metadata_path_for(Path::new("./textures/./stone/a.jpg")),
-            expected
+            expected_metadata_path
         );
     }
 
@@ -1149,8 +1159,8 @@ mod tests {
         assert_eq!(metadata_path_for(Path::new("a.jpg.META")), None);
         assert_eq!(metadata_path_for(Path::new("../a.jpg")), None);
         assert_eq!(metadata_path_for(Path::new("")), None);
-        let absolute = std::env::temp_dir().join("a.jpg");
-        assert_eq!(metadata_path_for(&absolute), None);
+        let absolute_path = std::env::temp_dir().join("a.jpg");
+        assert_eq!(metadata_path_for(&absolute_path), None);
     }
 
     // -------------------------------------------------------------------------
@@ -1251,14 +1261,14 @@ mod tests {
             }
         }
 
-        fn write(&self, relative: &str, contents: &str) {
-            let path = self.root.join(relative);
+        fn write(&self, relative_path: &str, contents: &str) {
+            let path = self.root.join(relative_path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, contents).unwrap();
         }
 
-        fn read(&self, relative: &str) -> Option<String> {
-            std::fs::read_to_string(self.root.join(relative)).ok()
+        fn read(&self, relative_path: &str) -> Option<String> {
+            std::fs::read_to_string(self.root.join(relative_path)).ok()
         }
     }
 
@@ -1275,12 +1285,12 @@ mod tests {
         }
     }
 
-    fn request(path: &str, policy: MetadataPolicy) -> AssetImport<Note> {
-        AssetImport::new(path, policy).with_initial_settings(settings(1, "initial"))
+    fn request(path: &str, metadata_policy: MetadataPolicy) -> AssetImport<Note> {
+        AssetImport::new(path, metadata_policy).with_initial_settings(settings(1, "initial"))
     }
 
-    /// A note type that was renamed: it is stored under `RenamedNote` today and
-    /// was stored under `LegacyNote` before.
+    /// A note type that was renamed: files written for it before the rename
+    /// name it `pill_legacy::RenamedNote`, which the type declares below.
     #[derive(Debug, PartialEq)]
     struct RenamedNote {
         settings: NoteSettings,
@@ -1312,22 +1322,26 @@ mod tests {
         }
     }
 
-    /// One metadata file's YAML text: the shared header around the JSON-shaped
-    /// `settings` fragment the tests pass.
-    fn metadata_yaml(guid: &str, settings: &str) -> String {
-        metadata_yaml_for("pill_engine::asset_metadata::tests::Note", guid, settings)
+    /// Builds the YAML text of one metadata file, wrapping the JSON-shaped
+    /// `settings` fragment a test passes in the shared header.
+    fn metadata_yaml(guid: &str, settings_json: &str) -> String {
+        metadata_yaml_for(
+            "pill_engine::asset_metadata::tests::Note",
+            guid,
+            settings_json,
+        )
     }
 
     /// [`metadata_yaml`] for a header that names `type_name` instead of the
     /// `Note` fixture's own name.
-    fn metadata_yaml_for(type_name: &str, guid: &str, settings: &str) -> String {
-        let settings: serde_json::Value =
-            serde_json::from_str(settings).expect("the test fragment is JSON");
+    fn metadata_yaml_for(type_name: &str, guid: &str, settings_json: &str) -> String {
+        let settings_value: serde_json::Value =
+            serde_json::from_str(settings_json).expect("the test fragment is JSON");
         let document = serde_json::json!({
             "format_version": 1,
             "asset_type": type_name,
             "guid": guid,
-            "settings": settings,
+            "settings": settings_value,
         });
         let bytes = crate::asset_document::render(&document).expect("the document renders");
         String::from_utf8(bytes).expect("the document is UTF-8")
@@ -1366,8 +1380,8 @@ mod tests {
 
     #[test]
     fn missing_metadata_read_if_present_builds_and_writes_nothing() {
-        let res = ScratchRes::new("read-if-present");
-        res.write("notes/a.note", "hello");
+        let scratch_res = ScratchRes::new("read-if-present");
+        scratch_res.write("notes/a.note", "hello");
         let mut assets = AssetManager::new();
 
         let outcome = assets
@@ -1379,13 +1393,13 @@ mod tests {
         let note = assets.get(outcome.handle).unwrap();
         assert_eq!(note.text, "hello");
         assert_eq!(note.settings, settings(1, "initial"));
-        assert_eq!(res.read("notes/a.note.meta"), None);
+        assert_eq!(scratch_res.read("notes/a.note.meta"), None);
     }
 
     #[test]
     fn missing_metadata_create_if_missing_writes_what_was_used() {
-        let res = ScratchRes::new("create");
-        res.write("notes/a.note", "hello");
+        let scratch_res = ScratchRes::new("create");
+        scratch_res.write("notes/a.note", "hello");
         let mut assets = AssetManager::new();
 
         let outcome = assets
@@ -1393,20 +1407,21 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome.metadata, MetadataSource::CreatedOnDisk);
-        let written = res
+        let written_text = scratch_res
             .read("notes/a.note.meta")
             .expect("the metadata file was written");
         let stored =
-            parse_metadata::<Note>(Path::new("notes/a.note.meta"), written.as_bytes()).unwrap();
+            parse_metadata::<Note>(Path::new("notes/a.note.meta"), written_text.as_bytes())
+                .unwrap();
         assert_eq!(Some(stored.guid), outcome.guid);
         assert_eq!(stored.settings, settings(1, "initial"));
     }
 
     #[test]
     fn an_existing_metadata_file_beats_the_initial_settings() {
-        let res = ScratchRes::new("existing");
-        res.write("a.note", "hello");
-        res.write(
+        let scratch_res = ScratchRes::new("existing");
+        scratch_res.write("a.note", "hello");
+        scratch_res.write(
             "a.note.meta",
             &metadata_yaml(GUID_A, r#"{"volume": 3, "label": "file"}"#),
         );
@@ -1428,9 +1443,9 @@ mod tests {
     /// old name, and is read as this type because the type declares that name.
     #[test]
     fn metadata_written_under_a_former_type_name_is_read() {
-        let res = ScratchRes::new("former-name");
-        res.write("a.renamed", "hello");
-        res.write(
+        let scratch_res = ScratchRes::new("former-name");
+        scratch_res.write("a.renamed", "hello");
+        scratch_res.write(
             "a.renamed.meta",
             &metadata_yaml_for(
                 "pill_legacy::RenamedNote",
@@ -1459,33 +1474,33 @@ mod tests {
     /// still another type's file.
     #[test]
     fn a_metadata_type_name_no_declaration_covers_is_refused() {
-        let res = ScratchRes::new("undeclared-name");
-        res.write("a.renamed", "hello");
-        res.write(
+        let scratch_res = ScratchRes::new("undeclared-name");
+        scratch_res.write("a.renamed", "hello");
+        scratch_res.write(
             "a.renamed.meta",
             &metadata_yaml_for("pill_legacy::Other", GUID_A, "{}"),
         );
         let mut assets = AssetManager::new();
 
-        let result = assets.import(AssetImport::<RenamedNote>::new(
+        let import_attempt = assets.import(AssetImport::<RenamedNote>::new(
             "a.renamed",
             MetadataPolicy::ReadIfPresent,
         ));
 
         assert!(
             matches!(
-                result,
+                import_attempt,
                 Err(AssetImportError::Load(AssetLoadError::Metadata { .. }))
             ),
-            "{result:?}"
+            "{import_attempt:?}"
         );
     }
 
     #[test]
     fn unknown_fields_are_ignored_and_missing_fields_default() {
-        let res = ScratchRes::new("tolerant");
-        res.write("a.note", "hello");
-        res.write(
+        let scratch_res = ScratchRes::new("tolerant");
+        scratch_res.write("a.note", "hello");
+        scratch_res.write(
             "a.note.meta",
             &metadata_yaml(GUID_A, r#"{"label": "file", "added_later": true}"#),
         );
@@ -1517,22 +1532,22 @@ mod tests {
             ("broken-json", r#"{"format_version": 1, "#),
         ];
         for (label, contents) in cases {
-            let res = ScratchRes::new(label);
-            res.write("a.note", "hello");
-            res.write("a.note.meta", contents);
+            let scratch_res = ScratchRes::new(label);
+            scratch_res.write("a.note", "hello");
+            scratch_res.write("a.note.meta", contents);
             let mut assets = AssetManager::new();
 
-            let result = assets.import(request("a.note", MetadataPolicy::CreateIfMissing));
+            let import_attempt = assets.import(request("a.note", MetadataPolicy::CreateIfMissing));
 
             assert!(
                 matches!(
-                    result,
+                    import_attempt,
                     Err(AssetImportError::Load(AssetLoadError::Metadata { .. }))
                 ),
-                "{label}: {result:?}"
+                "{label}: {import_attempt:?}"
             );
             assert_eq!(
-                res.read("a.note.meta").as_deref(),
+                scratch_res.read("a.note.meta").as_deref(),
                 Some(contents),
                 "{label}"
             );
@@ -1542,22 +1557,22 @@ mod tests {
 
     #[test]
     fn a_source_that_fails_to_decode_leaves_no_metadata_file() {
-        let res = ScratchRes::new("broken-source");
-        res.write("a.note", "broken");
+        let scratch_res = ScratchRes::new("broken-source");
+        scratch_res.write("a.note", "broken");
         let mut assets = AssetManager::new();
 
-        let result = assets.import(request("a.note", MetadataPolicy::CreateIfMissing));
+        let import_attempt = assets.import(request("a.note", MetadataPolicy::CreateIfMissing));
 
         assert!(matches!(
-            result,
+            import_attempt,
             Err(AssetImportError::Load(AssetLoadError::Decode { .. }))
         ));
-        assert_eq!(res.read("a.note.meta"), None);
+        assert_eq!(scratch_res.read("a.note.meta"), None);
     }
 
     #[test]
     fn a_packed_source_is_loaded_but_nothing_is_written() {
-        let res = ScratchRes::new("packed-source");
+        let scratch_res = ScratchRes::new("packed-source");
         let key = "pill-meta-test/packed-source/a.note";
         mount_pack(AssetPack::parse(pack_of(&[(key, b"from the pack")])).unwrap());
         let mut assets = AssetManager::new();
@@ -1572,21 +1587,21 @@ mod tests {
             asset_store::locate_file(Path::new(&format!("{key}.meta"))),
             None
         );
-        assert_eq!(res.read(&format!("{key}.meta")), None);
+        assert_eq!(scratch_res.read(&format!("{key}.meta")), None);
     }
 
     /// A shipping build reads the metadata it was packed with, not a stray
     /// file at the same development path.
     #[test]
     fn packed_metadata_is_read_before_the_filesystem() {
-        let res = ScratchRes::new("packed-metadata");
+        let scratch_res = ScratchRes::new("packed-metadata");
         let key = "pill-meta-test/packed-metadata/a.note";
-        let packed = metadata_yaml(GUID_A, r#"{"volume": 2, "label": "packed"}"#);
+        let pack_text = metadata_yaml(GUID_A, r#"{"volume": 2, "label": "packed"}"#);
         mount_pack(
-            AssetPack::parse(pack_of(&[(&format!("{key}.meta"), packed.as_bytes())])).unwrap(),
+            AssetPack::parse(pack_of(&[(&format!("{key}.meta"), pack_text.as_bytes())])).unwrap(),
         );
-        res.write(key, "hello");
-        res.write(
+        scratch_res.write(key, "hello");
+        scratch_res.write(
             &format!("{key}.meta"),
             &metadata_yaml(GUID_B, r#"{"volume": 9, "label": "on disk"}"#),
         );
@@ -1605,9 +1620,9 @@ mod tests {
 
     #[test]
     fn the_asset_is_named_by_its_normalized_path_and_keyed_by_its_guid() {
-        let res = ScratchRes::new("identity");
-        res.write("notes/a.note", "hello");
-        res.write("notes/a.note.meta", &metadata_yaml(GUID_A, "{}"));
+        let scratch_res = ScratchRes::new("identity");
+        scratch_res.write("notes/a.note", "hello");
+        scratch_res.write("notes/a.note.meta", &metadata_yaml(GUID_A, "{}"));
         let mut assets = AssetManager::new();
 
         let outcome = assets
@@ -1625,8 +1640,8 @@ mod tests {
     /// already holds the assets.
     #[test]
     fn importing_a_loaded_path_returns_its_handle_without_decoding() {
-        let res = ScratchRes::new("reimport");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("reimport");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
         let first = assets
             .import(request("a.note", MetadataPolicy::CreateIfMissing))
@@ -1652,8 +1667,8 @@ mod tests {
     /// stands, instead of a new random one being drawn and disagreeing.
     #[test]
     fn importing_a_loaded_path_without_metadata_returns_its_handle() {
-        let res = ScratchRes::new("reimport-no-metadata");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("reimport-no-metadata");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
         let first = assets
             .import(request("a.note", MetadataPolicy::ReadIfPresent))
@@ -1672,10 +1687,10 @@ mod tests {
     /// the same asset rather than a guid conflict.
     #[test]
     fn importing_a_named_asset_that_has_no_guid_is_not_a_conflict() {
-        let res = ScratchRes::new("reimport-named-no-guid");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("reimport-named-no-guid");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
-        let handle = assets
+        let note_handle = assets
             .add_named(
                 "a.note",
                 Note {
@@ -1686,7 +1701,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            assets.guid_of(handle),
+            assets.guid_of(note_handle),
             None,
             "the fixture must carry no guid"
         );
@@ -1696,30 +1711,30 @@ mod tests {
             .expect("a path registered without a guid re-imports as itself");
 
         assert!(outcome.already_loaded);
-        assert_eq!(outcome.handle, handle);
+        assert_eq!(outcome.handle, note_handle);
     }
 
     #[test]
     fn new_sources_get_different_guids() {
-        let res = ScratchRes::new("distinct-guids");
-        res.write("a.note", "a");
-        res.write("b.note", "b");
+        let scratch_res = ScratchRes::new("distinct-guids");
+        scratch_res.write("a.note", "a");
+        scratch_res.write("b.note", "b");
         let mut assets = AssetManager::new();
 
-        let a = assets
+        let a_import = assets
             .import(request("a.note", MetadataPolicy::ReadIfPresent))
             .unwrap();
-        let b = assets
+        let b_import = assets
             .import(request("b.note", MetadataPolicy::ReadIfPresent))
             .unwrap();
 
-        assert_ne!(a.guid, b.guid);
+        assert_ne!(a_import.guid, b_import.guid);
     }
 
     #[test]
     fn a_removed_asset_imports_again_under_the_same_guid() {
-        let res = ScratchRes::new("remove");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("remove");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
         let first = assets
             .import(request("a.note", MetadataPolicy::CreateIfMissing))
@@ -1738,20 +1753,20 @@ mod tests {
 
     #[test]
     fn a_copied_metadata_file_is_a_duplicate_guid() {
-        let res = ScratchRes::new("duplicate");
-        res.write("a.note", "a");
-        res.write("a.note.meta", &metadata_yaml(GUID_A, "{}"));
-        res.write("copy.note", "a");
-        res.write("copy.note.meta", &metadata_yaml(GUID_A, "{}"));
+        let scratch_res = ScratchRes::new("duplicate");
+        scratch_res.write("a.note", "a");
+        scratch_res.write("a.note.meta", &metadata_yaml(GUID_A, "{}"));
+        scratch_res.write("copy.note", "a");
+        scratch_res.write("copy.note.meta", &metadata_yaml(GUID_A, "{}"));
         let mut assets = AssetManager::new();
         let original = assets
             .import(request("a.note", MetadataPolicy::ReadIfPresent))
             .unwrap();
 
-        let result = assets.import(request("copy.note", MetadataPolicy::ReadIfPresent));
+        let import_attempt = assets.import(request("copy.note", MetadataPolicy::ReadIfPresent));
 
         assert!(matches!(
-            result,
+            import_attempt,
             Err(AssetImportError::DuplicateGuid { ref path, ref other_path, .. })
                 if path == "copy.note" && other_path == "a.note"
         ));
@@ -1762,19 +1777,19 @@ mod tests {
 
     #[test]
     fn a_metadata_guid_edited_while_loaded_is_a_conflict() {
-        let res = ScratchRes::new("edited-guid");
-        res.write("a.note", "hello");
-        res.write("a.note.meta", &metadata_yaml(GUID_A, "{}"));
+        let scratch_res = ScratchRes::new("edited-guid");
+        scratch_res.write("a.note", "hello");
+        scratch_res.write("a.note.meta", &metadata_yaml(GUID_A, "{}"));
         let mut assets = AssetManager::new();
         assets
             .import(request("a.note", MetadataPolicy::ReadIfPresent))
             .unwrap();
-        res.write("a.note.meta", &metadata_yaml(GUID_B, "{}"));
+        scratch_res.write("a.note.meta", &metadata_yaml(GUID_B, "{}"));
 
-        let result = assets.import(request("a.note", MetadataPolicy::ReadIfPresent));
+        let import_attempt = assets.import(request("a.note", MetadataPolicy::ReadIfPresent));
 
         assert!(matches!(
-            result,
+            import_attempt,
             Err(AssetImportError::PathBoundToOtherGuid { loaded: Some(loaded), metadata, .. })
                 if loaded == AssetGuid::parse(GUID_A).unwrap() && metadata == AssetGuid::parse(GUID_B).unwrap()
         ));
@@ -1785,8 +1800,8 @@ mod tests {
     /// private guid that the next import would report as a conflict.
     #[test]
     fn racing_first_imports_agree_on_the_written_guid() {
-        let res = ScratchRes::new("race");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("race");
+        scratch_res.write("a.note", "hello");
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
 
         let guids: Vec<AssetGuid> = (0..8)
@@ -1799,10 +1814,10 @@ mod tests {
                         .import(request("a.note", MetadataPolicy::CreateIfMissing))
                         .unwrap();
                     // A second import must accept the asset the first one made.
-                    let again = assets
+                    let second_import = assets
                         .import(request("a.note", MetadataPolicy::CreateIfMissing))
                         .unwrap();
-                    assert!(again.already_loaded);
+                    assert!(second_import.already_loaded);
                     outcome.guid.expect("an imported source has a guid")
                 })
             })
@@ -1811,13 +1826,16 @@ mod tests {
             .map(|thread| thread.join().expect("no import panicked"))
             .collect();
 
-        let written = res.read("a.note.meta").expect("one file was written");
-        let on_disk = parse_metadata::<Note>(Path::new("a.note.meta"), written.as_bytes())
-            .unwrap()
-            .guid;
+        let written_text = scratch_res
+            .read("a.note.meta")
+            .expect("one file was written");
+        let on_disk_guid =
+            parse_metadata::<Note>(Path::new("a.note.meta"), written_text.as_bytes())
+                .unwrap()
+                .guid;
         assert!(
-            guids.iter().all(|guid| *guid == on_disk),
-            "{guids:?} vs {on_disk}"
+            guids.iter().all(|guid| *guid == on_disk_guid),
+            "{guids:?} vs {on_disk_guid}"
         );
     }
 
@@ -1842,16 +1860,16 @@ mod tests {
     /// same guid, and the slot's content version moves.
     #[test]
     fn reimport_replaces_the_value_in_its_slot() {
-        let res = ScratchRes::new("reimport-in-place");
-        res.write("a.note", "hello");
-        res.write("a.note.meta", &metadata_yaml(GUID_A, r#"{"volume": 2}"#));
+        let scratch_res = ScratchRes::new("reimport-in-place");
+        scratch_res.write("a.note", "hello");
+        scratch_res.write("a.note.meta", &metadata_yaml(GUID_A, r#"{"volume": 2}"#));
         let mut assets = AssetManager::new();
         let first = assets
             .import(request("a.note", MetadataPolicy::ReadIfPresent))
             .unwrap();
         let version_before = assets.content_version(first.handle).unwrap();
 
-        res.write("a.note.meta", &metadata_yaml(GUID_A, r#"{"volume": 9}"#));
+        scratch_res.write("a.note.meta", &metadata_yaml(GUID_A, r#"{"volume": 9}"#));
         let outcome = assets.reimport::<Note>(Path::new("a.note")).unwrap();
 
         assert!(outcome.replaced);
@@ -1865,15 +1883,15 @@ mod tests {
     /// A source that no longer decodes leaves the previous value in place.
     #[test]
     fn reimport_of_a_broken_source_keeps_the_previous_value() {
-        let res = ScratchRes::new("reimport-broken");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("reimport-broken");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
         let first = assets
             .import(request("a.note", MetadataPolicy::CreateIfMissing))
             .unwrap();
         let version_before = assets.content_version(first.handle).unwrap();
 
-        res.write("a.note", "broken");
+        scratch_res.write("a.note", "broken");
         let error = assets.reimport::<Note>(Path::new("a.note")).unwrap_err();
 
         assert!(matches!(
@@ -1891,15 +1909,15 @@ mod tests {
     /// keeps its guid and value.
     #[test]
     fn reimport_refuses_a_changed_guid() {
-        let res = ScratchRes::new("reimport-guid");
-        res.write("a.note", "hello");
-        res.write("a.note.meta", &metadata_yaml(GUID_A, "{}"));
+        let scratch_res = ScratchRes::new("reimport-guid");
+        scratch_res.write("a.note", "hello");
+        scratch_res.write("a.note.meta", &metadata_yaml(GUID_A, "{}"));
         let mut assets = AssetManager::new();
         let first = assets
             .import(request("a.note", MetadataPolicy::ReadIfPresent))
             .unwrap();
 
-        res.write("a.note.meta", &metadata_yaml(GUID_B, "{}"));
+        scratch_res.write("a.note.meta", &metadata_yaml(GUID_B, "{}"));
         let error = assets.reimport::<Note>(Path::new("a.note")).unwrap_err();
 
         assert!(matches!(
@@ -1912,8 +1930,8 @@ mod tests {
     /// Reimporting a path that is not loaded imports it, and says so.
     #[test]
     fn reimport_of_an_unloaded_path_imports_it() {
-        let res = ScratchRes::new("reimport-unloaded");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("reimport-unloaded");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
 
         let outcome = assets.reimport::<Note>(Path::new("a.note")).unwrap();
@@ -1921,7 +1939,7 @@ mod tests {
         assert!(!outcome.replaced);
         assert_eq!(assets.get(outcome.handle).unwrap().text, "hello");
         // Reimport never writes, even for a fresh import.
-        assert!(res.read("a.note.meta").is_none());
+        assert!(scratch_res.read("a.note.meta").is_none());
     }
 
     // -------------------------------------------------------------------------
@@ -1932,22 +1950,25 @@ mod tests {
     /// guid, without being decoded. An existing file is left alone.
     #[test]
     fn ensure_metadata_writes_a_missing_file_without_decoding() {
-        let res = ScratchRes::new("ensure");
-        res.write("a.note", "hello");
-        res.write("b.note", "hello");
-        res.write("b.note.meta", &metadata_yaml(GUID_A, r#"{"volume": 9}"#));
+        let scratch_res = ScratchRes::new("ensure");
+        scratch_res.write("a.note", "hello");
+        scratch_res.write("b.note", "hello");
+        scratch_res.write("b.note.meta", &metadata_yaml(GUID_A, r#"{"volume": 9}"#));
         let assets = AssetManager::new();
         let decode_count_before = decode_count();
 
-        let written = assets.ensure_metadata::<Note>(Path::new("a.note")).unwrap();
-        let kept = assets.ensure_metadata::<Note>(Path::new("b.note")).unwrap();
+        let written_guid = assets.ensure_metadata::<Note>(Path::new("a.note")).unwrap();
+        let kept_guid = assets.ensure_metadata::<Note>(Path::new("b.note")).unwrap();
 
-        let guid = written.expect("a.note had no metadata");
-        let file = res.read("a.note.meta").unwrap();
-        assert!(file.contains(&guid.to_string()), "{file}");
-        assert!(file.contains("volume: 7"), "the type's defaults: {file}");
-        assert_eq!(kept, None);
-        assert!(res.read("b.note.meta").unwrap().contains(GUID_A));
+        let guid = written_guid.expect("a.note had no metadata");
+        let file_text = scratch_res.read("a.note.meta").unwrap();
+        assert!(file_text.contains(&guid.to_string()), "{file_text}");
+        assert!(
+            file_text.contains("volume: 7"),
+            "the type's defaults: {file_text}"
+        );
+        assert_eq!(kept_guid, None);
+        assert!(scratch_res.read("b.note.meta").unwrap().contains(GUID_A));
         assert_eq!(decode_count(), decode_count_before, "nothing was decoded");
         assert_eq!(
             assets.ensure_metadata::<Note>(Path::new("a.note")).unwrap(),
@@ -1959,16 +1980,16 @@ mod tests {
     /// guid it is loaded with, so a reimport still matches.
     #[test]
     fn ensure_metadata_keeps_a_loaded_assets_guid() {
-        let res = ScratchRes::new("ensure-loaded");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("ensure-loaded");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
-        let loaded = assets
+        let imported = assets
             .import(request("a.note", MetadataPolicy::CreateIfMissing))
             .unwrap();
-        std::fs::remove_file(res.root.join("a.note.meta")).unwrap();
+        std::fs::remove_file(scratch_res.root.join("a.note.meta")).unwrap();
 
-        let written = assets.ensure_metadata::<Note>(Path::new("a.note")).unwrap();
-        assert_eq!(written, loaded.guid);
+        let written_guid = assets.ensure_metadata::<Note>(Path::new("a.note")).unwrap();
+        assert_eq!(written_guid, imported.guid);
         assert!(assets.reimport::<Note>(Path::new("a.note")).is_ok());
     }
 
@@ -1977,28 +1998,32 @@ mod tests {
     /// asset decodes on the next run.
     #[test]
     fn ensure_metadata_writes_the_settings_the_asset_was_loaded_with() {
-        let res = ScratchRes::new("ensure-loaded-settings");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("ensure-loaded-settings");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
-        let loaded = assets
+        let imported = assets
             .import(request("a.note", MetadataPolicy::ReadIfPresent))
             .unwrap();
-        assert_eq!(loaded.metadata, MetadataSource::InMemoryOnly);
+        assert_eq!(imported.metadata, MetadataSource::InMemoryOnly);
 
-        let written = assets.ensure_metadata::<Note>(Path::new("a.note")).unwrap();
-        assert_eq!(written, loaded.guid);
-        let file = res.read("a.note.meta").expect("the sidecar was written");
+        let written_guid = assets.ensure_metadata::<Note>(Path::new("a.note")).unwrap();
+        assert_eq!(written_guid, imported.guid);
+        let file_text = scratch_res
+            .read("a.note.meta")
+            .expect("the sidecar was written");
         assert!(
-            file.contains("volume: 1") && file.contains("initial"),
-            "the settings the asset was loaded with: {file}"
+            file_text.contains("volume: 1") && file_text.contains("initial"),
+            "the settings the asset was loaded with: {file_text}"
         );
-        let mut next = AssetManager::new();
-        let again = next
+        let mut next_run = AssetManager::new();
+        let imported = next_run
             .import(request("a.note", MetadataPolicy::ReadIfPresent))
             .unwrap();
-        assert_eq!(again.metadata, MetadataSource::ReadFromFile);
+        assert_eq!(imported.metadata, MetadataSource::ReadFromFile);
         assert_eq!(
-            next.get(again.handle).map(|note| note.settings.clone()),
+            next_run
+                .get(imported.handle)
+                .map(|note| note.settings.clone()),
             Some(settings(1, "initial")),
             "the next run decodes what this one did"
         );
@@ -2012,19 +2037,23 @@ mod tests {
     /// same handle, same guid, no decode.
     #[test]
     fn a_moved_source_is_followed_under_its_guid() {
-        let res = ScratchRes::new("follow-move");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("follow-move");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
         let first = assets
             .import(request("a.note", MetadataPolicy::CreateIfMissing))
             .unwrap();
         let decode_count_before = decode_count();
 
-        std::fs::create_dir_all(res.root.join("moved")).unwrap();
-        std::fs::rename(res.root.join("a.note"), res.root.join("moved/b.note")).unwrap();
+        std::fs::create_dir_all(scratch_res.root.join("moved")).unwrap();
         std::fs::rename(
-            res.root.join("a.note.meta"),
-            res.root.join("moved/b.note.meta"),
+            scratch_res.root.join("a.note"),
+            scratch_res.root.join("moved/b.note"),
+        )
+        .unwrap();
+        std::fs::rename(
+            scratch_res.root.join("a.note.meta"),
+            scratch_res.root.join("moved/b.note.meta"),
         )
         .unwrap();
         let old_name = assets
@@ -2050,14 +2079,18 @@ mod tests {
     /// A copy - the old source is still there - is not a move.
     #[test]
     fn a_copied_source_is_not_followed() {
-        let res = ScratchRes::new("follow-copy");
-        res.write("a.note", "hello");
+        let scratch_res = ScratchRes::new("follow-copy");
+        scratch_res.write("a.note", "hello");
         let mut assets = AssetManager::new();
         assets
             .import(request("a.note", MetadataPolicy::CreateIfMissing))
             .unwrap();
-        res.write("b.note", "hello");
-        std::fs::copy(res.root.join("a.note.meta"), res.root.join("b.note.meta")).unwrap();
+        scratch_res.write("b.note", "hello");
+        std::fs::copy(
+            scratch_res.root.join("a.note.meta"),
+            scratch_res.root.join("b.note.meta"),
+        )
+        .unwrap();
 
         assert_eq!(
             assets.follow_move::<Note>(Path::new("b.note")).unwrap(),
@@ -2070,11 +2103,11 @@ mod tests {
     /// all report no move.
     #[test]
     fn unrelated_paths_are_not_moves() {
-        let res = ScratchRes::new("follow-none");
-        res.write("a.note", "hello");
-        res.write("b.note", "hello");
-        res.write("c.note", "hello");
-        res.write("c.note.meta", &metadata_yaml(GUID_B, "{}"));
+        let scratch_res = ScratchRes::new("follow-none");
+        scratch_res.write("a.note", "hello");
+        scratch_res.write("b.note", "hello");
+        scratch_res.write("c.note", "hello");
+        scratch_res.write("c.note.meta", &metadata_yaml(GUID_B, "{}"));
         let mut assets = AssetManager::new();
         assets
             .import(request("a.note", MetadataPolicy::CreateIfMissing))
@@ -2119,30 +2152,34 @@ mod tests {
 
     #[test]
     fn settings_json_comes_from_the_metadata_file_or_the_defaults() {
-        let res = ScratchRes::new("settings-json");
-        res.write("a.note", "hello");
-        res.write("b.note", "hello");
-        res.write("a.note.meta", &metadata_yaml(GUID_A, r#"{"volume": 3}"#));
+        let scratch_res = ScratchRes::new("settings-json");
+        scratch_res.write("a.note", "hello");
+        scratch_res.write("b.note", "hello");
+        scratch_res.write("a.note.meta", &metadata_yaml(GUID_A, r#"{"volume": 3}"#));
 
-        let from_file = settings_json_for::<Note>(Path::new("a.note")).unwrap();
-        let defaults = settings_json_for::<Note>(Path::new("b.note")).unwrap();
+        let file_settings = settings_json_for::<Note>(Path::new("a.note")).unwrap();
+        let default_settings = settings_json_for::<Note>(Path::new("b.note")).unwrap();
 
-        assert_eq!(from_file["volume"], 3);
-        assert_eq!(from_file["label"], "default");
-        assert_eq!(defaults["volume"], 7);
+        assert_eq!(file_settings["volume"], 3);
+        assert_eq!(file_settings["label"], "default");
+        assert_eq!(default_settings["volume"], 7);
     }
 
     #[test]
     fn normalizing_settings_fills_defaults_and_refuses_misfits() {
-        let normalized =
+        let normalized_settings =
             normalize_settings_json::<Note>(serde_json::json!({"volume": 4, "extra": true}))
                 .unwrap();
         assert_eq!(
-            normalized,
+            normalized_settings,
             serde_json::json!({"volume": 4, "label": "default"})
         );
 
-        let misfit = normalize_settings_json::<Note>(serde_json::json!({"volume": "loud"}));
-        assert!(matches!(misfit, Err(AssetLoadError::Metadata { .. })));
+        let rejected_settings =
+            normalize_settings_json::<Note>(serde_json::json!({"volume": "loud"}));
+        assert!(matches!(
+            rejected_settings,
+            Err(AssetLoadError::Metadata { .. })
+        ));
     }
 }

@@ -540,9 +540,9 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.3.25"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+checksum = "a4f0c30c76f2f4ccee3fe55a2435f691ca00c0e4bd87abe4f4a851b1d4dac39b"
 dependencies = [
  "rustversion",
 ]
@@ -732,13 +732,6 @@ name = "pill_asset_format"
 version = "0.1.0"
 
 [[package]]
-name = "pill_assets"
-version = "0.1.0"
-dependencies = [
- "pill_asset_format",
-]
-
-[[package]]
 name = "pill_core"
 version = "0.1.0"
 dependencies = [
@@ -830,31 +823,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "pill_rendering"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "half",
- "image",
- "indexmap",
- "miette",
- "pill_assets",
- "pill_core",
- "pill_core_macros",
- "pill_engine",
- "pill_renderer_api",
- "serde",
- "serde_json",
- "thiserror",
- "tobj",
- "trait_type_map",
-]
-
-[[package]]
 name = "pill_renderer_api"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "inventory",
  "miette",
  "pill_core",
  "pill_core_macros",
@@ -863,6 +836,25 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "pill_rendering"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "half",
+ "image",
+ "indexmap",
+ "pill_core",
+ "pill_core_macros",
+ "pill_engine",
+ "pill_renderer_api",
+ "serde",
+ "serde_json",
+ "tobj",
+ "trait_type_map",
 ]
 
 [[package]]

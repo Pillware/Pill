@@ -13,15 +13,20 @@
 //!
 //! # Design
 //!
-//! The lowering is syntactic, as every proc macro's must be: a parameter is
-//! classified by how it is written. Shapes that always mean the same thing -
-//! `&str`, `impl Into<String>`, `Vec<T>`, `Handle<T>`, a tuple of primitives -
-//! are read here directly. A named type taken by value is read through
-//! `MirrorValue`, which the attribute that declared the type implemented, so a
-//! type nobody mirrored is a compile error here instead of a wrong read at run
-//! time. A named type taken by reference crosses as the address of the value
-//! (an object's box, a component row, a resource), which is why the codegen,
-//! not this macro, decides what the C# parameter looks like.
+//! Lowering a signature means turning it into the pieces the trampoline needs:
+//! a tag for each part, and the code that reads the arguments and writes the
+//! result.
+//!
+//! The lowering works from syntax alone, because a proc macro sees only the
+//! tokens the attribute was written on. A parameter is therefore classified by
+//! how it is spelled. Shapes that always mean the same thing - `&str`, `impl
+//! Into<String>`, `Vec<T>`, `Handle<T>`, a tuple of primitives - are read here
+//! directly. A named type taken by value is read through `MirrorValue`, which
+//! the attribute that declared the type implemented. A type nobody mirrored is
+//! then a compile error here, not a wrong read at run time. A named type taken
+//! by reference crosses as the address of the value: an object's box, a
+//! component row, a resource. The codegen, not this macro, decides what the C#
+//! parameter looks like.
 
 // External crates
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -92,8 +97,10 @@ fn generic_argument(segment: &syn::PathSegment, index: usize) -> Option<&syn::Ty
         .nth(index)
 }
 
-/// The name the codegen uses for a named type: its last path segment, with
-/// `Self` replaced by the owner's identifier.
+/// Returns the name the codegen uses for a named type.
+///
+/// It is the type's last path segment, with `Self` replaced by the owner's
+/// identifier.
 fn type_name(ty: &syn::Type, owner: Option<&Owner>) -> Option<String> {
     let segment = last_segment(ty)?;
     let name = segment.ident.to_string();
@@ -103,8 +110,10 @@ fn type_name(ty: &syn::Type, owner: Option<&Owner>) -> Option<String> {
     Some(name)
 }
 
-/// `ty` with `Self` replaced by the owner, so it can be named outside the
-/// `impl` block the trampoline is emitted beside.
+/// Returns `ty` with `Self` replaced by the owner.
+///
+/// The result can be named outside the `impl` block the trampoline is emitted
+/// beside.
 ///
 /// # Errors
 ///
@@ -157,7 +166,7 @@ pub(crate) struct LoweredParameter {
     pub(crate) pass: TokenStream2,
 }
 
-/// The tag of a named type taken by value.
+/// Returns the codegen's tag for a named type taken by value.
 ///
 /// `Handle<T>` and `AssetLoader` have tags of their own. Any other type is
 /// tagged `val:<name>` and read through `MirrorValue`, which the attribute that
@@ -165,10 +174,10 @@ pub(crate) struct LoweredParameter {
 ///
 /// # Errors
 ///
-/// Returns an error for a `Handle` with no asset type, for a generic type, and
-/// for a type outside the vocabulary - including the standard containers
-/// (`String`, `Vec`, `Option`, `Result`, `Box`, `Arc`, `Rc`, `HashMap` and
-/// `BTreeMap`), which are refused by name.
+/// Returns an error for a `Handle` that names no asset type, and for a generic
+/// type. It also refuses a type outside the vocabulary, including the standard
+/// containers (`String`, `Vec`, `Option`, `Result`, `Box`, `Arc`, `Rc`,
+/// `HashMap` and `BTreeMap`), which are refused by name.
 fn value_tag(ty: &syn::Type, owner: Option<&Owner>) -> syn::Result<String> {
     if let Some(primitive) = primitive_name(ty) {
         return Ok(primitive);
@@ -179,8 +188,8 @@ fn value_tag(ty: &syn::Type, owner: Option<&Owner>) -> syn::Result<String> {
             let asset = generic_argument(segment, 0).ok_or_else(|| {
                 syn::Error::new_spanned(ty, "a `Handle` must name its asset type")
             })?;
-            let asset = type_name(asset, owner).ok_or_else(|| unsupported(asset))?;
-            Ok(format!("handle:{asset}"))
+            let asset_name = type_name(asset, owner).ok_or_else(|| unsupported(asset))?;
+            Ok(format!("handle:{asset_name}"))
         }
         "AssetLoader" => Ok("loader".to_string()),
         "String" | "Vec" | "Option" | "Result" | "Box" | "Arc" | "Rc" | "HashMap" | "BTreeMap" => {
@@ -251,10 +260,10 @@ fn lower_element(
         ));
     }
     let tag = value_tag(element, owner)?;
-    let element_type = concrete_type(element, owner)?;
+    let concrete_element_type = concrete_type(element, owner)?;
     Ok((
         tag,
-        quote! { ::pill_engine::mirror::read_value_vec::<#element_type>(#slot)? },
+        quote! { ::pill_engine::mirror::read_value_vec::<#concrete_element_type>(#slot)? },
     ))
 }
 
@@ -301,7 +310,7 @@ fn tuple_layout(elements: &[&syn::Type]) -> syn::Result<(Vec<usize>, usize)> {
 /// Returns an error when the element is not a primitive, when the length is not
 /// an integer literal, and when the array is empty or does not fit in 16 bytes.
 fn array_shape(array: &syn::TypeArray) -> syn::Result<(String, usize)> {
-    let element = primitive_name(&array.elem)
+    let element_type_name = primitive_name(&array.elem)
         .ok_or_else(|| syn::Error::new_spanned(array, "a mirrored array holds primitives only"))?;
     let syn::Expr::Lit(syn::ExprLit {
         lit: syn::Lit::Int(length),
@@ -314,25 +323,29 @@ fn array_shape(array: &syn::TypeArray) -> syn::Result<(String, usize)> {
         ));
     };
     let length: usize = length.base10_parse()?;
-    if length == 0 || length * primitive_width(&element).expect("a primitive") > 16 {
+    if length == 0 || length * primitive_width(&element_type_name).expect("a primitive") > 16 {
         return Err(syn::Error::new_spanned(
             array,
             "a mirrored array must fit in 16 bytes",
         ));
     }
-    Ok((element, length))
+    Ok((element_type_name, length))
 }
 
 /// Lower one parameter read from `slot` into the binding `binding`.
 ///
 /// # Errors
 ///
-/// Returns an error for a type outside the vocabulary. That covers a
-/// `&mut [T]`, a primitive taken by reference, a slice of references, a `Vec`
-/// or slice whose element is outside the vocabulary, an `impl Trait` that is
-/// neither textual nor an `IntoIterator`, a tuple or array that holds a
-/// non-primitive or does not fit in 16 bytes, an array of `bool`, an array
-/// without a literal length, and a generic type name.
+/// Returns an error for a type outside the vocabulary. That covers:
+///
+/// - a `&mut [T]`
+/// - a primitive taken by reference
+/// - a slice of references
+/// - a `Vec` or slice whose element is outside the vocabulary
+/// - an `impl Trait` that is neither textual nor an `IntoIterator`
+/// - a tuple or array that holds a non-primitive or does not fit in 16 bytes
+/// - an array of `bool`, or an array without a literal length
+/// - a generic type name
 ///
 /// The vocabulary, as tags:
 ///
@@ -359,8 +372,8 @@ pub(crate) fn lower_parameter(
     match ty {
         syn::Type::Reference(reference) => {
             let mutable = reference.mutability.is_some();
-            let element = &*reference.elem;
-            if let syn::Type::Slice(slice) = element {
+            let referenced_type = &*reference.elem;
+            if let syn::Type::Slice(slice) = referenced_type {
                 if mutable {
                     return Err(syn::Error::new_spanned(
                         ty,
@@ -374,14 +387,14 @@ pub(crate) fn lower_parameter(
                     pass: quote! { &#binding[..] },
                 });
             }
-            if is_str(element) && !mutable {
+            if is_str(referenced_type) && !mutable {
                 return Ok(LoweredParameter {
                     tag: "str".to_string(),
                     binding: quote! { let #binding = ::pill_engine::mirror::read_str(#slot)?; },
                     pass: quote! { #binding },
                 });
             }
-            if is_named(element, "String") && !mutable {
+            if is_named(referenced_type, "String") && !mutable {
                 return Ok(LoweredParameter {
                     tag: "str".to_string(),
                     binding: quote! {
@@ -390,7 +403,7 @@ pub(crate) fn lower_parameter(
                     pass: quote! { &#binding },
                 });
             }
-            if is_named(element, "Path") && !mutable {
+            if is_named(referenced_type, "Path") && !mutable {
                 return Ok(LoweredParameter {
                     tag: "str".to_string(),
                     binding: quote! {
@@ -399,24 +412,26 @@ pub(crate) fn lower_parameter(
                     pass: quote! { #binding },
                 });
             }
-            if (is_named(element, "Handle") || is_named(element, "AssetLoader")) && !mutable {
-                let tag = value_tag(element, owner)?;
+            if (is_named(referenced_type, "Handle") || is_named(referenced_type, "AssetLoader"))
+                && !mutable
+            {
+                let tag = value_tag(referenced_type, owner)?;
                 return Ok(LoweredParameter {
                     tag,
                     binding: quote! {
-                        let #binding = <#element as ::pill_engine::mirror::MirrorValue>::read_slot(#slot)?;
+                        let #binding = <#referenced_type as ::pill_engine::mirror::MirrorValue>::read_slot(#slot)?;
                     },
                     pass: quote! { &#binding },
                 });
             }
-            if primitive_name(element).is_some() {
+            if primitive_name(referenced_type).is_some() {
                 return Err(syn::Error::new_spanned(
                     ty,
                     "take a primitive by value to mirror it",
                 ));
             }
-            let name = type_name(element, owner).ok_or_else(|| unsupported(ty))?;
-            let target = concrete_type(element, owner)?;
+            let name = type_name(referenced_type, owner).ok_or_else(|| unsupported(ty))?;
+            let target = concrete_type(referenced_type, owner)?;
             let (tag, read) = if mutable {
                 (
                     format!("mut:{name}"),
@@ -436,10 +451,10 @@ pub(crate) fn lower_parameter(
         }
         syn::Type::ImplTrait(implementation) => {
             for bound in &implementation.bounds {
-                let syn::TypeParamBound::Trait(bound) = bound else {
+                let syn::TypeParamBound::Trait(trait_bound) = bound else {
                     continue;
                 };
-                if let Some(item) = into_iterator_item(bound) {
+                if let Some(item) = into_iterator_item(trait_bound) {
                     let (tag, read) = lower_element(item, &slot, owner)?;
                     return Ok(LoweredParameter {
                         tag: format!("slice:{tag}"),
@@ -447,7 +462,7 @@ pub(crate) fn lower_parameter(
                         pass: quote! { #binding },
                     });
                 }
-                let Some(segment) = bound.path.segments.last() else {
+                let Some(segment) = trait_bound.path.segments.last() else {
                     continue;
                 };
                 let target = generic_argument(segment, 0);
@@ -498,15 +513,15 @@ pub(crate) fn lower_parameter(
             })
         }
         syn::Type::Array(array) => {
-            let (element, length) = array_shape(array)?;
-            if element == "bool" {
+            let (element_type_name, length) = array_shape(array)?;
+            if element_type_name == "bool" {
                 return Err(syn::Error::new_spanned(
                     ty,
                     "an array of `bool` cannot be mirrored",
                 ));
             }
             Ok(LoweredParameter {
-                tag: format!("array:{element}:{length}"),
+                tag: format!("array:{element_type_name}:{length}"),
                 binding: quote! { let #binding = ::pill_engine::mirror::read::<#array>(#slot); },
                 pass: quote! { #binding },
             })
@@ -541,8 +556,9 @@ pub(crate) fn lower_parameter(
                     pass: quote! { #binding },
                 }),
                 "Vec" => {
-                    let element = generic_argument(segment, 0).ok_or_else(|| unsupported(ty))?;
-                    let (tag, read) = lower_element(element, &slot, owner)?;
+                    let element_type =
+                        generic_argument(segment, 0).ok_or_else(|| unsupported(ty))?;
+                    let (tag, read) = lower_element(element_type, &slot, owner)?;
                     Ok(LoweredParameter {
                         tag: format!("slice:{tag}"),
                         binding: quote! { let #binding = #read; },
@@ -550,14 +566,14 @@ pub(crate) fn lower_parameter(
                     })
                 }
                 "Option" => {
-                    let inner = generic_argument(segment, 0).ok_or_else(|| unsupported(ty))?;
-                    let tag = value_tag(inner, owner)?;
-                    let inner_type = concrete_type(inner, owner)?;
+                    let value_type = generic_argument(segment, 0).ok_or_else(|| unsupported(ty))?;
+                    let tag = value_tag(value_type, owner)?;
+                    let value_tokens = concrete_type(value_type, owner)?;
                     Ok(LoweredParameter {
                         tag: format!("option:{tag}"),
                         binding: quote! {
                             let #binding = ::pill_engine::mirror::read_option(#slot, |at| {
-                                <#inner_type as ::pill_engine::mirror::MirrorValue>::read_slot(at)
+                                <#value_tokens as ::pill_engine::mirror::MirrorValue>::read_slot(at)
                             })?;
                         },
                         pass: quote! { #binding },
@@ -598,8 +614,9 @@ pub(crate) struct LoweredReturn {
 
 /// Lower the plain (not `Result`) part of a result type.
 ///
-/// The vocabulary is the parameter vocabulary, without borrows other than
-/// `&str`: a result outlives the call, so it must be owned when it crosses.
+/// It accepts the same types a parameter accepts, except borrows: only `&str`
+/// may be returned. A returned value outlives the call, so every other type
+/// must be owned.
 ///
 /// # Errors
 ///
@@ -642,9 +659,9 @@ fn lower_plain_return(
         ));
     }
     if let syn::Type::Array(array) = ty {
-        let (element, length) = array_shape(array)?;
+        let (element_type_name, length) = array_shape(array)?;
         return Ok((
-            format!("array:{element}:{length}"),
+            format!("array:{element_type_name}:{length}"),
             quote! { ::pill_engine::mirror::write(#return_buffer, __value); },
         ));
     }
@@ -670,8 +687,8 @@ fn lower_plain_return(
     }
     if is_named(ty, "Option") {
         let segment = last_segment(ty).expect("checked by is_named");
-        let inner = generic_argument(segment, 0).ok_or_else(|| unsupported(ty))?;
-        let tag = value_tag(inner, owner)?;
+        let value_type = generic_argument(segment, 0).ok_or_else(|| unsupported(ty))?;
+        let tag = value_tag(value_type, owner)?;
         return Ok((
             format!("option:{tag}"),
             quote! {
@@ -696,9 +713,9 @@ fn lower_plain_return(
 
 /// Lower a function's result.
 ///
-/// `Result<T, E>` (or an alias whose name ends in `Result`) is tagged
-/// `result:<tag of T>`. Its `E: Display` message fails the call. Anything else
-/// is tagged the way [`lower_plain_return`] describes.
+/// `Result<T, E>`, or an alias whose name ends in `Result`, is tagged
+/// `result:<tag of T>`, and the error's `Display` message becomes the call's
+/// error. Anything else is tagged the way [`lower_plain_return`] describes.
 ///
 /// # Errors
 ///
@@ -723,10 +740,10 @@ pub(crate) fn lower_return(
         .filter(|segment| segment.ident.to_string().ends_with("Result"))
         .filter(|segment| generic_argument(segment, 0).is_some())
     {
-        let inner = generic_argument(segment, 0).ok_or_else(|| {
+        let value_type = generic_argument(segment, 0).ok_or_else(|| {
             syn::Error::new_spanned(ty, "name the `Result`'s value type to mirror it")
         })?;
-        let (tag, write) = lower_plain_return(inner, owner)?;
+        let (tag, write) = lower_plain_return(value_type, owner)?;
         return Ok(LoweredReturn {
             has_value: !tag.is_empty(),
             tag: format!("result:{tag}"),
@@ -863,44 +880,44 @@ pub(crate) fn emit_function(function: MirroredFunction<'_>) -> syn::Result<Token
         argument_passes.push(lowered.pass);
     }
     // Step 3: lower the result and choose how the function is called.
-    let returned = lower_return(&signature.output, owner.as_ref())?;
+    let lowered_return = lower_return(&signature.output, owner.as_ref())?;
 
     let (receiver_binding, call) = match (&owner, receiver) {
         (Some(owner), Receiver::None) => {
-            let owner = &owner.ident;
+            let owner_ident = &owner.ident;
             (
                 TokenStream2::new(),
-                quote! { #owner::#ident(#(#argument_passes),*) },
+                quote! { #owner_ident::#ident(#(#argument_passes),*) },
             )
         }
         (Some(owner), Receiver::Ref) => {
-            let owner = &owner.ident;
+            let owner_ident = &owner.ident;
             (
                 quote! {
-                    let __receiver = ::pill_engine::mirror::read_ref::<#owner>(
+                    let __receiver = ::pill_engine::mirror::read_ref::<#owner_ident>(
                         ::pill_engine::mirror::slot(__args, 0), "the receiver")?;
                 },
-                quote! { #owner::#ident(__receiver #(, #argument_passes)*) },
+                quote! { #owner_ident::#ident(__receiver #(, #argument_passes)*) },
             )
         }
         (Some(owner), Receiver::Mut) => {
-            let owner = &owner.ident;
+            let owner_ident = &owner.ident;
             (
                 quote! {
-                    let __receiver = ::pill_engine::mirror::read_mut::<#owner>(
+                    let __receiver = ::pill_engine::mirror::read_mut::<#owner_ident>(
                         ::pill_engine::mirror::slot(__args, 0), "the receiver")?;
                 },
-                quote! { #owner::#ident(__receiver #(, #argument_passes)*) },
+                quote! { #owner_ident::#ident(__receiver #(, #argument_passes)*) },
             )
         }
         (Some(owner), Receiver::Value) => {
-            let owner = &owner.ident;
+            let owner_ident = &owner.ident;
             (
                 quote! {
-                    let __receiver = <#owner as ::pill_engine::mirror::MirrorValue>::read_slot(
+                    let __receiver = <#owner_ident as ::pill_engine::mirror::MirrorValue>::read_slot(
                         ::pill_engine::mirror::slot(__args, 0))?;
                 },
-                quote! { #owner::#ident(__receiver #(, #argument_passes)*) },
+                quote! { #owner_ident::#ident(__receiver #(, #argument_passes)*) },
             )
         }
         (None, _) => (
@@ -910,8 +927,8 @@ pub(crate) fn emit_function(function: MirroredFunction<'_>) -> syn::Result<Token
     };
 
     // Step 4: build the body and emit the trampoline with its descriptor.
-    let write = &returned.write;
-    let body = match (returned.fallible, returned.has_value) {
+    let write = &lowered_return.write;
+    let body = match (lowered_return.fallible, lowered_return.has_value) {
         (false, false) => quote! { #call; },
         (false, true) => quote! { let __value = #call; #write },
         (true, false) => quote! { #call.map_err(::pill_engine::mirror::error_message)?; },
@@ -928,7 +945,7 @@ pub(crate) fn emit_function(function: MirroredFunction<'_>) -> syn::Result<Token
     let symbol = syn::Ident::new(&symbol_name, ident.span());
     let symbol_literal = syn::LitStr::new(&symbol_name, ident.span());
     let name_literal = syn::LitStr::new(&ident.to_string(), ident.span());
-    let return_tag = syn::LitStr::new(&returned.tag, ident.span());
+    let return_tag = syn::LitStr::new(&lowered_return.tag, ident.span());
     let tag_literals = argument_tags
         .iter()
         .map(|tag| syn::LitStr::new(tag, Span::call_site()));
@@ -938,15 +955,14 @@ pub(crate) fn emit_function(function: MirroredFunction<'_>) -> syn::Result<Token
     let receiver_tag = receiver.tag();
     let is_free_function = owner.is_none();
 
-    // SAFETY: in the emitted body, the managed caller packs one slot per
-    // argument as the descriptor's tags describe, and reserves a result buffer
-    // of the size the result's tag needs. Every read and write goes through
-    // `pill_engine::mirror`, which states that contract for each encoding.
     Ok(quote! {
         #[doc(hidden)]
         #[allow(unused_unsafe, unused_variables, non_snake_case, clippy::needless_borrow)]
         unsafe extern "C" fn #symbol(__args: *const u8, __ret: *mut u8) -> u8 {
             ::pill_engine::mirror::invoke(|| {
+                // SAFETY: the managed caller packed the slots and result buffer
+                // as the tags describe, and every read and write goes through
+                // `pill_engine::mirror`, which documents each encoding.
                 unsafe {
                     #receiver_binding
                     #(#argument_bindings)*
@@ -1025,7 +1041,7 @@ pub(crate) fn mirror_impl(impl_block: syn::ItemImpl) -> syn::Result<TokenStream2
     let type_name = qualified_name(&owner_ident);
 
     // Step 3: emit one trampoline for each marked method.
-    let mut emitted = Vec::new();
+    let mut trampolines = Vec::new();
     for item in &impl_block.items {
         let syn::ImplItem::Fn(method) = item else {
             continue;
@@ -1042,7 +1058,7 @@ pub(crate) fn mirror_impl(impl_block: syn::ItemImpl) -> syn::Result<TokenStream2
         if !mirrored {
             continue;
         }
-        emitted.push(emit_function(MirroredFunction {
+        trampolines.push(emit_function(MirroredFunction {
             ident: &method.sig.ident,
             signature: &method.sig,
             owner: Some(owner.clone()),
@@ -1052,7 +1068,7 @@ pub(crate) fn mirror_impl(impl_block: syn::ItemImpl) -> syn::Result<TokenStream2
     }
     Ok(quote! {
         #impl_block
-        #(#emitted)*
+        #(#trampolines)*
     })
 }
 
@@ -1174,8 +1190,8 @@ fn object_flags(attribute: TokenStream2) -> syn::Result<ObjectFlags> {
     // Step 1: read each flag and each option.
     let mut flags = ObjectFlags::default();
     let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
-    let items = syn::parse::Parser::parse2(parser, attribute)?;
-    for item in items {
+    let attribute_items = syn::parse::Parser::parse2(parser, attribute)?;
+    for item in attribute_items {
         if let syn::Meta::Path(path) = &item {
             let Some(ident) = path.get_ident() else {
                 return Err(syn::Error::new_spanned(
@@ -1259,9 +1275,9 @@ fn object_flags(attribute: TokenStream2) -> syn::Result<ObjectFlags> {
 
 /// Expand `#[pill_mirror_object]` on a struct or enum.
 ///
-/// C# holds the type as a box the managed side owns: a class whose methods are
-/// the `#[pill_mirror_impl]` ones. Functions that return the type create the
-/// box, functions that take it by value move it in, and the drop trampoline
+/// C# holds the type as a box that the managed side owns: a class whose methods
+/// are the `#[pill_mirror_impl]` ones. A function that returns the type creates
+/// the box, one that takes it by value moves it in, and the drop trampoline
 /// emitted here drops it.
 ///
 /// With `asset`, the type also gets the asset store operations that the
@@ -1270,11 +1286,11 @@ fn object_flags(attribute: TokenStream2) -> syn::Result<ObjectFlags> {
 /// or a `StandaloneAsset`.
 ///
 /// `shared = "my_crate::MyAsset"` pins the identity that every binary's copy of
-/// an asset type is known by, and emits its `Asset` impl from it: the name and
-/// the identity hashed from that name at compile time. `former = "old::Name"`
-/// (repeatable, beside `shared`) declares the names the type was stored under
-/// before, so a `.meta` file or standalone document written then still loads as
-/// this type.
+/// an asset type is known by, and emits the type's `Asset` impl from it. That
+/// impl carries the name and the identity hashed from that name at compile
+/// time. `former = "old::Name"` (repeatable, beside `shared`) declares the
+/// names the type was stored under before, so a `.meta` file or standalone
+/// document written under one of them still loads as this type.
 ///
 /// # Errors
 ///
@@ -1345,13 +1361,13 @@ pub(crate) fn mirror_object(attribute: TokenStream2, item: syn::Item) -> syn::Re
     for (operation, function) in operations {
         let trampoline = format_ident!("pill_mirror_{}___asset_{}", ident, operation);
         let row_name = format!("__asset_{operation}");
-        // SAFETY: in the emitted body, forwarded unchanged - the trampoline's
-        // contract is the asset operation's, which `pill_engine::mirror::assets`
-        // documents per operation.
         trampolines.push(quote! {
             #[doc(hidden)]
             #[allow(non_snake_case)]
             unsafe extern "C" fn #trampoline(__args: *const u8, __ret: *mut u8) -> u8 {
+                // SAFETY: the pointers are forwarded unchanged, so the contract
+                // this block needs is the asset operation's own, which
+                // `pill_engine::mirror::assets` documents per operation.
                 unsafe { ::pill_engine::mirror::assets::#function::<#ident>(__args, __ret) }
             }
         });
@@ -1367,10 +1383,10 @@ pub(crate) fn mirror_object(attribute: TokenStream2, item: syn::Item) -> syn::Re
     }
 
     // Step 3: emit the encodings, the pinned identity and all rows.
-    // The pinned identity is emitted only by the attribute that declares it.
-    // This is the contract that makes every binary's copy of the type one asset
-    // column. Its correct form is the same for every asset - a name, hashed at
-    // compile time - so it is stated once here instead of once per type.
+    // Only the attribute that declares the shared name emits the pinned
+    // identity. That identity is what makes every binary's copy of the type one
+    // asset column. It has the same shape for every asset - a name hashed at
+    // compile time - so it is written once here, not once per type.
     let shared_identity = match &flags.shared_name {
         Some(name) => {
             let former_names = &flags.former_names;
@@ -1419,10 +1435,14 @@ pub(crate) fn mirror_object(attribute: TokenStream2, item: syn::Item) -> syn::Re
             const ELEMENT_SIZE: usize = 8;
 
             unsafe fn read_slot(slot: *const u8) -> ::pill_engine::mirror::MirrorResult<Self> {
+                // SAFETY: the justification above says a slot holds the box
+                // address, which is what `object_from_raw` reads out of it.
                 unsafe { ::pill_engine::mirror::object_from_raw::<#ident>(slot) }
             }
 
             unsafe fn read_element(element: *const u8) -> ::pill_engine::mirror::MirrorResult<Self> {
+                // SAFETY: a slice element holds the same box address a slot
+                // holds, and the justification above covers the elements too.
                 unsafe { ::pill_engine::mirror::object_from_raw::<#ident>(element) }
             }
         }
@@ -1431,6 +1451,8 @@ pub(crate) fn mirror_object(attribute: TokenStream2, item: syn::Item) -> syn::Re
         // wraps in a `RustObject` for this type.
         unsafe impl ::pill_engine::mirror::MirrorReturn for #ident {
             unsafe fn write_return(self, ret: *mut u8) {
+                // SAFETY: `ret` is the result buffer the managed side reserved,
+                // and it is large enough for the one address written here.
                 unsafe {
                     ::pill_engine::mirror::write(
                         ret,
@@ -1443,6 +1465,8 @@ pub(crate) fn mirror_object(attribute: TokenStream2, item: syn::Item) -> syn::Re
         #[doc(hidden)]
         #[allow(non_snake_case)]
         unsafe extern "C" fn #drop_trampoline(__args: *const u8, __ret: *mut u8) -> u8 {
+            // SAFETY: the managed caller passes the slot that holds this type's
+            // box address, the same value `read_slot` accepts.
             unsafe { ::pill_engine::mirror::drop_object::<#ident>(__args) }
         }
 
@@ -1455,8 +1479,11 @@ pub(crate) fn mirror_object(attribute: TokenStream2, item: syn::Item) -> syn::Re
 // #[pill_mirror_resource]
 // =============================================================================
 
-/// The attribute of `#[pill_mirror_resource]`: the resource's shared name, the
-/// names it was stored under before, and the files that define its layout.
+/// The parsed form of `#[pill_mirror_resource]`.
+///
+/// It holds the resource's shared name, the names it was stored under before,
+/// and the two lists that define the resource's layout: the files and the
+/// dependency crates.
 struct ResourceAttribute {
     /// The name C# and every binary know the resource by.
     name: syn::LitStr,
@@ -1470,8 +1497,8 @@ struct ResourceAttribute {
 
 impl syn::parse::Parse for ResourceAttribute {
     fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        // The shared name comes first: every existing declaration names only
-        // it, so it stays the one argument a reader has to understand.
+        // The shared name comes first. Every declaration names it and nothing
+        // else, so it stays the one argument a reader has to understand.
         let name: syn::LitStr = input.parse()?;
         let mut former_names = Vec::new();
         let mut layout_sources = None;
@@ -1527,10 +1554,11 @@ impl syn::parse::Parse for ResourceAttribute {
 /// stored under before, which a reload snapshot taken then still uses.
 ///
 /// `layout_sources = ["..."]` and `layout_dependencies = ["..."]` declare what
-/// defines the resource's layout, exactly as `#[resource]` does: the host
-/// fingerprints the files and crate versions and drops the live value with a
-/// `resource layout changed` warning when they differ, instead of reading a
-/// changed value through the old type.
+/// defines the resource's layout, exactly as `#[resource]` does. The host
+/// fingerprints the listed files and crate versions. When they differ from the
+/// ones the live value was built with, it drops that value and logs a
+/// `resource layout changed` warning, instead of reading a changed value
+/// through the old type.
 ///
 /// # Errors
 ///
@@ -1613,17 +1641,18 @@ pub(crate) fn mirror_resource(
 
             #layout_dependencies_impl
 
-            /// A copy of this value for the editor's play mode.
+            /// Returns a copy of this value for the editor's play mode.
             ///
-            /// The probe is resolved here, at the type's own site, where the
-            /// compiler can see whether the type is `Clone`: a mirrored
-            /// resource that derives it is copied at Play and put back at Stop,
-            /// and one that does not is refused by name instead.
+            /// The compiler checks the type here, where the type is defined, so
+            /// it can see whether the type is `Clone`. A mirrored resource that
+            /// derives `Clone` is copied at Play and put back at Stop. One that
+            /// does not is refused with an error that names it.
             fn clone_erased(
                 value: &::pill_engine::resource::ErasedResource,
             ) -> ::core::option::Option<::pill_engine::resource::ErasedResource> {
-                // The two probes only answer as methods, so their traits have
-                // to be in scope here; the calling module does not import them.
+                // The clone checks are methods on the two traits, so the traits
+                // must be in scope here. The calling module does not import
+                // them.
                 #[allow(unused_imports)]
                 use ::pill_engine::resource::{RecordResourceClone as _, SkipResourceClone as _};
                 (&&::pill_engine::resource::CloneResourceProbe::<Self>::new()).copy_value(value)
@@ -1665,18 +1694,26 @@ pub(crate) fn value_type_encodings(ident: &syn::Ident) -> TokenStream2 {
             const ELEMENT_SIZE: usize = ::core::mem::size_of::<#ident>();
 
             unsafe fn read_slot(slot: *const u8) -> ::pill_engine::mirror::MirrorResult<Self> {
+                // SAFETY: `slot` is the slot the managed side wrote, and
+                // `read_pointer` reads only the pointer held there.
                 let pointer = unsafe { ::pill_engine::mirror::read_pointer(slot) };
                 if pointer.is_null() {
                     return ::core::result::Result::Err(::std::string::String::from(
                         "a value argument was null",
                     ));
                 }
+                // SAFETY: the pointer was just read and checked for null, and
+                // `read_slot`'s caller guarantees it points at a live value of
+                // this type.
                 ::core::result::Result::Ok(unsafe {
                     ::core::ptr::read_unaligned(pointer as *const #ident)
                 })
             }
 
             unsafe fn read_element(element: *const u8) -> ::pill_engine::mirror::MirrorResult<Self> {
+                // SAFETY: `element` is one element of a slice the managed side
+                // filled with this type's bytes, as `read_element`'s contract
+                // states.
                 ::core::result::Result::Ok(unsafe {
                     ::core::ptr::read_unaligned(element as *const #ident)
                 })
@@ -1687,6 +1724,8 @@ pub(crate) fn value_type_encodings(ident: &syn::Ident) -> TokenStream2 {
         // value-type result.
         unsafe impl ::pill_engine::mirror::MirrorReturn for #ident {
             unsafe fn write_return(self, ret: *mut u8) {
+                // SAFETY: the managed side reserved `size_of::<Self>()` bytes at
+                // `ret`, and `write_unaligned` writes exactly that many.
                 unsafe { ::core::ptr::write_unaligned(ret as *mut #ident, self) }
             }
         }
@@ -1709,13 +1748,14 @@ pub(crate) fn mirror_enum(
     data: &syn::DataEnum,
 ) -> syn::Result<TokenStream2> {
     let ident = &input.ident;
+    // Step 1: refuse a generic type.
     if !input.generics.params.is_empty() {
         return Err(syn::Error::new_spanned(
             &input.generics,
             "`PillMirror` cannot be derived for a generic type",
         ));
     }
-    // Step 1: read the integer representation.
+    // Step 2: read the integer representation.
     let mut representation = None;
     for attribute in &input.attrs {
         if !attribute.path().is_ident("repr") {
@@ -1733,16 +1773,16 @@ pub(crate) fn mirror_enum(
             Ok(())
         })?;
     }
-    let representation = representation.ok_or_else(|| {
+    let representation_name = representation.ok_or_else(|| {
         syn::Error::new_spanned(
             ident,
             "a mirrored enum needs an integer representation: add `#[repr(u8)]` (or another \
              integer)",
         )
     })?;
-    let repr_type = syn::Ident::new(&representation, Span::call_site());
+    let repr_type = syn::Ident::new(&representation_name, Span::call_site());
 
-    // Step 2: collect the variants and their discriminants.
+    // Step 3: collect the variants and their discriminants.
     let mut variant_names = Vec::new();
     let mut discriminant_values: Vec<i128> = Vec::new();
     let mut next_discriminant_value = 0i128;
@@ -1762,7 +1802,7 @@ pub(crate) fn mirror_enum(
         next_discriminant_value = discriminant + 1;
     }
 
-    // Step 3: emit the value encodings and the type row.
+    // Step 4: emit the value encodings and the type row.
     let arms =
         variant_names
             .iter()
@@ -1786,7 +1826,7 @@ pub(crate) fn mirror_enum(
         ident,
         name: quote! { ::pill_engine::component_registry::MIRROR_TYPE_ROW },
         owner_kind: quote! { ::pill_engine::component_registry::OWNER_KIND_ENUM },
-        return_tag: representation.clone(),
+        return_tag: representation_name.clone(),
         arg_tags: discriminant_values
             .iter()
             .map(ToString::to_string)
@@ -1815,6 +1855,9 @@ pub(crate) fn mirror_enum(
         // into the bytes the managed side reserved for this type.
         unsafe impl ::pill_engine::mirror::MirrorReturn for #ident {
             unsafe fn write_return(self, ret: *mut u8) {
+                // SAFETY: the managed side reserved the representation's bytes
+                // at `ret`, and the discriminant is written as that
+                // representation, as the justification on this impl says.
                 unsafe { ::pill_engine::mirror::write(ret, self as #repr_type) }
             }
         }

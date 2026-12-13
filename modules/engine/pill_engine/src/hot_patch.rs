@@ -18,10 +18,10 @@
 //! # Design
 //!
 //! These registries answer questions about one DLL, such as where a function's
-//! address is in this artifact. That is why they live here, in the crate every
-//! DLL compiles in, and not in the engine core, of which there is one copy per
-//! process. Each DLL's copy of the functions here reads only the lists that
-//! DLL submitted.
+//! address is in this artifact. That is why they live in this crate, which
+//! every DLL compiles in, rather than in the engine core, which has one copy
+//! per process. Each DLL's copy of the functions here reads only the lists
+//! that DLL submitted.
 
 // External crates
 /// The core's hot-patch machinery, which is the same in every DLL: dispatch
@@ -35,9 +35,9 @@ pub use pill_engine_core::hot_reload::hot_patch::*;
 
 /// Describes one `#[pill_hot_fn]` this artifact declares.
 ///
-/// The attribute macro submits one per annotated function, in a build with
-/// debug assertions on, which is the only build that has the dispatcher the
-/// slot feeds.
+/// The attribute macro submits one per annotated function, but only in a
+/// build with debug assertions on. That is the only build that has the
+/// dispatcher the slot feeds.
 pub struct PillHotSlotDescriptor {
     /// Fully-qualified path, as `module_path!() + "::" + fn name`.
     pub qualified_name: &'static str,
@@ -45,9 +45,9 @@ pub struct PillHotSlotDescriptor {
     pub slot: &'static PlainSlot,
     /// The function's signature as written; the install gate compares it.
     ///
-    /// Text rather than a `TypeId`, because a patch is compiled separately:
-    /// both builds derive the value from the same source text, and text is the
-    /// form the two can agree on.
+    /// The value is text rather than a `TypeId`, because a patch is compiled
+    /// separately. Both builds derive the value from the same source text, so
+    /// text is the form the two can agree on.
     pub signature: &'static str,
     /// Address of the function's real body, when this artifact can name one.
     ///
@@ -56,17 +56,17 @@ pub struct PillHotSlotDescriptor {
     /// struct.
     ///
     /// This is the body, not the dispatcher. A patch hands this address to
-    /// every artifact that holds a copy of the function, and the dispatcher is
+    /// every artifact that holds a copy of the function. The dispatcher is
     /// already reached through `slot`, so naming it here would add a hop that
     /// no patch ever installs.
     ///
-    /// `None` for an inherent method declared in a running artifact: a
-    /// method's body cannot be moved into a function of its own, because an
-    /// item declared inside a method body may not name `Self`
-    /// (`error[E0401]`), and the moved body would have to name the receiver
-    /// type. The body therefore stays inline in the dispatcher and has no
-    /// symbol to point at. Only a patch needs an address, and a patch names
-    /// the receiver type concretely, so it always supplies one.
+    /// `None` for an inherent method declared in a running artifact. A method's
+    /// body cannot be moved into a function of its own: an item declared inside
+    /// a method body may not name `Self` (`error[E0401]`), and the moved body
+    /// would have to name the receiver type. So the body stays inline in the
+    /// dispatcher, where there is no symbol to point at. Only a patch needs an
+    /// address, and a patch names the receiver type concretely, so it always
+    /// supplies one.
     pub implementation_address: Option<fn() -> usize>,
 }
 
@@ -115,8 +115,8 @@ pub fn install_plain_function(
     if descriptor.signature != signature {
         return Err(HotPatchError::SignatureMismatch {
             name: qualified_name.to_string(),
-            expected: text_hash(descriptor.signature),
-            found: text_hash(signature),
+            expected: signature_text_hash(descriptor.signature),
+            found: signature_text_hash(signature),
         });
     }
     descriptor.slot.install(address);
@@ -175,17 +175,17 @@ pub fn plain_function_entry(qualified_name: &str) -> Option<(usize, &'static str
     let descriptor = PillHotSlotDescriptor::find(qualified_name)?;
     // A `None` address means this artifact declares the function but cannot
     // point at its body, which is true of every inherent method outside a
-    // patch. Reporting nothing is correct here: the caller is a patch asking
-    // where its own replacement lives.
+    // patch. Reporting nothing is correct here, because only a patch is asked
+    // for an address and a patch always supplies one.
     let address = descriptor.implementation_address?;
     Some((address(), descriptor.signature))
 }
 
-/// Hash of a signature string, used only to report a mismatch.
-fn text_hash(text: &str) -> u64 {
+/// Hashes a signature string, so a refused install can report both hashes.
+fn signature_text_hash(signature_text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
+    signature_text.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -196,11 +196,11 @@ fn text_hash(text: &str) -> u64 {
 /// One function this artifact can report the address of, contributed by a
 /// crate's build script rather than by an attribute.
 ///
-/// This is the route that needs no annotation: a build script scans the
-/// crate's sources, finds every function it can address, and emits one entry
-/// per function. Because `inventory` collects per artifact, a DLL ends up with
-/// an entry for every addressable function of every crate linked into it,
-/// which is the fan-out a patch needs across artifacts.
+/// This route needs no annotation. A build script scans the crate's sources,
+/// finds every function it can address, and emits one entry per function.
+/// `inventory` collects per artifact, so a DLL ends up with an entry for every
+/// addressable function of every crate linked into it. That is the spread a
+/// patch needs: one entry in each artifact that links the crate.
 pub struct PillFunctionAddress {
     /// The function's fully-qualified path: the crate, the module path, then
     /// the function's name - or `Type::method`, or `<Type as Trait>::method`
@@ -214,10 +214,10 @@ pub struct PillFunctionAddress {
     /// The declaration as written, from `fn` up to the body, with whitespace
     /// collapsed.
     ///
-    /// This is the compatibility gate for the prologue route, the only one that
-    /// route has: overwriting a function's first bytes cannot check anything
-    /// about the replacement, so the check has to happen before the write. The
-    /// host compares this text with the one it read from the edited source and
+    /// This text is the compatibility gate for the prologue route, and the only
+    /// check that route has: overwriting a function's first bytes cannot test
+    /// the replacement, so the comparison has to happen before the write. The
+    /// host compares this text with the one it read from the edited source, and
     /// refuses the patch when they differ.
     pub signature: &'static str,
 }
@@ -229,7 +229,7 @@ impl PillFunctionAddress {
     pub fn find(qualified_name: &str) -> Option<&'static Self> {
         inventory::iter::<PillFunctionAddress>
             .into_iter()
-            .find(|entry| entry.qualified_name == qualified_name)
+            .find(|function_entry| function_entry.qualified_name == qualified_name)
     }
 }
 
@@ -239,14 +239,14 @@ impl PillFunctionAddress {
 /// slot use [`plain_function_entry`], and for a `#[pill_hot]` system use
 /// [`resolve_hot_function`].
 pub fn scanned_function_address(qualified_name: &str) -> Option<usize> {
-    PillFunctionAddress::find(qualified_name).map(|entry| (entry.address)())
+    PillFunctionAddress::find(qualified_name).map(|function_entry| (function_entry.address)())
 }
 
 /// Returns the declaration the build-script scan recorded for one function.
 ///
 /// It comes from the `PillFunctionAddress` registry.
 pub fn scanned_function_signature(qualified_name: &str) -> Option<&'static str> {
-    PillFunctionAddress::find(qualified_name).map(|entry| entry.signature)
+    PillFunctionAddress::find(qualified_name).map(|function_entry| function_entry.signature)
 }
 
 /// Lists every function this artifact can report the address of, for
@@ -254,26 +254,27 @@ pub fn scanned_function_signature(qualified_name: &str) -> Option<&'static str> 
 pub fn function_addresses() -> impl Iterator<Item = (&'static str, usize)> {
     inventory::iter::<PillFunctionAddress>
         .into_iter()
-        .map(|entry| (entry.qualified_name, (entry.address)()))
+        .map(|function_entry| (function_entry.qualified_name, (function_entry.address)()))
 }
 
 /// Returns how many of this artifact's registered functions have a known
-/// extent, with the total, as `(known, total)`.
+/// extent, with the total, as `(known_function_count, total_function_count)`.
 ///
 /// This is diagnostic. A prologue patch can only overwrite a function whose
-/// length the exception directory records, so this pair says how much of an
-/// artifact that route can reach at all. Off Windows x86-64 nothing records a
-/// length, so `known` is always zero there.
+/// length the exception directory records (the table Windows reads to unwind
+/// the stack), so this pair says how much of an artifact that route can reach
+/// at all. Off Windows x86-64 nothing records a length, so the first count is
+/// always zero there.
 pub fn functions_with_known_extent() -> (usize, usize) {
-    let mut known = 0usize;
-    let mut total = 0usize;
+    let mut known_function_count = 0usize;
+    let mut total_function_count = 0usize;
     for (_, address) in function_addresses() {
-        total += 1;
+        total_function_count += 1;
         if function_extent(address).is_some() {
-            known += 1;
+            known_function_count += 1;
         }
     }
-    (known, total)
+    (known_function_count, total_function_count)
 }
 
 // =============================================================================
@@ -380,8 +381,9 @@ pub unsafe fn with_qualified_name<R>(
 ///
 /// # Safety
 ///
-/// Both pointers must be null or address writable slots, and `signature` must
-/// stay readable for as long as the caller uses what it wrote there.
+/// Both pointers must be null or address writable slots. The caller must also
+/// keep this artifact loaded for as long as it uses what was written, because
+/// the signature text is static storage inside the artifact.
 pub unsafe fn write_signature_out(
     signature: &'static [u8],
     out_signature: *mut *const u8,

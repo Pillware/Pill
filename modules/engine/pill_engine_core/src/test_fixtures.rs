@@ -14,9 +14,9 @@
 //! shapes, so a fixture cannot drift between those suites. If one did drift,
 //! a passing test would prove less than it appears to.
 //!
-//! `Health` is a tuple struct on purpose: the query tests write it as a
-//! literal throughout, and a named field would add nothing a comment does not
-//! already say.
+//! `Health` is a tuple struct on purpose. The query tests build it as a
+//! literal such as `Health(1)`, and a named field would only need a doc
+//! comment that adds nothing.
 
 // Current crate
 use crate::component::Component;
@@ -28,8 +28,8 @@ use crate::world::World;
 
 /// A 2D position, shared by the crate's test suites as a fixture.
 ///
-/// The plain `f32` fields keep it minimal, so a test can focus on the system
-/// it checks rather than on component behaviour.
+/// The plain `f32` fields keep the fixture small, so a test can focus on the
+/// system it checks instead of on component behaviour.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Position {
     /// Horizontal coordinate.
@@ -47,7 +47,8 @@ impl Component for Position {}
 /// A 2D velocity, shared by the crate's test suites as a fixture.
 ///
 /// It is paired with [`Position`] in tests for multi-component queries, and
-/// used on its own where a filter needs a second component to choose between.
+/// used on its own in filters that need a second component to tell entity
+/// sets apart.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Velocity {
     /// Horizontal coordinate.

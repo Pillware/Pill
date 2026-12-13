@@ -29,7 +29,9 @@ DESCRIPTION
         of the budget and worth seeing, but does not fail;
       - duplicates: two versions of one crate fail unless the crate is on
         `allowed_duplicate_names`, because each duplicate is a second compile
-        of the same code and a pair of types that do not meet.
+        of the same code and a pair of types that do not meet. An allowlisted
+        crate is also checked against the versions `allowed_duplicate_versions`
+        records for it, so a third version of it is a new decision too.
 
     Deliberate changes rewrite the baseline with `--write-baseline`, which makes
     the new numbers part of the same commit as the manifest that caused them.
@@ -37,9 +39,10 @@ DESCRIPTION
     The allowed duplicates are the pairs the ecosystem still forces: `syn` 2
     and 3 (macro crates mid-migration), `hashbrown` (the YAML crate's
     `indexmap` beside the pinned one), `rustc-hash` and `unicode-width` (egui's
-    own crates), and `windows-sys` 0.52 (winit) beside 0.61. Each one is a
-    second compile of the same code, so a new entry here is a decision to be
-    justified in review.
+    own crates), `windows-sys` 0.52 (winit) beside 0.61, and the `wgpu` family
+    (the renderer's 31 beside the editor's 30, which egui-wgpu pins). Each one
+    is a second compile of the same code, so a new entry here is a decision to
+    be justified in review.
 
 USAGE
   python devops/tests/test_crate_budget.py [--write-baseline] [--baseline PATH]
@@ -145,8 +148,17 @@ def duplicate_names(packages: Set[str]) -> Dict[str, List[str]]:
 def load_baseline(path: Path) -> Dict:
     """The recorded budget, or an empty one when the file does not exist."""
     if not path.is_file():
-        return {"target": TARGET, "postures": {}, "allowed_duplicate_names": []}
+        return {"target": TARGET, "postures": {}, "allowed_duplicate_names": [], "allowed_duplicate_versions": {}}
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def duplicate_versions(measured: Dict[str, Set[str]]) -> Dict[str, List[str]]:
+    """Every version each duplicated crate is built in, over all postures."""
+    versions: Dict[str, Set[str]] = defaultdict(set)
+    for packages in measured.values():
+        for name, found in duplicate_names(packages).items():
+            versions[name].update(found)
+    return {name: sorted(found) for name, found in sorted(versions.items())}
 
 
 def write_baseline(path: Path, measured: Dict[str, Set[str]], allowed_duplicates: List[str]) -> None:
@@ -158,6 +170,7 @@ def write_baseline(path: Path, measured: Dict[str, Set[str]], allowed_duplicates
             for posture, packages in measured.items()
         },
         "allowed_duplicate_names": allowed_duplicates,
+        "allowed_duplicate_versions": duplicate_versions(measured),
     }
     path.write_text(json.dumps(baseline, indent=2) + "\n", encoding="utf-8")
 
@@ -190,6 +203,7 @@ def main() -> int:
 
     baseline = load_baseline(arguments.baseline)
     allowed_duplicates = list(baseline.get("allowed_duplicate_names") or [])
+    allowed_versions = baseline.get("allowed_duplicate_versions") or {}
     try:
         measured = {posture: packages_of(selection) for posture, selection in POSTURES.items()}
     except TreeError as error:
@@ -225,6 +239,15 @@ def main() -> int:
             )
             if name in allowed_duplicates:
                 print("    allowed duplicate: {}".format(line))
+                recorded_versions = allowed_versions.get(name)
+                if recorded_versions is not None:
+                    unknown = sorted(set(versions) - set(recorded_versions))
+                    if unknown:
+                        failures.append(
+                            "{} builds allowlisted {} in unrecorded version(s): {} (recorded: {})".format(
+                                posture, name, ", ".join(unknown), ", ".join(recorded_versions)
+                            )
+                        )
             else:
                 failures.append("unlisted duplicate: {}".format(line))
 

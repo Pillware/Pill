@@ -11,7 +11,7 @@
 //!
 //! The material is a file in `res/materials`. It names its shader and its
 //! texture by guid, so it can be edited in the editor, and the development
-//! host reimports it when the file changes. There is no skybox and no level
+//! host reimports it when the file changes. There is no sky and no level
 //! geometry to load: the pills are the whole scene.
 //!
 //! Importing a path that is already loaded returns the existing asset instead

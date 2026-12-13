@@ -26,7 +26,7 @@
 //! once with a [`ConfigError`] that names the offending path.
 
 // Standard library
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -36,9 +36,14 @@ use std::sync::OnceLock;
 use pill_core::error::ConfigError;
 use pill_core::telemetry::telemetry_target;
 use pill_csharp_bridge::CSharpModuleConfig;
-use toml_edit::{value, DocumentMut, Item, Table, Value};
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 // Current crate
+use crate::generated_members::{
+    declared_editor_frontend, declared_pill_tag, materialize_host_module_wrapper,
+    materialize_host_project_member, prune_stale_host_module_wrappers,
+    prune_stale_project_editor_wrappers, resolve_project_editor_crate, WrapperTarget,
+};
 use crate::project_settings::{
     EditorSettings, ProjectSettings, ScopeProfilingSettings, PROJECT_SETTINGS_FILE,
 };
@@ -55,10 +60,10 @@ const PROJECT_PATH_ENVIRONMENT_VARIABLE: &str = "PROJECT_PATH";
 /// build.
 ///
 /// Off by default. The report makes cargo write an HTML timing file and adds
-/// work to every build, and only automated build measurements read it, so a
-/// developer does not usually want it. Set the variable to any value when
-/// per-crate build times are needed; the measurements then read the report
-/// this process's builds produce.
+/// work to every build, and only the automated build measurements read it, so
+/// a developer rarely wants it. Set the variable to any value when per-crate
+/// build times are needed. The measurements then read the report this
+/// process's builds produce.
 const CARGO_TIMINGS_ENVIRONMENT_VARIABLE: &str = "PILL_CARGO_TIMINGS";
 
 /// Assembly name of the bundled `csharp_runtime` collectible loader.
@@ -71,18 +76,16 @@ const CSHARP_RUNTIME_PROJECT_SUBDIRECTORY: &str = "csharp/pill_csharp_runtime";
 /// Target framework the managed project and the runtime are built for.
 const CSHARP_TARGET_FRAMEWORK: &str = "net10.0";
 
-/// Opt-in variable selecting the MSBuild configuration of the managed project
-/// build: `Release` (the default) or `Debug`.
+/// The C# build profiles `host.csharp_profile` accepts, each paired with the
+/// MSBuild configuration it builds, spelled as MSBuild names its output
+/// directory.
 ///
-/// `Debug` exists for the managed debugger. A `Release` build is optimized by
-/// Roslyn, so local variables are gone from the IL and no JIT setting brings
-/// them back. The runtime is a `ProjectReference` of every gameplay project,
-/// so it is built in the same configuration and its output path follows.
-const CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE: &str = "PILL_CSHARP_CONFIGURATION";
-
-/// Managed build configurations [`CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE`]
-/// accepts, spelled as MSBuild names its output directories.
-const CSHARP_CONFIGURATIONS: [&str; 2] = ["Release", "Debug"];
+/// `debug` is the default because it is the one a managed debugger can use: a
+/// `Release` build is optimized by Roslyn, so local variables are gone from the
+/// IL and no JIT setting brings them back. The runtime is a `ProjectReference`
+/// of every gameplay project, so it is built in the same configuration and its
+/// output path follows.
+const CSHARP_PROFILES: [(&str, &str); 2] = [("debug", "Debug"), ("release", "Release")];
 
 /// Workspace-relative manifest of the in-process C# compiler.
 ///
@@ -125,12 +128,12 @@ pub(crate) const CSHARP_ROSLYN_PROPS: &str = "csharp/Roslyn.props";
 /// its `modules/` folder (`modules/runtime` and `modules/editor`), beside the
 /// runnable examples under `examples/` and the host-written wrappers under
 /// `generated/`. The workspace manifest globs `extensions/*/modules/*`, so a
-/// module is found by existing rather than by being listed anywhere.
-const EXTENSION_DIRECTORY: &str = "extensions";
+/// module is found because it exists, not because a list names it.
+pub(crate) const EXTENSION_DIRECTORY: &str = "extensions";
 
 /// Folder, inside an extension's folder or the editor's folder, holding the
 /// host-generated wrapper crates of the crates beside it.
-const GENERATED_DIRECTORY: &str = "generated";
+pub(crate) const GENERATED_DIRECTORY: &str = "generated";
 
 /// Workspace-relative directory holding the editor's own crates: the editor
 /// executables, the shared editor core and the editor modules.
@@ -141,15 +144,17 @@ const GENERATED_DIRECTORY: &str = "generated";
 /// frontend loads it after the extensions' editor crates, and no game build
 /// compiles it. Its generated wrapper is written into this directory's
 /// [`GENERATED_DIRECTORY`], which the `editor/generated/*` workspace glob finds.
-const EDITOR_DIRECTORY: &str = "editor";
+pub(crate) const EDITOR_DIRECTORY: &str = "editor";
 
 /// Folder, inside an extension's folder, holding its crates: `runtime` holds
 /// the extension itself and `editor` its editor part.
-const EXTENSION_MODULES_DIRECTORY: &str = "modules";
+pub(crate) const EXTENSION_MODULES_DIRECTORY: &str = "modules";
 
 /// Folder, inside an extension's `modules/` folder, holding the extension
 /// crate. A folder that groups crates instead - the rendering data and logic
-/// crates under `runtime/{data,core}` - holds one crate per child directory.
+/// crates under `runtime/{data,core}`, the software renderer's own crates under
+/// `runtime/{core,profile,shader_runtime,shader_generated,shader_translator,dev_interpreter}` -
+/// holds one crate per child directory.
 const RUNTIME_CRATE_DIRECTORY: &str = "runtime";
 
 /// Folder, inside an extension's `modules/` folder, holding its editor crate.
@@ -211,15 +216,15 @@ const HOST_PROFILE_DIRECTORY: &str = env!("PILL_HOST_PROFILE_DIRECTORY");
 /// the dioxus CLI (`dx serve`). dx always passes `--target <host-triple>` to
 /// cargo, and cargo folds the target into each crate's metadata hash. A module
 /// built natively against a `--target` host would then get different symbol
-/// names than the engine dylibs the host loaded export, and every module load
-/// would fail with "The specified procedure could not be found" (os error
-/// 127). Host-spawned module builds pass the same triple so both sides agree.
+/// names than the engine dylibs export, so every module load would fail with
+/// "The specified procedure could not be found" (os error 127). Host-spawned
+/// module builds pass the same triple so both sides agree.
 const HOST_TARGET_TRIPLE: &str = env!("PILL_HOST_TARGET_TRIPLE");
 
 /// Environment variable the dioxus CLI sets on every app it launches.
 ///
 /// Its presence tells the host it is running as an app built and served by
-/// `dx`, which matters because dx builds by wrapping every workspace-member
+/// `dx`. That matters because dx builds by wrapping every workspace-member
 /// rustc invocation through its own binary (see [`dioxus_executable_path`]).
 const DIOXUS_CLI_ENABLED_ENVIRONMENT: &str = "DIOXUS_CLI_ENABLED";
 
@@ -261,11 +266,10 @@ const PROJECT_ASSET_DIRECTORY: &str = "res";
 /// none and the file is there.
 const DEFAULT_EDITOR_THEME: &str = "editor/editor.theme";
 
-/// The renderer the editor requires a project to list, and the data crate that
-/// renderer draws with. Used in the refusal message only: the editor needs a
-/// GPU renderer for its viewports, and it says which two entries to add.
+/// The renderer the editor requires a project to list. Used in the refusal
+/// message only: the editor needs a GPU renderer for its viewports, and it says
+/// which entry to add.
 const EDITOR_RENDERER: &str = "pill_renderer";
-const EDITOR_RENDERER_DATA: &str = "pill_rendering";
 
 /// The `host.renderer` value that selects no renderer at all: neither its data
 /// crate nor its GPU module loads.
@@ -280,18 +284,18 @@ pub(crate) const RENDERER_DATA_TAG: &str = "renderer_data";
 /// Directory at a module crate's root holding the resources it ships, its
 /// shader sources among them (under `shaders/`), relative to the crate.
 ///
-/// A module's build script cooks this tree and the shader watcher re-cooks the
-/// same one, so a stage's path relative to it is the same in both, and it is
-/// the stage's asset path too. The development host declares the renderer's
-/// tree from it before the project loads, because a project's shaders name
-/// stages under the renderer's.
+/// A module's build script cooks this tree, and the shader watcher cooks it
+/// again, so a stage's path relative to the tree is the same in both places.
+/// That path is also the stage's asset path. The development host declares the
+/// renderer's tree from this directory before the project loads, because a
+/// project's shaders name stages under the renderer's tree.
 pub(crate) const MODULE_RESOURCES_DIRECTORY: &str = "res";
 
 /// Dependency tables whose entries link code into the build.
 ///
 /// The workspace-wide `[workspace.dependencies]` table is deliberately absent:
 /// it is shared infrastructure rather than a dependency of this project.
-const LINKING_DEPENDENCY_TABLES: [&str; 3] =
+pub(crate) const LINKING_DEPENDENCY_TABLES: [&str; 3] =
     ["dependencies", "dev-dependencies", "build-dependencies"];
 
 // =============================================================================
@@ -366,13 +370,13 @@ pub struct ProjectModuleConfig {
 
 /// Build, watch and load description for one extension.
 ///
-/// Extensions are workspace members of the engine workspace. Each is built
-/// through a generated `host_module_<name>` wrapper crate
-/// ([`materialize_host_module_wrapper`]) whose `cdylib` carries the
-/// loadable-artifact entry points, with the extension itself compiled inside
-/// it as a plain library. Wrapper and extension share the workspace's
-/// lockfile and Cargo configuration. That shared setup is what lets them link
-/// the engine dynamically and share one copy of its statics with the host.
+/// Extensions are workspace members of the engine workspace. Each one is
+/// built through a generated `host_module_<name>` wrapper crate
+/// ([`materialize_host_module_wrapper`]). The wrapper is the `cdylib` that
+/// carries the loadable-artifact entry points, and the extension itself is
+/// compiled inside it as a plain library. Both share the workspace's lockfile
+/// and Cargo configuration. That shared setup is what lets them link the
+/// engine dynamically and share one copy of its statics with the host.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct ExtensionConfig {
@@ -388,10 +392,10 @@ pub struct ExtensionConfig {
     /// separators.
     pub crate_directory: String,
 
-    /// Whether this is an editor crate: a folder's `modules/editor` crate,
-    /// which an editor host loads after the folder's runtime crates and reloads
-    /// whenever one of them reloads, or a crate only an editor host loads at
-    /// all (an editor module, a project's editor crate).
+    /// Whether this is an editor crate. Two kinds qualify: a folder's
+    /// `modules/editor` crate, which an editor host loads after the folder's
+    /// runtime crates and reloads with them, and a crate that only an editor
+    /// host loads (an editor module, a project's editor crate).
     pub is_editor_crate: bool,
 
     /// Library name of the artifact the host loads, which is the extension's
@@ -430,20 +434,20 @@ impl ExtensionConfig {
     ///
     /// The location determines everything: sources in the crate directory's
     /// `src`, the generated `host_module_<name>` wrapper carrying the loadable
-    /// artifact, and the private `target/hot` directory it is copied into.
-    /// Both are workspace members found by glob, so a new module needs no
-    /// manifest edit.
+    /// artifact, and the private `target/hot` directory it is copied into. The
+    /// crate and its wrapper are both workspace members found by glob, so a new
+    /// module needs no manifest edit.
     ///
     /// Building inside the workspace is required, not merely convenient: it
     /// makes the module resolve the same dependency graph as the host. That
     /// keeps component type identities and the mangled symbol names of the
     /// shared `pill_core` library in agreement.
     pub(crate) fn workspace_member(location: &ExtensionCrateLocation) -> Self {
-        let name = location.package_name.as_str();
-        let wrapper_library_name = format!("{HOST_MODULE_MEMBER_PREFIX}{name}");
+        let package_name = location.package_name.as_str();
+        let wrapper_library_name = format!("{HOST_MODULE_MEMBER_PREFIX}{package_name}");
         // The wrapper's manifest enables the extension's own features on its
         // dependency edge (`materialize_host_module_wrapper`). The command
-        // line only mirrors the hot-patch feature, which [`host_cargo_command`]
+        // line only mirrors the `development` feature, which [`host_cargo_command`]
         // applies for every host-spawned build.
         let build_command = host_cargo_command(std::slice::from_ref(&wrapper_library_name));
         let crate_directory = location.workspace_relative_directory();
@@ -453,12 +457,12 @@ impl ExtensionConfig {
         );
 
         Self {
-            name: name.to_string(),
+            name: package_name.to_string(),
             folder: location.folder.clone(),
             watch_directory: format!("{crate_directory}/src"),
             crate_directory,
             is_editor_crate: location.is_editor_crate,
-            library_name: name.to_string(),
+            library_name: package_name.to_string(),
             wrapper_library_name,
             wrapper_directory,
             build_command,
@@ -493,12 +497,13 @@ impl ExtensionConfig {
         }
     }
 
-    /// [`Self::workspace_member`] for the crate `name`, in whichever extension
-    /// folder under `workspace_root` holds it (the folder of its own name when
-    /// none does yet, so a missing crate fails at its watch path).
-    pub fn located_workspace_member(workspace_root: &Path, name: &str) -> Self {
-        let location = find_extension_crate(&workspace_root.join(EXTENSION_DIRECTORY), name)
-            .unwrap_or_else(|| ExtensionCrateLocation::conventional(name));
+    /// [`Self::workspace_member`] for the crate `package_name`, in whichever
+    /// extension folder under `workspace_root` holds it (the folder of its own
+    /// name when none does yet, so a missing crate fails at its watch path).
+    pub fn located_workspace_member(workspace_root: &Path, package_name: &str) -> Self {
+        let location =
+            find_extension_crate(&workspace_root.join(EXTENSION_DIRECTORY), package_name)
+                .unwrap_or_else(|| ExtensionCrateLocation::conventional(package_name));
         Self::workspace_member(&location)
     }
 
@@ -510,17 +515,17 @@ impl ExtensionConfig {
     /// `projects_generated/`, so the workspace glob that already finds the
     /// generated project members finds this one too.
     ///
-    /// `folder` is the project's package name, which is what makes
-    /// [`Self::is_editor_crate`] true for it and keeps the log lines naming
-    /// the project rather than a path.
+    /// [`Self::is_editor_crate`] is true for it, and `folder` is the project's
+    /// package name, which keeps the log lines naming the project rather than a
+    /// path.
     pub fn project_editor(project_path: &str, package_name: &str) -> Self {
-        let name = format!("{package_name}{EDITOR_CRATE_SUFFIX}");
-        let wrapper_library_name = format!("{HOST_MODULE_MEMBER_PREFIX}{name}");
+        let editor_package_name = format!("{package_name}{EDITOR_CRATE_SUFFIX}");
+        let wrapper_library_name = format!("{HOST_MODULE_MEMBER_PREFIX}{editor_package_name}");
         let build_command = host_cargo_command(std::slice::from_ref(&wrapper_library_name));
-        let crate_directory = format!("{project_path}/{name}");
+        let crate_directory = format!("{project_path}/{editor_package_name}");
         Self {
             is_editor_crate: true,
-            library_name: name.clone(),
+            library_name: editor_package_name.clone(),
             watch_directory: format!("{crate_directory}/src"),
             crate_directory,
             build_command,
@@ -528,11 +533,11 @@ impl ExtensionConfig {
             wrapper_directory: format!("{PROJECT_MEMBER_DIRECTORY}/{wrapper_library_name}"),
             wrapper_library_name,
             folder: package_name.to_string(),
-            name,
+            name: editor_package_name,
         }
     }
 
-    /// Verify that the configuration is internally consistent.
+    /// Verifies that the configuration is internally consistent.
     ///
     /// # Errors
     ///
@@ -551,8 +556,8 @@ impl ExtensionConfig {
     }
 }
 
-/// The renderer a project draws with: the GPU module the windowed host loads
-/// and the data crate that module's manifest names.
+/// The renderer a project draws with. It holds the GPU module the windowed
+/// host loads and the data crate that module's manifest names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RendererSelection {
     /// The renderer's GPU module crate.
@@ -576,8 +581,8 @@ pub struct HostConfig {
     /// window title.
     pub name: String,
 
-    /// The project directory the configuration was read from, resolved
-    /// against the workspace root and canonicalized when it exists; `None`
+    /// The project directory the configuration was read from: joined onto the
+    /// workspace root and turned into a full real path when it exists. `None`
     /// when the configuration was not read from a project directory.
     pub project_directory: Option<PathBuf>,
 
@@ -603,18 +608,18 @@ pub struct HostConfig {
     /// under `editor/` tagged for this frontend, the shell among them).
     pub load_editor_crates: bool,
 
-    /// Editor-only modules (a folder holding only its `modules/editor`
-    /// crate, and the editor's own modules under `editor/`) whose first load
-    /// may fail without aborting setup; the embedder handles their absence -
-    /// the editor's safe mode covers the shell. Filled by
+    /// Editor-only modules whose first load may fail without aborting setup:
+    /// a folder holding only its `modules/editor` crate, and the editor's own
+    /// modules under `editor/`. The embedder handles their absence - the
+    /// editor's safe mode covers the shell. Filled by
     /// [`Self::from_environment_for_editor_frontend`], empty in every other
     /// posture.
     pub first_load_optional: Vec<String>,
 
-    /// The renderer's GPU module, from the settings' `renderer:` key
-    /// (`pill_renderer` when absent, and the name `pill_master_renderer` still
-    /// selects it); `None` for `renderer: none`, and always `pill_renderer` in
-    /// the editor posture.
+    /// The renderer's GPU module: the module the settings' `host.renderer` key
+    /// names, or otherwise the enabled module whose manifest carries the
+    /// renderer tag (`pill_renderer` in a stock project); `None` for
+    /// `renderer: none`, which the editor posture refuses.
     ///
     /// Only a windowed host loads it. Its data crate ([`Self::renderer_data`])
     /// is among [`Self::extensions`] in every build, headless included, so a
@@ -624,25 +629,6 @@ pub struct HostConfig {
     /// The data crate the renderer's manifest names through `renderer_data`;
     /// `None` for `renderer: none`. It is the first module that loads.
     pub renderer_data: Option<String>,
-
-    /// The settings' `assets:` section: what the development host does with
-    /// the project's source assets.
-    pub assets: ProjectAssetSettings,
-
-    /// The settings' `logging:` section, validated: the log levels the
-    /// frontend applies over the engine's defaults once the project is read.
-    pub logging: pill_player::LoggingSettings,
-
-    /// The settings' `debug_draw:` key: whether a shipping or web build of
-    /// the project starts with debug drawing on (`false` when absent). The
-    /// development host always draws.
-    pub shipping_debug_draw: bool,
-
-    /// The settings' `startup_scene:` key: the `.scene` the project starts
-    /// with, as a path below `res`. Queued into the world before any artifact
-    /// loads, so the load happens between component registration and the
-    /// project's own `init`.
-    pub startup_scene: Option<String>,
 
     /// The settings' `engine.scope_profiling:` table: the level scope
     /// profiling records for every zone, and the per-module targets applied
@@ -663,10 +649,6 @@ pub struct HostConfig {
     /// the project runs in.
     pub project_editor: Option<ExtensionConfig>,
 
-    /// The editor's project layer, from the settings' `editor:` entry.
-    /// Filled in every posture; only an editor host reads it.
-    pub editor: EditorSettings,
-
     /// The project's settings as resolved: its modules, the values in effect
     /// and where each came from.
     pub settings: ProjectSettings,
@@ -677,21 +659,8 @@ pub struct HostConfig {
     pub wrappers: Vec<WrapperTarget>,
 }
 
-/// The `assets:` section of `project_settings.yaml`.
-///
-/// Every key defaults to off, so a project without the section imports nothing
-/// at startup.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ProjectAssetSettings {
-    /// Import every source under `res` whose extension a registered asset
-    /// type imports, right after the project starts, and write the metadata
-    /// file of each that has none. Development host only.
-    pub scan_on_start: bool,
-}
-
 impl HostConfig {
-    /// Assemble the host configuration from the environment and the project's
+    /// Assembles the host configuration from the environment and the project's
     /// own settings file.
     ///
     /// `PROJECT_PATH` selects the project, and the project's own
@@ -725,8 +694,8 @@ impl HostConfig {
     }
 
     /// The configuration of either posture; `load_editor_crates` selects the
-    /// editor one and `editor_frontend` names this host's editor frontend for
-    /// the editor-crate tag convention (`resolve_editor_crates`).
+    /// editor one and `editor_frontend` names this host's editor frontend. That
+    /// name decides which tagged editor crates load (`resolve_editor_crates`).
     ///
     /// # Errors
     ///
@@ -736,19 +705,28 @@ impl HostConfig {
         editor_frontend: &str,
     ) -> Result<Self, ConfigError> {
         // Step 1: Resolve the project from the PROJECT_PATH environment
-        // variable; there is no other source for it.
+        // variable; there is no other source for it. A directory that does
+        // not exist is reported as that, before its settings file is looked
+        // for.
         let project_path = required_environment(PROJECT_PATH_ENVIRONMENT_VARIABLE)?;
-        let project = ProjectModuleConfig::from_path(&project_path)?;
+        let workspace_root = engine_workspace_root()?;
+        let project_root = workspace_root.join(&project_path);
+        if !project_root.is_dir() {
+            return Err(ConfigError::ProjectDirectoryMissing { path: project_path });
+        }
 
         // Step 2: Read the project's settings. The file is the only source of
         // the module list and of the required `name` / `build_binary_name`, so
         // a missing file is a configuration error reported as such, not
-        // masked as a missing field.
-        let workspace_root = engine_workspace_root()?;
-        let project_root = workspace_root.join(&project_path);
+        // masked as a missing field. The settings are read before the project
+        // module, because `host.csharp_profile` says which configuration a C#
+        // project is built and loaded in.
         let project_directory = resolved_project_directory(&workspace_root, &project_path);
         let settings_path = project_root.join(PROJECT_SETTINGS_FILE);
         let settings = ProjectSettings::read(&project_root)?;
+        let csharp_configuration =
+            csharp_build_configuration(settings.csharp_profile(), &settings_path)?;
+        let mut project = ProjectModuleConfig::from_path(&project_path, csharp_configuration)?;
 
         // Step 3: Resolve the required project name and binary name. The name
         // is the window title. The build binary name is the artifact file base
@@ -795,27 +773,42 @@ impl HostConfig {
                 "the editor ignores the project's renderer setting and follows the enabled modules"
             );
         }
-        let renderer = Self::resolve_renderer(
+        // A renderer names the data crate it draws with in its own manifest, so
+        // a project lists the renderer and gets the crate with it. Listing the
+        // crate too stays legal and changes nothing.
+        let enabled_module_names = Self::effective_enabled_modules(
             renderer_setting,
             &settings.enabled_modules,
+            &settings.disabled_modules,
             &extensions_root,
         )?;
+        let renderer =
+            Self::resolve_renderer(renderer_setting, &enabled_module_names, &extensions_root)?;
         if load_editor_crates && renderer.is_none() {
             return Err(ConfigError::EditorRendererRequired {
                 name: EDITOR_RENDERER.to_string(),
-                data_crate: EDITOR_RENDERER_DATA.to_string(),
             });
         }
-        let module_names = Self::module_names_with_renderer_data(
+        let module_names_with_data_crate = Self::module_names_with_renderer_data(
             renderer
                 .as_ref()
                 .map(|selection| selection.data_crate.as_str()),
-            &settings.enabled_modules,
+            &enabled_module_names,
         );
+        // A C# build compiles the mirrors of exactly these modules, so it is
+        // told the effective set: the props cannot see a renderer's data crate
+        // in the settings file, because the pairing lives in the manifest. The
+        // names are `|`-separated: MSBuild reads `;` in a `-p:` value as the
+        // start of another property.
+        if matches!(&project.backend, ProjectModuleBackend::CSharp(_)) {
+            project
+                .build_command
+                .push(format!("-p:PillModules={}", enabled_module_names.join("|")));
+        }
         // The renderer itself is loaded only by a windowed host, through the
         // renderer module; a headless host builds its wrapper and loads
         // nothing. Its data crate stays in the list, first.
-        let module_names: Vec<String> = module_names
+        let loadable_module_names: Vec<String> = module_names_with_data_crate
             .into_iter()
             .filter(|name| {
                 renderer
@@ -823,7 +816,7 @@ impl HostConfig {
                     .is_none_or(|selection| name != &selection.renderer)
             })
             .collect();
-        let mut extensions = Self::resolve_extensions(&module_names, &extensions_root)?;
+        let mut extensions = Self::resolve_extensions(&loadable_module_names, &extensions_root)?;
         let mut first_load_optional: Vec<String> = Vec::new();
         // An editor host also loads the editor crates, after every runtime
         // crate, so each finds its extension already registered.
@@ -848,14 +841,14 @@ impl HostConfig {
                 editor_frontend,
             )?;
             // The editor-only modules may fail their first load without
-            // taking the editor down; the embedder surfaces the errors and
+            // taking the editor down. The embedder shows the errors and
             // offers a retry.
             first_load_optional = editor_only_crate_names;
             first_load_optional.extend(editor_modules.iter().map(|module| module.name.clone()));
             extensions.extend(editor_modules);
         }
 
-        // Step 4: Resolve the project's own editor crate, when it has one.
+        // Step 5: Resolve the project's own editor crate, when it has one.
         // It is not an extension: it lives beside the project's manifest, loads
         // after the project and reloads with it, so the game postures never
         // see it and a project without one is the ordinary case.
@@ -875,11 +868,13 @@ impl HostConfig {
             &workspace_root,
             project_editor
                 .as_ref()
-                .map(|configuration| workspace_root.join(&configuration.wrapper_directory))
+                .map(|editor_configuration| {
+                    workspace_root.join(&editor_configuration.wrapper_directory)
+                })
                 .as_deref(),
         );
 
-        // Step 5: Write every loaded crate's wrapper into the `generated/`
+        // Step 6: Write every loaded crate's wrapper into the `generated/`
         // folder beside it (its extension folder's, or the editor folder's)
         // before the first build, and clear wrappers for crates this project
         // no longer loads. The renderer module gets one too, with its renderer
@@ -887,8 +882,13 @@ impl HostConfig {
         let mut kept_wrappers: Vec<PathBuf> = Vec::new();
         let mut wrappers: Vec<WrapperTarget> = Vec::new();
         for extension in &extensions {
-            let options = settings.build_options(&extension.name);
-            materialize_host_module_wrapper(&workspace_root, extension, false, &options)?;
+            let module_build_options = settings.build_options(&extension.name);
+            materialize_host_module_wrapper(
+                &workspace_root,
+                extension,
+                false,
+                &module_build_options,
+            )?;
             kept_wrappers.push(workspace_root.join(&extension.wrapper_directory));
             wrappers.push(WrapperTarget {
                 extension: extension.clone(),
@@ -904,8 +904,13 @@ impl HostConfig {
                     name: renderer_name.to_string(),
                 })?;
             let renderer_module = ExtensionConfig::workspace_member(&renderer_location);
-            let options = settings.build_options(renderer_name);
-            materialize_host_module_wrapper(&workspace_root, &renderer_module, true, &options)?;
+            let renderer_build_options = settings.build_options(renderer_name);
+            materialize_host_module_wrapper(
+                &workspace_root,
+                &renderer_module,
+                true,
+                &renderer_build_options,
+            )?;
             kept_wrappers.push(workspace_root.join(&renderer_module.wrapper_directory));
             wrappers.push(WrapperTarget {
                 extension: renderer_module,
@@ -914,10 +919,8 @@ impl HostConfig {
         }
         prune_stale_host_module_wrappers(&workspace_root, &kept_wrappers);
 
-        let logging = settings.logging().validate(&settings_path)?;
-        let startup_scene = Self::validate_startup_scene(settings.startup_scene(), &settings_path)?;
         let scope_profiling = settings.scope_profiling().validate(&settings_path)?;
-        let editor = settings.editor();
+
         Ok(Self {
             name: project_name,
             project_directory: Some(project_directory),
@@ -932,16 +935,9 @@ impl HostConfig {
             renderer_data: renderer
                 .as_ref()
                 .map(|selection| selection.data_crate.clone()),
-            assets: ProjectAssetSettings {
-                scan_on_start: settings.scan_assets_on_start(),
-            },
-            logging,
-            shipping_debug_draw: settings.shipping_debug_draw(),
-            startup_scene,
             scope_profiling,
             asset_directory: Some(project_root.join(PROJECT_ASSET_DIRECTORY)),
             project_editor,
-            editor,
             settings,
             wrappers,
         })
@@ -957,41 +953,39 @@ impl HostConfig {
     /// Returns [`ConfigError::InvalidStartupScene`] naming the settings file
     /// and the reason when the value is absolute, climbs out of the asset
     /// directory, or does not name a `.scene` file.
-    fn validate_startup_scene(
+    pub(crate) fn validate_startup_scene(
         setting: Option<&str>,
         settings_path: &Path,
     ) -> Result<Option<String>, ConfigError> {
         let Some(configured_path) = setting else {
             return Ok(None);
         };
-        let path = configured_path.trim();
-        if path.is_empty() {
+        let scene_path = configured_path.trim();
+        if scene_path.is_empty() {
             return Ok(None);
         }
-        let invalid_startup_scene = |details: &str| ConfigError::InvalidStartupScene {
+        let startup_scene_error = |details: &str| ConfigError::InvalidStartupScene {
             path: settings_path.display().to_string(),
             details: details.to_string(),
         };
-        if !path.to_ascii_lowercase().ends_with(".scene") {
-            return Err(invalid_startup_scene("it does not name a .scene file"));
+        if !scene_path.to_ascii_lowercase().ends_with(".scene") {
+            return Err(startup_scene_error("it does not name a .scene file"));
         }
-        if path.starts_with('/') || path.starts_with('\\') || path.contains(':') {
-            return Err(invalid_startup_scene("it is not a relative path"));
+        if scene_path.starts_with('/') || scene_path.starts_with('\\') || scene_path.contains(':') {
+            return Err(startup_scene_error("it is not a relative path"));
         }
-        if path
+        if scene_path
             .split(['/', '\\'])
             .any(|component| component == ".." || component == ".")
         {
-            return Err(invalid_startup_scene(
-                "it climbs out of the asset directory",
-            ));
+            return Err(startup_scene_error("it climbs out of the asset directory"));
         }
-        if pill_engine::asset_metadata::checked_relative(path).is_err() {
-            return Err(invalid_startup_scene(
+        if pill_engine::asset_metadata::checked_relative(scene_path).is_err() {
+            return Err(startup_scene_error(
                 "it is not a plain path below the asset directory",
             ));
         }
-        Ok(Some(path.to_string()))
+        Ok(Some(scene_path.to_string()))
     }
 
     /// The `host.renderer` value a posture resolves: the editor ignores the
@@ -1007,33 +1001,35 @@ impl HostConfig {
         setting
     }
 
-    /// Resolve the project's renderer from its enabled modules, or from the
+    /// Resolves the project's renderer from its enabled modules, or from the
     /// `host.renderer` value when it names one.
     ///
     /// A renderer is an enabled module whose manifest names the data crate it
     /// draws with ([`RENDERER_DATA_TAG`]). One renderer is the answer; two is
     /// an error naming both; none means headless. A named renderer must be
-    /// listed and enabled, and its data crate must be too.
+    /// listed and enabled; its data crate need not be, because
+    /// [`Self::effective_enabled_modules`] adds it.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::InvalidExtensionName`] for a name that is not a
-    /// crate directory, [`ConfigError::ExtensionDirectoryMissing`] when a crate
-    /// has no folder, [`ConfigError::RendererDataTagMissing`] when the renderer
-    /// names no data crate, [`ConfigError::MultipleRenderers`] when the project
-    /// enables two, and [`ConfigError::RendererDataCrateNotEnabled`] when the
-    /// renderer's data crate is missing from the enabled list.
+    /// crate directory, [`ConfigError::RendererNotEnabled`] when the named
+    /// renderer is not in the enabled list,
+    /// [`ConfigError::ExtensionDirectoryMissing`] when a crate has no folder,
+    /// [`ConfigError::RendererDataTagMissing`] when the renderer
+    /// names no data crate, and [`ConfigError::MultipleRenderers`] when the
+    /// project enables two.
     fn resolve_renderer(
         setting: Option<&str>,
         enabled_modules: &[String],
         extensions_root: &Path,
     ) -> Result<Option<RendererSelection>, ConfigError> {
-        let requested = setting.map(str::trim).unwrap_or_default();
-        if requested == NO_RENDERER {
+        let requested_renderer = setting.map(str::trim).unwrap_or_default();
+        if requested_renderer == NO_RENDERER {
             return Ok(None);
         }
-        let enabled = |name: &str| enabled_modules.iter().any(|module| module == name);
-        let renderer_name = if requested.is_empty() {
+        let is_module_enabled = |name: &str| enabled_modules.iter().any(|module| module == name);
+        let renderer_name = if requested_renderer.is_empty() {
             let mut renderers: Vec<&str> = Vec::new();
             for module in enabled_modules {
                 let Some(location) = find_extension_crate(extensions_root, module) else {
@@ -1059,40 +1055,92 @@ impl HostConfig {
                 }
             }
         } else {
-            if !is_valid_module_directory_name(requested) {
+            if !is_valid_module_directory_name(requested_renderer) {
                 return Err(ConfigError::InvalidExtensionName {
-                    name: requested.to_string(),
+                    name: requested_renderer.to_string(),
                 });
             }
-            if !enabled(requested) {
+            if !is_module_enabled(requested_renderer) {
                 return Err(ConfigError::RendererNotEnabled {
-                    name: requested.to_string(),
+                    name: requested_renderer.to_string(),
                 });
             }
-            requested
+            requested_renderer
         };
-        let Some(location) = find_extension_crate(extensions_root, renderer_name) else {
+        let Some(renderer_location) = find_extension_crate(extensions_root, renderer_name) else {
             return Err(ConfigError::ExtensionDirectoryMissing {
                 name: renderer_name.to_string(),
             });
         };
         let data_crate = declared_pill_tag(
-            &location.directory_under(extensions_root),
+            &renderer_location.directory_under(extensions_root),
             RENDERER_DATA_TAG,
         )
         .ok_or_else(|| ConfigError::RendererDataTagMissing {
             name: renderer_name.to_string(),
         })?;
-        if !enabled(&data_crate) {
-            return Err(ConfigError::RendererDataCrateNotEnabled {
-                name: renderer_name.to_string(),
-                data_crate,
-            });
-        }
         Ok(Some(RendererSelection {
             renderer: renderer_name.to_string(),
             data_crate,
         }))
+    }
+
+    /// The modules a run actually loads: the ones the project lists, plus the
+    /// data crate each listed module declares in its own manifest.
+    ///
+    /// A renderer names the crate it draws with ([`RENDERER_DATA_TAG`]), so a
+    /// project lists the renderer and gets that crate with it. Listing the
+    /// crate too stays legal: it is already in the list and is not added twice.
+    /// `host.renderer: none` adds nothing, because a run that draws with no
+    /// renderer has no use for one.
+    ///
+    /// A name that no extension folder holds is left for
+    /// [`Self::resolve_extensions`] to refuse with its own error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::RendererDataCrateDisabled`] when a listed module
+    /// draws with a crate the project turns off.
+    fn effective_enabled_modules(
+        renderer_setting: Option<&str>,
+        enabled_modules: &[String],
+        disabled_modules: &[String],
+        extensions_root: &Path,
+    ) -> Result<Vec<String>, ConfigError> {
+        if renderer_setting.map(str::trim) == Some(NO_RENDERER) {
+            return Ok(enabled_modules.to_vec());
+        }
+        let mut effective_modules = enabled_modules.to_vec();
+        for module_name in enabled_modules {
+            let Some(location) = find_extension_crate(extensions_root, module_name) else {
+                continue;
+            };
+            let Some(data_crate) = declared_pill_tag(
+                &location.directory_under(extensions_root),
+                RENDERER_DATA_TAG,
+            ) else {
+                continue;
+            };
+            if data_crate == module_name.trim() {
+                continue;
+            }
+            if disabled_modules
+                .iter()
+                .any(|disabled_name| disabled_name.trim() == data_crate)
+            {
+                return Err(ConfigError::RendererDataCrateDisabled {
+                    name: module_name.clone(),
+                    data_crate,
+                });
+            }
+            if !effective_modules
+                .iter()
+                .any(|name| name.trim() == data_crate)
+            {
+                effective_modules.push(data_crate);
+            }
+        }
+        Ok(effective_modules)
     }
 
     /// The module load order: the renderer's data crate first, when a renderer
@@ -1121,12 +1169,12 @@ impl HostConfig {
     /// under `extensions/`.
     ///
     /// Split from [`Self::from_environment`] so the validation is testable
-    /// without changing the process's working directory; no test in this crate
+    /// without changing the process's working directory. No test in this crate
     /// does that, and it would race the parallel test threads. The checks run
     /// in the order their errors matter: a name that is not a crate directory
-    /// is refused before anything is derived from it, a repeat is refused
-    /// before a second copy of the module could load, and a folder holding the
-    /// crate is required before the module is configured at all.
+    /// is refused before anything is derived from it, a repeated name before a
+    /// second copy of the module could load, and a missing folder before the
+    /// module is configured at all.
     ///
     /// # Errors
     ///
@@ -1176,11 +1224,11 @@ impl HostConfig {
     /// First the editor crate of each folder in `runtime_folders` that has one,
     /// in that order. A folder loads its editor crate once, after its runtime
     /// crates. Then every editor-only folder - a folder whose only crate is its
-    /// editor crate - in name order, loaded unconditionally. A folder without an
-    /// editor crate contributes nothing, silently. Bookkeeping folders (`_...`)
-    /// are never searched. The second half of the return names the editor-only
-    /// crates, which an editor host may load tolerantly
-    /// (`HostConfig::first_load_optional`).
+    /// editor crate - in name order, each loaded when its frontend tag allows.
+    /// A folder without an editor crate contributes nothing, silently.
+    /// Bookkeeping folders (`_...`) are never searched. The second half of the
+    /// return names the editor-only crates, which an editor host may load
+    /// without failing setup (`HostConfig::first_load_optional`).
     ///
     /// # Errors
     ///
@@ -1192,7 +1240,7 @@ impl HostConfig {
         editor_frontend: &str,
     ) -> Result<(Vec<ExtensionConfig>, Vec<String>), ConfigError> {
         let crate_locations = extension_crate_locations(extensions_root);
-        let editor_crate_in = |folder: &str| {
+        let find_editor_crate_in = |folder: &str| {
             crate_locations
                 .iter()
                 .find(|location| location.folder == folder && location.is_editor_crate)
@@ -1201,7 +1249,7 @@ impl HostConfig {
         // one loads under every editor frontend. The `pill_ui` tag is refused
         // rather than skipped: no host runs that frontend, so skipping the
         // crate would silently drop its editor part.
-        let loads_editor_crate =
+        let should_load_editor_crate =
             |editor_crate: &ExtensionCrateLocation| match declared_editor_frontend(
                 &editor_crate.directory_under(extensions_root),
             ) {
@@ -1215,10 +1263,10 @@ impl HostConfig {
             };
         let mut editor_crates: Vec<&ExtensionCrateLocation> = Vec::new();
         for folder in runtime_folders {
-            let Some(editor_crate) = editor_crate_in(folder) else {
+            let Some(editor_crate) = find_editor_crate_in(folder) else {
                 continue;
             };
-            if !editor_crates.contains(&editor_crate) && loads_editor_crate(editor_crate)? {
+            if !editor_crates.contains(&editor_crate) && should_load_editor_crate(editor_crate)? {
                 editor_crates.push(editor_crate);
             }
         }
@@ -1231,7 +1279,7 @@ impl HostConfig {
             if editor_crates.contains(&editor_crate) {
                 continue;
             }
-            if !loads_editor_crate(editor_crate)? {
+            if !should_load_editor_crate(editor_crate)? {
                 continue;
             }
             let holds_runtime_crate = crate_locations.iter().any(|location| {
@@ -1253,7 +1301,7 @@ impl HostConfig {
     /// loads, in directory name order.
     ///
     /// An editor module is a crate directly under `editor_root` whose manifest
-    /// tags an editor frontend; an untagged crate there (an executable, the
+    /// tags an editor frontend. An untagged crate there (an executable, the
     /// shared core) is not a module, and a crate tagged for another frontend
     /// loads only under that one. The `generated/` folder holds the wrappers
     /// and is never searched.
@@ -1316,14 +1364,9 @@ impl From<ProjectModuleConfig> for HostConfig {
             first_load_optional: Vec::new(),
             renderer: None,
             renderer_data: None,
-            assets: ProjectAssetSettings::default(),
-            logging: pill_player::LoggingSettings::default(),
-            shipping_debug_draw: false,
-            startup_scene: None,
             scope_profiling: None,
             asset_directory: None,
             project_editor: None,
-            editor: EditorSettings::default(),
             settings: ProjectSettings::default(),
             wrappers: Vec::new(),
         }
@@ -1355,34 +1398,22 @@ impl ProjectModuleConfig {
         Ok(())
     }
 
-    /// Assemble the module configuration from the single `PROJECT_PATH` variable.
+    /// Assembles the module configuration from an explicit workspace-relative
+    /// project path.
     ///
     /// The backend comes from the directory contents (`Cargo.toml` selects the
     /// native Rust backend, a `*.csproj` the managed C# one), and every path,
     /// command and assembly name is derived from the project manifest.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ConfigError`] when the variable is missing, the directory
-    /// cannot be inspected, no supported manifest exists, or a manifest field
-    /// cannot be read.
-    pub fn from_environment() -> Result<Self, ConfigError> {
-        let project_path = required_environment(PROJECT_PATH_ENVIRONMENT_VARIABLE)?;
-        Self::from_path(&project_path)
-    }
-
-    /// Assembles the module configuration from an explicit workspace-relative
-    /// project path.
-    ///
-    /// Backend detection and path derivation are shared with
-    /// [`Self::from_environment`]. [`HostConfig::from_environment`] uses this
-    /// entry point to apply the `PROJECT_PATH` value.
+    /// `csharp_configuration` is the MSBuild configuration a C# project is
+    /// built in, from [`csharp_build_configuration`]; a Rust project ignores
+    /// it. [`HostConfig::from_environment`] uses this entry point to apply the
+    /// `PROJECT_PATH` value.
     ///
     /// # Errors
     ///
     /// Returns a [`ConfigError`] when the directory cannot be inspected, no
     /// supported manifest exists, or a manifest field cannot be read.
-    fn from_path(project_path: &str) -> Result<Self, ConfigError> {
+    fn from_path(project_path: &str, csharp_configuration: &str) -> Result<Self, ConfigError> {
         // Step 1: Resolve the directory against the engine workspace root, not
         // the working directory. A launcher that sets its own working directory
         // (`dx serve` runs the editor from `pill_editor/`) would otherwise
@@ -1402,10 +1433,10 @@ impl ProjectModuleConfig {
             return Self::native_from_manifest(&workspace_root, project_path, &cargo_manifest);
         }
         let csproj_manifest = find_csproj_manifest(&project_root)?;
-        Self::csharp_from_manifest(project_path, &csproj_manifest)
+        Self::csharp_from_manifest(project_path, &csproj_manifest, csharp_configuration)
     }
 
-    /// Derive a native shared-library configuration from a `Cargo.toml`.
+    /// Derives a native shared-library configuration from a `Cargo.toml`.
     ///
     /// # Errors
     ///
@@ -1419,20 +1450,20 @@ impl ProjectModuleConfig {
         manifest_path: &Path,
     ) -> Result<Self, ConfigError> {
         // Step 1: Read the manifest to discover the package and library names.
-        let manifest = std::fs::read_to_string(manifest_path).map_err(|source| {
+        let manifest_text = std::fs::read_to_string(manifest_path).map_err(|source| {
             ConfigError::ProjectManifestReadFailed {
                 path: manifest_path.display().to_string(),
                 source,
             }
         })?;
         let package_name =
-            manifest_string_value(&manifest, "package", "name").ok_or_else(|| {
+            manifest_string_value(&manifest_text, "package", "name").ok_or_else(|| {
                 ConfigError::ProjectPackageNameMissing {
                     path: manifest_path.display().to_string(),
                 }
             })?;
-        let library_name =
-            manifest_string_value(&manifest, "lib", "name").unwrap_or_else(|| package_name.clone());
+        let library_name = manifest_string_value(&manifest_text, "lib", "name")
+            .unwrap_or_else(|| package_name.clone());
 
         // Step 2: Write a workspace member for the project so it compiles
         // against the engine workspace (one Cargo.lock, one target directory,
@@ -1447,10 +1478,10 @@ impl ProjectModuleConfig {
         // location. Sources are watched in place at the real project path,
         // while the built artifact appears in the workspace target directory.
         let watch_directory = format!("{project_path}/src");
-        // The artifact goes into the private build tree host-spawned builds
-        // write into (see [`module_build_artifact_directory`]), never into the
-        // shared `target/<profile>` that holds the engine dylibs the host
-        // binary maps.
+        // The artifact goes into the private build tree that host-spawned
+        // builds write into (see [`module_build_artifact_directory`]). It never
+        // goes into the shared `target/<profile>`, which holds the engine
+        // dylibs the host binary maps.
         let output_subdirectory = module_build_artifact_directory();
 
         // Step 4: Build the Cargo command. The project is a workspace member,
@@ -1463,8 +1494,8 @@ impl ProjectModuleConfig {
         // The command selects the generated member, not the project package it
         // was copied from. The two are distinct packages so a shipping binary
         // can link the project directly without colliding with this one. The
-        // mirrored engine features - the package-qualified hot-patch feature
-        // among them - are applied by [`host_cargo_command`].
+        // mirrored engine features - the package-qualified `development`
+        // feature among them - are applied by [`host_cargo_command`].
         let build_command =
             host_cargo_command(&[format!("{HOST_PROJECT_MEMBER_PREFIX}{package_name}")]);
 
@@ -1481,16 +1512,19 @@ impl ProjectModuleConfig {
         })
     }
 
-    /// Derive a managed C# configuration from a `.csproj` manifest.
+    /// Derives a managed C# configuration from a `.csproj` manifest, built in
+    /// the MSBuild configuration `build_configuration` (`Debug` or `Release`).
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError::ProjectManifestMissing`] when the file name has
-    /// no stem, [`ConfigError::InvalidEnvironmentVariable`] when the selected
-    /// configuration is not one of [`CSHARP_CONFIGURATIONS`], and
-    /// [`ConfigError::EngineWorkspaceRootUndetermined`] when the workspace
-    /// root cannot be derived.
-    fn csharp_from_manifest(project_path: &str, csproj_path: &Path) -> Result<Self, ConfigError> {
+    /// no stem, and [`ConfigError::EngineWorkspaceRootUndetermined`] when the
+    /// workspace root cannot be derived.
+    fn csharp_from_manifest(
+        project_path: &str,
+        csproj_path: &Path,
+        build_configuration: &str,
+    ) -> Result<Self, ConfigError> {
         // Step 1: The assembly name follows the project file name.
         let project_assembly_name = csproj_path
             .file_stem()
@@ -1503,7 +1537,6 @@ impl ProjectModuleConfig {
         // Step 2: Derive the source watch directory, build command, and output.
         // The runtime and the project share one configuration because the
         // project build is what builds the runtime, as its project reference.
-        let build_configuration = csharp_build_configuration()?;
         let watch_directory = format!("{project_path}/src");
         let project_output_subdirectory =
             format!("{project_path}/bin/{build_configuration}/{CSHARP_TARGET_FRAMEWORK}");
@@ -1554,11 +1587,11 @@ impl ProjectModuleConfig {
 /// every other profile's directory is its own name. This is the only place
 /// the two vocabularies are reconciled.
 ///
-/// Module builds must use the host's profile. A host and a module compiled
-/// with different profiles resolve different crate-metadata hashes, so the
-/// module's exports do not match what the host looks up, and `LoadLibrary`
-/// fails with "The specified procedure could not be found" without naming
-/// anything useful.
+/// Module builds must use the host's profile. A host and a module built with
+/// different profiles resolve different crate-metadata hashes, so the module's
+/// exports do not match what the host looks up. `LoadLibrary` then fails with
+/// "The specified procedure could not be found" and does not say which crate
+/// disagreed.
 pub(crate) fn host_profile_name() -> &'static str {
     profile_name_for_directory(HOST_PROFILE_DIRECTORY)
 }
@@ -1573,7 +1606,7 @@ pub(crate) fn host_target_triple() -> Option<&'static str> {
     }
 }
 
-/// Map a cargo profile *directory* to the profile *name* that produces it.
+/// Maps a cargo profile *directory* to the profile *name* that produces it.
 ///
 /// Split out from [`host_profile_name`] so the mapping is testable without
 /// rebuilding the host under every profile.
@@ -1621,23 +1654,25 @@ pub(crate) fn running_under_dioxus_cli() -> bool {
     env::var_os(DIOXUS_CLI_ENABLED_ENVIRONMENT).is_some()
 }
 
-/// Canonicalize a path without the Windows `\\?\` verbatim prefix.
+/// Turns a path into a full real path without the Windows `\\?\` verbatim prefix.
 ///
 /// `std::fs::canonicalize` returns `\\?\C:\...` on Windows; dx canonicalizes
 /// its own executable with `dunce` (which strips the prefix), and the two
 /// strings must be byte-identical or cargo's metadata hash will not agree.
 fn canonicalize_plain(path: &Path) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(path).ok()?;
-    let text = canonical.to_string_lossy();
-    let plain_text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let canonical_text = canonical.to_string_lossy();
+    let plain_text = canonical_text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canonical_text);
     Some(PathBuf::from(plain_text))
 }
 
 /// The project directory a start reports: the path joined onto the workspace
-/// root, canonicalized when it exists so `..` segments and symlinks do not
-/// reach the log.
+/// root, turned into a full real path when it exists, so `..` segments and
+/// symlinks do not reach the log.
 ///
-/// A directory that does not resolve keeps the joined path, which is still
+/// A directory that does not resolve keeps the joined path. That path is still
 /// absolute because the workspace root is.
 fn resolved_project_directory(workspace_root: &Path, project_path: &str) -> PathBuf {
     let joined = workspace_root.join(project_path);
@@ -1691,26 +1726,26 @@ fn dioxus_wrapper_args_directory() -> PathBuf {
 
 /// Environment every host-spawned cargo build needs, on top of the host's own.
 ///
-/// Both entries keep the spawned build's crate-metadata universe
-/// byte-identical to the running host binary. `RUSTFLAGS` is cleared for LTO
-/// profiles, where the workspace's `-C prefer-dynamic` cannot survive (rustc
-/// rejects the pairing), and as the fail-safe described below. It is the only
-/// lever, because cargo MERGES `build.rustflags` arrays, so an explicit empty
-/// `RUSTFLAGS` wins. Under the dioxus CLI the build also copies dx's
-/// `RUSTC_WORKSPACE_WRAPPER`: dx wraps every member's rustc invocation through
-/// its own binary, cargo folds that path into the member crates'
-/// `-C metadata`, and registry crates are unaffected. dx intercepts
-/// linker-driver invocations only, and host builds link through `link.exe`, so
-/// member compiles are passed through to the real `rustc`.
+/// The entries keep the spawned build's crate metadata byte-identical to the
+/// running host binary. `RUSTFLAGS` is cleared for LTO profiles, where the
+/// workspace's `-C prefer-dynamic` cannot survive (rustc rejects the pairing),
+/// and as the fail-safe below. It is the only lever, because cargo MERGES
+/// `build.rustflags` arrays, so an explicit empty `RUSTFLAGS` wins.
+///
+/// Under the dioxus CLI the build also copies dx's `RUSTC_WORKSPACE_WRAPPER`:
+/// dx wraps every member's rustc invocation through its own binary, cargo folds
+/// that path into the member crates' `-C metadata`, and registry crates are
+/// unaffected. dx intercepts linker-driver invocations only, and host builds
+/// link through `link.exe`, so member compiles reach the real `rustc`.
 ///
 /// Fail-safe: under dx with an unresolvable wrapper path, `prefer-dynamic` is
-/// dropped too and modules stay static. A static module loads regardless of
-/// the wrapper hash, where a dynamic one fails with os error 127.
+/// dropped too and modules stay static. A static module loads whatever the
+/// wrapper hash is, where a dynamic one fails with os error 127.
 pub(crate) fn spawned_build_environment() -> Vec<(String, String)> {
     let mut environment = Vec::new();
-    let under_dioxus = running_under_dioxus_cli();
-    let wrapper_mirrored = under_dioxus && dioxus_executable_path().is_some();
-    if profile_uses_lto(host_profile_name()) || (under_dioxus && !wrapper_mirrored) {
+    let is_under_dioxus_cli = running_under_dioxus_cli();
+    let wrapper_mirrored = is_under_dioxus_cli && dioxus_executable_path().is_some();
+    if profile_uses_lto(host_profile_name()) || (is_under_dioxus_cli && !wrapper_mirrored) {
         environment.push(("RUSTFLAGS".to_string(), String::new()));
     }
     if wrapper_mirrored {
@@ -1742,9 +1777,9 @@ pub(crate) fn host_target_directory() -> String {
 }
 
 /// Profile subdirectory inside [`MODULE_BUILD_TARGET_DIRECTORY`] where cargo
-/// writes a host-spawned build's artifacts (`target/hot/build/debug` for a
-/// native dev host, `target/hot/build/x86_64-pc-windows-msvc/desktop-dev`
-/// under the dioxus CLI, which builds with an explicit `--target`).
+/// writes a host-spawned build's artifacts: `target/hot/build/debug` for a
+/// native dev host, and `target/hot/build/x86_64-pc-windows-msvc/desktop-dev`
+/// under the dioxus CLI, which builds with an explicit `--target`.
 pub(crate) fn module_build_artifact_directory() -> String {
     match host_target_triple() {
         Some(triple) => {
@@ -1754,14 +1789,16 @@ pub(crate) fn module_build_artifact_directory() -> String {
     }
 }
 
-/// Read a required configuration variable or report it as missing.
+/// Reads a required configuration variable or reports it as missing.
 ///
 /// # Errors
 ///
 /// Returns [`ConfigError::MissingEnvironmentVariable`] when the variable is
 /// absent, so callers can fix the launch environment in one step.
-fn required_environment(variable: &'static str) -> Result<String, ConfigError> {
-    env::var(variable).map_err(|_| ConfigError::MissingEnvironmentVariable { variable })
+fn required_environment(environment_variable: &'static str) -> Result<String, ConfigError> {
+    env::var(environment_variable).map_err(|_| ConfigError::MissingEnvironmentVariable {
+        variable: environment_variable,
+    })
 }
 
 /// Whether host-driven cargo builds should emit a timing report.
@@ -1785,7 +1822,7 @@ pub(crate) fn cargo_timings_enabled() -> bool {
 /// mismatched crate-metadata hashes.
 ///
 /// The engine core's symbol names hash its features. A module built without
-/// `hot_patch` imports names `pill_engine_core.dll` does not export, and its
+/// `development` imports names `pill_engine_core.dll` does not export, and its
 /// own `register_system` creates no dispatch slot, so every patch is refused
 /// with "no hot-patchable system registered". The feature is package-qualified
 /// because one invocation may select several packages. The host's other engine
@@ -1807,30 +1844,33 @@ pub(crate) fn host_cargo_command(packages: &[String]) -> Vec<String> {
     command
 }
 
-/// MSBuild configuration the managed project is built in, from
-/// [`CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE`]; `Release` when it is unset.
+/// The MSBuild configuration a `host.csharp_profile` value builds.
 ///
-/// The value is matched without regard to case but returned in MSBuild's own
-/// spelling, because the result also names the output directory the host loads
-/// from.
+/// The value is matched without regard to case. The result is in MSBuild's own
+/// spelling, because it also names the output directory the host loads from.
+/// An empty value means the default, `debug`.
 ///
 /// # Errors
 ///
-/// Returns [`ConfigError::InvalidEnvironmentVariable`] for any other value,
-/// rather than falling back. A mistyped `Debug` that silently built `Release`
-/// would leave the debugger showing optimized-away local variables with no
+/// Returns [`ConfigError::InvalidCSharpProfile`] naming `settings_path` for any
+/// other value, rather than falling back. A mistyped `release` that silently
+/// built `Debug` would leave a measurement running unoptimized code with no
 /// hint why.
-fn csharp_build_configuration() -> Result<&'static str, ConfigError> {
-    let Ok(requested_configuration) = env::var(CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE) else {
-        return Ok(CSHARP_CONFIGURATIONS[0]);
-    };
-    CSHARP_CONFIGURATIONS
+fn csharp_build_configuration(
+    profile: &str,
+    settings_path: &Path,
+) -> Result<&'static str, ConfigError> {
+    let requested_profile = profile.trim();
+    if requested_profile.is_empty() {
+        return Ok(CSHARP_PROFILES[0].1);
+    }
+    CSHARP_PROFILES
         .into_iter()
-        .find(|configuration| configuration.eq_ignore_ascii_case(requested_configuration.trim()))
-        .ok_or(ConfigError::InvalidEnvironmentVariable {
-            variable: CSHARP_CONFIGURATION_ENVIRONMENT_VARIABLE,
-            value: requested_configuration,
-            expected: "Release or Debug",
+        .find(|(name, _)| name.eq_ignore_ascii_case(requested_profile))
+        .map(|(_, configuration)| configuration)
+        .ok_or_else(|| ConfigError::InvalidCSharpProfile {
+            path: settings_path.display().to_string(),
+            profile: requested_profile.to_string(),
         })
 }
 
@@ -1848,7 +1888,7 @@ fn csharp_build_configuration() -> Result<&'static str, ConfigError> {
 /// Returns [`ConfigError::EngineWorkspaceRootUndetermined`] when the manifest
 /// directory has no parent.
 pub(crate) fn engine_workspace_root() -> Result<PathBuf, ConfigError> {
-    // Two levels up, because this crate sits one directory below the root it
+    // Two levels up, because this crate sits two directories below the root it
     // is looking for: `hosting/pill_development_host` -> `hosting` -> the workspace root.
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -1875,9 +1915,9 @@ fn find_csproj_manifest(project_root: &Path) -> Result<PathBuf, ConfigError> {
         let entry = entry.map_err(|_| ConfigError::ProjectDirectoryMissing {
             path: project_root.display().to_string(),
         })?;
-        let path = entry.path();
-        if path.extension() == Some(OsStr::new("csproj")) {
-            return Ok(path);
+        let entry_path = entry.path();
+        if entry_path.extension() == Some(OsStr::new("csproj")) {
+            return Ok(entry_path);
         }
     }
     Err(ConfigError::ProjectManifestMissing {
@@ -1892,8 +1932,8 @@ fn find_csproj_manifest(project_root: &Path) -> Result<PathBuf, ConfigError> {
 /// therefore answers `None`, exactly like a missing key. The same manifest is
 /// parsed again, with the error reported, when the workspace member is
 /// written.
-fn manifest_string_value(manifest: &str, section: &str, key: &str) -> Option<String> {
-    let document = manifest.parse::<DocumentMut>().ok()?;
+fn manifest_string_value(manifest_text: &str, section: &str, key: &str) -> Option<String> {
+    let document = manifest_text.parse::<DocumentMut>().ok()?;
     document
         .get(section)?
         .as_table()?
@@ -1921,10 +1961,10 @@ pub(crate) fn project_depends_on_crate(
     let Some(manifest_path) = &project.manifest_path else {
         return false;
     };
-    let Ok(manifest) = std::fs::read_to_string(workspace_root.join(manifest_path)) else {
+    let Ok(manifest_text) = std::fs::read_to_string(workspace_root.join(manifest_path)) else {
         return false;
     };
-    manifest_depends_on_crate(&manifest, crate_name)
+    manifest_depends_on_crate(&manifest_text, crate_name)
 }
 
 /// Whether a `Cargo.toml` declares a dependency on `crate_name`.
@@ -1932,8 +1972,8 @@ pub(crate) fn project_depends_on_crate(
 /// Reads the document rather than scanning lines: a dependency may be an
 /// inline table, a sub-table, renamed through `package = "..."`, or declared
 /// under a target-specific table.
-fn manifest_depends_on_crate(manifest: &str, crate_name: &str) -> bool {
-    let Ok(document) = manifest.parse::<DocumentMut>() else {
+fn manifest_depends_on_crate(manifest_text: &str, crate_name: &str) -> bool {
+    let Ok(document) = manifest_text.parse::<DocumentMut>() else {
         return false;
     };
     linking_dependency_tables(&document)
@@ -1989,7 +2029,7 @@ fn declares_dependency(table: &Table, crate_name: &str) -> bool {
 ///
 /// A module compiles the crates it depends on by path into its own image, so a
 /// source save in one of them has to rebuild and reload the module too. The
-/// host watches a module's own `src`; this adds the libraries under it, which
+/// host watches a module's own `src`; this adds the libraries it links, which
 /// is what makes an edit in `pill_rendering_core` reach a running renderer.
 ///
 /// Only crates that ship inside `extensions/` are listed. The engine's own
@@ -1998,8 +2038,8 @@ fn declares_dependency(table: &Table, crate_name: &str) -> bool {
 ///
 /// The list is read from the manifest every time a module starts, so adding a
 /// path dependency needs no host change. `skip_packages` names crates the host
-/// already watches as modules of their own; their sources must not move a
-/// second module's edit counter.
+/// already watches as modules of their own, so their sources must not also
+/// trigger a reload of a second module.
 #[cfg(feature = "rendering")]
 pub(crate) fn linked_crate_source_directories(
     workspace_root: &Path,
@@ -2013,16 +2053,16 @@ pub(crate) fn linked_crate_source_directories(
     let Ok(workspace_root) = workspace_root.canonicalize() else {
         return Vec::new();
     };
-    let Ok(manifest) = std::fs::read_to_string(crate_path.join("Cargo.toml")) else {
+    let Ok(manifest_text) = std::fs::read_to_string(crate_path.join("Cargo.toml")) else {
         return Vec::new();
     };
-    let Ok(document) = manifest.parse::<DocumentMut>() else {
+    let Ok(document) = manifest_text.parse::<DocumentMut>() else {
         return Vec::new();
     };
-    let mut directories = Vec::new();
+    let mut linked_source_directories = Vec::new();
     for table in linking_dependency_tables(&document) {
         for (key, item) in table.iter() {
-            let Some((package, path)) = path_dependency(key, item) else {
+            let Some((package, dependency_path)) = path_dependency(key, item) else {
                 continue;
             };
             if skip_packages.contains(&package.as_str()) {
@@ -2030,7 +2070,7 @@ pub(crate) fn linked_crate_source_directories(
             }
             // The watch path is relative to the workspace root, so a module's
             // sources are named one way whatever the current directory is.
-            let Ok(linked_path) = crate_path.join(path).canonicalize() else {
+            let Ok(linked_path) = crate_path.join(dependency_path).canonicalize() else {
                 continue;
             };
             let Ok(relative_directory) = linked_path.strip_prefix(&workspace_root) else {
@@ -2042,14 +2082,17 @@ pub(crate) fn linked_crate_source_directories(
             if !relative_directory.starts_with(EXTENSION_DIRECTORY) {
                 continue;
             }
-            let sources = relative_directory.join("src");
-            if !workspace_root.join(&sources).is_dir() {
+            let sources_directory = relative_directory.join("src");
+            if !workspace_root.join(&sources_directory).is_dir() {
                 continue;
             }
-            directories.push((package, sources.to_string_lossy().replace('\\', "/")));
+            linked_source_directories.push((
+                package,
+                sources_directory.to_string_lossy().replace('\\', "/"),
+            ));
         }
     }
-    directories
+    linked_source_directories
 }
 
 /// The package name and path of a dependency entry that links a crate by path.
@@ -2057,8 +2100,8 @@ pub(crate) fn linked_crate_source_directories(
 /// A path dependency may be a table, an inline table, renamed through
 /// `package = "..."`, or a plain version string that links nothing.
 #[cfg(feature = "rendering")]
-fn path_dependency(key: &str, item: &Item) -> Option<(String, String)> {
-    let (package, path) = match item {
+fn path_dependency(dependency_key: &str, dependency_item: &Item) -> Option<(String, String)> {
+    let (package, dependency_path) = match dependency_item {
         Item::Value(Value::InlineTable(inline_table)) => (
             inline_table
                 .get("package")
@@ -2075,8 +2118,11 @@ fn path_dependency(key: &str, item: &Item) -> Option<(String, String)> {
         ),
         _ => return None,
     };
-    let path = path?;
-    Some((package.unwrap_or_else(|| key.to_string()), path.to_string()))
+    let dependency_path = dependency_path?;
+    Some((
+        package.unwrap_or_else(|| dependency_key.to_string()),
+        dependency_path.to_string(),
+    ))
 }
 
 /// Returns the theme path the project layer adds: the `editor.theme` value
@@ -2113,11 +2159,11 @@ fn is_valid_build_binary_name(build_binary_name: &str) -> bool {
 /// Whether `module_directory_name` is a usable extension folder name.
 ///
 /// The name becomes a path segment under `extensions/` and a cargo package
-/// selector, so it is checked more strictly than `build_binary_name`:
-/// a leading digit is refused (crate folders start with a letter), `-` is
-/// allowed because real crate folders use it, and every other character -
-/// path separators, spaces and dots - is rejected instead of being placed
-/// into a watch path.
+/// selector, so it is checked more strictly than `build_binary_name`. A
+/// leading digit is refused, because crate folders start with a letter. `-`
+/// is allowed, because real crate folders use it. Every other character -
+/// path separators, spaces and dots - is rejected rather than placed into a
+/// watch path.
 fn is_valid_module_directory_name(module_directory_name: &str) -> bool {
     let mut characters = module_directory_name.chars();
     let Some(first_character) = characters.next() else {
@@ -2181,7 +2227,7 @@ impl ExtensionCrateLocation {
 
     /// The extension folder's own name, without the group prefix [`Self::folder`]
     /// carries: `pill_renderer` for `rendering/pill_renderer`. This is the name
-    /// the folder spells for the crate it holds.
+    /// the folder gives the crate it holds.
     fn directory_name(&self) -> &str {
         self.folder
             .rsplit('/')
@@ -2211,7 +2257,7 @@ impl ExtensionCrateLocation {
 /// The names of the directories in `directory`, sorted, or an empty list when
 /// it cannot be read.
 fn sorted_directory_names(directory: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(directory)
+    let mut directory_names: Vec<String> = std::fs::read_dir(directory)
         .map(|entries| {
             entries
                 .flatten()
@@ -2220,8 +2266,8 @@ fn sorted_directory_names(directory: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    names.sort();
-    names
+    directory_names.sort();
+    directory_names
 }
 
 /// Every extension folder under `extensions_root`, as a `/`-separated path
@@ -2262,14 +2308,15 @@ fn extension_folders(extensions_root: &Path) -> Vec<String> {
 /// which folders are extension folders, so a crate in a group folder reports it
 /// with the group prefix (`rendering/pill_renderer`).
 pub(crate) fn extension_crate_locations(extensions_root: &Path) -> Vec<ExtensionCrateLocation> {
-    let mut locations = Vec::new();
+    let mut crate_locations = Vec::new();
     for folder in extension_folders(extensions_root) {
         let modules_directory = extensions_root
             .join(&folder)
             .join(EXTENSION_MODULES_DIRECTORY);
         let runtime_directory = modules_directory.join(RUNTIME_CRATE_DIRECTORY);
         // The runtime crate is `modules/runtime` itself, unless that folder
-        // groups crates instead (the rendering data and logic crates).
+        // groups crates instead (the rendering data and logic crates, the
+        // software renderer's own crates).
         let runtime_crates = match declared_package_name(&runtime_directory) {
             Some(package_name) => vec![(
                 format!("{EXTENSION_MODULES_DIRECTORY}/{RUNTIME_CRATE_DIRECTORY}"),
@@ -2288,7 +2335,7 @@ pub(crate) fn extension_crate_locations(extensions_root: &Path) -> Vec<Extension
                 .collect(),
         };
         for (directory_in_folder, package_name) in runtime_crates {
-            locations.push(ExtensionCrateLocation {
+            crate_locations.push(ExtensionCrateLocation {
                 package_name,
                 folder: folder.clone(),
                 directory_in_folder,
@@ -2297,7 +2344,7 @@ pub(crate) fn extension_crate_locations(extensions_root: &Path) -> Vec<Extension
         }
         let editor_directory = modules_directory.join(EDITOR_CRATE_DIRECTORY);
         if let Some(package_name) = declared_package_name(&editor_directory) {
-            locations.push(ExtensionCrateLocation {
+            crate_locations.push(ExtensionCrateLocation {
                 package_name,
                 folder: folder.clone(),
                 directory_in_folder: format!(
@@ -2307,7 +2354,7 @@ pub(crate) fn extension_crate_locations(extensions_root: &Path) -> Vec<Extension
             });
         }
     }
-    locations
+    crate_locations
 }
 
 /// Refuses an extension crate whose package name disagrees with the folder it
@@ -2319,10 +2366,10 @@ pub(crate) fn extension_crate_locations(extensions_root: &Path) -> Vec<Extension
 /// location while `modules:` or a shipping bundle selected it as a runtime
 /// module.
 ///
-/// The folder also spells the crate it holds: a runtime crate is named after
-/// its extension folder (`extensions/pill_audio/modules/runtime` holds
+/// The folder name must also match the crate it holds: a runtime crate is
+/// named after its extension folder (`extensions/pill_audio/modules/runtime` holds
 /// `pill_audio`) and an editor crate after that folder plus the suffix
-/// (`pill_audio_editor`). A grouped extension spells only its own directory, so
+/// (`pill_audio_editor`). A grouped extension is named after its own directory, so
 /// `extensions/rendering/pill_renderer/modules/runtime` holds `pill_renderer`.
 /// A path therefore names the crate it holds, and the conventional path a
 /// missing crate falls back to resolves to a real directory. A nested runtime
@@ -2378,12 +2425,12 @@ pub(crate) fn find_extension_crate(
     extensions_root: &Path,
     package_name: &str,
 ) -> Option<ExtensionCrateLocation> {
-    let mut matching = extension_crate_locations(extensions_root)
+    let mut matching_locations = extension_crate_locations(extensions_root)
         .into_iter()
         .filter(|location| location.package_name == package_name)
         .peekable();
-    let first_match = matching.peek().cloned();
-    matching
+    let first_match = matching_locations.peek().cloned();
+    matching_locations
         .find(|location| location.directory_name() == package_name)
         .or(first_match)
 }
@@ -2400,839 +2447,11 @@ pub(crate) fn extension_crate_directory(workspace_root: &Path, package_name: &st
 
 /// The package name `directory/Cargo.toml` declares, or `None` when the
 /// directory holds no manifest or its manifest declares no package.
-fn declared_package_name(directory: &Path) -> Option<String> {
+pub(crate) fn declared_package_name(directory: &Path) -> Option<String> {
     let manifest_text = std::fs::read_to_string(directory.join("Cargo.toml")).ok()?;
-    let manifest = manifest_text.parse::<DocumentMut>().ok()?;
-    let package_name = manifest.get("package")?.get("name")?.as_str()?;
+    let document = manifest_text.parse::<DocumentMut>().ok()?;
+    let package_name = document.get("package")?.get("name")?.as_str()?;
     Some(package_name.to_string())
-}
-
-/// Reads the project's own settings file from the project root.
-///
-/// Returns `Ok(None)` when no file exists. The caller decides whether that is
-/// a missing-file error (as [`HostConfig::from_environment`] treats it,
-/// because `name` and `build_binary_name` are required) or simply no
-/// settings. A file that exists but cannot be read or parsed is always an
-/// error, so a typo cannot silently select a different module set.
-///
-/// # Errors
-///
-/// Returns a [`ConfigError`] when the file exists but cannot be read or is
-/// not valid YAML.
-/// Writes the temporary workspace member that builds the native project.
-///
-/// A type keeps one identity across DLLs only when the project compiles as a
-/// member of the engine workspace: one Cargo.lock, one target directory, one
-/// crate-metadata set. The project source lives outside the workspace, so
-/// this writes a generated crate under `projects_generated/`, where the
-/// workspace glob finds it without an entry in the workspace manifest.
-///
-/// The generated `Cargo.toml` carries the project's own manifest, with every
-/// `path` dependency made absolute and the `[lib]` `path` pointed at the real
-/// source, so edits keep triggering rebuilds through the normal watcher. The
-/// member is rebuilt from the project manifest on every startup and written
-/// only when its content changed, so manifest changes always apply.
-///
-/// # Errors
-///
-/// Returns a [`ConfigError`] when the project manifest cannot be read or the
-/// generated member directory or manifest cannot be written.
-fn materialize_host_project_member(
-    workspace_root: &Path,
-    project_path: &str,
-    package_name: &str,
-) -> Result<(), ConfigError> {
-    let project_root = workspace_root.join(project_path);
-    let manifest_path = project_root.join("Cargo.toml");
-    let source_manifest = std::fs::read_to_string(&manifest_path).map_err(|source| {
-        ConfigError::ProjectManifestReadFailed {
-            path: manifest_path.display().to_string(),
-            source,
-        }
-    })?;
-    let mut document: DocumentMut =
-        source_manifest
-            .parse()
-            .map_err(
-                |source: toml_edit::TomlError| ConfigError::ProjectManifestParseFailed {
-                    path: manifest_path.display().to_string(),
-                    details: source.to_string(),
-                },
-            )?;
-
-    // Step 1: Drop the project's own `[workspace]` tables. A standalone project
-    // declares itself a workspace root. Inside the engine workspace that table
-    // makes Cargo report "multiple workspace roots found in the same workspace"
-    // and fail every rebuild. Removing the top-level table also removes
-    // `[workspace.dependencies]` and every other nested workspace table.
-    document.remove("workspace");
-
-    // Step 2: Give the generated member its own package name.
-    //
-    // Keeping the project's name would make two packages in one workspace
-    // claim it: this member, and the project crate itself for any build that
-    // links the project directly. Cargo rejects that with "package collision
-    // in the lockfile", and a statically linked shipping binary has to link
-    // the project directly - that is the whole point of it.
-    //
-    // The `[lib] name` set below keeps the built artifact called
-    // `project.dll`, so nothing downstream of the build changes; only the
-    // package name cargo selects does. The build command is generated from
-    // the same prefix, so the two cannot drift.
-    let member_package_name = format!("{HOST_PROJECT_MEMBER_PREFIX}{package_name}");
-    if let Some(package) = document.get_mut("package").and_then(Item::as_table_mut) {
-        package.insert("name", value(member_package_name.as_str()));
-    }
-
-    // Step 3: Resolve every `path` dependency against the real project
-    // directory so the generated manifest works from any location. Forward
-    // slashes keep the values valid TOML strings on Windows.
-    let mut rewritten_paths: Vec<(String, String)> = Vec::new();
-    for_each_dependency_table_mut(document.as_table_mut(), &mut |table| {
-        for (dependency, item) in table.iter_mut() {
-            if let Some(resolved_path) = resolve_dependency_path(project_root.as_path(), item) {
-                rewritten_paths.push((dependency.get().to_string(), resolved_path));
-            }
-        }
-    });
-
-    // Step 3a: Refuse to write a member Cargo cannot load. The generated member
-    // is picked up by the `projects_generated/*` glob, so one path that does
-    // not resolve stops Cargo from loading the workspace at all. That breaks
-    // every build, test and lint in the repository, including the build that
-    // would replace the member. Report the bad path instead, and remove any
-    // member an earlier run left behind, so the workspace stays loadable
-    // either way.
-    if let Some((dependency, resolved_path)) = rewritten_paths
-        .into_iter()
-        .find(|(_, resolved_path)| !Path::new(resolved_path).exists())
-    {
-        let member_directory = workspace_root
-            .join(PROJECT_MEMBER_DIRECTORY)
-            .join(format!("{HOST_PROJECT_MEMBER_PREFIX}{package_name}"));
-        let _ = std::fs::remove_dir_all(&member_directory);
-        return Err(ConfigError::ProjectDependencyPathMissing {
-            manifest_path: manifest_path.display().to_string(),
-            dependency,
-            resolved_path,
-        });
-    }
-
-    // Step 3b: Point the generated member's library at the real source file so
-    // the project compiles from its actual location, and pin the library name
-    // so the artifact keeps the name the host looks for. A manifest without a
-    // `[lib]` section is left alone; a project that builds a loadable library
-    // always declares one.
-    let lib_source = project_root.join("src").join("lib.rs");
-    if let Some(library_table) = document.get_mut("lib").and_then(Item::as_table_mut) {
-        if lib_source.is_file() && library_table.get("path").is_none() {
-            library_table.insert("path", value(render_manifest_path(&lib_source)));
-        }
-        if library_table.get("name").is_none() {
-            library_table.insert("name", value(package_name));
-        }
-        // Step 3c: Add an `rlib` artifact when the host can hot patch.
-        //
-        // A generated patch does `use <project>::*`, so it gets the same types
-        // the running world holds, with the same layout and the same `TypeId`.
-        // That needs the crate as an rlib. The artifact is added here rather
-        // than in the project's own manifest because it slows every project
-        // rebuild, and nobody should pay that for a development feature they
-        // have not enabled. A `[lib]` without a `crate-type` list builds an
-        // rlib by default.
-        if let Some(crate_types) = library_table
-            .get_mut("crate-type")
-            .and_then(Item::as_array_mut)
-        {
-            if !crate_types
-                .iter()
-                .any(|entry| entry.as_str() == Some("rlib"))
-            {
-                crate_types.push("rlib");
-            }
-        }
-    }
-
-    // Step 3d: Inherit the engine workspace's lint policy.
-    //
-    // The member is the package Cargo compiles, so it is what the workspace
-    // lints apply to; a project manifest that says nothing about lints would
-    // otherwise warn that it inherits none of them. A project that declares
-    // lints of its own keeps them.
-    if !document.contains_key("lints") {
-        let mut lints = Table::new();
-        lints.insert("workspace", value(true));
-        document.insert("lints", Item::Table(lints));
-    }
-
-    let generated_manifest = document.to_string();
-
-    // Step 4: Write the generated member, replacing any previous generation.
-    //
-    // When the generated content is unchanged the existing file is left
-    // untouched. That avoids a pointless rewrite and keeps the file's
-    // modification time stable for anything else watching the tree.
-    let member_directory = workspace_root
-        .join(PROJECT_MEMBER_DIRECTORY)
-        .join(format!("{HOST_PROJECT_MEMBER_PREFIX}{package_name}"));
-    std::fs::create_dir_all(&member_directory).map_err(|source| {
-        ConfigError::HostProjectMemberCreationFailed {
-            path: member_directory.display().to_string(),
-            source,
-        }
-    })?;
-    prune_stale_host_project_members(workspace_root, &member_directory);
-    let member_manifest = member_directory.join("Cargo.toml");
-    let content_changed = std::fs::read_to_string(&member_manifest)
-        .map(|existing| existing != generated_manifest)
-        .unwrap_or(true);
-    if content_changed {
-        std::fs::write(&member_manifest, generated_manifest).map_err(|source| {
-            ConfigError::HostProjectMemberCreationFailed {
-                path: member_manifest.display().to_string(),
-                source,
-            }
-        })?;
-    }
-
-    Ok(())
-}
-
-/// Rewrites one dependency entry's `path` to an absolute location and returns
-/// the resolved path.
-///
-/// Handles both shapes a dependency takes in a `Cargo.toml`: an inline table
-/// and its own sub-table. An entry with no `path` (a registry dependency) is
-/// left alone and returns `None`.
-fn resolve_dependency_path(project_root: &Path, dependency_entry: &mut Item) -> Option<String> {
-    match dependency_entry {
-        Item::Value(Value::InlineTable(inline_table)) => {
-            let relative_path = inline_table.get("path").and_then(Value::as_str)?;
-            let resolved_path = absolute_manifest_path(project_root, relative_path);
-            inline_table.insert("path", Value::from(resolved_path.as_str()));
-            Some(resolved_path)
-        }
-        Item::Table(sub_table) => {
-            let relative_path = sub_table.get("path").and_then(Item::as_str)?;
-            let resolved_path = absolute_manifest_path(project_root, relative_path);
-            sub_table.insert("path", value(resolved_path.as_str()));
-            Some(resolved_path)
-        }
-        _ => None,
-    }
-}
-
-/// Resolves one manifest `path` value against the project root and leaves an
-/// already-absolute path as it is.
-fn absolute_manifest_path(project_root: &Path, path: &str) -> String {
-    if Path::new(path).is_absolute() {
-        path.to_string()
-    } else {
-        render_manifest_path(&project_root.join(path))
-    }
-}
-
-/// Turns a path into the text stored in a TOML string: lossy, with forward
-/// slashes.
-fn render_manifest_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-/// Visits every dependency table a generated member must carry: the three
-/// linking tables at the top level and the same three under each
-/// `[target.<cfg>]` table.
-fn for_each_dependency_table_mut(manifest_table: &mut Table, visit: &mut impl FnMut(&mut Table)) {
-    for (section, item) in manifest_table.iter_mut() {
-        match section.get() {
-            "target" => {
-                let Some(targets) = item.as_table_mut() else {
-                    continue;
-                };
-                for (_, target) in targets.iter_mut() {
-                    let Some(target_table) = target.as_table_mut() else {
-                        continue;
-                    };
-                    for (section, item) in target_table.iter_mut() {
-                        if !LINKING_DEPENDENCY_TABLES.contains(&section.get()) {
-                            continue;
-                        }
-                        if let Some(table) = item.as_table_mut() {
-                            visit(table);
-                        }
-                    }
-                }
-            }
-            name if LINKING_DEPENDENCY_TABLES.contains(&name) => {
-                if let Some(table) = item.as_table_mut() {
-                    visit(table);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Removes host-generated workspace members left behind by earlier runs.
-///
-/// Every directory under `projects_generated/` whose name carries
-/// [`HOST_PROJECT_MEMBER_PREFIX`] was written by the host, so any one that is
-/// not the member built now belongs to a project the host no longer runs.
-/// Leaving it is not harmless: the workspace glob still picks it up as a
-/// member, and its dependency paths point into the previous project's folder.
-/// Once that folder moves or is deleted, Cargo cannot load the workspace, and
-/// every build, test and lint in the repository stops.
-///
-/// Members written straight into `extensions/` are removed too; nothing globs
-/// that location. Failures are ignored rather than returned: a member the
-/// host cannot remove is a housekeeping problem, not a reason to refuse to
-/// start.
-fn prune_stale_host_project_members(workspace_root: &Path, kept_member_directory: &Path) {
-    for directory in [PROJECT_MEMBER_DIRECTORY, EXTENSION_DIRECTORY] {
-        let Ok(entries) = std::fs::read_dir(workspace_root.join(directory)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path == kept_member_directory || !path.is_dir() {
-                continue;
-            }
-            let is_generated = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(HOST_PROJECT_MEMBER_PREFIX));
-            if is_generated {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-        }
-    }
-}
-
-/// One generated module wrapper: the crate it builds and whether its source
-/// also carries the renderer ABI entry points.
-#[derive(Debug, Clone)]
-pub struct WrapperTarget {
-    /// The extension crate the wrapper builds.
-    pub extension: ExtensionConfig,
-    /// Whether the wrapper also expands the renderer entry-point macro.
-    pub is_renderer_module: bool,
-}
-
-impl WrapperTarget {
-    /// The module's package name.
-    pub fn name(&self) -> &str {
-        self.extension.name.as_str()
-    }
-}
-
-/// Rewrites the wrappers whose build options a settings edit moved, and names
-/// the modules whose wrapper came out different.
-///
-/// A module whose chosen features did not change keeps its wrapper byte for
-/// byte, so cargo has nothing to rebuild for it; the caller reloads only what
-/// this returns.
-///
-/// # Errors
-///
-/// Returns a [`ConfigError`] when a wrapper cannot be written, or when the
-/// project now names an option the module does not declare.
-pub(crate) fn rewrite_wrappers_for_settings(
-    workspace_root: &Path,
-    wrappers: &[WrapperTarget],
-    previous: &ProjectSettings,
-    fresh: &ProjectSettings,
-) -> Result<Vec<String>, ConfigError> {
-    let mut rebuilt: Vec<String> = Vec::new();
-    for wrapper in wrappers {
-        let name = wrapper.name();
-        let options = fresh.build_options(name);
-        if options == previous.build_options(name) {
-            continue;
-        }
-        let manifest_path = workspace_root
-            .join(&wrapper.extension.wrapper_directory)
-            .join("Cargo.toml");
-        let before = std::fs::read_to_string(&manifest_path).ok();
-        materialize_host_module_wrapper(
-            workspace_root,
-            &wrapper.extension,
-            wrapper.is_renderer_module,
-            &options,
-        )?;
-        let after = std::fs::read_to_string(&manifest_path).ok();
-        if before != after {
-            rebuilt.push(name.to_string());
-        }
-    }
-    Ok(rebuilt)
-}
-
-/// Writes the wrapper workspace member that builds one extension crate's
-/// loadable artifact.
-///
-/// The wrapper is a generated crate at the configuration's
-/// [`ExtensionConfig::wrapper_directory`] - the `generated/` directory of the
-/// extension folder or the editor folder holding the crate - found by the
-/// workspace glob. Its `cdylib` is the artifact the host loads, staged and
-/// addressed under the extension's own name. The extension stays a plain
-/// library inside it, so one rlib serves the module build and every project
-/// build.
-///
-/// The generated manifest turns on every feature the extension declares that no
-/// build option covers, plus the build options this project turns on, so the
-/// module build and a project build compile the same code. A build option is a
-/// row of the manifest's `[package.metadata.pill.settings.build]` table; a
-/// feature that table does not mention is internal to the module and always on.
-/// The generated
-/// `lib.rs` expands the extension's entry-point macro, and for the renderer
-/// module also its renderer ABI macro, because a crate linked into several
-/// artifacts cannot define the `#[no_mangle]` symbols itself.
-///
-/// # Errors
-///
-/// Returns a [`ConfigError`] when the member directory or either generated
-/// file cannot be written, and [`ConfigError::UnknownModuleFeature`] when the
-/// project turns on an option the module does not declare.
-fn materialize_host_module_wrapper(
-    workspace_root: &Path,
-    extension: &ExtensionConfig,
-    is_renderer_module: bool,
-    chosen_options: &BTreeMap<String, bool>,
-) -> Result<(), ConfigError> {
-    let name = extension.name.as_str();
-    let member_name = extension.wrapper_library_name.as_str();
-    let member_directory = workspace_root.join(&extension.wrapper_directory);
-    let extension_directory = workspace_root.join(&extension.crate_directory);
-    let engine_directory = workspace_root.join("engine").join("pill_engine");
-
-    // Every feature the extension declares, except the `default` key. A feature
-    // a build option covers follows the project; every other one is the
-    // module's own and stays on. If the wrapper enabled fewer features than a
-    // project's dependency edge, it would compile a second copy of the
-    // extension with different features - the collision the wrapper exists to
-    // prevent.
-    let declared = crate::build_runner::declared_features(workspace_root, name).unwrap_or_default();
-    let options =
-        crate::build_runner::declared_build_options(workspace_root, name).unwrap_or_default();
-    let mut features: Vec<String> = Vec::new();
-    for option in chosen_options.keys() {
-        let declared_feature = declared.iter().any(|feature| feature == option);
-        let declared_option = options.iter().any(|known| &known.name == option);
-        if !declared_feature || !declared_option {
-            return Err(ConfigError::UnknownModuleFeature {
-                module: name.to_string(),
-                option: option.clone(),
-            });
-        }
-    }
-    for feature in &declared {
-        if feature == "default" {
-            continue;
-        }
-        let option = options.iter().find(|known| &known.name == feature);
-        let enabled = match option {
-            Some(option) => chosen_options
-                .get(feature)
-                .copied()
-                .unwrap_or(option.default_on),
-            None => true,
-        };
-        if enabled {
-            features.push(feature.clone());
-        }
-    }
-    features.sort();
-    let feature_entry = if features.is_empty() {
-        String::new()
-    } else {
-        let list = features
-            .iter()
-            .map(|feature| format!("\"{feature}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(", features = [{list}]")
-    };
-
-    let manifest = format!(
-        "# Generated by the host for the `{name}` extension; rewritten on every run.\n\
-         [package]\n\
-         name = \"{member_name}\"\n\
-         version = \"0.1.0\"\n\
-         edition = \"2021\"\n\
-         \n\
-         [lints]\n\
-         workspace = true\n\
-         \n\
-         [lib]\n\
-         name = \"{member_name}\"\n\
-         crate-type = [\"cdylib\", \"rlib\"]\n\
-         \n\
-         [dependencies]\n\
-         pill_engine = {{ path = \"{engine_path}\" }}\n\
-         {name} = {{ path = \"{extension_path}\", default-features = false{feature_entry} }}\n",
-        engine_path = render_manifest_path(&engine_directory),
-        extension_path = render_manifest_path(&extension_directory),
-    );
-
-    let crate_name = name.replace('-', "_");
-    let renderer_bullet = if is_renderer_module {
-        format!(
-            "//! - Also carries the renderer ABI (`pill_renderer_attach` and\n\
-             //!   `pill_renderer_detach`) by expanding\n\
-             //!   `{crate_name}::__pill_renderer_entry_points!()`.\n"
-        )
-    } else {
-        String::new()
-    };
-    let renderer_entry = if is_renderer_module {
-        format!("{crate_name}::__pill_renderer_entry_points!();\n")
-    } else {
-        String::new()
-    };
-    let source = format!(
-        "//! Loadable-artifact wrapper for the `{name}` extension.\n\
-         //!\n\
-         //! # Responsibilities\n\
-         //!\n\
-         //! - Builds the cdylib the host loads as `{name}`, with the extension\n\
-         //!   compiled inside it as a plain library.\n\
-         //! - Carries the loadable-artifact entry points by expanding\n\
-         //!   `{crate_name}::__pill_module_entry_points!()`.\n\
-         {renderer_bullet}\
-         //!\n\
-         //! Generated by the host on startup; rewritten on every run, never\n\
-         //! edited by hand.\n\
-         \n\
-         {crate_name}::__pill_module_entry_points!();\n\
-         {renderer_entry}"
-    );
-
-    write_module_member(&member_directory, &manifest, &source)
-}
-
-/// The value of `key = "<value>"` under `[package.metadata.pill]` in a crate's
-/// manifest, if any.
-///
-/// The host reads one string per call from that table, so the manifest is
-/// text-scanned rather than parsed and the host gains no TOML dependency.
-pub(crate) fn declared_pill_tag(directory: &Path, key: &str) -> Option<String> {
-    let manifest = std::fs::read_to_string(directory.join("Cargo.toml")).ok()?;
-    let mut in_pill_metadata = false;
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_pill_metadata = trimmed == "[package.metadata.pill]";
-            continue;
-        }
-        if !in_pill_metadata {
-            continue;
-        }
-        let Some(after_key) = trimmed.strip_prefix(key) else {
-            continue;
-        };
-        let tag_value = after_key.split_once('=')?.1.trim();
-        return Some(tag_value.trim_matches('"').to_string());
-    }
-    None
-}
-
-/// The editor frontend a crate's manifest tags itself for, if any.
-///
-/// `editor_frontend = "<name>"` under `[package.metadata.pill]`.
-fn declared_editor_frontend(directory: &Path) -> Option<String> {
-    declared_pill_tag(directory, "editor_frontend")
-}
-
-/// Resolves the project's own editor crate, when it has one.
-///
-/// The crate is discovered by convention: `<project_path>/<package>_editor/`,
-/// beside the project's `Cargo.toml`, the project-directory analogue of an
-/// extension's `modules/editor` folder. A project without one has no editor
-/// part and no error, and a crate tagged for another editor frontend is left
-/// out the same way an extension's is.
-///
-/// The crate's generated wrapper is written here, because nothing else would
-/// write it: it lives under `projects_generated/`, which the workspace glob
-/// already finds.
-///
-/// # Errors
-///
-/// Returns [`ConfigError::RetiredEditorFrontend`] when the crate is tagged for
-/// the retired `pill_ui` frontend, and
-/// [`ConfigError::HostModuleMemberCreationFailed`] when the wrapper cannot be
-/// written.
-fn resolve_project_editor_crate(
-    workspace_root: &Path,
-    project_path: &str,
-    package_name: &str,
-    editor_frontend: &str,
-) -> Result<Option<ExtensionConfig>, ConfigError> {
-    let configuration = ExtensionConfig::project_editor(project_path, package_name);
-    let directory = workspace_root
-        .join(project_path)
-        .join(configuration.name.as_str());
-    if !directory.join("Cargo.toml").is_file() {
-        return Ok(None);
-    }
-    match declared_editor_frontend(&directory) {
-        Some(frontend_tag) if frontend_tag == RETIRED_EDITOR_FRONTEND => {
-            return Err(ConfigError::RetiredEditorFrontend {
-                name: configuration.name,
-            });
-        }
-        Some(frontend_tag) if frontend_tag != editor_frontend => return Ok(None),
-        _ => {}
-    }
-    materialize_project_editor_wrapper(workspace_root, project_path, package_name)?;
-    Ok(Some(configuration))
-}
-
-/// Writes the wrapper member that builds a project's editor crate.
-///
-/// The wrapper is the `host_module_<package>_editor` member under
-/// `projects_generated/`, found by the same workspace glob as the generated
-/// project members, and its `cdylib` is the artifact the host loads. The
-/// editor crate stays a plain library inside it.
-///
-/// # Errors
-///
-/// Returns a [`ConfigError`] when the member directory or either generated
-/// file cannot be written.
-fn materialize_project_editor_wrapper(
-    workspace_root: &Path,
-    project_path: &str,
-    package_name: &str,
-) -> Result<(), ConfigError> {
-    let crate_name = format!("{package_name}{EDITOR_CRATE_SUFFIX}");
-    let member_name = format!("{HOST_MODULE_MEMBER_PREFIX}{crate_name}");
-    let member_directory = workspace_root
-        .join(PROJECT_MEMBER_DIRECTORY)
-        .join(&member_name);
-    let crate_directory = workspace_root.join(project_path).join(&crate_name);
-    let engine_directory = workspace_root.join("engine").join("pill_engine");
-    let manifest = format!(
-        "# Generated by the host for the `{crate_name}` project editor crate; \
-         rewritten on every run.\n\
-         [package]\n\
-         name = \"{member_name}\"\n\
-         version = \"0.1.0\"\n\
-         edition = \"2021\"\n\
-         \n\
-         [lints]\n\
-         workspace = true\n\
-         \n\
-         [lib]\n\
-         name = \"{member_name}\"\n\
-         crate-type = [\"cdylib\", \"rlib\"]\n\
-         \n\
-         [dependencies]\n\
-         pill_engine = {{ path = \"{engine_path}\" }}\n\
-         {crate_name} = {{ path = \"{crate_path}\" }}\n",
-        engine_path = render_manifest_path(&engine_directory),
-        crate_path = render_manifest_path(&crate_directory),
-    );
-    let source = format!(
-        "//! Loadable-artifact wrapper for the `{crate_name}` project editor crate.\n\
-         //!\n\
-         //! # Responsibilities\n\
-         //!\n\
-         //! - Builds the cdylib the editor host loads as `{crate_name}`, with the\n\
-         //!   editor crate compiled inside it as a plain library.\n\
-         //! - Carries the loadable-artifact entry points by expanding\n\
-         //!   `{crate_name}::__pill_module_entry_points!()`.\n\
-         //!\n\
-         //! Generated by the host on startup; rewritten on every run, never\n\
-         //! edited by hand.\n\
-         \n\
-         {crate_name}::__pill_module_entry_points!();\n"
-    );
-    write_module_member(&member_directory, &manifest, &source)
-}
-
-/// Writes one generated wrapper member's `Cargo.toml` and `src/lib.rs`,
-/// leaving a file whose content is unchanged untouched.
-///
-/// # Errors
-///
-/// Returns [`ConfigError::HostModuleMemberCreationFailed`] when a directory or
-/// file cannot be written.
-fn write_module_member(
-    member_directory: &Path,
-    manifest: &str,
-    source: &str,
-) -> Result<(), ConfigError> {
-    for (relative_path, contents) in [("Cargo.toml", manifest), ("src/lib.rs", source)] {
-        let path = member_directory.join(relative_path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| {
-                ConfigError::HostModuleMemberCreationFailed {
-                    path: parent.display().to_string(),
-                    source,
-                }
-            })?;
-        }
-        let unchanged = std::fs::read_to_string(&path)
-            .map(|existing| existing == contents)
-            .unwrap_or(false);
-        if unchanged {
-            continue;
-        }
-        std::fs::write(&path, contents).map_err(|source| {
-            ConfigError::HostModuleMemberCreationFailed {
-                path: path.display().to_string(),
-                source,
-            }
-        })?;
-    }
-    Ok(())
-}
-
-/// Whether the crate a generated wrapper wraps is still on disk.
-///
-/// Every generated wrapper names the crate it wraps by `path` in its own
-/// manifest, next to an engine dependency that is always there. A wrapper whose
-/// crate is gone is a workspace member the glob still picks up whose dependency
-/// paths no longer resolve, which is why it can be removed. One whose crate is
-/// there belongs to a posture this host does not run - an editor host's wrappers
-/// while a game host loads the same workspace - and removing it under that host
-/// leaves it unable to rebuild a module it already has loaded.
-fn wrapped_crate_exists(workspace_root: &Path, wrapper_directory: &Path) -> bool {
-    let Ok(manifest) = std::fs::read_to_string(wrapper_directory.join("Cargo.toml")) else {
-        return false;
-    };
-    for line in manifest.lines() {
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        // The engine dependency every generated wrapper carries points at a
-        // crate that always exists, so it says nothing about the wrapped one.
-        if key.trim() == "pill_engine" {
-            continue;
-        }
-        let Some((_, after_keyword)) = value.split_once("path = \"") else {
-            continue;
-        };
-        let Some(crate_path) = after_keyword.split('"').next() else {
-            continue;
-        };
-        let crate_directory = Path::new(crate_path);
-        let crate_directory = if crate_directory.is_absolute() {
-            crate_directory.to_path_buf()
-        } else {
-            workspace_root.join(crate_directory)
-        };
-        if crate_directory.is_dir() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Removes project editor wrappers left behind by earlier runs.
-///
-/// Every `host_module_*` member under `projects_generated/` was written by
-/// [`materialize_project_editor_wrapper`] for some project. One that is not
-/// `kept` and whose crate has moved away belongs to a project the host no
-/// longer runs, and the workspace glob would still pick it up as a member whose
-/// dependency paths no longer resolve. One whose crate is still there belongs to
-/// a project another host is running - an editor beside a game host - and stays,
-/// so that host can keep rebuilding its editor crate.
-///
-/// Failures are ignored rather than returned: a member the host cannot remove
-/// is a housekeeping problem, not a reason to refuse to start.
-fn prune_stale_project_editor_wrappers(workspace_root: &Path, kept: Option<&Path>) {
-    let Ok(entries) = std::fs::read_dir(workspace_root.join(PROJECT_MEMBER_DIRECTORY)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let wraps_a_crate = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(HOST_MODULE_MEMBER_PREFIX));
-        if !wraps_a_crate
-            || !path.is_dir()
-            || kept == Some(path.as_path())
-            || wrapped_crate_exists(workspace_root, &path)
-        {
-            continue;
-        }
-        let _ = std::fs::remove_dir_all(&path);
-    }
-}
-
-/// Removes generated module wrappers whose crate is gone.
-///
-/// Every directory in an extension folder's `generated/`, or in the editor
-/// folder's, whose name carries [`HOST_MODULE_MEMBER_PREFIX`] was written by
-/// [`materialize_host_module_wrapper`]. One whose crate has moved to another
-/// folder, or no longer exists, is left with dependency paths that do not
-/// resolve, and Cargo then fails to load the workspace at all; that one is
-/// removed. One whose crate is still there is kept even when this run does not
-/// load it: an editor host and a game host can share one workspace, and each
-/// keeps the wrappers the other needs to rebuild a module it has loaded. A
-/// wrapper written straight into `extensions/` (an older layout) is removed too.
-///
-/// A group folder keeps each of its extensions' wrappers in that extension's
-/// own `generated/`, so the group's children are walked as well.
-///
-/// Failures are ignored rather than returned: a stale member the host cannot
-/// remove is a housekeeping problem, not a reason to refuse to start.
-fn prune_stale_host_module_wrappers(workspace_root: &Path, kept_wrappers: &[PathBuf]) {
-    let is_wrapper = |path: &Path| {
-        path.is_dir()
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(HOST_MODULE_MEMBER_PREFIX))
-    };
-    // Every `generated/` folder a wrapper can live in: each extension
-    // folder's - a group folder's children included - then the editor
-    // folder's.
-    let mut generated_directories = Vec::new();
-    if let Ok(folders) = std::fs::read_dir(workspace_root.join(EXTENSION_DIRECTORY)) {
-        for folder_entry in folders.flatten() {
-            let folder_path = folder_entry.path();
-            // A wrapper an older host left directly in `extensions/`.
-            if is_wrapper(&folder_path) {
-                let _ = std::fs::remove_dir_all(&folder_path);
-                continue;
-            }
-            generated_directories.push(folder_path.join(GENERATED_DIRECTORY));
-            if folder_path.join(EXTENSION_MODULES_DIRECTORY).is_dir() {
-                continue;
-            }
-            // A directory without a `modules/` folder is a group: its
-            // children are the extension folders.
-            let Ok(children) = std::fs::read_dir(&folder_path) else {
-                continue;
-            };
-            for child_entry in children.flatten() {
-                let child_path = child_entry.path();
-                if child_path.is_dir() {
-                    generated_directories.push(child_path.join(GENERATED_DIRECTORY));
-                }
-            }
-        }
-    }
-    generated_directories.push(
-        workspace_root
-            .join(EDITOR_DIRECTORY)
-            .join(GENERATED_DIRECTORY),
-    );
-    for generated_directory in generated_directories {
-        let Ok(wrappers) = std::fs::read_dir(&generated_directory) else {
-            continue;
-        };
-        for wrapper_entry in wrappers.flatten() {
-            let wrapper_path = wrapper_entry.path();
-            if is_wrapper(&wrapper_path)
-                && !kept_wrappers.contains(&wrapper_path)
-                && !wrapped_crate_exists(workspace_root, &wrapper_path)
-            {
-                let _ = std::fs::remove_dir_all(&wrapper_path);
-            }
-        }
-    }
 }
 
 // =============================================================================
@@ -3243,6 +2462,7 @@ fn prune_stale_host_module_wrappers(workspace_root: &Path, kept_wrappers: &[Path
 mod tests {
     use super::*;
     use crate::project_settings::read_editor_settings;
+    use crate::scratch::ScratchDirectory;
 
     /// A native project manifest that links the extension directly.
     const DEPENDENT_MANIFEST: &str = r#"
@@ -3296,24 +2516,14 @@ serde = { version = "1", features = ["derive"] }
         }
     }
 
-    /// Root of this test run's temporary files, unique per process so parallel
-    /// test binaries never collide.
-    fn temp_root() -> PathBuf {
-        std::env::temp_dir().join(format!("pill_host_dependency_test_{}", std::process::id()))
-    }
-
-    /// Write a manifest into a subdirectory and return its path.
+    /// A scratch directory holding one `Cargo.toml`, and the manifest's path.
     ///
-    /// Each call starts from a clean subdirectory and tests remove only their
-    /// own subdirectory when done, so parallel tests never delete a manifest
-    /// another test is still reading.
-    fn write_manifest(subdirectory: &str, contents: &str) -> PathBuf {
-        let directory = temp_root().join(subdirectory);
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        let path = directory.join("Cargo.toml");
-        std::fs::write(&path, contents).unwrap();
-        path
+    /// The directory guard is returned so it lives as long as the test; it
+    /// removes the tree when the test ends, however the test ends.
+    fn write_manifest(subdirectory: &str, contents: &str) -> (ScratchDirectory, PathBuf) {
+        let scratch = ScratchDirectory::new(subdirectory);
+        let manifest_path = scratch.write("Cargo.toml", contents);
+        (scratch, manifest_path)
     }
 
     // =========================================================================
@@ -3324,8 +2534,7 @@ serde = { version = "1", features = ["derive"] }
     /// switches its `host:` entry sets.
     #[test]
     fn project_settings_file_lists_modules() {
-        let directory = temp_root().join("project_settings_parse");
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = ScratchDirectory::new("project_settings_parse");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             directory.join("project_settings.yaml"),
@@ -3345,7 +2554,7 @@ serde = { version = "1", features = ["derive"] }
     /// anything that would leave the asset directory.
     #[test]
     fn the_startup_scene_key_reads_a_relative_scene_path() {
-        let settings_directory = temp_root().join("project_settings_startup_scene");
+        let settings_directory = ScratchDirectory::new("project_settings_startup_scene");
         let settings_path = settings_directory.join("project_settings.yaml");
 
         let accepted =
@@ -3376,8 +2585,7 @@ serde = { version = "1", features = ["derive"] }
     fn the_logging_section_reads_levels_and_refuses_bad_ones() {
         use tracing::level_filters::LevelFilter;
 
-        let directory = temp_root().join("project_settings_logging");
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = ScratchDirectory::new("project_settings_logging");
         std::fs::create_dir_all(&directory).unwrap();
         let header = "name: \"Logging\"\nbuild_binary_name: \"Logging\"\n";
         let read = |extra: &str| {
@@ -3388,27 +2596,30 @@ serde = { version = "1", features = ["derive"] }
             .unwrap();
             ProjectSettings::read(&directory).expect("the file parses")
         };
-        let path = directory.join("project_settings.yaml");
+        let read_error = |extra: &str| {
+            std::fs::write(
+                directory.join("project_settings.yaml"),
+                format!("{header}{extra}"),
+            )
+            .unwrap();
+            ProjectSettings::read(&directory).expect_err("the file is refused")
+        };
 
-        let absent = read("").logging().validate(&path).unwrap();
+        let absent = read("").logging().clone();
         assert_eq!(absent, pill_player::LoggingSettings::default());
 
-        let set = read(
+        let warning_level_settings = read(
             "host:\n  logging:\n    level: warn\n    targets:\n      engine::rendering: Info\n",
         )
         .logging()
-        .validate(&path)
-        .unwrap();
-        assert_eq!(set.level, Some(LevelFilter::WARN));
+        .clone();
+        assert_eq!(warning_level_settings.level, Some(LevelFilter::WARN));
         assert_eq!(
-            set.targets,
+            warning_level_settings.targets,
             vec![("engine::rendering".to_owned(), LevelFilter::INFO)]
         );
 
-        let error = read("host:\n  logging:\n    targets:\n      wgpu: loud\n")
-            .logging()
-            .validate(&path)
-            .expect_err("an unknown level is refused");
+        let error = read_error("host:\n  logging:\n    targets:\n      wgpu: loud\n");
         assert!(error.to_string().contains("loud"), "{error}");
         // The message names the target whose level was rejected. A shipping
         // bundle reports a bad target with the same text, because both builds
@@ -3417,21 +2628,16 @@ serde = { version = "1", features = ["derive"] }
 
         let time_only = read("host:\n  logging:\n    timestamp: time\n")
             .logging()
-            .validate(&path)
-            .unwrap();
+            .clone();
         assert_eq!(
             time_only.timestamp,
             Some(pill_core::telemetry::TimestampFormat::Time)
         );
         let located = read("host:\n  logging:\n    source_location: true\n")
             .logging()
-            .validate(&path)
-            .unwrap();
+            .clone();
         assert_eq!(located.source_location, Some(true));
-        let error = read("host:\n  logging:\n    timestamp: unix\n")
-            .logging()
-            .validate(&path)
-            .expect_err("an unknown timestamp format is refused");
+        let error = read_error("host:\n  logging:\n    timestamp: unix\n");
         assert!(error.to_string().contains("unix"), "{error}");
 
         let settings = read("host:\n  logging:\n    levels: info\n");
@@ -3443,14 +2649,12 @@ serde = { version = "1", features = ["derive"] }
                 .any(|diagnostic| diagnostic.path == "host.logging.levels"),
             "a misspelled key is reported"
         );
-        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// The `host.assets` section defaults every key to off.
     #[test]
     fn the_assets_section_defaults_off_and_reads_scan_on_start() {
-        let directory = temp_root().join("project_settings_assets");
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = ScratchDirectory::new("project_settings_assets");
         std::fs::create_dir_all(&directory).unwrap();
         let header = "name: \"Assets\"\nbuild_binary_name: \"Assets\"\n";
         let write = |extra: &str| {
@@ -3466,16 +2670,67 @@ serde = { version = "1", features = ["derive"] }
         assert!(!absent.scan_assets_on_start());
 
         write("host:\n  assets:\n    scan_on_start: true\n");
-        let enabled = ProjectSettings::read(&directory).expect("the file parses");
-        assert!(enabled.scan_assets_on_start());
+        let scan_on_start_settings = ProjectSettings::read(&directory).expect("the file parses");
+        assert!(scan_on_start_settings.scan_assets_on_start());
+    }
+
+    /// A project that sets no `host.csharp_profile` builds C# in `Debug`, and
+    /// one that names `release` builds it in `Release`.
+    #[test]
+    fn the_csharp_profile_defaults_to_debug_and_reads_release() {
+        let directory = ScratchDirectory::new("project_settings_csharp_profile");
+        std::fs::create_dir_all(&directory).unwrap();
+        let settings_path = directory.join("project_settings.yaml");
+        let header = "name: \"Profile\"\nbuild_binary_name: \"Profile\"\n";
+        let configuration_for = |extra: &str| {
+            std::fs::write(&settings_path, format!("{header}{extra}")).unwrap();
+            let settings = ProjectSettings::read(&directory).expect("the file parses");
+            csharp_build_configuration(settings.csharp_profile(), &settings_path)
+        };
+
+        assert_eq!(configuration_for("").unwrap(), "Debug");
+        assert_eq!(
+            configuration_for("host:\n  csharp_profile: release\n").unwrap(),
+            "Release"
+        );
+    }
+
+    /// A C# profile is matched without regard to case and spelled as MSBuild
+    /// names its output directory; an empty value is the default.
+    #[test]
+    fn a_csharp_profile_names_its_msbuild_configuration() {
+        let settings_path = Path::new("project/project_settings.yaml");
+        assert_eq!(
+            csharp_build_configuration("", settings_path).unwrap(),
+            "Debug"
+        );
+        assert_eq!(
+            csharp_build_configuration("Debug", settings_path).unwrap(),
+            "Debug"
+        );
+        assert_eq!(
+            csharp_build_configuration(" RELEASE ", settings_path).unwrap(),
+            "Release"
+        );
+    }
+
+    /// A C# profile that is neither `debug` nor `release` stops the run,
+    /// naming the value, rather than quietly building the default.
+    #[test]
+    fn an_unknown_csharp_profile_is_refused() {
+        let error = csharp_build_configuration("fast", Path::new("project/project_settings.yaml"))
+            .expect_err("an unknown profile is refused");
+        assert!(matches!(
+            error,
+            ConfigError::InvalidCSharpProfile { ref profile, .. } if profile == "fast"
+        ));
     }
 
     /// A missing project settings file is a configuration error, not an empty
     /// project.
     #[test]
     fn missing_project_settings_file_is_refused() {
-        let directory = temp_root().join("project_settings_missing");
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = ScratchDirectory::new("project_settings_missing");
         std::fs::create_dir_all(&directory).unwrap();
         assert!(matches!(
             ProjectSettings::read(&directory),
@@ -3498,9 +2753,8 @@ serde = { version = "1", features = ["derive"] }
     /// once it exists so `..` segments never reach the log.
     #[test]
     fn the_project_directory_is_canonicalized_when_it_exists() {
-        let workspace = temp_root().join("project_directory");
+        let workspace = ScratchDirectory::new("project_directory");
         let existing = workspace.join("project");
-        let _ = std::fs::remove_dir_all(&workspace);
         std::fs::create_dir_all(&existing).unwrap();
 
         assert_eq!(
@@ -3511,8 +2765,6 @@ serde = { version = "1", features = ["derive"] }
         let missing = resolved_project_directory(&workspace, "missing_project");
         assert!(missing.is_absolute());
         assert!(missing.ends_with("missing_project"));
-
-        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     /// A configuration built from a module alone has no project directory to
@@ -3531,8 +2783,7 @@ serde = { version = "1", features = ["derive"] }
     /// The editor's project layer reads `editor.theme` from the settings file.
     #[test]
     fn the_editor_settings_file_reads_the_theme_key() {
-        let directory = temp_root().join("editor_settings");
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = ScratchDirectory::new("editor_settings");
         std::fs::create_dir_all(&directory).unwrap();
 
         let absent = read_editor_settings(&directory).expect("no file is not an error");
@@ -3560,15 +2811,13 @@ serde = { version = "1", features = ["derive"] }
             None,
             "an empty value is no selection"
         );
-        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// The project layer falls back to `editor/editor.theme` only when the
     /// project ships that file, and a named path always wins over the default.
     #[test]
     fn the_editor_theme_resolves_the_default_file() {
-        let directory = temp_root().join("editor_settings_default");
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = ScratchDirectory::new("editor_settings_default");
         std::fs::create_dir_all(directory.join("res").join("editor")).unwrap();
         let settings = EditorSettings::default();
 
@@ -3597,15 +2846,13 @@ serde = { version = "1", features = ["derive"] }
             Some("editor/alt.theme"),
             "the key names the layer even when the default file exists"
         );
-        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// An `extensions/` directory holding the named runtime crates, each in
     /// the `modules/runtime` folder of a folder of its own name.
-    fn extensions_root_with(name: &str, crates: &[&str]) -> PathBuf {
-        let root = temp_root().join(name);
-        let _ = std::fs::remove_dir_all(&root);
-        for crate_name in crates {
+    fn extensions_root_with(scratch_name: &str, crate_names: &[&str]) -> ScratchDirectory {
+        let root = ScratchDirectory::new(scratch_name);
+        for crate_name in crate_names {
             seed_runtime_crate(&root, crate_name, crate_name);
         }
         root
@@ -3616,23 +2863,45 @@ serde = { version = "1", features = ["derive"] }
         seed_crate_at(extensions_root, folder, "modules/runtime", crate_name);
     }
 
+    #[test]
+    fn a_pill_tag_reads_any_legal_toml_spelling_and_no_prefix() {
+        let (_manifest_scratch, manifest_path) = write_manifest(
+            "pill_tag_spellings",
+            "[package]\nname = \"probe\"\n\n[package.metadata.pill]\n\
+             editor_frontend_extra = \"other\"\neditor_frontend = 'egui'  # the frontend it serves\n",
+        );
+        let directory = manifest_path
+            .parent()
+            .expect("the manifest sits in its folder");
+
+        assert_eq!(
+            declared_pill_tag(directory, "editor_frontend"),
+            Some("egui".to_string()),
+            "a single-quoted tag with a trailing comment reads, and a longer key does not answer for it"
+        );
+    }
+
     /// Appends `renderer_data = "<data_crate>"` under `[package.metadata.pill]`
     /// to a seeded renderer's manifest.
     fn tag_renderer_data(extensions_root: &Path, renderer: &str, data_crate: &str) {
         let manifest_path = extensions_root
             .join(renderer)
             .join("modules/runtime/Cargo.toml");
-        let mut manifest = std::fs::read_to_string(&manifest_path).unwrap();
-        manifest.push_str(&format!(
+        let mut manifest_text = std::fs::read_to_string(&manifest_path).unwrap();
+        manifest_text.push_str(&format!(
             "\n[package.metadata.pill]\nrenderer_data = \"{data_crate}\"\n"
         ));
-        std::fs::write(&manifest_path, manifest).unwrap();
+        std::fs::write(&manifest_path, manifest_text).unwrap();
     }
 
     /// An `extensions/` directory holding a renderer crate that names
     /// `data_crate` through its `renderer_data` tag, and that data crate.
-    fn extensions_root_with_renderer(name: &str, renderer: &str, data_crate: &str) -> PathBuf {
-        let root = extensions_root_with(name, &[renderer, data_crate]);
+    fn extensions_root_with_renderer(
+        scratch_name: &str,
+        renderer: &str,
+        data_crate: &str,
+    ) -> ScratchDirectory {
+        let root = extensions_root_with(scratch_name, &[renderer, data_crate]);
         tag_renderer_data(&root, renderer, data_crate);
         root
     }
@@ -3670,8 +2939,7 @@ serde = { version = "1", features = ["derive"] }
     /// never searched.
     #[test]
     fn finds_crates_in_their_extension_folders() {
-        let root = temp_root().join("find_extension_crate");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("find_extension_crate");
         seed_runtime_crate(&root, "pill_renderer", "pill_renderer");
         seed_crate_at(
             &root,
@@ -3694,8 +2962,6 @@ serde = { version = "1", features = ["derive"] }
         assert_eq!(data_location.directory_in_folder, "modules/runtime/data");
         assert_eq!(folder_holding(&root, "pill_hidden"), None);
         assert_eq!(folder_holding(&root, "pill_absent"), None);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A group folder - a directory under `extensions/` with no `modules/`
@@ -3704,8 +2970,7 @@ serde = { version = "1", features = ["derive"] }
     /// skipped at both levels.
     #[test]
     fn finds_crates_in_a_group_folder() {
-        let root = temp_root().join("group_folder");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("group_folder");
         seed_runtime_crate(&root, "rendering/pill_renderer", "pill_renderer");
         seed_crate_at(
             &root,
@@ -3719,13 +2984,14 @@ serde = { version = "1", features = ["derive"] }
 
         validate_extension_crate_names(&root).expect("a grouped folder names its own crate");
 
-        let renderer = find_extension_crate(&root, "pill_renderer").expect("the grouped crate");
-        assert_eq!(renderer.folder, "rendering/pill_renderer");
+        let renderer_location =
+            find_extension_crate(&root, "pill_renderer").expect("the grouped crate");
+        assert_eq!(renderer_location.folder, "rendering/pill_renderer");
         assert_eq!(
-            renderer.workspace_relative_directory(),
+            renderer_location.workspace_relative_directory(),
             "extensions/rendering/pill_renderer/modules/runtime"
         );
-        let configuration = ExtensionConfig::workspace_member(&renderer);
+        let configuration = ExtensionConfig::workspace_member(&renderer_location);
         assert_eq!(
             configuration.crate_directory,
             "extensions/rendering/pill_renderer/modules/runtime"
@@ -3736,13 +3002,14 @@ serde = { version = "1", features = ["derive"] }
             "the wrapper lives in the grouped extension's own folder"
         );
 
-        let data = find_extension_crate(&root, "pill_rendering").expect("the data crate");
-        assert_eq!(data.folder, "rendering/pill_rendering_core");
-        assert_eq!(data.directory_in_folder, "modules/runtime/data");
+        let data_location = find_extension_crate(&root, "pill_rendering").expect("the data crate");
+        assert_eq!(data_location.folder, "rendering/pill_rendering_core");
+        assert_eq!(data_location.directory_in_folder, "modules/runtime/data");
 
-        let editor = find_extension_crate(&root, "pill_renderer_editor").expect("the editor crate");
-        assert!(editor.is_editor_crate);
-        assert_eq!(editor.folder, "rendering/pill_renderer");
+        let editor_location =
+            find_extension_crate(&root, "pill_renderer_editor").expect("the editor crate");
+        assert!(editor_location.is_editor_crate);
+        assert_eq!(editor_location.folder, "rendering/pill_renderer");
 
         assert_eq!(find_extension_crate(&root, "pill_hidden"), None);
         assert_eq!(find_extension_crate(&root, "pill_also_hidden"), None);
@@ -3751,8 +3018,6 @@ serde = { version = "1", features = ["derive"] }
             3,
             "the two runtime crates and the editor crate are indexed"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The index names a crate by the package its manifest declares, and every
@@ -3762,8 +3027,7 @@ serde = { version = "1", features = ["derive"] }
     /// crates of the extension.
     #[test]
     fn a_crate_is_found_by_its_package_name_whatever_its_directory() {
-        let root = temp_root().join("package_name_not_directory");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("package_name_not_directory");
         let write_crate = |folder: &str, directory_in_folder: &str, package_name: &str| {
             let directory = root.join(folder).join(directory_in_folder);
             std::fs::create_dir_all(&directory).unwrap();
@@ -3786,11 +3050,12 @@ serde = { version = "1", features = ["derive"] }
         );
         std::fs::create_dir_all(root.join("pill_renderer").join("examples").join("demo")).unwrap();
 
-        let renderer = find_extension_crate(&root, "pill_renderer").expect("the renderer crate");
-        assert_eq!(renderer.folder, "pill_renderer");
-        assert_eq!(renderer.directory_in_folder, "modules/runtime");
-        assert!(!renderer.is_editor_crate);
-        let configuration = ExtensionConfig::workspace_member(&renderer);
+        let renderer_location =
+            find_extension_crate(&root, "pill_renderer").expect("the renderer crate");
+        assert_eq!(renderer_location.folder, "pill_renderer");
+        assert_eq!(renderer_location.directory_in_folder, "modules/runtime");
+        assert!(!renderer_location.is_editor_crate);
+        let configuration = ExtensionConfig::workspace_member(&renderer_location);
         assert_eq!(configuration.name, "pill_renderer");
         assert_eq!(
             configuration.crate_directory,
@@ -3801,18 +3066,19 @@ serde = { version = "1", features = ["derive"] }
             "extensions/pill_renderer/modules/runtime/src"
         );
 
-        let data = find_extension_crate(&root, "pill_rendering").expect("the data crate");
-        assert_eq!(data.folder, "pill_rendering_core");
-        assert_eq!(data.directory_in_folder, "modules/runtime/data");
+        let data_location = find_extension_crate(&root, "pill_rendering").expect("the data crate");
+        assert_eq!(data_location.folder, "pill_rendering_core");
+        assert_eq!(data_location.directory_in_folder, "modules/runtime/data");
         assert!(
-            !data.is_editor_crate,
+            !data_location.is_editor_crate,
             "a runtime folder's child crate is not an editor crate"
         );
         seed_editor_crate(&root, "pill_widget", "pill_widget_editor");
-        let editor = find_extension_crate(&root, "pill_widget_editor").expect("the editor crate");
-        assert_eq!(editor.directory_in_folder, "modules/editor");
+        let editor_location =
+            find_extension_crate(&root, "pill_widget_editor").expect("the editor crate");
+        assert_eq!(editor_location.directory_in_folder, "modules/editor");
         assert!(
-            editor.is_editor_crate,
+            editor_location.is_editor_crate,
             "the crate in `modules/editor` is the folder's editor crate"
         );
         assert_eq!(
@@ -3825,8 +3091,6 @@ serde = { version = "1", features = ["derive"] }
             3,
             "the two runtime crates and the editor crate are indexed"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The editor posture's crates, in load order: each loaded folder's editor
@@ -3835,8 +3099,7 @@ serde = { version = "1", features = ["derive"] }
     /// editor crate stays out.
     #[test]
     fn resolves_editor_crates_by_convention() {
-        let root = temp_root().join("editor_crates");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("editor_crates");
         seed_runtime_crate(&root, "pill_spline", "pill_spline");
         seed_editor_crate(&root, "pill_spline", "pill_spline_editor");
         seed_runtime_crate(&root, "pill_audio", "pill_audio");
@@ -3851,11 +3114,14 @@ serde = { version = "1", features = ["derive"] }
             "legacy",
         )
         .expect("a seeded tree resolves");
-        let names: Vec<&str> = resolved
+        let crate_names: Vec<&str> = resolved
             .iter()
             .map(|crate_config| crate_config.name.as_str())
             .collect();
-        assert_eq!(names, ["pill_spline_editor", "pill_gadget_shell_editor"]);
+        assert_eq!(
+            crate_names,
+            ["pill_spline_editor", "pill_gadget_shell_editor"]
+        );
         assert_eq!(
             editor_only,
             ["pill_gadget_shell_editor"],
@@ -3869,28 +3135,30 @@ serde = { version = "1", features = ["derive"] }
             "extensions/pill_spline/modules/editor/src"
         );
 
-        let (none, none_optional) =
+        let (audio_only_crates, audio_only_optional_names) =
             HostConfig::resolve_editor_crates(&["pill_audio".to_string()], &root, "legacy")
                 .expect("a seeded tree resolves");
         assert_eq!(
-            none.iter()
+            audio_only_crates
+                .iter()
                 .map(|crate_config| crate_config.name.as_str())
                 .collect::<Vec<_>>(),
             ["pill_gadget_shell_editor"],
             "only the editor-only folder loads when no loaded folder has an editor crate"
         );
-        assert_eq!(none_optional, ["pill_gadget_shell_editor"]);
+        assert_eq!(audio_only_optional_names, ["pill_gadget_shell_editor"]);
 
         // A crate tagged for another editor frontend stays out of this
         // frontend's editor crates and loads under its own.
-        let tagged = root
+        let tagged_manifest_path = root
             .join("pill_gadget_shell")
             .join("modules")
             .join("editor")
             .join("Cargo.toml");
-        let mut manifest = std::fs::read_to_string(&tagged).expect("seeded manifest");
-        manifest.push_str("\n[package.metadata.pill]\neditor_frontend = \"egui\"\n");
-        std::fs::write(&tagged, manifest).expect("tag the manifest");
+        let mut manifest_text =
+            std::fs::read_to_string(&tagged_manifest_path).expect("seeded manifest");
+        manifest_text.push_str("\n[package.metadata.pill]\neditor_frontend = \"egui\"\n");
+        std::fs::write(&tagged_manifest_path, manifest_text).expect("tag the manifest");
         let (untagged_editor_crates, untagged_optional_names) =
             HostConfig::resolve_editor_crates(&["pill_audio".to_string()], &root, "legacy")
                 .expect("a seeded tree resolves");
@@ -3908,7 +3176,6 @@ serde = { version = "1", features = ["derive"] }
             "the tagged crate loads under its own frontend"
         );
         assert_eq!(tagged_optional_names, ["pill_gadget_shell_editor"]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A crate still tagged for the `pill_ui` editor is refused. No host runs
@@ -3916,8 +3183,7 @@ serde = { version = "1", features = ["derive"] }
     /// part.
     #[test]
     fn refuses_the_retired_editor_frontend_tag() {
-        let root = temp_root().join("retired_frontend");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("retired_frontend");
         seed_runtime_crate(&root, "pill_spline", "pill_spline");
         seed_editor_crate(&root, "pill_spline", "pill_spline_editor");
         let manifest_path = root
@@ -3925,43 +3191,39 @@ serde = { version = "1", features = ["derive"] }
             .join("modules")
             .join("editor")
             .join("Cargo.toml");
-        let mut manifest = std::fs::read_to_string(&manifest_path).expect("seeded manifest");
-        manifest.push_str("\n[package.metadata.pill]\neditor_frontend = \"pill_ui\"\n");
-        std::fs::write(&manifest_path, manifest).expect("tag the manifest");
+        let mut manifest_text = std::fs::read_to_string(&manifest_path).expect("seeded manifest");
+        manifest_text.push_str("\n[package.metadata.pill]\neditor_frontend = \"pill_ui\"\n");
+        std::fs::write(&manifest_path, manifest_text).expect("tag the manifest");
 
-        let refused = HostConfig::resolve_editor_crates(
+        let refusal = HostConfig::resolve_editor_crates(
             &["pill_spline".to_string()],
             &root,
             DEFAULT_EDITOR_FRONTEND,
         );
         assert!(
-            matches!(&refused, Err(ConfigError::RetiredEditorFrontend { name }) if name == "pill_spline_editor"),
-            "{refused:?}"
+            matches!(&refusal, Err(ConfigError::RetiredEditorFrontend { name }) if name == "pill_spline_editor"),
+            "{refusal:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// An editor crate named in `modules:` is refused. It loads with its
     /// extension in an editor host, never on its own.
     #[test]
     fn refuses_editor_crates_in_the_module_list() {
-        let root = temp_root().join("editor_crate_listed");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("editor_crate_listed");
         seed_editor_crate(&root, "pill_spline", "pill_spline_editor");
-        let refused = HostConfig::resolve_extensions(&[String::from("pill_spline_editor")], &root);
+        let refusal = HostConfig::resolve_extensions(&[String::from("pill_spline_editor")], &root);
         assert!(
-            matches!(&refused, Err(ConfigError::EditorCrateListed { name }) if name == "pill_spline_editor"),
-            "{refused:?}"
+            matches!(&refusal, Err(ConfigError::EditorCrateListed { name }) if name == "pill_spline_editor"),
+            "{refusal:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A runtime crate is never mistaken for an editor crate, and neither is
     /// another folder's editor crate.
     #[test]
     fn only_the_folders_editor_crate_is_flagged() {
-        let root = temp_root().join("editor_crate_flag");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("editor_crate_flag");
         seed_runtime_crate(&root, "pill_spline", "pill_spline");
         seed_editor_crate(&root, "pill_spline", "pill_spline_editor");
         seed_runtime_crate(&root, "pill_other", "pill_other_editor");
@@ -3973,21 +3235,25 @@ serde = { version = "1", features = ["derive"] }
         assert!(is_editor_crate("pill_spline_editor"));
         assert!(!is_editor_crate("pill_spline"));
         assert!(!is_editor_crate("pill_other_editor"));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An editor crate must carry the `_editor` suffix and a runtime crate
-    /// must not, and each crate must be named after the folder that holds it:
-    /// every mismatch is refused by name, so a crate cannot load as an editor
-    /// part by location while `modules:` selects it as a module, and a path
-    /// cannot stop naming the crate it holds.
+    /// An editor crate must carry the `_editor` suffix and a runtime crate must
+    /// not, and each crate must be named after the folder that holds it. Every
+    /// mismatch is refused by name, so a crate cannot load as an editor part by
+    /// location while `modules:` selects it as a module. A path cannot stop
+    /// naming the crate it holds either.
     #[test]
     fn refuses_a_crate_whose_name_disagrees_with_its_folder() {
-        let root = temp_root().join("crate_name_mismatch");
-        let _ = std::fs::remove_dir_all(&root);
-        seed_crate_at(&root, "pill_widget", "modules/editor", "pill_widget");
-        let editor_mismatch = validate_extension_crate_names(&root);
+        // One mismatch per subject: each check gets a directory holding only
+        // the crate it is about, so the reported refusal is unambiguous.
+        let editor_name_workspace = ScratchDirectory::new("crate_name_mismatch_editor_name");
+        seed_crate_at(
+            &editor_name_workspace,
+            "pill_widget",
+            "modules/editor",
+            "pill_widget",
+        );
+        let editor_mismatch = validate_extension_crate_names(&editor_name_workspace);
         assert!(
             matches!(
                 &editor_mismatch,
@@ -3996,14 +3262,14 @@ serde = { version = "1", features = ["derive"] }
             "{editor_mismatch:?}"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
+        let runtime_name_workspace = ScratchDirectory::new("crate_name_mismatch_runtime_name");
         seed_crate_at(
-            &root,
+            &runtime_name_workspace,
             "pill_widget",
             "modules/runtime",
             "pill_widget_editor",
         );
-        let runtime_mismatch = validate_extension_crate_names(&root);
+        let runtime_mismatch = validate_extension_crate_names(&runtime_name_workspace);
         assert!(
             matches!(
                 &runtime_mismatch,
@@ -4012,9 +3278,14 @@ serde = { version = "1", features = ["derive"] }
             "{runtime_mismatch:?}"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
-        seed_crate_at(&root, "pill_widget", "modules/runtime", "pill_gadget");
-        let runtime_folder_mismatch = validate_extension_crate_names(&root);
+        let runtime_folder_workspace = ScratchDirectory::new("crate_name_mismatch_runtime_folder");
+        seed_crate_at(
+            &runtime_folder_workspace,
+            "pill_widget",
+            "modules/runtime",
+            "pill_gadget",
+        );
+        let runtime_folder_mismatch = validate_extension_crate_names(&runtime_folder_workspace);
         assert!(
             matches!(
                 &runtime_folder_mismatch,
@@ -4024,9 +3295,14 @@ serde = { version = "1", features = ["derive"] }
             "{runtime_folder_mismatch:?}"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
-        seed_crate_at(&root, "pill_widget", "modules/editor", "pill_gadget_editor");
-        let editor_folder_mismatch = validate_extension_crate_names(&root);
+        let editor_folder_workspace = ScratchDirectory::new("crate_name_mismatch_editor_folder");
+        seed_crate_at(
+            &editor_folder_workspace,
+            "pill_widget",
+            "modules/editor",
+            "pill_gadget_editor",
+        );
+        let editor_folder_mismatch = validate_extension_crate_names(&editor_folder_workspace);
         assert!(
             matches!(
                 &editor_folder_mismatch,
@@ -4036,25 +3312,22 @@ serde = { version = "1", features = ["derive"] }
             "{editor_folder_mismatch:?}"
         );
 
-        let _ = std::fs::remove_dir_all(&root);
-        seed_runtime_crate(&root, "pill_widget", "pill_widget");
-        seed_editor_crate(&root, "pill_widget", "pill_widget_editor");
+        let accepted = ScratchDirectory::new("crate_name_mismatch_accepted");
+        seed_runtime_crate(&accepted, "pill_widget", "pill_widget");
+        seed_editor_crate(&accepted, "pill_widget", "pill_widget_editor");
         assert!(
-            validate_extension_crate_names(&root).is_ok(),
+            validate_extension_crate_names(&accepted).is_ok(),
             "a folder that spells its crates is accepted"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The rendering data crate sits one level below its folder's
     /// `modules/runtime` (`pill_rendering_core/modules/runtime/data`), so it is
-    /// a nested runtime crate and exempt from the folder-names-the-crate rule:
-    /// one folder cannot name both it and the folder's own crate.
+    /// a nested runtime crate and exempt from the rule that the folder names
+    /// its crate. One folder cannot name both it and the folder's own crate.
     #[test]
     fn a_nested_runtime_crate_is_exempt_from_the_folder_rule() {
-        let root = temp_root().join("renderer_nested_crate");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("renderer_nested_crate");
         seed_crate_at(
             &root,
             "pill_rendering_core",
@@ -4063,9 +3336,9 @@ serde = { version = "1", features = ["derive"] }
         );
         seed_runtime_crate(&root, "pill_renderer", "pill_renderer");
         tag_renderer_data(&root, "pill_renderer", "pill_rendering");
-        let enabled = ["pill_renderer".to_string(), "pill_rendering".to_string()];
+        let enabled_module_names = ["pill_renderer".to_string(), "pill_rendering".to_string()];
         assert_eq!(
-            HostConfig::resolve_renderer(None, &enabled, &root).unwrap(),
+            HostConfig::resolve_renderer(None, &enabled_module_names, &root).unwrap(),
             Some(RendererSelection {
                 renderer: "pill_renderer".to_string(),
                 data_crate: "pill_rendering".to_string(),
@@ -4075,7 +3348,6 @@ serde = { version = "1", features = ["derive"] }
             validate_extension_crate_names(&root).is_ok(),
             "a nested runtime crate is exempt from the folder rule"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The renderer is the enabled module whose manifest names a data crate,
@@ -4084,9 +3356,9 @@ serde = { version = "1", features = ["derive"] }
     fn the_enabled_renderer_is_the_one_the_modules_select() {
         let root =
             extensions_root_with_renderer("renderer_default", "pill_renderer", "pill_rendering");
-        let enabled = ["pill_rendering".to_string(), "pill_renderer".to_string()];
+        let enabled_module_names = ["pill_rendering".to_string(), "pill_renderer".to_string()];
         assert_eq!(
-            HostConfig::resolve_renderer(None, &enabled, &root).unwrap(),
+            HostConfig::resolve_renderer(None, &enabled_module_names, &root).unwrap(),
             Some(RendererSelection {
                 renderer: "pill_renderer".to_string(),
                 data_crate: "pill_rendering".to_string(),
@@ -4103,12 +3375,12 @@ serde = { version = "1", features = ["derive"] }
         );
         tag_renderer_data(&root, "pill_renderer", "pill_rendering");
         tag_renderer_data(&root, "other_renderer", "pill_rendering");
-        let enabled = [
+        let enabled_module_names = [
             "pill_rendering".to_string(),
             "pill_renderer".to_string(),
             "other_renderer".to_string(),
         ];
-        let error = HostConfig::resolve_renderer(None, &enabled, &root).unwrap_err();
+        let error = HostConfig::resolve_renderer(None, &enabled_module_names, &root).unwrap_err();
         assert!(
             matches!(&error, ConfigError::MultipleRenderers { first, second }
                 if first == "pill_renderer" && second == "other_renderer"),
@@ -4116,18 +3388,116 @@ serde = { version = "1", features = ["derive"] }
         );
     }
 
-    /// A renderer that is enabled while its data crate is not is refused,
-    /// naming the crate to list.
+    /// A project lists the renderer; the crate it draws with comes with it.
     #[test]
-    fn a_renderer_without_its_enabled_data_crate_is_refused() {
-        let root =
-            extensions_root_with_renderer("renderer_data_off", "pill_renderer", "pill_rendering");
-        let error =
-            HostConfig::resolve_renderer(None, &["pill_renderer".to_string()], &root).unwrap_err();
+    fn a_listed_renderer_brings_its_data_crate() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_implicit",
+            "pill_renderer",
+            "pill_rendering",
+        );
+        assert_eq!(
+            HostConfig::effective_enabled_modules(None, &["pill_renderer".to_string()], &[], &root)
+                .unwrap(),
+            ["pill_renderer", "pill_rendering"]
+        );
+    }
+
+    /// The rule is the tag, not the crate name, so the software renderer gets
+    /// the same treatment.
+    #[test]
+    fn the_software_renderer_brings_its_data_crate_too() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_software",
+            "pill_software_renderer",
+            "pill_rendering",
+        );
+        assert_eq!(
+            HostConfig::effective_enabled_modules(
+                None,
+                &["pill_software_renderer".to_string()],
+                &[],
+                &root
+            )
+            .unwrap(),
+            ["pill_software_renderer", "pill_rendering"]
+        );
+    }
+
+    /// The effective list is what the renderer resolution sees, so a
+    /// renderer-only project still resolves the crate it draws with.
+    #[test]
+    fn a_renderer_only_project_resolves_its_data_crate() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_resolved",
+            "pill_renderer",
+            "pill_rendering",
+        );
+        let enabled_module_names =
+            HostConfig::effective_enabled_modules(None, &["pill_renderer".to_string()], &[], &root)
+                .unwrap();
+        assert_eq!(
+            HostConfig::resolve_renderer(None, &enabled_module_names, &root).unwrap(),
+            Some(RendererSelection {
+                renderer: "pill_renderer".to_string(),
+                data_crate: "pill_rendering".to_string(),
+            })
+        );
+    }
+
+    /// Listing the data crate too keeps the list as written, and adds it once.
+    #[test]
+    fn an_explicit_data_crate_entry_is_kept_once() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_explicit",
+            "pill_renderer",
+            "pill_rendering",
+        );
+        let listed_module_names = ["pill_rendering".to_string(), "pill_renderer".to_string()];
+        assert_eq!(
+            HostConfig::effective_enabled_modules(None, &listed_module_names, &[], &root).unwrap(),
+            listed_module_names
+        );
+    }
+
+    /// Turning off the crate a listed renderer draws with is refused, naming
+    /// both the renderer and the crate.
+    #[test]
+    fn a_disabled_data_crate_is_refused() {
+        let root = extensions_root_with_renderer(
+            "renderer_data_disabled",
+            "pill_renderer",
+            "pill_rendering",
+        );
+        let error = HostConfig::effective_enabled_modules(
+            None,
+            &["pill_renderer".to_string()],
+            &["pill_rendering".to_string()],
+            &root,
+        )
+        .unwrap_err();
         assert!(
-            matches!(&error, ConfigError::RendererDataCrateNotEnabled { name, data_crate }
+            matches!(&error, ConfigError::RendererDataCrateDisabled { name, data_crate }
                 if name == "pill_renderer" && data_crate == "pill_rendering"),
             "{error:?}"
+        );
+    }
+
+    /// `host.renderer: none` adds nothing: a run that draws with no renderer
+    /// needs no crate for one.
+    #[test]
+    fn renderer_none_adds_no_data_crate() {
+        let root =
+            extensions_root_with_renderer("renderer_data_none", "pill_renderer", "pill_rendering");
+        assert_eq!(
+            HostConfig::effective_enabled_modules(
+                Some("none"),
+                &["pill_renderer".to_string()],
+                &[],
+                &root
+            )
+            .unwrap(),
+            ["pill_renderer"]
         );
     }
 
@@ -4196,18 +3566,21 @@ serde = { version = "1", features = ["derive"] }
     /// list it too; without a renderer the list is unchanged.
     #[test]
     fn the_renderer_data_crate_loads_first_and_once() {
-        let listed = vec![
+        let listed_module_names = vec![
             "pill_spline".to_string(),
             "pill_rendering".to_string(),
             "pill_audio".to_string(),
         ];
         assert_eq!(
-            HostConfig::module_names_with_renderer_data(Some("pill_rendering"), &listed),
+            HostConfig::module_names_with_renderer_data(
+                Some("pill_rendering"),
+                &listed_module_names
+            ),
             ["pill_rendering", "pill_spline", "pill_audio"]
         );
         assert_eq!(
-            HostConfig::module_names_with_renderer_data(None, &listed),
-            listed
+            HostConfig::module_names_with_renderer_data(None, &listed_module_names),
+            listed_module_names
         );
     }
 
@@ -4215,8 +3588,7 @@ serde = { version = "1", features = ["derive"] }
     /// than silently changing the module set.
     #[test]
     fn unknown_settings_key_is_reported() {
-        let directory = temp_root().join("project_settings_unknown_key");
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = ScratchDirectory::new("project_settings_unknown_key");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(
             directory.join("project_settings.yaml"),
@@ -4245,46 +3617,53 @@ serde = { version = "1", features = ["derive"] }
     /// process-wide working directory.
     #[test]
     fn rejects_traversal_and_duplicate_module_names() {
-        let root = temp_root().join("extension_names");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = ScratchDirectory::new("extension_names");
         let extensions_root = root.join("extensions");
         seed_runtime_crate(&extensions_root, "pill_spline", "pill_spline");
 
-        let traversal =
+        let traversal_attempt =
             HostConfig::resolve_extensions(&[String::from("../pill_spline")], &extensions_root);
         assert!(
-            matches!(&traversal, Err(ConfigError::InvalidExtensionName { .. })),
-            "a traversal entry must be refused: {traversal:?}"
+            matches!(
+                &traversal_attempt,
+                Err(ConfigError::InvalidExtensionName { .. })
+            ),
+            "a traversal entry must be refused: {traversal_attempt:?}"
         );
 
-        let duplicate = HostConfig::resolve_extensions(
+        let duplicate_attempt = HostConfig::resolve_extensions(
             &[String::from("pill_spline"), String::from("pill_spline")],
             &extensions_root,
         );
         assert!(
-            matches!(&duplicate, Err(ConfigError::DuplicateExtensionName { .. })),
-            "a repeated entry must be refused: {duplicate:?}"
+            matches!(
+                &duplicate_attempt,
+                Err(ConfigError::DuplicateExtensionName { .. })
+            ),
+            "a repeated entry must be refused: {duplicate_attempt:?}"
         );
 
-        let missing =
+        let missing_attempt =
             HostConfig::resolve_extensions(&[String::from("pill_absent")], &extensions_root);
         assert!(
-            matches!(&missing, Err(ConfigError::ExtensionDirectoryMissing { .. })),
-            "a name without a sibling directory must be refused: {missing:?}"
+            matches!(
+                &missing_attempt,
+                Err(ConfigError::ExtensionDirectoryMissing { .. })
+            ),
+            "a name without a sibling directory must be refused: {missing_attempt:?}"
         );
 
-        let resolved =
+        let resolved_configurations =
             HostConfig::resolve_extensions(&[String::from("pill_spline")], &extensions_root)
                 .expect("a real sibling directory resolves");
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].name, "pill_spline");
-        assert_eq!(resolved[0].folder, "pill_spline");
+        assert_eq!(resolved_configurations.len(), 1);
+        assert_eq!(resolved_configurations[0].name, "pill_spline");
+        assert_eq!(resolved_configurations[0].folder, "pill_spline");
         assert_eq!(
-            resolved[0].watch_directory, "extensions/pill_spline/modules/runtime/src",
+            resolved_configurations[0].watch_directory,
+            "extensions/pill_spline/modules/runtime/src",
             "the validated name still derives the documented watch path"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Every host-spawned build emits the same common flag sequence, in the
@@ -4332,55 +3711,55 @@ serde = { version = "1", features = ["derive"] }
     /// A dependency renamed through `package = "..."` is detected.
     #[test]
     fn renamed_dependency_is_detected() {
-        let manifest = r#"
+        let manifest_text = r#"
 [dependencies]
 spline_path = { package = "pill_spline", path = "../../modules/extensions/pill_spline/modules/runtime" }
 "#;
-        assert!(manifest_depends_on_crate(manifest, "pill_spline"));
+        assert!(manifest_depends_on_crate(manifest_text, "pill_spline"));
     }
 
     /// A dependency with a quoted key (renamed to a non-identifier) is detected
     /// through its `package` value.
     #[test]
     fn quoted_key_rename_is_detected() {
-        let manifest = r#"
+        let manifest_text = r#"
 [dependencies]
 "spline-path" = { package = "pill_spline", path = "../../modules/extensions/pill_spline/modules/runtime" }
 "#;
-        assert!(manifest_depends_on_crate(manifest, "pill_spline"));
+        assert!(manifest_depends_on_crate(manifest_text, "pill_spline"));
     }
 
     /// Dev and build dependencies also link the crate into the build.
     #[test]
     fn dev_and_build_dependencies_are_detected() {
-        let manifest = r#"
+        let manifest_text = r#"
 [dev-dependencies]
 pill_spline = { path = "../../modules/extensions/pill_spline/modules/runtime" }
 
 [build-dependencies]
 pill_spline = { path = "../../modules/extensions/pill_spline/modules/runtime" }
 "#;
-        assert!(manifest_depends_on_crate(manifest, "pill_spline"));
+        assert!(manifest_depends_on_crate(manifest_text, "pill_spline"));
     }
 
     /// A target-specific dependency table is detected.
     #[test]
     fn target_specific_dependency_is_detected() {
-        let manifest = r#"
+        let manifest_text = r#"
 [target.'cfg(windows)'.dependencies]
 pill_spline = { path = "../../modules/extensions/pill_spline/modules/runtime" }
 "#;
-        assert!(manifest_depends_on_crate(manifest, "pill_spline"));
+        assert!(manifest_depends_on_crate(manifest_text, "pill_spline"));
     }
 
     /// A dependency written as its own sub-table is detected.
     #[test]
     fn sub_table_dependency_is_detected() {
-        let manifest = r#"
+        let manifest_text = r#"
 [dependencies.pill_spline]
 path = "../../modules/extensions/pill_spline/modules/runtime"
 "#;
-        assert!(manifest_depends_on_crate(manifest, "pill_spline"));
+        assert!(manifest_depends_on_crate(manifest_text, "pill_spline"));
     }
 
     /// A manifest that never mentions the crate reports no dependency.
@@ -4396,20 +3775,20 @@ path = "../../modules/extensions/pill_spline/modules/runtime"
     /// infrastructure, not something this project links directly.
     #[test]
     fn workspace_shared_dependency_is_not_a_project_dependency() {
-        let manifest = r#"
+        let manifest_text = r#"
 [workspace.dependencies]
 pill_spline = { path = "../../modules/extensions/pill_spline/modules/runtime" }
 
 [dependencies]
 pill_engine = { path = "../../modules/engine/pill_engine" }
 "#;
-        assert!(!manifest_depends_on_crate(manifest, "pill_spline"));
+        assert!(!manifest_depends_on_crate(manifest_text, "pill_spline"));
     }
 
     /// A crate name appearing outside any dependency section is not a link.
     #[test]
     fn same_name_outside_dependency_sections_is_ignored() {
-        let manifest = r#"
+        let manifest_text = r#"
 [package]
 name = "pill_spline"
 
@@ -4419,17 +3798,17 @@ pill_spline = []
 [dependencies]
 pill_engine = { path = "../../modules/engine/pill_engine" }
 "#;
-        assert!(!manifest_depends_on_crate(manifest, "pill_spline"));
+        assert!(!manifest_depends_on_crate(manifest_text, "pill_spline"));
     }
 
     /// A longer crate name sharing the prefix must not match.
     #[test]
     fn shared_prefix_does_not_match() {
-        let manifest = r#"
+        let manifest_text = r#"
 [dependencies]
 pill_spline_extra = { path = "../../modules/extensions/spline_extra/modules/runtime" }
 "#;
-        assert!(!manifest_depends_on_crate(manifest, "pill_spline"));
+        assert!(!manifest_depends_on_crate(manifest_text, "pill_spline"));
     }
 
     // =========================================================================
@@ -4439,42 +3818,40 @@ pill_spline_extra = { path = "../../modules/extensions/spline_extra/modules/runt
     /// The project manifest is read from disk and a direct dependency found.
     #[test]
     fn reads_the_project_manifest() {
-        let manifest = write_manifest("dependent", DEPENDENT_MANIFEST);
-        let project = native_config(Some(manifest.to_str().unwrap()));
+        let (_manifest_scratch, manifest_path) = write_manifest("dependent", DEPENDENT_MANIFEST);
+        let project = native_config(Some(manifest_path.to_str().unwrap()));
         assert!(project_depends_on_crate(
             Path::new("."),
             &project,
             "pill_spline"
         ));
-        let _ = std::fs::remove_dir_all(temp_root().join("dependent"));
     }
 
     /// A project that does not depend on the module is not triggered.
     #[test]
     fn independent_manifest_is_not_triggered() {
-        let manifest = write_manifest("independent", INDEPENDENT_MANIFEST);
-        let project = native_config(Some(manifest.to_str().unwrap()));
+        let (_manifest_scratch, manifest_path) =
+            write_manifest("independent", INDEPENDENT_MANIFEST);
+        let project = native_config(Some(manifest_path.to_str().unwrap()));
         assert!(!project_depends_on_crate(
             Path::new("."),
             &project,
             "pill_spline"
         ));
-        let _ = std::fs::remove_dir_all(temp_root().join("independent"));
     }
 
     /// A managed project is never triggered, even with a manifest path set,
     /// because it cannot link a Rust extension crate.
     #[test]
     fn managed_project_is_never_triggered() {
-        let manifest = write_manifest("managed", "# csproj contents\n");
+        let (_manifest_scratch, manifest_path) = write_manifest("managed", "# csproj contents\n");
         let mut project = csharp_config();
-        project.manifest_path = Some(manifest.to_string_lossy().into_owned());
+        project.manifest_path = Some(manifest_path.to_string_lossy().into_owned());
         assert!(!project_depends_on_crate(
             Path::new("."),
             &project,
             "pill_spline"
         ));
-        let _ = std::fs::remove_dir_all(temp_root().join("managed"));
     }
 
     /// A missing manifest counts as "no dependency" rather than an error.
@@ -4547,15 +3924,18 @@ mod profile_tests {
     /// `--profile` value, or every module build this host runs fails.
     #[test]
     fn the_recorded_profile_is_a_usable_cargo_argument() {
-        let name = host_profile_name();
-        assert!(!name.is_empty(), "the profile name must not be empty");
+        let profile_name = host_profile_name();
         assert!(
-            !name.starts_with('-'),
-            "{name:?} would be parsed as a flag, not a profile"
+            !profile_name.is_empty(),
+            "the profile name must not be empty"
         );
         assert!(
-            !name.contains(char::is_whitespace),
-            "{name:?} would split into two arguments"
+            !profile_name.starts_with('-'),
+            "{profile_name:?} would be parsed as a flag, not a profile"
+        );
+        assert!(
+            !profile_name.contains(char::is_whitespace),
+            "{profile_name:?} would split into two arguments"
         );
     }
 
@@ -4563,14 +3943,14 @@ mod profile_tests {
     /// cargo actually writes into, not an absolute or parent-relative path.
     #[test]
     fn the_target_directory_is_workspace_relative() {
-        let directory = host_target_directory();
+        let target_directory = host_target_directory();
         assert!(
-            directory.starts_with("target/"),
-            "{directory:?} must live under the workspace target directory"
+            target_directory.starts_with("target/"),
+            "{target_directory:?} must live under the workspace target directory"
         );
         assert!(
-            !directory.contains(".."),
-            "{directory:?} must not escape it"
+            !target_directory.contains(".."),
+            "{target_directory:?} must not escape it"
         );
     }
 
@@ -4646,11 +4026,11 @@ mod host_project_member_validation_tests {
 
         materialize_host_project_member(&root, "project", "project").unwrap();
 
-        let generated =
+        let generated_manifest =
             std::fs::read_to_string(member_directory(&root).join("Cargo.toml")).unwrap();
         assert!(
-            generated.contains("[lints]\nworkspace = true"),
-            "the member takes the engine workspace's lint policy: {generated}"
+            generated_manifest.contains("[lints]\nworkspace = true"),
+            "the member takes the engine workspace's lint policy: {generated_manifest}"
         );
     }
 
@@ -4683,19 +4063,26 @@ mod host_project_member_validation_tests {
 
     #[test]
     fn clears_a_member_an_earlier_run_left_behind() {
-        // The failure this guards against: a member written when the paths did
-        // resolve, then invalidated by the project moving. Cargo then refuses
-        // to load the workspace, so the build that would rewrite the member
-        // cannot run - the host has to clear it on the way out.
+        // The failure this guards against: a member written while the paths
+        // did resolve, then invalidated by the project moving. Cargo then
+        // refuses to load the workspace, so the build that would rewrite the
+        // member cannot run. The host has to clear it on the way out.
         let root = workspace("clears_stale", "../gone");
-        let stale = member_directory(&root);
-        std::fs::create_dir_all(&stale).unwrap();
-        std::fs::write(stale.join("Cargo.toml"), "[package]\nname = \"stale\"\n").unwrap();
+        let stale_member_directory = member_directory(&root);
+        std::fs::create_dir_all(&stale_member_directory).unwrap();
+        std::fs::write(
+            stale_member_directory.join("Cargo.toml"),
+            "[package]\nname = \"stale\"\n",
+        )
+        .unwrap();
 
         let _ = materialize_host_project_member(&root, "project", "project")
             .expect_err("the dependency path does not exist");
 
-        assert!(!stale.exists(), "the unloadable member must be removed");
+        assert!(
+            !stale_member_directory.exists(),
+            "the unloadable member must be removed"
+        );
     }
 
     #[test]
@@ -4705,23 +4092,23 @@ mod host_project_member_validation_tests {
         // A standalone project declares itself a workspace root; the generated
         // member must not carry those tables, or Cargo reports multiple
         // workspace roots.
-        let manifest = format!(
+        let manifest_text = format!(
             "{}\n[workspace.dependencies]\nshared = {{ version = \"1\" }}\n\n[workspace]\n",
             manifest_with_dependency("../real_dependency")
         );
-        std::fs::write(root.join("project").join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(root.join("project").join("Cargo.toml"), manifest_text).unwrap();
 
         materialize_host_project_member(&root, "project", "project").unwrap();
 
-        let generated =
+        let generated_manifest =
             std::fs::read_to_string(member_directory(&root).join("Cargo.toml")).unwrap();
         assert!(
-            !generated.contains("[workspace"),
-            "workspace tables must be dropped: {generated}"
+            !generated_manifest.contains("[workspace"),
+            "workspace tables must be dropped: {generated_manifest}"
         );
         assert!(
-            generated.contains(&format!("name = \"{HOST_PROJECT_MEMBER_PREFIX}project\"")),
-            "the member carries its own package name: {generated}"
+            generated_manifest.contains(&format!("name = \"{HOST_PROJECT_MEMBER_PREFIX}project\"")),
+            "the member carries its own package name: {generated_manifest}"
         );
     }
 
@@ -4746,7 +4133,8 @@ mod host_project_member_validation_tests {
 
 #[cfg(test)]
 mod host_project_member_pruning_tests {
-    use super::{prune_stale_host_project_members, EXTENSION_DIRECTORY, PROJECT_MEMBER_DIRECTORY};
+    use super::{EXTENSION_DIRECTORY, PROJECT_MEMBER_DIRECTORY};
+    use crate::generated_members::prune_stale_host_project_members;
 
     use crate::scratch::ScratchDirectory;
 
@@ -4824,7 +4212,7 @@ name = \"x\"
     fn tolerates_a_missing_extensions_directory() {
         let root = ScratchDirectory::new("prune_missing");
 
-        // This must not panic: a workspace with no `extensions/` folder yet is
+        // This must not panic. A workspace with no `extensions/` folder yet is
         // valid, and refusing to start because of that would be worse than the
         // stale member this function exists to clean up.
         prune_stale_host_project_members(&root, &root.join("nothing"));
@@ -4854,16 +4242,19 @@ mod hot_patch_manifest_tests {
 
         materialize_host_project_member(&root, "project", "project").unwrap();
 
-        let generated = std::fs::read_to_string(
+        let generated_manifest = std::fs::read_to_string(
             root.join(PROJECT_MEMBER_DIRECTORY)
                 .join(format!("{HOST_PROJECT_MEMBER_PREFIX}project"))
                 .join("Cargo.toml"),
         )
         .unwrap();
-        assert!(generated.contains("cdylib"), "{generated}");
         assert!(
-            generated.contains("rlib"),
-            "the member must build an rlib when hot patching: {generated}"
+            generated_manifest.contains("cdylib"),
+            "{generated_manifest}"
+        );
+        assert!(
+            generated_manifest.contains("rlib"),
+            "the member must build an rlib when hot patching: {generated_manifest}"
         );
     }
 }
@@ -4881,48 +4272,54 @@ mod host_module_wrapper_pruning_tests {
     /// returns the wrapper's directory.
     ///
     /// The manifest carries the engine dependency every generated wrapper has
-    /// and, when given, the path of the crate it wraps - which may point at a
-    /// directory that does not exist, standing in for a crate that moved away.
+    /// and, when a wrapped crate is given, links that crate by path. That path
+    /// may not exist, standing in for a crate that moved away.
     fn seed_wrapper(
         root: &std::path::Path,
-        parent: &std::path::Path,
+        parent_directory: &std::path::Path,
         wrapper_name: &str,
         wrapped_crate: Option<&std::path::Path>,
     ) -> std::path::PathBuf {
         let directory = root
-            .join(parent)
+            .join(parent_directory)
             .join(GENERATED_DIRECTORY)
             .join(wrapper_name);
         std::fs::create_dir_all(&directory).unwrap();
-        let mut manifest = format!(
+        let mut manifest_text = format!(
             "[package]\nname = \"{wrapper_name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
              pill_engine = {{ path = \"{}\" }}\n",
-            root.join("engine").join("pill_engine").display()
+            toml_path(&root.join("engine").join("pill_engine"))
         );
         if let Some(wrapped_crate) = wrapped_crate {
-            let crate_name = wrapper_name.trim_start_matches("host_module_");
-            manifest.push_str(&format!(
-                "{crate_name} = {{ path = \"{}\" }}\n",
-                wrapped_crate.display()
+            let wrapped_crate_name = wrapper_name.trim_start_matches("host_module_");
+            manifest_text.push_str(&format!(
+                "{wrapped_crate_name} = {{ path = \"{}\" }}\n",
+                toml_path(wrapped_crate)
             ));
         }
-        std::fs::write(directory.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(directory.join("Cargo.toml"), manifest_text).unwrap();
         directory
     }
 
     /// The extension folder `folder`, relative to the workspace root.
-    fn extension_folder(folder: &str) -> std::path::PathBuf {
+    fn extension_folder_path(folder: &str) -> std::path::PathBuf {
         std::path::Path::new(EXTENSION_DIRECTORY).join(folder)
     }
 
+    /// A path as a TOML basic string holds it: forward slashes, so a Windows
+    /// backslash is not read as an escape.
+    fn toml_path(path: &std::path::Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
     /// A kept wrapper survives, in an extension folder and in the editor
-    /// folder alike, and so does a wrapper whose crate is still on disk even
-    /// when this run does not load it - another posture, an editor beside a
-    /// game host, is loading that crate. A wrapper whose crate is gone, one in a
-    /// folder the crate no longer lives in, and one an older host left directly
-    /// in `extensions/` are removed. A grouped extension's wrappers are pruned
-    /// in the extension's own `generated/`. Real crates and the anchor are
-    /// never touched.
+    /// folder alike. So does a wrapper whose crate is still on disk even when
+    /// this run does not load it, because another posture may be loading that
+    /// crate. A wrapper whose crate is gone, one in a folder the crate no
+    /// longer lives in, and one an older host left directly in `extensions/`
+    /// are all removed. A grouped extension's wrappers are pruned in the
+    /// extension's own `generated/`. Real crates and the anchor are never
+    /// touched.
     #[test]
     fn keeps_the_wrappers_of_crates_that_still_exist() {
         let root = ScratchDirectory::new("prune_wrappers");
@@ -4932,15 +4329,15 @@ mod host_module_wrapper_pruning_tests {
             .join("modules")
             .join("runtime");
         std::fs::create_dir_all(&spline_crate).unwrap();
-        let kepler_crate = root
+        let audio_crate = root
             .join(EXTENSION_DIRECTORY)
             .join("pill_audio")
             .join("modules")
             .join("runtime");
-        std::fs::create_dir_all(&kepler_crate).unwrap();
+        std::fs::create_dir_all(&audio_crate).unwrap();
         let kept_wrapper = seed_wrapper(
             &root,
-            &extension_folder("pill_spline"),
+            &extension_folder_path("pill_spline"),
             "host_module_pill_spline",
             Some(&spline_crate),
         );
@@ -4948,14 +4345,14 @@ mod host_module_wrapper_pruning_tests {
         // it.
         let other_posture_wrapper = seed_wrapper(
             &root,
-            &extension_folder("pill_audio"),
+            &extension_folder_path("pill_audio"),
             "host_module_pill_audio",
-            Some(&kepler_crate),
+            Some(&audio_crate),
         );
         // Its crate has moved away, so the member it would be cannot resolve.
         let gone_crate_wrapper = seed_wrapper(
             &root,
-            &extension_folder("pill_gone"),
+            &extension_folder_path("pill_gone"),
             "host_module_pill_gone",
             Some(
                 &root
@@ -4966,19 +4363,19 @@ mod host_module_wrapper_pruning_tests {
         );
         let moved_wrapper = seed_wrapper(
             &root,
-            &extension_folder("pill_old_folder"),
+            &extension_folder_path("pill_old_folder"),
             "host_module_pill_spline",
             None,
         );
         let kept_group_wrapper = seed_wrapper(
             &root,
-            &extension_folder("rendering/pill_renderer"),
+            &extension_folder_path("rendering/pill_renderer"),
             "host_module_pill_renderer",
             None,
         );
         let unloaded_group_wrapper = seed_wrapper(
             &root,
-            &extension_folder("rendering/pill_audio"),
+            &extension_folder_path("rendering/pill_audio"),
             "host_module_pill_audio",
             None,
         );
@@ -5057,8 +4454,6 @@ mod host_module_wrapper_pruning_tests {
             editor_anchor.exists(),
             "the tracked anchor of the editor's generated folder must stay"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -5082,17 +4477,18 @@ mod editor_module_tests {
     ) {
         let directory = root.join(EDITOR_DIRECTORY).join(directory_name);
         std::fs::create_dir_all(directory.join("src")).unwrap();
-        let mut manifest = format!("[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\n");
+        let mut manifest_text =
+            format!("[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\n");
         if let Some(tag) = editor_frontend {
-            manifest.push_str(&format!(
+            manifest_text.push_str(&format!(
                 "\n[package.metadata.pill]\neditor_frontend = \"{tag}\"\n"
             ));
         }
-        std::fs::write(directory.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(directory.join("Cargo.toml"), manifest_text).unwrap();
     }
 
     /// Only the crates tagged for this host's frontend are editor modules, in
-    /// directory name order: the untagged executables and core, a crate tagged
+    /// directory name order. The untagged executables and core, a crate tagged
     /// for another frontend, and the wrappers' `generated/` folder stay out.
     #[test]
     fn resolves_the_tagged_crates_of_the_editor_folder() {
@@ -5127,8 +4523,8 @@ mod editor_module_tests {
         let modules = HostConfig::resolve_editor_modules(&root.join(EDITOR_DIRECTORY), "egui")
             .expect("a seeded editor folder resolves");
 
-        let names: Vec<&str> = modules.iter().map(|module| module.name.as_str()).collect();
-        assert_eq!(names, ["pill_editor_alpha", "pill_editor_shell"]);
+        let crate_names: Vec<&str> = modules.iter().map(|module| module.name.as_str()).collect();
+        assert_eq!(crate_names, ["pill_editor_alpha", "pill_editor_shell"]);
         let shell = &modules[1];
         assert!(shell.is_editor_crate);
         assert_eq!(shell.folder, EDITOR_DIRECTORY);
@@ -5140,8 +4536,6 @@ mod editor_module_tests {
             shell.wrapper_directory,
             "editor/generated/host_module_pill_editor_shell"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A workspace without an editor folder has no editor modules.
@@ -5153,7 +4547,6 @@ mod editor_module_tests {
             .expect("a missing folder is not an error");
 
         assert!(modules.is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A crate in the editor folder still tagged for the `pill_ui` frontend is
@@ -5163,13 +4556,12 @@ mod editor_module_tests {
         let root = ScratchDirectory::new("editor_modules_retired");
         seed_editor_folder_crate(&root, "pill_editor_old", "pill_editor_old", Some("pill_ui"));
 
-        let refused = HostConfig::resolve_editor_modules(&root.join(EDITOR_DIRECTORY), "egui");
+        let refusal = HostConfig::resolve_editor_modules(&root.join(EDITOR_DIRECTORY), "egui");
 
         assert!(
-            matches!(&refused, Err(ConfigError::RetiredEditorFrontend { name }) if name == "pill_editor_old"),
-            "{refused:?}"
+            matches!(&refusal, Err(ConfigError::RetiredEditorFrontend { name }) if name == "pill_editor_old"),
+            "{refusal:?}"
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The module's wrapper is written into the editor folder's `generated/`,
@@ -5193,22 +4585,20 @@ mod editor_module_tests {
             .join(EDITOR_DIRECTORY)
             .join(GENERATED_DIRECTORY)
             .join("host_module_pill_editor_shell");
-        let manifest = std::fs::read_to_string(wrapper.join("Cargo.toml")).unwrap();
+        let manifest_text = std::fs::read_to_string(wrapper.join("Cargo.toml")).unwrap();
         assert!(
-            manifest.contains("name = \"host_module_pill_editor_shell\""),
-            "{manifest}"
+            manifest_text.contains("name = \"host_module_pill_editor_shell\""),
+            "{manifest_text}"
         );
         assert!(
-            manifest.contains("pill_editor_shell = { path ="),
-            "the wrapper links the module by its path: {manifest}"
+            manifest_text.contains("pill_editor_shell = { path ="),
+            "the wrapper links the module by its path: {manifest_text}"
         );
-        let source = std::fs::read_to_string(wrapper.join("src").join("lib.rs")).unwrap();
+        let source_text = std::fs::read_to_string(wrapper.join("src").join("lib.rs")).unwrap();
         assert!(
-            source.contains("pill_editor_shell::__pill_module_entry_points!();"),
-            "{source}"
+            source_text.contains("pill_editor_shell::__pill_module_entry_points!();"),
+            "{source_text}"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -5282,22 +4672,20 @@ mod project_editor_crate_tests {
             configuration.wrapper_library_name,
             "host_module_project_editor"
         );
-        let manifest =
+        let manifest_text =
             std::fs::read_to_string(wrapper_directory(&root).join("Cargo.toml")).unwrap();
         assert!(
-            manifest.contains("name = \"host_module_project_editor\""),
-            "{manifest}"
+            manifest_text.contains("name = \"host_module_project_editor\""),
+            "{manifest_text}"
         );
         assert!(
-            manifest.contains("project_editor = { path ="),
-            "the wrapper links the editor crate by its resolved path: {manifest}"
+            manifest_text.contains("project_editor = { path ="),
+            "the wrapper links the editor crate by its resolved path: {manifest_text}"
         );
         assert!(wrapper_directory(&root)
             .join("src")
             .join("lib.rs")
             .is_file());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5312,8 +4700,6 @@ mod project_editor_crate_tests {
             !wrapper_directory(&root).exists(),
             "no wrapper is written for a crate that does not exist"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5328,8 +4714,6 @@ mod project_editor_crate_tests {
             "a crate tagged for another frontend is left out"
         );
         assert!(!wrapper_directory(&root).exists());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5343,8 +4727,6 @@ mod project_editor_crate_tests {
             ConfigError::RetiredEditorFrontend { name } => assert_eq!(name, "project_editor"),
             other => panic!("expected the retired-frontend error, got {other:?}"),
         }
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5360,36 +4742,38 @@ mod project_editor_crate_tests {
         resolve_project_editor_crate(&root, "project", "project", "egui")
             .unwrap()
             .expect("the project's editor crate resolves");
-        let kept = wrapper_directory(&root);
-        assert!(kept.join("Cargo.toml").is_file());
-        let stale = root
+        let kept_wrapper = wrapper_directory(&root);
+        assert!(kept_wrapper.join("Cargo.toml").is_file());
+        let stale_wrapper = root
             .join(PROJECT_MEMBER_DIRECTORY)
             .join(format!("{HOST_MODULE_MEMBER_PREFIX}another_project_editor"));
-        std::fs::create_dir_all(&stale).unwrap();
-        std::fs::write(stale.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        std::fs::create_dir_all(&stale_wrapper).unwrap();
+        std::fs::write(
+            stale_wrapper.join("Cargo.toml"),
+            "[package]\nname = \"x\"\n",
+        )
+        .unwrap();
 
-        prune_stale_project_editor_wrappers(&root, Some(kept.as_path()));
+        prune_stale_project_editor_wrappers(&root, Some(kept_wrapper.as_path()));
         assert!(
-            kept.join("Cargo.toml").is_file(),
+            kept_wrapper.join("Cargo.toml").is_file(),
             "the wrapper of the project this host runs survives"
         );
         assert!(
-            !stale.exists(),
+            !stale_wrapper.exists(),
             "a wrapper of a project the host no longer runs must be gone"
         );
 
         prune_stale_project_editor_wrappers(&root, None);
         assert!(
-            kept.join("Cargo.toml").is_file(),
+            kept_wrapper.join("Cargo.toml").is_file(),
             "a game posture keeps the wrapper of an editor crate that still exists: \
              an editor host beside it is still loading that module"
         );
         assert!(
-            !stale.exists(),
+            !stale_wrapper.exists(),
             "a wrapper naming no live crate is pruned in either posture"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A settings edit that moves a build option rewrites that module's wrapper
@@ -5419,14 +4803,14 @@ mod project_editor_crate_tests {
              ray_tracing = { default = false }\n",
         )
         .expect("the manifest is written");
-        let location =
+        let crate_location =
             super::find_extension_crate(&root_path.join(super::EXTENSION_DIRECTORY), "pill_probe")
                 .expect("the probe crate is found");
         let wrappers = [super::WrapperTarget {
-            extension: super::ExtensionConfig::workspace_member(&location),
+            extension: super::ExtensionConfig::workspace_member(&crate_location),
             is_renderer_module: false,
         }];
-        let project = |build: &str| {
+        let project_settings_for = |build: &str| {
             let directory = ScratchDirectory::new("wrapper_settings_project");
             std::fs::write(
                 directory.path().join(super::PROJECT_SETTINGS_FILE),
@@ -5437,28 +4821,38 @@ mod project_editor_crate_tests {
             .expect("the project file writes");
             super::ProjectSettings::read(directory.path()).expect("the project reads")
         };
-        let off = project("");
-        let on = project("    build:\n      ray_tracing: true\n");
+        let option_off_settings = project_settings_for("");
+        let option_on_settings = project_settings_for("    build:\n      ray_tracing: true\n");
 
-        let rebuilt = super::rewrite_wrappers_for_settings(&root_path, &wrappers, &off, &on)
-            .expect("the wrapper is rewritten");
+        let rewritten_modules = crate::generated_members::rewrite_wrappers_for_settings(
+            &root_path,
+            &wrappers,
+            &option_off_settings,
+            &option_on_settings,
+        )
+        .expect("the wrapper is rewritten");
         assert_eq!(
-            rebuilt,
+            rewritten_modules,
             ["pill_probe"],
             "the module whose option moved is named"
         );
 
-        let again = super::rewrite_wrappers_for_settings(&root_path, &wrappers, &on, &on)
-            .expect("nothing is rewritten");
+        let second_rewrite_modules = crate::generated_members::rewrite_wrappers_for_settings(
+            &root_path,
+            &wrappers,
+            &option_on_settings,
+            &option_on_settings,
+        )
+        .expect("nothing is rewritten");
         assert!(
-            again.is_empty(),
-            "the same settings rewrite no wrapper: {again:?}"
+            second_rewrite_modules.is_empty(),
+            "the same settings rewrite no wrapper: {second_rewrite_modules:?}"
         );
     }
 
-    /// A build option follows the project: the wrapper turns on the features the
-    /// project chose, keeps the module's own features, and refuses a name the
-    /// manifest never declared.
+    /// A build option follows the project. The wrapper turns on the features
+    /// the project chose, keeps the module's own features, and refuses a name
+    /// the manifest never declared.
     #[test]
     fn a_build_option_follows_the_project() {
         let root = ScratchDirectory::new("wrapper_build_options");
@@ -5485,17 +4879,17 @@ mod project_editor_crate_tests {
              ray_tracing = { default = false }\n",
         )
         .expect("the manifest is written");
-        let location =
+        let crate_location =
             super::find_extension_crate(&root_path.join(super::EXTENSION_DIRECTORY), "pill_probe")
                 .expect("the probe crate is found");
-        let extension = super::ExtensionConfig::workspace_member(&location);
+        let extension = super::ExtensionConfig::workspace_member(&crate_location);
         let manifest_path = root_path
             .join(&extension.wrapper_directory)
             .join("Cargo.toml");
         let written_features = || {
-            let manifest =
+            let manifest_text =
                 std::fs::read_to_string(&manifest_path).expect("the wrapper manifest is written");
-            manifest
+            manifest_text
                 .lines()
                 .find(|line| line.starts_with("pill_probe = "))
                 .expect("the wrapper links the extension")
@@ -5510,9 +4904,9 @@ mod project_editor_crate_tests {
             written_features()
         );
 
-        let mut chosen = BTreeMap::new();
-        chosen.insert("ray_tracing".to_string(), true);
-        super::materialize_host_module_wrapper(&root_path, &extension, false, &chosen)
+        let mut chosen_options = BTreeMap::new();
+        chosen_options.insert("ray_tracing".to_string(), true);
+        super::materialize_host_module_wrapper(&root_path, &extension, false, &chosen_options)
             .expect("a project that turns the option on writes the wrapper");
         assert!(
             written_features().contains("features = [\"internal\", \"ray_tracing\"]"),
@@ -5520,14 +4914,14 @@ mod project_editor_crate_tests {
             written_features()
         );
 
-        let mut unknown = BTreeMap::new();
-        unknown.insert("gpu_timing".to_string(), true);
-        let refused =
-            super::materialize_host_module_wrapper(&root_path, &extension, false, &unknown);
+        let mut unknown_options = BTreeMap::new();
+        unknown_options.insert("gpu_timing".to_string(), true);
+        let refusal =
+            super::materialize_host_module_wrapper(&root_path, &extension, false, &unknown_options);
         assert!(
-            matches!(&refused, Err(ConfigError::UnknownModuleFeature { module, option })
+            matches!(&refusal, Err(ConfigError::UnknownModuleFeature { module, option })
                 if module == "pill_probe" && option == "gpu_timing"),
-            "{refused:?}"
+            "{refusal:?}"
         );
     }
 }

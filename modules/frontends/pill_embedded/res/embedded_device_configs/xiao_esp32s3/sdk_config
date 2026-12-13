@@ -1,0 +1,18 @@
+# Embedded device build settings for the Seeed Studio XIAO ESP32S3, with its PSRAM left
+# off. The embedded device carries 8 MB of octal PSRAM, but nothing here
+# turns it on, so the image runs from internal RAM alone. `../xiao_esp32s3_psram`
+# is the same embedded device with PSRAM on.
+#
+# The shared settings (`../esp32_c6_devkitc_1_n8/sdk_config`) are layered under
+# this file, and everything in them that names no embedded device config applies
+# here too,
+# including the 8 MB flash size. Build for it with a build target whose
+# `embedded_device:` names `xiao_esp32s3`.
+
+# The console on the chip's own USB-Serial-JTAG rather than UART0. The display is
+# wired to the D6 and D7 pads, which are GPIO 43 and 44 - UART0's pins on this
+# embedded device - so every log byte sent there would arrive on the
+# display's clock line. The embedded device has one USB-C, which carries
+# both the flash and this console; ROM
+# messages still go out on UART0 at boot, while the display is held in reset.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

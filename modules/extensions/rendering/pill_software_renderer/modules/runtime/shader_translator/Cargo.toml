@@ -1,0 +1,34 @@
+[package]
+name = "pill_shader_translator"
+version = "0.1.0"
+edition = "2021"
+
+[lints]
+workspace = true
+
+# A host-side tool only: device builds never link it, so naga stays out of the
+# renderer's manifest.
+[lib]
+# Named after the crate so the debugger's file-name fallback has one candidate.
+path = "src/pill_shader_translator.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+# The WGSL front end and its typed IR; any 30 release, since the GPU stack resolves one already.
+naga = { version = "30", features = ["wgsl-in"] }
+pill_renderer_api = { path = "../../../../../../rendering/pill_renderer_api" }
+pill_settings = { path = "../../../../../../hosting/pill_settings" }
+pill_engine = { path = "../../../../../../engine/pill_engine" }
+
+pill_software_renderer_config = { path = "../config" }
+serde_norway = "0.9"
+serde_json = "1"
+
+[[bin]]
+# The check a build that names an embedded device runs; it can also be run by hand.
+name = "pill_shader_check"
+path = "src/main.rs"
+
+[dev-dependencies]
+# A test compiles generated modules, which name its vector and matrix types.
+pill_shader_runtime = { path = "../shader_runtime" }

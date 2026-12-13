@@ -10,10 +10,10 @@
 //!
 //! # Design
 //!
-//! Each module keeps its old crate-root path: the crate re-exports every one of
-//! them (`pub use ecs::{archetype, …}` in `lib.rs`), so moving a file into this
-//! group changes no caller - not the facade's glob re-export and not a
-//! `crate::entity::Entity` path inside the crate.
+//! Each module here is also re-exported from the crate root
+//! (`pub use ecs::{archetype, …}` in `lib.rs`). Moving a file into this group
+//! therefore changes no caller: the facade's glob re-export still works, and
+//! so does a path such as `crate::entity::Entity` inside the crate.
 
 /// Archetype-based component storage with structure-of-arrays layout.
 pub mod archetype;

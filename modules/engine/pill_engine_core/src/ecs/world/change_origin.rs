@@ -11,17 +11,17 @@
 //!
 //! # Design
 //!
-//! The origin is world state, not a parameter of every structural call: the
+//! The origin is world state, not a parameter of every structural call. The
 //! command executors, the eager API and the scene loader all reach the same
 //! field, and a nested scope restores what it found. The default is
-//! [`ChangeOrigin::Simulation`], which is what game code gets for free and what
-//! a shipping build never changes.
+//! [`ChangeOrigin::Simulation`], which is what game code gets for free.
 //!
 //! A scope only labels what happens inside it. The attachment and removal
 //! passes read the origin when they run, which is inside the scope that made
-//! the change: the editor wraps the batch application *and* its flush, so a
-//! command queued under `Authoring` is executed under `Authoring` too.
+//! the change. The editor wraps the batch application and its flush together,
+//! so a command queued under `Authoring` is executed under `Authoring` too.
 
+// Current crate
 use super::*;
 use crate::scripting::{CreateCause, DestroyCause};
 
@@ -33,7 +33,7 @@ use crate::scripting::{CreateCause, DestroyCause};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChangeOrigin {
     /// Game code, through the frame's command queue or the eager world API.
-    /// The default, and the only origin a shipping build produces.
+    /// The default.
     #[default]
     Simulation,
     /// Code outside the simulation: the editor, a tool, a test.
@@ -100,7 +100,7 @@ impl World {
     /// Sets the origin structural changes are labelled with.
     ///
     /// [`Self::with_change_origin`] is the form that puts the previous value
-    /// back; this one is for a caller that manages the pair itself.
+    /// back; this one is for a caller that saves and restores the value itself.
     pub(crate) fn set_change_origin(&mut self, origin: ChangeOrigin) {
         self.change_origin = origin;
     }
@@ -108,18 +108,17 @@ impl World {
     /// Runs `run` with `origin` as the world's change origin.
     ///
     /// The previous origin is put back when `run` returns, so nested scopes
-    /// layer. A panic inside `run` leaves the scoped value in place: the
-    /// process is unwinding out of a frame, which the engine does not continue
-    /// from.
+    /// work. A panic inside `run` leaves the scoped value in place: the process
+    /// is unwinding out of a frame, and the engine does not continue from there.
     pub fn with_change_origin<R>(
         &mut self,
         origin: ChangeOrigin,
         run: impl FnOnce(&mut World) -> R,
     ) -> R {
-        let previous = self.change_origin;
+        let previous_origin = self.change_origin;
         self.change_origin = origin;
-        let result = run(self);
-        self.change_origin = previous;
-        result
+        let run_output = run(self);
+        self.change_origin = previous_origin;
+        run_output
     }
 }

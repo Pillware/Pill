@@ -1,4 +1,5 @@
-//! What exists because an editor asks for it.
+//! The editor side of the renderer contract: what an editor sends a renderer,
+//! and what a renderer sends back.
 //!
 //! # Responsibilities
 //!
@@ -9,43 +10,55 @@
 //!   ([`picking::PickRequests`], [`picking::PickResults`]).
 //! - Ask for an asset preview drawn off-screen and carry its pixels back
 //!   ([`preview::PreviewRequests`], [`preview::PreviewResults`]).
+//! - Ask for one off-screen snapshot of the scene and carry its answer back
+//!   ([`snapshot::SnapshotRequests`], [`snapshot::SnapshotResults`]).
 //! - Carry the scene icons a renderer draws for the editor's entities, and the
 //!   sheet they sample ([`icons::EditorIcons`], [`icons::IconQuad`]).
-//! - Say what a newly created file should name, for the content a renderer owns
+//! - Say which shader a newly created file should name
 //!   ([`defaults::DefaultShader`]).
 //!
 //! # Design
 //!
-//! Everything here is reached through `pill_renderer_api::editor::`, and
-//! nothing here is re-exported at the crate root: a frontend that is not an
-//! editor never needs any of it, so the contract's own surface says which types
-//! only an editor uses. The values still travel as world resources between a
-//! frontend and a renderer, which is why they live in the contract at all.
+//! Everything here is reached through `pill_renderer_api::editor::`, and none
+//! of it is re-exported at the crate root. A frontend that is not an editor
+//! never needs any of it, so the module layout alone shows which types only an
+//! editor uses.
 //!
-//! The frame keeps the editor's inputs as plain fields ([`crate::RenderFrame`]'s
-//! `editor_views`, `grid_cell_size` and `preview_requests`), so a renderer reads
-//! one frame and needs no other editor resource.
+//! Most of these values are world resources, so an editor and a renderer can
+//! share them without either one linking the other. That is why they live in
+//! the contract at all.
+//!
+//! The editor's inputs reach a renderer inside one frame
+//! ([`crate::RenderFrame`]), as plain fields such as `editor_views`,
+//! `grid_cell_size`, `snapshot_requests`, `outlines` and `icon_quads`.
+//! `PillRenderer::render` therefore receives the editor's input only through
+//! that frame.
 
 // =============================================================================
 // Modules
 // =============================================================================
 
-/// What a renderer tells an editor about the content it draws.
+/// The shader a newly created material or pass should name. The renderer that
+/// owns the chain reports which one it is.
 pub mod defaults;
 
-/// The scene grid of the view-bound surfaces: whether it is on, its line
-/// spacing, and the spacing one frame uses.
+/// The scene grid the editor's own surfaces draw: whether the grid is on, how
+/// far apart its lines sit, and the spacing one frame ends up using.
 pub mod grid;
 
-/// Picking: the requests a frontend asks and the answers a renderer delivers.
+/// The scene icons an editor asks a renderer to draw, and the sheet they are
+/// sampled from.
+pub mod icons;
+
+/// Picking: the requests a frontend sends and the answers a renderer delivers.
 pub mod picking;
 
 /// Asset previews: off-screen renders the editor asks a renderer for.
 pub mod preview;
 
-/// The scene icons an editor asks a renderer to draw, and the sheet they are
-/// sampled from.
-pub mod icons;
+/// Snapshots: one off-screen render of the scene, answered with its colours or
+/// with the instance id under each pixel.
+pub mod snapshot;
 
 /// The entities an editor outlines.
 pub mod selection_outlines;
@@ -59,12 +72,14 @@ pub mod views;
 
 pub use defaults::{ensure_editor_resources, DefaultShader};
 pub use grid::{frame_grid, SceneGrid};
-pub use picking::{
-    decode_pick_value, PickHit, PickRequest, PickRequests, PickResult, PickResults, PICK_HANDLE_BIT,
-};
+pub use picking::{PickHit, PickRequest, PickRequests, PickResult, PickResults};
 pub use preview::{
     ensure_preview_resources, PreviewAsset, PreviewGeneration, PreviewImage, PreviewRequest,
     PreviewRequests, PreviewResults,
 };
 pub use selection_outlines::SelectionOutlines;
+pub use snapshot::{
+    ensure_snapshot_resources, SnapshotAnswer, SnapshotCamera, SnapshotContent, SnapshotOutput,
+    SnapshotRequest, SnapshotRequests, SnapshotResult, SnapshotResults,
+};
 pub use views::editor_view_surfaces;

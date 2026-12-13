@@ -1,0 +1,19 @@
+format_version: 1
+asset_type: pill_rendering::Shader
+guid: 79ad2e2929813e8532c45794157f79d4
+settings:
+  vertex: shaders/sky/sky_vertex.wgsl
+  parameters:
+  - name: sky_tint
+    type: Color
+  - name: sky_exposure
+    type: Scalar
+  - name: sky_rotation
+    type: Scalar
+  textures:
+  - name: sky
+    type: Equirect
+    texture_binding: 0
+    sampler_binding: 1
+  engine_parameters: true
+  camera_parameters: true

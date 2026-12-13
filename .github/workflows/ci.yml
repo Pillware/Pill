@@ -5,7 +5,7 @@
 # nightly.yml instead: they drive real host processes and real builds.
 #
 # Every command lives in devops/ci_cd/verify.py, the one list CI and
-# AGENTS.md share. CI runs the script once, so a step added there runs here
+# CI runs the script once, so a step added there runs here
 # with no edit to this file. `python devops/ci_cd/verify.py --list` prints the
 # steps, and a local run of the script executes the same commands.
 name: CI
@@ -34,17 +34,22 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            slang_asset: '*-windows-x86_64.zip'
+            slang_asset: "*-windows-x86_64.zip"
           - os: ubuntu-latest
-            slang_asset: '*-linux-x86_64.zip'
+            slang_asset: "*-linux-x86_64.zip"
           - os: macos-latest
-            slang_asset: '*-macos-aarch64.zip'
+            slang_asset: "*-macos-aarch64.zip"
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The commit policy reads every commit message reachable from HEAD;
+          # checkout's default shallow clone holds only the tip, which would
+          # leave the step unable to see the history it checks.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -63,7 +68,7 @@ jobs:
           tool: nextest
 
       - name: Install system dependencies
-        if: runner.os == 'Linux'  # the only OS-specific step
+        if: runner.os == 'Linux' # the only OS-specific step
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -99,7 +104,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
       - name: Install Python dependencies
         run: python -m pip install pyyaml pillow
 
@@ -108,8 +113,12 @@ jobs:
         # verify.py prints each check as a collapsible log group and writes
         # its PASS/FAIL table to the job summary; --keep-going reports every
         # failing check, not only the first.
+        #
+        # Base ref for the commit policy's size check: a detached checkout has
+        # no upstream, and `origin/main` is hundreds of commits behind `golden`.
+        env:
+          PILL_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || '' }}
         run: python devops/ci_cd/verify.py --keep-going --quick
-
 
   web-size:
     # Builds the headless example for the browser and fails when its wasm
@@ -124,6 +133,14 @@ jobs:
         with:
           workspaces: build/pill_web_app
           cache-directories: build/build_meta/web_target
+      - name: Fetch the crates the build resolves
+        # The size report resolves `pill_settings` with `cargo --offline`, so
+        # every package in the graph must already sit in the registry cache.
+        # That cache is keyed on the generated `build/pill_web_app`, so its key
+        # never changes and a dependency new to the graph (`ahash`) is missing.
+        run: |
+          cargo fetch --manifest-path modules/Cargo.toml
+          cargo fetch --manifest-path modules/Cargo.toml --target wasm32-unknown-unknown
       - name: Install wasm-pack
         uses: taiki-e/install-action@v2
         with:
@@ -131,7 +148,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
       - name: Install Python dependencies
         run: python -m pip install pyyaml
 

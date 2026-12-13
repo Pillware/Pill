@@ -2,24 +2,24 @@
 //!
 //! # Responsibilities
 //!
-//! - [`parse`]: one document's bytes - a `.meta` sidecar, a standalone asset
-//!   file, or one of the editor's own state files - as the untyped value tree
-//!   every reader works in.
-//! - [`render`]: one document as the YAML text the engine writes, with a
-//!   trailing newline and no document marker.
+//! - [`parse`] turns one document's bytes into the untyped value tree every
+//!   reader works in. The same call serves a `.meta` sidecar, a standalone
+//!   asset file and one of the editor's own state files.
+//! - [`render`] turns one document into the YAML text the engine writes. The
+//!   text ends with one newline and carries no `---` document marker.
 //!
 //! # Design
 //!
 //! A `.meta` sidecar and a standalone asset file are both YAML documents with
-//! the same header - `format_version`, `asset_type` and `guid` - followed by
-//! the type's body under `settings` or `asset`. The editor's state files (dock
+//! the same header: `format_version`, `asset_type` and `guid`, followed by the
+//! type's body under `settings` or `asset`. The editor's state files (dock
 //! layout, preferences, keybindings, recovery snapshot) are plain YAML
-//! mappings without that header, and read and write through the same two
-//! functions. Keeping one parser and one writer here means the engine, the
-//! development host and the editors cannot drift apart on the file format.
+//! mappings without that header. They all read and write through the same two
+//! functions, so the engine, the development host and the editors cannot
+//! drift apart on the file format.
 //!
-//! A document is read into [`serde_json::Value`], not into a typed structure:
-//! the readers above this module know the body's field names but not the
+//! A document is read into [`serde_json::Value`], not into a typed structure.
+//! The readers above this module know the body's field names but not the
 //! type's Rust shape, and each asset type converts the body through its own
 //! serde implementation. YAML and this value model agree on every value an
 //! asset file uses: mappings, sequences, strings, integers, floats, booleans
@@ -28,16 +28,20 @@
 // External crates
 use serde::Serialize;
 
-/// Parses one asset document from `bytes`.
+// =============================================================================
+// Free Functions
+// =============================================================================
+
+/// Parses one document from `bytes`.
 ///
 /// # Errors
 ///
-/// A message saying the bytes are not a YAML document.
+/// Returns a message saying the bytes are not a valid YAML document.
 pub fn parse(bytes: &[u8]) -> Result<serde_json::Value, String> {
     serde_norway::from_slice(bytes).map_err(|error| format!("not valid YAML: {error}"))
 }
 
-/// Renders `document` as the YAML text an asset file holds.
+/// Renders `document` as the YAML text a saved document holds.
 ///
 /// The text ends with exactly one newline and carries no `---` document
 /// marker, so a file the engine writes has the same shape as one a person
@@ -45,18 +49,25 @@ pub fn parse(bytes: &[u8]) -> Result<serde_json::Value, String> {
 ///
 /// # Errors
 ///
-/// A message when `document` cannot be written as YAML.
+/// Returns a message when `document` cannot be written as YAML.
 pub fn render<T>(document: &T) -> Result<Vec<u8>, String>
 where
     T: Serialize + ?Sized,
 {
     let text = serde_norway::to_string(document)
         .map_err(|error| format!("the document cannot be written as YAML: {error}"))?;
-    let text = text.strip_prefix("---\n").unwrap_or(&text);
-    let mut bytes = text.trim_end_matches('\n').as_bytes().to_vec();
+    let text_without_marker = text.strip_prefix("---\n").unwrap_or(&text);
+    let mut bytes = text_without_marker
+        .trim_end_matches('\n')
+        .as_bytes()
+        .to_vec();
     bytes.push(b'\n');
     Ok(bytes)
 }
+
+// =============================================================================
+// Tests
+// =============================================================================
 
 #[cfg(test)]
 mod tests {

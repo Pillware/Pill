@@ -284,7 +284,7 @@ def area_checks(paths: Sequence[str]) -> List[Check]:
     # the wasm target, and the page smoke suite builds a project and draws it
     # in a headless browser.
     if has("modules/frontends/pill_web/**", "modules/editor/pill_web_editor/**",
-           "devops/tools/build_web.py", "devops/tools/web/**"):
+           "devops/core/web.py", "devops/tools/web/**"):
         selected.append(cargo_check("check pill_web (wasm)",
                                     ("check", "-p", "pill_web", "--target", "wasm32-unknown-unknown",
                                      "--offline"),
@@ -468,7 +468,7 @@ RULE_GLOBS: List[Tuple[str, Tuple[str, ...]]] = [
                         "modules/hosting/pill_development_host/src/config.rs")),
     ("editor-crates", ("modules/editor/pill_editor_core/**", "modules/editor/pill_editor_shell/**")),
     ("editor-frontend", ("modules/editor/pill_editor/**", "modules/editor/pill_editor_shell/**")),
-    ("web-frontend", ("modules/frontends/pill_web/**", "devops/tools/build_web.py", "devops/tools/web/**")),
+    ("web-frontend", ("modules/frontends/pill_web/**", "devops/core/web.py", "devops/tools/web/**")),
     ("engine-core", ("modules/engine/pill_engine_core/**", "modules/engine/pill_engine/**", "modules/engine/pill_engine_macros/**")),
     ("pill-core", ("modules/engine/pill_core/**",)),
     ("host", ("modules/hosting/pill_development_host/**", "modules/hosting/pill_hot_scan/**")),

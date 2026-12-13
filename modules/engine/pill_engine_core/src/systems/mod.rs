@@ -11,21 +11,22 @@
 //!
 //! # Design
 //!
-//! Each module keeps its old crate-root path: the crate re-exports every one of
-//! them (`pub use systems::{scheduler, …}` in `lib.rs`), so moving a file into
-//! this group changes no caller - not the facade's glob re-export and not a
-//! `crate::scripting::ScriptContext` path inside the crate.
+//! Every module here is also reachable at its crate-root path. `lib.rs`
+//! re-exports all three (`pub use systems::{scheduler, scripting, system}`), and
+//! the facade re-exports this crate, so callers keep naming `crate::scheduler`,
+//! `crate::scripting` and `crate::system`.
 //!
-//! [`scripting`] is the trait that declares the lifecycle methods, and the
-//! context they run with. The dispatch that decides when a lifecycle method
-//! runs walks a world, so it lives beside the world (the `scripting` module
-//! under [`crate::ecs::world`]).
+//! [`scripting`] holds the trait that declares the lifecycle methods, and the
+//! restricted context they run with. The code that decides when a lifecycle
+//! method runs walks a world, so it lives beside the world, in the private
+//! `scripting` module under [`crate::ecs::world`].
 
-/// Dependency analysis and parallel batch scheduling for system execution.
+/// Works out which systems may run at the same time and groups them into
+/// parallel batches.
 pub mod scheduler;
 
-/// Script components: a component trait with an update step, and a context
-/// that defers structural changes until it is safe to apply them.
+/// Script components: the trait with its five lifecycle methods, and a context
+/// that queues structural changes until it is safe to apply them.
 pub mod scripting;
 
 /// How a plain function's parameters are pulled from the world so the function

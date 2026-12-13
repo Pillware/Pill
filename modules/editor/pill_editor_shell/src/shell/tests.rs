@@ -7,15 +7,19 @@
 //!   shared selection's moves and the Inspector's rows and settings.
 //! - The shared chrome: the popup's dismissal rule, the left-aligned row, the
 //!   logged row placements and the floating toolbox's rows.
+//! - The commands a module places: the data button, the module's own draw
+//!   function, the menu rows and the commands each place offers.
+//! - The caption strip's geometry: the window buttons, the drag zones, the
+//!   resize bands and the play band.
 //! - The prompts: the generic modal prompt's keys and busy state, and the
 //!   quit prompt's answers built on it.
 //!
 //! # Design
 //!
-//! The shell declares this module as `#[cfg(test)] pub mod tests`, so nothing
-//! here is built into the module the host loads, and `use super::*;` reaches
-//! every shell item. A test that needs pointer events goes through
-//! [`run_pass_with`]; the rest use [`run_pass`].
+//! The shell declares this module as `#[cfg(test)] pub mod tests`, so the
+//! module the host loads does not contain it, and `use super::*;` reaches
+//! every shell item. A test that sends pointer events or key presses uses
+//! [`run_pass_with`]; a test that only draws a body uses [`run_pass`].
 
 // External crates
 use pill_engine::Engine;
@@ -27,74 +31,6 @@ use super::*;
 // Free functions
 // =============================================================================
 
-/// The artifact declares exactly one system: the shell pass. A second
-/// declaration would run two egui passes per frame.
-#[test]
-fn the_shell_declares_one_system() {
-    let mut engine = Engine::new();
-    pill_engine::declarations::register_all_systems(&mut engine);
-    let names: Vec<String> = engine
-        .system_snapshots()
-        .into_iter()
-        .map(|snapshot| snapshot.name)
-        .collect();
-    assert_eq!(names, ["editor_shell"], "{names:?}");
-}
-
-/// A row's hover text is the tooltip its type declared, and the whole key when
-/// the type declared none.
-#[test]
-fn a_settings_row_shows_the_tooltip_its_type_declared() {
-    let decorators = [
-        AssetFieldDecorator {
-            key: "ambient_sinks".to_owned(),
-            decorator: FieldDecorator::Tooltip("Voices for sounds in this scene.".to_owned()),
-        },
-        AssetFieldDecorator {
-            key: "ear_separation".to_owned(),
-            decorator: FieldDecorator::Range {
-                min: 0.1,
-                max: 10.0,
-            },
-        },
-    ];
-
-    assert_eq!(
-        inspector_settings::settings_row_tooltip(&decorators, "ambient_sinks"),
-        "Voices for sounds in this scene."
-    );
-    assert_eq!(
-        inspector_settings::settings_row_tooltip(&decorators, "gain"),
-        "gain",
-        "an undeclared row keeps its key as the hover text"
-    );
-}
-
-/// A declared range becomes the slider's bounds, and a row with no range keeps
-/// its drag value.
-#[test]
-fn a_settings_row_draws_the_range_its_type_declared() {
-    let decorators = [AssetFieldDecorator {
-        key: "ear_separation".to_owned(),
-        decorator: FieldDecorator::Range {
-            min: 0.1,
-            max: 10.0,
-        },
-    }];
-
-    assert_eq!(
-        inspector_settings::settings_row_range(&decorators, "ear_separation"),
-        Some((0.1, 10.0))
-    );
-    assert_eq!(
-        inspector_settings::settings_row_range(&decorators, "gain"),
-        None,
-        "a row without a range keeps its drag value"
-    );
-}
-
-// =============================================================================
-
 /// Runs one egui pass for its side effects and discards the output.
 ///
 /// A test has no GPU, so it never applies the texture updates the pass
@@ -102,12 +38,12 @@ fn a_settings_row_draws_the_range_its_type_declared() {
 /// unapplied updates is dropped, so the helper clears them first, which is
 /// what epaint asks of a caller that ignores the updates.
 ///
-/// `#[cfg(test)]` is the gate `#[test]` puts on a test function. It keeps this
-/// helper out of the hot-patch function inventory, which names functions by
-/// module path and cannot name one the library build leaves out.
+/// The `#[cfg(test)]` gate keeps this helper out of the hot-patch function
+/// inventory. Without it the inventory would hold the address of a function
+/// the library build does not contain, and the library would not compile.
 #[cfg(test)]
-fn run_pass(context: &egui::Context, pass: &mut dyn FnMut(&mut egui::Ui)) {
-    let mut frame_output = context.run_ui(egui::RawInput::default(), pass);
+fn run_pass(context: &egui::Context, draw_ui: &mut dyn FnMut(&mut egui::Ui)) {
+    let mut frame_output = context.run_ui(egui::RawInput::default(), draw_ui);
     frame_output.textures_delta.clear();
 }
 
@@ -119,9 +55,9 @@ fn run_pass(context: &egui::Context, pass: &mut dyn FnMut(&mut egui::Ui)) {
 fn run_pass_with(
     context: &egui::Context,
     events: Vec<egui::Event>,
-    pass: &mut dyn FnMut(&mut egui::Ui),
+    draw_ui: &mut dyn FnMut(&mut egui::Ui),
 ) {
-    let input = egui::RawInput {
+    let raw_input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
             egui::vec2(1280.0, 720.0),
@@ -129,7 +65,7 @@ fn run_pass_with(
         events,
         ..Default::default()
     };
-    let mut frame_output = context.run_ui(input, pass);
+    let mut frame_output = context.run_ui(raw_input, draw_ui);
     frame_output.textures_delta.clear();
 }
 
@@ -137,9 +73,10 @@ fn run_pass_with(
 /// a mesh and a shader source file.
 ///
 /// A macro rather than a function because the patch scanner lists every
-/// module-level function that carries no `cfg` gate, and its inventory is
-/// compiled into the library as well as the tests. A plain function here would
-/// need the `#[cfg(test)]` gate [`run_pass`] carries; a macro needs none.
+/// module-level function, and the inventory it writes is compiled into the
+/// library as well as the tests. A plain function here would need the
+/// `#[cfg(test)]` gate [`run_pass`] carries, so that its address is never
+/// registered; a macro is not scanned at all.
 macro_rules! browser_fixture {
     () => {
         vec![
@@ -187,6 +124,72 @@ macro_rules! browser_fixture {
 // Tests
 // =============================================================================
 
+/// The artifact declares exactly one system, the shell pass. A second
+/// declaration would run two egui passes per frame.
+#[test]
+fn the_shell_declares_one_system() {
+    let mut engine = Engine::new();
+    pill_engine::declarations::register_all_systems(&mut engine);
+    let system_names: Vec<String> = engine
+        .system_snapshots()
+        .into_iter()
+        .map(|snapshot| snapshot.name)
+        .collect();
+    assert_eq!(system_names, ["editor_shell"], "{system_names:?}");
+}
+
+/// A row's hover text is the tooltip its type declared, and the whole key when
+/// the type declared none.
+#[test]
+fn a_settings_row_shows_the_tooltip_its_type_declared() {
+    let decorators = [
+        AssetFieldDecorator {
+            key: "ambient_sinks".to_owned(),
+            decorator: FieldDecorator::Tooltip("Voices for sounds in this scene.".to_owned()),
+        },
+        AssetFieldDecorator {
+            key: "ear_separation".to_owned(),
+            decorator: FieldDecorator::Range {
+                min: 0.1,
+                max: 10.0,
+            },
+        },
+    ];
+
+    assert_eq!(
+        inspector_settings::settings_row_tooltip(&decorators, "ambient_sinks"),
+        "Voices for sounds in this scene."
+    );
+    assert_eq!(
+        inspector_settings::settings_row_tooltip(&decorators, "gain"),
+        "gain",
+        "an undeclared row keeps its key as the hover text"
+    );
+}
+
+/// A row reports the range its type declared, and a row with no range reports
+/// none.
+#[test]
+fn a_settings_row_reports_the_range_its_type_declared() {
+    let decorators = [AssetFieldDecorator {
+        key: "ear_separation".to_owned(),
+        decorator: FieldDecorator::Range {
+            min: 0.1,
+            max: 10.0,
+        },
+    }];
+
+    assert_eq!(
+        inspector_settings::settings_row_range(&decorators, "ear_separation"),
+        Some((0.1, 10.0))
+    );
+    assert_eq!(
+        inspector_settings::settings_row_range(&decorators, "gain"),
+        None,
+        "a row without a range keeps its drag value"
+    );
+}
+
 #[test]
 fn entity_rows_list_the_worlds_entities() {
     let mut engine = Engine::new();
@@ -195,7 +198,7 @@ fn entity_rows_list_the_worlds_entities() {
         .create_entity()
         .build()
         .expect("entity builds");
-    let second = engine
+    let second_entity = engine
         .world_mut()
         .create_entity()
         .build()
@@ -203,10 +206,10 @@ fn entity_rows_list_the_worlds_entities() {
     let snapshot = EditorSnapshot::capture_engine_tiers(&engine, 0, &[], Vec::new());
     let rows = entity_rows(&snapshot);
     assert_eq!(rows.len(), 2);
-    let expected = format!("{}v{}", second.id(), second.generation());
+    let display_id = format!("{}v{}", second_entity.id(), second_entity.generation());
     assert!(
         rows.iter()
-            .any(|(entity, label)| *entity == second && label.contains(&expected)),
+            .any(|(entity, label)| *entity == second_entity && label.contains(&display_id)),
         "the second entity's row carries its display id: {rows:?}"
     );
 }
@@ -229,8 +232,8 @@ fn the_systems_rows_name_the_worlds_systems() {
 /// The tree, the path bar and the grid agree on which folder is open.
 ///
 /// Opening a folder expands its parent folders, but not the folder's own row,
-/// because the folder's children are listed in the grid. A row's caret opens
-/// and closes that row, and the path bar gets one segment for each folder from
+/// because the folder's children are listed in the grid. The caret toggles a
+/// row open and closed, and the path bar gets one segment for each folder from
 /// the root down to the open folder.
 #[test]
 fn the_browser_opens_a_folder_and_the_tree_follows() {
@@ -552,45 +555,52 @@ fn tiles_pick_an_icon_from_the_kind_and_the_extension() {
         has_meta: false,
         guid: None,
     };
-    let declared = editor_icons::IconRegistry::default();
+    let icons_declared = editor_icons::IconRegistry::default();
     assert_eq!(
-        asset_icon(&row("models", "folder"), &declared),
+        asset_icon(&row("models", "folder"), &icons_declared),
         icons::Icon::Folder
     );
     assert_eq!(
-        asset_icon(&row("models/cube.obj", "pill_rendering::Mesh"), &declared),
+        asset_icon(
+            &row("models/cube.obj", "pill_rendering::Mesh"),
+            &icons_declared
+        ),
         icons::Icon::Cube
     );
     assert_eq!(
         asset_icon(
             &row("textures/skin.png", "pill_rendering::Texture"),
-            &declared
+            &icons_declared
         ),
         icons::Icon::Image
     );
     assert_eq!(
         asset_icon(
             &row("textures/stone.material", "pill_rendering::Material"),
-            &declared
+            &icons_declared
         ),
         icons::Icon::Sphere
     );
     assert_eq!(
-        asset_icon(&row("shaders/code.wgsl", "file"), &declared),
+        asset_icon(&row("shaders/code.wgsl", "file"), &icons_declared),
         icons::Icon::Code
     );
     assert_eq!(
-        asset_icon(&row("config.ini", "file"), &declared),
+        asset_icon(&row("config.ini", "file"), &icons_declared),
         icons::Icon::File
     );
 }
 
 #[test]
 fn a_declared_asset_type_draws_its_declared_icon() {
-    let mut declared = editor_icons::IconRegistry::default();
-    declared.declare("demo::Sound", icons::Icon::Play);
-    // The tile and the Inspector's asset rows ask this one rule.
-    assert_eq!(asset_type_icon(&declared, "demo::Sound"), icons::Icon::Play);
+    let mut icons_declared = editor_icons::IconRegistry::default();
+    icons_declared.declare("demo::Sound", icons::Icon::Play);
+    // The tile, the Inspector's asset rows and the reference fields all ask
+    // this one rule.
+    assert_eq!(
+        asset_type_icon(&icons_declared, "demo::Sound"),
+        icons::Icon::Play
+    );
     let row = AssetListing {
         root: String::new(),
         path: "audio/hum.wav".to_string(),
@@ -600,58 +610,64 @@ fn a_declared_asset_type_draws_its_declared_icon() {
         has_meta: false,
         guid: None,
     };
-    assert_eq!(asset_icon(&row, &declared), icons::Icon::Play);
-    // An undeclared type keeps the icon its name has always named.
+    assert_eq!(asset_icon(&row, &icons_declared), icons::Icon::Play);
+    // An undeclared type takes the icon its last name segment names.
     assert_eq!(
-        asset_type_icon(&declared, "pill_rendering::Material"),
+        asset_type_icon(&icons_declared, "pill_rendering::Material"),
         icons::Icon::Sphere
     );
 }
 
 #[test]
 fn an_asset_type_names_its_row_icon() {
-    let declared = editor_icons::IconRegistry::default();
+    let icons_declared = editor_icons::IconRegistry::default();
     assert_eq!(
-        asset_type_icon(&declared, "pill_rendering::Mesh"),
+        asset_type_icon(&icons_declared, "pill_rendering::Mesh"),
         icons::Icon::Cube
     );
     assert_eq!(
-        asset_type_icon(&declared, "pill_rendering::Material"),
+        asset_type_icon(&icons_declared, "pill_rendering::Material"),
         icons::Icon::Sphere
     );
     assert_eq!(
-        asset_type_icon(&declared, "pill_rendering::Texture"),
+        asset_type_icon(&icons_declared, "pill_rendering::Texture"),
         icons::Icon::Image
     );
     assert_eq!(
-        asset_type_icon(&declared, "pill_rendering::Shader"),
+        asset_type_icon(&icons_declared, "pill_rendering::Shader"),
         icons::Icon::Code
     );
     // A type with no shape of its own falls back to the plain file icon.
-    assert_eq!(asset_type_icon(&declared, "demo::Sound"), icons::Icon::File);
-    assert_eq!(asset_type_icon(&declared, ""), icons::Icon::File);
+    assert_eq!(
+        asset_type_icon(&icons_declared, "demo::Sound"),
+        icons::Icon::File
+    );
+    assert_eq!(asset_type_icon(&icons_declared, ""), icons::Icon::File);
 }
 
 #[test]
 fn an_entity_row_draws_one_icon_per_component() {
     /// A row over a list of stored component type names.
-    fn entry(types: &[&str]) -> EntityListEntry {
+    fn entry_with_component_types(component_types: &[&str]) -> EntityListEntry {
         EntityListEntry {
             entity: Entity::from_raw(1, 0),
             display: "1v0".to_string(),
-            component_count: types.len(),
-            archetype_label: types.join(", "),
-            component_types: types.iter().map(|name| (*name).to_string()).collect(),
+            component_count: component_types.len(),
+            archetype_label: component_types.join(", "),
+            component_types: component_types
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
         }
     }
     let mut snapshot = EditorSnapshot::default();
     snapshot.icons.declare("demo::Mystery", icons::Icon::Sun);
-    // A declared component draws its declaration, an undeclared one keeps the
-    // icon its name guesses into, and both keep the components' own order.
+    // A declared component draws the icon its type declared, an undeclared one
+    // the icon its name suggests, and both keep the components' own order.
     assert_eq!(
         entity_row_icons(
             &snapshot,
-            &entry(&[
+            &entry_with_component_types(&[
                 "demo::Mystery",
                 "pill_rendering::MeshRendererComponent",
                 "pill_rendering::CameraComponent",
@@ -663,7 +679,7 @@ fn an_entity_row_draws_one_icon_per_component() {
             icons::Icon::MonitorPlay
         ]
     );
-    assert!(entity_row_icons(&snapshot, &entry(&[])).is_empty());
+    assert!(entity_row_icons(&snapshot, &entry_with_component_types(&[])).is_empty());
 }
 
 /// Dragging an asset tile from the grid onto its Inspector asset row queues
@@ -792,33 +808,33 @@ fn a_dropped_asset_tile_queues_the_reference_edit() {
             )
         })
         .expect("the tile drew");
-    let row = inspector_session
+    let row_rect = inspector_session
         .asset_row_rects
         .iter()
         .next()
         .map(|(_, rect)| rect)
         .expect("the asset row drew");
-    let from = tile.center();
-    let to = row.center();
+    let drag_start = tile.center();
+    let drag_end = row_rect.center();
 
     // Press on the tile, move onto the row, then release, one frame each: the
-    // same three frames and event shapes the window bridge produces for a
+    // same three frames and event shapes the input bridge produces for a
     // scripted drag.
     let press = egui::Event::PointerButton {
-        pos: from,
+        pos: drag_start,
         button: egui::PointerButton::Primary,
         pressed: true,
         modifiers: egui::Modifiers::default(),
     };
     let release = egui::Event::PointerButton {
-        pos: to,
+        pos: drag_end,
         button: egui::PointerButton::Primary,
         pressed: false,
         modifiers: egui::Modifiers::default(),
     };
     for events in [
-        vec![egui::Event::PointerMoved(from), press],
-        vec![egui::Event::PointerMoved(to)],
+        vec![egui::Event::PointerMoved(drag_start), press],
+        vec![egui::Event::PointerMoved(drag_end)],
         vec![release],
     ] {
         draw(
@@ -928,7 +944,7 @@ fn a_dragged_row_reorders_the_list() {
         &mut inspector_session,
         &mut regions,
     );
-    let rows: Vec<egui::Rect> = (0..3)
+    let row_rects: Vec<egui::Rect> = (0..3)
         .map(|index| {
             let key = format!("{ASSET_PATH}:passes[{index}]");
             inspector_session
@@ -941,23 +957,23 @@ fn a_dragged_row_reorders_the_list() {
     // Press on the first row's picker, move to the bottom edge of the third
     // row, then release, one frame each: the three frames and event shapes of
     // a scripted drag.
-    let from = egui::pos2(rows[0].right() - 40.0, rows[0].center().y);
-    let to = egui::pos2(rows[2].right() - 40.0, rows[2].bottom() - 1.0);
+    let drag_start = egui::pos2(row_rects[0].right() - 40.0, row_rects[0].center().y);
+    let drag_end = egui::pos2(row_rects[2].right() - 40.0, row_rects[2].bottom() - 1.0);
     let press = egui::Event::PointerButton {
-        pos: from,
+        pos: drag_start,
         button: egui::PointerButton::Primary,
         pressed: true,
         modifiers: egui::Modifiers::default(),
     };
     let release = egui::Event::PointerButton {
-        pos: to,
+        pos: drag_end,
         button: egui::PointerButton::Primary,
         pressed: false,
         modifiers: egui::Modifiers::default(),
     };
     for events in [
-        vec![egui::Event::PointerMoved(from), press],
-        vec![egui::Event::PointerMoved(to)],
+        vec![egui::Event::PointerMoved(drag_start), press],
+        vec![egui::Event::PointerMoved(drag_end)],
         vec![release],
     ] {
         draw(
@@ -983,18 +999,23 @@ fn a_dragged_row_reorders_the_list() {
         );
     };
     assert_eq!(path, ASSET_PATH);
-    let order: Vec<&str> = settings["passes"]
+    let pass_order: Vec<&str> = settings["passes"]
         .as_array()
         .expect("the list stays an array")
         .iter()
         .map(|entry| entry["guid"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(order, vec!["b", "c", "a"], "the first row moved to the end");
+    assert_eq!(
+        pass_order,
+        vec!["b", "c", "a"],
+        "the first row moved to the end"
+    );
 }
 
-/// A row's label starts at the left edge of the label column, so the control
-/// begins at the same x whatever the label says; a centred label would move
-/// with its own length. The control keeps the row's own gap from the column.
+/// A row's label column has a fixed width, and the label is laid out from the
+/// column's left edge, so the control begins at the same x whatever the label
+/// says. A centred label would move with its own length. The control keeps the
+/// row's own gap from the column.
 #[test]
 fn a_row_left_aligns_its_label_and_keeps_the_gap() {
     let context = egui::Context::default();
@@ -1016,15 +1037,15 @@ fn a_row_left_aligns_its_label_and_keeps_the_gap() {
         });
         offset
     };
-    let short = measure("a");
-    let long = measure("a label long enough to fill its column");
+    let short_label_offset = measure("a");
+    let long_label_offset = measure("a label long enough to fill its column");
     assert_eq!(
-        short, long,
+        short_label_offset, long_label_offset,
         "the control sits at one x whatever the label says"
     );
     assert!(
-        short >= WIDE_ROW_LABEL_WIDTH + ROW_LABEL_GAP - 0.5,
-        "the control starts past the label column and its gap, got {short}"
+        short_label_offset >= WIDE_ROW_LABEL_WIDTH + ROW_LABEL_GAP - 0.5,
+        "the control starts past the label column and its gap, got {short_label_offset}"
     );
 }
 
@@ -1094,7 +1115,7 @@ fn the_inspector_lists_the_selections_components_and_fields() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].0, "tests::Health");
     assert_eq!(rows[0].1, vec![("current".to_string(), "3".to_string())]);
-    // A component without editable fields lists none.
+    // A component with no fields lists no field rows.
     assert_eq!(rows[1].0, "tests::Marker");
     assert!(rows[1].1.is_empty());
 
@@ -1167,19 +1188,22 @@ fn field_values_format_for_display() {
 /// are never drawn as JSON rows.
 #[test]
 fn a_reference_keys_family_is_what_a_list_row_belongs_to() {
-    let entry = AssetReferenceField {
+    let list_entry = AssetReferenceField {
         key: "passes[2]".to_string(),
         target: "demo::RenderPass".to_string(),
         guid: None,
         nested: true,
         label: None,
     };
-    assert_eq!(inspector_settings::reference_family(&entry), Some("passes"));
-    let named = AssetReferenceField {
+    assert_eq!(
+        inspector_settings::reference_family(&list_entry),
+        Some("passes")
+    );
+    let plain_key_field = AssetReferenceField {
         key: "shader".to_string(),
-        ..entry
+        ..list_entry
     };
-    assert_eq!(inspector_settings::reference_family(&named), None);
+    assert_eq!(inspector_settings::reference_family(&plain_key_field), None);
 }
 
 /// A row's rectangle is logged once per placement. A jitter smaller than a
@@ -1187,18 +1211,18 @@ fn a_reference_keys_family_is_what_a_list_row_belongs_to() {
 /// logs again.
 #[test]
 fn a_rows_placement_is_logged_once_per_place() {
-    let mut logged = LoggedRects::default();
+    let mut logged_rects = LoggedRects::default();
     let rect = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(110.0, 40.0));
-    assert!(inspector_fields::record_row_placement(&mut logged, "row", rect).is_some());
-    assert!(inspector_fields::record_row_placement(&mut logged, "row", rect).is_none());
+    assert!(inspector_fields::record_row_placement(&mut logged_rects, "row", rect).is_some());
+    assert!(inspector_fields::record_row_placement(&mut logged_rects, "row", rect).is_none());
     let jittered = rect.translate(egui::vec2(0.2, -0.3));
     assert!(
-        inspector_fields::record_row_placement(&mut logged, "row", jittered).is_none(),
+        inspector_fields::record_row_placement(&mut logged_rects, "row", jittered).is_none(),
         "a fraction of a point is the same placement"
     );
     let moved = rect.translate(egui::vec2(0.0, 12.0));
     assert!(
-        inspector_fields::record_row_placement(&mut logged, "row", moved).is_some(),
+        inspector_fields::record_row_placement(&mut logged_rects, "row", moved).is_some(),
         "a real move logs"
     );
 }
@@ -1208,7 +1232,7 @@ fn a_rows_placement_is_logged_once_per_place() {
 /// beside it never move.
 #[test]
 fn a_vectors_components_keep_one_width() {
-    let values = [
+    let field_values = [
         FieldValue::F32(1.0),
         FieldValue::F32(-123_456.75),
         FieldValue::F32(0.000_125),
@@ -1219,7 +1243,7 @@ fn a_vectors_components_keep_one_width() {
     run_pass(&context, &mut |ui| {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.set_max_width(360.0);
-            for value in &values {
+            for value in &field_values {
                 let row = ui.horizontal_wrapped(|ui| {
                     ui.allocate_ui_with_layout(
                         egui::vec2(INSPECTOR_VECTOR_FIELD_WIDTH, INSPECTOR_VECTOR_FIELD_HEIGHT),
@@ -1254,7 +1278,7 @@ fn a_vectors_components_keep_one_width() {
             ui.set_max_width(360.0);
             let row = ui.horizontal_wrapped(|ui| {
                 axis_slot(ui, 1);
-                scalar_edit(ui, &values[1]);
+                scalar_edit(ui, &field_values[1]);
             });
             plain_width = row.response.rect.width();
         });
@@ -1346,47 +1370,48 @@ fn the_toolbox_rows_fill_their_width() {
         &mut pending,
         &mut regions,
     );
-    let drawer_state = toolbox::ToolboxState {
+    let toolbox_state = toolbox::ToolboxState {
         gizmo: snapshot.gizmo,
         grid: snapshot.grid_enabled,
         gizmos: snapshot.gizmos_enabled,
         frame: snapshot.gizmo_frame.as_deref(),
         component_tools: &snapshot.component_tools,
     };
-    let drawn = toolbox::rows(&drawer_state);
-    let faces: Vec<egui::Rect> = (0..drawn.len())
+    let tool_rows = toolbox::rows(&toolbox_state);
+    let faces: Vec<egui::Rect> = (0..tool_rows.len())
         .map(|index| {
             toolbox
                 .face(0, index)
                 .expect("every row drew its face this pass")
         })
         .collect();
-    // The panel is placed against the viewport's corner, which sits inside the
-    // central panel's margin, so the test works the origin out from the first
-    // row it drew instead of assuming the screen's corner.
+    // The panel is placed one margin in from the viewport's corner, and the
+    // viewport itself sits inside the central panel's margin. The test
+    // therefore works the origin out from the first row it drew instead of
+    // assuming the screen's corner.
     let origin = faces[0].min
         - egui::vec2(
             toolbox::TOOLBOX_PADDING,
             toolbox::TOOLBOX_HANDLE_HEIGHT + toolbox::TOOLBOX_ITEM_GAP,
         );
-    for (index, (item, face)) in drawn.iter().zip(&faces).enumerate() {
-        let row = toolbox::item_rect(index, origin);
+    for (index, (item, face)) in tool_rows.iter().zip(&faces).enumerate() {
+        let row_rect = toolbox::item_rect(index, origin);
         assert!(
-            row.contains_rect(*face),
-            "{}'s button {face:?} is not inside its row {row:?}",
-            item.name(&drawer_state)
+            row_rect.contains_rect(*face),
+            "{}'s button {face:?} is not inside its row {row_rect:?}",
+            item.name(&toolbox_state)
         );
         assert!(
-            (face.width() - row.width()).abs() < 0.5,
-            "{}'s button takes the whole row's width: {face:?} in {row:?}",
-            item.name(&drawer_state)
+            (face.width() - row_rect.width()).abs() < 0.5,
+            "{}'s button takes the whole row's width: {face:?} in {row_rect:?}",
+            item.name(&toolbox_state)
         );
     }
 
     // The active row (the default tool) is painted with the theme's selection
     // colour by egui's own button, and a row at rest is not.
-    let first = faces[0];
-    let neutral = faces[1];
+    let first_face = faces[0];
+    let neutral_face = faces[1];
     let selection_fill = palette.selection;
     let mut frame_output = context.run_ui(
         egui::RawInput {
@@ -1443,7 +1468,7 @@ fn the_toolbox_rows_fill_their_width() {
     frame_output.textures_delta.clear();
     // A painted fill counts for a row when it covers that row's width, so the
     // panel's own background (narrower than a row) never matches.
-    let painted = |face: egui::Rect, fill: egui::Color32| {
+    let is_row_painted = |face: egui::Rect, fill: egui::Color32| {
         frame_output
             .shapes
             .iter()
@@ -1457,16 +1482,16 @@ fn the_toolbox_rows_fill_their_width() {
             })
     };
     assert!(
-        painted(first, selection_fill),
+        is_row_painted(first_face, selection_fill),
         "the active row's button takes the selection colour"
     );
     assert!(
-        !painted(neutral, selection_fill),
+        !is_row_painted(neutral_face, selection_fill),
         "a row at rest is not painted as the selection"
     );
 
     // A press and a release on the face still queue the row's command.
-    let center = first.center();
+    let center = first_face.center();
     let press = egui::Event::PointerButton {
         pos: center,
         button: egui::PointerButton::Primary,
@@ -1510,7 +1535,7 @@ fn the_toolbox_rows_fill_their_width() {
 /// The Preferences tab's first draw seeds its draft buffers and queues no
 /// command.
 #[test]
-fn the_preferences_pair_saves_and_cancels() {
+fn the_preferences_tab_seeds_its_draft_and_queues_nothing() {
     /// Draws the Preferences tab for one frame with the given events.
     fn draw(
         context: &egui::Context,
@@ -1568,14 +1593,14 @@ fn the_label_column_scales_with_the_panel_within_its_bounds() {
 }
 
 /// In a panel narrower than the label column plus roomy fields, a row keeps
-/// its label column and squashes its fields: a scalar row and a three-axis
-/// row both end inside the panel instead of running past its edge.
+/// its label column and squashes its fields. A scalar row and a three-axis row
+/// both end inside the panel instead of running past its edge.
 #[test]
 fn a_narrow_panel_squashes_fields_and_keeps_labels() {
     const PANEL_WIDTH: f32 = 230.0;
     let context = egui::Context::default();
     style::apply(&context);
-    let values = [
+    let field_values = [
         FieldValue::F32(1.5),
         FieldValue::F32(-123_456.75),
         FieldValue::F32(0.25),
@@ -1591,7 +1616,7 @@ fn a_narrow_panel_squashes_fields_and_keeps_labels() {
                 let scalar_row = ui.horizontal(|ui| {
                     label_cell(ui, "gravity_scale", None);
                     label_gap(ui);
-                    fixed_width_field(ui, &values[1], None);
+                    fixed_width_field(ui, &field_values[1], None);
                 });
                 row_rights.push(scalar_row.response.rect.right());
                 let vector_rows = ui.vertical(|ui| {
@@ -1599,9 +1624,9 @@ fn a_narrow_panel_squashes_fields_and_keeps_labels() {
                         ui,
                         "linear_velocity",
                         None,
-                        values.len(),
+                        field_values.len(),
                         &mut |ui, axis| {
-                            fixed_width_field(ui, &values[axis], None);
+                            fixed_width_field(ui, &field_values[axis], None);
                         },
                     );
                 });
@@ -1621,9 +1646,9 @@ fn a_narrow_panel_squashes_fields_and_keeps_labels() {
     }
 }
 
-/// The Inspector drawn the way the dock draws a tab - a vertical-only scroll
-/// area and the body's margin, in a narrow tab - lays every row out inside the
-/// tab: nothing reaches past its right edge, where the dock would clip it.
+/// The Inspector, drawn the way the dock draws a tab in a narrow tab - a
+/// vertical-only scroll area and the body's margin - lays every row out inside
+/// the tab. Nothing reaches past its right edge, where the dock would clip it.
 #[test]
 fn a_narrow_inspector_tab_lays_everything_out_inside_the_tab() {
     use pill_editor_core::editor_state::{
@@ -1640,8 +1665,13 @@ fn a_narrow_inspector_tab_lays_everything_out_inside_the_tab() {
         name: name.to_string(),
         decorators: Vec::new(),
     };
-    let floats = |values: &[f32]| {
-        FieldValue::Array(values.iter().map(|value| FieldValue::F32(*value)).collect())
+    let floats = |components: &[f32]| {
+        FieldValue::Array(
+            components
+                .iter()
+                .map(|value| FieldValue::F32(*value))
+                .collect(),
+        )
     };
     let detail = EntityDetail {
         entity,
@@ -1702,7 +1732,8 @@ fn a_narrow_inspector_tab_lays_everything_out_inside_the_tab() {
     let mut inspector_session = InspectorSession::default();
     let mut tab_right = 0.0f32;
     let mut content_right = 0.0f32;
-    // Two passes: egui settles a scroll area's size from the pass before.
+    // Two passes: an egui scroll area takes its size from the pass before, so
+    // the first pass cannot see the finished size.
     for _ in 0..2 {
         run_pass(&context, &mut |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1742,9 +1773,9 @@ fn a_narrow_inspector_tab_lays_everything_out_inside_the_tab() {
     );
 }
 
-/// Draws `draw_tab` the way the dock draws a tab body - a vertical-only scroll
-/// area and the body's margin, in a tab `tab_width` points wide - over two
-/// passes, and returns the content's right edge and the tab's.
+/// Draws `draw_tab` the way the dock draws a tab body: a vertical-only scroll
+/// area and the body's margin, in a tab that is `tab_width` points wide. It
+/// draws two passes and returns the content's right edge and the tab's.
 #[cfg(test)]
 fn narrow_tab_extent(
     context: &egui::Context,
@@ -1896,8 +1927,8 @@ fn a_stretched_drag_value_fills_its_slot() {
 fn a_field_fits_its_row_with_even_padding() {
     let context = egui::Context::default();
     style::apply(&context);
-    let mut slot = egui::Rect::NOTHING;
-    let mut field = egui::Rect::NOTHING;
+    let mut slot_rect = egui::Rect::NOTHING;
+    let mut field_rect = egui::Rect::NOTHING;
     let mut value = 1.0f32;
     run_pass(&context, &mut |ui| {
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1906,24 +1937,25 @@ fn a_field_fits_its_row_with_even_padding() {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| stretched_drag_value(ui, egui::DragValue::new(&mut value)).rect,
             );
-            slot = response.response.rect;
-            field = response.inner;
+            slot_rect = response.response.rect;
+            field_rect = response.inner;
         });
     });
     assert!(
-        field.top() >= slot.top() && field.bottom() <= slot.bottom(),
-        "the field {field:?} reaches outside its row {slot:?}"
+        field_rect.top() >= slot_rect.top() && field_rect.bottom() <= slot_rect.bottom(),
+        "the field {field_rect:?} reaches outside its row {slot_rect:?}"
     );
-    let room_above = field.top() - slot.top();
-    let room_below = slot.bottom() - field.bottom();
+    let room_above = field_rect.top() - slot_rect.top();
+    let room_below = slot_rect.bottom() - field_rect.bottom();
     assert!(
         (room_above - room_below).abs() <= 1.0,
         "the field sits off centre: {room_above} above, {room_below} below"
     );
 }
 
-/// One press of `key`, with no modifier held, as the editor's input bridge
-/// hands it to egui.
+/// One press of `key`, with no modifier held. A test sends this in place of
+/// the editor's input bridge, which also fills in the physical key of every
+/// key event; here `physical_key` stays unset.
 ///
 /// Gated like [`run_pass`], so the hot-patch inventory never names it.
 #[cfg(test)]
@@ -2070,9 +2102,9 @@ fn a_placed_command_draws_from_data_and_reports_its_target() {
     let mut invocations: Vec<CommandInvocation> = Vec::new();
 
     // Step 1: the button draws, and its rectangle is what a click aims at.
-    let mut drawn = None;
+    let mut drawn_rect = None;
     run_pass(&context, &mut |ui| {
-        drawn = draw_placed_command(
+        drawn_rect = draw_placed_command(
             ui,
             &command,
             &slot,
@@ -2082,7 +2114,9 @@ fn a_placed_command_draws_from_data_and_reports_its_target() {
             &mut invocations,
         );
     });
-    let center = drawn.expect("a visible command draws a button").center();
+    let center = drawn_rect
+        .expect("a visible command draws a button")
+        .center();
     assert!(invocations.is_empty(), "drawing reports no click");
 
     // Step 2: a click reports the command and the target it was drawn for.
@@ -2127,9 +2161,9 @@ fn a_placed_command_draws_from_data_and_reports_its_target() {
         std::collections::HashMap::from([(target.clone(), CommandState::hidden())]),
     );
     invocations.clear();
-    let mut drawn = None;
+    let mut drawn_rect = None;
     run_pass(&context, &mut |ui| {
-        drawn = draw_placed_command(
+        drawn_rect = draw_placed_command(
             ui,
             &command,
             &slot,
@@ -2139,12 +2173,12 @@ fn a_placed_command_draws_from_data_and_reports_its_target() {
             &mut invocations,
         );
     });
-    assert!(drawn.is_none(), "a hidden command draws nothing");
+    assert!(drawn_rect.is_none(), "a hidden command draws nothing");
 }
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // A module's own draw function
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 /// How many times the test draw function below ran.
 static DRAWN_COMMAND_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2179,7 +2213,7 @@ fn a_registered_draw_function_replaces_the_data_button() {
         }
     };
     let mut draws = CommandDraws::default();
-    let marker = std::sync::Arc::new(pill_editor_core::panels::ModuleLiveness::default());
+    let module_liveness = std::sync::Arc::new(pill_editor_core::panels::ModuleLiveness::default());
     draws.register(
         &pill_editor_core::placements::CommandDrawRequest {
             id: "test_editor.drawn",
@@ -2187,16 +2221,16 @@ fn a_registered_draw_function_replaces_the_data_button() {
             source: "test_editor",
             draw: test_drawer,
         },
-        &marker,
+        &module_liveness,
     );
     let states = CommandStates::default();
     let mut invocations: Vec<CommandInvocation> = Vec::new();
-    let before = DRAWN_COMMAND_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+    let calls_before = DRAWN_COMMAND_CALLS.load(std::sync::atomic::Ordering::Relaxed);
 
     // Step 1: the module drew it, so the place reports no rectangle of its own.
-    let mut drawn = Some(egui::Rect::NOTHING);
+    let mut drawn_rect = Some(egui::Rect::NOTHING);
     run_pass(&context, &mut |ui| {
-        drawn = draw_placed_command(
+        drawn_rect = draw_placed_command(
             ui,
             &command,
             &slot,
@@ -2206,10 +2240,10 @@ fn a_registered_draw_function_replaces_the_data_button() {
             &mut invocations,
         );
     });
-    assert!(drawn.is_none(), "a module draw reports no rectangle");
+    assert!(drawn_rect.is_none(), "a module draw reports no rectangle");
     assert_eq!(
         DRAWN_COMMAND_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-        before + 1,
+        calls_before + 1,
         "the registered draw ran instead of the data button"
     );
     assert!(invocations.is_empty(), "drawing reports no click");
@@ -2250,9 +2284,9 @@ fn a_registered_draw_function_replaces_the_data_button() {
     );
 }
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // The remaining places
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 /// A pointer click at `pos`: the press and the release the tests send.
 #[cfg(test)]
@@ -2289,7 +2323,7 @@ fn placed_command_view(id: &str, placements: Vec<UiSlot>) -> CommandView {
     }
 }
 
-/// The command ids of `rows`, in the order the place draws them.
+/// The command ids of `rows`, keeping the order the place offered them in.
 #[cfg(test)]
 fn row_ids(rows: Vec<CommandView>) -> Vec<String> {
     rows.into_iter().map(|row| row.id).collect()
@@ -2298,7 +2332,7 @@ fn row_ids(rows: Vec<CommandView>) -> Vec<String> {
 /// A menu row draws from data, a click on it reports the command and its
 /// target, and the published state can grey it out or take it away.
 #[test]
-fn a_menu_row_invokes_with_its_target_and_a_state_can_restate_it() {
+fn a_menu_row_invokes_with_its_target_and_a_state_can_disable_or_hide_it() {
     let context = egui::Context::default();
     style::apply(&context);
     let entity = Entity::from_raw(7, 0);
@@ -2314,7 +2348,7 @@ fn a_menu_row_invokes_with_its_target_and_a_state_can_restate_it() {
 
     // Step 1: the row draws, and the rectangle it drew is where a click lands.
     let mut drawn = false;
-    let mut row = egui::Rect::NOTHING;
+    let mut row_rect = egui::Rect::NOTHING;
     run_pass(&context, &mut |ui| {
         drawn = draw_placed_menu_row(
             ui,
@@ -2325,11 +2359,11 @@ fn a_menu_row_invokes_with_its_target_and_a_state_can_restate_it() {
             &draws,
             &mut invocations,
         );
-        row = ui.min_rect();
+        row_rect = ui.min_rect();
     });
     assert!(drawn, "a visible command draws a row");
     assert!(invocations.is_empty(), "drawing reports no click");
-    run_pass_with(&context, click_at(row.center()), &mut |ui| {
+    run_pass_with(&context, click_at(row_rect.center()), &mut |ui| {
         draw_placed_menu_row(
             ui,
             &command,
@@ -2348,14 +2382,14 @@ fn a_menu_row_invokes_with_its_target_and_a_state_can_restate_it() {
         }]
     );
 
-    // Step 2: a disabled row keeps its place and swallows the click.
+    // Step 2: a disabled row keeps its place and reports no click.
     let mut disabled = CommandStates::default();
     disabled.publish(
         &command.id,
         std::collections::HashMap::from([(target.clone(), CommandState::disabled())]),
     );
     invocations.clear();
-    let mut row = egui::Rect::NOTHING;
+    let mut row_rect = egui::Rect::NOTHING;
     run_pass(&context, &mut |ui| {
         drawn = draw_placed_menu_row(
             ui,
@@ -2366,10 +2400,10 @@ fn a_menu_row_invokes_with_its_target_and_a_state_can_restate_it() {
             &draws,
             &mut invocations,
         );
-        row = ui.min_rect();
+        row_rect = ui.min_rect();
     });
     assert!(drawn, "a disabled command still takes its row");
-    run_pass_with(&context, click_at(row.center()), &mut |ui| {
+    run_pass_with(&context, click_at(row_rect.center()), &mut |ui| {
         draw_placed_menu_row(
             ui,
             &command,
@@ -2487,7 +2521,7 @@ fn each_place_offers_only_the_commands_placed_there() {
 // =============================================================================
 
 /// The three window buttons take the right end of the strip at full height,
-/// close first, so the close button lands where the platform's own sits.
+/// close first, so the close button sits where the platform's own does.
 #[test]
 fn the_window_buttons_take_the_right_end_of_the_strip() {
     let strip = caption_strip(egui::Rect::from_min_size(
@@ -2496,8 +2530,8 @@ fn the_window_buttons_take_the_right_end_of_the_strip() {
     ));
     assert_eq!(strip.height(), menubar::MENU_BAR_HEIGHT);
     let cells = button_cells(strip);
-    let names: Vec<&str> = cells.iter().map(|(button, _)| button.name()).collect();
-    assert_eq!(names, ["close", "maximize", "minimize"]);
+    let button_names: Vec<&str> = cells.iter().map(|(button, _)| button.name()).collect();
+    assert_eq!(button_names, ["close", "maximize", "minimize"]);
     assert_eq!(cells[0].1.right(), strip.right(), "close ends the strip");
     for (_, cell) in cells {
         assert_eq!(cell.width(), CAPTION_BUTTON_WIDTH);
@@ -2515,21 +2549,21 @@ fn the_drag_zones_are_the_gaps_between_the_menus_and_the_play_controls() {
         egui::vec2(800.0, 600.0),
     ));
     let buttons_left = button_cells(strip)[2].1.min.x;
-    let mut session = MenubarSession::default();
-    // The six titles, butted together as the bar places them, and the play
+    let mut menubar_session = MenubarSession::default();
+    // The six titles, placed edge to edge as the bar places them, and the play
     // controls centred over the strip.
     for index in 0..menubar::MENU_TITLE_COUNT {
         let left = 36.0 + index as f32 * 44.0;
-        session.geometry.remember_exact(
+        menubar_session.geometry.remember_exact(
             MenubarSlot::Title(index),
             egui::Rect::from_min_max(egui::pos2(left, 4.0), egui::pos2(left + 44.0, 26.0)),
         );
     }
-    session.geometry.remember_exact(
+    menubar_session.geometry.remember_exact(
         MenubarSlot::Toolbar,
         egui::Rect::from_min_max(egui::pos2(360.0, 4.0), egui::pos2(440.0, 26.0)),
     );
-    let zones = drag_zones(&session, strip, buttons_left);
+    let zones = drag_zones(&menubar_session, strip, buttons_left);
     let spans: Vec<(f32, f32)> = zones
         .iter()
         .map(|zone| (zone.left(), zone.right()))
