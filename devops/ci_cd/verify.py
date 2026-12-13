@@ -23,10 +23,6 @@ DESCRIPTION
     check (five minutes) only looks at what the Cargo manifests resolve to, so
     a change that touches none of them skips it.
 
-    Under agent_run.py (`AGENT_RUN_DIRECTORY` set) every finished step is
-    written to `timings.json` in the run's folder, so `work checks --steps`
-    shows per-step medians across runs.
-
     The unit-test steps run through `cargo nextest run` when nextest is
     installed: every test gets its own process and its own line with its
     duration, and `modules/.config/nextest.toml` holds the settings (no
@@ -736,20 +732,6 @@ def unaffected_steps(steps: List[Step], paths: List[str]) -> List[Step]:
             if step.paths and not any(fnmatch.fnmatch(path, pattern) for path in paths for pattern in step.paths)]
 
 
-def write_timings(results: List[tuple]) -> None:
-    """The finished steps as `timings.json` in the agent_run folder, when run under it."""
-    run_directory = os.environ.get("AGENT_RUN_DIRECTORY")
-    if not run_directory:
-        return
-    steps = [{"name": step.name, "seconds": round(seconds, 1),
-              "state": {"PASS": "passed", "FAIL": "failed", "SKIP": "skipped"}[outcome]}
-             for step, outcome, seconds in results]
-    try:
-        (Path(run_directory) / "timings.json").write_text(json.dumps({"steps": steps}, indent=2), encoding="utf-8")
-    except OSError as error:
-        print(f"warning: timings.json was not written: {error}", file=sys.stderr)
-
-
 def format_command(command: Sequence[str]) -> str:
     """A command as one readable line, with this interpreter shown as `python`."""
     return " ".join("python" if part == PYTHON else part for part in command)
@@ -871,7 +853,7 @@ def main() -> int:
                 print()
                 print(f"{step.name} is a quick step and failed: the run ends here even with --keep-going "
                       "(fix it, then run again)", flush=True)
-        write_timings(results)
+        write_last_run(results)
         write_last_run(results)
 
     print_summary(results)
